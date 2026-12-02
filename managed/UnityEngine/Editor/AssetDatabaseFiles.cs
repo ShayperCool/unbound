@@ -637,7 +637,11 @@ namespace UnityEditor
                     created.Path = newPath + created.Path.Substring(oldPath.Length);
             foreach (var loaded in AssetDatabaseRuntime.LoadedFiles())
                 if (loaded?.Path != null && (loaded.Path.Equals(oldPath, StringComparison.OrdinalIgnoreCase) || loaded.Path.StartsWith(oldPath + "/", StringComparison.OrdinalIgnoreCase)))
+                {
                     loaded.Path = newPath + loaded.Path.Substring(oldPath.Length);
+                    if (loaded.MainObject is TextAsset movedText)
+                        movedText.RelocateSourceFile(FileOf(loaded.Path));
+                }
             RenameMainObject(newPath, oldPath);
             using (SessionImports.Muted())
                 Import(moved.Select(p => new ImportRequest { Path = p })
@@ -728,11 +732,15 @@ namespace UnityEditor
                 }
             }
             var guid = s_GuidLine.Match(meta);
-            if (guid.Success && AssetDatabaseRuntime.IsMainLoaded(guid.Value.Substring("guid: ".Length)))
+            if (guid.Success)
             {
-                var loaded = AssetDatabaseRuntime.LoadMain(guid.Value.Substring("guid: ".Length), null);
-                if (quietInMemory) loaded.m_Name = name;
-                else loaded.name = name;
+                var guidStr = guid.Value.Substring("guid: ".Length);
+                var loaded = AssetDatabaseRuntime.LoadedMainObject(guidStr);
+                if (loaded != null)
+                {
+                    if (quietInMemory || loaded is TextAsset { Unloaded: true }) loaded.m_Name = name;
+                    else loaded.name = name;
+                }
             }
         }
 

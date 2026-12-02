@@ -379,7 +379,10 @@ namespace UnityEditor
         public static bool IsMainAsset(Object obj) =>
             obj != null
             && ((Compat.AssetDbHelpersMeasured && SettingsAssets.Of(obj) != null)
-                || (AssetDatabaseRuntime.TryGetLocation(obj, out var guid, out _) && AssetDatabaseRuntime.LoadMain(guid, null) == obj));
+                || (AssetDatabaseRuntime.TryGetLocation(obj, out var guid, out _)
+                    && (Compat.AssetDbHelpersMeasured
+                        ? AssetDatabaseRuntime.LoadedMainObject(guid) == obj
+                        : AssetDatabaseRuntime.LoadMain(guid, null) == obj)));
 
         /// <summary>Whether the object identified by <paramref name="instanceID"/> is a main asset,
         /// without loading an unloaded persistent asset (matches Unity 6000.0.71f1,
@@ -550,6 +553,10 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.AssetDatabase.InstanceIDsToGUIDs");
                 return;
             }
+            if (!instanceIDs.IsCreated)
+                throw new ArgumentException("NativeArray is uninitialized", nameof(instanceIDs));
+            if (!guidsOut.IsCreated)
+                throw new ArgumentException("NativeArray is uninitialized", nameof(guidsOut));
             if (instanceIDs.Length != guidsOut.Length)
                 throw new ArgumentException("instanceIDs and guidsOut size mismatch!");
             for (int i = 0; i < instanceIDs.Length; i++)

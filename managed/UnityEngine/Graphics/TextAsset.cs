@@ -50,7 +50,15 @@ namespace UnityEngine
         }
 
         /// <summary>The file an imported asset was made from (null for other text assets).</summary>
-        readonly string m_SourceFile;
+        string m_SourceFile;
+
+        internal void RelocateSourceFile(string newFile)
+        {
+            if (m_SourceFile == null || string.IsNullOrEmpty(newFile)) return;
+            bool wasUnloadedFile = m_File != null;
+            m_SourceFile = newFile;
+            if (wasUnloadedFile) m_File = newFile;
+        }
 
         /// <summary>An imported text asset whose bytes are in memory (false before their first use
         /// and after <see cref="UnloadData"/>: there is nothing to unload).</summary>

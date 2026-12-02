@@ -1329,8 +1329,11 @@ namespace Unbound.Runtime
 
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
+        internal static Func<string, AssetInfo> InfoOverride;
+
         internal static AssetInfo Info(string guid)
         {
+            if (InfoOverride != null) return InfoOverride(guid);
             var text = Native.Call("asset-info", JsonSerializer.Serialize(new { guid }, s_Json));
             return JsonSerializer.Deserialize<AssetInfo>(text, s_Json);
         }
@@ -1493,6 +1496,10 @@ namespace Unbound.Runtime
         }
 
         internal static string PathOf(string guid) => s_Files.TryGetValue(guid, out var f) && f != null ? f.Path : null;
+
+        /// <summary>The cached main object of a loaded file, without clearing lazy unload state.</summary>
+        internal static Object LoadedMainObject(string guid) =>
+            !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(guid, out var f) && f != null && f.MainObject != null ? f.MainObject : null;
 
         /// <summary>Whether the asset's file has been read and its main object is still alive (not
         /// unloaded or destroyed).</summary>
@@ -2346,6 +2353,8 @@ namespace Unbound.Runtime
                     else
                     {
                         s_IdLocations.Remove(stableId);
+                        s_MainAssetIds.Remove(stableId);
+                        s_NonSubAssetIds.Remove(stableId);
                         s_AssetIds[key] = obj.m_InstanceID;
                         s_IdLocations[obj.m_InstanceID] = key;
                     }
@@ -2354,7 +2363,11 @@ namespace Unbound.Runtime
             else
             {
                 if (s_AssetIds.TryGetValue(key, out int previousId) && previousId != obj.m_InstanceID)
+                {
                     s_IdLocations.Remove(previousId);
+                    s_MainAssetIds.Remove(previousId);
+                    s_NonSubAssetIds.Remove(previousId);
+                }
                 s_AssetIds[key] = obj.m_InstanceID;
                 s_IdLocations[obj.m_InstanceID] = key;
             }
@@ -2464,10 +2477,12 @@ namespace Unbound.Runtime
                 s_NonSubAssetIds.Remove(id);
                 return id;
             }
+            if (Compat.PersistentAssetInstanceIdsMeasured)
+                Stubs.Ignored($"UnityEditor.AssetDatabase.GetMainAssetInstanceID({info.Kind})", "loads the asset to discover its main fileID");
             return LoadMain(guid, null)?.GetInstanceID() ?? 0;
         }
 
-        static long UnloadedMainFileId(AssetInfo info)
+        internal static long UnloadedMainFileId(AssetInfo info)
         {
             string kind = info.Kind;
             if (kind == "scripted" && !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
@@ -2477,7 +2492,8 @@ namespace Unbound.Runtime
                 case "yaml":
                     return info.MainFileId;
                 case "texture":
-                    if (UnityEditor.AssetImporter.GetAtPath(info.Path) is UnityEditor.TextureImporter ti)
+                    if (UnityEditor.AssetImporter.GetAtPath(info.Path) is UnityEditor.TextureImporter ti
+                        && ti.GetType() == typeof(UnityEditor.TextureImporter))
                     {
                         return ti.textureShape switch
                         {
@@ -2487,7 +2503,7 @@ namespace Unbound.Runtime
                             _ => AssetImporters.Texture2DFileId,
                         };
                     }
-                    return AssetImporters.Texture2DFileId;
+                    return 0;
                 case "text":
                     return UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter"
                         ? UnityEditorInternal.PackageManifest.FileId
@@ -2498,7 +2514,7 @@ namespace Unbound.Runtime
                     return AssetImporters.MonoScriptFileId;
                 case "folder":
                 case "scene":
-                case "default":
+                case "unknown":
                 case "plugin":
                     return UnityEditor.DefaultAsset.FileId;
                 case "audio":
@@ -2506,16 +2522,16 @@ namespace Unbound.Runtime
                 case "font":
                     return FontImporter.FontFileId;
                 case "video":
-                    return 32900000L;
+                    return AssetImporters.VideoClipFileId;
                 case "uxml":
                     return Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId;
                 case "uss":
-                    return info.Path != null && info.Path.EndsWith(".tss", StringComparison.OrdinalIgnoreCase)
-                        ? Unbound.UIElements.UiImporters.ThemeStyleSheetFileId
-                        : Unbound.UIElements.UiImporters.StyleSheetFileId;
+                    return Unbound.UIElements.UiImporters.StyleSheetFileId;
+                case "tss":
+                    return Unbound.UIElements.UiImporters.ThemeStyleSheetFileId;
                 case "compute":
                     return ComputeShaderImporter.FileId;
-                case "raytracing":
+                case "raytrace":
                     return Compat.RayTracingShaderFileId;
                 default:
                     return 0;

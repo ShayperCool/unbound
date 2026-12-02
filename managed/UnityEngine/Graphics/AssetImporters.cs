@@ -47,6 +47,7 @@ namespace Unbound.Runtime
         internal const long TextAssetFileId = 4900000;
         internal const long ShaderFileId = 4800000;
         internal const long MonoScriptFileId = 11500000;
+        internal const long VideoClipFileId = 32900000;
 
         /// <summary>A video file: its VideoClip (fileID 32900000), probed through ffprobe, its sRGB
         /// flag from the importer settings.</summary>
@@ -54,7 +55,7 @@ namespace Unbound.Runtime
         {
             var clip = UnityEngine.Video.VideoClip.Probe(info.File, info.Path, info.Guid);
             var file = new LoadedFile { MainObject = clip };
-            file.Objects[32900000] = clip;
+            file.Objects[VideoClipFileId] = clip;
             return file;
         }
 
