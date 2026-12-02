@@ -347,6 +347,7 @@ namespace UnityEngine
             get { MainThreadCheck.Check("GetSharedMaterial"); return m_Materials.Length > 0 ? m_Materials[0] : null; }
             set
             { MainThreadCheck.Check("SetMaterial");
+                if (RejectsScriptMaterialWrites) return;
                 if (m_Materials.Length == 0) m_Materials = new Material[1];
                 m_Materials[0] = value;
                 Dirty();
@@ -356,8 +357,18 @@ namespace UnityEngine
         public Material[] sharedMaterials
         {
             get { MainThreadCheck.Check("GetSharedMaterialArray"); return (Material[])m_Materials.Clone(); }
-            set { MainThreadCheck.Check("SetMaterialArray"); m_Materials = value != null ? (Material[])value.Clone() : Array.Empty<Material>(); Dirty(); }
+            set
+            { MainThreadCheck.Check("SetMaterialArray");
+                if (RejectsScriptMaterialWrites) return;
+                m_Materials = value != null ? (Material[])value.Clone() : Array.Empty<Material>();
+                Dirty();
+            }
         }
+
+        /// <summary>Whether the renderer manages its own material slots internally (VFXRenderer in
+        /// Unity 6000.0.71f1, tests/projects/vfxresourcerest vfxmgr.resync.valid): script writes to
+        /// sharedMaterials leave the renderer's slots unchanged.</summary>
+        internal virtual bool RejectsScriptMaterialWrites => false;
 
         /// <summary>Whether the renderer's instanced material array is empty whatever its shared
         /// materials (a BillboardRenderer's in Unity 6000.0.71f1): its materials are none.</summary>

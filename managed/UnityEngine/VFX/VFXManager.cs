@@ -22,6 +22,8 @@ namespace UnityEngine.VFX
             reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
         }
 
+        internal override bool RejectsScriptMaterialWrites => Compat.VfxResourceRestMeasured;
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver) => ReadRendererData(body, resolver);
 
         /// <summary>The draws of the effect's outputs, system by system.</summary>
@@ -192,23 +194,12 @@ namespace UnityEngine.VFX
                 return;
             }
             Object.ThrowIfNullArgument(asset, nameof(asset));
-            var path = AssetDatabase.GetAssetPath(asset);
-            var resource = !string.IsNullOrEmpty(path) ? UnityEditor.VFX.VisualEffectResource.GetResourceAtPath(path) : null;
-            if (resource == null) return;
-            var processors = asset.m_Data.Processors;
-            var models = resource.m_Models;
-            HashSet<Material> seen = null;
-            for (int s = 0; s < processors.Length && s < models.Length; s++)
+            foreach (var o in ObjectRegistry.All(typeof(VisualEffect)))
             {
-                var sysProcs = processors[s];
-                var sysModels = models[s];
-                for (int t = 0; t < sysProcs.Length && t < sysModels.Length; t++)
+                if (o is VisualEffect effect && !effect.IsPersistentAsset && effect.visualEffectAsset == asset
+                    && effect.TryGetComponent<VFXRenderer>(out var renderer))
                 {
-                    if (sysProcs[t] is Material material && (seen ??= new HashSet<Material>(ReferenceEqualityComparer.Instance)).Add(material))
-                    {
-                        try { resource.SetupMaterial(material, sysModels[t]); }
-                        catch (Exception e) { Debug.LogException(e); }
-                    }
+                    VFXRendererSetup.Apply(renderer, asset);
                 }
             }
         }

@@ -414,6 +414,69 @@ namespace UnityEditor.VFX
             return null;
         }
 
+        static VFXExpressionValueContainerDesc[] SnapshotValueSheet(VFXExpressionValueContainerDesc[] values)
+        {
+            var normalized = new List<VFXExpressionValueContainerDesc>(values.Length);
+            for (int i = 0; i < values.Length; i++)
+            {
+                var entry = values[i];
+                if (entry == null) throw new NullReferenceException();
+                switch (entry)
+                {
+                    case VFXExpressionValueContainerDesc<int> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<int> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<uint> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<uint> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<float> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<float> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<Vector2> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<Vector2> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<Vector3> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<Vector3> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<Vector4> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<Vector4> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<Matrix4x4> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<Matrix4x4> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<bool> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<bool> { expressionIndex = v.expressionIndex, value = v.value });
+                        break;
+                    case VFXExpressionValueContainerDesc<AnimationCurve> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = v.expressionIndex, value = VisualEffect.Copy(v.value) });
+                        break;
+                    case VFXExpressionValueContainerDesc<Gradient> v:
+                        normalized.Add(new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = v.expressionIndex, value = VisualEffect.Copy(v.value) });
+                        break;
+                    case VFXExpressionValueContainerDesc<Texture> v:
+                        normalized.Add(new VFXExpressionObjectValueContainerDesc<Texture> { expressionIndex = v.expressionIndex, instanceID = v.value != null ? v.value.GetInstanceID() : 0 });
+                        break;
+                    case VFXExpressionValueContainerDesc<Mesh> v:
+                        normalized.Add(new VFXExpressionObjectValueContainerDesc<Mesh> { expressionIndex = v.expressionIndex, instanceID = v.value != null ? v.value.GetInstanceID() : 0 });
+                        break;
+                    case VFXExpressionObjectValueContainerDesc<Texture> v:
+                        normalized.Add(new VFXExpressionObjectValueContainerDesc<Texture> { expressionIndex = v.expressionIndex, instanceID = v.instanceID });
+                        break;
+                    case VFXExpressionObjectValueContainerDesc<Mesh> v:
+                        normalized.Add(new VFXExpressionObjectValueContainerDesc<Mesh> { expressionIndex = v.expressionIndex, instanceID = v.instanceID });
+                        break;
+                    case VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> v:
+                        normalized.Add(new VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> { expressionIndex = v.expressionIndex, instanceID = v.instanceID });
+                        break;
+                    case VFXExpressionValueContainerDesc<GraphicsBuffer>:
+                        break;
+                    default:
+                        throw new InvalidOperationException("Unknown VFXExpressionValueContainerDesc type : " + entry.GetType());
+                }
+            }
+            return normalized.ToArray();
+        }
+
         [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
         public void SetValueSheet(VFXExpressionValueContainerDesc[] values)
         {
@@ -423,15 +486,14 @@ namespace UnityEditor.VFX
                 return;
             }
             if (values == null) throw new ArgumentNullException(nameof(values));
-            var copy = new VFXExpressionValueContainerDesc[values.Length];
-            Array.Copy(values, copy, values.Length);
+            var snapshot = SnapshotValueSheet(values);
             if (!ReferenceEquals(m_Data, VisualEffectCompiledData.Empty))
-                m_Data.UpdateValues(copy);
+                m_Data.UpdateValues(snapshot);
             var targetAsset = asset;
             if (targetAsset != null && !ReferenceEquals(targetAsset.m_Data, VisualEffectCompiledData.Empty))
             {
                 if (!ReferenceEquals(targetAsset.m_Data, m_Data))
-                    targetAsset.m_Data.UpdateValues(copy);
+                    targetAsset.m_Data.UpdateValues(snapshot);
                 foreach (var o in ObjectRegistry.All(typeof(VisualEffect)))
                     if (o is VisualEffect effect && !effect.IsPersistentAsset && effect.visualEffectAsset == targetAsset)
                         effect.RefreshConstants();
@@ -447,7 +509,6 @@ namespace UnityEditor.VFX
         }
 
         [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
-        [Unbound.EditorFaithful("DeleteAtPath leaves .vfx files on disk and Unbound keeps no separate unwritten-resource registry (tests/projects/vfxresourcerest resource.deleteAtPath.existing)")]
         public static void DeleteAtPath(string path)
         {
             if (!Compat.VfxResourceRestMeasured)
@@ -456,8 +517,13 @@ namespace UnityEditor.VFX
                 return;
             }
             // Measured on Unity 6000.0.71f1 (tests/projects/vfxresourcerest resource.deleteAtPath.existing):
-            // DeleteAtPath does not delete the .vfx file on disk and returns without throwing for both
-            // existing and missing paths; Unbound keeps no separate unwritten-resource path registry.
+            // DeleteAtPath leaves the .vfx file on disk and keeps existing managed references alive,
+            // while evicting the cached loaded resource so a subsequent GetResourceAtPath reloads fresh
+            // from disk with unsaved edits discarded.
+            if (string.IsNullOrEmpty(path) || !VisualEffectImports.IsGraphPath(path)) return;
+            var guid = AssetDatabase.AssetPathToGUID(path);
+            if (!string.IsNullOrEmpty(guid))
+                AssetDatabaseRuntime.Invalidate(guid);
         }
 
         [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]

@@ -6,9 +6,12 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/VFX/VFXExpressionHelpers.cs",
     "managed/UnityEngine/Editor/VFX/VisualEffectResource.cs",
+    "managed/UnityEngine/Graphics/Renderer.cs",
     "managed/UnityEngine/VFX/VisualEffect.cs",
     "managed/UnityEngine/VFX/VisualEffectAsset.cs",
+    "managed/UnityEngine/VFX/VisualEffectValues.cs",
     "managed/UnityEngine/VFX/VFXManager.cs",
-    "tests/projects/vfxresourcerest/"
+    "tests/projects/vfxresourcerest/",
+    "tests/projects/vfxwrites/"
   ]
 }

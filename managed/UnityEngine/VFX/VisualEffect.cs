@@ -820,16 +820,23 @@ namespace UnityEngine.VFX
         public AnimationCurve GetAnimationCurve(int nameID)
         {
             int index = Find(nameID, VFXValueType.Curve);
-            var curve = new AnimationCurve();
-            if (index >= 0 && m_Values.GetObject(Expression(index)) is AnimationCurve found) curve.CopyFrom(found);
-            return curve;
+            var found = index < 0 ? null : m_Values.GetObject(Expression(index)) as AnimationCurve;
+            return Copy(found) ?? new AnimationCurve();
         }
 
-        static Gradient Copy(Gradient g)
+        internal static Gradient Copy(Gradient g)
         {
             if (g == null) return null;
             var copy = new Gradient { mode = g.mode, colorSpace = g.colorSpace };
             copy.SetKeys(g.colorKeys, g.alphaKeys);
+            return copy;
+        }
+
+        internal static AnimationCurve Copy(AnimationCurve c)
+        {
+            if (c == null) return null;
+            var copy = new AnimationCurve();
+            copy.CopyFrom(c);
             return copy;
         }
 

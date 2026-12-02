@@ -240,18 +240,32 @@ namespace Unbound.Runtime
         /// <summary>The layout of the events' attributes: the first CPU buffer, by attribute name id.</summary>
         internal int[] EventAttributeIds = Array.Empty<int>();
 
-        /// <summary>Replaces the compiled graph's constant value sheet in place (for <see cref="VisualEffectResource.SetValueSheet"/>).</summary>
-        internal void UpdateValues(VFXExpressionValueContainerDesc[] values)
+        /// <summary>Merges incoming constant values into the compiled graph's value sheet by
+        /// expression index, preserving omitted constants for both live and newly bound effects
+        /// (measured: tests/projects/vfxresourcerest setValueSheet.partial).</summary>
+        internal void UpdateValues(VFXExpressionValueContainerDesc[] incoming)
         {
-            Values = values ?? Array.Empty<VFXExpressionValueContainerDesc>();
-            Array.Fill(ConstantOf, -1);
-            for (int i = 0; i < Values.Length; i++)
+            if (incoming == null || incoming.Length == 0) return;
+            var merged = new List<VFXExpressionValueContainerDesc>(Values.Length);
+            for (int i = 0; i < Values.Length; i++) merged.Add(Values[i]);
+            for (int i = 0; i < incoming.Length; i++)
             {
-                var entry = Values[i];
+                var entry = incoming[i];
                 if (entry == null) continue;
                 uint idx = entry.expressionIndex;
-                if (idx < (uint)ConstantOf.Length) ConstantOf[idx] = i;
+                if (idx >= (uint)ConstantOf.Length) continue;
+                int existing = ConstantOf[idx];
+                if (existing >= 0 && existing < merged.Count)
+                {
+                    merged[existing] = entry;
+                }
+                else
+                {
+                    ConstantOf[idx] = merged.Count;
+                    merged.Add(entry);
+                }
             }
+            Values = merged.ToArray();
         }
 
         /// <summary>Resolves the names lookups go by and lays out the expression values; called
