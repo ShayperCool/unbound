@@ -863,6 +863,11 @@ namespace UnityEditor
             Vector3 direction = rotation * Vector3.forward;
             float thickness = lineThickness;
             float coneSize = size * 0.2f;
+            if (Compat.EditorHandlesManipulatorsMeasured && IsHovering(controlID, Event.current))
+            {
+                thickness += s_HoverExtraThickness;
+                coneSize *= s_HoverExtraScale;
+            }
             var cam = Camera.current;
             Vector3 viewDir = cam.transform.forward;
             bool facingAway = Vector3.Dot(viewDir, direction) < 0f;

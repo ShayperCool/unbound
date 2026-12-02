@@ -824,7 +824,9 @@ namespace UnityEngine.Tests
                 // 7. Ray-drag (actionKey + shift) logs Stubs.Ignored loudly for FreeMove, Disc, FreeRotate
                 var rayMods = (Application.platform == RuntimePlatform.OSXEditor ? EventModifiers.Command : EventModifiers.Control) | EventModifiers.Shift;
                 Debug.unityLogger.logHandler = capture;
-                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do.RayDrag");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do.VertexDragging");
+                Unbound.Runtime.Stubs.Forget("UnityEditor.VertexSnapping.HandleMouseMove");
                 Unbound.Runtime.Stubs.Forget("UnityEditorInternal.Disc.Do");
                 Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeRotate.Do");
                 GUIUtility.hotControl = 32010;
@@ -840,36 +842,48 @@ namespace UnityEngine.Tests
                 FreeRotate.Do(32012, Quaternion.identity, Vector3.zero, 1f);
                 EndStep();
                 GUIUtility.hotControl = 0;
-                Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do"));
+                Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do.RayDrag"));
                 Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.Disc.Do"));
                 Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeRotate.Do"));
 
-                // 8. FreeMove.Do with Tools.vertexDragging and null ignoreRaySnapObjects logs Stubs.Ignored loudly
+                // 8. FreeMove.Do with Tools.vertexDragging logs distinct Stubs.Ignored notices on MouseMove and MouseDrag
                 capture.Lines.Clear();
-                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
                 bool prevVertexDrag = Tools.vertexDragging;
                 var prevIgnore = HandleUtility.ignoreRaySnapObjects;
                 try
                 {
                     Tools.vertexDragging = true;
                     HandleUtility.ignoreRaySnapObjects = null;
+                    GUIUtility.hotControl = 0;
+                    BeginStep(MakeMouse(EventType.MouseMove, cMouse), persp);
+                    FreeMove.Do(32013, Vector3.zero, 1f, Vector3.zero, Handles.CircleHandleCap);
+                    EndStep();
+                    Assert.Contains(capture.Lines, l => l.Contains("UnityEditor.VertexSnapping.HandleMouseMove"));
+
                     GUIUtility.hotControl = 32013;
                     BeginStep(MakeMouse(EventType.MouseDrag, cMouse, new Vector2(5f, 5f)), persp);
                     FreeMove.Do(32013, Vector3.zero, 1f, Vector3.zero, Handles.CircleHandleCap);
                     EndStep();
                     GUIUtility.hotControl = 0;
-                    Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do") && l.Contains("SetupIgnoreRaySnapObjects"));
+                    Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do.VertexDragging") && l.Contains("SetupIgnoreRaySnapObjects"));
                 }
                 finally
                 {
                     Tools.vertexDragging = prevVertexDrag;
                     HandleUtility.ignoreRaySnapObjects = prevIgnore;
                 }
+
+                // 9. Button with null capFunction throws NullReferenceException on Layout inside OnGUI (matching Unity)
+                BeginStep(MakeMouse(EventType.Layout, cMouse), persp);
+                Assert.Throws<NullReferenceException>(() => Handles.Button(32014, Vector3.zero, Quaternion.identity, 1f, 1f, null));
+                EndStep();
             }
             finally
             {
                 Debug.unityLogger.logHandler = prevHandler;
-                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do.RayDrag");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do.VertexDragging");
+                Unbound.Runtime.Stubs.Forget("UnityEditor.VertexSnapping.HandleMouseMove");
                 Unbound.Runtime.Stubs.Forget("UnityEditorInternal.Disc.Do");
                 Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeRotate.Do");
                 GridSettings.size = prevGridSize;
