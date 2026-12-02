@@ -235,7 +235,7 @@ namespace UnityEngine
         internal static void SendReapplyDrivenProperties(RectTransform driven) => reapplyDrivenProperties?.Invoke(driven);
 
         /// <summary>The rect may have changed: move dependents and tell the scripts whose rect did.</summary>
-        void DimensionsChanged(bool layoutChanged = true)
+        internal void DimensionsChanged(bool layoutChanged = true)
         {
             MarkChanged(layoutChanged, deferDirty: false);
         }

@@ -2924,5 +2924,55 @@ namespace UnityEngine.Tests
             Assert.Same(instPartBody, instHinge.connectedBody);
             Assert.InRange(instHinge.referenceAngle, 89.9f, 90.1f);
         }
+
+        sealed class DimensionChangeSpy : MonoBehaviour
+        {
+            public int Count;
+            public BoxCollider SideEffectTarget;
+            void OnRectTransformDimensionsChange()
+            {
+                Count++;
+                if (SideEffectTarget != null)
+                    SideEffectTarget.size = new Vector3(Count + 1f, 2f, 3f);
+            }
+        }
+
+        [Fact]
+        public void DriveRootRectFiresPerPropertyDimensionChangesWithoutDirtyingRectTransform()
+        {
+            var sideGo = new GameObject("SideEffect");
+            m_Made.Add(sideGo);
+            var sideCol = sideGo.AddComponent<BoxCollider>();
+
+            var canvasGo = new GameObject("RootCanvasDims");
+            m_Made.Add(canvasGo);
+            var canvasRt = canvasGo.AddComponent<RectTransform>();
+            var canvas = canvasGo.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvasRt.pivot = new Vector2(0.25f, 0.25f);
+            canvasRt.sizeDelta = new Vector2(10f, 10f);
+            _ = canvasRt.rect;
+
+            var spy = canvasGo.AddComponent<DimensionChangeSpy>();
+            spy.SideEffectTarget = sideCol;
+            EditorUtility.ClearDirty(canvasRt);
+            EditorUtility.ClearDirty(sideCol);
+            Transform.FlushAllPendingDirty();
+            EditorUtility.ClearDirty(canvasRt);
+            spy.Count = 0;
+
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            Assert.Equal(2, spy.Count);
+            Assert.False(EditorUtility.IsDirty(canvasRt));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(canvasRt));
+            Assert.True(EditorUtility.IsDirty(sideCol));
+
+            // Idle re-drive with unchanged driven values fires no extra dimension callbacks.
+            spy.Count = 0;
+            CanvasSystem.MarkLayoutDirty(canvas);
+            Assert.Equal(0, spy.Count);
+            Assert.False(EditorUtility.IsDirty(canvasRt));
+        }
     }
 }
