@@ -1323,6 +1323,7 @@ namespace Unbound.Runtime
             (int)UnityEngine.TextureFormat.R8 => UnityEngine.TextureFormat.R8,
             (int)UnityEngine.TextureFormat.RG16 => UnityEngine.TextureFormat.RG16,
             (int)UnityEngine.TextureFormat.RGBA32 => UnityEngine.TextureFormat.RGBA32,
+            (int)UnityEngine.TextureFormat.ARGB32 when Compat.IhvArgb32StorageMeasured => UnityEngine.TextureFormat.ARGB32,
             (int)UnityEngine.TextureFormat.RGB24 => UnityEngine.TextureFormat.RGB24,
             _ => info.Format switch
             {
