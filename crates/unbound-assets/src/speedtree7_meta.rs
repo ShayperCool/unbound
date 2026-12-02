@@ -105,8 +105,9 @@ fn best_wind_quality(opts: &[u8]) -> u32 {
 pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
     let srt = extract_srt(bytes)?;
     // Header flags at +16..+20: [big_endian, coord_sys, texcoord_flip, reserved].
-    // Measured Unity trees are little-endian (0) and coordinate system 3 (Y-up left-handed).
-    if srt[16] != 0 || srt[17] != 3 {
+    // Measured Unity trees are little-endian (0), coordinate system 3 (Y-up left-handed), and
+    // unflipped texcoords (0).
+    if srt[16] != 0 || srt[17] != 3 || srt[18] != 0 {
         return None;
     }
     let best_wind_quality =
@@ -313,6 +314,15 @@ pub(crate) mod tests {
         let chk = checksum(&wrong_cs[srt_start..end]);
         wrong_cs[end..].copy_from_slice(&chk.to_le_bytes());
         assert_eq!(shape(&wrong_cs), None);
+
+        // Unsupported texcoord_flip flag (nonzero).
+        let mut flipped_uv = tree(3, true, &[OPT_GLOBAL_WIND]);
+        let srt_start = flipped_uv.windows(16).position(|w| w == SIGNATURE).unwrap();
+        flipped_uv[srt_start + 18] = 1;
+        let end = flipped_uv.len() - 2;
+        let chk = checksum(&flipped_uv[srt_start..end]);
+        flipped_uv[end..].copy_from_slice(&chk.to_le_bytes());
+        assert_eq!(shape(&flipped_uv), None);
     }
 
     #[test]

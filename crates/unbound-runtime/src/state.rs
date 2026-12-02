@@ -2655,7 +2655,7 @@ fn native_importer(path: &str) -> Option<&'static str> {
 /// The extensions the Unity 6000.0 Manual lists as natively supported ("Supported asset type
 /// reference", https://docs.unity3d.com/6000.0/Documentation/Manual/assets-supported-types.html)
 /// beyond the ones Unbound's importer lists know: video, IHV image formats, the DCC model formats,
-/// SketchUp, SpeedTree 7 (`.spm`), more native formats, text, shader, localization and plug-in
+/// SketchUp, more native formats, text, shader, localization and plug-in
 /// files. Left out: the Manual's `.svg` under the TextureImporter (in 6000.0 the Vector Graphics
 /// package's ScriptedImporter declares and imports it, tests/projects/svgsprites), its `.sbsar`
 /// SubstanceImporter (the 6000.0.71f1 installation's assemblies have no such class; Adobe's
@@ -2663,7 +2663,7 @@ fn native_importer(path: &str) -> Option<&'static str> {
 /// extensions (`.st9`: SpeedTree9Importer takes part in the extension check as a ScriptedImporter).
 #[rustfmt::skip]
 const DOCUMENTED_NATIVE_EXTENSIONS: &[&str] = &[
-    "c4d", "jas", "lxo", "ma", "mb", "max", "skp", "spm", "asf", "avi", "dv", "m4v", "mov", "mp4",
+    "c4d", "jas", "lxo", "ma", "mb", "max", "skp", "asf", "avi", "dv", "m4v", "mov", "mp4",
     "mpg", "mpeg", "ogv", "vp8", "webm", "wmv", "pvr", "blendtree",
     "buildreport", "colors", "curves", "curvesnormalized", "gradients", "ht", "mesh",
     "particlecurves", "particlecurvessigned", "particledoublecurves", "particledoublecurvessigned",

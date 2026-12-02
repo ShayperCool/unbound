@@ -21,6 +21,7 @@ namespace UnityEngine.Tests
             int[] windOptions = null,
             bool bigEndian = false,
             byte coordSys = 3,
+            byte texCoordFlip = 0,
             byte vertexFormat = 0,
             bool indices32Bit = false)
         {
@@ -37,6 +38,7 @@ namespace UnityEngine.Tests
             Array.Copy(SpeedTree7File.Signature, header, SpeedTree7File.Signature.Length);
             header[16] = (byte)(bigEndian ? 1 : 0);
             header[17] = coordSys;
+            header[18] = texCoordFlip;
             // Bounds min/max at +20..+44.
             WriteFloat(header, 20, -1f);
             WriteFloat(header, 24, 0f);
@@ -278,6 +280,7 @@ namespace UnityEngine.Tests
             Assert.Throws<FormatException>(() => SpeedTree7File.Read(Encoding.ASCII.GetBytes("not gzip at all")));
             Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(bigEndian: true)));
             Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(coordSys: 1)));
+            Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(texCoordFlip: 1)));
             Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(vertexFormat: 1)));
         }
 
@@ -385,6 +388,148 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(root);
                 Object.DestroyImmediate(mesh);
                 Object.DestroyImmediate(bb);
+            }
+        }
+
+        static void AssertBits(uint expectedHex, float actual) =>
+            Assert.Equal(expectedHex, BitConverter.SingleToUInt32Bits(actual));
+
+        /// <summary>SpeedTree 7 wind configs match Unity 6000.0.71f1's serialized m_Config8
+        /// bit-for-bit across Broadleaf (feet and inches) and EuropeanBeech.</summary>
+        [SpeedTreeSamplesFact]
+        public void BroadleafAndBeechWindAssetsMatchUnityEditorValues()
+        {
+            var broadleaf = SpeedTree7File.Read(SpeedTreeSamples.Read("v7/Broadleaf_Desktop_OptionsOn.spm"));
+            var blFeet = SpeedTreeWindConfig8.From(broadleaf.WindConfig, 0.3048f);
+            AssertBits(0x41600000u, blFeet.StrengthResponse);
+            AssertBits(0x41600000u, blFeet.DirectionResponse);
+            AssertBits(0x3fc00000u, blFeet.AnchorDistanceScale);
+            AssertBits(0x3f0b175au, blFeet.Oscillation[0][9]);
+            AssertBits(0x3fd04ef9u, blFeet.Oscillation[3][9]);
+            AssertBits(0x41adfab7u, blFeet.GlobalHeight);
+            AssertBits(0x3f800000u, blFeet.GlobalHeightExponent);
+            AssertBits(0x3f1a7f3du, blFeet.GlobalDistance[9]);
+            AssertBits(0x40411f0cu, blFeet.BranchLevels[0].Distance[9]);
+            AssertBits(0x3f67bedcu, blFeet.BranchLevels[1].Distance[9]);
+            AssertBits(0x3f1a7f3du, blFeet.LeafGroups[0].RippleDistance[9]);
+            AssertBits(0x3d4cccceu, blFeet.LeafGroups[0].TwitchSharpness);
+            AssertBits(0x00000000u, blFeet.LeafGroups[0].RollMaxScale);
+            AssertBits(0x41f00000u, blFeet.FrondRippleTile);
+            AssertBits(0x3a83126fu, blFeet.RollingNoiseSize);
+            AssertBits(0x41100000u, blFeet.RollingNoiseTwist);
+            AssertBits(0x38003266u, blFeet.RollingBranchFieldMin);
+            AssertBits(0x3fd1f948u, blFeet.RollingBranchLightingAdjust);
+            AssertBits(0xbf000000u, blFeet.RollingBranchVerticalOffset);
+            AssertBits(0x3e800000u, blFeet.GustStrengthMin);
+            AssertBits(0x3f0ccccdu, blFeet.GustStrengthMax);
+            AssertBits(0xbf8e793cu, blFeet.BranchWindAnchor.x);
+            AssertBits(0x3f01f562u, blFeet.BranchWindAnchor.y);
+            AssertBits(0x4127cb6bu, blFeet.BranchWindAnchor.z);
+            AssertBits(0x40c801a0u, blFeet.MaxBranchLevel1Length);
+
+            var blInches = SpeedTreeWindConfig8.From(broadleaf.WindConfig, 0.0254f);
+            AssertBits(0x3fe7f8f4u, blInches.GlobalHeight);
+            AssertBits(0x3d4dfefcu, blInches.GlobalDistance[9]);
+            AssertBits(0x3e80bf5du, blInches.BranchLevels[0].Distance[9]);
+            AssertBits(0x419d7af6u, blInches.RollingBranchLightingAdjust);
+            AssertBits(0xbdbdf6fbu, blInches.BranchWindAnchor.x);
+            AssertBits(0x3d2d472eu, blInches.BranchWindAnchor.y);
+            AssertBits(0x3f5fb9e3u, blInches.BranchWindAnchor.z);
+            AssertBits(0x3f05566au, blInches.MaxBranchLevel1Length);
+
+            var beech = SpeedTree7File.Read(SpeedTreeSamples.Read("v7/EU_Beech/EuropeanBeech_Desktop.spm"));
+            var beFeet = SpeedTreeWindConfig8.From(beech.WindConfig, 0.3048f);
+            AssertBits(0x3f0e147bu, beFeet.Oscillation[0][9]);
+            AssertBits(0x4013d70au, beFeet.Oscillation[3][9]);
+            AssertBits(0x419b63d5u, beFeet.GlobalHeight);
+            AssertBits(0x3fc00000u, beFeet.GlobalHeightExponent);
+            AssertBits(0x3f1055d9u, beFeet.GlobalDistance[9]);
+            AssertBits(0x3f9a7f3du, beFeet.BranchLevels[0].Distance[9]);
+            AssertBits(0x3e7731fbu, beFeet.LeafGroups[0].RippleDistance[9]);
+            AssertBits(0x3ca3d70bu, beFeet.LeafGroups[0].TwitchSharpness);
+            AssertBits(0x3fd1f948u, beFeet.RollingBranchLightingAdjust);
+            AssertBits(0xbd15dc39u, beFeet.BranchWindAnchor.x);
+            AssertBits(0xbe0d9314u, beFeet.BranchWindAnchor.y);
+            AssertBits(0x4108c455u, beFeet.BranchWindAnchor.z);
+            AssertBits(0x40e706d6u, beFeet.MaxBranchLevel1Length);
+        }
+
+        [Fact]
+        public void BillboardRendererWithEmptySharedMaterialsDrawsBillboardMaterial()
+        {
+            var go = new GameObject("EmptyMatBillboard");
+            var asset = new BillboardAsset { name = "BB", width = 4f, height = 6f, bottom = 0f };
+            asset.SetImageTexCoords(new[] { new Vector4(0f, 0f, 1f, 1f) });
+            asset.SetVertices(new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0.5f, 1f) });
+            asset.SetIndices(new ushort[] { 0, 1, 2 });
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Test/BillboardDraw\" { SubShader { Pass { } } }");
+            var mat = new Material(shader) { name = "BBMat" };
+            asset.material = mat;
+            try
+            {
+                var br = go.AddComponent<BillboardRenderer>();
+                br.sharedMaterials = Array.Empty<Material>();
+                br.billboard = asset;
+                Assert.Empty(br.sharedMaterials);
+                Assert.Same(mat, br.sharedMaterial);
+
+                var draws = new System.Collections.Generic.List<FrameBuilder.DrawItem>();
+                br.CollectDraws(new FrameBuilder.CameraContext { Forward = Vector3.forward }, draws);
+                Assert.Single(draws);
+                Assert.Same(mat, draws[0].Material);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(asset);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            internal readonly System.Collections.Generic.List<string> Messages = new System.Collections.Generic.List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Messages.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+            public void LogException(Exception exception, Object context) => Messages.Add(exception.ToString());
+        }
+
+        [Fact]
+        public void LodGroupRecalculateBoundsKeepsStubsIgnoredForRotatedOrScaledBillboard()
+        {
+            const string Notice = "LODGroup.RecalculateBounds of renderers other than mesh renderers";
+            var prev = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            var asset = new BillboardAsset { name = "BB", width = 10f, height = 10f, bottom = 0f };
+            var root = new GameObject("Root");
+            var child = new GameObject("BBChild");
+            try
+            {
+                Debug.unityLogger.logHandler = capture;
+                Stubs.Forget(Notice);
+                var lg = root.AddComponent<LODGroup>();
+                child.transform.SetParent(root.transform, false);
+                var br = child.AddComponent<BillboardRenderer>();
+                br.billboard = asset;
+                lg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { br }) });
+
+                // Identity transform: measured, no Stubs.Ignored notice.
+                lg.RecalculateBounds();
+                Assert.DoesNotContain(capture.Messages, m => m.Contains(Notice));
+                Assert.Equal(10f, lg.size);
+
+                // Rotated LODGroup: unmeasured, emits Stubs.Ignored notice loudly.
+                root.transform.eulerAngles = new Vector3(0f, 45f, 0f);
+                lg.RecalculateBounds();
+                Assert.Contains(capture.Messages, m => m.Contains(Notice));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+                Stubs.Forget(Notice);
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(asset);
             }
         }
     }

@@ -263,12 +263,18 @@ namespace UnityEngine
                 foreach (var r in lod.renderers ?? Array.Empty<Renderer>())
                 {
                     if (!r) continue;
-                    // A mesh renderer's local bounds through its bounds' matrix (measured); another
-                    // kind's world bounds, whose local bounds may be in another space (a skinned
-                    // renderer's root bone, a billboard's scale): not measured.
+                    // A mesh renderer's local bounds through its bounds' matrix (measured), and an
+                    // unrotated unit-scale billboard renderer (measured: tests/projects/speedtree7);
+                    // another kind's world bounds (a skinned renderer's root bone, or a rotated /
+                    // scaled billboard renderer): not measured.
                     Bounds local;
                     Matrix4x4 toGroup;
-                    if (r.GetType() == typeof(MeshRenderer) || r.GetType() == typeof(BillboardRenderer))
+                    bool isIdentityBillboard = r.GetType() == typeof(BillboardRenderer)
+                        && transform.rotation == Quaternion.identity
+                        && transform.lossyScale == Vector3.one
+                        && r.transform.rotation == Quaternion.identity
+                        && r.transform.lossyScale == Vector3.one;
+                    if (r.GetType() == typeof(MeshRenderer) || isIdentityBillboard)
                     {
                         local = r.localBounds;
                         toGroup = toLocal * r.BoundsMatrix;

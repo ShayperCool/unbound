@@ -8,6 +8,7 @@
     "crates/unbound-assets/src/new_meta.rs",
     "crates/unbound-assets/src/speedtree7_meta.rs",
     "crates/unbound-assets/src/speedtree8_meta.rs",
+    "crates/unbound-assets/src/texture.rs",
     "crates/unbound-runtime/src/imported_prefabs.rs",
     "crates/unbound-runtime/src/state.rs",
     "managed/UnityEngine/Editor/ImportedPrefabDocuments.cs",
