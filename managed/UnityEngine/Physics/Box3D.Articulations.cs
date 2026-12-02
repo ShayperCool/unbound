@@ -34,6 +34,7 @@ namespace Unbound.Box3D
         internal const uint ArticulationCacheAcceleration = 1u << 1;
         internal const uint ArticulationCachePosition = 1u << 2;
         internal const uint ArticulationCacheForce = 1u << 3;
+        internal const uint ArticulationCacheDriveForce = 1u << 7;
 
         [LibraryImport(Library)]
         internal static partial ulong ua3_articulation_create(uint world, ArticulationLinkDef* definitions,
@@ -85,6 +86,12 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_set_joint_dofs(ulong handle, uint cacheFlag, float* values, int count);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_tree_cache(ulong handle, uint cacheFlag, float* outValues, int capacity);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_set_tree_cache(ulong handle, uint cacheFlag, float* values, int count, out int expectedSize);
 
         [LibraryImport(Library)]
         internal static partial Vector3 ua3_articulation_get_linear_velocity(ulong handle);

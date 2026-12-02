@@ -47,7 +47,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 22
+#define UA3_VERSION 23
 
 struct ua3_scene_def
 {
@@ -1591,6 +1591,7 @@ static PxReal* articulation_cache_channel( PxArticulationCache& cache, uint32_t 
 		case PxArticulationCache::eACCELERATION: return cache.jointAcceleration;
 		case PxArticulationCache::ePOSITION: return cache.jointPosition;
 		case PxArticulationCache::eFORCE: return cache.jointForce;
+		case PxArticulationCache::eDRIVEFORCE: return cache.jointDriveForce;
 		default: return nullptr;
 	}
 }
@@ -1953,6 +1954,61 @@ UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFla
 		for ( uint32_t i = 0; i < linkCount; ++i ) channel[offset + i] = values[i];
 		tree.applyCache( *cache, flags, true );
 	}
+}
+
+UA3_API int32_t ua3_articulation_get_tree_cache( uint64_t handle, uint32_t cacheFlag, float* outValues, int32_t capacity )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return -1;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return -1;
+	const bool fixedBase = tree.getArticulationFlags().isSet( PxArticulationFlag::eFIX_BASE );
+	const uint32_t rootDofs = fixedBase ? 0u : 6u;
+	const uint32_t jointDofs = tree.getDofs();
+	const uint32_t total = rootDofs + jointDofs;
+	if ( outValues != nullptr && capacity >= static_cast<int32_t>( total ) )
+	{
+		for ( uint32_t i = 0; i < rootDofs; ++i ) outValues[i] = 0.0f;
+		if ( jointDofs > 0 )
+		{
+			PxArticulationCache* cache = articulation_cache( tree );
+			if ( cache == nullptr ) return -1;
+			tree.copyInternalStateToCache( *cache, PxArticulationCacheFlags( static_cast<PxU8>( cacheFlag ) ) );
+			PxReal* channel = articulation_cache_channel( *cache, cacheFlag );
+			if ( channel != nullptr )
+				for ( uint32_t i = 0; i < jointDofs; ++i ) outValues[rootDofs + i] = channel[i];
+			else
+				for ( uint32_t i = 0; i < jointDofs; ++i ) outValues[rootDofs + i] = 0.0f;
+		}
+	}
+	return static_cast<int32_t>( total );
+}
+
+UA3_API int32_t ua3_articulation_set_tree_cache( uint64_t handle, uint32_t cacheFlag, const float* values, int32_t count, int32_t* outExpectedSize )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return -1;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return -1;
+	const bool fixedBase = tree.getArticulationFlags().isSet( PxArticulationFlag::eFIX_BASE );
+	const uint32_t rootDofs = fixedBase ? 0u : 6u;
+	const uint32_t jointDofs = tree.getDofs();
+	const int32_t total = static_cast<int32_t>( rootDofs + jointDofs );
+	if ( outExpectedSize != nullptr ) *outExpectedSize = total;
+	if ( count != total || ( count > 0 && values == nullptr ) ) return 0;
+	if ( jointDofs > 0 )
+	{
+		PxArticulationCache* cache = articulation_cache( tree );
+		if ( cache == nullptr ) return -1;
+		const PxArticulationCacheFlags flags( static_cast<PxU8>( cacheFlag ) );
+		PxReal* channel = articulation_cache_channel( *cache, cacheFlag );
+		if ( channel != nullptr )
+		{
+			for ( uint32_t i = 0; i < jointDofs; ++i ) channel[i] = values[rootDofs + i];
+			tree.applyCache( *cache, flags, true );
+		}
+	}
+	return 1;
 }
 
 UA3_API ua3_vec3 ua3_articulation_get_linear_velocity( uint64_t handle )

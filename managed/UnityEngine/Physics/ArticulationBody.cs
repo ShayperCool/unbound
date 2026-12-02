@@ -178,7 +178,9 @@ namespace UnityEngine
             int count = 0;
             for (uint motions = ActiveAxes(); motions != 0; motions >>= 2)
                 if ((motions & 3) != 0) count++;
-            return count;
+            // PhysX reduced-coordinate spherical joints with 2 unlocked axes occupy 3 DOFs in the cache
+            // (with the remaining axis constrained by an internal lock), matching Unity 6000.0.71f1.
+            return m_Settings.JointType == (int)ArticulationJointType.SphericalJoint && count == 2 ? 3 : count;
         }
 
         public int GetDofStartIndices(List<int> dofStartIndices)
