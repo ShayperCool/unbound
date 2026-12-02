@@ -156,6 +156,8 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
     void RecordOutsideGui()
     {
         // 1. Internal Handles color / hover / mesh constants & properties
+        var constrainPropColorObj = GetStaticField(typeof(Handles), "constrainProportionsScaleHandleColor");
+        var constrainPropColor = (Color)constrainPropColorObj.GetType().GetProperty("Color", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).GetValue(constrainPropColorObj);
         Put("helpers/fields",
             C((Color)GetStaticField(typeof(Handles), "staticColor")),
             (float)GetStaticField(typeof(Handles), "staticBlend"),
@@ -166,7 +168,8 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
             C((Color)GetStaticField(typeof(Handles), "s_HoverIntensity")),
             (float)GetStaticField(typeof(Handles), "s_HoverExtraThickness"),
             (float)GetStaticField(typeof(Handles), "s_HoverExtraScale"),
-            C((Color)GetStaticField(typeof(Handles), "s_DisabledHandleColor")));
+            C((Color)GetStaticField(typeof(Handles), "s_DisabledHandleColor")),
+            C(constrainPropColor));
 
         Put("helpers/axisColors",
             C((Color)InvokeStatic(typeof(Handles), "GetColorByAxis", new[] { typeof(int) }, 0)),
@@ -219,7 +222,9 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
             (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, Vector3.right),
             (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.5f, 0.8660254f)),
             (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.3f, 0.9539392f)),
-            (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.1f, 0.9949874f)));
+            (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.1f, 0.9949874f)),
+            (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.3f, -0.9539392f)),
+            (float)InvokeStatic(typeof(Handles), "GetCameraViewLerpForWorldAxis", new[] { typeof(Vector3), typeof(Vector3) }, Vector3.forward, new Vector3(0f, 0.1f, -0.9949874f)));
 
         // HandleUtility.CalcParamOnConstraint & CalcPositionOnConstraint (perspective + ortho + null cam)
         var calcParam = typeof(HandleUtility).GetMethod("CalcParamOnConstraint", StaticAny);
@@ -313,15 +318,18 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
             EditorSnapSettings.gridSnapEnabled = false;
             GUIUtility.hotControl = 0;
 
-            // A. Camera view helpers inside GUI with camera
+            // A. Camera view helpers inside GUI with camera (identity and non-identity matrix)
+            var rotMat = Matrix4x4.TRS(new Vector3(5f, 0f, 0f), Quaternion.Euler(0f, 90f, 0f), Vector3.one);
             BeginStep(MouseEvt(EventType.Layout, new Vector2(160, 90)), m_Persp);
             var perspViewFrom = (Vector3)InvokeStatic(typeof(Handles), "GetCameraViewFrom", new[] { typeof(Vector3), typeof(Matrix4x4) }, Vector3.zero, Matrix4x4.identity);
             var perspViewOff = (Vector3)InvokeStatic(typeof(Handles), "GetCameraViewFrom", new[] { typeof(Vector3), typeof(Matrix4x4) }, new Vector3(2f, 1f, 0f), Matrix4x4.identity);
+            var perspViewRot = (Vector3)InvokeStatic(typeof(Handles), "GetCameraViewFrom", new[] { typeof(Vector3), typeof(Matrix4x4) }, Vector3.zero, rotMat);
             EndStep();
             BeginStep(MouseEvt(EventType.Layout, new Vector2(160, 90)), m_Ortho);
             var orthoViewFrom = (Vector3)InvokeStatic(typeof(Handles), "GetCameraViewFrom", new[] { typeof(Vector3), typeof(Matrix4x4) }, new Vector3(2f, 1f, 0f), Matrix4x4.identity);
+            var orthoViewRot = (Vector3)InvokeStatic(typeof(Handles), "GetCameraViewFrom", new[] { typeof(Vector3), typeof(Matrix4x4) }, Vector3.zero, rotMat);
             EndStep();
-            Put("gui/cameraView", V(perspViewFrom), V(perspViewOff), V(orthoViewFrom));
+            Put("gui/cameraView", V(perspViewFrom), V(perspViewOff), V(orthoViewFrom), V(perspViewRot), V(orthoViewRot));
 
             // B. IsHovering, SetupHandleColor, GetFadedAxisColor
             BeginStep(MouseEvt(EventType.Repaint, new Vector2(160, 90)), m_Persp);
@@ -356,16 +364,40 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
 
             var fadedNormal = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 0.5f, 501);
             var fadedZero = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 0f, 501);
+            var fadedNearest = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 0.5f, 500);
+            var fadedClamped = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 1.5f, 501);
             GUIUtility.hotControl = 500;
-            var fadedHot = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 0f, 500);
+            var fadedHot = (Color)InvokeStatic(typeof(Handles), "GetFadedAxisColor", new[] { typeof(Color), typeof(float), typeof(int) }, Color.red, 0.5f, 500);
             GUIUtility.hotControl = 0;
+
+            // IsHovering with a live SceneView (viewportsUnderMouse false vs true, Layout event too)
+            bool hovSvFalse = false, hovSvTrueLayout = false;
+            var tmpSv = ScriptableObject.CreateInstance<SceneView>();
+            try
+            {
+                var motionProp = typeof(SceneView).GetProperty("sceneViewMotion", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                var motion = motionProp?.GetValue(tmpSv);
+                var underMouseProp = motion?.GetType().GetProperty("viewportsUnderMouse", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                var layoutEvt = MouseEvt(EventType.Layout, new Vector2(160, 90));
+                if (underMouseProp != null)
+                {
+                    underMouseProp.SetValue(motion, false);
+                    hovSvFalse = (bool)InvokeStatic(typeof(Handles), "IsHovering", new[] { typeof(int), typeof(Event) }, 500, layoutEvt);
+                    underMouseProp.SetValue(motion, true);
+                    hovSvTrueLayout = (bool)InvokeStatic(typeof(Handles), "IsHovering", new[] { typeof(int), typeof(Event) }, 500, layoutEvt);
+                    underMouseProp.SetValue(motion, false);
+                }
+            }
+            finally { DestroyImmediate(tmpSv); }
             EndStep();
             Put("gui/hoverAndColor",
                 hovNearest, hovOther, hovHot,
                 C(prevOutHover), C(afterHoverColor), thickHover,
                 C(afterHotColor), thickHot,
                 C(afterIdleColor), thickIdle,
-                C(fadedNormal), C(fadedZero), C(fadedHot));
+                C(fadedNormal), C(fadedZero), C(fadedHot),
+                C(fadedNearest), C(fadedClamped),
+                hovSvFalse, hovSvTrueLayout);
 
             // C. DistanceToRectangleInternalWorldSpace & CalcParamOnConstraint inside GUI
             BeginStep(MouseEvt(EventType.Layout, new Vector2(160, 90)), m_Persp);
@@ -374,6 +406,9 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
             Event.current.mousePosition = new Vector2(260, 90);
             var distWorldFar = (float)InvokeStatic(typeof(HandleUtility), "DistanceToRectangleInternalWorldSpace",
                 new[] { typeof(Vector3), typeof(Quaternion), typeof(Vector2) }, Vector3.zero, Quaternion.identity, new Vector2(1f, 1f));
+            Event.current.mousePosition = new Vector2(160, 10);
+            var distWorldMiss = (float)InvokeStatic(typeof(HandleUtility), "DistanceToRectangleInternalWorldSpace",
+                new[] { typeof(Vector3), typeof(Quaternion), typeof(Vector2) }, new Vector3(0f, -2f, 0f), Quaternion.Euler(90f, 0f, 0f), new Vector2(1f, 1f));
 
             var calcParamGui = typeof(HandleUtility).GetMethod("CalcParamOnConstraint", StaticAny);
             var calcPosGui = typeof(HandleUtility).GetMethod("CalcPositionOnConstraint", StaticAny);
@@ -398,10 +433,14 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
                 GuiCalcPos(m_Persp, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
                 GuiCalcParam(m_Ortho, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
                 GuiCalcPos(m_Ortho, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
+                GuiCalcParam(m_Persp, new Vector2(160f, 90f), Vector3.zero, new Vector3(0f, 0.02f, 1f).normalized),
             };
             EndStep();
-            Put("gui/distRectWorldSpace", distWorldCenter, distWorldFar);
-            Put("gui/constraint", guiConstraints);
+            BeginStep(MouseEvt(EventType.Layout, new Vector2(160, 90)), m_Ortho);
+            var orthoOffsetConstraint = GuiCalcParam(m_Ortho, new Vector2(160f, 90f), new Vector3(5f, 0f, 0f), new Vector3(0f, 1f, 1f).normalized);
+            EndStep();
+            Put("gui/distRectWorldSpace", distWorldCenter, distWorldFar, distWorldMiss);
+            Put("gui/constraint", guiConstraints, orthoOffsetConstraint);
 
             // D. Handles.Button interaction: Layout -> MouseDown -> MouseUp on target vs off target
             RecordButton();
@@ -502,7 +541,31 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         int hotUpOff = GUIUtility.hotControl;
         EndStep();
 
-        Put("button/click", rLayout, nearLayout == id, rDown, hotDown == id, usedDown, rUp, hotUp, usedUp, changedUp, rUpOff, hotUpOff, capEvents.ToArray());
+        // 3. MouseMove does not invoke capFunction, middle-click works, Alt+left-click ignored
+        int capBeforeMove = capEvents.Count;
+        BeginStep(MouseEvt(EventType.MouseMove, cPos), m_Persp);
+        internalButton.Invoke(null, new object[] { id, Vector3.zero, Quaternion.identity, 1f, 1f, cap });
+        EndStep();
+        bool moveNoCap = capEvents.Count == capBeforeMove;
+
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, cPos), m_Persp);
+        internalButton.Invoke(null, new object[] { id, Vector3.zero, Quaternion.identity, 1f, 1f, cap });
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, cPos, default, 0, EventModifiers.Alt), m_Persp);
+        internalButton.Invoke(null, new object[] { id, Vector3.zero, Quaternion.identity, 1f, 1f, cap });
+        int hotAlt = GUIUtility.hotControl;
+        EndStep();
+
+        BeginStep(MouseEvt(EventType.MouseDown, cPos, default, 2), m_Persp);
+        internalButton.Invoke(null, new object[] { id, Vector3.zero, Quaternion.identity, 1f, 1f, cap });
+        bool hotMid = GUIUtility.hotControl == id;
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseUp, cPos, default, 2), m_Persp);
+        bool rMidUp = (bool)internalButton.Invoke(null, new object[] { id, Vector3.zero, Quaternion.identity, 1f, 1f, cap });
+        EndStep();
+
+        Put("button/click", rLayout, nearLayout == id, rDown, hotDown == id, usedDown, rUp, hotUp, usedUp, changedUp, rUpOff, hotUpOff, capEvents.ToArray(), moveNoCap, hotAlt, hotMid, rMidUp);
     }
 
     void RecordSlider1D()
@@ -569,6 +632,45 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         Handles.Slider(id2, posOrthoDrag, new Vector3(0.2f, 0f, 0f), dir, 1f, Handles.ArrowHandleCap, 0f);
         EndStep();
         Put("slider1d/ortho", nearOrtho, V(posOrthoDrag));
+
+        // Depth-angled axis (tests 3D CalcPositionOnConstraint vs 2D CalcLineTranslation), Alt+Click guard, gridSnapActive
+        var angDir = new Vector3(0.5f, 0f, 0.8660254f);
+        var angCenter = HandleUtility.WorldToGUIPointWithDepth(m_Persp, origin);
+        var angStart = new Vector2(angCenter.x, angCenter.y);
+        var angDrag = angStart + new Vector2(40f, 0f);
+        const int id3 = 20103;
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, angStart), m_Persp);
+        Handles.Slider(id3, origin, angDir, 1f, Handles.CubeHandleCap, 0f);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, angStart, default, 0, EventModifiers.Alt), m_Persp);
+        Handles.Slider(id3, origin, angDir, 1f, Handles.CubeHandleCap, 0f);
+        int hotAlt1d = GUIUtility.hotControl;
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, angStart), m_Persp);
+        Handles.Slider(id3, origin, angDir, 1f, Handles.CubeHandleCap, 0f);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDrag, angDrag, angDrag - angStart), m_Persp);
+        var posAngled = Handles.Slider(id3, origin, angDir, 1f, Handles.CubeHandleCap, 0f);
+        EndStep();
+        var prevTool = Tools.current;
+        var prevPivot = Tools.pivotRotation;
+        Tools.pivotRotation = PivotRotation.Global;
+        Tools.current = Tool.Move;
+        EditorSnapSettings.gridSnapEnabled = true;
+        EditorSnapSettings.snapEnabled = true;
+        bool gridActive1d = EditorSnapSettings.gridSnapActive;
+        BeginStep(MouseEvt(EventType.MouseDrag, angDrag, angDrag - angStart), m_Persp);
+        var posAngledGrid = Handles.Slider(id3, origin, angDir, 1f, Handles.CubeHandleCap, 0f);
+        EndStep();
+        EditorSnapSettings.gridSnapEnabled = false;
+        EditorSnapSettings.snapEnabled = false;
+        Tools.current = prevTool;
+        Tools.pivotRotation = prevPivot;
+        BeginStep(MouseEvt(EventType.MouseUp, angDrag), m_Persp);
+        Handles.Slider(id3, posAngled, angDir, 1f, Handles.CubeHandleCap, 0f);
+        EndStep();
+        Put("slider1d/angledAndSnap", hotAlt1d, V(posAngled), gridActive1d, V(posAngledGrid));
     }
 
     void RecordSlider2D()
@@ -607,6 +709,59 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         EndStep();
 
         Put("slider2d/persp", V(posLayout), nearOk, V(posDown), hotDown, V(posDrag), changedDrag, V(posDragSnap), V(posUp), hotUp);
+
+        // Slider2D edge cases: plane miss on drag leaves pos & GUI.changed untouched; gridSnapEnabled; Camera.current == null (2D)
+        const int id2 = 20202;
+        var hOrigin = new Vector3(0f, -2f, 0f);
+        var hGui = HandleUtility.WorldToGUIPointWithDepth(m_Persp, hOrigin);
+        var hStart = new Vector2(hGui.x, hGui.y);
+        var hMiss = new Vector2(160f, 10f); // ray aims above horizon, misses horizontal Y=-2 plane
+        GUIUtility.hotControl = 0;
+        GUI.changed = false;
+        BeginStep(MouseEvt(EventType.Layout, hStart), m_Persp);
+        Handles.Slider2D(id2, hOrigin, Vector3.zero, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, false);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, hStart), m_Persp);
+        Handles.Slider2D(id2, hOrigin, Vector3.zero, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, false);
+        bool hotMiss = GUIUtility.hotControl == id2;
+        EndStep();
+        GUI.changed = false;
+        BeginStep(MouseEvt(EventType.MouseDrag, hMiss, hMiss - hStart), m_Persp);
+        var posMiss = Handles.Slider2D(id2, hOrigin, Vector3.zero, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, false);
+        bool changedMiss = GUI.changed;
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseUp, hMiss), m_Persp);
+        Handles.Slider2D(id2, hOrigin, Vector3.zero, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, false);
+        EndStep();
+
+        // Grid snap on XY plane
+        const int id3 = 20203;
+        var prevTool2d = Tools.current;
+        var prevPivot2d = Tools.pivotRotation;
+        Tools.pivotRotation = PivotRotation.Global;
+        Tools.current = Tool.Move;
+        EditorSnapSettings.gridSnapEnabled = true;
+        EditorSnapSettings.snapEnabled = true;
+        bool gridActive2d = EditorSnapSettings.gridSnapActive;
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, startMouse), m_Persp);
+        Handles.Slider2D(id3, origin, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, Handles.RectangleHandleCap, Vector2.zero, false);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, startMouse), m_Persp);
+        Handles.Slider2D(id3, origin, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, Handles.RectangleHandleCap, Vector2.zero, false);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse), m_Persp);
+        var posGrid2D = Handles.Slider2D(id3, origin, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, Handles.RectangleHandleCap, Vector2.zero, false);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseUp, dragMouse), m_Persp);
+        Handles.Slider2D(id3, posGrid2D, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, Handles.RectangleHandleCap, Vector2.zero, false);
+        EndStep();
+        EditorSnapSettings.gridSnapEnabled = false;
+        EditorSnapSettings.snapEnabled = false;
+        Tools.current = prevTool2d;
+        Tools.pivotRotation = prevPivot2d;
+
+        Put("slider2d/edgeCases", hotMiss, V(posMiss), changedMiss, gridActive2d, V(posGrid2D));
     }
 
     void RecordFreeMove()
@@ -634,12 +789,29 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         bool changedDrag = GUI.changed;
         EndStep();
 
+        // Repeated drag at same mousePosition (must move 1x, not 2x) + shift suppresses snap
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse), m_Persp);
+        var posDragRepeat = Handles.FreeMoveHandle(id, origin, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+        EndStep();
+
+        var snapMods = Application.platform == RuntimePlatform.OSXEditor ? EventModifiers.Command : EventModifiers.Control;
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse, 0, snapMods), m_Persp);
+        var posDragSnap = Handles.FreeMoveHandle(id, origin, 0.5f, new Vector3(0.5f, 0.5f, 0.5f), Handles.CircleHandleCap);
+        EndStep();
+
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse, 0, EventModifiers.Shift), m_Persp);
+        EditorSnapSettings.snapEnabled = true;
+        var posDragShift = Handles.FreeMoveHandle(id, origin, 0.5f, new Vector3(0.5f, 0.5f, 0.5f), Handles.CircleHandleCap);
+        EditorSnapSettings.snapEnabled = false;
+        EndStep();
+
         BeginStep(MouseEvt(EventType.MouseUp, dragMouse), m_Persp);
         var posUp = Handles.FreeMoveHandle(id, posDrag, 0.5f, Vector3.zero, Handles.CircleHandleCap);
         int hotUp = GUIUtility.hotControl;
         EndStep();
 
         Put("freemove/persp", V(posLayout), nearOk, V(posDown), hotDown, V(posDrag), changedDrag, V(posUp), hotUp);
+        Put("freemove/repeatedAndShift", V(posDragRepeat), V(posDragSnap), V(posDragShift));
     }
 
     void RecordDisc()
@@ -681,6 +853,40 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         EndStep();
 
         Put("disc/persp", Q(rotLayout), nearOk, Q(rotDown), hotDown, Q(rotDrag), changedDrag, Q(rotDragSnap), Q(rotUp), hotUp);
+
+        // Disc edge cases: 12px pick (* 0.3f <= 5), enableRayDrag=true without Shift+ActionKey, gridSnapEnabled+snapEnabled still snaps
+        const int id2 = 20402;
+        var pick12 = startMouse + new Vector2(12f, 0f);
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, pick12), m_Persp);
+        Handles.Disc(id2, Quaternion.identity, center, axis, radius, false, 0f);
+        bool near12 = HandleUtility.nearestControl == id2;
+        EndStep();
+
+        var discType = typeof(Handles).Assembly.GetType("UnityEditorInternal.Disc");
+        var discDo10 = discType.GetMethod("Do", StaticAny, null,
+            new[] { typeof(int), typeof(Quaternion), typeof(Vector3), typeof(Vector3), typeof(float), typeof(bool), typeof(float), typeof(bool), typeof(bool), typeof(Color) }, null);
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, startMouse), m_Persp);
+        discDo10.Invoke(null, new object[] { id2, Quaternion.identity, center, axis, radius, false, 15f, true, true, Handles.secondaryColor });
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, startMouse), m_Persp);
+        discDo10.Invoke(null, new object[] { id2, Quaternion.identity, center, axis, radius, false, 15f, true, true, Handles.secondaryColor });
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse), m_Persp);
+        var rotRayFlagNoMods = (Quaternion)discDo10.Invoke(null, new object[] { id2, Quaternion.identity, center, axis, radius, false, 0f, true, true, Handles.secondaryColor });
+        EndStep();
+        EditorSnapSettings.gridSnapEnabled = true;
+        EditorSnapSettings.snapEnabled = true;
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, Vector2.zero), m_Persp);
+        var rotGridSnap = (Quaternion)discDo10.Invoke(null, new object[] { id2, Quaternion.identity, center, axis, radius, false, 15f, true, true, Handles.secondaryColor });
+        EndStep();
+        EditorSnapSettings.gridSnapEnabled = false;
+        EditorSnapSettings.snapEnabled = false;
+        BeginStep(MouseEvt(EventType.MouseUp, dragMouse), m_Persp);
+        discDo10.Invoke(null, new object[] { id2, rotRayFlagNoMods, center, axis, radius, false, 0f, true, true, Handles.secondaryColor });
+        EndStep();
+        Put("disc/edgeCases", near12, Q(rotRayFlagNoMods), Q(rotGridSnap));
     }
 
     void RecordFreeRotate()
@@ -708,12 +914,28 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         bool changedDrag = GUI.changed;
         EndStep();
 
+        BeginStep(MouseEvt(EventType.MouseDrag, dragMouse, dragMouse - startMouse, 0, EventModifiers.Shift), m_Persp);
+        var rotShift = Handles.FreeRotateHandle(id, Quaternion.identity, center, 2f);
+        EndStep();
+
         BeginStep(MouseEvt(EventType.MouseUp, dragMouse), m_Persp);
         var rotUp = Handles.FreeRotateHandle(id, rotDrag, center, 2f);
         int hotUp = GUIUtility.hotControl;
         EndStep();
 
+        // Scaled matrix keeps FreeRotate Layout pick radius unscaled
+        const int id2 = 20502;
+        var edgeOutside1x = startMouse + new Vector2(45f, 0f); // radius=1f projects to ~15.6px, 3x would be ~46.8px
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, edgeOutside1x), m_Persp);
+        Handles.matrix = Matrix4x4.Scale(Vector3.one * 3f);
+        Handles.FreeRotateHandle(id2, Quaternion.identity, center, 1f);
+        bool nearScaled = HandleUtility.nearestControl == id2;
+        Handles.matrix = Matrix4x4.identity;
+        EndStep();
+
         Put("freerotate/persp", Q(rotLayout), nearOk, Q(rotDown), hotDown, Q(rotDrag), changedDrag, Q(rotUp), hotUp);
+        Put("freerotate/shiftAndMatrix", Q(rotShift), nearScaled);
     }
 
     void RecordScaleHandles()
@@ -749,7 +971,33 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
 
         Put("scaleslider/persp", sLayout, nearAxis, sDown, hotAxis, sDrag, changedAxis, sUp, hotAxisUp);
 
-        // ScaleValueHandle (SliderScale.DoCenter)
+        // ScaleSlider with size=2, snap=0.5 (tests snapping 1 + trans/size + Handles.handleLength update)
+        const int idAxis2 = 20603;
+        var pTip2 = HandleUtility.WorldToGUIPointWithDepth(m_Persp, new Vector3(2f, 0f, 0f));
+        var sStart2 = new Vector2(pTip2.x, pTip2.y);
+        var sDrag2 = sStart2 + new Vector2(25f, 0f);
+        GUIUtility.hotControl = 0;
+        EditorSnapSettings.snapEnabled = true;
+        BeginStep(MouseEvt(EventType.Layout, sStart2), m_Persp);
+        Handles.ScaleSlider(idAxis2, 1f, center, Vector3.right, Quaternion.identity, 2f, 0.5f);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDown, sStart2), m_Persp);
+        Handles.ScaleSlider(idAxis2, 1f, center, Vector3.right, Quaternion.identity, 2f, 0.5f);
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseDrag, sDrag2, sDrag2 - sStart2), m_Persp);
+        float sDragSnap2 = Handles.ScaleSlider(idAxis2, 1f, center, Vector3.right, Quaternion.identity, 2f, 0.5f);
+        EndStep();
+        BeginStep(MouseEvt(EventType.Repaint, sDrag2), m_Persp);
+        Handles.ScaleSlider(idAxis2, sDragSnap2, center, Vector3.right, Quaternion.identity, 2f, 0.5f);
+        float handleLenHot = (float)GetStaticProp(typeof(Handles), "handleLength");
+        EndStep();
+        BeginStep(MouseEvt(EventType.MouseUp, sDrag2), m_Persp);
+        Handles.ScaleSlider(idAxis2, sDragSnap2, center, Vector3.right, Quaternion.identity, 2f, 0.5f);
+        EndStep();
+        EditorSnapSettings.snapEnabled = false;
+        Put("scaleslider/snapAndHandleLength", sDragSnap2, handleLenHot);
+
+        // ScaleValueHandle (SliderScale.DoCenter) without SceneView
         var pCenter = HandleUtility.WorldToGUIPointWithDepth(m_Persp, center);
         var cStart = new Vector2(pCenter.x, pCenter.y);
         var cDrag = cStart + new Vector2(20f, 0f);
@@ -767,7 +1015,6 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         bool hotCenter = GUIUtility.hotControl == idCenter;
         EndStep();
 
-        // Also test DoCenter when hotControl is already active on MouseDrag + MouseUp (without MouseDown's EditorGUIUtility.SetWantsMouseJumping or Camera check if any)
         GUIUtility.hotControl = idCenter;
         BeginStep(MouseEvt(EventType.MouseDrag, cDrag, cDrag - cStart), m_Persp);
         var vDrag = Try(() => Handles.ScaleValueHandle(idCenter, 2f, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f));
@@ -780,6 +1027,39 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         EndStep();
 
         Put("scalevalue/persp", vLayout, nearCenter, vDown, hotCenter, vDrag, changedCenter, vUp, hotCenterUp);
+
+        // ScaleValueHandle WITH an active SceneView (tests size*0.15f pick + multiplicative drag along (cam.right+cam.up).normalized)
+        const int idCenterSv = 20604;
+        var cDragSv = cStart + new Vector2(20f, -20f);
+        var sv = ScriptableObject.CreateInstance<SceneView>();
+        try
+        {
+            sv.camera.transform.SetPositionAndRotation(new Vector3(0f, 0f, -10f), Quaternion.identity);
+            GUIUtility.hotControl = 0;
+            // Offset 12px from center: size=1 -> cap=0.15 (~2.3px half-width), so 12px misses (would hit if cap were 1.0 ~15.6px!)
+            BeginStep(MouseEvt(EventType.Layout, cStart + new Vector2(12f, 0f)), m_Persp);
+            Handles.ScaleValueHandle(idCenterSv, 2f, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+            bool near12Px = HandleUtility.nearestControl == idCenterSv;
+            EndStep();
+
+            BeginStep(MouseEvt(EventType.Layout, cStart), m_Persp);
+            Handles.ScaleValueHandle(idCenterSv, 2f, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+            bool nearSv = HandleUtility.nearestControl == idCenterSv;
+            EndStep();
+            BeginStep(MouseEvt(EventType.MouseDown, cStart), m_Persp);
+            Handles.ScaleValueHandle(idCenterSv, 2f, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+            bool hotSv = GUIUtility.hotControl == idCenterSv;
+            EndStep();
+            BeginStep(MouseEvt(EventType.MouseDrag, cDragSv, cDragSv - cStart), m_Persp);
+            float vDragSv = Handles.ScaleValueHandle(idCenterSv, 2f, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+            EndStep();
+            BeginStep(MouseEvt(EventType.MouseUp, cDragSv), m_Persp);
+            Handles.ScaleValueHandle(idCenterSv, vDragSv, center, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+            int hotSvUp = GUIUtility.hotControl;
+            EndStep();
+            Put("scalevalue/sceneView", near12Px, nearSv, hotSv, vDragSv, hotSvUp);
+        }
+        finally { DestroyImmediate(sv); }
     }
 
     void RecordRadiusHandle()
@@ -809,6 +1089,15 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         EndStep();
 
         Put("radius/layout", rLayout, idAfter - idBefore - 1, nearId != 0, rOnly, idAfterOnly - idBeforeOnly - 1);
+
+        // Camera-angle filter: looking +Z, mouse at center (160, 90) skips +Z/-Z handles -> nearestControl == 0
+        var cGui = HandleUtility.WorldToGUIPointWithDepth(m_Persp, center);
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, new Vector2(cGui.x, cGui.y)), m_Persp);
+        Handles.RadiusHandle(Quaternion.identity, center, radius, false);
+        int nearZCenter = HandleUtility.nearestControl;
+        EndStep();
+        Put("radius/angleFilter", nearZCenter);
     }
 
     void RecordCompositeHandles()
@@ -893,6 +1182,36 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         int a5 = GUIUtility.GetControlID(FocusType.Passive);
         EndStep();
         Put("composite/transformLayout", a3 - b3 - 1, a4 - b4 - 1, a5 - b5 - 1, V(tp), Q(tr), V(ts), us);
+
+        // Composite culling & partial-ref disabled handles:
+        // 1. PositionHandle without Shift at center does not pick FreeMove (idXYZ = pStart + 7)
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, cMouse), m_Persp);
+        int p0 = GUIUtility.GetControlID(FocusType.Passive);
+        Handles.PositionHandle(pos, rot);
+        bool posCenterNotXyz = HandleUtility.nearestControl != p0 + 7;
+        EndStep();
+
+        // 2. TransformHandle(ref pos, rot, ref scale) disables rotation rings (clicking at 1.4*handleSize along +X must not pick rotation)
+        var tRotRingGui = HandleUtility.WorldToGUIPointWithDepth(m_Persp, new Vector3(handleSize * 1.4f, 0f, 0f));
+        var tRotPt = new Vector2(tRotRingGui.x, tRotRingGui.y);
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, tRotPt), m_Persp);
+        var pA = pos; var sA = scale;
+        Handles.TransformHandle(ref pA, rot, ref sA);
+        int nearNoRot = HandleUtility.nearestControl;
+        EndStep();
+
+        // 3. TransformHandle(pos, ref rot, ref scale) disables position arrows (clicking at 0.5*handleSize along +X must not pick position X)
+        GUIUtility.hotControl = 0;
+        BeginStep(MouseEvt(EventType.Layout, xStart), m_Persp);
+        int tNoPosBefore = GUIUtility.GetControlID(FocusType.Passive);
+        var rB = rot; var sB = scale;
+        Handles.TransformHandle(pos, ref rB, ref sB);
+        bool noPosPicked = HandleUtility.nearestControl < tNoPosBefore + 1 || HandleUtility.nearestControl > tNoPosBefore + 7;
+        EndStep();
+
+        Put("composite/partialAndCulling", posCenterNotXyz, nearNoRot == 0, noPosPicked);
     }
 
     static string Json(object value) => value switch
