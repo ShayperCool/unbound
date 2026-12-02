@@ -378,7 +378,23 @@ namespace UnityEngine.Tests
                 Culling.EndFrame();
             }
 
-            // 4. Rotated probe uses axis-aligned bounds (ignoring probe rotation)
+            // 4. ForceVertex directional light is excluded from mainLightIndex == -1 resolution (twoDirForceVertex)
+            var lFv = MakeLight("DirFV", LightType.Directional, Vector3.zero, 0f, 5f);
+            lFv.shadows = LightShadows.None;
+            lFv.renderMode = LightRenderMode.ForceVertex;
+            lFv.cullingMask = 1 << 8;
+            var lAuto = MakeLight("DirAuto", LightType.Directional, Vector3.zero, 0f, 1f);
+            lAuto.shadows = LightShadows.None;
+            lAuto.renderMode = LightRenderMode.Auto;
+            lAuto.cullingMask = ~0;
+            var cullFv = Cull(cam);
+            var resFv = FrameBuilder.PerObjectLights(cullFv.Data, r0.bounds, 0, false, -1, 0);
+            Assert.Equal(1f, ((Vector4)resFv[lightDataId]).z);
+            Object.DestroyImmediate(lFv.gameObject);
+            Object.DestroyImmediate(lAuto.gameObject);
+            Culling.EndFrame();
+
+            // 5. Rotated probe uses unrotated axis-aligned bounds (ignoring probe rotation)
             Object.DestroyImmediate(r0.gameObject);
             var probe = MakeProbe("ProbeRot", Vector3.zero, new Vector3(1f, 4f, 6f), 1);
             probe.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
@@ -387,20 +403,44 @@ namespace UnityEngine.Tests
             var cullRot = Cull(cam);
             Assert.Equal(0, cullRot.reflectionProbeIndexCount);
             Object.DestroyImmediate(rInObb.gameObject);
+            Culling.EndFrame();
+            var rInUnrotAabb = MakeRenderer("RInUnrotAabb", new Vector3(0f, 0f, 2.5f), ReflectionProbeUsage.BlendProbes);
+            rInUnrotAabb.transform.localScale = Vector3.one * 0.1f;
+            var cullRotPos = Cull(cam);
+            Assert.Equal(1, cullRotPos.reflectionProbeIndexCount);
+            Object.DestroyImmediate(rInUnrotAabb.gameObject);
             Object.DestroyImmediate(probe.gameObject);
             Culling.EndFrame();
 
-            // 5. Queued Graphics.DrawMesh contributes to lightIndexCount (0 probes), and light-only access does not build ProbeIndices
-            MakeLight("PtQ", LightType.Point, Vector3.zero, 5f, 1f);
-            MakeProbe("ProbeQ", Vector3.zero, new Vector3(6f, 6f, 6f), 1);
-            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 0, cam);
+            // 6. Queued Graphics.DrawMesh alongside a scene renderer: ordering, ApplyPerObjectLights slice reuse, and probe lazy build
+            var rSceneQ = MakeRenderer("RSceneQ", new Vector3(-2.5f, 0f, 0f), ReflectionProbeUsage.Off);
+            var ptScene = MakeLight("PtScene", LightType.Point, new Vector3(-2.5f, 0f, 0f), 2f, 1f);
+            var ptQ1 = MakeLight("PtQ1", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 2f);
+            var ptQ2 = MakeLight("PtQ2", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 1f);
+            var probeQ = MakeProbe("ProbeQ", Vector3.zero, new Vector3(6f, 6f, 6f), 1);
+            Graphics.DrawMesh(m_Quad, Matrix4x4.Translate(new Vector3(2.5f, 0f, 0f)), m_Material, 0, cam);
             var cullQ = Cull(cam);
-            Assert.Equal(1, cullQ.lightIndexCount);
+            Assert.Equal(3, cullQ.lightIndexCount);
             Assert.False(cullQ.Data.ProbeIndicesBuilt);
             Assert.Equal(0, cullQ.reflectionProbeIndexCount);
             Assert.True(cullQ.Data.ProbeIndicesBuilt);
+            var qBounds = new Bounds(new Vector3(2.5f, 0f, 0f), new Vector3(1f, 1f, 0.01f));
+            var qItems = new List<FrameBuilder.DrawItem>
+            {
+                new FrameBuilder.DrawItem
+                {
+                    Lighting = ImmediateLighting.Default,
+                    CullBounds = qBounds,
+                    Layer = 0,
+                    QueuedVisibleSlot = 1,
+                }
+            };
+            FrameBuilder.ApplyPerObjectLights(cullQ.Data, qItems, mainLight: -1, lightmaps: false);
+            var qLightData = (Vector4)qItems[0].Properties[lightDataId];
+            Assert.Equal(1f, qLightData.x);
+            Assert.Equal(2f, qLightData.y);
 
-            // 6. Repeated SetLightIndexMap / SetReflectionProbeIndexMap on same CullingResults emits Stubs.Ignored once
+            // 7. Repeated SetLightIndexMap / SetReflectionProbeIndexMap on same CullingResults emits Stubs.Ignored once
             Stubs.Forget("CullingResults.SetLightIndexMap(repeated)");
             Stubs.Forget("CullingResults.SetReflectionProbeIndexMap(repeated)");
             var logger = Debug.unityLogger;
@@ -427,6 +467,71 @@ namespace UnityEngine.Tests
             finally { logger.logHandler = prevHandler; }
             Assert.Contains(capture.Entries, e => e.Message.Contains("CullingResults.SetLightIndexMap(repeated)"));
             Assert.Contains(capture.Entries, e => e.Message.Contains("CullingResults.SetReflectionProbeIndexMap(repeated)"));
+            Object.DestroyImmediate(rSceneQ.gameObject);
+            Object.DestroyImmediate(ptScene.gameObject);
+            Object.DestroyImmediate(ptQ1.gameObject);
+            Object.DestroyImmediate(ptQ2.gameObject);
+            Object.DestroyImmediate(probeQ.gameObject);
+            Culling.EndFrame();
+
+            // 8. DrawMeshInstanced with 3 instances counts lights once per call and shares one ApplyPerObjectLights dictionary
+            var ptI1 = MakeLight("PtI1", LightType.Point, Vector3.zero, 10f, 2f);
+            var ptI2 = MakeLight("PtI2", LightType.Point, Vector3.zero, 10f, 1f);
+            var instMat = new Material(m_Material) { enableInstancing = true };
+            var instMats = new[]
+            {
+                Matrix4x4.Translate(new Vector3(-1f, 0f, 0f)),
+                Matrix4x4.identity,
+                Matrix4x4.Translate(new Vector3(1f, 0f, 0f)),
+            };
+            Graphics.DrawMeshInstanced(m_Quad, 0, instMat, instMats, instMats.Length, null, ShadowCastingMode.Off, false, 0, cam);
+            var cullInst = Cull(cam);
+            Assert.Equal(2, cullInst.lightIndexCount);
+            var instBounds = cullInst.Data.QueuedVisible[0].WorldBounds ?? default;
+            var instItems = new List<FrameBuilder.DrawItem>();
+            for (int k = 0; k < 3; k++)
+            {
+                instItems.Add(new FrameBuilder.DrawItem
+                {
+                    Lighting = ImmediateLighting.Default,
+                    CullBounds = instBounds,
+                    Layer = 0,
+                    QueuedVisibleSlot = k + 1,
+                });
+            }
+            FrameBuilder.ApplyPerObjectLights(cullInst.Data, instItems, mainLight: -1, lightmaps: false);
+            Assert.Same(instItems[0].Properties, instItems[1].Properties);
+            Assert.Same(instItems[0].Properties, instItems[2].Properties);
+            Assert.Equal(new Vector4(0f, 2f, 0f, 0f), (Vector4)instItems[0].Properties[lightDataId]);
+            Object.DestroyImmediate(instMat);
+            Object.DestroyImmediate(ptI1.gameObject);
+            Object.DestroyImmediate(ptI2.gameObject);
+            Culling.EndFrame();
+
+            // 9. Subtractive-lightmapped renderer sets HasSubtractiveLight and emits Stubs.Ignored once
+            var rLm = MakeRenderer("RLm", Vector3.zero, ReflectionProbeUsage.Off);
+            rLm.lightmapIndex = 0;
+            var lSub = MakeLight("DirSub", LightType.Directional, Vector3.zero, 0f, 1f);
+            lSub.bakingOutput = new LightBakingOutput
+            {
+                isBaked = true,
+                lightmapBakeType = LightmapBakeType.Mixed,
+                mixedLightingMode = MixedLightingMode.Subtractive,
+            };
+            Stubs.Forget("CullingResults.lightIndexCount(subtractive lightmap)");
+            var subCapture = new LogCapture();
+            logger.logHandler = subCapture;
+            try
+            {
+                var cullSub = Cull(cam);
+                Assert.Equal(1, cullSub.lightIndexCount);
+                Assert.True(cullSub.Data.HasSubtractiveLight);
+            }
+            finally { logger.logHandler = prevHandler; }
+            Assert.Contains(subCapture.Entries, e => e.Message.Contains("CullingResults.lightIndexCount(subtractive lightmap)"));
+            Object.DestroyImmediate(rLm.gameObject);
+            Object.DestroyImmediate(lSub.gameObject);
+            Culling.EndFrame();
         }
 
         [Fact]

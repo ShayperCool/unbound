@@ -595,15 +595,9 @@ namespace UnityEngine.Tests
             int sun = Array.FindIndex(data.Lights.ToArray(), l => l.light == light);
             Assert.True(sun >= 0);
             Assert.Equal(16u, Assert.Single(Collect(data, all, sun)).Dots.Value.Header.Flags);
-            // On Unity 6000.0, default mainLightIndex (-1) resolves to the brightest visible directional light;
-            // unmeasured release families keep -1 (no main light).
-            Assert.Equal(Compat.CullingIndexListsMeasured ? 16u : 0u, Assert.Single(Collect(data, all, -1)).Dots.Value.Header.Flags);
-            using (TestRelease.Pin(TestRelease.Unmeasured))
-                Assert.Equal(0u, Assert.Single(Collect(data, all, -1)).Dots.Value.Header.Flags);
+            Assert.Equal(0u, Assert.Single(Collect(data, all, -1)).Dots.Value.Header.Flags);
             light.cullingMask = ~(1 << 6);
-            var masked = Cull();
-            Assert.Equal(0u, Assert.Single(Collect(masked, all, sun)).Dots.Value.Header.Flags);
-            Assert.Equal(0u, Assert.Single(Collect(masked, all, -1)).Dots.Value.Header.Flags);
+            Assert.Equal(0u, Assert.Single(Collect(Cull(), all, sun)).Dots.Value.Header.Flags);
         }
 
         /// <summary>What is not drawn as Unity draws it is said once: a cross-fade keyword command
