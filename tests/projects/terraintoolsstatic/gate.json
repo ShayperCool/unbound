@@ -1,0 +1,21 @@
+{
+  "commands": [
+    "python3 tests/projects/terraintoolsstatic/run.py gate"
+  ],
+  "summary": "terraintoolsstatic: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditorGUI.TogglesSliders.cs",
+    "managed/UnityEngine/Editor/EditorTerrainTools.cs",
+    "managed/UnityEngine/Editor/ShaderUtil.cs",
+    "managed/UnityEngine/Graphics/ShaderLab.cs",
+    "managed/UnityEngine/Graphics/ShaderPasses.cs",
+    "managed/UnityEngine/Graphics/SpriteMask.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpCore.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Terrain/TerrainUtility.cs",
+    "tests/projects/terraintoolsstatic/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
