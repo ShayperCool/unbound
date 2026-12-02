@@ -9,9 +9,12 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Engine")]
+    [Collection("Frames")]
     public sealed class CullingIndexListsTests : IDisposable
     {
+        const int TestLayer = 17;
+        const int OtherLayer = 18;
+        const int ExcludedLayer = 19;
         readonly List<GameObject> m_Objects = new List<GameObject>();
         readonly Mesh m_Quad;
         readonly Shader m_Shader;
@@ -54,6 +57,7 @@ namespace UnityEngine.Tests
             cam.orthographicSize = 5f;
             cam.nearClipPlane = 0.1f;
             cam.farClipPlane = 100f;
+            cam.cullingMask = (1 << TestLayer) | (1 << ExcludedLayer);
             m_Objects.Add(go);
             return cam;
         }
@@ -61,6 +65,7 @@ namespace UnityEngine.Tests
         MeshRenderer MakeRenderer(string name, Vector3 pos, ReflectionProbeUsage usage = ReflectionProbeUsage.BlendProbes)
         {
             var go = new GameObject(name);
+            go.layer = TestLayer;
             go.transform.position = pos;
             go.AddComponent<MeshFilter>().sharedMesh = m_Quad;
             var mr = go.AddComponent<MeshRenderer>();
@@ -78,6 +83,7 @@ namespace UnityEngine.Tests
             l.type = type;
             l.range = range;
             l.intensity = intensity;
+            l.cullingMask = 1 << TestLayer;
             m_Objects.Add(go);
             return l;
         }
@@ -303,16 +309,16 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector4(0f, 10f, 0f, 0f), (Vector4)items[0].Properties[lightDataId]);
             Assert.Equal(new Vector4(10f, 1f, 0f, 0f), (Vector4)items[1].Properties[lightDataId]);
 
-            // Add a directional light masked to layer 8 only vs layer 0
+            // Add a directional light masked to ExcludedLayer only vs TestLayer
             var dir = MakeLight("Dir", LightType.Directional, Vector3.zero, 0f, 1f);
-            dir.cullingMask = 1 << 8;
+            dir.cullingMask = 1 << ExcludedLayer;
             var cullMasked = Cull(cam);
-            var maskedLight = FrameBuilder.PerObjectLights(cullMasked.Data, r0.bounds, 0, false, -1, 0);
+            var maskedLight = FrameBuilder.PerObjectLights(cullMasked.Data, r0.bounds, TestLayer, false, -1, 0);
             Assert.Equal(0f, ((Vector4)maskedLight[lightDataId]).z);
 
             dir.cullingMask = ~0;
             var cullUnmasked = Cull(cam);
-            var unmaskedLight = FrameBuilder.PerObjectLights(cullUnmasked.Data, r0.bounds, 0, false, -1, 0);
+            var unmaskedLight = FrameBuilder.PerObjectLights(cullUnmasked.Data, r0.bounds, TestLayer, false, -1, 0);
             Assert.Equal(1f, ((Vector4)unmaskedLight[lightDataId]).z);
         }
 
@@ -325,15 +331,15 @@ namespace UnityEngine.Tests
 
             // 1. Two directional lights: shadowed dimmer unmasked beats unshadowed brighter masked (SunRank)
             var r0 = MakeRenderer("R0", Vector3.zero, ReflectionProbeUsage.Off);
-            r0.gameObject.layer = 0;
+            r0.gameObject.layer = TestLayer;
             var lBright = MakeLight("DirBright", LightType.Directional, Vector3.zero, 0f, 2f);
             lBright.shadows = LightShadows.None;
-            lBright.cullingMask = 1 << 8;
+            lBright.cullingMask = 1 << ExcludedLayer;
             var lShadow = MakeLight("DirShadow", LightType.Directional, Vector3.zero, 0f, 1f);
             lShadow.shadows = LightShadows.Soft;
             lShadow.cullingMask = ~0;
             var cullShadow = Cull(cam);
-            var resShadow = FrameBuilder.PerObjectLights(cullShadow.Data, r0.bounds, 0, false, -1, 0);
+            var resShadow = FrameBuilder.PerObjectLights(cullShadow.Data, r0.bounds, TestLayer, false, -1, 0);
             Assert.Equal(1f, ((Vector4)resShadow[lightDataId]).z);
             Object.DestroyImmediate(lBright.gameObject);
             Object.DestroyImmediate(lShadow.gameObject);
@@ -343,13 +349,13 @@ namespace UnityEngine.Tests
             var lRed = MakeLight("DirRed", LightType.Directional, Vector3.zero, 0f, 1.965f);
             lRed.color = new Color(1f, 0f, 0f);
             lRed.shadows = LightShadows.None;
-            lRed.cullingMask = 1 << 8;
+            lRed.cullingMask = 1 << ExcludedLayer;
             var lGreen = MakeLight("DirGreen", LightType.Directional, Vector3.zero, 0f, 1.0f);
             lGreen.color = new Color(0f, 1f, 0f);
             lGreen.shadows = LightShadows.None;
             lGreen.cullingMask = ~0;
             var cullLuma = Cull(cam);
-            var resLuma = FrameBuilder.PerObjectLights(cullLuma.Data, r0.bounds, 0, false, -1, 0);
+            var resLuma = FrameBuilder.PerObjectLights(cullLuma.Data, r0.bounds, TestLayer, false, -1, 0);
             Assert.Equal(1f, ((Vector4)resLuma[lightDataId]).z);
             Object.DestroyImmediate(lRed.gameObject);
             Object.DestroyImmediate(lGreen.gameObject);
@@ -359,7 +365,7 @@ namespace UnityEngine.Tests
             var prevSun = RenderSettings.sun;
             var lBright2 = MakeLight("DirBright2", LightType.Directional, Vector3.zero, 0f, 3f);
             lBright2.shadows = LightShadows.None;
-            lBright2.cullingMask = 1 << 8;
+            lBright2.cullingMask = 1 << ExcludedLayer;
             var lSun = MakeLight("DirSun", LightType.Directional, Vector3.zero, 0f, 0.5f);
             lSun.shadows = LightShadows.None;
             lSun.cullingMask = ~0;
@@ -367,7 +373,7 @@ namespace UnityEngine.Tests
             try
             {
                 var cullSun = Cull(cam);
-                var resSun = FrameBuilder.PerObjectLights(cullSun.Data, r0.bounds, 0, false, -1, 0);
+                var resSun = FrameBuilder.PerObjectLights(cullSun.Data, r0.bounds, TestLayer, false, -1, 0);
                 Assert.Equal(0f, ((Vector4)resSun[lightDataId]).z);
             }
             finally
@@ -382,13 +388,13 @@ namespace UnityEngine.Tests
             var lFv = MakeLight("DirFV", LightType.Directional, Vector3.zero, 0f, 5f);
             lFv.shadows = LightShadows.None;
             lFv.renderMode = LightRenderMode.ForceVertex;
-            lFv.cullingMask = 1 << 8;
+            lFv.cullingMask = 1 << ExcludedLayer;
             var lAuto = MakeLight("DirAuto", LightType.Directional, Vector3.zero, 0f, 1f);
             lAuto.shadows = LightShadows.None;
             lAuto.renderMode = LightRenderMode.Auto;
             lAuto.cullingMask = ~0;
             var cullFv = Cull(cam);
-            var resFv = FrameBuilder.PerObjectLights(cullFv.Data, r0.bounds, 0, false, -1, 0);
+            var resFv = FrameBuilder.PerObjectLights(cullFv.Data, r0.bounds, TestLayer, false, -1, 0);
             Assert.Equal(1f, ((Vector4)resFv[lightDataId]).z);
             Object.DestroyImmediate(lFv.gameObject);
             Object.DestroyImmediate(lAuto.gameObject);
@@ -418,7 +424,7 @@ namespace UnityEngine.Tests
             var ptQ1 = MakeLight("PtQ1", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 2f);
             var ptQ2 = MakeLight("PtQ2", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 1f);
             var probeQ = MakeProbe("ProbeQ", Vector3.zero, new Vector3(6f, 6f, 6f), 1);
-            Graphics.DrawMesh(m_Quad, Matrix4x4.Translate(new Vector3(2.5f, 0f, 0f)), m_Material, 0, cam);
+            Graphics.DrawMesh(m_Quad, Matrix4x4.Translate(new Vector3(2.5f, 0f, 0f)), m_Material, TestLayer, cam);
             var cullQ = Cull(cam);
             Assert.Equal(3, cullQ.lightIndexCount);
             Assert.False(cullQ.Data.ProbeIndicesBuilt);
@@ -431,7 +437,7 @@ namespace UnityEngine.Tests
                 {
                     Lighting = ImmediateLighting.Default,
                     CullBounds = qBounds,
-                    Layer = 0,
+                    Layer = TestLayer,
                     QueuedVisibleSlot = 1,
                 }
             };
@@ -484,7 +490,7 @@ namespace UnityEngine.Tests
                 Matrix4x4.identity,
                 Matrix4x4.Translate(new Vector3(1f, 0f, 0f)),
             };
-            Graphics.DrawMeshInstanced(m_Quad, 0, instMat, instMats, instMats.Length, null, ShadowCastingMode.Off, false, 0, cam);
+            Graphics.DrawMeshInstanced(m_Quad, 0, instMat, instMats, instMats.Length, null, ShadowCastingMode.Off, false, TestLayer, cam);
             var cullInst = Cull(cam);
             Assert.Equal(2, cullInst.lightIndexCount);
             var instBounds = cullInst.Data.QueuedVisible[0].WorldBounds ?? default;
@@ -495,7 +501,7 @@ namespace UnityEngine.Tests
                 {
                     Lighting = ImmediateLighting.Default,
                     CullBounds = instBounds,
-                    Layer = 0,
+                    Layer = TestLayer,
                     QueuedVisibleSlot = k + 1,
                 });
             }
@@ -542,6 +548,7 @@ namespace UnityEngine.Tests
                 mixedLightingMode = MixedLightingMode.Shadowmask,
             };
             var cullSm = Cull(cam);
+            Assert.False(cullSm.Data.HasSubtractiveLight);
             var smItems = new List<FrameBuilder.DrawItem> { new FrameBuilder.DrawItem { Renderer = rLm } };
             FrameBuilder.ApplyPerObjectLights(cullSm.Data, smItems, mainLight: 0, lightmaps: true);
             Assert.False(cullSm.Data.HasSubtractiveLight);
@@ -551,10 +558,11 @@ namespace UnityEngine.Tests
             Culling.EndFrame();
 
             // 10. Two coincident queued draws on different layers do not collide in s_QueuedLights
+            cam.cullingMask = (1 << TestLayer) | (1 << OtherLayer);
             var lMask0 = MakeLight("DirLayer0", LightType.Directional, Vector3.zero, 0f, 1f);
-            lMask0.cullingMask = 1 << 0;
-            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 0, cam);
-            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 1, cam);
+            lMask0.cullingMask = 1 << TestLayer;
+            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, TestLayer, cam);
+            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, OtherLayer, cam);
             var cullLayer = Cull(cam);
             var lmDrop = cullLayer.GetLightIndexMap(Allocator.Temp);
             try
@@ -566,8 +574,8 @@ namespace UnityEngine.Tests
             var sharedBounds = new Bounds(Vector3.zero, new Vector3(1f, 1f, 0.01f));
             var layerItems = new List<FrameBuilder.DrawItem>
             {
-                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = 0, QueuedVisibleSlot = 1 },
-                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = 1, QueuedVisibleSlot = 2 },
+                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = TestLayer, QueuedVisibleSlot = 1 },
+                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = OtherLayer, QueuedVisibleSlot = 2 },
             };
             FrameBuilder.ApplyPerObjectLights(cullLayer.Data, layerItems, mainLight: 0, lightmaps: false);
             Assert.Equal(new Vector4(0f, 0f, 1f, 0f), (Vector4)layerItems[0].Properties[lightDataId]);
