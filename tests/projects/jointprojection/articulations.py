@@ -12,7 +12,8 @@ PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "
             "articulation-ownership": "ARTICULATION_OWNERSHIP_OUT",
             "articulation-settings": "ARTICULATION_SETTINGS_OUT",
             "articulation-runtime": "ARTICULATION_RUNTIME_OUT",
-            "articulation-controls": "ARTICULATION_CONTROLS_OUT"}
+            "articulation-controls": "ARTICULATION_CONTROLS_OUT",
+            "articulation-drives": "ARTICULATION_DRIVES_OUT"}
 
 
 def main():

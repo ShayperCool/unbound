@@ -49,18 +49,9 @@ namespace UnityEngine
         [global::Unbound.Stub] public void SetDriveTargets(global::System.Collections.Generic.List<float> targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveTargets"); }
         [global::Unbound.Stub] public int GetDriveTargetVelocities(global::System.Collections.Generic.List<float> targetVelocities) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetDriveTargetVelocities"); return default; }
         [global::Unbound.Stub] public void SetDriveTargetVelocities(global::System.Collections.Generic.List<float> targetVelocities) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveTargetVelocities"); }
-        [global::Unbound.Stub] public void SetDriveTarget(global::UnityEngine.ArticulationDriveAxis axis, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveTarget"); }
-        [global::Unbound.Stub] public void SetDriveTargetVelocity(global::UnityEngine.ArticulationDriveAxis axis, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveTargetVelocity"); }
-        [global::Unbound.Stub] public void SetDriveLimits(global::UnityEngine.ArticulationDriveAxis axis, float lower, float upper) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveLimits"); }
-        [global::Unbound.Stub] public void SetDriveStiffness(global::UnityEngine.ArticulationDriveAxis axis, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveStiffness"); }
-        [global::Unbound.Stub] public void SetDriveDamping(global::UnityEngine.ArticulationDriveAxis axis, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveDamping"); }
-        [global::Unbound.Stub] public void SetDriveForceLimit(global::UnityEngine.ArticulationDriveAxis axis, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetDriveForceLimit"); }
         [global::Unbound.Stub] public void PublishTransform() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.PublishTransform"); }
         [global::Unbound.Stub] public void SnapAnchorToClosestContact() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SnapAnchorToClosestContact"); }
         [global::System.Obsolete("Setting joint accelerations is not supported in forward kinematics. To have inverse dynamics take acceleration into account, use GetJointForcesForAcceleration instead")] [global::Unbound.Stub] public void SetJointAccelerations(global::System.Collections.Generic.List<float> accelerations) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SetJointAccelerations"); }
-        public global::UnityEngine.ArticulationDrive xDrive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.xDrive"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.xDrive"); } }
-        public global::UnityEngine.ArticulationDrive yDrive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.yDrive"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.yDrive"); } }
-        public global::UnityEngine.ArticulationDrive zDrive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.zDrive"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.zDrive"); } }
         public global::UnityEngine.LayerMask excludeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); } }
         public global::UnityEngine.LayerMask includeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); } }
         public global::UnityEngine.Vector3 linearVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.linearVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.linearVelocity"); } }
@@ -75,40 +66,10 @@ namespace UnityEngine
         public float sleepThreshold { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.sleepThreshold"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.sleepThreshold"); } }
         public float maxAngularVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxAngularVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxAngularVelocity"); } }
         public float maxLinearVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxLinearVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxLinearVelocity"); } }
-        public float maxJointVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxJointVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxJointVelocity"); } }
         public float maxDepenetrationVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxDepenetrationVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.maxDepenetrationVelocity"); } }
-        public global::UnityEngine.ArticulationReducedSpace jointPosition { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointPosition"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointPosition"); } }
-        public global::UnityEngine.ArticulationReducedSpace jointVelocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointVelocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointVelocity"); } }
-        public global::UnityEngine.ArticulationReducedSpace jointAcceleration { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointAcceleration"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointAcceleration"); } }
-        public global::UnityEngine.ArticulationReducedSpace jointForce { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointForce"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.jointForce"); } }
         public global::UnityEngine.ArticulationReducedSpace driveForce { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.driveForce"); return default; } }
         public global::UnityEngine.CollisionDetectionMode collisionDetectionMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); } }
         [global::System.Obsolete("Please use ArticulationBody.linearVelocity instead. (UnityUpgradable) -> linearVelocity")] public global::UnityEngine.Vector3 velocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.velocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.velocity"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ArticulationDrive
-    {
-        [global::Unbound.Stub] public float lowerLimit;
-        [global::Unbound.Stub] public float upperLimit;
-        [global::Unbound.Stub] public float stiffness;
-        [global::Unbound.Stub] public float damping;
-        [global::Unbound.Stub] public float forceLimit;
-        [global::Unbound.Stub] public float target;
-        [global::Unbound.Stub] public float targetVelocity;
-        [global::Unbound.Stub] public global::UnityEngine.ArticulationDriveType driveType;
-    }
-    public enum ArticulationDriveAxis
-    {
-        X = 0,
-        Y = 1,
-        Z = 2,
-    }
-    public enum ArticulationDriveType
-    {
-        Force = 0,
-        Acceleration = 1,
-        Target = 2,
-        Velocity = 3,
     }
     [global::Unbound.Stub]
     public unsafe partial struct ArticulationJacobian
@@ -118,15 +79,6 @@ namespace UnityEngine
         public int rows { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.rows"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.rows"); } }
         public int columns { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.columns"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.columns"); } }
         public global::System.Collections.Generic.List<float> elements { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.elements"); return new global::System.Collections.Generic.List<float>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.elements"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ArticulationReducedSpace
-    {
-        [global::Unbound.Stub] public int dofCount;
-        [global::Unbound.Stub] public ArticulationReducedSpace(float a) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationReducedSpace.ctor"); }
-        [global::Unbound.Stub] public ArticulationReducedSpace(float a, float b) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationReducedSpace.ctor"); }
-        [global::Unbound.Stub] public ArticulationReducedSpace(float a, float b, float c) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationReducedSpace.ctor"); }
-        public float this[int p0] { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationReducedSpace.this[]"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationReducedSpace.this[]"); } }
     }
     unsafe partial class CharacterController
     {

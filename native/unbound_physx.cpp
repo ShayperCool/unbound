@@ -1213,6 +1213,11 @@ static void release_articulation( World* world, PxArticulationReducedCoordinate*
 		}
 		s_bodies.erase( link );
 	}
+	if ( auto* cache = static_cast<PxArticulationCache*>( tree->userData ) )
+	{
+		tree->releaseCache( *cache );
+		tree->userData = nullptr;
+	}
 	tree->release();
 }
 
@@ -1436,6 +1441,19 @@ struct ua3_body_def
 	int isBullet;
 };
 
+struct ua3_articulation_drive_def
+{
+	float lowerLimit;
+	float upperLimit;
+	float stiffness;
+	float damping;
+	float forceLimit;
+	float target;
+	float targetVelocity;
+	int32_t driveType;
+};
+static_assert( sizeof( ua3_articulation_drive_def ) == 32, "articulation drive ABI" );
+
 struct ua3_articulation_link_def
 {
 	ua3_vec3 position;
@@ -1452,8 +1470,125 @@ struct ua3_articulation_link_def
 	int32_t jointType;
 	int32_t useGravity;
 	uint32_t motions; // two bits per PxArticulationAxis
+	ua3_articulation_drive_def drives[3];
+	float maxJointVelocity;
 };
-static_assert( sizeof( ua3_articulation_link_def ) == 116, "articulation link ABI" );
+static_assert( sizeof( ua3_articulation_link_def ) == 216, "articulation link ABI" );
+
+static float articulation_deg_to_rad( float degrees )
+{
+	const float turns = degrees / 360.0f;
+	return ( turns + turns ) * 3.14159274f;
+}
+
+static void apply_articulation_joint_drives( PxArticulationJointReducedCoordinate* joint, int32_t jointType,
+											 uint32_t motions, const ua3_articulation_drive_def drives[3],
+											 float maxJointVelocity )
+{
+	if ( maxJointVelocity >= 0.0f )
+	{
+		joint->setMaxJointVelocity( maxJointVelocity );
+	}
+	int axisCount = 0;
+	PxArticulationAxis::Enum axes[3]{};
+	bool isAngular = false;
+	if ( jointType == PxArticulationJointType::eREVOLUTE )
+	{
+		axisCount = 1;
+		axes[0] = PxArticulationAxis::eTWIST;
+		isAngular = true;
+	}
+	else if ( jointType == PxArticulationJointType::eSPHERICAL )
+	{
+		axisCount = 3;
+		axes[0] = PxArticulationAxis::eTWIST;
+		axes[1] = PxArticulationAxis::eSWING1;
+		axes[2] = PxArticulationAxis::eSWING2;
+		isAngular = true;
+	}
+	else if ( jointType == PxArticulationJointType::ePRISMATIC )
+	{
+		axisCount = 3;
+		axes[0] = PxArticulationAxis::eX;
+		axes[1] = PxArticulationAxis::eY;
+		axes[2] = PxArticulationAxis::eZ;
+		isAngular = false;
+	}
+	for ( int i = 0; i < axisCount; ++i )
+	{
+		const PxArticulationAxis::Enum axis = axes[i];
+		const ua3_articulation_drive_def& d = drives[i];
+		const unsigned motion = ( motions >> ( static_cast<unsigned>( axis ) * 2 ) ) & 3u;
+		if ( motion == PxArticulationMotion::eLIMITED )
+		{
+			float low = isAngular ? articulation_deg_to_rad( d.lowerLimit ) : d.lowerLimit;
+			float high = isAngular ? articulation_deg_to_rad( d.upperLimit ) : d.upperLimit;
+			if ( low > high ) low = high;
+			joint->setLimit( axis, low, high );
+		}
+		PxArticulationDriveType::Enum pxType = PxArticulationDriveType::eNONE;
+		float stiffness = d.stiffness;
+		float damping = d.damping;
+		switch ( d.driveType )
+		{
+			case 0: pxType = PxArticulationDriveType::eFORCE; break;
+			case 1: pxType = PxArticulationDriveType::eACCELERATION; break;
+			case 2: pxType = PxArticulationDriveType::eTARGET; stiffness = 1.0f; break;
+			case 3: pxType = PxArticulationDriveType::eVELOCITY; damping = 1.0f; break;
+			default: pxType = PxArticulationDriveType::eNONE; break;
+		}
+		joint->setDrive( axis, stiffness, damping, d.forceLimit, pxType );
+		const float target = isAngular ? articulation_deg_to_rad( d.target ) : d.target;
+		const float targetVel = isAngular ? articulation_deg_to_rad( d.targetVelocity ) : -d.targetVelocity;
+		joint->setDriveTarget( axis, target );
+		joint->setDriveVelocity( axis, targetVel );
+	}
+}
+
+static bool articulation_link_dof_slice( PxArticulationReducedCoordinate& tree, PxArticulationLink* target,
+										 uint32_t& outOffset, uint32_t& outCount )
+{
+	outOffset = 0;
+	outCount = target->getInboundJointDof();
+	if ( outCount == 0 || outCount > 3 )
+	{
+		outCount = 0;
+		return false;
+	}
+	constexpr uint32_t maxLinks = 64;
+	const uint32_t nbLinks = tree.getNbLinks();
+	if ( nbLinks == 0 || nbLinks > maxLinks )
+	{
+		outCount = 0;
+		return false;
+	}
+	PxArticulationLink* links[maxLinks]{};
+	tree.getLinks( links, nbLinks );
+	uint32_t dofsByIndex[maxLinks]{};
+	for ( uint32_t i = 0; i < nbLinks; ++i )
+	{
+		const uint32_t idx = links[i]->getLinkIndex();
+		if ( idx < maxLinks ) dofsByIndex[idx] = links[i]->getInboundJointDof();
+	}
+	const uint32_t targetIndex = target->getLinkIndex();
+	for ( uint32_t i = 0; i < targetIndex && i < maxLinks; ++i )
+	{
+		outOffset += dofsByIndex[i];
+	}
+	return true;
+}
+
+static PxReal* articulation_cache_channel( PxArticulationCache& cache, uint32_t cacheFlag )
+{
+	switch ( cacheFlag )
+	{
+		case PxArticulationCache::eVELOCITY: return cache.jointVelocity;
+		case PxArticulationCache::eACCELERATION: return cache.jointAcceleration;
+		case PxArticulationCache::ePOSITION: return cache.jointPosition;
+		case PxArticulationCache::eFORCE: return cache.jointForce;
+		default: return nullptr;
+	}
+}
 
 UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_link_def* definitions,
 										uint32_t count, int fixedBase, uint32_t positionIterations,
@@ -1472,6 +1607,7 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 		return 0;
 	}
 	tree->setArticulationFlag( PxArticulationFlag::eFIX_BASE, fixedBase != 0 );
+	tree->setArticulationFlag( PxArticulationFlag::eDRIVE_LIMITS_ARE_FORCES, true );
 	tree->setSolverIterationCounts( positionIterations, velocityIterations );
 	PxArticulationLink* links[maxLinks]{};
 	for ( uint32_t i = 0; i < count; ++i )
@@ -1513,6 +1649,7 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 								  static_cast<PxArticulationMotion::Enum>( motion ) );
 			}
 		}
+		apply_articulation_joint_drives( joint, def.jointType, def.motions, def.drives, def.maxJointVelocity );
 	}
 	world->scene->addArticulation( *tree );
 	if ( tree->getScene() != world->scene )
@@ -1586,6 +1723,93 @@ UA3_API void ua3_articulation_joint_frames( uint64_t handle, ua3_vec3 parentPosi
 	{
 		joint->setParentPose( PxTransform( parentPosition, parentRotation ) );
 		joint->setChildPose( PxTransform( childPosition, childRotation ) );
+	}
+}
+
+UA3_API void ua3_articulation_joint_drives( uint64_t handle, int32_t jointType, uint32_t motions,
+	const ua3_articulation_drive_def* drives, float maxJointVelocity )
+{
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr || drives == nullptr ) return;
+	if ( auto* joint = static_cast<PxArticulationJointReducedCoordinate*>( link->getInboundJoint() ) )
+	{
+		apply_articulation_joint_drives( joint, jointType, motions, drives, maxJointVelocity );
+		auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+		if ( tree.getScene() != nullptr ) tree.wakeUp();
+	}
+}
+
+UA3_API float ua3_articulation_get_max_joint_velocity( uint64_t handle )
+{
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr ) return 0.0f;
+	if ( auto* joint = static_cast<PxArticulationJointReducedCoordinate*>( link->getInboundJoint() ) )
+	{
+		return joint->getMaxJointVelocity();
+	}
+	return 0.0f;
+}
+
+static PxArticulationCache* articulation_cache( PxArticulationReducedCoordinate& tree )
+{
+	auto* cache = static_cast<PxArticulationCache*>( tree.userData );
+	if ( cache == nullptr )
+	{
+		cache = tree.createCache();
+		tree.userData = cache;
+	}
+	return cache;
+}
+
+UA3_API int32_t ua3_articulation_get_joint_dofs( uint64_t handle, uint32_t cacheFlag, float* outValues )
+{
+	if ( outValues == nullptr ) return 0;
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr || link->getInboundJoint() == nullptr ) return 0;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return 0;
+	uint32_t offset = 0, count = 0;
+	if ( !articulation_link_dof_slice( tree, link, offset, count ) ) return 0;
+	PxArticulationCache* cache = articulation_cache( tree );
+	if ( cache == nullptr ) return 0;
+	tree.copyInternalStateToCache( *cache, PxArticulationCacheFlags( static_cast<PxU8>( cacheFlag ) ) );
+	PxReal* channel = articulation_cache_channel( *cache, cacheFlag );
+	if ( channel != nullptr )
+	{
+		for ( uint32_t i = 0; i < count; ++i ) outValues[i] = channel[offset + i];
+	}
+	else
+	{
+		count = 0;
+	}
+	return static_cast<int32_t>( count );
+}
+
+UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFlag, const float* values, int32_t count )
+{
+	if ( values == nullptr || count <= 0 ) return;
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr || link->getInboundJoint() == nullptr ) return;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return;
+	uint32_t offset = 0, linkCount = 0;
+	if ( !articulation_link_dof_slice( tree, link, offset, linkCount ) || linkCount != static_cast<uint32_t>( count ) )
+	{
+		return;
+	}
+	PxArticulationCache* cache = articulation_cache( tree );
+	if ( cache == nullptr ) return;
+	const PxArticulationCacheFlags flags( static_cast<PxU8>( cacheFlag ) );
+	tree.copyInternalStateToCache( *cache, flags );
+	PxReal* channel = articulation_cache_channel( *cache, cacheFlag );
+	if ( channel != nullptr )
+	{
+		for ( uint32_t i = 0; i < linkCount; ++i ) channel[offset + i] = values[i];
+		tree.applyCache( *cache, flags, true );
 	}
 }
 
