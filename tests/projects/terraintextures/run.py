@@ -11,5 +11,5 @@ BASE = ('Assets/Scenes', 'Assets/Editor', 'Packages', 'ProjectSettings')
 
 if __name__ == '__main__':
     sys.exit(value_probe.main(PROBE, 'ProbeRunner.Record', 'TERRAIN_TEXTURES_OUT',
-                              tolerance=0.002, engine_args=['--frames', '10', '--size', '64x64'],
+                              tolerance=1e-6, engine_args=['--frames', '10', '--size', '64x64'],
                               base=(PROBE.parent/'terrainnormalmap', BASE)))

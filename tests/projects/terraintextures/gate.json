@@ -6,6 +6,11 @@
   "engine_paths": [
     "managed/UnityEngine/Terrain/TerrainData.cs",
     "managed/UnityEngine/Terrain/Terrain.cs",
-    "tests/projects/terraintextures/"
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/terraintextures/",
+    "tests/projects/terrainnormalmap/Assets/Scenes/",
+    "tests/projects/terrainnormalmap/Assets/Editor/",
+    "tests/projects/terrainnormalmap/Packages/",
+    "tests/projects/terrainnormalmap/ProjectSettings/"
   ]
 }

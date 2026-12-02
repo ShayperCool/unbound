@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using Xunit;
 
@@ -8,6 +10,15 @@ namespace UnityEngine.Tests
     /// 6000.0.71f1 (tests/projects/terraintextures).</summary>
     public class TerrainTexturesTests
     {
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception.ToString()));
+        }
+
         [Fact]
         public void DefaultTexturesMatchMeasuredDescriptorsAndPreserveActiveTarget()
         {
@@ -41,8 +52,11 @@ namespace UnityEngine.Tests
                 Assert.True(hm.IsCreated());
                 Assert.Equal((HideFlags)125, hm.hideFlags);
 
+                Assert.False(td.IsHolesTextureCompressed());
                 var holes = Assert.IsType<RenderTexture>(td.holesTexture);
                 Assert.Same(holes, td.holesTexture);
+                Assert.Same(holes, td.GetHolesTexture());
+                Assert.Same(holes, td.holesRenderTexture);
                 Assert.Equal("TerrainHolesMap", holes.name);
                 Assert.Equal((32, 32), (holes.width, holes.height));
                 Assert.Equal(GraphicsFormat.R8_UNorm, holes.graphicsFormat);
@@ -73,6 +87,33 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SetHeightsRoundsHalfwayValuesUpOnMeasuredRelease()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var td = new TerrainData();
+            try
+            {
+                td.SetHeights(0, 0, new float[,]
+                {
+                    { 0.25f, 0.5f, 0.75f, 1.0f },
+                    { 0.5f / 32766f, float.NaN, -1f, 2f },
+                });
+                Assert.Equal(8192, td.RawHeight(0, 0));
+                Assert.Equal(16383, td.RawHeight(1, 0));
+                Assert.Equal(24575, td.RawHeight(2, 0));
+                Assert.Equal(32766, td.RawHeight(3, 0));
+                Assert.Equal(1, td.RawHeight(0, 1));
+                Assert.Equal(0, td.RawHeight(1, 1));
+                Assert.Equal(0, td.RawHeight(2, 1));
+                Assert.Equal(32766, td.RawHeight(3, 1));
+            }
+            finally
+            {
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
         public void MutationsRecreateTexturesWhileSyncAndCompressionTogglePreserveThem()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
@@ -83,6 +124,8 @@ namespace UnityEngine.Tests
             {
                 var hm0 = td.heightmapTexture;
                 var holes0 = td.holesTexture;
+                Assert.True(td.HasHeightmapStaging);
+                Assert.True(td.HasHolesStaging);
 
                 td.SetHeights(0, 0, new float[,] { { 0.5f } });
                 var hm1 = td.heightmapTexture;
@@ -115,6 +158,8 @@ namespace UnityEngine.Tests
                 Assert.False(holes2 == null);
 
                 td.heightmapResolution = 65;
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
                 var hm65 = td.heightmapTexture;
                 var holes64 = td.holesTexture;
                 Assert.NotSame(hm2, hm65);
@@ -124,8 +169,12 @@ namespace UnityEngine.Tests
                 Assert.True(holes2 == null);
                 Assert.Equal((64, 64), (holes64.width, holes64.height));
 
-                hmLast = hm65;
-                holesLast = holes64;
+                td.heightmapResolution = 33;
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
+
+                hmLast = td.heightmapTexture;
+                holesLast = td.holesTexture;
             }
             finally
             {
@@ -136,24 +185,125 @@ namespace UnityEngine.Tests
             Assert.True(holesLast == null);
             Assert.Throws<MissingReferenceException>(() => _ = td.heightmapTexture);
             Assert.Throws<MissingReferenceException>(() => _ = td.holesTexture);
+            Assert.Throws<MissingReferenceException>(() => _ = td.GetHolesTexture());
+            Assert.Throws<MissingReferenceException>(() => _ = td.holesRenderTexture);
         }
 
         [Fact]
-        public void UnmeasuredReleaseRetainsUnsupportedNullFallback()
+        public void ReadSerializedInvalidatesExistingTexturesAndReleasesStaging()
         {
-            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var td = new TerrainData();
             try
             {
-                Assert.Null(td.heightmapTexture);
-                Assert.Null(td.holesTexture);
+                var hmBefore = td.heightmapTexture;
+                var holesBefore = td.holesTexture;
+                Assert.Equal((33, 33), (hmBefore.width, hmBefore.height));
+                Assert.Equal((32, 32), (holesBefore.width, holesBefore.height));
+                Assert.True(td.HasHeightmapStaging);
+                Assert.True(td.HasHolesStaging);
+
+                var doc = new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "m_Heightmap" },
+                    Values = new[]
+                    {
+                        new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "m_Resolution", "m_EnableHolesTextureCompression" },
+                            Values = new[]
+                            {
+                                new YNode { Kind = YKind.Scalar, Scalar = "65" },
+                                new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                            },
+                        },
+                    },
+                };
+                td.ReadSerialized(doc, null);
+
+                Assert.True(hmBefore == null);
+                Assert.True(holesBefore == null);
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
+
+                var hmAfter = td.heightmapTexture;
+                var holesAfter = td.holesTexture;
+                Assert.NotSame(hmBefore, hmAfter);
+                Assert.NotSame(holesBefore, holesAfter);
+                Assert.Equal((65, 65), (hmAfter.width, hmAfter.height));
+                Assert.Equal((64, 64), (holesAfter.width, holesAfter.height));
             }
             finally
             {
                 Object.DestroyImmediate(td);
             }
+        }
+
+        [Fact]
+        public void DirtyRegionWarnsOnlyWhenGpuTextureIsMaterialized()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            var td = new TerrainData();
+            try
+            {
+                TerrainData.ResetReportedUnsupported();
+                Debug.unityLogger.logHandler = capture;
+
+                td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
+                td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(0, 0, 2, 2), false);
+                Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("DirtyHeightmapRegion"));
+                Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("DirtyTextureRegion"));
+
+                _ = td.heightmapTexture;
+                _ = td.holesTexture;
+                td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
+                td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(0, 0, 2, 2), false);
+
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("DirtyHeightmapRegion"));
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("DirtyTextureRegion"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsUnsupportedNullFallbackAndLogsWarnings()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            var td = new TerrainData();
+            try
+            {
+                TerrainData.ResetReportedUnsupported();
+                Debug.unityLogger.logHandler = capture;
+
+                Assert.True(td.IsHolesTextureCompressed());
+                Assert.Null(td.heightmapTexture);
+                Assert.Null(td.holesTexture);
+                Assert.Null(td.GetHolesTexture());
+                Assert.Null(td.holesRenderTexture);
+
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("TerrainData.heightmapTexture"));
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("TerrainData.holesTexture"));
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("TerrainData.GetHolesTexture"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(td);
+            }
             Assert.Throws<MissingReferenceException>(() => _ = td.heightmapTexture);
             Assert.Throws<MissingReferenceException>(() => _ = td.holesTexture);
+            Assert.Throws<MissingReferenceException>(() => _ = td.GetHolesTexture());
+            Assert.Throws<MissingReferenceException>(() => _ = td.holesRenderTexture);
         }
     }
 }
