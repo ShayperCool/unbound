@@ -150,24 +150,31 @@ namespace UnityEngine.Rendering
             return true;
         }
 
-        static ulong AllocateStandalone(in GraphicsTextureDescriptor d)
+        static int FullMipCount(in GraphicsTextureDescriptor d)
         {
-            ulong handle = RenderHandles.Next();
-            int layers = LayersFor(d);
             int maxDim = d.dimension == TextureDimension.Tex3D ? Math.Max(Math.Max(d.width, d.height), d.depth) : Math.Max(d.width, d.height);
-            int fullMips = 32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(1, maxDim));
+            return 32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(1, maxDim));
+        }
+
+        static TexturePacket BuildStandalonePacket(in GraphicsTextureDescriptor d)
+        {
+            int layers = LayersFor(d);
+            int fullMips = FullMipCount(d);
             int mipCount = d.mipCount == 0 ? fullMips : Math.Min(d.mipCount, fullMips);
             bool isRt = (d.flags & GraphicsTextureDescriptorFlags.RenderTarget) != 0;
             bool isRw = (d.flags & GraphicsTextureDescriptorFlags.RandomWriteTarget) != 0;
             bool isDepth = GraphicsFormatUtility.IsDepthFormat(d.format) || GraphicsFormatUtility.IsStencilFormat(d.format);
             GraphicsFormat colorFmt = isDepth ? GraphicsFormat.None : d.format;
             GraphicsFormat depthFmt = isDepth ? d.format : GraphicsFormat.None;
+            if (!isDepth && GraphicsFormatUtility.IsCompressedFormat(colorFmt))
+                Stubs.Ignored("GraphicsTexture standalone compressed format",
+                    $"standalone GraphicsTexture with compressed format {colorFmt} is not supported yet; allocating an RGBA8 placeholder");
             int rtFlags = (isRt ? 1 : 0) | (isRw ? 2 : 0) | (Math.Clamp(d.numSamples, 1, 8) << 8)
-                | (isRt && Compat.RenderingMeasured ? (8 | 16 | 128) : 0)
+                | (isRt && Compat.RenderingMeasured ? (RenderTexture.DeferredMipUpdates | RenderTexture.RetainedMsaaResolve | RenderTexture.DepthSamplerState) : 0)
                 | RenderTexture.PackedChannelBitsOf(colorFmt);
             if ((rtFlags & TexturePacket.ScreenOrder) == 0 && TexturePacket.IsBlueFirst(colorFmt))
                 rtFlags |= TexturePacket.BlueFirst;
-            var packet = new TexturePacket
+            return new TexturePacket
             {
                 Width = d.width,
                 Height = d.height,
@@ -183,6 +190,12 @@ namespace UnityEngine.Rendering
                 Layers = layers,
                 Dimension = d.dimension != TextureDimension.Tex2D || layers > 1 ? (int)d.dimension : 0,
             };
+        }
+
+        static ulong AllocateStandalone(in GraphicsTextureDescriptor d)
+        {
+            ulong handle = RenderHandles.Next();
+            var packet = BuildStandalonePacket(d);
             if (Native.IsReady) Native.UploadTexture(handle, &packet);
             return handle;
         }
@@ -271,18 +284,28 @@ namespace UnityEngine.Rendering
 
         internal int Width => m_Owner is not null ? (m_Owner != null ? m_Owner.width : 0) : m_Descriptor.width;
         internal int Height => m_Owner is not null ? (m_Owner != null ? m_Owner.height : 0) : m_Descriptor.height;
-        internal GraphicsFormat Format => m_Owner is not null ? (m_Owner != null ? m_Owner.graphicsFormat : GraphicsFormat.None) : m_Descriptor.format;
+        internal GraphicsFormat Format
+        {
+            get
+            {
+                if (m_Owner is null) return m_Descriptor.format;
+                if (m_Owner == null) return GraphicsFormat.None;
+                if (m_Owner is RenderTexture rt)
+                {
+                    var rd = rt.descriptor;
+                    return rd.graphicsFormat != GraphicsFormat.None ? rd.graphicsFormat : rd.depthStencilFormat;
+                }
+                return m_Owner.graphicsFormat;
+            }
+        }
         internal TextureDimension Dimension => m_Owner is not null ? (m_Owner != null ? m_Owner.dimension : TextureDimension.None) : m_Descriptor.dimension;
         internal int MipCount
         {
             get
             {
                 if (m_Owner is not null) return m_Owner != null ? m_Owner.mipmapCount : 0;
-                if (m_Descriptor.mipCount > 0) return m_Descriptor.mipCount;
-                int maxDim = m_Descriptor.dimension == TextureDimension.Tex3D
-                    ? Math.Max(Math.Max(m_Descriptor.width, m_Descriptor.height), m_Descriptor.depth)
-                    : Math.Max(m_Descriptor.width, m_Descriptor.height);
-                return 32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(1, maxDim));
+                int fullMips = FullMipCount(m_Descriptor);
+                return m_Descriptor.mipCount > 0 ? Math.Min(m_Descriptor.mipCount, fullMips) : fullMips;
             }
         }
         internal int GpuLayers => m_Owner is not null ? (m_Owner != null ? Immediate.GpuLayers(m_Owner) : 0) : LayersFor(m_Descriptor);
@@ -343,8 +366,20 @@ namespace UnityEngine.Rendering
             if (ptr != IntPtr.Zero)
                 lock (s_Instances) s_Instances.Remove(ptr);
             // Finalizers run on the GC thread where UnityEngine.Object operators and native calls
-            // must not run; only unregister the managed token table entry there.
-            if (fromFinalizer) return;
+            // must not run; post standalone GPU texture release to the main thread.
+            if (fromFinalizer)
+            {
+                if (m_Owner is null && m_StandaloneHandle != 0)
+                {
+                    ulong handle = m_StandaloneHandle;
+                    m_StandaloneHandle = 0;
+                    MainThreadContext.Instance.Post(static state =>
+                    {
+                        if (Native.IsReady) Native.ReleaseTexture((ulong)state);
+                    }, handle);
+                }
+                return;
+            }
             if (m_Owner is null)
             {
                 if (ReferenceEquals(s_ActiveStandalone, this))
@@ -363,13 +398,17 @@ namespace UnityEngine.Rendering
 
         internal void UploadData(IntPtr data, int size)
         {
-            ThrowIfDisposed();
+            if (m_Ptr == IntPtr.Zero) throw new ObjectDisposedException(nameof(GraphicsTexture));
+            if (data == IntPtr.Zero || size <= 0)
+            {
+                Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
+                return;
+            }
             if (IsRenderTarget)
             {
                 Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
                 return;
             }
-            if (data == IntPtr.Zero || size <= 0) return;
             var bytes = new byte[size];
             Marshal.Copy(data, bytes, 0, size);
             UploadData(bytes);
@@ -377,13 +416,24 @@ namespace UnityEngine.Rendering
 
         internal void UploadData(byte[] data)
         {
-            ThrowIfDisposed();
+            if (m_Ptr == IntPtr.Zero) throw new ObjectDisposedException(nameof(GraphicsTexture));
+            if (data == null || data.Length == 0)
+            {
+                Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
+                return;
+            }
             if (IsRenderTarget)
             {
                 Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
                 return;
             }
-            if (data == null || m_StandaloneHandle == 0 || !Native.IsReady) return;
+            if (m_StandaloneHandle == 0 || !Native.IsReady) return;
+            if (GpuLayers > 1 || MipCount > 1)
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData multi-mip or multi-layer",
+                    "uploading data to multi-mip, 3D, cube, or array standalone GraphicsTexture is not supported yet");
+                return;
+            }
             uint expected = GraphicsFormatUtility.ComputeMipmapSize(m_Descriptor.width, m_Descriptor.height, m_Descriptor.format);
             if (data.Length < expected)
             {
@@ -392,22 +442,9 @@ namespace UnityEngine.Rendering
             }
             fixed (byte* p = data)
             {
-                var packet = new TexturePacket
-                {
-                    Width = m_Descriptor.width,
-                    Height = m_Descriptor.height,
-                    Format = RenderTexture.PacketFormatOf(m_Descriptor.format, GraphicsFormat.None, "GraphicsTexture"),
-                    MipCount = MipCount,
-                    FilterMode = (int)FilterMode.Bilinear,
-                    WrapU = (int)TextureWrapMode.Clamp,
-                    WrapV = (int)TextureWrapMode.Clamp,
-                    WrapW = (int)TextureWrapMode.Clamp,
-                    AnisoLevel = 1,
-                    Layers = GpuLayers,
-                    Dimension = m_Descriptor.dimension != TextureDimension.Tex2D || GpuLayers > 1 ? (int)m_Descriptor.dimension : 0,
-                    Data = p,
-                    DataLength = data.Length,
-                };
+                var packet = BuildStandalonePacket(m_Descriptor);
+                packet.Data = p;
+                packet.DataLength = data.Length;
                 Native.UploadTexture(m_StandaloneHandle, &packet);
             }
         }

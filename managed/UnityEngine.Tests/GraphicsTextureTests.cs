@@ -222,6 +222,95 @@ namespace UnityEngine.Tests
             return GraphicsTexture.BindingsMarshaller.ConvertToNative(gt);
         }
 
+        [Fact]
+        public void BlitMultiTapValidatesOffsetsAndDisposedOrUncreatedTargets()
+        {
+            var t2d = new Texture2D(4, 4, TextureFormat.RGBA32, false, true);
+            m_Objects.Add(t2d);
+            var rt = new RenderTexture(8, 8, 0, GraphicsFormat.R32G32B32A32_SFloat);
+            m_Objects.Add(rt);
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/GfxTexMt\" { SubShader { Pass {} } }");
+            m_Objects.Add(shader);
+            var mat = new Material(shader);
+            m_Objects.Add(mat);
+
+            // Empty offsets throws ArgumentException("empty offsets list passed.", "offsets"); null throws NullReferenceException.
+            var exRt = Assert.Throws<ArgumentException>(() => Graphics.BlitMultiTap(t2d, rt, mat));
+            Assert.Equal("offsets", exRt.ParamName);
+            Assert.Contains("empty offsets list passed.", exRt.Message, StringComparison.Ordinal);
+            Assert.Throws<NullReferenceException>(() => Graphics.BlitMultiTap(t2d, rt, mat, (Vector2[])null));
+
+            var exGt = Assert.Throws<ArgumentException>(() => Graphics.BlitMultiTap(t2d, rt.graphicsTexture, mat));
+            Assert.Equal("offsets", exGt.ParamName);
+            Assert.Throws<NullReferenceException>(() => Graphics.BlitMultiTap(t2d, rt.graphicsTexture, mat, (Vector2[])null));
+
+            // Uncreated RenderTexture's GraphicsTexture is rejected by Blit and BlitMultiTap without creating rt.
+            var uncreatedGt = rt.graphicsTexture;
+            Assert.Throws<ArgumentException>(() => Graphics.Blit(t2d, uncreatedGt));
+            Assert.Throws<ArgumentException>(() => Graphics.BlitMultiTap(t2d, uncreatedGt, mat, Vector2.zero));
+            Assert.False(rt.IsCreated());
+
+            // Disposed wrapped RenderTexture.graphicsTexture is rejected by Blit and BlitMultiTap.
+            rt.Create();
+            var disposedGt = rt.graphicsTexture;
+            disposedGt.Dispose();
+            Assert.Throws<ArgumentException>(() => Graphics.Blit(t2d, disposedGt));
+            Assert.Throws<ArgumentException>(() => Graphics.BlitMultiTap(t2d, disposedGt, mat, Vector2.zero));
+            Assert.False(Graphics.ConvertTexture(disposedGt, t2d.graphicsTexture));
+        }
+
+        [Fact]
+        public void ActiveTargetSyncAndMetadataHelpersMatchEdgeCases()
+        {
+            var standDesc = new GraphicsTextureDescriptor
+            {
+                width = 8, height = 8, depth = 1, arrayLength = 0,
+                format = GraphicsFormat.R32G32B32A32_SFloat, dimension = TextureDimension.Tex2D,
+                mipCount = 10, numSamples = 1, flags = GraphicsTextureDescriptorFlags.RenderTarget,
+            };
+            var gtRt = new GraphicsTexture(standDesc);
+            m_Textures.Add(gtRt);
+
+            // MipCount is clamped to full mip chain (8x8 -> 4 mips) matching AllocateStandalone.
+            Assert.Equal(4, gtRt.MipCount);
+
+            // Depth-only RenderTexture.graphicsTexture resolves depthStencilFormat in Format.
+            var depthRt = new RenderTexture(new RenderTextureDescriptor(8, 8, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
+            depthRt.Create();
+            m_Objects.Add(depthRt);
+            Assert.Equal(GraphicsFormat.D24_UNorm_S8_UInt, depthRt.graphicsTexture.Format);
+
+            // SetActiveQuietly(null) clears standalone active; SaveActive/RestoreActive preserves standalone active.
+            GraphicsTexture.active = gtRt;
+            Assert.Equal(new Rect(0, 0, 8, 8), Unbound.Runtime.GfxStream.EffectiveViewport());
+            var saved = RenderTexture.SaveActive();
+            RenderTexture.SetActiveQuietly(null);
+            Assert.Null(GraphicsTexture.active);
+            RenderTexture.RestoreActive(saved);
+            Assert.Same(gtRt, GraphicsTexture.active);
+
+            // UploadData throws ObjectDisposedException on disposed instance and logs error on empty/null data.
+            var nonRtDesc = standDesc;
+            nonRtDesc.mipCount = 1;
+            nonRtDesc.flags = GraphicsTextureDescriptorFlags.None;
+            var gtTex = new GraphicsTexture(nonRtDesc);
+            m_Textures.Add(gtTex);
+            var logs = new List<string>();
+            var prev = Debug.unityLogger.logHandler;
+            try
+            {
+                Debug.unityLogger.logHandler = new CaptureHandler(logs);
+                gtTex.UploadData((byte[])null);
+                Assert.Contains(logs, m => m.Contains("No texture data provided to GraphicsTexture.UploadData", StringComparison.Ordinal));
+                gtTex.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => gtTex.UploadData(new byte[4]));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+            }
+        }
+
         sealed class CaptureHandler : ILogHandler
         {
             readonly List<string> m_Logs;

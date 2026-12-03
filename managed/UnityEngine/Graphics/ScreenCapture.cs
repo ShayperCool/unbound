@@ -122,7 +122,7 @@ namespace UnityEngine
             int copyWidth = active != null ? Math.Min(width, active.width) : Screen.width;
             int copyHeight = active != null ? Math.Min(height, active.height) : Screen.height;
             var saved = GfxStream.Current;
-            var savedActive = RenderTexture.ActiveTarget;
+            var savedActive = RenderTexture.SaveActive();
             bool srgbWrite = GL.sRGBWrite;
             RenderTexture copy = null;
             try
@@ -157,7 +157,7 @@ namespace UnityEngine
                 {
                     if (wireframe) GfxStream.SetGlFlag(GfxStream.CameraWireframe, true);
                     if (!useRenderState) GL.sRGBWrite = srgbWrite;
-                    RenderTexture.SetActiveQuietly(savedActive);
+                    RenderTexture.RestoreActive(savedActive);
                     GfxStream.Restore(saved);
                 }
                 finally { if (copy != null) RenderTexture.ReleaseTemporary(copy); }
@@ -236,7 +236,7 @@ namespace UnityEngine
                 throw new NotSupportedException("Unbound: supersized screen capture inside a camera callback is not supported; capture after the camera finishes rendering.");
             WarnOverlays();
             var tile = RenderTexture.GetTemporary(screenWidth, screenHeight, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
-            var savedActive = RenderTexture.ActiveTarget;
+            var savedActive = RenderTexture.SaveActive();
             var savedCamera = Camera.current;
             var saved = GfxStream.Current;
             bool srgbWrite = GL.sRGBWrite;
@@ -272,7 +272,7 @@ namespace UnityEngine
                     settings.Restore();
                     GL.sRGBWrite = srgbWrite;
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(savedCamera);
-                    RenderTexture.SetActiveQuietly(savedActive);
+                    RenderTexture.RestoreActive(savedActive);
                     GfxStream.Restore(saved);
                 }
                 finally { RenderTexture.ReleaseTemporary(tile); }

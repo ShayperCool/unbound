@@ -351,8 +351,6 @@ public sealed class GraphicsTextureProbe : MonoBehaviour
         GL.Clear(false, true, new Color(0f, 1f, 0f, 1f));
         Graphics.SetRenderTarget(gtArr, 0, CubemapFace.Unknown, 2);
         GL.Clear(false, true, new Color(0f, 0f, 1f, 1f));
-        // Copy slices to rtA to read back
-        Graphics.CopyTexture(gtArr, 0, 0, rtA.graphicsTexture, 0, 0);
         // Copy 8x8 into 16x16 via region copy
         var rt8 = new RenderTexture(8, 8, 0, GraphicsFormat.R32G32B32A32_SFloat) { filterMode = FilterMode.Point };
         rt8.Create();
@@ -455,6 +453,30 @@ public sealed class GraphicsTextureProbe : MonoBehaviour
         RecBool("convert.rtDst.ret", convRtOk);
         RecStr("convert.rtDst.log", convRtLog);
 
+        // ConvertTexture from standalone 2D RenderTarget GraphicsTexture (4x4 RGBA8 -> 8x8 RGBAFloat Texture2D)
+        var gtConvSrc = Own(new GraphicsTexture(new GraphicsTextureDescriptor
+        {
+            width = 4, height = 4, depth = 1, arrayLength = 0,
+            format = GraphicsFormat.R8G8B8A8_UNorm, dimension = TextureDimension.Tex2D,
+            mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.RenderTarget,
+        }));
+        var dstTexStand = new Texture2D(8, 8, TextureFormat.RGBAFloat, false, true) { filterMode = FilterMode.Point };
+        m_Owned.Add(dstTexStand);
+        dstTexStand.Apply(false, false);
+        yield return null;
+        GraphicsTexture.active = gtConvSrc;
+        GL.Clear(true, true, new Color(0.2f, 0.6f, 0.8f, 1.0f));
+        GraphicsTexture.active = null;
+        bool convStandOk = false;
+        string convStandLog = CaptureLogs(() => convStandOk = Graphics.ConvertTexture(gtConvSrc, dstTexStand.graphicsTexture));
+        RecBool("convert.standalone.ret", convStandOk);
+        RecStr("convert.standalone.log", convStandLog);
+        RenderTexture.active = rt8;
+        GL.Clear(true, true, Color.black);
+        RenderTexture.active = null;
+        Graphics.CopyTexture(dstTexStand.graphicsTexture, rt8.graphicsTexture);
+        RecStr("convert.standalone.pixel", FmtColor(ReadRt8(rt8)));
+
         // --- 7. Graphics.Blit(Texture, GraphicsTexture, ...) all 7 overloads ---
         var mtShader = Shader.Find("Hidden/GfxTexMultiTap");
         var mtMat = new Material(mtShader);
@@ -480,6 +502,13 @@ public sealed class GraphicsTextureProbe : MonoBehaviour
         RecStr("blit.gt.matPass0", FmtColor(ReadActivePixel(2, 2)));
         Graphics.Blit(srcTex, gtRt, mtMat, 1);
         RecStr("blit.gt.matPass1", FmtColor(ReadActivePixel(2, 2)));
+
+        // 7d2. Blit(src, mat, pass, slice) into currently active standalone GraphicsTexture
+        GraphicsTexture.active = gtRt;
+        GL.Clear(false, true, Color.black);
+        Graphics.Blit(srcTex, mtMat, 0, 0);
+        RecBool("blit.activeStandalone.stillActive", GraphicsTexture.active != null && RenderTexture.active == null);
+        RecStr("blit.activeStandalone.pixel", FmtColor(ReadActivePixel(2, 2)));
 
         // 7e. Blit(src, gtArr, mat, pass=0, destDepthSlice=2)
         Graphics.Blit(srcTex, gtArr, mtMat, 0, 2);
@@ -572,6 +601,9 @@ public sealed class GraphicsTextureProbe : MonoBehaviour
         Graphics.BlitMultiTap(srcTex, gtArr, mtUvMat, 1, offsets);
         Graphics.CopyTexture(gtArr, 1, rt8.graphicsTexture, 0);
         RecStr("blitMt.gtArr.slice1.uv01", FmtColor(ReadRt8(rt8)));
+
+        // BlitMultiTap empty offsets validation
+        RecStr("blitMt.emptyOffsets", CaptureLogs(() => Graphics.BlitMultiTap(srcTex, rtA, mtMat)));
 
         // Disposing active GraphicsTexture
         var gtAct = new GraphicsTexture(rtDesc);

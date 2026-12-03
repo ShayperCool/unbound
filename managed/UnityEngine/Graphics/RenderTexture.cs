@@ -328,8 +328,25 @@ namespace UnityEngine
         /// <summary>Sets <see cref="active"/> for a caller that sets the stream's target itself.</summary>
         internal static void SetActiveQuietly(RenderTexture value)
         {
-            if (value != null) GraphicsTexture.ClearActiveStandalone();
+            GraphicsTexture.ClearActiveStandalone();
             s_Active = value;
+        }
+
+        /// <summary>Snapshot of the active <see cref="RenderTexture"/> and standalone
+        /// <see cref="GraphicsTexture"/> targets for save/restore around nested rendering.</summary>
+        internal readonly struct ActiveTargetState
+        {
+            internal readonly RenderTexture RenderTexture;
+            internal readonly GraphicsTexture Standalone;
+            internal ActiveTargetState(RenderTexture rt, GraphicsTexture gt) { RenderTexture = rt; Standalone = gt; }
+        }
+
+        internal static ActiveTargetState SaveActive() => new ActiveTargetState(s_Active, GraphicsTexture.ActiveStandalone);
+
+        internal static void RestoreActive(in ActiveTargetState saved)
+        {
+            s_Active = saved.RenderTexture;
+            GraphicsTexture.SetActiveStandaloneQuietly(saved.RenderTexture == null ? saved.Standalone : null);
         }
 
         public bool Create()
@@ -762,7 +779,8 @@ namespace UnityEngine
         };
 
         // Texture packet flag: process automatic mip updates at attachment transitions.
-        const int DeferredMipUpdates = 8, RetainedMsaaResolve = 16, BindMultisampled = 32, CompareDepth = 64, DepthSamplerState = 128,
+        internal const int DeferredMipUpdates = 8, RetainedMsaaResolve = 16, DepthSamplerState = 128;
+        const int BindMultisampled = 32, CompareDepth = 64,
             ScreenOrder = TexturePacket.ScreenOrder, Packed565 = 1 << 17, Packed5551 = 2 << 17, Packed4444 = 3 << 17;
 
         /// <summary>The packet bits of a 5-6-5, 1-5-5-5 or (GraphicsDeviceProfile.Packs4444Targets)

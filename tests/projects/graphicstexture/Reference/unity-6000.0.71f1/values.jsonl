@@ -69,12 +69,17 @@
 {"k":"convert.arr.slice1","v":"0.376,0.376,0.502,1.000"}
 {"k":"convert.rtDst.ret","v":false}
 {"k":"convert.rtDst.log","v":"Error:Graphics.ConvertTexture called with a render target destination.  Please use Graphics.Blit instead."}
+{"k":"convert.standalone.ret","v":true}
+{"k":"convert.standalone.log","v":"ok"}
+{"k":"convert.standalone.pixel","v":"0.200,0.600,0.800,1.000"}
 {"k":"blit.gt.activeMatches","v":true}
 {"k":"blit.gt.plain","v":"0.125,0.125,0.502,1.000"}
 {"k":"blit.gt.scaleOffset","v":"0.624,0.125,0.502,1.000"}
 {"k":"blit.gt.matAll","v":"0.875,0.125,0.498,1.000"}
 {"k":"blit.gt.matPass0","v":"0.027,0.125,0.107,1.000"}
 {"k":"blit.gt.matPass1","v":"0.875,0.125,0.498,1.000"}
+{"k":"blit.activeStandalone.stillActive","v":true}
+{"k":"blit.activeStandalone.pixel","v":"0.027,0.125,0.107,1.000"}
 {"k":"blit.gt.matPassSlice2","v":"0.081,0.376,0.107,1.000"}
 {"k":"blit.gt.sliceCopy","v":"0.100,0.800,0.400,1.000"}
 {"k":"blit.gt.scaleOffsetSlice","v":"0.624,0.624,0.502,1.000"}
@@ -90,6 +95,7 @@
 {"k":"blitMt.rt.multiPass","v":"0.624,0.376,0.498,1.000"}
 {"k":"blitMt.rtArr.slice2.uv01","v":"0.063,0.063,0.563,0.063"}
 {"k":"blitMt.gtArr.slice1.uv01","v":"0.063,0.063,0.563,0.063"}
+{"k":"blitMt.emptyOffsets","v":"EX:ArgumentException|ok"}
 {"k":"dispose.activeLog","v":"Warning:Destroying graphics texture that is set to be GraphicsTexture.active!"}
 {"k":"dispose.activeCleared","v":true}
 {"k":"complete","v":true}

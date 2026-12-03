@@ -11,5 +11,5 @@ BASE = (PROBE.parent / 'rendersettingssun', ('Assets/Scenes', 'Assets/Scenes.met
 
 if __name__ == '__main__':
     sys.exit(value_probe.main(PROBE, 'ProbeRunner.Record', 'GRAPHICS_TEXTURE_OUT',
-                              tolerance=1e-3, engine_args=['--frames', '15', '--size', '64x64'],
+                              tolerance=1e-3, engine_args=['--frames', '30', '--size', '64x64'],
                               batch=True, base=BASE))
