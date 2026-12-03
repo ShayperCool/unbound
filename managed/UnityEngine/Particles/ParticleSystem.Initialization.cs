@@ -61,6 +61,7 @@ namespace UnityEngine
         {
             m_PlaybackSeed = seed;
             ResetShapeRandom(seed);
+            ResetLightsRandom(seed);
             m_EmissionRandom = Random.State.FromSeed(unchecked((int)seed));
             for (int lane = 0; lane < 4; lane++)
                 m_ForceRandom[lane] = Random.State.FromSeed(unchecked((int)(seed + 367u * (uint)lane)));

@@ -55,6 +55,8 @@ namespace UnityEngine
             /// <summary>Set by the 3D setters (startSize3D; rotation3D, angularVelocity3D): a particle a
             /// script supplies with them makes the system keep 3D sizes or rotations.</summary>
             internal const uint FlagSize3DSet = 256, FlagRotation3DSet = 512;
+            /// <summary>Set at birth by the Lights module when this particle carries a light.</summary>
+            internal const uint FlagHasLight = 1024;
 
             [Obsolete("Please use Particle.remainingLifetime instead. (UnityUpgradable) -> UnityEngine.ParticleSystem/Particle.remainingLifetime", false)]
             public float lifetime { get => remainingLifetime; set => remainingLifetime = value; }
