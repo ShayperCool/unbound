@@ -453,6 +453,9 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             td.SetHoles(16, 0, new bool[16, 1]);
             Row("cov.adjhole.0.1280394", Fmt(td.GetClampedDetailPatches(0.1280394f)));
             Row("cov.adjhole.0.1280396", Fmt(td.GetClampedDetailPatches(0.1280396f)));
+            Row("cov.adjhole.0.12825", Fmt(td.GetClampedDetailPatches(0.12825f)));
+            Row("cov.adjhole.0.12835", Fmt(td.GetClampedDetailPatches(0.12835f)));
+            Row("cov.adjhole.0.12840", Fmt(td.GetClampedDetailPatches(0.12840f)));
             Row("cov.adjhole.0.130", Fmt(td.GetClampedDetailPatches(0.130f)));
             var map1 = new int[32, 32];
             for (int y = 0; y < 16; y++)
@@ -479,7 +482,7 @@ public class TerrainDetailClampedProbe : MonoBehaviour
         }
         {
             // Occupied rows ly=0..16 (y in [0, 26.5625] of 100), hole strip at y in [28.125, 31.25] (hole row 9):
-            // grass radius = 0.5, so pad=3.0 (1.5 units) keeps instances -> clamped; pad=3.5 (1.75 units) reaches into row 9 -> not clamped.
+            // grass radius = 0.5, so pad=5.6 (2.80 units) keeps 16385 -> clamped while pad=5.9 (2.95 units) culls below 16385 -> not clamped.
             var td = new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) };
             td.SetDetailResolution(64, 64);
             td.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
@@ -491,13 +494,20 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             Row("holes.pad3.0", Fmt(td.GetClampedDetailPatches(1f)));
             td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 3.5f, minWidth = 1f, maxWidth = 1f } };
             Row("holes.pad3.5", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 4.5f, minWidth = 1f, maxWidth = 1f } };
+            Row("holes.pad4.5", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 5.6f, minWidth = 1f, maxWidth = 1f } };
+            Row("holes.pad5.6", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 5.9f, minWidth = 1f, maxWidth = 1f } };
+            Row("holes.pad5.9", Fmt(td.GetClampedDetailPatches(1f)));
             td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 10f, minWidth = 1f, maxWidth = 1f } };
             Row("holes.pad10", Fmt(td.GetClampedDetailPatches(1f)));
             DestroyImmediate(td);
         }
         {
             // Non-instanced unit-radius cylinder mesh (vertex XZ radius = 1.0, AABB diagonal = sqrt(2) = 1.4142):
-            // distinguishes exact vertex XZ radius (pad 1.6 clamped, 1.8 not clamped) from AABB diagonal.
+            // distinguishes exact vertex XZ radius, R2 sequence indexing, positionJitter, legacy distribution,
+            // and minWidth != maxWidth PerlinNoise width scaling at the hole boundary.
             var cyl = new Mesh { name = "Cyl1000" };
             var v = new Vector3[1000];
             var uv = new Vector2[1000];
@@ -522,8 +532,41 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.6f } };
             td.SetDetailLayer(0, 0, 0, map);
             Row("holes.cyl.pad1.6", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.72f } };
+            Row("holes.cyl.pad1.72", Fmt(td.GetClampedDetailPatches(1f)));
             td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.8f } };
             Row("holes.cyl.pad1.8", Fmt(td.GetClampedDetailPatches(1f)));
+
+            // positionJitter = 1f at hole boundary (pad 1.65 vs 1.72)
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.65f, positionJitter = 1f } };
+            Row("holes.cyl.jitter1.pad1.65", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.72f, positionJitter = 1f } };
+            Row("holes.cyl.jitter1.pad1.72", Fmt(td.GetClampedDetailPatches(1f)));
+
+            // QualitySettings.useLegacyDetailDistribution = true at hole boundary (pad 1.60 vs 1.72)
+            bool prevLegacyCyl = QualitySettings.useLegacyDetailDistribution;
+            try
+            {
+                QualitySettings.useLegacyDetailDistribution = true;
+                td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.60f } };
+                Row("holes.cyl.legacy.pad1.60", Fmt(td.GetClampedDetailPatches(1f)));
+                td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.72f } };
+                Row("holes.cyl.legacy.pad1.72", Fmt(td.GetClampedDetailPatches(1f)));
+            }
+            finally
+            {
+                QualitySettings.useLegacyDetailDistribution = prevLegacyCyl;
+            }
+
+            // minWidth != maxWidth PerlinNoise width scaling (minWidth=1, maxWidth=2, noiseSpread=0 -> width ~1.4653)
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 2f, noiseSpread = 0f, holeEdgePadding = 1.0f } };
+            Row("holes.cyl.width1to2.pad1.0", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 2f, noiseSpread = 0f, holeEdgePadding = 1.3f } };
+            Row("holes.cyl.width1to2.pad1.3", Fmt(td.GetClampedDetailPatches(1f)));
+
+            // Inverted widths (minWidth=4, maxWidth=1, noiseSpread=0)
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 4f, maxWidth = 1f, noiseSpread = 0f, holeEdgePadding = 1.0f } };
+            Row("holes.cyl.width4to1.pad1.0", Fmt(td.GetClampedDetailPatches(1f)));
             DestroyImmediate(pcyl);
             DestroyImmediate(cyl);
             DestroyImmediate(td);
