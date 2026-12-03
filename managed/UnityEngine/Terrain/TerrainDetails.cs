@@ -539,7 +539,7 @@ namespace UnityEngine
                             float spread = (float)Math.Sqrt(count);
                             float cornerU = patchU0 + sampleUv * lx;
                             float cornerV = patchV0 + sampleUv * ly;
-                            int point = (int)(seed % 4095u) + patchTerm + 2 + 255 * r2LayerOffset + cellIndex;
+                            int point = (int)(seed % 4095u) + 2 + 255 * r2LayerOffset;
                             for (int c = 0; c < count; c++, point++)
                             {
                                 float u = random.Float(), v = random.Float();
