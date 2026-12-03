@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.TextCore;
+using UnityEngine.TextCore.LowLevel;
 using UnityEngine.TextCore.Text;
 
 namespace UnityEditor.TextCore.Text
@@ -26,10 +27,11 @@ namespace UnityEditor.TextCore.Text
     /// </summary>
     internal static partial class TextCorePropertyDrawerUtilities
     {
-        /// <summary>GlyphRasterModes.RASTER_MODE_BITMAP and RASTER_MODE_COLOR bit masks.</summary>
+        /// <summary>GlyphRasterModes.RASTER_MODE_BITMAP bit mask.</summary>
         const int k_RasterModeBitmap = 16;
-        const int k_RasterModeColor = 65536;
         const string k_ColorShaderName = "Hidden/Internal-GUITextureClip";
+        const string k_BitmapShaderName = "Hidden/Internal-GUITextureClipText";
+        const string k_SdfShaderName = "Hidden/TextCore/Distance Field SSD";
 
         internal static bool s_RefreshGlyphProxyLookup;
 
@@ -69,6 +71,7 @@ namespace UnityEditor.TextCore.Text
             if (!s_GlyphProxyLookups.TryGetValue(so, out var lookup))
                 return;
             PopulateGlyphProxyLookup(so, lookup);
+            s_RefreshGlyphProxyLookup = false;
         }
 
         internal static Dictionary<uint, GlyphProxy> GetGlyphProxyLookupDictionary(SerializedObject so)
@@ -168,33 +171,35 @@ namespace UnityEditor.TextCore.Text
                 return false;
             }
             int renderMode = serializedObject.FindProperty("m_AtlasRenderMode").intValue;
-            if ((renderMode & k_RasterModeColor) == k_RasterModeColor)
-            {
-                if (s_ColorMaterial == null)
-                {
-                    var shader = Shader.Find(k_ColorShaderName);
-                    if (shader != null) s_ColorMaterial = new Material(shader);
-                }
-                mat = s_ColorMaterial;
-                if (mat == null) return false;
-                mat.mainTexture = texture;
-                return true;
-            }
+            var atlasRenderMode = (GlyphRenderMode)renderMode;
             if ((renderMode & k_RasterModeBitmap) == k_RasterModeBitmap)
             {
-                if (s_BitmapMaterial == null)
+                if (atlasRenderMode == GlyphRenderMode.COLOR || atlasRenderMode == GlyphRenderMode.COLOR_HINTED)
                 {
-                    var shader = TextShaderUtilities.ShaderRef_MobileBitmap;
-                    if (shader != null) s_BitmapMaterial = new Material(shader);
+                    if (s_ColorMaterial == null)
+                    {
+                        var shader = Shader.Find(k_ColorShaderName);
+                        if (shader != null) s_ColorMaterial = new Material(shader);
+                    }
+                    mat = s_ColorMaterial;
                 }
-                mat = s_BitmapMaterial;
+                else
+                {
+                    if (s_BitmapMaterial == null)
+                    {
+                        var shader = Shader.Find(k_BitmapShaderName);
+                        if (shader != null) s_BitmapMaterial = new Material(shader);
+                    }
+                    mat = s_BitmapMaterial;
+                }
                 if (mat == null) return false;
                 mat.mainTexture = texture;
+                mat.color = Color.white;
                 return true;
             }
             if (s_SdfMaterial == null)
             {
-                var shader = TextShaderUtilities.ShaderRef_MobileSDF;
+                var shader = Shader.Find(k_SdfShaderName);
                 if (shader != null) s_SdfMaterial = new Material(shader);
             }
             mat = s_SdfMaterial;

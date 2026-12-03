@@ -6,7 +6,7 @@
 {"k":"dict.identity","v":"True|False|False"}
 {"k":"dict.staleAfterUpdate","v":"True|5"}
 {"k":"dict.refreshViaFlag","v":"True|5|flagAfter=True"}
-{"k":"dict.refreshExplicit","v":"True|soCount=7|so2Count=1|flagAfter=False"}
+{"k":"dict.refreshExplicit","v":"True|soCount=7|so2Count=1|flagAfter=False|flagAfterUncached=True"}
 {"k":"dict.afterClear","v":"so2Same=False|so2Count=2|flagAfterClear=True"}
 {"k":"dict.duplicateIndex","v":"ERR:ArgumentException"}
 {"k":"dict.emptyFontAsset","v":"count=0"}
@@ -71,4 +71,9 @@
 {"k":"mat.sdf.pad0","v":"True|gs=1"}
 {"k":"mat.sdf.pad11","v":"True|gs=12"}
 {"k":"mat.customWithRenderMode","v":"True|sh=Hidden/TextCore/Distance Field SSD|gs=6"}
+{"k":"prop.proxy.highBitUint","v":"2147483649|[1,2,3,4]|[1,2,0,1,2]|0"}
+{"k":"mat.colorReset.bitmap","v":"True|True|same=True|c=1,1,1,1"}
+{"k":"mat.colorReset.color","v":"True|True|same=True|c=1,1,1,1"}
+{"k":"mat.rawMode.colorBitOnly","v":"True|sh=Hidden/TextCore/Distance Field SSD|gs=5"}
+{"k":"mat.rawMode.colorAndBitmapBits","v":"True|sh=Hidden/Internal-GUITextureClipText|gs=none"}
 {"k":"complete","v":true}
