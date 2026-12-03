@@ -21,10 +21,11 @@ namespace UnityEngine
     /// Hidden/TerrainEngine/BillboardTree, whose vertex program drops those past treeDistance.</item>
     /// </list>
     /// The first four directional lights made light the atlas (measured with six,
-    /// tests/projects/treebillboards sixlights). Unmeasured: wind zones (warned; trees drawn
-    /// unbent), more than 500 trees (the Editor batches them by area, drawing far areas in another
-    /// order). treeMaximumFullLODCount changes nothing (measured, tests/projects/treebillboards
-    /// maxmesh3).
+    /// tests/projects/treebillboards sixlights). Wind zones drive `_Wind` and
+    /// `_TerrainEngineBendTree` on Unity 6000.0 (`Compat.RenderingMeasured`, tests/projects/treewind);
+    /// unmeasured release families warn and draw unbent. Unmeasured: more than 500 trees (the Editor
+    /// batches them by area, drawing far areas in another order). treeMaximumFullLODCount changes
+    /// nothing (measured, tests/projects/treebillboards maxmesh3).
     /// </summary>
     internal sealed partial class TerrainRenderer
     {
@@ -47,18 +48,18 @@ namespace UnityEngine
         }
 
         /// <summary>A legacy tree's draw state: what its shaders get, kept between frames so the
-        /// values are boxed again only when they change.</summary>
+        /// values are boxed once and updated in place.</summary>
         sealed class LegacyTree
         {
             internal LegacyPrototype Prototype;
             internal float WidthScale, HeightScale;
             internal Color32 Color;
             internal readonly Dictionary<int, object> Properties = new Dictionary<int, object>(6);
-            internal readonly BoxedVectors Boxes = new BoxedVectors(4);
+            internal readonly BoxedVectors Boxes = new BoxedVectors(3);
             internal object SquashBox;
             internal float Squash = float.NaN;
-            internal Matrix4x4 BendMatrix = Matrix4x4.identity;
-            internal object BendMatrixBox = s_Identity;
+            internal readonly object BendMatrixBox = (object)Matrix4x4.identity;
+            internal readonly object WindBox = (object)Vector4.zero;
         }
 
         /// <summary>The width of a legacy tree's billboard over its bounds' widest reach (both
@@ -365,23 +366,33 @@ namespace UnityEngine
             var props = tree.Properties;
             if (Compat.RenderingMeasured)
             {
+                // Terrain legacy tree wind AABB is centered at part.Position with extents scaled by
+                // |WidthScale| / |HeightScale| (measured: tests/projects/treewind terrain.offsetBoundsCenter).
+                float absW = Mathf.Abs(tree.WidthScale);
+                float absH = Mathf.Abs(tree.HeightScale);
                 var treeBounds = new Bounds(part.Position, new Vector3(
-                    2f * p.BoundsExtents.x * tree.WidthScale,
-                    2f * p.BoundsExtents.y * tree.HeightScale,
-                    2f * p.BoundsExtents.z * tree.WidthScale));
+                    2f * p.BoundsExtents.x * absW,
+                    2f * p.BoundsExtents.y * absH,
+                    2f * p.BoundsExtents.z * absW));
                 WindZone.CalculateTreeBend(treeBounds, p.BendFactor * fadeFactor, Time.timeSinceLevelLoad, out var bend, out var wind);
                 if (bend == Matrix4x4.identity)
                 {
-                    tree.BendMatrix = Matrix4x4.identity;
-                    tree.BendMatrixBox = s_Identity;
+                    props[s_TerrainEngineBendTree] = s_Identity;
                 }
-                else if (tree.BendMatrix != bend)
+                else
                 {
-                    tree.BendMatrix = bend;
-                    tree.BendMatrixBox = bend;
+                    System.Runtime.CompilerServices.Unsafe.Unbox<Matrix4x4>(tree.BendMatrixBox) = bend;
+                    props[s_TerrainEngineBendTree] = tree.BendMatrixBox;
                 }
-                props[s_TerrainEngineBendTree] = tree.BendMatrixBox;
-                props[s_Wind] = wind == Vector4.zero ? s_NoWind : tree.Boxes.Box(3, wind);
+                if (wind == Vector4.zero)
+                {
+                    props[s_Wind] = s_NoWind;
+                }
+                else
+                {
+                    System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(tree.WindBox) = wind;
+                    props[s_Wind] = tree.WindBox;
+                }
             }
             else
             {

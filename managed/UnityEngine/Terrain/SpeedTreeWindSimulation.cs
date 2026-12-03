@@ -922,14 +922,30 @@ namespace UnityEngine
             for (int p = first; p < BufferParams; p++) *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = Vector4.zero;
         }
 
-        /// <summary>Clears a standalone non-SpeedTree <see cref="Tree"/> renderer's root property block
-        /// before <see cref="Renderer.DrawnMaterial"/> runs, matching Unity 6000.0.71f1 simple tree
-        /// wind property replacement (<c>tests/projects/treewind</c> <c>standalone.mpbUserColor</c>).</summary>
+        /// <summary>Replaces a standalone non-SpeedTree <see cref="Tree"/> mesh renderer's root
+        /// property block with local-space <c>_Wind</c> before <see cref="Renderer.DrawnMaterial"/>
+        /// runs, matching Unity 6000.0.71f1 (<c>tests/projects/treewind</c> <c>standalone.*</c>,
+        /// including <c>mpbHasBlockAfterRender</c>, <c>mpbGetWindAfterRender</c>, and zero-wind
+        /// <c>mpbNoWind*</c>).</summary>
         internal static void PrepareSimpleWind(Renderer renderer)
         {
-            if (!Compat.RenderingMeasured || s_Trees.Count == 0 || renderer == null || renderer is TreeRenderer) return;
+            if (!Compat.RenderingMeasured || s_Trees.Count == 0 || renderer == null
+                || renderer is TreeRenderer || !FrameBuilder.IsMeshLike(renderer))
+                return;
             if (!s_Trees.TryGetValue(renderer.m_GameObject, out var tree) || tree.windAsset != null) return;
-            renderer.m_PropertyBlock = null;
+            Vector4 simpleWind = WindZone.ComputeWindForce(renderer.bounds, Time.timeSinceLevelLoad);
+            if (simpleWind != Vector4.zero)
+            {
+                Vector3 local = renderer.transform.InverseTransformDirection(new Vector3(simpleWind.x, simpleWind.y, simpleWind.z));
+                simpleWind = new Vector4(local.x, local.y, local.z, simpleWind.w);
+            }
+            var block = renderer.m_OwnBlock ??= new MaterialPropertyBlock();
+            bool changed = block.ReplaceWithBoxedVector(s_SimpleWindId, tree.SimpleWindBox(), simpleWind);
+            if (changed || !ReferenceEquals(renderer.m_PropertyBlock, block))
+            {
+                renderer.m_PropertyBlock = block;
+                renderer.Dirty();
+            }
         }
 
         /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
@@ -939,19 +955,7 @@ namespace UnityEngine
         {
             if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree)) return properties;
             var asset = tree.windAsset;
-            if (asset == null)
-            {
-                if (!Compat.RenderingMeasured || renderer is TreeRenderer) return properties;
-                Vector4 simpleWind = WindZone.ComputeWindForce(renderer.bounds, Time.timeSinceLevelLoad);
-                if (simpleWind != Vector4.zero)
-                {
-                    Vector3 local = renderer.transform.InverseTransformDirection(new Vector3(simpleWind.x, simpleWind.y, simpleWind.z));
-                    simpleWind = new Vector4(local.x, local.y, local.z, simpleWind.w);
-                }
-                var simple = DrawPropertyPool.Copy(properties);
-                simple[s_SimpleWindId] = simpleWind == Vector4.zero ? s_ZeroVector : tree.BoxSimpleWind(simpleWind);
-                return simple;
-            }
+            if (asset == null) return properties;
             if (s_AnyWind) tree.m_DrawnWithWind = true;
             if (asset.IsSpeedTree8)
             {

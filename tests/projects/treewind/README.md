@@ -6,12 +6,15 @@ in `Reference/unity-6000.0.71f1/`). Tolerance `1e-3`.
 
 * `standalone.*`: standalone `Tree` (`windAsset == null`) `_Wind` with no wind, directional wind,
   rotated tree (`InverseTransformDirection`), non-uniformly scaled tree, negatively scaled
-  `WindZone` parent, spatial and temporal pulse, spherical `WindZone` inside/outside (75% height
+  `WindZone` parent, spatial and temporal pulse, post-`SceneManager.LoadScene` clock check
+  (`Time.timeSinceLevelLoad` vs `Time.time`), spherical `WindZone` inside/outside (75% height
   target), multi-zone sum, disabled `WindZone`, non-`Tree` renderer control, and user
-  `MaterialPropertyBlock` interaction.
+  `MaterialPropertyBlock` replacement (`HasPropertyBlock`, `GetPropertyBlock` for `_Wind` and
+  `_UserColor` with and without wind zones).
 * `terrain.*`: Terrain legacy tree `_Wind` and `_TerrainEngineBendTree` with no wind,
   `bendFactor = 0` vs `1`, diagonal directional wind, billboard cross-fade squash attenuation,
-  pulsing wind on an offset terrain, and spherical wind on a scaled prototype/instance.
+  pulsing wind on an offset terrain, post-`SceneManager.LoadScene` clock check, spherical wind on
+  a scaled prototype/instance, and offset `mesh.bounds.center` control (`WindTreeOffset.prefab`).
 
     python3 tests/projects/treewind/run.py --label L record   # twice, then publish
     python3 tests/projects/treewind/run.py publish L1 L2
