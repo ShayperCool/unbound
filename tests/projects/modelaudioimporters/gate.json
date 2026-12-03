@@ -10,6 +10,7 @@
     "managed/UnityEngine/Editor/SessionImports.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "crates/unbound-assets/src/audio.rs",
+    "crates/unbound-assets/src/model.rs",
     "crates/unbound-assets/src/model/",
     "crates/unbound-assets/src/new_meta/",
     "tests/projects/importermeta/Assets/Audio.meta",
