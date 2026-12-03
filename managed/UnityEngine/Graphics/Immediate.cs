@@ -451,8 +451,13 @@ namespace Unbound.Runtime
         /// <summary>Immediate drawing goes into the active render texture (the screen when none).</summary>
         internal static void EnsureActiveTarget()
         {
-            ulong handle = ActiveTargetHandle();
-            if (GfxStream.Current.Color != handle) GfxStream.SetTarget(handle);
+            var active = UnityEngine.RenderTexture.ActiveTarget;
+            ulong handle;
+            int layers = 1;
+            if (active != null) { handle = active.EnsureCreated(); layers = GfxStream.LayersOf(active); }
+            else if (GraphicsTexture.ActiveStandalone is { } gt) { handle = gt.Handle; layers = gt.GpuLayers; }
+            else handle = GuiRender.Painting && GuiRender.PassTarget == null ? GuiRender.PassGfxTarget : 0;
+            if (GfxStream.Current.Color != handle) GfxStream.SetTarget(handle, 0, 0, 0, layers);
         }
 
         // ------------------------------------------------------------ GL.Begin / End
