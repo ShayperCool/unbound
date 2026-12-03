@@ -2493,6 +2493,60 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "abstract",
+      "type": "UnityEditor.Profiling.FrameDataView"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+GfxResourceInfo"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+MarkerInfo"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+MarkerMetadataInfo"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+MethodInfo"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+UnityObjectInfo"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.FrameDataView+UnityObjectNativeTypeInfo"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.Profiling.HierarchyFrameDataView"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.ProfilerCategoryInfo"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "static",
       "type": "UnityEditor.Profiling.ProfilerEditorUtility"
     },
@@ -2501,6 +2555,18 @@
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditor.Profiling.ProfilerTimeSampleSelection"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.Profiling.RawFrameDataView"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Profiling.RawFrameDataView+FlowEvent"
     },
     {
       "category": "class",
@@ -4067,6 +4133,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditorInternal.PackageManifest"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditorInternal.ProfilerDriver"
     },
     {
       "category": "class",
