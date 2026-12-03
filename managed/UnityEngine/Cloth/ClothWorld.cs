@@ -12,16 +12,38 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ClothWorld
     {
+        // Dedicated cloth acceleration RNG (independent of UnityEngine.Random; measured on Unity 6000.0.71f1,
+        // tests/projects/clothrandomaccel). Initial seed 49415 (0xc107).
+        internal const int ClothRandInitialSeed = 49415;
         static readonly List<Cloth> s_Cloths = new List<Cloth>();
         static readonly List<Cloth> s_StepCloths = new List<Cloth>();
+        static Random.State s_ClothRand = Random.State.FromSeed(ClothRandInitialSeed);
         static bool s_Registered;
         static int s_Steps;
+        static float s_AccumulatedDt;
+
+        internal static Vector3 SampleClothAcceleration(Vector3 externalAcceleration, Vector3 randomAcceleration)
+        {
+            float ux = s_ClothRand.NextValue();
+            float uy = s_ClothRand.NextValue();
+            float uz = s_ClothRand.NextValue();
+            return new Vector3(
+                (1f - ux) * randomAcceleration.x - ux * randomAcceleration.x + externalAcceleration.x,
+                (1f - uy) * randomAcceleration.y - uy * randomAcceleration.y + externalAcceleration.y,
+                (1f - uz) * randomAcceleration.z - uz * randomAcceleration.z + externalAcceleration.z);
+        }
+
+        internal static void ResetClothRandom() => s_ClothRand = Random.State.FromSeed(ClothRandInitialSeed);
 
         internal static void EnsureRegistered()
         {
             if (s_Registered) return;
             s_Registered = true;
-            PlayerLoopDriver.Register(typeof(PL.FixedUpdate.PhysicsFixedUpdate), () => s_Steps++);
+            PlayerLoopDriver.Register(typeof(PL.FixedUpdate.PhysicsFixedUpdate), () =>
+            {
+                s_Steps++;
+                s_AccumulatedDt += Time.fixedDeltaTime;
+            });
             PlayerLoopDriver.Register(typeof(PL.PostLateUpdate.PhysicsSkinnedClothBeginUpdate), Step);
         }
 
@@ -46,6 +68,8 @@ namespace Unbound.Runtime
             foreach (var cloth in s_Cloths) cloth.Release();
             s_Cloths.Clear();
             s_Steps = 0;
+            s_AccumulatedDt = 0f;
+            ResetClothRandom();
         }
 
         internal static void ResolveInterCollisionParams(out float distance, out float stiffness, out int iterations)
@@ -69,12 +93,27 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static void ResolveStepSchedule(int steps, float accumulatedDt, float fixedDeltaTime, out int iterations, out float dt)
+        {
+            if (Compat.ClothInterCollisionMeasured)
+            {
+                iterations = 1;
+                dt = accumulatedDt;
+            }
+            else
+            {
+                iterations = steps;
+                dt = fixedDeltaTime;
+            }
+        }
+
         static unsafe void Step()
         {
             int steps = s_Steps;
+            float accumulatedDt = s_AccumulatedDt;
             s_Steps = 0;
+            s_AccumulatedDt = 0f;
             if (steps == 0 || s_Cloths.Count == 0) return;
-            float dt = Time.fixedDeltaTime;
             ResolveInterCollisionParams(out float icDist, out float icStiff, out int icIter);
             if (Compat.ClothInterCollisionMeasured)
             {
@@ -86,7 +125,12 @@ namespace Unbound.Runtime
             s_StepCloths.AddRange(s_Cloths);
             try
             {
-                for (int k = 0; k < steps; k++)
+                // Matches Unity 6000.0.71f1 (tests/projects/clothrandomaccel multi_step.*):
+                // accumulated FixedUpdate delta time runs a single cloth update per frame
+                // (sampling randomAcceleration once per frame). Unmeasured releases keep
+                // the previous per-fixed-step loop.
+                ResolveStepSchedule(steps, accumulatedDt, Time.fixedDeltaTime, out int iterations, out float dt);
+                for (int k = 0; k < iterations; k++)
                 {
                     bool any = false;
                     for (int i = 0; i < s_StepCloths.Count; i++)
@@ -159,6 +203,7 @@ namespace Unbound.Runtime
         [LibraryImport(Library)] internal static partial void uac_cloth_set_frame(ulong cloth, Vector3 position, Quaternion rotation);
         [LibraryImport(Library)] internal static partial void uac_cloth_teleport(ulong cloth, Vector3 position, Quaternion rotation);
         [LibraryImport(Library)] internal static partial void uac_cloth_clear_inertia(ulong cloth);
+        [LibraryImport(Library)] internal static partial void uac_cloth_set_particle_acceleration(ulong cloth, Vector3 accel, int clear);
         [LibraryImport(Library)] internal static partial void uac_cloth_motion_constraints(ulong cloth, float* values, int count);
         [LibraryImport(Library)] internal static partial void uac_cloth_separation_constraints(ulong cloth, float* values, int count);
         [LibraryImport(Library)] internal static partial void uac_cloth_collision(ulong cloth, float* spheres, int sphereCount, uint* capsules, int capsuleCount);
