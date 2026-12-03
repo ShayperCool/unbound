@@ -280,7 +280,7 @@ namespace Unbound.Runtime.Playables
                 mat.SetTexture(firstTexPropId, lastTex);
             }
 
-            var prevActive = RenderTexture.ActiveTarget;
+            var prevActive = RenderTexture.SaveActive();
             var saved = GfxStream.Current;
             try
             {
@@ -292,7 +292,7 @@ namespace Unbound.Runtime.Playables
             finally
             {
                 GfxStream.Restore(saved);
-                RenderTexture.SetActiveQuietly(prevActive);
+                RenderTexture.RestoreActive(prevActive);
             }
         }
     }
@@ -353,7 +353,7 @@ namespace Unbound.Runtime.Playables
             var mat = GetMixMaterial();
             if (mat == null) return;
 
-            var prevActive = RenderTexture.ActiveTarget;
+            var prevActive = RenderTexture.SaveActive();
             var saved = GfxStream.Current;
             try
             {
@@ -371,7 +371,7 @@ namespace Unbound.Runtime.Playables
                 mat.SetTexture(s_MainTex, null);
                 mat.SetTexture(s_SecondTex, null);
                 GfxStream.Restore(saved);
-                RenderTexture.SetActiveQuietly(prevActive);
+                RenderTexture.RestoreActive(prevActive);
             }
         }
     }
@@ -449,7 +449,7 @@ namespace Unbound.Runtime.Playables
 
         static void ClearTarget(RenderTexture target)
         {
-            var prevActive = RenderTexture.ActiveTarget;
+            var prevActive = RenderTexture.SaveActive();
             var saved = GfxStream.Current;
             try
             {
@@ -460,7 +460,7 @@ namespace Unbound.Runtime.Playables
             finally
             {
                 GfxStream.Restore(saved);
-                RenderTexture.SetActiveQuietly(prevActive);
+                RenderTexture.RestoreActive(prevActive);
             }
         }
 
