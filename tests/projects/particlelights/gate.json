@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/particlelights/run.py gate"
+  ],
+  "summary": "particlelights: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Particles/ParticleSystem.Lights.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.Initialization.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.ModuleRandom.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.Simulation.cs",
+    "managed/UnityEngine/Particles/ParticleTypes.cs",
+    "managed/UnityEngine/Graphics/ForwardLights.cs",
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/Packages/",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}

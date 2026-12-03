@@ -130,7 +130,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TriggerSerialsAndThe3DSetterMarksUseSeparateBits()
         {
-            Assert.Equal(0u, (ParticleSystem.Particle.FlagRotation3DSet | ParticleSystem.Particle.FlagSize3DSet) & ParticleSystem.TriggerSerialMask);
+            Assert.Equal(0u, (ParticleSystem.Particle.FlagRotation3DSet | ParticleSystem.Particle.FlagSize3DSet | ParticleSystem.Particle.FlagHasLight) & ParticleSystem.TriggerSerialMask);
             var ps = Make("serial");
             try
             {
