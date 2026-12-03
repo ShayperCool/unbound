@@ -18,6 +18,7 @@
     "managed/UnityEngine/Runtime/ConnectionMessageRegistry.cs",
     "managed/UnityEngine/Editor/EditorApplication.cs",
     "managed/UnityEngine/Editor/EditorViews.cs",
+    "managed/UnityEngine/Profiling/MemoryProfiler.cs",
     "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
     "crates/unbound-assets/src/serialized.rs"
   ]
