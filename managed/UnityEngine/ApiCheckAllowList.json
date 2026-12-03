@@ -142,6 +142,13 @@
   {
     "Release": "6000.0.71f1",
     "Category": "interfaces",
+    "Type": "UnityEditor.ProfilerWindow",
+    "Message": "type interfaces is UnityEditorInternal.IProfilerWindowController, Unity's is Unity.Profiling.Editor.UI.BottlenecksChartViewController+IResponder,UnityEditor.IHasCustomMenu,UnityEditor.Profiling.ProfilerModulesDropdownWindow+IResponder,UnityEditorInternal.IProfilerWindowController",
+    "Reason": "Q820-profiling-editor: UnityEditor.ProfilerWindow implements IProfilerWindowController (tests/projects/profilerview); IHasCustomMenu, ProfilerModulesDropdownWindow+IResponder, and BottlenecksChartViewController+IResponder remain queued in generated stubs until Profiler window UI menus, module dropdown, and bottlenecks chart are implemented with divergent-state controls."
+  },
+  {
+    "Release": "6000.0.71f1",
+    "Category": "interfaces",
     "Type": "UnityEditor.SceneView",
     "Message": "type interfaces is , Unity's is UnityEditor.IHasCustomMenu,UnityEditor.Overlays.ISupportsOverlays",
     "Reason": "Q410-Editor-interfaces: UnityEditor.SceneView needs custom menus and overlay owner registration. Selected interface members must use that state and receive divergent-state controls rather than empty implementations."

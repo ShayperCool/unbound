@@ -88,28 +88,10 @@ namespace Unity.IO.LowLevel.Unsafe
 }
 namespace Unity.Profiling.Memory
 {
-    [global::System.Flags]
-    public enum CaptureFlags : uint
-    {
-        ManagedObjects = 1U,
-        NativeObjects = 2U,
-        NativeAllocations = 4U,
-        NativeAllocationSites = 8U,
-        NativeStackTraces = 16U,
-    }
     unsafe static partial class MemoryProfiler
     {
         [global::Unbound.Stub] internal static void StartedCompilationCallback(object msg) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.StartedCompilationCallback"); }
         [global::Unbound.Stub] internal static void FinishedCompilationCallback(object msg) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.FinishedCompilationCallback"); }
-        [global::Unbound.Stub] public static void TakeSnapshot(string path, global::System.Action<string, bool> finishCallback, global::Unity.Profiling.Memory.CaptureFlags captureFlags = (global::Unity.Profiling.Memory.CaptureFlags)3U) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot"); }
-        [global::Unbound.Stub] public static void TakeSnapshot(string path, global::System.Action<string, bool> finishCallback, global::System.Action<string, bool, global::Unity.Profiling.DebugScreenCapture> screenshotCallback, global::Unity.Profiling.Memory.CaptureFlags captureFlags = (global::Unity.Profiling.Memory.CaptureFlags)3U) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot"); }
-        [global::Unbound.Stub] public static void TakeTempSnapshot(global::System.Action<string, bool> finishCallback, global::Unity.Profiling.Memory.CaptureFlags captureFlags = (global::Unity.Profiling.Memory.CaptureFlags)3U) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeTempSnapshot"); }
-        [global::Unbound.Stub] internal static int WriteIntToByteArray(byte[] array, int offset, int value) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.WriteIntToByteArray"); return default; }
-        [global::Unbound.Stub] internal static int WriteStringToByteArray(byte[] array, int offset, string value) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.WriteStringToByteArray"); return default; }
-    }
-    unsafe partial class MemorySnapshotMetadata
-    {
-        internal byte[] Data { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Data"); return global::System.Array.Empty<byte>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Data"); } }
     }
 }
 namespace UnityEditor.Experimental

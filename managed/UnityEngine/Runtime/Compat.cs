@@ -1885,6 +1885,15 @@ namespace Unbound.Runtime
         internal const string TerrainWizardsAndLayersFamily = "6000.0";
         internal static bool TerrainWizardsAndLayersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>ProfilerModule</c>, <c>ProfilerModuleViewController</c>,
+        /// <c>ProfilerModuleTypeValidator</c>, <c>StandardDetailsViewController</c>,
+        /// <c>ProfilerEditorUtility</c>, <c>MemoryProfiler</c>, and frame data views
+        /// (<c>FrameDataView</c>, <c>RawFrameDataView</c>, <c>HierarchyFrameDataView</c>)
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/profilerview</c>). Other release
+        /// families report <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string ProfilerViewFamily = "6000.0";
+        internal static bool ProfilerViewMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

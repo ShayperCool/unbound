@@ -355,6 +355,7 @@ namespace UnityEditor
             UnityEditor.TerrainLayerInspector.ClearDomainState();
             global::PreviewGUI.ClearDomainState();
             UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.ClearDomainState();
+            Unity.Profiling.Memory.MemoryProfiler.ClearDomainState();
             Unity.CodeEditor.CodeEditor.ClearDomainState(oldContext);
             UnityEditor.Remote.GenericRemote.ClearDomainState(oldContext);
             UnityEditor.PackageManager.UI.PackageManagerExtensions.ClearDomainState(oldContext);
