@@ -749,6 +749,131 @@ namespace UnityEditor
                 : Array.Empty<string>();
         }
 
+        /// <summary>Every asset label present across the database with its asset count
+        /// (case-sensitive; labels with count 0 are omitted; matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbtexturerest assetdb/allLabels/custom).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        internal static Dictionary<string, float> GetAllLabels()
+        {
+            var result = new Dictionary<string, float>(StringComparer.Ordinal);
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAllLabels");
+                return result;
+            }
+            foreach (var entry in Entries)
+            {
+                if (entry.Labels == null || entry.Labels.Length == 0) continue;
+                foreach (var label in entry.Labels)
+                {
+                    if (string.IsNullOrEmpty(label)) continue;
+                    result.TryGetValue(label, out float count);
+                    result[label] = count + 1f;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>A content hash identifying the current state of the asset at
+        /// <paramref name="path"/> and its <c>.meta</c>; returns an invalid all-zero hash for
+        /// null, empty, or missing assets (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbtexturerest assetdb/depHash/*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        public static Hash128 GetAssetDependencyHash(string path)
+        {
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAssetDependencyHash");
+                return default;
+            }
+            if (string.IsNullOrEmpty(path)) return default;
+            if (SettingsAssets.AtPath(path) is SettingsFile settings)
+                return ComputeAssetDependencyHash(settings.Guid, settings.AssetPath);
+            var entry = ListedEntry(path);
+            return entry == null ? default : ComputeAssetDependencyHash(entry.Guid, entry.Path);
+        }
+
+        /// <summary>A content hash identifying the current state of the asset with
+        /// <paramref name="guid"/> and its <c>.meta</c>; returns an invalid all-zero hash for
+        /// empty or unknown GUIDs (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbtexturerest assetdb/depHash/*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        public static Hash128 GetAssetDependencyHash(GUID guid)
+        {
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAssetDependencyHash");
+                return default;
+            }
+            if (guid.Empty()) return default;
+            string guidStr = guid.ToString();
+            if (SettingsAssets.ByGuid(guidStr) is SettingsFile settings)
+                return ComputeAssetDependencyHash(settings.Guid, settings.AssetPath);
+            _ = Entries;
+            return s_ByGuid.TryGetValue(guidStr, out var entry)
+                ? ComputeAssetDependencyHash(entry.Guid, entry.Path)
+                : default;
+        }
+
+        static Hash128 ComputeAssetDependencyHash(string guid, string canonicalPath)
+        {
+            using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            void AppendString(string s)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(s ?? "");
+                hasher.AppendData(BitConverter.GetBytes(bytes.Length));
+                hasher.AppendData(bytes);
+            }
+            void AppendFile(string diskPath)
+            {
+                if (string.IsNullOrEmpty(diskPath))
+                {
+                    hasher.AppendData(new byte[] { 0 });
+                    return;
+                }
+                if (System.IO.File.Exists(diskPath))
+                {
+                    hasher.AppendData(new byte[] { 1 });
+                    using var stream = System.IO.File.OpenRead(diskPath);
+                    hasher.AppendData(BitConverter.GetBytes(stream.Length));
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        hasher.AppendData(buffer, 0, read);
+                }
+                else if (System.IO.Directory.Exists(diskPath))
+                {
+                    hasher.AppendData(new byte[] { 2 });
+                }
+                else
+                {
+                    hasher.AppendData(new byte[] { 0 });
+                }
+            }
+            AppendString("Unbound.AssetDependencyHash.v1");
+            AppendString((guid ?? "").ToLowerInvariant());
+            AppendString(canonicalPath ?? "");
+            string file = string.IsNullOrEmpty(ProjectInfo.ProjectPath) ? null : FileOf(canonicalPath);
+            try
+            {
+                AppendFile(file);
+                AppendFile(file != null ? file + ".meta" : null);
+            }
+            catch (System.IO.IOException)
+            {
+                return default;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return default;
+            }
+            byte[] digest = hasher.GetHashAndReset();
+            ulong lo = BitConverter.ToUInt64(digest, 0);
+            ulong hi = BitConverter.ToUInt64(digest, 8);
+            if (lo == 0 && hi == 0) lo = 1;
+            return new Hash128(lo, hi);
+        }
+
         /// <summary>Writes edited settings assets (in Edit mode, as the Editor) and the files of
         /// dirty assets, in both modes (<see cref="AssetFiles"/>).</summary>
         public static void SaveAssets()

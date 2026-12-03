@@ -113,7 +113,7 @@ namespace UnityEditor
 
         static GUIStyle Style(string name)
         {
-            var style = GUI.skin.FindStyle(name);
+            var style = GUI.CurrentSkin.FindStyle(name);
             if (style != null) return style;
             if (!s_Styles.TryGetValue(name, out style)) s_Styles[name] = style = new GUIStyle { name = name };
             return style;
@@ -121,6 +121,7 @@ namespace UnityEditor
 
         internal static void DrawPreview(IPreviewable defaultPreview, Rect previewArea, Object[] targets)
         {
+            if (targets == null) throw Unbound.Runtime.MonoExceptions.NullReference();
             string text = string.Empty;
             var evt = Event.current;
             if (targets.Length > 1)
@@ -140,6 +141,7 @@ namespace UnityEditor
                 float size = Mathf.Min(cell.x, cell.y - kPreviewLabelHeight);
                 if (fixedSize) size = Mathf.Min(size, kPreviewMinSize);
                 // A double click on a target selects it.
+                if (evt == null) throw Unbound.Runtime.MonoExceptions.NullReference();
                 bool selectingOne = evt.type == EventType.MouseDown && evt.button == 0 && evt.clickCount == 2 && previewArea.Contains(evt.mousePosition);
 
                 defaultPreview.ResetTarget();
@@ -174,12 +176,14 @@ namespace UnityEditor
                 }
                 // Back at the first target: the code around reads `target` again.
                 defaultPreview.ResetTarget();
-                if (Event.current.type == EventType.Repaint) text = string.Format("Previewing {0} of {1} Objects", count, targets.Length);
+                var afterGrid = Event.current ?? throw Unbound.Runtime.MonoExceptions.NullReference();
+                if (afterGrid.type == EventType.Repaint) text = string.Format("Previewing {0} of {1} Objects", count, targets.Length);
             }
             else
             {
                 defaultPreview.OnInteractivePreviewGUI(previewArea, Style("PreBackground"));
-                if (Event.current.type == EventType.Repaint)
+                var afterSingle = Event.current ?? throw Unbound.Runtime.MonoExceptions.NullReference();
+                if (afterSingle.type == EventType.Repaint)
                 {
                     text = defaultPreview.GetInfoString();
                     if (text != string.Empty) text = string.Format("{0}\n{1}", defaultPreview.target.name, text.Replace("\n", "   "));
@@ -187,7 +191,8 @@ namespace UnityEditor
             }
             // The info line over the preview's bottom is painted only (a drop-shadow label in the
             // Editor skin's overlay style): Unbound's GUI passes have no Repaint.
-            if (Event.current.type == EventType.Repaint && text != string.Empty)
+            var finalEvent = Event.current ?? throw Unbound.Runtime.MonoExceptions.NullReference();
+            if (finalEvent.type == EventType.Repaint && text != string.Empty)
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectPreview.DrawPreview (info label)");
         }
 

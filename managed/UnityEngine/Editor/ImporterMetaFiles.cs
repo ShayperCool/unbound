@@ -173,7 +173,11 @@ namespace Unbound.Runtime
             // (ImporterMeta.LayOut); the file's own section is what that conversion reads.
             var fileSection = section.Clone();
             bool oldest = type == "TextureImporter" && layout != null && layout.ConvertsOldest(section);
-            if (type == "TextureImporter") MatchPlatforms(section, settings);
+            if (type == "TextureImporter")
+            {
+                MatchPlatforms(section, settings);
+                MatchSpriteSheetSprites(section, settings);
+            }
             else if (type == "AudioImporter") MatchAudioPlatformOverrides(section, settings);
             else if (type == "ModelImporter") MatchModelDynamicFields(section, settings);
             Patch(section, settings, "", unwritten);
@@ -311,6 +315,71 @@ namespace Unbound.Runtime
             list.Items.Clear();
             list.Items.AddRange(items);
             list.Flow = items.Count == 0;
+        }
+
+        /// <summary>Syncs <c>TextureImporter.spriteSheet.sprites</c> from <paramref name="settings"/>
+        /// into <paramref name="section"/> when the slice list differs, keeping unchanged files
+        /// untouched (matches Unity 6000.0.71f1, tests/projects/assetdbtexturerest).</summary>
+        static void MatchSpriteSheetSprites(YText section, YNode settings)
+        {
+            if (settings?.Get("spriteSheet") is not { Kind: YKind.Map } setSheet
+                || setSheet.Get("sprites") is not { Kind: YKind.Seq } wantedSprites
+                || section.Get("spriteSheet") is not { Kind: YKind.Map } secSheet)
+                return;
+            var existingSprites = secSheet.Get("sprites");
+            if (existingSprites != null && SameNode(existingSprites, wantedSprites)) return;
+            if (existingSprites == null && wantedSprites.Items.Length == 0) return;
+            var seq = YText.Seq(flow: wantedSprites.Items.Length == 0);
+            foreach (var item in wantedSprites.Items)
+                seq.Items.Add(SpriteEntryToYText(item));
+            secSheet.Set("sprites", seq);
+        }
+
+        static YText SpriteEntryToYText(YNode entry)
+        {
+            if (entry?.Kind != YKind.Map) return FromNode(entry);
+            var map = YText.Map();
+            for (int i = 0; i < entry.Keys.Length; i++)
+            {
+                string key = entry.Keys[i];
+                var val = entry.Values[i];
+                if ((key == "pivot" || key == "border") && val?.Kind == YKind.Map)
+                {
+                    var flowMap = YText.Map(flow: true);
+                    flowMap.Raw = null;
+                    for (int j = 0; j < val.Keys.Length; j++)
+                        flowMap.Add(val.Keys[j], FromNode(val.Values[j]));
+                    map.Add(key, flowMap);
+                }
+                else
+                {
+                    map.Add(key, FromNode(val));
+                }
+            }
+            return map;
+        }
+
+        static bool SameNode(YText existing, YNode wanted)
+        {
+            if (existing == null || wanted == null || existing.Kind != wanted.Kind) return false;
+            switch (wanted.Kind)
+            {
+                case YKind.Scalar:
+                    return existing.Text == (wanted.Scalar ?? "");
+                case YKind.Seq:
+                    if (existing.Items.Count != wanted.Items.Length) return false;
+                    for (int i = 0; i < wanted.Items.Length; i++)
+                        if (!SameNode(existing.Items[i], wanted.Items[i])) return false;
+                    return true;
+                case YKind.Map:
+                    if (existing.Keys.Count != wanted.Keys.Length) return false;
+                    for (int i = 0; i < wanted.Keys.Length; i++)
+                        if (existing.Keys[i] != wanted.Keys[i] || !SameNode(existing.Values[i], wanted.Values[i]))
+                            return false;
+                    return true;
+                default:
+                    return true;
+            }
         }
 
         /// <summary>Syncs <c>AudioImporter.platformSettingOverrides</c> from <paramref name="settings"/>
@@ -570,6 +639,7 @@ namespace Unbound.Runtime
             var older = new List<string>();
             var arranged = layout.Arrange((oldest != null ? oldest.File : root.Get(importerType)).Clone(), older, oldest != null);
             var placed = new List<string>();
+            if (importerType == "TextureImporter") MatchSpriteSheetSprites(arranged, settings);
             // The oldest layout's settings are written as the Editor converts them.
             Patch(arranged, oldest != null ? ImporterLayout.WithoutPlatforms(settings) : settings, "", placed);
             common(arranged);
