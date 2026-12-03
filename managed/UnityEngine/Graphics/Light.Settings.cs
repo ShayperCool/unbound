@@ -10,18 +10,49 @@ namespace UnityEngine
         public float luxAtDistance { get; set; } = Compat.DefaultConstructorStateMeasured ? 1f : 0f;
         public bool enableSpotReflector { get; set; } = Compat.DefaultConstructorStateMeasured;
 
-        /// <summary>The per-layer shadow culling distances: a new copy of the 32 layers' distances,
-        /// all 0 (use the shadow distance) until set (Unity 6000.0.71f1, tests/projects/defaultcontrols
-        /// light.layerShadowCullDistances*). Setting them is not implemented yet.</summary>
+        internal float[] m_LayerShadowCullDistances;
+
+        /// <summary>The per-layer shadow culling distances for directional lights: a fresh 32-float
+        /// copy, all 0 until set; setting null or an empty array clears all distances, while any
+        /// other non-32 length throws <see cref="ArgumentException"/> (measured on Unity 6000.0.71f1,
+        /// tests/projects/lightlayershadowcull and tests/projects/defaultcontrols). Not copied by
+        /// <see cref="Object.Instantiate(Object)"/>.</summary>
         public float[] layerShadowCullDistances
         {
             get
             {
-                if (Compat.DefaultConstructorStateMeasured) return new float[LayerCount];
-                Stubs.NotImplemented("UnityEngine.Light.layerShadowCullDistances");
-                return Array.Empty<float>();
+                MainThreadCheck.Check("get_layerShadowCullDistances");
+                ThrowIfDestroyed();
+                if (!Compat.RenderingMeasured)
+                {
+                    if (Compat.DefaultConstructorStateMeasured) return new float[LayerCount];
+                    Stubs.NotImplemented("UnityEngine.Light.layerShadowCullDistances");
+                    return Array.Empty<float>();
+                }
+                var result = new float[LayerCount];
+                if (m_LayerShadowCullDistances != null)
+                    Array.Copy(m_LayerShadowCullDistances, result, LayerCount);
+                return result;
             }
-            [Unbound.Stub] set => Stubs.NotImplemented("UnityEngine.Light.layerShadowCullDistances");
+            set
+            {
+                MainThreadCheck.Check("set_layerShadowCullDistances");
+                ThrowIfDestroyed();
+                if (!Compat.RenderingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Light.layerShadowCullDistances");
+                    return;
+                }
+                if (value == null || value.Length == 0)
+                {
+                    m_LayerShadowCullDistances = null;
+                    return;
+                }
+                if (value.Length != LayerCount)
+                    throw new ArgumentException("Array needs to contain exactly 32 floats for layerShadowCullDistances (or 0/null to clear all distances).");
+                m_LayerShadowCullDistances ??= new float[LayerCount];
+                Array.Copy(value, m_LayerShadowCullDistances, LayerCount);
+            }
         }
 
         /// <summary>The number of layers.</summary>

@@ -446,13 +446,21 @@ namespace Unbound.Runtime
             /// <summary>Whether a shadow caster can shade what the camera sees under a light: for a
             /// directional light, its bounds against the frustum planes the light does not cross
             /// inwards (the frustum swept towards the light); for a point or spot light, against
-            /// the light's range. The layer's cull distance applies too.</summary>
+            /// the light's range. Per-layer shadow cull distances apply too.</summary>
             internal bool SeesCaster(Renderer renderer, Light light)
             {
                 if (renderer.NothingToDraw) return false;
                 renderer.PrepareCullingBounds();
                 var bounds = renderer.CullingBounds;
-                if (!WithinLayerDistance(renderer, bounds)) return false;
+                if (Compat.RenderingMeasured)
+                {
+                    if (!ShadowCasterCulling.WithinLayerDistance(m_Distances, m_Spherical, light, renderer.m_GameObject.m_Layer, bounds, m_Position, m_Forward))
+                        return false;
+                }
+                else if (!WithinLayerDistance(renderer, bounds))
+                {
+                    return false;
+                }
                 var e = bounds.extents;
                 if (e.x <= 0f && e.y <= 0f && e.z <= 0f) return true;
                 if (light.type != LightType.Directional)
@@ -1062,9 +1070,9 @@ namespace Unbound.Runtime
                         renderer.PrepareCullingBounds();
                         // Unknown coarse bounds cannot reject posed geometry. Retain split exclusions
                         // while keeping measured strip face selection and trusted mesh bounds.
-                        var bounds = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer
-                            ? renderer.CullingBounds : default;
-                        if (!ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit, bounds, shadowCulling)) continue;
+                        bool trusted = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
+                        var bounds = trusted ? renderer.CullingBounds : default;
+                        if (!ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit, bounds, shadowCulling, renderer.m_GameObject.m_Layer, trusted)) continue;
                         renderer.MarkRendered();
                     }
                     try { renderer.CollectDraws(context, s_Items); }
@@ -1082,7 +1090,7 @@ namespace Unbound.Runtime
                 if (shadows.HasValue ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
                 if ((filtering.layerMask & (1 << q.Layer)) == 0) continue;
                 if (shadows.HasValue && !ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit,
-                    q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix), shadowCulling)) continue;
+                    q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix), shadowCulling, q.Layer, true)) continue;
                 if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
                 if (!defaultSortingLayer) continue;
                 if (ProceduralMeshes.IsIndirectQuads(q))
