@@ -94,6 +94,9 @@ namespace UnityEngine
             // sRGB destination. The source's edge extends when it is smaller than the screen.
             bool useRenderState = UsesActiveRenderState;
             var active = useRenderState ? RenderTexture.active : null;
+            if (useRenderState && active == null && GraphicsTexture.ActiveStandalone != null)
+                Stubs.Ignored("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture",
+                    "capturing from a standalone active GraphicsTexture is unmeasured; capturing screen instead");
             ulong destination = useRenderState ? renderTexture.EnsureCreated() : 0;
             bool multisampledDestination = useRenderState && renderTexture.antiAliasing > 1;
             if (useRenderState && (destination == 0 || renderTexture.graphicsFormat == GraphicsFormat.None
@@ -206,29 +209,35 @@ namespace UnityEngine
             height = screenHeight * superSize;
             if (superSize == 1)
             {
-                if (fromActiveTarget && UsesActiveRenderState && RenderTexture.active is { } active)
+                if (fromActiveTarget && UsesActiveRenderState)
                 {
-                    // Depth-only and integer attachments have no color bytes to capture.
-                    if (active.graphicsFormat == GraphicsFormat.None
-                        || GraphicsFormatUtility.IsIntegerFormat(active.graphicsFormat)) return null;
-                    // Read the attachment as bound, including its mip and slice.
-                    ulong source = active.EnsureCreated();
-                    if (source == 0) return null;
-                    var bound = GfxStream.Current;
-                    int mip = bound.Color == source ? bound.Mip : 0;
-                    int slice = bound.Color == source ? Math.Max(0, bound.Slice) : 0;
-                    int readWidth = Math.Min(width, Math.Max(1, active.width >> mip));
-                    int readHeight = Math.Min(height, Math.Max(1, active.height >> mip));
-                    var bytes = Native.ReadTexture(source, mip, slice, 0, 0, readWidth, readHeight,
-                        asFloat: false, currentAttachment: true);
-                    if (bytes == null || (readWidth == width && readHeight == height)) return bytes;
-                    if (bytes.Length != readWidth * readHeight * 4) return null;
-                    // The overlapping rectangle is the reproducible part of the capture.
-                    // Keep transparent black in the rest of the screen-sized texture.
-                    var padded = new byte[width * height * 4];
-                    for (int row = 0; row < readHeight; row++)
-                        Buffer.BlockCopy(bytes, row * readWidth * 4, padded, row * width * 4, readWidth * 4);
-                    return padded;
+                    if (RenderTexture.active is { } active)
+                    {
+                        // Depth-only and integer attachments have no color bytes to capture.
+                        if (active.graphicsFormat == GraphicsFormat.None
+                            || GraphicsFormatUtility.IsIntegerFormat(active.graphicsFormat)) return null;
+                        // Read the attachment as bound, including its mip and slice.
+                        ulong source = active.EnsureCreated();
+                        if (source == 0) return null;
+                        var bound = GfxStream.Current;
+                        int mip = bound.Color == source ? bound.Mip : 0;
+                        int slice = bound.Color == source ? Math.Max(0, bound.Slice) : 0;
+                        int readWidth = Math.Min(width, Math.Max(1, active.width >> mip));
+                        int readHeight = Math.Min(height, Math.Max(1, active.height >> mip));
+                        var bytes = Native.ReadTexture(source, mip, slice, 0, 0, readWidth, readHeight,
+                            asFloat: false, currentAttachment: true);
+                        if (bytes == null || (readWidth == width && readHeight == height)) return bytes;
+                        if (bytes.Length != readWidth * readHeight * 4) return null;
+                        // The overlapping rectangle is the reproducible part of the capture.
+                        // Keep transparent black in the rest of the screen-sized texture.
+                        var padded = new byte[width * height * 4];
+                        for (int row = 0; row < readHeight; row++)
+                            Buffer.BlockCopy(bytes, row * readWidth * 4, padded, row * width * 4, readWidth * 4);
+                        return padded;
+                    }
+                    if (GraphicsTexture.ActiveStandalone != null)
+                        Stubs.Ignored("ScreenCapture.ReadScreen standalone GraphicsTexture",
+                            "capturing from a standalone active GraphicsTexture is unmeasured; capturing screen instead");
                 }
                 return Native.ReadPixels(ScreenHandle, 0, 0, width, height, false);
             }

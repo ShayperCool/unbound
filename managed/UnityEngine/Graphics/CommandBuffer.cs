@@ -756,7 +756,7 @@ namespace UnityEngine.Rendering
                 RenderTexture.SetActiveQuietly(target as RenderTexture);
                 return;
             }
-            Immediate.BlitWith(TextureHandles.Of(target), mat ?? Immediate.BlitCopy, pass, properties, destSlice);
+            Immediate.BlitWith(TextureHandles.Of(target), mat ?? Immediate.BlitCopy, pass, properties, destSlice, layers: GfxStream.LayersOf(target));
             RenderTexture.SetActiveQuietly(target as RenderTexture);
         }, 60);
 

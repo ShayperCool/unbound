@@ -330,6 +330,8 @@ namespace UnityEngine.Tests
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
             Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
+            Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
+            Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");
             try
             {
                 Debug.unityLogger.logHandler = new CaptureHandler(logs);
@@ -406,6 +408,46 @@ namespace UnityEngine.Tests
                 }
                 Assert.Contains(logs, m => m.Contains("BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture", StringComparison.Ordinal));
 
+                // CommandBuffer.Blit into a layered RenderTexture forwards target layers to GfxStream.SetTarget.
+                var arrRt = new RenderTexture(new RenderTextureDescriptor(4, 4, GraphicsFormat.R8G8B8A8_UNorm, 0)
+                {
+                    dimension = TextureDimension.Tex2DArray,
+                    volumeDepth = 3,
+                });
+                arrRt.Create();
+                m_Objects.Add(arrRt);
+                using (var cb = new CommandBuffer { name = "BlitArrayLayers" })
+                {
+                    cb.Blit(t2d, arrRt, mat, 0, -1);
+                    cb.Execute(new CommandBuffer.Context());
+                }
+                Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
+
+                // UploadData(IntPtr, int) checks wrapped Texture before IsRenderTarget or Marshal.Copy.
+                logs.Clear();
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
+                depthRt.graphicsTexture.UploadData(new IntPtr(1), 16);
+                Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData wrapped Texture", StringComparison.Ordinal));
+                Assert.DoesNotContain(logs, m => m.Contains("initialized as a render target", StringComparison.Ordinal));
+
+                // ScreenCapture reading a standalone active GraphicsTexture warns via Stubs.Ignored on measured GL.
+                if (Unbound.Runtime.Compat.RenderingMeasured && Unbound.Runtime.GraphicsDeviceProfile.Current.ScreenCaptureUsesActiveRenderState)
+                {
+                    var captureDst = new RenderTexture(4, 4, 0, RenderTextureFormat.ARGB32);
+                    captureDst.Create();
+                    m_Objects.Add(captureDst);
+                    GraphicsTexture.active = gtRt;
+                    logs.Clear();
+                    ScreenCapture.CaptureScreenshotIntoRenderTexture(captureDst);
+                    Assert.Contains(logs, m => m.Contains("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture", StringComparison.Ordinal));
+                    Assert.Same(gtRt, GraphicsTexture.active);
+                    logs.Clear();
+                    var capTex = ScreenCapture.CaptureScreenshotAsTexture();
+                    if (capTex != null) m_Objects.Add(capTex);
+                    Assert.Contains(logs, m => m.Contains("ScreenCapture.ReadScreen standalone GraphicsTexture", StringComparison.Ordinal));
+                    Assert.Same(gtRt, GraphicsTexture.active);
+                }
+
                 // GuiRender.DrawsIntoGuiPass is false when a standalone GraphicsTexture is active.
                 bool prevPainting = Unbound.Runtime.GuiRender.Painting;
                 var prevPassTarget = Unbound.Runtime.GuiRender.PassTarget;
@@ -436,6 +478,8 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
                 Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
+                Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
+                Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");
                 GraphicsTexture.active = null;
             }
         }
