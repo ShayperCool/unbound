@@ -433,9 +433,9 @@ namespace Unbound.Runtime
         static bool IsFlowSpriteMap(string key, YNode node)
         {
             if (node == null || node.Kind != YKind.Map || node.Keys.Length == 0) return false;
-            if (key is "pivot" or "border" or "position" or "rotation" or "color") return true;
             for (int i = 0; i < node.Values.Length; i++)
                 if (node.Values[i]?.Kind is not (YKind.Scalar or YKind.Null)) return false;
+            if (key is "pivot" or "border" or "position" or "rotation") return true;
             if (node.Keys.Length == 1 && node.Keys[0] == "rgba") return true;
             if (node.Keys.Length == 2 && node.Keys[0] == "x" && node.Keys[1] == "y") return true;
             if (node.Keys.Length == 3 && node.Keys[0] == "x" && node.Keys[1] == "y" && node.Keys[2] == "z") return true;
@@ -446,7 +446,8 @@ namespace Unbound.Runtime
         static string QuoteYamlMapKey(string key)
         {
             if (string.IsNullOrEmpty(key)) return "''";
-            bool needsQuotes = char.IsWhiteSpace(key[0]) || char.IsWhiteSpace(key[key.Length - 1]);
+            bool needsQuotes = char.IsWhiteSpace(key[0]) || char.IsWhiteSpace(key[key.Length - 1])
+                || key[0] is '-' or '?' or '&' or '*' or '!' or '|' or '>' or '%' or '@' or '`';
             for (int i = 0; !needsQuotes && i < key.Length; i++)
             {
                 char c = key[i];

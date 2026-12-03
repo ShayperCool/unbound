@@ -207,9 +207,9 @@ namespace UnityEditor.AssetImporters
 
         protected Object[] extraDataTargets => m_ExtraDataTargets;
 
-        /// <summary>The first target's extra data object; with no extra data type there is no
+        /// <summary>The active target's extra data object; with no extra data type there is no
         /// list to take it from (a NullReferenceException in the Editor too).</summary>
-        protected Object extraDataTarget => m_ExtraDataTargets[0];
+        protected Object extraDataTarget => m_ExtraDataTargets[Compat.AssetDbTextureRestMeasured ? referenceTargetIndex : 0];
 
         protected ExtraDataSerializedObject extraDataSerializedObject
         {

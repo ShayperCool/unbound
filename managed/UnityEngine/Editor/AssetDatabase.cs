@@ -827,6 +827,7 @@ namespace UnityEditor
 
         internal static void InvalidateDependencyHash(string guid, string path = null)
         {
+            if (s_DependencyHashes.Count == 0) return;
             if (!string.IsNullOrEmpty(guid))
             {
                 s_DependencyHashes.Remove(guid);
@@ -1013,7 +1014,11 @@ namespace UnityEditor
             using var write = SessionImports.Write();
             string guidStr = guid.ToString();
             if (SettingsAssets.ByGuid(guidStr) == null) AssetFiles.SaveFileIfDirty(guidStr);
-            InvalidateDependencyHash(guidStr);
+            if (s_DependencyHashes.Count > 0)
+            {
+                string path = s_ByGuid != null && s_ByGuid.TryGetValue(guidStr, out var entry) ? entry.Path : null;
+                InvalidateDependencyHash(guidStr, path);
+            }
         }
 
 
@@ -1044,7 +1049,6 @@ namespace UnityEditor
             var existing = normalized;
             var guid = string.IsNullOrEmpty(existing) ? null : AssetPathToGUID(existing);
             if (string.IsNullOrEmpty(guid)) return;
-            InvalidateDependencyHash(guid, existing);
             if (Editing) s_PendingTransformFlush = true;
             else Transform.FlushAllPendingDirty();
             bool force = (options & ImportAssetOptions.ForceUpdate) != 0;
@@ -1052,6 +1056,7 @@ namespace UnityEditor
             // What an import imports is the session's import, not the next start's.
             if (!changed && VisualEffectImports.Reimport(existing))
             {
+                InvalidateDependencyHash(guid, existing);
                 ProjectImports.Wrote(existing);
                 SessionImports.Imported(existing);
                 return;
@@ -1066,6 +1071,7 @@ namespace UnityEditor
                 if (AssetImporter.TryGetCached(existing) is UnityEditor.U2D.SpriteAtlasImporter cached && EditorUtility.IsDirty(cached))
                     ImporterMeta.Write(cached);
                 UnityEditor.U2D.SpriteAtlasImporter.ReimportAsset(existing, guid);
+                InvalidateDependencyHash(guid, existing);
                 ProjectImports.Wrote(GUIDToAssetPath(guid));
                 SessionImports.Imported(GUIDToAssetPath(guid));
                 return;
@@ -1093,6 +1099,7 @@ namespace UnityEditor
                     ImportNow(guid);
                     return;
                 }
+                if (!Editing) InvalidateDependencyHash(guid, existing);
                 // Reported imported whether or not it changed (tests/projects/scenesave
                 // session-imports plain-import, force-import).
                 SessionImports.Imported(existing);
@@ -1122,6 +1129,7 @@ namespace UnityEditor
         {
             var guid = AssetPathToGUID(path);
             if (string.IsNullOrEmpty(guid)) return;
+            InvalidateDependencyHash(guid, path);
             // Asked for by the asset's own import (its importer or postprocessors): not measured.
             if (AssetDatabaseRuntime.Importing(guid))
                 Stubs.Ignored("AssetDatabase.ImportAsset from an asset's own import", $"does not import it again ({path})");
@@ -1142,6 +1150,7 @@ namespace UnityEditor
         /// import's messages logged now, and reported imported.</summary>
         static void ImportNow(string guid)
         {
+            InvalidateDependencyHash(guid, GUIDToAssetPath(guid));
             ImportUnloadedNow(guid);
             ProjectImports.Wrote(GUIDToAssetPath(guid));
             SessionImports.Imported(GUIDToAssetPath(guid));
