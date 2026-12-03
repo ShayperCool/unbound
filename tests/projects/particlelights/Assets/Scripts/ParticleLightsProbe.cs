@@ -463,6 +463,24 @@ public sealed class ParticleLightsProbe : MonoBehaviour
             RecordRgb("scale.zeroLargeRange", RenderAndSample());
             Cleanup(ps, tpl);
         }
+        {
+            // Local scaling mode under a scaled parent (2,2,2): distinguishes EmitterScale() (1.0) from lossyScale (2.0).
+            var parent = new GameObject("ps_scale_local_parent");
+            parent.transform.localScale = new Vector3(2f, 2f, 2f);
+            var tpl = MakeTemplate(LightType.Point, Color.white, 0.8f, 1.0f);
+            var ps = MakeSystem("ps_scale_local", tpl, (s, r) =>
+            {
+                var m = s.main; m.scalingMode = ParticleSystemScalingMode.Local;
+            });
+            ps.transform.SetParent(parent.transform, false);
+            ps.transform.localScale = Vector3.one;
+            ps.Play();
+            EmitOne(ps, new Vector3(0f, 0f, -1.2f), Vector3.zero, new Color32(255, 255, 255, 255));
+            yield return null;
+            RecordRgb("scale.localParentScaled", RenderAndSample());
+            Cleanup(ps, tpl);
+            Destroy(parent);
+        }
 
         // 6. Spot light orientation along velocity (+Z hits wall, +X misses center, zero vel falls back to +Z).
         {
@@ -583,6 +601,77 @@ public sealed class ParticleLightsProbe : MonoBehaviour
                 EmitOne(ps, new Vector3(StripX[i], 0f, -0.35f), Vector3.zero, new Color32(255, 255, 255, 255));
             yield return null;
             RecordStripR("dist.maxLights2", RenderAndSampleStrip());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Control for maxLights with zero-alpha particles ahead of opaque particles (alphaAffectsIntensity = true).
+            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 0.55f);
+            var ps = MakeSystem("ps_dist_max_zero_alpha", tpl, (s, r) =>
+            {
+                var l = s.lights; l.useRandomDistribution = false; l.ratio = 1f; l.maxLights = 2; l.alphaAffectsIntensity = true;
+            });
+            ps.Play();
+            for (int i = 0; i < StripX.Length; i++)
+                EmitOne(ps, new Vector3(StripX[i], 0f, -0.35f), Vector3.zero,
+                    new Color32(255, 255, 255, (byte)(i < 2 ? 0 : 255)));
+            yield return null;
+            RecordStripR("dist.maxLightsZeroAlpha", RenderAndSampleStrip());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Control for non-random distribution on an unaligned batch (m_Count == 1 before Emit(5)).
+            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 0.55f);
+            var ps = MakeSystem("ps_dist_nonrand_unaligned_emit", tpl, (s, r) =>
+            {
+                var l = s.lights; l.useRandomDistribution = false; l.ratio = 0f;
+            });
+            ps.Play();
+            EmitOne(ps, new Vector3(StripX[0], 0f, -0.35f), Vector3.zero, new Color32(255, 255, 255, 255));
+            var lm = ps.lights;
+            lm.ratio = 0.5f;
+            ps.Emit(5);
+            var buf = new ParticleSystem.Particle[StripX.Length];
+            int n = ps.GetParticles(buf);
+            for (int i = 0; i < n; i++)
+            {
+                buf[i].position = new Vector3(StripX[i], 0f, -0.35f);
+                buf[i].velocity = Vector3.zero;
+                buf[i].startColor = new Color32(255, 255, 255, 255);
+                buf[i].startSize = 1f;
+            }
+            ps.SetParticles(buf, n);
+            yield return null;
+            RecordStripR("dist.nonRandomUnalignedEmit", RenderAndSampleStrip());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Control for non-random distribution on an unaligned Emit(EmitParams, 5) batch (m_Count == 1 before Emit(ep, 5)).
+            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 0.55f);
+            var ps = MakeSystem("ps_dist_nonrand_unaligned_ep", tpl, (s, r) =>
+            {
+                var l = s.lights; l.useRandomDistribution = false; l.ratio = 0f;
+            });
+            ps.Play();
+            EmitOne(ps, new Vector3(StripX[0], 0f, -0.35f), Vector3.zero, new Color32(255, 255, 255, 255));
+            var lm = ps.lights;
+            lm.ratio = 0.5f;
+            var ep = new ParticleSystem.EmitParams
+            {
+                position = new Vector3(0f, 0f, -0.35f),
+                velocity = Vector3.zero,
+                startColor = new Color32(255, 255, 255, 255),
+                startSize = 1f,
+                startLifetime = 10f,
+                applyShapeToPosition = false,
+            };
+            ps.Emit(ep, 5);
+            var buf = new ParticleSystem.Particle[StripX.Length];
+            int n = ps.GetParticles(buf);
+            for (int i = 0; i < n; i++)
+                buf[i].position = new Vector3(StripX[i], 0f, -0.35f);
+            ps.SetParticles(buf, n);
+            yield return null;
+            RecordStripR("dist.nonRandomUnalignedEmitParams", RenderAndSampleStrip());
             Cleanup(ps, tpl);
         }
         {
