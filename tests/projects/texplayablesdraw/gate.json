@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/texplayablesdraw/run.py gate"
+  ],
+  "summary": "texplayablesdraw: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Playables/TexturePlayables.cs",
+    "managed/UnityEngine/Playables/PlayableEngine.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/Packages/",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}
