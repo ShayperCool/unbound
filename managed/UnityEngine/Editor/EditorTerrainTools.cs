@@ -16,6 +16,12 @@ namespace UnityEditor
         static SavedBool ShowTerrainDebugWarningsPref =>
             s_ShowTerrainDebugWarnings ??= new SavedBool("Terrain.ShowDebugWarnings", true);
 
+        [Unbound.Stub]
+        public AnnotationWindow()
+        {
+            Stubs.NotImplemented("UnityEditor.AnnotationWindow.ctor");
+        }
+
         public static bool ShowTerrainDebugWarnings
         {
             [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]

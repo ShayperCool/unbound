@@ -549,7 +549,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void GetClampedDetailPatches_And_ClampedDetailPatchesGUI_MatchUnity6000()
+        public void GetClampedDetailPatches_And_AnnotationWindow_MatchUnity6000()
         {
             if (!Compat.EditorTerrainToolsStaticMeasured) return;
 
@@ -640,7 +640,7 @@ namespace UnityEngine.Tests
             Assert.Empty(covTd.GetClampedDetailPatches(0.1280394f));
             Assert.Equal(new[] { new Vector2Int(0, 0) }, covTd.GetClampedDetailPatches(0.1280396f));
 
-            // Holes reduce count below threshold
+            // Holes reduce count below threshold + dirty count on SetHoles, RemoveDetailPrototype, size, heightmapResolution
             var holeTd = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) });
             holeTd.SetDetailResolution(64, 64);
             holeTd.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
@@ -649,10 +649,51 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { new Vector2Int(0, 0) }, holeTd.GetClampedDetailPatches(1f));
             int dh0 = EditorUtility.GetDirtyCount(holeTd);
             holeTd.SetHoles(0, 0, new bool[16, 32]);
-            Assert.True(EditorUtility.GetDirtyCount(holeTd) > dh0);
+            int dh1 = EditorUtility.GetDirtyCount(holeTd);
             Assert.Empty(holeTd.GetClampedDetailPatches(1f));
+            holeTd.RemoveDetailPrototype(0);
+            int dh2 = EditorUtility.GetDirtyCount(holeTd);
+            holeTd.size = new Vector3(200, 20, 200);
+            int dh3 = EditorUtility.GetDirtyCount(holeTd);
+            holeTd.heightmapResolution = 65;
+            int dh4 = EditorUtility.GetDirtyCount(holeTd);
+            Assert.True(dh1 > dh0 && dh2 > dh1 && dh3 > dh2 && dh4 > dh3);
+
+            // Non-instanced cylinder mesh uses vertex XZ radius (1.0), not AABB diagonal (1.4142)
+            var cyl = Track(new Mesh { name = "Cyl1000" });
+            var cylVerts = new Vector3[1000];
+            var cylUvs = new Vector2[1000];
+            for (int i = 0; i < 1000; i++)
+            {
+                float a = (i % 16) * (Mathf.PI * 2f / 16f);
+                cylVerts[i] = new Vector3(Mathf.Cos(a), i % 2, Mathf.Sin(a));
+            }
+            cyl.vertices = cylVerts;
+            cyl.uv = cylUvs;
+            cyl.triangles = new[] { 0, 1, 2 };
+            cyl.RecalculateBounds();
+            var cylGo = Track(new GameObject("PCyl"));
+            cylGo.AddComponent<MeshFilter>().sharedMesh = cyl;
+            cylGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+            var cylTd = Track(new TerrainData { heightmapResolution = 129, size = new Vector3(100, 10, 100) });
+            cylTd.SetDetailResolution(64, 64);
+            cylTd.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+            cylTd.SetHoles(0, 4, new bool[1, 128]);
+            var cylMap = new int[64, 64];
+            cylMap[0, 10] = 16; cylMap[0, 11] = 16; cylMap[0, 12] = 16; cylMap[0, 13] = 16; cylMap[0, 14] = 2;
+            cylTd.detailPrototypes = new[] { new DetailPrototype { prototype = cylGo, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.6f } };
+            cylTd.SetDetailLayer(0, 0, 0, cylMap);
+            Assert.Equal(new[] { new Vector2Int(0, 0) }, cylTd.GetClampedDetailPatches(1f));
+            cylTd.detailPrototypes = new[] { new DetailPrototype { prototype = cylGo, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.8f } };
+            Assert.Empty(cylTd.GetClampedDetailPatches(1f));
 
             // AnnotationWindow.ShowTerrainDebugWarnings persists via SavedBool("Terrain.ShowDebugWarnings", true)
+            // while constructing AnnotationWindow still reports Stubs.NotImplemented.
+            Stubs.Forget("UnityEditor.AnnotationWindow.ctor");
+            var aw = Track(ScriptableObject.CreateInstance<AnnotationWindow>());
+            Assert.NotNull(aw);
+            Assert.Contains(Stubs.HitReport(), kv => kv.Key == "UnityEditor.AnnotationWindow.ctor" && kv.Value > 0);
+
             bool prevWarn = AnnotationWindow.ShowTerrainDebugWarnings;
             try
             {
