@@ -11,6 +11,10 @@
     "managed/UnityEngine/Graphics/FrameBuilder.Shadows.cs",
     "managed/UnityEngine/Graphics/Srp/ShadowCasterCulling.cs",
     "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
-    "managed/UnityEngine/Graphics/Srp/BatchCulling.cs"
+    "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/Packages/",
+    "tests/projects/rendersettingssun/ProjectSettings/"
   ]
 }

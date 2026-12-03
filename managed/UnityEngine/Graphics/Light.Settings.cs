@@ -12,6 +12,19 @@ namespace UnityEngine
 
         internal float[] m_LayerShadowCullDistances;
 
+        /// <summary>Whether any per-layer shadow cull distance is nonzero.</summary>
+        internal bool HasLayerShadowCullDistances
+        {
+            get
+            {
+                var d = m_LayerShadowCullDistances;
+                if (d == null) return false;
+                for (int i = 0; i < d.Length; i++)
+                    if (d[i] != 0f) return true;
+                return false;
+            }
+        }
+
         /// <summary>The per-layer shadow culling distances for directional lights: a fresh 32-float
         /// copy, all 0 until set; setting null or an empty array clears all distances, while any
         /// other non-32 length throws <see cref="ArgumentException"/> (measured on Unity 6000.0.71f1,
