@@ -562,11 +562,12 @@ namespace UnityEditor
         }
 
         /// <summary>A class's small icon (measured on Unity 6000.0.71f1,
-        /// tests/projects/editorhelpunsupported ap.miniType.*: null for null or non-UnityEngine.Object
-        /// types; native engine Object classes walk their native base chain, built-in concrete
-        /// ScriptableObject/MonoBehaviour classes use only their own icon without walking bases,
-        /// abstract ScriptableObject/MonoBehaviour classes and user scripts fall back to
-        /// "DefaultAsset Icon").</summary>
+        /// tests/projects/editorhelpunsupported ap.miniType.* and tests/projects/objecticons
+        /// miniType.scripts: null for null or non-UnityEngine.Object types; native engine Object
+        /// classes walk their native base chain, built-in concrete ScriptableObject/MonoBehaviour
+        /// classes use only their own icon without walking bases, MonoScript-backed script types
+        /// resolve to their custom icon, own class icon, or "cs Script Icon", and other
+        /// ScriptableObject/MonoBehaviour classes fall back to "DefaultAsset Icon").</summary>
         public static Texture2D GetMiniTypeThumbnail(Type type)
         {
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return null; }
@@ -776,7 +777,8 @@ namespace UnityEditor
                 }
             }
             icon ??= EditorIcons.OwnClassIcon(typeof(DefaultAsset));
-            cache[type] = icon;
+            if (!ReferencesCollectibleAssembly(type))
+                cache[type] = icon;
             return icon;
         }
 
