@@ -81,5 +81,56 @@ namespace UnityEngine.Tests
                 Assert.Equal("ProbeDynamic", result.GetName().Name);
             });
         }
+
+        [Fact]
+        public void GCHandleAllocAndFreeRedirectThroughMonoGCHandle()
+        {
+            var image = Compile("""
+                using System;
+                using System.Runtime.InteropServices;
+
+                public static class Probe
+                {
+                    public static bool Run()
+                    {
+                        var h1 = GCHandle.Alloc("one");
+                        var buf = new byte[] { 1, 2, 3, 4 };
+                        var h2 = GCHandle.Alloc(buf, GCHandleType.Pinned);
+                        Func<object, GCHandle> factory = GCHandle.Alloc;
+                        var h3 = factory("three");
+                        bool ok = h1.IsAllocated && h2.IsAllocated && h3.IsAllocated
+                            && (string)h1.Target == "one"
+                            && h2.AddrOfPinnedObject() != IntPtr.Zero
+                            && (string)h3.Target == "three";
+                        h1.Free();
+                        h2.Free();
+                        h3.Free();
+                        return ok && !h1.IsAllocated && !h2.IsAllocated && !h3.IsAllocated;
+                    }
+                }
+                """);
+
+            var redirected = FrameworkShims.Redirect(image);
+            Assert.NotSame(image, redirected);
+
+            using (var ms = new MemoryStream(redirected))
+            using (var module = ModuleDefinition.ReadModule(ms))
+            {
+                var run = module.GetType("Probe").Methods.Single(m => m.Name == "Run");
+                var refs = run.Body.Instructions
+                    .Select(i => i.Operand as MethodReference)
+                    .Where(m => m != null && m.DeclaringType.FullName == typeof(Unbound.MonoGCHandle).FullName)
+                    .Select(m => m.Name)
+                    .ToList();
+                Assert.Equal(3, refs.Count(n => n == nameof(Unbound.MonoGCHandle.Alloc)));
+                Assert.Equal(3, refs.Count(n => n == nameof(Unbound.MonoGCHandle.Free)));
+            }
+
+            CollectibleContexts.Use(nameof(GCHandleAllocAndFreeRedirectThroughMonoGCHandle), context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                Assert.True((bool)plugin.GetType("Probe").GetMethod("Run").Invoke(null, null));
+            });
+        }
     }
 }

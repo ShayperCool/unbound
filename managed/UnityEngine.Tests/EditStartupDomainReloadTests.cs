@@ -1244,6 +1244,451 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             listenerType.GetMethod("Subscribe").Invoke(null, null);
         }
 
+        [Fact]
+        public void DomainReloadReleasesUnfreedDomainGCHandlesAndAllowsFinalizerFree()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-gchandle-reload-" + Guid.NewGuid().ToString("N"));
+            const string finalizerKey = "q863.gchandle.finalized";
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                SessionState.EraseInt(finalizerKey);
+                GameDomain.ImageFilter = (image, symbols) => (Unbound.Host.FrameworkShims.Redirect(image), symbols);
+
+                var asmName = "GCHandleReloadAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = EmitAssembly(project, asmName, """
+using System;
+using System.Runtime.InteropServices;
+using UnityEditor;
+
+public sealed class DomainGCHandleLeak
+{
+    delegate void Callback();
+    static void OnCallback() { }
+
+    sealed class FinalizableHolder
+    {
+        GCHandle m_Self;
+        public FinalizableHolder() { m_Self = GCHandle.Alloc(this); }
+        ~FinalizableHolder()
+        {
+            if (m_Self.IsAllocated) m_Self.Free();
+            SessionState.SetInt("q863.gchandle.finalized", 1);
+        }
+    }
+
+    public static void Seed()
+    {
+        // Unfreed delegate handle (same pattern as BurstCompiler's static constructor).
+        GCHandle.Alloc((Callback)OnCallback);
+        // Unfreed pinned handle.
+        GCHandle.Alloc(new byte[16], GCHandleType.Pinned);
+        // Immediately freed handle (must untrack cleanly).
+        var temp = GCHandle.Alloc((Callback)OnCallback);
+        temp.Free();
+        // Self-rooted object whose finalizer calls GCHandle.Free during WaitForPendingFinalizers.
+        _ = new FinalizableHolder();
+    }
+}
+""");
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/DomainGCHandleLeak.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/DomainGCHandleLeak.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedDomainGCHandles(asmName);
+                Assert.True(Unbound.MonoGCHandle.TrackedCount >= 3);
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+                Assert.Equal(0, Unbound.MonoGCHandle.TrackedCount);
+                Assert.Equal(1, SessionState.GetInt(finalizerKey, 0));
+            }
+            finally
+            {
+                SessionState.EraseInt(finalizerKey);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(project, true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedDomainGCHandles(string asmName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            asm.GetType("DomainGCHandleLeak").GetMethod("Seed").Invoke(null, null);
+        }
+
+        [Fact]
+        public void DomainReloadEvictsSceneDetachedResurrectingComponentsAndDestroyedLifecycleBehaviours()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-scene-evict-" + Guid.NewGuid().ToString("N"));
+            GameObject sceneGo = null;
+            GameObject ddolGo = null;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                GameDomain.ImageFilter = null;
+
+                var asmName = "SceneEvictAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = EmitAssembly(project, asmName, """
+using UnityEngine;
+
+public sealed class DomainLifecycleBehaviour : MonoBehaviour
+{
+    void Start() { }
+    void Update() { }
+    void LateUpdate() { }
+    void FixedUpdate() { }
+    void OnGUI() { }
+    void OnRenderObject() { }
+}
+
+public sealed class ResurrectingUpdater : MonoBehaviour
+{
+    static bool s_Resurrected;
+    void Update() { }
+    void OnDestroy()
+    {
+        if (s_Resurrected) return;
+        s_Resurrected = true;
+        var go = new GameObject("ResurrectedHelper") { hideFlags = HideFlags.HideAndDontSave };
+        go.AddComponent<ResurrectingUpdater>();
+    }
+}
+""");
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/SceneEvict.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/SceneEvict.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedSceneAndLifecycleBehaviours(asmName, out sceneGo, out ddolGo);
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+                // Detached helper GameObjects created by ResurrectingUpdater were cleaned up too.
+                Assert.Null(GameObject.Find("ResurrectedHelper"));
+            }
+            finally
+            {
+                if (sceneGo != null) Object.DestroyImmediate(sceneGo);
+                if (ddolGo != null) Object.DestroyImmediate(ddolGo);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(project, true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedSceneAndLifecycleBehaviours(string asmName, out GameObject sceneGo, out GameObject ddolGo)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var lifeType = asm.GetType("DomainLifecycleBehaviour");
+            var resType = asm.GetType("ResurrectingUpdater");
+
+            sceneGo = new GameObject("ReloadSceneHost");
+            var liveComp = sceneGo.AddComponent(lifeType);
+            var deadComp = sceneGo.AddComponent(lifeType);
+            // Leave deadComp destroyed before reload to exercise `is not null` eviction in Lifecycle.
+            Object.DestroyImmediate(deadComp);
+
+            ddolGo = new GameObject("ReloadDdolHost");
+            Object.DontDestroyOnLoad(ddolGo);
+            ddolGo.AddComponent(lifeType);
+
+            var detachedGo = new GameObject("InitialResurrector") { hideFlags = HideFlags.HideAndDontSave };
+            detachedGo.AddComponent(resType);
+            Assert.NotNull(liveComp);
+        }
+
+        [Fact]
+        public void DomainReloadClearsEditorHooksPropertyBagsConvertersUxmlJobsAndEventManagers()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-caches-reload-" + Guid.NewGuid().ToString("N"));
+            const string hostGroupId = "q863.host.kept.group";
+            const string domainGroupId = "q863.domain.removed.group";
+            const string fakePluginPath = "Assets/Plugins/Q863Fake.dll";
+            PluginImporter fakeImporter = null;
+            int hostPluginCalls = 0;
+            PluginImporter.IncludeInBuildDelegate hostPluginDelegate = _ => { hostPluginCalls++; return true; };
+            var hostGroup = new UnityEngine.UIElements.ConverterGroup(hostGroupId);
+            hostGroup.AddConverter((ref int v) => v + 100);
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                GameDomain.ImageFilter = null;
+
+                UnityEngine.UIElements.ConverterGroups.RegisterConverterGroup(hostGroup);
+                fakeImporter = new PluginImporter();
+                fakeImporter.SetIncludeInBuildDelegate(hostPluginDelegate);
+                var byPath = (Dictionary<string, AssetImporter>)typeof(AssetImporter)
+                    .GetField("s_ByPath", BindingFlags.Static | BindingFlags.NonPublic)
+                    .GetValue(null);
+                byPath[fakePluginPath] = fakeImporter;
+
+                var asmName = "CachesReloadAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = EmitAssembly(project, asmName, """
+using System;
+using Unity.Burst;
+using Unity.Burst.LowLevel;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Jobs.LowLevel.Unsafe;
+using Unity.Properties;
+using Unity.Properties.Internal;
+using Unity.CodeEditor;
+using UnityEditor;
+using UnityEditor.PackageManager;
+using UnityEditor.PackageManager.UI;
+using UnityEditor.Remote;
+using UnityEditorInternal;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+public struct DomainReloadJob : IJob
+{
+    public NativeArray<int> Output;
+    public int Seed;
+    public void Execute() => Output[0] = Seed * 2 + 5;
+}
+
+public sealed class DomainCodeEditor : IExternalCodeEditor
+{
+    public bool TryGetInstallationForPath(string p, out CodeEditor.Installation i) { i = default; return false; }
+    public void OnGUI() { }
+    public void SyncIfNeeded(string[] a, string[] d, string[] m, string[] mf, string[] imp) { }
+    public void SyncAll() { }
+    public void Initialize(string p) { }
+    public bool OpenProject(string f = "", int l = -1, int c = -1) => false;
+    public CodeEditor.Installation[] Installations => Array.Empty<CodeEditor.Installation>();
+}
+
+public sealed class DomainPmExt : IPackageManagerExtension
+{
+    public void OnPackageSelectionChange(UnityEditor.PackageManager.PackageInfo info) { }
+    public void OnPackageAddedOrUpdated(UnityEditor.PackageManager.PackageInfo info) { }
+    public void OnPackageRemoved(UnityEditor.PackageManager.PackageInfo info) { }
+}
+
+public sealed class DomainVisualElement : VisualElement { }
+public sealed class DomainLodMarker : MonoBehaviour { }
+public struct DomainPropContainer { public int V; }
+public sealed class DomainPropBagForHost : ContainerPropertyBag<RangeInt> { }
+
+public static class DomainCacheSeeder
+{
+    static void OnCloudState() { }
+    static void OnDomainUnload(object s, EventArgs e) { }
+    static System.Reflection.Assembly OnAssemblyResolve(object s, ResolveEventArgs e) => null;
+    static void OnUnhandled(object s, UnhandledExceptionEventArgs e) { }
+    public static bool OnRemote(IntPtr p) => false;
+    static bool OnPlugin(string p) => false;
+
+    public static void Seed(PluginImporter importer, string domainGroupId)
+    {
+        CodeEditor.Register(new DomainCodeEditor());
+        PackageManagerExtensions.RegisterExtension(new DomainPmExt());
+        CloudProjectSettingsEventManager.instance.projectStateChanged += OnCloudState;
+        AppDomain.CurrentDomain.DomainUnload += OnDomainUnload;
+        AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
+        AppDomain.CurrentDomain.UnhandledException += OnUnhandled;
+
+        var prev = (PluginImporter.IncludeInBuildDelegate)typeof(PluginImporter)
+            .GetField("m_IncludeInBuildDelegate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .GetValue(importer);
+        importer.SetIncludeInBuildDelegate((PluginImporter.IncludeInBuildDelegate)Delegate.Combine(prev, (PluginImporter.IncludeInBuildDelegate)OnPlugin));
+
+        PropertyBag.Register(new DomainPropBagForHost());
+        PropertyBag.GetPropertyBag<DomainPropContainer>();
+        TypeConversion.Register((ref DomainPropContainer c) => c.V);
+        TypeUtility.SetExplicitInstantiationMethod(() => new RangeInt(1, 2));
+        ConverterGroups.RegisterGlobalConverter((ref DomainPropContainer c) => c.V.ToString());
+        var g = new ConverterGroup(domainGroupId);
+        g.AddConverter((ref DomainPropContainer c) => c.V);
+        ConverterGroups.RegisterConverterGroup(g);
+
+        UxmlDescriptionCache.RegisterType(typeof(DomainVisualElement), Array.Empty<UxmlAttributeNames>());
+
+        RunJob(10);
+    }
+
+    public static int RunJob(int seed)
+    {
+        var arr = new NativeArray<int>(1, Allocator.TempJob);
+        try
+        {
+            new DomainReloadJob { Output = arr, Seed = seed }.Schedule().Complete();
+            return arr[0];
+        }
+        finally
+        {
+            arr.Dispose();
+        }
+    }
+}
+""");
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/DomainCacheSeeder.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/DomainCacheSeeder.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                const string lodPrefabGuid = "99999999999999999999999999999991";
+                SeedDomainCaches(asmName, fakeImporter, domainGroupId, lodPrefabGuid);
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+
+                // Host converter group survived while domain-only group was removed.
+                Assert.True(UnityEngine.UIElements.ConverterGroups.TryGetConverterGroup(hostGroupId, out var keptGroup));
+                int v = 5;
+                Assert.True(keptGroup.TryConvert(ref v, out int converted));
+                Assert.Equal(105, converted);
+                Assert.False(UnityEngine.UIElements.ConverterGroups.TryGetConverterGroup(domainGroupId, out _));
+
+                // Host PluginImporter delegate survived while domain delegate was stripped.
+                var keptPluginDel = (PluginImporter.IncludeInBuildDelegate)typeof(PluginImporter)
+                    .GetField("m_IncludeInBuildDelegate", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(fakeImporter);
+                Assert.NotNull(keptPluginDel);
+                Assert.Single(keptPluginDel.GetInvocationList());
+                keptPluginDel("x");
+                Assert.Equal(1, hostPluginCalls);
+
+                // Domain 2 cleanly re-initializes SharedStatic JobReflectionData and runs the same IJob.
+                var domain2Asm = GameDomain.Find(asmName);
+                Assert.NotNull(domain2Asm);
+                int result = (int)domain2Asm.GetType("DomainCacheSeeder").GetMethod("RunJob").Invoke(null, new object[] { 20 });
+                Assert.Equal(45, result);
+            }
+            finally
+            {
+                AssetImporter.Evict(fakePluginPath);
+                if (fakeImporter != null) Object.DestroyImmediate(fakeImporter);
+                var groupsField = (Dictionary<string, UnityEngine.UIElements.ConverterGroup>)typeof(UnityEngine.UIElements.ConverterGroups)
+                    .GetField("s_Groups", BindingFlags.Static | BindingFlags.NonPublic)
+                    .GetValue(null);
+                groupsField?.Remove(hostGroupId);
+                groupsField?.Remove(domainGroupId);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(project, true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedDomainCaches(string asmName, PluginImporter importer, string domainGroupId, string lodPrefabGuid)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var seeder = asm.GetType("DomainCacheSeeder");
+            seeder.GetMethod("Seed").Invoke(null, new object[] { importer, domainGroupId });
+
+            // Seed internal GenericRemote and BCL TypeDescriptor caches with domain references.
+            var remoteHandler = (Func<IntPtr, bool>)Delegate.CreateDelegate(typeof(Func<IntPtr, bool>), seeder.GetMethod("OnRemote"));
+            UnityEditor.Remote.GenericRemote.AddMessageHandler(remoteHandler);
+            var veType = asm.GetType("DomainVisualElement");
+            _ = ((UnityEngine.UIElements.VisualElement)Activator.CreateInstance(veType)).typeName;
+            _ = System.ComponentModel.TypeDescriptor.GetAttributes(veType);
+            _ = System.ComponentModel.TypeDescriptor.GetProperties(veType);
+
+            // Prefab LoadedFile holding both an engine LODGroup (registered in LODGroup.s_Live on
+            // attach) and a domain MonoBehaviour must unregister LODGroup on EvictForDomainReload.
+            var prefabGo = new GameObject("LodPrefabRoot") { IsPersistentAsset = true };
+            var lod = prefabGo.AddComponent<LODGroup>();
+            var mb = prefabGo.AddComponent(asm.GetType("DomainLodMarker"));
+            UnityEditorInternal.InternalEditorUtility.SetIsInspectorExpanded(mb, true);
+            Assert.Contains(lod, LODGroup.s_Live);
+            var lf = new LoadedFile { Guid = lodPrefabGuid, Path = "Assets/LodPrefab.prefab", MainObject = prefabGo };
+            lf.Objects[100000] = prefabGo;
+            lf.Objects[400000] = prefabGo.transform;
+            lf.Objects[20500000] = lod;
+            lf.Objects[11400000] = mb;
+            AssetDatabaseRuntime.AddLoaded(lf);
+        }
+
+        [Fact]
+        public void DeserializingRenderersAndScriptedImporterOutputsStayClean()
+        {
+            var go = new GameObject("DeserializingRendererHost");
+            var controlGo = new GameObject("ControlRendererHost");
+            var importedSo = ScriptableObject.CreateInstance<ScriptableObject>();
+            var importedGo = new GameObject("ImportedHierarchy");
+            try
+            {
+                EditorUtility.ClearDirty(go);
+                EditorUtility.ClearDirty(controlGo);
+
+                // Deserializing SpriteRenderer & ParticleSystemRenderer (whose constructors touch
+                // receiveShadows) must stay clean.
+                var sr = (SpriteRenderer)ComponentFactory.Create(typeof(SpriteRenderer), go, deserializing: true);
+                var psr = (ParticleSystemRenderer)ComponentFactory.Create(typeof(ParticleSystemRenderer), go, deserializing: true);
+                Assert.False(EditorUtility.IsDirty(go));
+                Assert.False(EditorUtility.IsDirty(sr));
+                Assert.False(EditorUtility.IsDirty(psr));
+
+                // Control: mutating receiveShadows outside deserialization marks the component dirty.
+                var controlSr = controlGo.AddComponent<SpriteRenderer>();
+                EditorUtility.ClearDirty(controlSr);
+                controlSr.receiveShadows = !controlSr.receiveShadows;
+                Assert.True(EditorUtility.IsDirty(controlSr));
+
+                // ScriptedImports.MarkImported clears dirtiness left by OnImportAsset / OnEnable.
+                EditorUtility.SetDirty(importedSo);
+                Assert.True(EditorUtility.IsDirty(importedSo));
+                ScriptedImports.MarkImported(importedSo);
+                Assert.False(EditorUtility.IsDirty(importedSo));
+
+                var importedSr = importedGo.AddComponent<SpriteRenderer>();
+                EditorUtility.SetDirty(importedGo);
+                EditorUtility.SetDirty(importedSr);
+                Assert.True(EditorUtility.IsDirty(importedGo));
+                Assert.True(EditorUtility.IsDirty(importedSr));
+                ScriptedImports.MarkImported(importedGo);
+                Assert.False(EditorUtility.IsDirty(importedGo));
+                Assert.False(EditorUtility.IsDirty(importedSr));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(controlGo);
+                Object.DestroyImmediate(importedSo);
+                Object.DestroyImmediate(importedGo);
+            }
+        }
+
         sealed class DomainStageCallbackHolder<T>
         {
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
