@@ -315,8 +315,7 @@ namespace UnityEngine
             internal readonly float PerUnit;
             internal readonly float HoleRadiusU;
             internal readonly float HoleRadiusV;
-            internal readonly float ExpandU;
-            internal readonly float ExpandV;
+            internal readonly bool HasHolePadding;
             internal readonly float Scale;
 
             internal ClampedLayerCache(
@@ -327,8 +326,7 @@ namespace UnityEngine
                 float perUnit,
                 float holeRadiusU,
                 float holeRadiusV,
-                float expandU,
-                float expandV,
+                bool hasHolePadding,
                 float scale)
             {
                 Valid = true;
@@ -339,8 +337,7 @@ namespace UnityEngine
                 PerUnit = perUnit;
                 HoleRadiusU = holeRadiusU;
                 HoleRadiusV = holeRadiusV;
-                ExpandU = expandU;
-                ExpandV = expandV;
+                HasHolePadding = hasHolePadding;
                 Scale = scale;
             }
         }
@@ -383,15 +380,14 @@ namespace UnityEngine
                     float footprint = Footprint(prototype, shape);
                     perUnit = footprint > 0f ? prototype.m_Density / footprint : 0f;
                 }
-                float holeRadiusU = 0f, holeRadiusV = 0f, expandU = 0f, expandV = 0f;
+                float holeRadiusU = 0f, holeRadiusV = 0f;
+                bool hasHolePadding = false;
                 if (hasAnyHoles)
                 {
+                    hasHolePadding = prototype.m_HoleEdgePadding > 0f;
                     float padded = Math.Max(prototype.m_HoleEdgePadding, 0f) * shape.extents.x;
                     holeRadiusU = terrainSize.x != 0f ? padded / terrainSize.x : 0f;
                     holeRadiusV = terrainSize.z != 0f ? padded / terrainSize.z : 0f;
-                    float expandWidth = Math.Max(0f, Math.Max(prototype.m_MinWidth, prototype.m_MaxWidth));
-                    expandU = holeRadiusU * expandWidth;
-                    expandV = holeRadiusV * expandWidth;
                 }
                 float scale = prototype.m_UseDensityScaling != 0 ? density : 1f;
                 cache[i] = new ClampedLayerCache(
@@ -402,8 +398,7 @@ namespace UnityEngine
                     perUnit,
                     holeRadiusU,
                     holeRadiusV,
-                    expandU,
-                    expandV,
+                    hasHolePadding,
                     scale);
                 anyCandidateLayer = true;
             }
@@ -478,6 +473,7 @@ namespace UnityEngine
             int patchTerm = 1013 * (patchX * patches + patchY);
             float patchU0 = (float)patchX / patches, patchV0 = (float)patchY / patches;
             float patchU1 = (float)(patchX + 1) / patches, patchV1 = (float)(patchY + 1) / patches;
+            bool patchHasHoles = hasAnyHoles && HasHoleInUvRect(patchU0, patchV0, patchU1, patchV1);
             bool turns = mode != DetailRenderMode.GrassBillboard;
 
             for (int slot = 0; slot < order.Count; slot++)
@@ -500,8 +496,11 @@ namespace UnityEngine
                 float scale = entry.Scale;
                 float holeRadiusU = entry.HoleRadiusU;
                 float holeRadiusV = entry.HoleRadiusV;
-                bool testHoles = hasAnyHoles
-                    && HasHoleInUvRect(patchU0 - entry.ExpandU, patchV0 - entry.ExpandV, patchU1 + entry.ExpandU, patchV1 + entry.ExpandV);
+                // Measured on Unity 6000.0.71f1 (tests/projects/terraindetailclamped cov.disthole.* /
+                // cov.4x4.* / ic.disthole.* / holes.cyl.2x2.perlinOver.*): any positive holeEdgePadding
+                // tests holes whenever the terrain has any hole, while <= 0 only tests patches whose
+                // own UV rectangle contains a hole.
+                bool testHoles = patchHasHoles || (hasAnyHoles && entry.HasHolePadding);
                 int seedBase = prototype.m_NoiseSeed != 0 ? prototype.m_NoiseSeed : perPatch * perPatch * slot;
 
                 for (int ly = 0; ly < perPatch; ly++)

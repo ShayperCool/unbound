@@ -14,12 +14,14 @@ Covered cases:
    `0.5`, `2`, `useDensityScaling = false`, multi-layer negative density ordering and 32-bit
    accumulation), multi-layer accumulation within the same `DetailRenderMode` vs isolation across
    render modes, non-instanced vs instanced meshes, invalid prototypes, 2x2 patch ordering,
-   `CoverageMode` (`value = 255` and `value = 1` across the density threshold, plus adjacent-patch
-   and half-patch holes), and terrain holes + `holeEdgePadding` (tight grass boundary, non-instanced
-   cylinder mesh vertex XZ radius vs AABB diagonal, R2 sequence indexing, multi-layer `r2LayerOffset`,
-   `GrassBillboard` vs `Grass`/`VertexLit` RNG draws, `positionJitter`,
-   `QualitySettings.useLegacyDetailDistribution`, `minWidth != maxWidth` PerlinNoise width scaling,
-   2x2 adjacent-patch inverted-width expansion, and negative density with holes).
+   `CoverageMode` (`value = 255` and `value = 1` across the density threshold, 2-layer RNG carry,
+   adjacent-patch, distant-patch `holeEdgePadding <= 0` vs `> 0`, and half-patch holes), and terrain
+   holes + `holeEdgePadding` (tight grass boundary, non-instanced cylinder mesh vertex XZ radius vs
+   AABB diagonal, single diagonal hole cell Chebyshev box vs Euclidean circle, R2 sequence indexing,
+   multi-layer `r2LayerOffset`, `GrassBillboard` vs `Grass`/`VertexLit` RNG draws, `positionJitter`,
+   `QualitySettings.useLegacyDetailDistribution`, `minWidth != maxWidth` world-space `PerlinNoise`
+   width scaling at `noiseSpread = 0` and `0.1`, 2x2 adjacent-patch inverted-width and `PerlinNoise`
+   overshoot controls, and negative density with holes).
 3. `AnnotationWindow.ShowTerrainDebugWarnings` default value (`true`), setter toggle, and
    `EditorPrefs` key `"Terrain.ShowDebugWarnings"`.
 4. `PaintDetailsToolUtility.ClampedDetailPatchesGUI`, `DrawClampedDetailPatchGUI`, and
