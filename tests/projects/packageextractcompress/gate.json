@@ -1,0 +1,25 @@
+{
+  "commands": [
+    "python3 tests/projects/packageextractcompress/run.py gate"
+  ],
+  "summary": "packageextractcompress: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabasePackages.cs",
+    "managed/UnityEngine/Editor/EditorUtility.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Blocks.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/assetdependencies/Assets/Deps/",
+    "tests/projects/assetdependencies/Assets/Deps.meta",
+    "tests/projects/assetdependencies/Assets/Scripts.meta",
+    "tests/projects/assetdependencies/Assets/Scripts/DepBehaviour.cs",
+    "tests/projects/assetdependencies/Assets/Scripts/DepBehaviour.cs.meta",
+    "tests/projects/assetdependencies/Assets/Scripts/DepData.cs",
+    "tests/projects/assetdependencies/Assets/Scripts/DepData.cs.meta",
+    "tests/projects/assetdependencies/Packages/",
+    "tests/projects/assetdependencies/ProjectSettings/",
+    "tests/projects/modelfileids/Assets/Models.meta",
+    "tests/projects/modelfileids/Assets/Models/Single.fbx",
+    "tests/projects/modelfileids/Assets/Models/Single.fbx.meta"
+  ]
+}
