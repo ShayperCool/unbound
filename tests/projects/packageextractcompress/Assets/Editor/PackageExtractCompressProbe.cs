@@ -325,11 +325,56 @@ public static class PackageExtractCompressProbe
         File.Copy(fbxPath, "Assets/Models/Single2.fbx", true);
         AssetDatabase.ImportAsset("Assets/Models/Single2.fbx");
         var mat2 = AssetDatabase.LoadAllAssetsAtPath("Assets/Models/Single2.fbx").OfType<Material>().FirstOrDefault();
+        string guidBeforeExisting = AssetDatabase.AssetPathToGUID(dstPath);
+        File.WriteAllText(dstPath, File.ReadAllText(dstPath) + "\n# marker\n");
+        var existingMatBefore = AssetDatabase.LoadAssetAtPath<Material>(dstPath);
+        if (existingMatBefore != null) EditorUtility.SetDirty(existingMatBefore);
         string existingRes = CaptureExtract(() => AssetDatabase.ExtractAsset(mat2, dstPath), logs);
         var imp2 = AssetImporter.GetAtPath("Assets/Models/Single2.fbx");
         add("extract/existingDest", existingRes + "|extMap2=" + imp2.GetExternalObjectMap().Count);
+        string guidAfterExisting = AssetDatabase.AssetPathToGUID(dstPath);
+        bool hasMarkerAfter = File.ReadAllText(dstPath).Contains("# marker");
+        var existingMatAfter = AssetDatabase.LoadAssetAtPath<Material>(dstPath);
+        add("extract/existingDestDetails", string.Format(CultureInfo.InvariantCulture,
+            "guidSame={0}|hasMarker={1}|dirtyAfter={2}|sameLoaded={3}",
+            guidBeforeExisting == guidAfterExisting,
+            hasMarkerAfter,
+            existingMatAfter != null && EditorUtility.IsDirty(existingMatAfter),
+            existingMatAfter == existingMatBefore));
+
+        // Multi-entry externalObjects serialization order on WriteImportSettingsIfDirty
+        var texDep = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Deps/Tex.png");
+        imp2.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), "Z_Mat"), existingMatAfter);
+        imp2.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), "A_Mat"), existingMatAfter);
+        imp2.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Texture2D), "B_Tex"), texDep);
+        AssetDatabase.WriteImportSettingsIfDirty("Assets/Models/Single2.fbx");
+        add("extract/multiRemapOrder", ExtractExternalObjectOrder(File.ReadAllText("Assets/Models/Single2.fbx.meta")));
 
         Object.DestroyImmediate(inMemMat);
+    }
+
+    static string ExtractExternalObjectOrder(string metaText)
+    {
+        var items = new List<string>();
+        bool inExt = false;
+        string curType = null;
+        foreach (var rawLine in metaText.Replace("\r\n", "\n").Split('\n'))
+        {
+            if (!inExt)
+            {
+                if (rawLine.TrimEnd() == "  externalObjects:") inExt = true;
+                continue;
+            }
+            if (rawLine.Length > 0 && !rawLine.StartsWith("  -") && !rawLine.StartsWith("    ")) break;
+            string trimmed = rawLine.Trim();
+            if (trimmed.StartsWith("type: ")) curType = trimmed.Substring("type: ".Length);
+            else if (trimmed.StartsWith("name: ") && curType != null)
+            {
+                items.Add(curType + "/" + trimmed.Substring("name: ".Length));
+                curType = null;
+            }
+        }
+        return string.Join(",", items);
     }
 
     static string CaptureExtract(Func<string> call, List<string> logs)
@@ -523,6 +568,31 @@ public static class PackageExtractCompressProbe
             EditorUtility.CompressTexture(t, fmt, TextureCompressionQuality.Normal);
             add($"compress/unsupported/{fmt}", $"fmt={t.format}|logs={logs.Count}");
             Object.DestroyImmediate(t);
+        }
+
+        // Non-RGBA32 source formats (R8, RG16, Alpha8, R16, RGBAFloat) -> RGBA32 and DXT5
+        foreach (var srcFmt in new[] { TextureFormat.R8, TextureFormat.RG16, TextureFormat.Alpha8, TextureFormat.R16, TextureFormat.RGBAFloat })
+        {
+            var tRgba = new Texture2D(4, 4, srcFmt, false, linear: false);
+            var fill = new Color[16];
+            for (int i = 0; i < 16; i++) fill[i] = new Color(128f / 255f, 64f / 255f, 192f / 255f, 160f / 255f);
+            tRgba.SetPixels(fill);
+            tRgba.Apply(false, false);
+            logs.Clear();
+            EditorUtility.CompressTexture(tRgba, TextureFormat.RGBA32, TextureCompressionQuality.Normal);
+            var cRgba = (Color32)tRgba.GetPixel(0, 0);
+            add($"compress/src/{srcFmt}/to_RGBA32", $"fmt={tRgba.format}|raw={tRgba.GetRawTextureData().Length}|px={cRgba.r},{cRgba.g},{cRgba.b},{cRgba.a}|logs={logs.Count}");
+            Object.DestroyImmediate(tRgba);
+
+            var tDxt5 = new Texture2D(4, 4, srcFmt, false, linear: false);
+            tDxt5.SetPixels(fill);
+            tDxt5.Apply(false, false);
+            logs.Clear();
+            EditorUtility.CompressTexture(tDxt5, TextureFormat.DXT5, TextureCompressionQuality.Normal);
+            var cDxt = (Color32)tDxt5.GetPixel(0, 0);
+            static string Bucket(byte b) => b < 16 ? "zero" : b > 240 ? "max" : "mid";
+            add($"compress/src/{srcFmt}/to_DXT5", $"fmt={tDxt5.format}|raw={tDxt5.GetRawTextureData().Length}|b={Bucket(cDxt.r)},{Bucket(cDxt.g)},{Bucket(cDxt.b)},{Bucket(cDxt.a)}|logs={logs.Count}");
+            Object.DestroyImmediate(tDxt5);
         }
     }
 }

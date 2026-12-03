@@ -326,12 +326,16 @@ namespace UnityEditor
                 {
                     // (A failed earlier load counts as not loaded: its file is imported now.)
                     bool unloaded = AssetDatabaseRuntime.LoadedOrNull(guid) == null;
-                    if (!unloaded && Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
+                    string canonical = GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(canonical)) canonical = path;
+                    if (!unloaded && Compat.PackageExtractCompressMeasured && Kind(canonical) == "model")
+                        AssetImporter.Evict(canonical);
+                    if (!unloaded && Compat.PackageExtractCompressMeasured && IsModelImporterAsset(canonical))
                     {
-                        try { ReimportModelFromDiskMeta(guid, path); }
+                        try { ReimportModelFromDiskMeta(guid, canonical); }
                         catch (Exception e) when (e is not OutOfMemoryException)
                         {
-                            Debug.LogError($"Unbound: '{path}' changed and could not be imported again: {e.Message}");
+                            Debug.LogError($"Unbound: '{canonical}' changed and could not be imported again: {e.Message}");
                         }
                     }
                     else

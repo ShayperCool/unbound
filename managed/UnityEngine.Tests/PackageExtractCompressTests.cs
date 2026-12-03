@@ -270,10 +270,12 @@ namespace UnityEngine.Tests
                 Assert.Null(ImporterMeta.Rewritten(origMeta, "ModelImporter", importer.m_Settings, importer.m_Settings,
                     ("", "", ""), "", new List<string>()));
 
-                // AddRemap marks dirty and writes Unity 6000.0.71f1 externalObjects block sequence
+                // AddRemap marks dirty and m_SettingsChanged and writes Unity 6000.0.71f1 externalObjects block sequence
                 var id = new AssetImporter.SourceAssetIdentifier(typeof(Material), "M_Probe");
+                Assert.False(importer.m_SettingsChanged);
                 importer.AddRemap(id, standaloneMat);
                 Assert.True(EditorUtility.IsDirty(importer));
+                Assert.True(importer.m_SettingsChanged);
                 string written = ImporterMeta.Rewritten(origMeta, "ModelImporter", importer.m_Settings, importer.m_Settings,
                     ("", "", ""), "", new List<string>());
                 Assert.NotNull(written);
@@ -285,8 +287,15 @@ namespace UnityEngine.Tests
                 m_Objects.Add(reloadedImp);
                 Assert.Same(standaloneMat, reloadedImp.GetExternalObjectMap()[id]);
 
-                // RemoveRemap restores externalObjects: {}
+                // ReadExternalObjects on empty externalObjects clears previously populated remaps (Delta R2 Finding 3)
+                reloadedImp.ReadExternalObjects(UnityYamlText.ParseTopLevel(origMeta).Get("ModelImporter").ToNode());
+                Assert.Empty(reloadedImp.GetExternalObjectMap());
+
+                // RemoveRemap marks m_SettingsChanged and restores externalObjects: {}
+                reloadedImp.ReadExternalObjects(UnityYamlText.ParseTopLevel(written).Get("ModelImporter").ToNode());
+                reloadedImp.m_SettingsChanged = false;
                 Assert.True(reloadedImp.RemoveRemap(id));
+                Assert.True(reloadedImp.m_SettingsChanged);
                 string cleared = ImporterMeta.Rewritten(written, "ModelImporter", reloadedImp.m_Settings, reloadedImp.m_Settings,
                     ("", "", ""), "", new List<string>());
                 Assert.NotNull(cleared);
@@ -335,10 +344,11 @@ namespace UnityEngine.Tests
                 Assert.NotNull(multiWritten);
                 Assert.Contains("type: Missing.Namespace:NoSuchClass", multiWritten);
                 Assert.Contains("name: KeepMe", multiWritten);
+                int idxKeep = multiWritten.IndexOf("name: KeepMe", StringComparison.Ordinal);
                 int idxA = multiWritten.IndexOf("name: A_Mat", StringComparison.Ordinal);
                 int idxZ = multiWritten.IndexOf("name: Z_Mat", StringComparison.Ordinal);
                 int idxB = multiWritten.IndexOf("name: B_Tex", StringComparison.Ordinal);
-                Assert.True(idxA > 0 && idxZ > idxA && idxB > idxZ);
+                Assert.True(idxKeep > 0 && idxA > idxKeep && idxZ > idxA && idxB > idxZ);
 
                 // Minimal .meta lacking externalObjects key receives externalObjects when a remap is added (Finding 8)
                 string minimalMeta =
@@ -359,14 +369,22 @@ namespace UnityEngine.Tests
                 Assert.Contains("externalObjects:", minimalWritten);
                 Assert.Contains("name: M_Probe", minimalWritten);
 
-                // ExtractAsset onto an existing destination preserves the existing GUID and overwrites content
+                // ExtractAsset onto an existing dirty loaded destination preserves GUID, overwrites content, replaces object, and leaves it clean
                 const string existingDstGuid = "10000000000000000000000000000088";
                 const string existingDstPath = "Assets/Extracted/Existing.mat";
                 WriteDiskAsset(existingDstPath, "%YAML 1.1\n# old marker\n", existingDstGuid, "NativeFormatImporter:\n  externalObjects: {}\n");
                 AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + existingDstPath + "\",\"guid\":\"" + existingDstGuid + "\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"}]}");
+                var existingLoadedBefore = new Material(shader) { name = "Existing", IsPersistentAsset = true };
+                m_Objects.Add(existingLoadedBefore);
+                AssetDatabaseRuntime.Adopt(existingDstGuid, existingDstPath, existingLoadedBefore, 2100000L);
+                EditorUtility.SetDirty(existingLoadedBefore);
                 m_LoadedGuids.Add(existingDstGuid);
                 Assert.Equal("", AssetDatabase.ExtractAsset(embeddedMat, existingDstPath));
                 Assert.Equal(existingDstGuid, AssetDatabase.AssetPathToGUID(existingDstPath, AssetPathToGUIDOptions.OnlyExistingAssets));
+                var existingLoadedAfter = AssetDatabase.LoadAssetAtPath<Material>(existingDstPath);
+                Assert.NotNull(existingLoadedAfter);
+                Assert.NotSame(existingLoadedBefore, existingLoadedAfter);
+                Assert.False(EditorUtility.IsDirty(existingLoadedAfter));
                 string overwrittenMat = File.ReadAllText(Path.Combine(m_TempRoot, existingDstPath));
                 Assert.DoesNotContain("# old marker", overwrittenMat);
                 Assert.Contains("Material:", overwrittenMat);
@@ -497,14 +515,26 @@ namespace UnityEngine.Tests
                 Assert.Equal(TextureFormat.DXT5, tDxt5.format);
                 Assert.Empty(errors);
 
-                // R8 -> RGBA32 expands single-channel source consistently with Read/Pixel32 (128, 255, 255, 255) (Finding 4)
-                var tR8Src = new Texture2D(4, 4, TextureFormat.R8, mipChain: false);
-                m_Objects.Add(tR8Src);
-                tR8Src.SetPixel(0, 0, new Color(128f / 255f, 0.2f, 0.3f, 0.4f));
-                tR8Src.Apply(false, false);
-                EditorUtility.CompressTexture(tR8Src, TextureFormat.RGBA32, TextureCompressionQuality.Normal);
-                Assert.Equal(TextureFormat.RGBA32, tR8Src.format);
-                Assert.Equal(new Color32(128, 255, 255, 255), (Color32)tR8Src.GetPixel(0, 0));
+                // Non-RGBA32 source formats match measured Unity 6000.0.71f1 Pixel32 expansion (R8, RG16, Alpha8, R16, RGBAFloat)
+                var srcSample = new Color(128f / 255f, 64f / 255f, 192f / 255f, 160f / 255f);
+                var expectedSources = new (TextureFormat Src, Color32 Expected)[]
+                {
+                    (TextureFormat.R8, new Color32(128, 255, 255, 255)),
+                    (TextureFormat.RG16, new Color32(128, 64, 255, 255)),
+                    (TextureFormat.Alpha8, new Color32(0, 0, 0, 160)),
+                    (TextureFormat.R16, new Color32(128, 128, 128, 255)),
+                    (TextureFormat.RGBAFloat, new Color32(128, 64, 192, 160)),
+                };
+                foreach (var (srcFmt, expectedPx) in expectedSources)
+                {
+                    var tSrc = new Texture2D(4, 4, srcFmt, mipChain: false);
+                    m_Objects.Add(tSrc);
+                    tSrc.SetPixel(0, 0, srcSample);
+                    tSrc.Apply(false, false);
+                    EditorUtility.CompressTexture(tSrc, TextureFormat.RGBA32, TextureCompressionQuality.Normal);
+                    Assert.Equal(TextureFormat.RGBA32, tSrc.format);
+                    Assert.Equal(expectedPx, (Color32)tSrc.GetPixel(0, 0));
+                }
 
                 // Norm16 EncodeFloatCell clamps out-of-range float channels instead of wrapping (Finding 4)
                 Span<byte> norm16Hi = stackalloc byte[2];
