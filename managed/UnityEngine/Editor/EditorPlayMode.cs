@@ -470,9 +470,4 @@ namespace UnityEditorInternal
         }
     }
 }
-namespace Unity.Profiling.Memory
-{
-    public static partial class MemoryProfiler { public static event Action<MemorySnapshotMetadata> CreatingMetadata; }
-    public partial class MemorySnapshotMetadata { public string Description { get; set; } }
-}
 #pragma warning restore CS0067
