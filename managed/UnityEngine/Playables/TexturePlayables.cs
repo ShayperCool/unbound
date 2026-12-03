@@ -1,13 +1,16 @@
 using System;
+using Unbound.Runtime;
 using Unbound.Runtime.Playables;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Playables;
+using UnityEngine.Rendering;
 
 namespace UnityEngine.Experimental.Playables
 {
     // The experimental texture playables, as graph nodes and an output (measured:
-    // tests/projects/texplayables): what each holds, its inputs and outputs, the casts between them,
-    // and the texture output's target and binding. What evaluating them draws into the output's
-    // render texture (the Editor draws: the target's pixels change) is not implemented and says so.
+    // tests/projects/texplayables for structure/casts/getters, tests/projects/texplayablesdraw
+    // for drawing on Unity 6000.0.71f1 Linux OpenGLCore Play mode). Unmeasured release families
+    // keep the not-implemented notice on evaluation.
 
     /// <summary>A playable that renders a camera into the texture output it feeds.</summary>
     public partial struct CameraPlayable : IPlayable, IEquatable<CameraPlayable>
@@ -117,8 +120,8 @@ namespace UnityEngine.Experimental.Playables
         }
     }
 
-    /// <summary>An output drawing its source into a render texture. The drawing is not implemented
-    /// (reported once when a graph evaluates one with a source).</summary>
+    /// <summary>An output drawing its source into a render texture (measured on Unity 6000.0.71f1:
+    /// tests/projects/texplayablesdraw; unmeasured release families report not implemented).</summary>
     public partial struct TexturePlayableOutput : IPlayableOutput
     {
         PlayableOutputHandle m_Handle;
@@ -165,21 +168,198 @@ namespace Unbound.Runtime.Playables
 {
     using UnityEngine;
     using UnityEngine.Experimental.Playables;
+    using UnityEngine.Experimental.Rendering;
     using UnityEngine.Playables;
+    using UnityEngine.Rendering;
 
-    internal sealed class CameraPlayableKind : PlayableKind
+    /// <summary>Shared output render-texture cache for texture playables (CameraPlayable,
+    /// MaterialEffectPlayable, TextureMixerPlayable). Each node keeps a temporary LDR render texture
+    /// matching its last valid dimensions and retains it when a later evaluation returns early
+    /// (measured: tests/projects/texplayablesdraw).</summary>
+    internal abstract class TexturePlayableKind : PlayableKind, IDisposable
     {
-        public Camera Camera;
+        RenderTexture m_OutputTexture;
+
+        internal RenderTexture GetTexture() => m_OutputTexture != null ? m_OutputTexture : null;
+
+        internal RenderTexture GetOutputTexture(int width, int height)
+        {
+            if (width <= 0 || height <= 0) return null;
+            if (m_OutputTexture != null && m_OutputTexture.width == width && m_OutputTexture.height == height)
+                return m_OutputTexture;
+            ReleaseTexture();
+            var format = SystemInfo.GetGraphicsFormat(DefaultFormat.LDR);
+            m_OutputTexture = RenderTexture.GetTemporary(width, height, 0, format);
+            return m_OutputTexture;
+        }
+
+        internal void ReleaseTexture()
+        {
+            if (m_OutputTexture == null) return;
+            RenderTexture.ReleaseTemporary(m_OutputTexture);
+            m_OutputTexture = null;
+        }
+
+        internal override void Destroyed(PlayableNode node) => ReleaseTexture();
+
+        public void Dispose() => ReleaseTexture();
+
+        internal abstract void Process(PlayableNode node);
     }
 
-    internal sealed class MaterialEffectKind : PlayableKind
+    internal sealed class CameraPlayableKind : TexturePlayableKind
+    {
+        public Camera Camera;
+
+        internal override void Process(PlayableNode node)
+        {
+            var cam = Camera;
+            if (cam == null) return;
+            var src = cam.targetTexture;
+            if (src == null) return;
+            var dst = GetOutputTexture(src.width, src.height);
+            if (dst == null) return;
+            Graphics.CopyTexture(src, dst);
+        }
+    }
+
+    internal sealed class MaterialEffectKind : TexturePlayableKind
     {
         public Material Material;
         public int Pass;
+
+        internal override void Process(PlayableNode node)
+        {
+            var mat = Material;
+            if (mat == null) return;
+            var shader = mat.shader;
+            if (shader == null) return;
+
+            int texPropCount = 0;
+            int firstTexPropId = 0;
+            var props = shader.m_Properties;
+            for (int i = 0; i < props.Count; i++)
+            {
+                if (props[i].Type != ShaderPropertyType.Texture) continue;
+                if (texPropCount == 0) firstTexPropId = Shader.PropertyToID(props[i].Name);
+                texPropCount++;
+            }
+            if (texPropCount == 0 || node.Inputs.Count == 0) return;
+
+            int maxW = 0, maxH = 0;
+            RenderTexture firstTex = null;
+            int bound = 0;
+            for (int i = 0; i < node.Inputs.Count && bound < texPropCount; i++)
+            {
+                var input = node.Inputs[i].Node;
+                if (input == null || input.Kind is not TexturePlayableKind texKind) continue;
+                var tex = texKind.GetTexture();
+                if (tex != null)
+                {
+                    if (tex.width > maxW) maxW = tex.width;
+                    if (tex.height > maxH) maxH = tex.height;
+                    mat.SetTexture(firstTexPropId, tex);
+                    if (firstTex == null) firstTex = tex;
+                }
+                bound++;
+            }
+            if (maxW <= 0 || maxH <= 0 || firstTex == null) return;
+
+            var dst = GetOutputTexture(maxW, maxH);
+            if (dst == null) return;
+
+            var prevActive = RenderTexture.active;
+            var saved = GfxStream.Current;
+            try
+            {
+                GfxStream.SetTarget(dst.EnsureCreated());
+                GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.black, 1f);
+                Immediate.Blit(firstTex, dst, mat, Pass, Vector2.one, Vector2.zero);
+            }
+            finally
+            {
+                GfxStream.Restore(saved);
+                RenderTexture.SetActiveQuietly(prevActive);
+            }
+        }
     }
 
-    internal sealed class TextureMixerKind : PlayableKind
+    internal sealed class TextureMixerKind : TexturePlayableKind
     {
+        static readonly int s_MainTex = Shader.PropertyToID("_MainTex");
+        static readonly int s_SecondTex = Shader.PropertyToID("_SecondTex");
+        static readonly int s_AlphaParam = Shader.PropertyToID("_AlphaParam");
+        static readonly int s_SecondAlphaParam = Shader.PropertyToID("_SecondAlphaParam");
+        static Material s_MixMaterial;
+        static bool s_ReportedMissingShader;
+
+        static Material GetMixMaterial()
+        {
+            if (s_MixMaterial != null) return s_MixMaterial;
+            var shader = Shader.Find("Hidden/Compositing");
+            if (shader == null)
+            {
+                if (!s_ReportedMissingShader)
+                {
+                    s_ReportedMissingShader = true;
+                    Debug.LogError("TextureMixerPlayable: Hidden/Compositing shader is missing.");
+                }
+                return null;
+            }
+            using (ObjectRegistry.AsAssets())
+                s_MixMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            return s_MixMaterial;
+        }
+
+        internal override void Process(PlayableNode node)
+        {
+            RenderTexture tex0 = null, tex1 = null;
+            float w0 = 0f, w1 = 1f;
+            int activeCount = 0;
+            int maxW = 0, maxH = 0;
+
+            for (int i = 0; i < node.Inputs.Count && activeCount < 2; i++)
+            {
+                var port = node.Inputs[i];
+                var input = port.Node;
+                if (input == null || input.Kind is not TexturePlayableKind texKind) continue;
+                if (!(port.Weight > 0f)) continue;
+                if (input.State != PlayState.Playing) continue;
+                var tex = texKind.GetTexture();
+                if (tex == null) continue;
+                if (activeCount == 0) { tex0 = tex; w0 = port.Weight; }
+                else { tex1 = tex; w1 = port.Weight; }
+                activeCount++;
+                if (tex.width > maxW) maxW = tex.width;
+                if (tex.height > maxH) maxH = tex.height;
+            }
+
+            var dst = GetOutputTexture(maxW, maxH);
+            if (dst == null || tex0 == null) return;
+
+            var mat = GetMixMaterial();
+            if (mat == null) return;
+
+            var prevActive = RenderTexture.active;
+            var saved = GfxStream.Current;
+            try
+            {
+                GfxStream.SetTarget(dst.EnsureCreated());
+                GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.black, 1f);
+                mat.SetTexture(s_MainTex, tex0);
+                mat.SetTexture(s_SecondTex, tex1);
+                mat.SetFloat(s_AlphaParam, w0);
+                mat.SetFloat(s_SecondAlphaParam, activeCount >= 2 ? w1 : 1f);
+                Immediate.Blit(tex0, dst, mat, 0, Vector2.one, Vector2.zero);
+            }
+            finally
+            {
+                mat.SetTexture(s_MainTex, null);
+                mat.SetTexture(s_SecondTex, null);
+                GfxStream.Restore(saved);
+                RenderTexture.SetActiveQuietly(prevActive);
+            }
+        }
     }
 
     internal sealed class TextureOutputState
@@ -204,13 +384,16 @@ namespace Unbound.Runtime.Playables
         }
     }
 
-    /// <summary>The texture outputs' processing: their notifications as any output's; drawing the
-    /// source into the target is reported as not implemented.</summary>
+    /// <summary>The texture outputs' processing: on measured releases (Unity 6000.0.71f1,
+    /// tests/projects/texplayablesdraw), evaluates the source subtree post-order and copies or
+    /// blits the root texture into the output's target render texture (or clears to transparent
+    /// black when null). Unmeasured release families report not implemented.</summary>
     internal sealed class TextureOutputs : OutputSystems.IProcessor
     {
         internal const string DrawingKey = "UnityEngine.Experimental.Playables.TexturePlayableOutput: drawing a graph into its render texture";
         static readonly TextureOutputs s_Instance = new TextureOutputs();
         static bool s_Registered;
+        const int MaxDepth = 256;
 
         internal static void EnsureRegistered()
         {
@@ -219,11 +402,69 @@ namespace Unbound.Runtime.Playables
             OutputSystems.Register(typeof(TexturePlayableOutput), s_Instance);
         }
 
+        static void ProcessSubtree(PlayableNode node, int viaPort, double parentDelay, int depth)
+        {
+            if (node == null || node.Destroyed || depth > MaxDepth) return;
+            double childDelay = parentDelay + node.Delay;
+            if (node.Traversal == PlayableTraversalMode.Passthrough)
+            {
+                if (node.Inputs.Count > 0)
+                {
+                    int index = viaPort >= 0 && viaPort < node.Inputs.Count ? viaPort : 0;
+                    var i = node.Inputs[index];
+                    if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, childDelay, depth + 1);
+                }
+            }
+            else
+            {
+                for (int k = 0; k < node.Inputs.Count; k++)
+                {
+                    var i = node.Inputs[k];
+                    if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, childDelay, depth + 1);
+                }
+            }
+            if (parentDelay <= 0.0 && node.State == PlayState.Playing && node.Kind is TexturePlayableKind kind)
+                kind.Process(node);
+        }
+
+        static void ClearTarget(RenderTexture target)
+        {
+            var prevActive = RenderTexture.active;
+            var saved = GfxStream.Current;
+            try
+            {
+                GfxStream.SetTarget(target.EnsureCreated());
+                GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.clear, 1f);
+            }
+            finally
+            {
+                GfxStream.Restore(saved);
+                RenderTexture.SetActiveQuietly(prevActive);
+            }
+        }
+
         public void Process(PlayableOutputData output, double dt, bool seek)
         {
-            // Any evaluated output with a source (a director's binding gives none a target).
-            if (output.Source != null)
-                Stubs.NotImplemented(DrawingKey);
+            if (!Compat.RenderingMeasured)
+            {
+                if (output.Source != null)
+                    Stubs.NotImplemented(DrawingKey);
+                output.Graph.DeliverNotifications(output);
+                return;
+            }
+
+            var target = (output.Engine as TextureOutputState)?.Target;
+            if (target != null && output.Source != null)
+            {
+                ProcessSubtree(output.Source, output.SourcePort, 0.0, 0);
+                var srcTex = (output.Source.Kind as TexturePlayableKind)?.GetTexture();
+                if (srcTex == null)
+                    ClearTarget(target);
+                else if (srcTex.width == target.width && srcTex.height == target.height)
+                    Graphics.CopyTexture(srcTex, target);
+                else
+                    Graphics.Blit(srcTex, target);
+            }
             output.Graph.DeliverNotifications(output);
         }
 

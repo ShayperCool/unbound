@@ -506,7 +506,11 @@ namespace Unbound.Runtime.Playables
             {
                 OutputSystems.Stopped(g);
                 g.Destroyed = true;
-                foreach (var n in g.Nodes) n.Destroyed = true;
+                foreach (var n in g.Nodes)
+                {
+                    n.Destroyed = true;
+                    (n.Kind as IDisposable)?.Dispose();
+                }
                 foreach (var o in g.Outputs)
                 {
                     o.Destroyed = true;

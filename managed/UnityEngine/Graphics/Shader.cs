@@ -1006,6 +1006,7 @@ namespace Unbound.Runtime
             "Hidden/BlitCopy",
             "Hidden/BlitCopyDepth",
             "Hidden/BlitCopyWithDepth",
+            "Hidden/Compositing",
             "Hidden/Internal-UIRDefault",
             "Hidden/Internal-UIRDefaultWorld",
             "Hidden/Internal-ScreenSpaceShadows",
