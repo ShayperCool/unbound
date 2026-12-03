@@ -1774,6 +1774,72 @@ public static class DomainCacheSeeder
             }
         }
 
+        [Fact]
+        public void DomainReloadRetainsEngineShaderMainAssetWhileEvictingEditorMetadataSubAsset()
+        {
+            const string guid = "f1a50000000000000000000000009911";
+            const string shaderName = "Tests/ShaderGraphRetainedAcrossReload";
+            var shader = Shader.Create(shaderName, 2450);
+            Shader.Register(shader);
+            var weakAlc = AttachDomainMetadataSubAssetAndReload(guid, shader);
+            try
+            {
+                for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.False(weakAlc.IsAlive);
+                Assert.True((bool)shader);
+                Assert.Same(shader, Shader.Find(shaderName));
+                var loaded = AssetDatabaseRuntime.LoadedOrNull(guid);
+                Assert.NotNull(loaded);
+                Assert.Same(shader, loaded.MainObject);
+                Assert.Single(loaded.Objects);
+                Assert.Same(shader, loaded.Objects[4800000]);
+            }
+            finally
+            {
+                Shader.Unregister(shader);
+                AssetDatabaseRuntime.EvictForDomainReload(guid);
+                if (shader) Object.DestroyImmediate(shader);
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference AttachDomainMetadataSubAssetAndReload(string guid, Shader shader)
+        {
+            var alc = new System.Runtime.Loader.AssemblyLoadContext("ShaderGraphMetaReloadAlc", isCollectible: true);
+            var weak = new WeakReference(alc, trackResurrection: true);
+            const string source = @"
+using UnityEngine;
+public sealed class FakeShaderGraphMetadata : ScriptableObject
+{
+    public string shaderName = ""Tests/ShaderGraphRetainedAcrossReload"";
+}
+";
+            var bytes = CompileCollectibleAssembly("ShaderGraphMetaReloadAsm", source);
+            using var ms = new MemoryStream(bytes);
+            var asm = alc.LoadFromStream(ms);
+            var metaType = asm.GetType("FakeShaderGraphMetadata");
+            var meta = ScriptableObject.CreateInstance(metaType);
+
+            var file = new LoadedFile { Guid = guid, Path = "Assets/Fake.shadergraph", MainObject = shader };
+            file.Objects[4800000] = shader;
+            file.Objects[11400001] = meta;
+            var sFilesField = typeof(AssetDatabaseRuntime).GetField("s_Files", BindingFlags.Static | BindingFlags.NonPublic);
+            var sFiles = (Dictionary<string, LoadedFile>)sFilesField.GetValue(null);
+            sFiles[guid] = file;
+
+            var captureAndEvict = typeof(EditStartupDomainReload).GetMethod(
+                "CaptureAndEvictDomainAssets", BindingFlags.Static | BindingFlags.NonPublic);
+            captureAndEvict.Invoke(null, new object[] { alc });
+            EditStartupDomainReload.ClearDomainState(alc);
+            alc.Unload();
+            return weak;
+        }
+
         sealed class DomainStageCallbackHolder<T>
         {
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
