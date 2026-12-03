@@ -756,6 +756,15 @@ namespace UnityEngine.Tests
             _ = PaintDetailsToolUtility.ClampedDetailPatchesGUI(null, out _, out _);
             PaintDetailsToolUtility.DrawClampedDetailPatchGUI(-1, null, Vector2.zero, null, null);
             _ = AnnotationWindow.ShowTerrainDebugWarnings;
+            Assert.True(HitsOf("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings") > 0);
+            Stubs.Forget("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings");
+            AnnotationWindow.ShowTerrainDebugWarnings = false;
+            int dirtyBefore = EditorUtility.GetDirtyCount(td);
+            td.size = new Vector3(50, 10, 50);
+            td.SetDetailResolution(16, 16);
+            td.SetDetailScatterMode(DetailScatterMode.CoverageMode);
+            td.SetHoles(0, 0, new bool[1, 1]);
+            Assert.Equal(dirtyBefore, EditorUtility.GetDirtyCount(td));
             _ = td.GetClampedDetailPatches(1f);
             TerrainInspectorUtility.TerrainShaderValidationGUI(null);
             _ = TerrainEditorUtility.IsLODTreePrototype(null);

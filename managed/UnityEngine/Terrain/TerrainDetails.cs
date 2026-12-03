@@ -443,10 +443,15 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Minimum UV half-extent for per-instance terrain hole queries (matches Unity
+        /// 6000.0.71f1, <c>tests/projects/terraindetailclamped</c> <c>holes.pad0.hm1025.lt1e6_*</c>
+        /// and <c>gt1e6_*</c>, bracketing <c>[9.54e-7, 1.67e-6]</c>).</summary>
+        const float HoleTestMinRadius = 1e-6f;
+
         bool IsHoleAtUv(float u, float v, float radiusU, float radiusV)
         {
-            float ru = Math.Max(radiusU, CoverageEpsilon);
-            float rv = Math.Max(radiusV, CoverageEpsilon);
+            float ru = Math.Max(radiusU, HoleTestMinRadius);
+            float rv = Math.Max(radiusV, HoleTestMinRadius);
             return HasHoleInUvRect(u - ru, v - rv, u + ru, v + rv);
         }
 
