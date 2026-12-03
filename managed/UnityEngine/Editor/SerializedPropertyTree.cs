@@ -875,6 +875,80 @@ namespace Unbound.Runtime
                     },
                 };
             }
+            else if (target is TerrainLayer && Compat.TerrainWizardsAndLayersMeasured)
+            {
+                yield return NameField(hidden: false);
+                yield return new NativeField
+                {
+                    Name = "m_DiffuseTexture", Type = typeof(Texture2D), Shape = Shape.UnityObject, TypeName = "PPtr<Texture2D>",
+                    Get = o => ((TerrainLayer)o).diffuseTexture, Set = (o, v) => ((TerrainLayer)o).diffuseTexture = (Texture2D)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_NormalMapTexture", Type = typeof(Texture2D), Shape = Shape.UnityObject, TypeName = "PPtr<Texture2D>",
+                    Get = o => ((TerrainLayer)o).normalMapTexture, Set = (o, v) => ((TerrainLayer)o).normalMapTexture = (Texture2D)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_MaskMapTexture", Type = typeof(Texture2D), Shape = Shape.UnityObject, TypeName = "PPtr<Texture2D>",
+                    Get = o => ((TerrainLayer)o).maskMapTexture, Set = (o, v) => ((TerrainLayer)o).maskMapTexture = (Texture2D)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_TileSize", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2",
+                    Get = o => ((TerrainLayer)o).tileSize, Set = (o, v) => ((TerrainLayer)o).tileSize = (Vector2)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_TileOffset", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2",
+                    Get = o => ((TerrainLayer)o).tileOffset, Set = (o, v) => ((TerrainLayer)o).tileOffset = (Vector2)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Specular", Type = typeof(Color), Shape = Shape.Color, TypeName = "Color",
+                    Get = o => ((TerrainLayer)o).specular, Set = (o, v) => ((TerrainLayer)o).specular = (Color)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Metallic", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((TerrainLayer)o).metallic, Set = (o, v) => ((TerrainLayer)o).metallic = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Smoothness", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((TerrainLayer)o).smoothness, Set = (o, v) => ((TerrainLayer)o).smoothness = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_NormalScale", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((TerrainLayer)o).normalScale, Set = (o, v) => ((TerrainLayer)o).normalScale = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_DiffuseRemapMin", Type = typeof(Vector4), Shape = Shape.Vector4, TypeName = "Vector4",
+                    Get = o => ((TerrainLayer)o).diffuseRemapMin, Set = (o, v) => ((TerrainLayer)o).diffuseRemapMin = (Vector4)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_DiffuseRemapMax", Type = typeof(Vector4), Shape = Shape.Vector4, TypeName = "Vector4",
+                    Get = o => ((TerrainLayer)o).diffuseRemapMax, Set = (o, v) => ((TerrainLayer)o).diffuseRemapMax = (Vector4)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_MaskMapRemapMin", Type = typeof(Vector4), Shape = Shape.Vector4, TypeName = "Vector4",
+                    Get = o => ((TerrainLayer)o).maskMapRemapMin, Set = (o, v) => ((TerrainLayer)o).maskMapRemapMin = (Vector4)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_MaskMapRemapMax", Type = typeof(Vector4), Shape = Shape.Vector4, TypeName = "Vector4",
+                    Get = o => ((TerrainLayer)o).maskMapRemapMax, Set = (o, v) => ((TerrainLayer)o).maskMapRemapMax = (Vector4)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_SmoothnessSource", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => (int)((TerrainLayer)o).smoothnessSource, Set = (o, v) => ((TerrainLayer)o).smoothnessSource = (TerrainLayerSmoothnessSource)(int)v,
+                };
+            }
             else if (!(target is Component))
             {
                 yield return NameField(hidden: false);

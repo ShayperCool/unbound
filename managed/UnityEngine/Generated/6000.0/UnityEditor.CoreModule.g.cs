@@ -202,22 +202,6 @@ internal unsafe partial class ParticleSystemCurveEditor
     }
 }
 [global::Unbound.Stub]
-internal unsafe partial class PreviewGUI
-{
-    [global::Unbound.Stub] internal static void BeginScrollView(global::UnityEngine.Rect position, global::UnityEngine.Vector2 scrollPosition, global::UnityEngine.Rect viewRect, global::UnityEngine.GUIStyle horizontalScrollbar, global::UnityEngine.GUIStyle verticalScrollbar) { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.BeginScrollView"); }
-    [global::Unbound.Stub] public static int CycleButton(int selected, global::UnityEngine.GUIContent[] options) { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.CycleButton"); return default; }
-    [global::Unbound.Stub] public static global::UnityEngine.Vector2 EndScrollView() { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.EndScrollView"); return default; }
-    [global::Unbound.Stub] public static global::UnityEngine.Vector2 Drag2D(global::UnityEngine.Vector2 scrollPosition, global::UnityEngine.Rect position) { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.Drag2D"); return default; }
-    [global::Unbound.Stub] public PreviewGUI() { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.ctor"); }
-    [global::Unbound.Stub]
-    internal unsafe partial class Styles
-    {
-        [global::Unbound.Stub] public static global::UnityEngine.GUIStyle preButton;
-        [global::Unbound.Stub] public static void Init() { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.Styles.Init"); }
-        [global::Unbound.Stub] public Styles() { global::Unbound.Runtime.Stubs.NotImplemented("PreviewGUI.Styles.ctor"); }
-    }
-}
-[global::Unbound.Stub]
 internal unsafe sealed partial class SceneOrientationGizmo : global::UnityEditor.Overlays.IMGUIOverlay
 {
     [global::Unbound.Stub] internal static string[] kDirNames;
@@ -18278,23 +18262,6 @@ namespace UnityEditor
         [global::Unbound.Stub] protected ScriptableSingletonDictionary() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableSingletonDictionary<TDerived, TValue>.ctor"); }
         public static TDerived instance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableSingletonDictionary<TDerived, TValue>.instance"); return default; } }
         public TValue this[string p0] { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableSingletonDictionary<TDerived, TValue>.this[]"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class ScriptableWizard : global::UnityEditor.EditorWindow
-    {
-        [global::Unbound.Stub] protected virtual bool DrawWizardGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DrawWizardGUI"); return default; }
-        [global::Unbound.Stub] public static T DisplayWizard<T>(string title) where T : global::UnityEditor.ScriptableWizard { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public static T DisplayWizard<T>(string title, string createButtonName) where T : global::UnityEditor.ScriptableWizard { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public static T DisplayWizard<T>(string title, string createButtonName, string otherButtonName) where T : global::UnityEditor.ScriptableWizard { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.ScriptableWizard DisplayWizard(string title, global::System.Type klass, string createButtonName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.ScriptableWizard DisplayWizard(string title, global::System.Type klass) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.ScriptableWizard DisplayWizard(string title, global::System.Type klass, string createButtonName, string otherButtonName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.DisplayWizard"); return default; }
-        [global::Unbound.Stub] public ScriptableWizard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.ctor"); }
-        public string helpString { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.helpString"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.helpString"); } }
-        public string errorString { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.errorString"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.errorString"); } }
-        public string createButtonName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.createButtonName"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.createButtonName"); } }
-        public string otherButtonName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.otherButtonName"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.otherButtonName"); } }
-        public bool isValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.isValid"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptableWizard.isValid"); } }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class ScriptingDefinesHelper

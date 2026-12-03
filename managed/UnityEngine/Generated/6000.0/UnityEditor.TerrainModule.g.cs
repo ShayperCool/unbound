@@ -63,20 +63,6 @@ namespace UnityEditor
         }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class DetailWizardSharedStyles
-    {
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIStyle helpBoxBig;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent noiseSeed;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent noiseSpread;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent detailDensity;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent holeEdgePadding;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent useDensityScaling;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent alignToGround;
-        [global::Unbound.Stub] public readonly global::UnityEngine.GUIContent positionJitter;
-        [global::Unbound.Stub] public DetailWizardSharedStyles() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DetailWizardSharedStyles.ctor"); }
-        public static global::UnityEditor.DetailWizardSharedStyles Instance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DetailWizardSharedStyles.Instance"); return default; } }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class ExportRawHeightmap : global::UnityEditor.TerrainWizard
     {
         [global::Unbound.Stub] public global::UnityEditor.ExportRawHeightmap.Depth m_Depth;
@@ -111,10 +97,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void Smooth(global::UnityEngine.TerrainData terrain) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HeightmapFilters.Smooth"); }
         [global::Unbound.Stub] public static void Flatten(global::UnityEngine.TerrainData terrain, float height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HeightmapFilters.Flatten"); }
         [global::Unbound.Stub] public HeightmapFilters() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HeightmapFilters.ctor"); }
-    }
-    public unsafe partial interface ITerrainLayerCustomUI
-    {
-        bool OnTerrainLayerGUI(global::UnityEngine.TerrainLayer terrainLayer, global::UnityEngine.Terrain terrain);
     }
     [global::Unbound.Stub]
     internal unsafe partial class ImportRawHeightmap : global::UnityEditor.TerrainWizard
@@ -165,31 +147,7 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static bool RemoveDetailCheck(global::UnityEditor.MenuCommand item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailContextMenus.RemoveDetailCheck"); return default; }
         [global::Unbound.Stub] public TerrainDetailContextMenus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailContextMenus.ctor"); }
     }
-    public enum TerrainDetailMeshRenderMode
-    {
-        VertexLit = 0,
-        Grass = 1,
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TerrainDetailMeshWizard : global::UnityEditor.TerrainWizard
-    {
-        [global::Unbound.Stub] public void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailMeshWizard.OnEnable"); }
-        [global::Unbound.Stub] public void ResetDefaults(global::UnityEngine.Terrain terrain, int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailMeshWizard.ResetDefaults"); }
-        [global::Unbound.Stub] internal override void OnWizardUpdate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailMeshWizard.OnWizardUpdate"); }
-        [global::Unbound.Stub] protected override bool DrawWizardGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailMeshWizard.DrawWizardGUI"); return default; }
-        [global::Unbound.Stub] public TerrainDetailMeshWizard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailMeshWizard.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TerrainDetailTextureWizard : global::UnityEditor.TerrainWizard
-    {
-        [global::Unbound.Stub] public void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailTextureWizard.OnEnable"); }
-        [global::Unbound.Stub] public void ResetDefaults(global::UnityEngine.Terrain terrain, int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailTextureWizard.ResetDefaults"); }
-        [global::Unbound.Stub] internal override void OnWizardUpdate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailTextureWizard.OnWizardUpdate"); }
-        [global::Unbound.Stub] protected override bool DrawWizardGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailTextureWizard.DrawWizardGUI"); return default; }
-        [global::Unbound.Stub] public TerrainDetailTextureWizard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainDetailTextureWizard.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class TerrainInspector : global::UnityEditor.Editor
+    unsafe partial class TerrainInspector
     {
         [global::Unbound.Stub] internal static global::UnityEditor.TerrainInspector.Styles styles;
         [global::Unbound.Stub] internal int m_ActivePaintToolIndex;
@@ -199,12 +157,10 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::System.Collections.Generic.Dictionary<global::System.Type, string> m_TypeToToolName;
         [global::Unbound.Stub] internal static bool s_ActiveTerrainToolIsEditorTool;
         [global::Unbound.Stub] internal static int s_TerrainEditorHash;
-        [global::Unbound.Stub] internal static int s_activeTerrainInspector;
         [global::Unbound.Stub] internal static global::UnityEditor.TerrainInspector s_activeTerrainInspectorInstance;
         [global::Unbound.Stub] internal void GetBrushSizeLimits(out float minBrushSize, out float maxBrushSize, int textureResolutionPerTile = 0) { minBrushSize = default; maxBrushSize = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.GetBrushSizeLimits"); }
         [global::Unbound.Stub] public static global::UnityEditor.TerrainTools.ITerrainPaintTool GetActiveTerrainTool() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.GetActiveTerrainTool"); return default; }
         [global::Unbound.Stub] public void SelectPaintTool(global::System.Type toolType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.SelectPaintTool"); }
-        [global::Unbound.Stub] internal void SelectToolByType(global::System.Type toolType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.SelectToolByType"); }
         [global::Unbound.Stub] internal void SelectToolByName(string toolName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.SelectToolByName"); }
         [global::Unbound.Stub] internal int GetPaintToolIndex(string toolName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.GetPaintToolIndex"); return default; }
         [global::Unbound.Stub] internal void HotkeyApply(float distance) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.HotkeyApply"); }
@@ -234,7 +190,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public global::UnityEngine.Bounds OnGetFrameBounds() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.OnGetFrameBounds"); return default; }
         [global::Unbound.Stub] internal static bool RaycastAllTerrains(out global::UnityEngine.Terrain hitTerrain, out global::UnityEngine.RaycastHit raycastHit) { hitTerrain = default; raycastHit = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.RaycastAllTerrains"); return default; }
         [global::Unbound.Stub] public void OnSceneGUICallback(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.OnSceneGUICallback"); }
-        [global::Unbound.Stub] public TerrainInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.ctor"); }
         public global::UnityEngine.Terrain Terrain { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.Terrain"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.Terrain"); } }
         public global::UnityEngine.TerrainCollider TerrainCollider { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.TerrainCollider"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.TerrainCollider"); } }
         internal float brushStrength { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.brushStrength"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.brushStrength"); } }
@@ -318,20 +273,9 @@ namespace UnityEditor
             [global::Unbound.Stub] public Styles() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspector.Styles.ctor"); }
         }
     }
-    [global::Unbound.Stub]
-    public unsafe sealed partial class TerrainLayerInspector : global::UnityEditor.Editor
-    {
-        [global::Unbound.Stub] public void ApplyCustomUI(global::UnityEditor.ITerrainLayerCustomUI customUI, global::UnityEngine.Terrain terrain) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.ApplyCustomUI"); }
-        [global::Unbound.Stub] public override void OnInspectorGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.OnInspectorGUI"); }
-        [global::Unbound.Stub] public override bool HasPreviewGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.HasPreviewGUI"); return default; }
-        [global::Unbound.Stub] public override void OnPreviewGUI(global::UnityEngine.Rect r, global::UnityEngine.GUIStyle background) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.OnPreviewGUI"); }
-        [global::Unbound.Stub] public override global::UnityEngine.Texture2D RenderStaticPreview(string assetPath, global::UnityEngine.Object[] subAssets, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.RenderStaticPreview"); return default; }
-        [global::Unbound.Stub] public TerrainLayerInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.ctor"); }
-    }
     unsafe static partial class TerrainLayerUtility
     {
         [global::Unbound.Stub] public static int ShowTerrainLayersSelectionHelper(global::UnityEngine.Terrain terrain, int activeTerrainLayer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.ShowTerrainLayersSelectionHelper"); return default; }
-        [global::Unbound.Stub] public static void ShowTerrainLayerGUI(global::UnityEngine.Terrain terrain, global::UnityEngine.TerrainLayer terrainLayer, ref global::UnityEditor.Editor terrainLayerEditor, global::UnityEditor.ITerrainLayerCustomUI customGUI) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.ShowTerrainLayerGUI"); }
         [global::Unbound.Stub] internal static void AddTerrainLayer(global::UnityEngine.Terrain terrain, global::UnityEngine.TerrainLayer inputLayer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.AddTerrainLayer"); }
         [global::Unbound.Stub] internal static void ReplaceTerrainLayer(global::UnityEngine.Terrain terrain, int index, global::UnityEngine.TerrainLayer inputLayer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.ReplaceTerrainLayer"); }
         [global::Unbound.Stub] internal static void RemoveTerrainLayer(global::UnityEngine.Terrain terrain, int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.RemoveTerrainLayer"); }
@@ -376,19 +320,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void RemoveTree(global::UnityEditor.MenuCommand item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTreeContextMenus.RemoveTree"); }
         [global::Unbound.Stub] internal static bool RemoveTreeCheck(global::UnityEditor.MenuCommand item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTreeContextMenus.RemoveTreeCheck"); return default; }
         [global::Unbound.Stub] public TerrainTreeContextMenus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTreeContextMenus.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TerrainWizard : global::UnityEditor.ScriptableWizard
-    {
-        internal const int kMaxResolution = 4097;
-        [global::Unbound.Stub] internal global::UnityEngine.Terrain terrain;
-        [global::Unbound.Stub] internal virtual void OnWizardUpdate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.OnWizardUpdate"); }
-        [global::Unbound.Stub] public void ResetDefaults(global::UnityEngine.Terrain terrain) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.ResetDefaults"); }
-        [global::Unbound.Stub] internal void FlushHeightmapModification() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.FlushHeightmapModification"); }
-        [global::Unbound.Stub] public static T DisplayTerrainWizard<T>(string title, string button) where T : global::UnityEditor.TerrainWizard { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.DisplayTerrainWizard"); return default; }
-        [global::Unbound.Stub] public TerrainWizard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.ctor"); }
-        internal global::UnityEngine.TerrainData terrainData { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.terrainData"); return default; } }
-        internal bool TerrainDataIsPersistent { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainWizard.TerrainDataIsPersistent"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TerrainWizards
@@ -718,15 +649,6 @@ namespace UnityEditor.TerrainTools
         [global::Unbound.Stub] public static void OnGUI(global::UnityEditor.TerrainTools.TerrainPaintToolWithOverlaysBase tool) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolEditor.OnGUI"); }
         [global::Unbound.Stub] public void OnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolEditor.OnGUI"); }
         [global::Unbound.Stub] public TerrainToolEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolEditor.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TerrainToolShortcutContext : global::UnityEditor.ShortcutManagement.IShortcutContext
-    {
-        [global::Unbound.Stub] internal TerrainToolShortcutContext(global::UnityEditor.TerrainInspector editor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolShortcutContext.ctor"); }
-        bool global::UnityEditor.ShortcutManagement.IShortcutContext.active { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolShortcutContext.active"); return default; } }
-        [global::Unbound.Stub] public void SelectPaintTool<T>() where T : global::UnityEditor.TerrainTools.TerrainPaintTool<T> { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolShortcutContext.SelectPaintTool"); }
-        [global::Unbound.Stub] public void SelectPaintToolWithOverlays<T>() where T : global::UnityEditor.TerrainTools.TerrainPaintToolWithOverlays<T> { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolShortcutContext.SelectPaintToolWithOverlays"); }
-        internal global::UnityEditor.TerrainInspector terrainEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainToolShortcutContext.terrainEditor"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TerrainToolbarOverlayPostProcessor : global::UnityEditor.AssetPostprocessor
