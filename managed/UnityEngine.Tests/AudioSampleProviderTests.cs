@@ -55,14 +55,38 @@ namespace UnityEngine.Tests
 
                     uint got = provider.ConsumeSampleFrames(dst);
                     Assert.Equal(512u, got);
-                    // First 64 frames are deglitch silence; steady region after fade-in carries queued samples.
-                    Assert.Equal(0f, dst[0]);
-                    Assert.InRange(dst[200 * 2], 0.499f, 0.501f);
-                    Assert.InRange(dst[200 * 2 + 1], -0.251f, -0.249f);
+                    Assert.Equal(0.5f, dst[0]);
+                    Assert.Equal(-0.25f, dst[1]);
+                    Assert.Equal(0.5f, dst[511 * 2]);
+                    Assert.Equal(-0.25f, dst[511 * 2 + 1]);
+                    Assert.Equal(88u, provider.availableSampleFrameCount);
 
-                    // Queue again across ring buffer wraparound boundary.
+                    // Queue distinct values across ring buffer wraparound boundary and read them back.
+                    for (int i = 0; i < 600; i++)
+                    {
+                        src[i * 2] = 0.75f;
+                        src[i * 2 + 1] = -0.125f;
+                    }
                     Assert.Equal(600u, provider.QueueSampleFrames(src));
-                    Assert.True(provider.availableSampleFrameCount > 600u);
+                    Assert.Equal(688u, provider.availableSampleFrameCount);
+                    Assert.Equal(512u, provider.ConsumeSampleFrames(dst));
+                    // First 88 frames from first batch, next 424 frames from wrapped second batch.
+                    Assert.Equal(0.5f, dst[87 * 2]);
+                    Assert.Equal(-0.25f, dst[87 * 2 + 1]);
+                    Assert.Equal(0.75f, dst[88 * 2]);
+                    Assert.Equal(-0.125f, dst[88 * 2 + 1]);
+                    Assert.Equal(0.75f, dst[511 * 2]);
+                    Assert.Equal(-0.125f, dst[511 * 2 + 1]);
+
+                    // Remaining 176 wrapped frames read cleanly.
+                    Assert.Equal(176u, provider.ConsumeSampleFrames(dst));
+                    Assert.Equal(0.75f, dst[175 * 2]);
+                    Assert.Equal(-0.125f, dst[175 * 2 + 1]);
+                    Assert.Equal(0u, provider.availableSampleFrameCount);
+
+                    // Lookup returns the same scripting wrapper instance.
+                    var again = AudioSampleProvider.Lookup(provider.id, null, 0);
+                    Assert.Same(provider, again);
                 }
                 finally
                 {
@@ -104,13 +128,35 @@ namespace UnityEngine.Tests
                 for (int i = 0; i < dst.Length; i++) dst[i] = 1f;
                 provider.enableSilencePadding = false;
                 uint shortRead = provider.ConsumeSampleFrames(dst);
-                Assert.Equal(164u, shortRead); // 64 deglitch frames + 100 queued frames
+                Assert.Equal(100u, shortRead);
+                Assert.Equal(0.5f, dst[0]);
+                Assert.Equal(0.5f, dst[99 * 2]);
+                Assert.Equal(1f, dst[100 * 2]);
 
                 provider.QueueSampleFrames(src);
                 for (int i = 0; i < dst.Length; i++) dst[i] = 1f;
                 provider.enableSilencePadding = true;
                 Assert.Equal(256u, provider.ConsumeSampleFrames(dst));
+                Assert.Equal(0.5f, dst[0]);
+                Assert.Equal(0f, dst[100 * 2]);
                 Assert.Equal(0f, dst[dst.Length - 1]);
+
+                // Small-chunk (<= 64 frames) consumption advances ReadPos without livelock.
+                provider.enableSilencePadding = false;
+                provider.QueueSampleFrames(src);
+                var small = new NativeArray<float>(32 * 2, Allocator.Temp);
+                try
+                {
+                    Assert.Equal(32u, provider.ConsumeSampleFrames(small));
+                    Assert.Equal(0.5f, small[0]);
+                    Assert.Equal(68u, provider.availableSampleFrameCount);
+                    Assert.Equal(32u, provider.ConsumeSampleFrames(small));
+                    Assert.Equal(36u, provider.availableSampleFrameCount);
+                    Assert.Equal(32u, provider.ConsumeSampleFrames(small));
+                    Assert.Equal(4u, provider.ConsumeSampleFrames(small));
+                    Assert.Equal(0u, provider.availableSampleFrameCount);
+                }
+                finally { small.Dispose(); }
             }
             finally
             {
@@ -170,15 +216,55 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("buffer overflow"));
 
                 // Direct native consume function reads buffered samples.
-                var fn = AudioSampleProvider.consumeSampleFramesNativeFunction;
-                Assert.NotNull(fn);
-                using var nativeOut = new NativeArray<float>(128 * 2, Allocator.Temp);
-                uint got = fn(provider.id, (IntPtr)NativeArrayUnsafeUtility.GetUnsafePtr(nativeOut), 128u);
-                Assert.Equal(128u, got);
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    var fn = AudioSampleProvider.consumeSampleFramesNativeFunction;
+                    Assert.NotNull(fn);
+                    using var nativeOut = new NativeArray<float>(128 * 2, Allocator.Temp);
+                    uint got = fn(provider.id, (IntPtr)NativeArrayUnsafeUtility.GetUnsafePtr(nativeOut), 128u);
+                    Assert.Equal(128u, got);
+                }
             }
             finally
             {
                 Debug.unityLogger.logHandler = prev;
+            }
+        }
+
+        [Fact]
+        public void SubscribeBeforeOutputEnabledTriggersOnEnableWithoutWedge()
+        {
+            using var provider = AudioSampleProvider.Create(2, 256);
+            AudioSampleProvider.SetOutputEnabledInternal(provider.id, false);
+            int availEvents = 0;
+            uint consumed = 0;
+            var eventBuf = new NativeArray<float>(128 * 2, Allocator.Temp);
+            var fill = new NativeArray<float>(256 * 2, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < fill.Length; i++) fill[i] = 0.25f;
+                provider.sampleFramesAvailable += (p, _) =>
+                {
+                    availEvents++;
+                    consumed += p.ConsumeSampleFrames(eventBuf);
+                };
+                provider.freeSampleFrameCountLowThreshold = 128;
+                provider.enableSampleFramesAvailableEvents = true;
+
+                // Pre-filling while output is disabled does not fire prematurely.
+                Assert.Equal(256u, provider.QueueSampleFrames(fill));
+                Assert.Equal(0, availEvents);
+                Assert.Equal(0u, consumed);
+
+                // Enabling output fires the armed threshold event and drains frames.
+                AudioSampleProvider.SetOutputEnabledInternal(provider.id, true);
+                Assert.Equal(1, availEvents);
+                Assert.Equal(128u, consumed);
+            }
+            finally
+            {
+                eventBuf.Dispose();
+                fill.Dispose();
             }
         }
 
@@ -246,8 +332,11 @@ namespace UnityEngine.Tests
                     try
                     {
                         Unbound.Runtime.Stubs.Forget("UnityEngine.Experimental.Video.VideoPlayerExtensions.GetAudioSampleProvider");
+                        Unbound.Runtime.Stubs.Forget("UnityEngine.Experimental.Audio.AudioSampleProvider.consumeSampleFramesNativeFunction");
                         Assert.Null(vp.GetAudioSampleProvider(0));
+                        Assert.Null(AudioSampleProvider.consumeSampleFramesNativeFunction);
                         Assert.Contains(capture.Entries, e => e.Message.Contains("VideoPlayerExtensions.GetAudioSampleProvider"));
+                        Assert.Contains(capture.Entries, e => e.Message.Contains("AudioSampleProvider.consumeSampleFramesNativeFunction"));
                     }
                     finally
                     {

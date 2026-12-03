@@ -24,6 +24,10 @@ namespace UnityEngine.Experimental.Video
             var provider = AudioSampleProvider.Lookup(id, vp, trackIndex);
             if (provider == null)
                 throw new InvalidOperationException($"VideoPlayer.GetAudioSampleProvider could not get provider for track {trackIndex}.");
+            if (provider.owner != vp)
+                throw new InvalidOperationException("Internal error: VideoPlayer.GetAudioSampleProvider got provider used by another object.");
+            if (provider.trackIndex != trackIndex)
+                throw new InvalidOperationException($"Internal error: VideoPlayer.GetAudioSampleProvider got provider for track {provider.trackIndex} instead of {trackIndex}.");
             return provider;
         }
 
@@ -206,10 +210,11 @@ namespace UnityEngine.Video
                     if (track == null) continue;
                     opened = true;
                 }
-                bool wasPlaying = track.Playing;
                 var (again, syncTo) = AudioControlTimes(opened, restart, sync, check, m_Time);
                 if (apiOnly)
                 {
+                    if (playing && speed != 1f)
+                        Stubs.Ignored("UnityEngine.Video.VideoPlayer APIOnly audio at playback speed other than 1", "speed resampling is unmeasured and falls back to skipping decoded chunks");
                     if (again.HasValue || playing != track.Playing || speed != track.Speed)
                     {
                         AudioCall("video-audio-control", new
@@ -220,6 +225,8 @@ namespace UnityEngine.Video
                             restart = again,
                             sync = (double?)null,
                         });
+                        if (speed != track.Speed)
+                            AudioSampleProvider.SetSpeedInternal(track.ProviderId, speed);
                         track.Playing = playing;
                         track.Speed = speed;
                     }

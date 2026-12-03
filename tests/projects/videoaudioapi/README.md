@@ -19,7 +19,7 @@ the `video` probe's scene, runner, packages, and settings:
   attached `AudioSource.isPlaying == false`.
 - `events.*`: `freeSampleFrameCountLowThreshold` + `enableSampleFramesAvailableEvents` +
   `sampleFramesAvailable` re-entrant consumption, and backpressure (no `sampleFramesOverflow`) when
-  unconsumed at 2x playback speed.
+  unconsumed.
 - `nativeConsume.*` & `lifecycle.*`: `consumeSampleFramesNativeFunction`, `Dispose()` wrapper
   release + re-lookup while prepared, `VideoPlayer.Stop()` invalidating the provider on the next
   update, and `DestroyImmediate()` invalidating it immediately.

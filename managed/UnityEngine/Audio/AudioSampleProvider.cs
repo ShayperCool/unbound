@@ -20,12 +20,6 @@ namespace UnityEngine.Experimental.Audio
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         public unsafe delegate void SampleFramesEventNativeFunction(IntPtr userData, uint providerId, uint sampleFrameCount);
 
-        /// <summary>
-        /// Discontinuity deglitch window (64 sample frames) applied on silence-to-sound and
-        /// sound-to-silence transitions.
-        /// </summary>
-        const uint DeglitchFrameCount = 64;
-
         sealed class ProviderState
         {
             internal readonly object Lock = new object();
@@ -40,7 +34,6 @@ namespace UnityEngine.Experimental.Audio
             internal uint TriggeredLowThreshold;
             internal bool EnableAvailableEvents;
             internal bool EnableSilencePadding;
-            internal bool InSilenceState = true;
             internal bool InputEnabled = true;
             internal bool OutputEnabled = true;
             internal float Speed = 1f;
@@ -66,6 +59,7 @@ namespace UnityEngine.Experimental.Audio
         static uint s_NextId;
         static readonly ConsumeSampleFramesNativeFunction s_ConsumeNative = ConsumeSampleFramesNative;
 
+        readonly object m_EventLock = new object();
         SampleFramesHandler m_SampleFramesAvailable;
         SampleFramesHandler m_SampleFramesOverflow;
 
@@ -103,13 +97,14 @@ namespace UnityEngine.Experimental.Audio
         {
             var state = FindState(providerId);
             if (state == null) return null;
-            var provider = new AudioSampleProvider(providerId, ownerObj, trackIndex, state.ChannelCount, state.SampleRate);
             lock (state.Lock)
             {
                 if (state.Removed) return null;
+                if (state.ScriptingWrapper != null) return state.ScriptingWrapper;
+                var provider = new AudioSampleProvider(providerId, ownerObj, trackIndex, state.ChannelCount, state.SampleRate);
                 state.ScriptingWrapper = provider;
+                return provider;
             }
-            return provider;
         }
 
         internal static AudioSampleProvider Create(ushort channelCount, uint sampleRate)
@@ -129,8 +124,11 @@ namespace UnityEngine.Experimental.Audio
             uint currentId = id;
             if (currentId == 0) return;
             id = 0;
-            m_SampleFramesAvailable = null;
-            m_SampleFramesOverflow = null;
+            lock (m_EventLock)
+            {
+                m_SampleFramesAvailable = null;
+                m_SampleFramesOverflow = null;
+            }
             var state = FindState(currentId);
             if (state != null)
             {
@@ -221,7 +219,31 @@ namespace UnityEngine.Experimental.Audio
             {
                 var state = FindState(id);
                 if (state == null) return;
-                lock (state.Lock) state.FreeLowThreshold = value;
+                bool fire = false;
+                uint avail = 0;
+                SampleFramesEventNativeFunction availNative = null;
+                IntPtr availUserData = IntPtr.Zero;
+                bool fireManaged = false;
+                AudioSampleProvider wrapper = null;
+                lock (state.Lock)
+                {
+                    state.FreeLowThreshold = value;
+                    if (!state.Removed && state.OutputEnabled && state.ChannelCount > 0)
+                    {
+                        uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
+                        if (freeNow <= value && value > state.TriggeredLowThreshold)
+                        {
+                            state.TriggeredLowThreshold = value;
+                            avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
+                            fire = true;
+                            availNative = state.AvailableNativeHandler;
+                            availUserData = state.AvailableNativeUserData;
+                            fireManaged = state.EnableAvailableEvents;
+                            wrapper = state.ScriptingWrapper;
+                        }
+                    }
+                }
+                if (fire) InvokeAvailableHandlers(id, avail, availNative, availUserData, fireManaged, wrapper);
             }
         }
 
@@ -237,7 +259,27 @@ namespace UnityEngine.Experimental.Audio
             {
                 var state = FindState(id);
                 if (state == null) return;
-                lock (state.Lock) state.EnableAvailableEvents = value;
+                bool fire = false;
+                uint avail = 0;
+                AudioSampleProvider wrapper = null;
+                lock (state.Lock)
+                {
+                    bool wasEnabled = state.EnableAvailableEvents;
+                    state.EnableAvailableEvents = value;
+                    if (!wasEnabled && value && !state.Removed && state.OutputEnabled && state.ChannelCount > 0)
+                    {
+                        uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
+                        if (freeNow <= state.FreeLowThreshold)
+                        {
+                            state.TriggeredLowThreshold = state.FreeLowThreshold;
+                            avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
+                            fire = true;
+                            wrapper = state.ScriptingWrapper;
+                        }
+                    }
+                }
+                if (fire && wrapper != null)
+                    wrapper.GetAvailableHandler()?.Invoke(wrapper, avail);
             }
         }
 
@@ -257,25 +299,59 @@ namespace UnityEngine.Experimental.Audio
             }
         }
 
-        public static ConsumeSampleFramesNativeFunction consumeSampleFramesNativeFunction => s_ConsumeNative;
+        public static ConsumeSampleFramesNativeFunction consumeSampleFramesNativeFunction
+        {
+            get
+            {
+                if (!Unbound.Runtime.Compat.VideoAudioApiOnlyMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.consumeSampleFramesNativeFunction");
+                    return null;
+                }
+                return s_ConsumeNative;
+            }
+        }
+
+        SampleFramesHandler GetAvailableHandler()
+        {
+            lock (m_EventLock) return m_SampleFramesAvailable;
+        }
+
+        SampleFramesHandler GetOverflowHandler()
+        {
+            lock (m_EventLock) return m_SampleFramesOverflow;
+        }
+
+        static void InvokeAvailableHandlers(
+            uint providerId,
+            uint availableFrames,
+            SampleFramesEventNativeFunction availNative,
+            IntPtr availUserData,
+            bool fireManaged,
+            AudioSampleProvider wrapper)
+        {
+            availNative?.Invoke(availUserData, providerId, availableFrames);
+            if (fireManaged && wrapper != null)
+                wrapper.GetAvailableHandler()?.Invoke(wrapper, availableFrames);
+        }
 
         public event SampleFramesHandler sampleFramesAvailable
         {
             add
             {
-                m_SampleFramesAvailable += value;
+                lock (m_EventLock) m_SampleFramesAvailable += value;
                 var state = FindState(id);
                 if (state != null)
                 {
                     lock (state.Lock)
                     {
-                        if (!state.Removed) state.ScriptingWrapper = this;
+                        if (!state.Removed && state.ScriptingWrapper == null) state.ScriptingWrapper = this;
                     }
                 }
             }
             remove
             {
-                m_SampleFramesAvailable -= value;
+                lock (m_EventLock) m_SampleFramesAvailable -= value;
             }
         }
 
@@ -283,19 +359,19 @@ namespace UnityEngine.Experimental.Audio
         {
             add
             {
-                m_SampleFramesOverflow += value;
+                lock (m_EventLock) m_SampleFramesOverflow += value;
                 var state = FindState(id);
                 if (state != null)
                 {
                     lock (state.Lock)
                     {
-                        if (!state.Removed) state.ScriptingWrapper = this;
+                        if (!state.Removed && state.ScriptingWrapper == null) state.ScriptingWrapper = this;
                     }
                 }
             }
             remove
             {
-                m_SampleFramesOverflow -= value;
+                lock (m_EventLock) m_SampleFramesOverflow -= value;
             }
         }
 
@@ -407,15 +483,13 @@ namespace UnityEngine.Experimental.Audio
 
                 uint freeAfter = freeBefore - writtenFrames;
                 uint threshold = state.FreeLowThreshold;
-                if ((freeBefore > threshold && freeAfter <= threshold) ||
-                    (freeBefore <= threshold && freeAfter <= threshold && threshold > state.TriggeredLowThreshold))
+                if (state.OutputEnabled &&
+                    ((freeBefore > threshold && freeAfter <= threshold) ||
+                     (freeBefore <= threshold && freeAfter <= threshold && threshold > state.TriggeredLowThreshold)))
                 {
                     state.TriggeredLowThreshold = threshold;
-                    uint availNow = (uint)((state.WritePos - state.ReadPos) / ch);
-                    if (!state.InSilenceState)
-                        availNow = availNow > DeglitchFrameCount ? availNow - DeglitchFrameCount : 0u;
                     fireAvailable = true;
-                    availableForEvent = availNow;
+                    availableForEvent = (uint)((state.WritePos - state.ReadPos) / ch);
                     availNative = state.AvailableNativeHandler;
                     availUserData = state.AvailableNativeUserData;
                     fireManagedAvailable = state.EnableAvailableEvents;
@@ -432,17 +506,13 @@ namespace UnityEngine.Experimental.Audio
             }
 
             if (fireAvailable)
-            {
-                availNative?.Invoke(availUserData, providerId, availableForEvent);
-                if (fireManagedAvailable && wrapper != null)
-                    wrapper.m_SampleFramesAvailable?.Invoke(wrapper, availableForEvent);
-            }
+                InvokeAvailableHandlers(providerId, availableForEvent, availNative, availUserData, fireManagedAvailable, wrapper);
 
             if (droppedFrames > 0)
             {
                 overflowNative?.Invoke(overflowUserData, providerId, droppedFrames);
                 if (wrapper != null)
-                    wrapper.m_SampleFramesOverflow?.Invoke(wrapper, droppedFrames);
+                    wrapper.GetOverflowHandler()?.Invoke(wrapper, droppedFrames);
                 Debug.LogWarning($"AudioSampleProvider buffer overflow. {droppedFrames} sample frames discarded.");
             }
 
@@ -453,7 +523,32 @@ namespace UnityEngine.Experimental.Audio
         {
             var state = FindState(providerId);
             if (state == null) return;
-            lock (state.Lock) state.OutputEnabled = enabled;
+            bool fire = false;
+            uint avail = 0;
+            SampleFramesEventNativeFunction availNative = null;
+            IntPtr availUserData = IntPtr.Zero;
+            bool fireManaged = false;
+            AudioSampleProvider wrapper = null;
+            lock (state.Lock)
+            {
+                bool wasEnabled = state.OutputEnabled;
+                state.OutputEnabled = enabled;
+                if (!wasEnabled && enabled && !state.Removed && state.ChannelCount > 0)
+                {
+                    uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
+                    if (freeNow <= state.FreeLowThreshold && state.WritePos > state.ReadPos)
+                    {
+                        state.TriggeredLowThreshold = state.FreeLowThreshold;
+                        avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
+                        fire = true;
+                        availNative = state.AvailableNativeHandler;
+                        availUserData = state.AvailableNativeUserData;
+                        fireManaged = state.EnableAvailableEvents;
+                        wrapper = state.ScriptingWrapper;
+                    }
+                }
+            }
+            if (fire) InvokeAvailableHandlers(providerId, avail, availNative, availUserData, fireManaged, wrapper);
         }
 
         internal static uint FreeSampleFrameCountInternal(uint providerId)
@@ -472,7 +567,6 @@ namespace UnityEngine.Experimental.Audio
             {
                 state.ReadPos = 0;
                 state.WritePos = 0;
-                state.InSilenceState = true;
                 state.TriggeredLowThreshold = 0;
             }
         }
@@ -504,82 +598,36 @@ namespace UnityEngine.Experimental.Audio
                 int ch = state.ChannelCount;
                 int cap = state.Ring.Length;
                 long availSamples = state.WritePos - state.ReadPos;
-                if (availSamples < ch)
+                if (!state.OutputEnabled || availSamples < ch)
                 {
                     if (!state.EnableSilencePadding) return 0u;
                     new Span<float>(dst, checked((int)((long)sampleFrameCount * ch))).Clear();
                     return sampleFrameCount;
                 }
 
-                uint outOffsetFrames = 0;
-                bool wasInSilence = state.InSilenceState;
-                if (wasInSilence && state.OutputEnabled)
+                uint availFrames = (uint)(availSamples / ch);
+                uint readFrames = Math.Min(sampleFrameCount, availFrames);
+                long readSamples = (long)readFrames * ch;
+                int readIdx = (int)(state.ReadPos % cap);
+                int firstPart = (int)Math.Min(readSamples, cap - readIdx);
+                state.Ring.AsSpan(readIdx, firstPart).CopyTo(new Span<float>(dst, firstPart));
+                int secondPart = (int)readSamples - firstPart;
+                if (secondPart > 0)
+                    state.Ring.AsSpan(0, secondPart).CopyTo(new Span<float>(dst + firstPart, secondPart));
+                state.ReadPos += readSamples;
+
+                long freeAfterConsume = (cap - (state.WritePos - state.ReadPos)) / ch;
+                if (freeAfterConsume > state.FreeLowThreshold)
+                    state.TriggeredLowThreshold = 0;
+
+                if (readFrames < sampleFrameCount && state.EnableSilencePadding)
                 {
-                    uint delayFrames = Math.Min(DeglitchFrameCount, sampleFrameCount);
-                    new Span<float>(dst, checked((int)((long)delayFrames * ch))).Clear();
-                    outOffsetFrames = delayFrames;
+                    int padSamples = checked((int)((long)(sampleFrameCount - readFrames) * ch));
+                    new Span<float>(dst + readSamples, padSamples).Clear();
+                    return sampleFrameCount;
                 }
 
-                uint remainingFrames = sampleFrameCount - outOffsetFrames;
-                uint readFrames = 0;
-                if (state.OutputEnabled && remainingFrames > 0)
-                {
-                    uint availFrames = (uint)(availSamples / ch);
-                    readFrames = Math.Min(remainingFrames, availFrames);
-                    long readSamples = (long)readFrames * ch;
-                    int readIdx = (int)(state.ReadPos % cap);
-                    int firstPart = (int)Math.Min(readSamples, cap - readIdx);
-                    float* dstRead = dst + (long)outOffsetFrames * ch;
-                    state.Ring.AsSpan(readIdx, firstPart).CopyTo(new Span<float>(dstRead, firstPart));
-                    int secondPart = (int)readSamples - firstPart;
-                    if (secondPart > 0)
-                        state.Ring.AsSpan(0, secondPart).CopyTo(new Span<float>(dstRead + firstPart, secondPart));
-                    state.ReadPos += readSamples;
-                    long freeAfterConsume = (cap - (state.WritePos - state.ReadPos)) / ch;
-                    if (freeAfterConsume > state.FreeLowThreshold)
-                        state.TriggeredLowThreshold = 0;
-
-                    if (wasInSilence && readFrames > 0)
-                    {
-                        uint fadeFrames = Math.Min(DeglitchFrameCount, readFrames);
-                        ApplyFade(dstRead, ch, fadeFrames, fadeIn: true);
-                        state.InSilenceState = false;
-                    }
-                }
-
-                bool ringEmptyAfter = (state.WritePos - state.ReadPos) < ch;
-                if (readFrames < remainingFrames || ringEmptyAfter || !state.OutputEnabled)
-                {
-                    if (readFrames > 0)
-                    {
-                        uint fadeFrames = Math.Min(DeglitchFrameCount, readFrames);
-                        float* fadeStart = dst + (long)(outOffsetFrames + readFrames - fadeFrames) * ch;
-                        ApplyFade(fadeStart, ch, fadeFrames, fadeIn: false);
-                    }
-                    state.InSilenceState = true;
-                    if (readFrames < remainingFrames && state.EnableSilencePadding)
-                    {
-                        int padSamples = checked((int)((long)(remainingFrames - readFrames) * ch));
-                        new Span<float>(dst + (long)(outOffsetFrames + readFrames) * ch, padSamples).Clear();
-                        return sampleFrameCount;
-                    }
-                }
-
-                return outOffsetFrames + readFrames;
-            }
-        }
-
-        static void ApplyFade(float* start, int channels, uint fadeFrames, bool fadeIn)
-        {
-            if (fadeFrames == 0) return;
-            float inv = 1f / fadeFrames;
-            for (uint f = 0; f < fadeFrames; f++)
-            {
-                float t = (f + 0.5f) * inv;
-                float gain = 0.5f * (1f - MathF.Cos(MathF.PI * (fadeIn ? t : 1f - t)));
-                float* framePtr = start + (long)f * channels;
-                for (int c = 0; c < channels; c++)
-                    framePtr[c] *= gain;
+                return readFrames;
             }
         }
     }
