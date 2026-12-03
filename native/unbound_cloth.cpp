@@ -355,6 +355,27 @@ UAC_API void uac_cloth_clear_inertia( uint64_t id )
 	}
 }
 
+// Per-particle acceleration in the cloth's local frame (uniform across all particles; clear != 0 clears).
+UAC_API void uac_cloth_set_particle_acceleration( uint64_t id, uac_vec3 accel, int clear )
+{
+	Cloth* c = cloth_of( id );
+	if ( c == nullptr )
+	{
+		return;
+	}
+	if ( clear != 0 )
+	{
+		c->cloth->clearParticleAccelerations();
+		return;
+	}
+	nv::cloth::Range<PxVec4> accels = c->cloth->getParticleAccelerations();
+	const PxVec4 v( accel.x, accel.y, accel.z, 0.0f );
+	for ( PxVec4* it = accels.begin(); it != accels.end(); ++it )
+	{
+		*it = v;
+	}
+}
+
 namespace
 {
 void copy_constraints( nv::cloth::Range<PxVec4> range, const float* values, int count )

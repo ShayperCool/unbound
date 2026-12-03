@@ -538,8 +538,19 @@ namespace UnityEngine
                 UpdateFixedParticles();
                 m_ConstraintsDirty = true;
             }
-            // The random acceleration changes every step.
-            if (m_Dirty || m_RandomAcceleration != Vector3.zero) Configure();
+            if (Compat.ClothInterCollisionMeasured)
+            {
+                if (m_Dirty) Configure();
+                if (ResolveStepParticleAcceleration(m_ExternalAcceleration, m_RandomAcceleration, t.rotation, out var localAccel))
+                    ClothNative.uac_cloth_set_particle_acceleration(m_Native, localAccel, 0);
+                else
+                    ClothNative.uac_cloth_set_particle_acceleration(m_Native, Vector3.zero, 1);
+            }
+            else
+            {
+                // Unmeasured release families keep the legacy gravity-based random acceleration path.
+                if (m_Dirty || m_RandomAcceleration != Vector3.zero) Configure();
+            }
             if (m_ConstraintsDirty) Constrain();
             UpdateColliders();
         }
@@ -571,13 +582,37 @@ namespace UnityEngine
             return Physics.gravity;
         }
 
+        internal static bool ResolveStepParticleAcceleration(Vector3 externalAcceleration, Vector3 randomAcceleration, Quaternion frameRotation, out Vector3 localAccel)
+        {
+            var worldAccel = ClothWorld.SampleClothAcceleration(externalAcceleration, randomAcceleration);
+            if (worldAccel.x == 0f && worldAccel.y == 0f && worldAccel.z == 0f)
+            {
+                localAccel = Vector3.zero;
+                return false;
+            }
+            localAccel = Quaternion.Inverse(frameRotation) * worldAccel;
+            return true;
+        }
+
+        internal static Vector3 EffectiveConfigureGravity(bool useGravity, Vector3 externalAcceleration, Vector3 randomAcceleration)
+        {
+            var gravity = EffectiveGravity(useGravity);
+            if (!Compat.ClothInterCollisionMeasured)
+            {
+                gravity += externalAcceleration;
+                if (randomAcceleration != Vector3.zero)
+                {
+                    Stubs.Ignored("UnityEngine.Cloth.randomAcceleration", "Cloth.randomAcceleration distribution is unmeasured for this Unity release family");
+                    gravity += Vector3.Scale(randomAcceleration, new Vector3(UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f)));
+                }
+            }
+            return gravity;
+        }
+
         unsafe void Configure()
         {
             m_Dirty = false;
-            var gravity = EffectiveGravity(m_UseGravity);
-            gravity += m_ExternalAcceleration;
-            if (m_RandomAcceleration != Vector3.zero)
-                gravity += Vector3.Scale(m_RandomAcceleration, new Vector3(UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f)));
+            var gravity = EffectiveConfigureGravity(m_UseGravity, m_ExternalAcceleration, m_RandomAcceleration);
             float inertia = m_WorldAccelerationScale;
             var p = new ClothNative.Params
             {

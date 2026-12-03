@@ -327,10 +327,11 @@ In dependency order; each item ends with an Editor-reference probe.
       self collision, inter-collision between cloths (`tests/projects/clothintercollision`:
       `Physics.interCollisionSettingsToggle`, `interCollisionDistance`, `interCollisionStiffness`,
       `IgnoreLayerCollision` filtering, `SetSelfAndInterCollisionIndices`, rotated frames,
-      `Physics.clothGravity` and `DynamicsManager.asset` settings), fading, teleports,
-      bone-skinned cloths in their root bone's frame (`tests/projects/cloth`: 37/40 records match,
-      most exactly; 3 that swing far end within 7 cm). Left: random acceleration's distribution,
-      the editor's constraint painting.
+      `Physics.clothGravity` and `DynamicsManager.asset` settings), `randomAcceleration`
+      distribution and per-particle acceleration (`tests/projects/clothrandomaccel`), fading,
+      teleports, bone-skinned cloths in their root bone's frame (`tests/projects/cloth`: 37/40
+      records match, most exactly; 3 that swing far end within 7 cm). Left: the editor's constraint
+      painting.
 
 ### 5. Editor API in Play mode
 - [x] Editor services packages call in Play mode, answering as the Editor: Undo (groups,

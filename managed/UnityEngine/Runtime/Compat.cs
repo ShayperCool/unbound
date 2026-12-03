@@ -780,8 +780,10 @@ namespace Unbound.Runtime
         internal const string FileIconFamily = "6000.0";
         internal static bool FileIconMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Cloth inter-collision filter, Physics.clothGravity, and DynamicsManager cloth
-        /// settings measured by tests/projects/clothintercollision on Unity 6000.0.71f1.</summary>
+        /// <summary>Cloth inter-collision filter, Physics.clothGravity, DynamicsManager cloth
+        /// settings, and Cloth.randomAcceleration / per-particle acceleration measured by
+        /// tests/projects/clothintercollision and tests/projects/clothrandomaccel on Unity
+        /// 6000.0.71f1.</summary>
         internal static bool ClothInterCollisionMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Terrain auto-connect render-time rebuild, allowAutoConnect/groupingID dirty
