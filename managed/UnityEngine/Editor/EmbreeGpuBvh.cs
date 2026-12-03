@@ -250,35 +250,37 @@ namespace UnityEditor.Embree
 
             var nodes = new List<BuildNode>(Math.Max(1, 2 * n - 1));
             bool clampedOversizeLeaf = false;
-            int rootIdx = options.quality == GpuBvhBuildQuality.Low
-                ? BuildMorton(prims, order, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf)
-                : BuildSahRecursive(prims, order, scratch, 0, n, minLeaf, maxLeaf, rawMinLeaf, rawMaxLeaf, nodes, ref clampedOversizeLeaf);
+            int rootIdx;
+            if (options.quality == GpuBvhBuildQuality.Low)
+            {
+                rootIdx = BuildMorton(prims, order, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf);
+            }
+            else
+            {
+                // Medium/High SAH path stably orders primitives by ascending primID before building,
+                // unifying single-leaf root header AABB, BLAS leaf order, TLAS leaf primID selection,
+                // and coincident leaf ordering with Unity 6000.0.71f1.
+                var sortKeys = new ulong[n];
+                for (int i = 0; i < n; i++)
+                    sortKeys[i] = ((ulong)prims[i].primID << 32) | (uint)i;
+                Array.Sort(sortKeys, order);
+                rootIdx = BuildSahRecursive(prims, order, scratch, 0, n, minLeaf, maxLeaf, rawMinLeaf, rawMaxLeaf, nodes, ref clampedOversizeLeaf);
+            }
 
             if (clampedOversizeLeaf)
                 Stubs.Ignored("UnityEditor.Embree.GpuBvh.Build: leaf sizes above 4 are clamped to 4 (2-bit leaf count limit)");
 
             if (nodes[rootIdx].IsLeaf)
             {
-                // Single-leaf root: emit only the 16-word header using the bounds of the primitive with the
-                // lowest primID, matching Unity 6000.0.71f1.
-                int bestIdx = order[0];
-                uint bestPrimId = prims[bestIdx].primID;
-                for (int i = 1; i < n; i++)
-                {
-                    int idx = order[i];
-                    uint pid = prims[idx].primID;
-                    if (pid < bestPrimId)
-                    {
-                        bestPrimId = pid;
-                        bestIdx = idx;
-                    }
-                }
+                // Single-leaf root: emit only the 16-word header using the bounds of the first
+                // ordered primitive (lowest primID on Medium/High; first Morton-ordered primitive on Low).
+                int firstIdx = order[0];
                 var single = new uint[HeaderWords];
                 single[0] = 0u;
                 single[1] = 0u;
                 single[2] = EncodeBlasLeafRef(nodes[rootIdx].PrimCount, 0u);
                 single[3] = FormatVersion;
-                WriteAabb(single, 4, prims[bestIdx].lowerBound, prims[bestIdx].upperBound);
+                WriteAabb(single, 4, prims[firstIdx].lowerBound, prims[firstIdx].upperBound);
                 return single;
             }
 
@@ -399,6 +401,9 @@ namespace UnityEditor.Embree
             float scaleX = extX > 0f && float.IsFinite(extX) ? MortonGridScale / extX : 0f;
             float scaleY = extY > 0f && float.IsFinite(extY) ? MortonGridScale / extY : 0f;
             float scaleZ = extZ > 0f && float.IsFinite(extZ) ? MortonGridScale / extZ : 0f;
+            if (!float.IsFinite(scaleX)) scaleX = 0f;
+            if (!float.IsFinite(scaleY)) scaleY = 0f;
+            if (!float.IsFinite(scaleZ)) scaleZ = 0f;
 
             var codes = new uint[n];
             for (int i = 0; i < n; i++)
@@ -542,7 +547,7 @@ namespace UnityEditor.Embree
 
             float parentArea = bounds.HalfSurfaceArea();
             bool foundSahSplit = EvaluateSahSplit(
-                prims, order, start, count, parentArea, centroidMin, centroidMax,
+                prims, order, start, count, centroidMin, centroidMax,
                 out float bestSplitAreaCost, out int bestAxis, out int bestBin, out float bestScale, out float bestMin, out int numBins);
             bool sahPrefersLeaf = !foundSahSplit || TraversalCost * parentArea + bestSplitAreaCost >= parentArea * count;
             if (count <= maxLeaf && sahPrefersLeaf)
@@ -553,9 +558,7 @@ namespace UnityEditor.Embree
 
             int split = foundSahSplit
                 ? PartitionByBin(prims, order, scratch, start, count, bestAxis, bestBin, bestScale, bestMin, numBins)
-                : (parentArea <= 0f
-                    ? PartitionZeroAreaSpatially(prims, order, scratch, start, count, centroidMin, centroidMax)
-                    : start + count / 2);
+                : start + count / 2;
 
             if (split <= start || split >= start + count)
                 split = start + count / 2;
@@ -598,7 +601,6 @@ namespace UnityEditor.Embree
             int[] order,
             int start,
             int count,
-            float parentArea,
             Vector3 centroidMin,
             Vector3 centroidMax,
             out float bestSplitAreaCost,
@@ -614,8 +616,6 @@ namespace UnityEditor.Embree
             bestScale = 0f;
             bestMin = 0f;
             numBins = Math.Min(MaxSahBinCount, (int)(4.0f + 0.05f * count));
-            if (parentArea <= 0f)
-                return false;
 
             Span<Aabb> binBounds = stackalloc Aabb[MaxSahBinCount];
             Span<int> binCounts = stackalloc int[MaxSahBinCount];
@@ -632,13 +632,16 @@ namespace UnityEditor.Embree
                 if (!(extent > 0f) || !float.IsFinite(extent))
                     continue;
 
+                float scale = (numBins * BinScaleFactor) / extent;
+                if (!float.IsFinite(scale) || scale <= 0f)
+                    continue;
+
                 for (int b = 0; b < numBins; b++)
                 {
                     binBounds[b] = Aabb.Empty;
                     binCounts[b] = 0;
                 }
 
-                float scale = (numBins * BinScaleFactor) / extent;
                 for (int i = start; i < start + count; i++)
                 {
                     ref readonly var p = ref prims[order[i]];
@@ -720,48 +723,6 @@ namespace UnityEditor.Embree
                 if (b < 0) b = 0;
                 else if (b >= numBins) b = numBins - 1;
                 if (b < bestBin) order[leftEnd++] = idx;
-                else scratch[rightCount++] = idx;
-            }
-            for (int i = 0; i < rightCount; i++)
-                order[leftEnd + i] = scratch[i];
-            return leftEnd;
-        }
-
-        static int PartitionZeroAreaSpatially(
-            Span<GpuBvhPrimitiveDescriptor> prims,
-            int[] order,
-            int[] scratch,
-            int start,
-            int count,
-            Vector3 centroidMin,
-            Vector3 centroidMax)
-        {
-            int bestAxis = -1;
-            float bestExtent = 0f;
-            float bestMid = 0f;
-            for (int axis = 0; axis < 3; axis++)
-            {
-                float cMin = GetAxis(centroidMin, axis);
-                float cMax = GetAxis(centroidMax, axis);
-                float extent = cMax - cMin;
-                if (extent > bestExtent && float.IsFinite(extent))
-                {
-                    bestExtent = extent;
-                    bestAxis = axis;
-                    bestMid = 0.5f * (cMin + cMax);
-                }
-            }
-            if (bestAxis < 0)
-                return start + count / 2;
-
-            int leftEnd = start;
-            int rightCount = 0;
-            for (int i = start; i < start + count; i++)
-            {
-                int idx = order[i];
-                ref readonly var p = ref prims[idx];
-                float c = GetAxis(p.lowerBound, bestAxis) + GetAxis(p.upperBound, bestAxis);
-                if (c < bestMid) order[leftEnd++] = idx;
                 else scratch[rightCount++] = idx;
             }
             for (int i = 0; i < rightCount; i++)

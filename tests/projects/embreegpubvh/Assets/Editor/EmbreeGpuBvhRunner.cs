@@ -363,6 +363,61 @@ public static class EmbreeGpuBvhRunner
             var lowMin2 = leaf2Opts; lowMin2.quality = GpuBvhBuildQuality.Low;
             Emit("low.four.min2", TryEval(() => FmtWords(GpuBvh.Build(lowMin2, fourIds))));
 
+            // Asymmetric collinear zero-area controls (binned SAH, not midpoint split)
+            var colAsym3 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(40, 0, 0), upperBound = new Vector3(40, 0, 0), primID = 3u },
+            };
+            var colAsym4 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(20, 0, 0), upperBound = new Vector3(20, 0, 0), primID = 3u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(40, 0, 0), upperBound = new Vector3(40, 0, 0), primID = 4u },
+            };
+            var colY3 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 100, 0), upperBound = new Vector3(0, 100, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 40, 0), upperBound = new Vector3(0, 40, 0), primID = 3u },
+            };
+            Emit("collinear.asym.3", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, colAsym3))));
+            Emit("collinear.asym.4", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, colAsym4))));
+            Emit("collinear.y.3", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, colY3))));
+
+            // Non-ascending primID controls across BLAS, TLAS, coincident, and Low (Morton) paths
+            var fourRevIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 40u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4, 0, 0), upperBound = new Vector3(5, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(6, 0, 0), upperBound = new Vector3(7, 1, 1), primID = 10u },
+            };
+            var sixMixIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4, 0, 0), upperBound = new Vector3(5, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(6, 0, 0), upperBound = new Vector3(7, 1, 1), primID = 60u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(8, 0, 0), upperBound = new Vector3(9, 1, 1), primID = 40u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(10, 0, 0), upperBound = new Vector3(11, 1, 1), primID = 50u },
+            };
+            var coincRev = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 10u },
+            };
+            var lowLeaf4 = leaf4Opts; lowLeaf4.quality = GpuBvhBuildQuality.Low;
+            Emit("blas.leaf2.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(leaf2Opts, fourRevIds))));
+            Emit("tlas.leaf2.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(tlasLeaf2Opts, fourRevIds))));
+            Emit("blas.six.leaf3.mixPrimId", TryEval(() => FmtWords(GpuBvh.Build(leaf3Opts, sixMixIds))));
+            Emit("coinc.three.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, coincRev))));
+            Emit("low.four.min2.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(lowMin2, fourRevIds))));
+            Emit("singleLeaf.two.idSwap.low", TryEval(() => FmtWords(GpuBvh.Build(lowLeaf4, twoIdSwap))));
+
             s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
             File.WriteAllText(Path.Combine(dir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
         }
