@@ -18350,7 +18350,6 @@
 {"key":"UnityEditor.AnnotationWindow/Property/UnityEditor.EditorWindow/wantsMouseMove","status":"value","value":"false"}
 {"key":"UnityEditor.AnnotationWindow/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:52"}
 {"key":"UnityEditor.AnnotationWindow/Property/UnityEngine.Object/name","status":"value","value":"string:"}
-{"key":"complete","status":"value","value":"1"}
 {"key":"UnityEditor.ScriptableWizard/@factory","status":"value","value":"scriptable"}
 {"key":"UnityEditor.ScriptableWizard/Property/UnityEditor.EditorWindow/antiAlias","status":"value","value":"1"}
 {"key":"UnityEditor.ScriptableWizard/Property/UnityEditor.EditorWindow/autoRepaintOnSceneChange","status":"value","value":"false"}
@@ -18479,3 +18478,4 @@
 {"key":"UnityEditor.TerrainWizard/Property/UnityEditor.ScriptableWizard/otherButtonName","status":"value","value":"string:"}
 {"key":"UnityEditor.TerrainWizard/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:52"}
 {"key":"UnityEditor.TerrainWizard/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"complete","status":"value","value":"1"}
