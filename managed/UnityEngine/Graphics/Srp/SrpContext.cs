@@ -1403,6 +1403,14 @@ namespace Unbound.Runtime
         /// culling for the cascades' caster selection.</summary>
         internal Plane[] ShadowFrustum;
         internal bool ShadowFrustumKnown;
+        /// <summary>Snapshot of <see cref="Camera.layerCullDistances"/> and
+        /// <see cref="Camera.layerCullSpherical"/> captured at <see cref="Culling.Cull"/> time
+        /// (measured on Unity 6000.0.71f1, tests/projects/lightlayershadowcull postCullMutate).
+        /// Reused across cullings to avoid per-cull allocations.</summary>
+        internal float[] CameraLayerCullDistances;
+        internal bool HasCameraLayerCullDistances;
+        internal bool CameraLayerCullSpherical;
+        internal float[] LayerCullDistancesSnapshot => HasCameraLayerCullDistances ? CameraLayerCullDistances : null;
         /// <summary>How many times the culling's lists draw the camera's canvases (see
         /// <see cref="Culling.EmitUI"/>).</summary>
         internal int CanvasCopies;
@@ -1423,6 +1431,8 @@ namespace Unbound.Runtime
             Parameters = default;
             ShadowFrustum = null;
             ShadowFrustumKnown = false;
+            HasCameraLayerCullDistances = false;
+            CameraLayerCullSpherical = false;
             CanvasCopies = 0;
             Renderers.Clear();
             Visible.Clear();
@@ -1684,6 +1694,25 @@ namespace Unbound.Runtime
             var data = s_Free.Count > 0 ? s_Free.Pop() : new CullingData();
             data.Camera = camera;
             data.Parameters = parameters;
+            data.CameraLayerCullSpherical = camera != null && camera.layerCullSpherical;
+            data.HasCameraLayerCullDistances = false;
+            var camLayerDists = camera?.layerCullDistances;
+            if (camLayerDists != null && camLayerDists.Length > 0)
+            {
+                int count = Math.Min(32, camLayerDists.Length);
+                bool any = false;
+                for (int i = 0; i < count; i++)
+                {
+                    if (camLayerDists[i] != 0f) { any = true; break; }
+                }
+                if (any)
+                {
+                    data.CameraLayerCullDistances ??= new float[32];
+                    Array.Copy(camLayerDists, data.CameraLayerCullDistances, count);
+                    if (count < 32) Array.Clear(data.CameraLayerCullDistances, count, 32 - count);
+                    data.HasCameraLayerCullDistances = true;
+                }
+            }
             data.CanvasCopies = TakeCanvasCopies(camera);
             uint mask = parameters.cullingMask;
             // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect srp.*): SRP triggers

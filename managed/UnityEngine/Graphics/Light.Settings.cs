@@ -25,7 +25,6 @@ namespace UnityEngine
                 ThrowIfDestroyed();
                 if (!Compat.RenderingMeasured)
                 {
-                    if (Compat.DefaultConstructorStateMeasured) return new float[LayerCount];
                     Stubs.NotImplemented("UnityEngine.Light.layerShadowCullDistances");
                     return Array.Empty<float>();
                 }

@@ -110,6 +110,7 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         }
         finally
         {
+            ShadowCullSrpAsset.OnParams = null;
             ShadowCullSrpAsset.OnCull = null;
             GraphicsSettings.defaultRenderPipeline = prevPipeline;
             QualitySettings.shadows = prevShadows;
@@ -322,9 +323,68 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
             return arr;
         }
 
-        // --- Built-in RP Directional cases ---
-        GraphicsSettings.defaultRenderPipeline = null;
+        // Camera.TryGetCullingParameters mapping for zero, positive, negative, and NaN layerCullDistances.
+        cam.layerCullDistances = MakeMask((LayerA, 12f), (LayerB, -5f), (LayerD, float.NaN));
+        if (cam.TryGetCullingParameters(out var probeCullParams))
+        {
+            RecFloat("api.cullParam.zero", probeCullParams.GetLayerCullingDistance(0));
+            RecFloat("api.cullParam.pos", probeCullParams.GetLayerCullingDistance(LayerA));
+            RecFloat("api.cullParam.neg", probeCullParams.GetLayerCullingDistance(LayerB));
+            RecFloat("api.cullParam.nan", probeCullParams.GetLayerCullingDistance(LayerD));
+        }
+        cam.layerCullDistances = new float[32];
 
+        // --- Built-in RP regular camera visibility under Camera.layerCullDistances (spherical & negative) ---
+        GraphicsSettings.defaultRenderPipeline = null;
+        ground.SetActive(false);
+        dirLight.enabled = false;
+        RenderSettings.ambientLight = Color.white;
+        cam.backgroundColor = Color.black;
+        foreach (var go in casters) go.GetComponent<MeshRenderer>().shadowCastingMode = ShadowCastingMode.On;
+
+        bool SampleLit(Vector3 worldPos)
+        {
+            var vp = cam.WorldToViewportPoint(worldPos);
+            int px = Mathf.Clamp(Mathf.RoundToInt(vp.x * (Size - 1)), 0, Size - 1);
+            int py = Mathf.Clamp(Mathf.RoundToInt(vp.y * (Size - 1)), 0, Size - 1);
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (readTex.GetPixel(Mathf.Clamp(px + dx, 0, Size - 1), Mathf.Clamp(py + dy, 0, Size - 1)).r > 0.5f)
+                        return true;
+            return false;
+        }
+
+        string RunBuiltinVis(bool spherical, float[] camDist)
+        {
+            cam.layerCullSpherical = spherical;
+            cam.layerCullDistances = camDist ?? new float[32];
+            cam.Render();
+            var prev = RenderTexture.active;
+            RenderTexture.active = rt;
+            readTex.ReadPixels(new Rect(0, 0, Size, Size), 0, 0);
+            readTex.Apply(false, false);
+            RenderTexture.active = prev;
+            return (SampleLit(goA.transform.position) ? "A" : ".")
+                 + (SampleLit(goB.transform.position) ? "B" : ".")
+                 + (SampleLit(goC.transform.position) ? "C" : ".")
+                 + (SampleLit(goD.transform.position) ? "D" : ".");
+        }
+
+        RecStr("builtin.vis.default", RunBuiltinVis(false, null));
+        RecStr("builtin.vis.planarAabbVsSphere", RunBuiltinVis(false, MakeMask((LayerD, 10.9f))));
+        RecStr("builtin.vis.camSphericalMid", RunBuiltinVis(true, MakeMask((LayerD, 14.5f))));
+        RecStr("builtin.vis.camSphericalOutsideCenter", RunBuiltinVis(true, MakeMask((LayerD, 16.5f))));
+        RecStr("builtin.vis.camNegativePlanar", RunBuiltinVis(false, MakeMask((LayerA, -5f))));
+        RecStr("builtin.vis.camNegativeSpherical", RunBuiltinVis(true, MakeMask((LayerA, -12f))));
+
+        // Restore shadow-probe scene state.
+        foreach (var go in casters) go.GetComponent<MeshRenderer>().shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+        ground.SetActive(true);
+        dirLight.enabled = true;
+        RenderSettings.ambientLight = Color.black;
+        cam.backgroundColor = Color.magenta;
+
+        // --- Built-in RP Directional cases ---
         void RunBuiltinDir(string name, bool spherical, float[] camDist, float[] lightDist)
         {
             cam.layerCullSpherical = spherical;
@@ -339,14 +399,25 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         RunBuiltinDir("minCamSmaller", false, MakeMask((LayerA, 12f)), MakeMask((LayerA, 25f)));
         RunBuiltinDir("minLightSmaller", false, MakeMask((LayerA, 25f)), MakeMask((LayerA, 12f)));
         RunBuiltinDir("zeroFallback", false, MakeMask((LayerB, 12f)), MakeMask((LayerA, 12f)));
-        // Caster D: planar z in [11..17], center z=14 -> 12.0 includes via extent, 10.5 culls.
+        // Caster D: planar z in [11..17], center z=14 -> 12.0 includes via extent, 10.5 culls;
+        // 10.9 separates AABB extent (11.0 > 10.9 -> culled) from bounding-sphere radius (10.828 <= 10.9 -> kept).
         RunBuiltinDir("planarInsideExtent", false, null, MakeMask((LayerD, 12f)));
+        RunBuiltinDir("planarAabbVsSphere", false, null, MakeMask((LayerD, 10.9f)));
         RunBuiltinDir("planarOutsideExtent", false, null, MakeMask((LayerD, 10.5f)));
         // Caster D: spherical center dist = 15.660, center - extents.magnitude = 12.488.
         // 14.5 is between 12.488 and 15.660 -> distinguishes center-only vs sphere-radius test!
         RunBuiltinDir("sphericalMid", true, null, MakeMask((LayerD, 14.5f)));
         RunBuiltinDir("sphericalOutsideCenter", true, null, MakeMask((LayerD, 16.5f)));
-        // Negative distances (planar & spherical).
+        // Camera.layerCullDistances with spherical=true and negative values (lightDist=null).
+        RunBuiltinDir("camSphericalMid", true, MakeMask((LayerD, 14.5f)), null);
+        RunBuiltinDir("camSphericalOutsideCenter", true, MakeMask((LayerD, 16.5f)), null);
+        RunBuiltinDir("camNegativePlanar", false, MakeMask((LayerA, -5f)), null);
+        RunBuiltinDir("camNegativeSpherical", true, MakeMask((LayerA, -12f)), null);
+        // Mixed-sign spherical & NaN controls.
+        RunBuiltinDir("mixedSignSpherical", true, MakeMask((LayerD, 12f)), MakeMask((LayerD, -20f)));
+        RunBuiltinDir("nanLightDist", false, MakeMask((LayerA, 12f)), MakeMask((LayerA, float.NaN)));
+        RunBuiltinDir("nanCamDist", false, MakeMask((LayerA, float.NaN)), MakeMask((LayerA, 12f)));
+        // Negative distances (planar & spherical) on Light.layerShadowCullDistances.
         RunBuiltinDir("negativePlanar", false, null, MakeMask((LayerA, -5f)));
         RunBuiltinDir("negativeSpherical", true, null, MakeMask((LayerA, -12f)));
         // Clear via null restores all shadows.
@@ -355,6 +426,25 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         QualitySettings.shadowCascades = 4;
         RunBuiltinDir("cascade4LightOnly", false, null, MakeMask((LayerA, 12f)));
         QualitySettings.shadowCascades = 1;
+
+        // Built-in RP Graphics.DrawMesh shadow caster controls.
+        var cubeMesh = goA.GetComponent<MeshFilter>().sharedMesh;
+        foreach (var go in casters) go.SetActive(false);
+
+        void RunBuiltinDrawMesh(string name, float[] camDist, float[] lightDist)
+        {
+            cam.layerCullSpherical = false;
+            cam.layerCullDistances = camDist ?? new float[32];
+            dirLight.layerShadowCullDistances = lightDist;
+            Graphics.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(-2f, 1.5f, 8f), Quaternion.identity, new Vector3(2f, 0.5f, 2f)), mat, LayerA, cam, 0, null, ShadowCastingMode.ShadowsOnly, false);
+            Graphics.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(-4f, 1.5f, 18f), Quaternion.identity, new Vector3(3f, 0.5f, 3f)), mat, LayerA, cam, 0, null, ShadowCastingMode.ShadowsOnly, false);
+            RecStr("builtin.drawMesh." + name, RenderAndClassify());
+        }
+
+        RunBuiltinDrawMesh("default", null, null);
+        RunBuiltinDrawMesh("lightOnly", null, MakeMask((LayerA, 12f)));
+        RunBuiltinDrawMesh("camOnly", MakeMask((LayerA, 12f)), null);
+        foreach (var go in casters) go.SetActive(true);
 
         // --- Built-in RP Spot & Point controls ---
         dirLight.enabled = false;
@@ -415,7 +505,8 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         // reading back a 128x128 shadow map rendered with a replacement depth-to-color or standard
         // ShadowCaster pass (via RenderTexture depth -> Blit or GetShadowCasterBounds).
         // First, measure CullingResults.GetShadowCasterBounds across every Directional/Spot/Point case!
-        void RunSrpCase(string key, Light targetLight, bool spherical, float[] camDist, float[] lightDist)
+        void RunSrpCase(string key, Light targetLight, bool spherical, float[] camDist, float[] lightDist,
+            ShadowCullSrpAsset.ParamsCallback onParams = null, Action postCull = null)
         {
             dirLight.enabled = targetLight == dirLight;
             spotLight.enabled = targetLight == spotLight;
@@ -427,8 +518,10 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
             bool got = false;
             Bounds bounds = default;
             int foundIndex = -1;
+            ShadowCullSrpAsset.OnParams = onParams;
             ShadowCullSrpAsset.OnCull = (ctx, c, cr) =>
             {
+                postCull?.Invoke();
                 for (int i = 0; i < cr.visibleLights.Length; i++)
                 {
                     if (cr.visibleLights[i].light == targetLight)
@@ -440,6 +533,7 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
                 }
             };
             cam.Render();
+            ShadowCullSrpAsset.OnParams = null;
             ShadowCullSrpAsset.OnCull = null;
             if (foundIndex < 0) RecStr("srp." + key, "notVisible");
             else RecBounds("srp." + key, got, bounds);
@@ -453,11 +547,24 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         RunSrpCase("dir.minLightSmaller", dirLight, false, MakeMask((LayerA, 25f)), MakeMask((LayerA, 12f)));
         RunSrpCase("dir.zeroFallback", dirLight, false, MakeMask((LayerB, 12f)), MakeMask((LayerA, 12f)));
         RunSrpCase("dir.planarInsideExtent", dirLight, false, null, MakeMask((LayerD, 12f)));
+        RunSrpCase("dir.planarAabbVsSphere", dirLight, false, null, MakeMask((LayerD, 10.9f)));
         RunSrpCase("dir.planarOutsideExtent", dirLight, false, null, MakeMask((LayerD, 10.5f)));
         RunSrpCase("dir.sphericalMid", dirLight, true, null, MakeMask((LayerD, 14.5f)));
         RunSrpCase("dir.sphericalOutsideCenter", dirLight, true, null, MakeMask((LayerD, 16.5f)));
+        RunSrpCase("dir.camSphericalMid", dirLight, true, MakeMask((LayerD, 14.5f)), null);
+        RunSrpCase("dir.camSphericalOutsideCenter", dirLight, true, MakeMask((LayerD, 16.5f)), null);
+        RunSrpCase("dir.camNegativePlanar", dirLight, false, MakeMask((LayerA, -5f)), null);
+        RunSrpCase("dir.camNegativeSpherical", dirLight, true, MakeMask((LayerA, -12f)), null);
+        RunSrpCase("dir.mixedSignSpherical", dirLight, true, MakeMask((LayerD, 12f)), MakeMask((LayerD, -20f)));
+        RunSrpCase("dir.nanLightDist", dirLight, false, MakeMask((LayerA, 12f)), MakeMask((LayerA, float.NaN)));
+        RunSrpCase("dir.nanCamDist", dirLight, false, MakeMask((LayerA, float.NaN)), MakeMask((LayerA, 12f)));
         RunSrpCase("dir.negativePlanar", dirLight, false, null, MakeMask((LayerA, -5f)));
         RunSrpCase("dir.negativeSpherical", dirLight, true, null, MakeMask((LayerA, -12f)));
+        // ScriptableCullingParameters.SetLayerCullingDistance override & post-Cull mutation controls.
+        RunSrpCase("dir.paramOverride", dirLight, false, null, null,
+            onParams: (ref ScriptableCullingParameters p) => p.SetLayerCullingDistance(LayerA, 12f));
+        RunSrpCase("dir.postCullMutate", dirLight, false, MakeMask((LayerA, 12f)), null,
+            postCull: () => cam.layerCullDistances = new float[32]);
         // Cull all layers via light.layerShadowCullDistances -> GetShadowCasterBounds should return false!
         RunSrpCase("dir.cullAll", dirLight, false, null, MakeMask((LayerA, 1f), (LayerB, 1f), (LayerD, 1f)));
 
@@ -481,7 +588,8 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
         var srpRead = new Texture2D(128, 128, TextureFormat.RGBA32, false);
         m_Owned.Add(srpRead);
 
-        void RunSrpDrawDir(string key, bool spherical, float[] camDist, float[] lightDist)
+        void RunSrpDrawDir(string key, bool spherical, float[] camDist, float[] lightDist,
+            ShadowCullSrpAsset.ParamsCallback onParams = null, Action postCull = null, Action beforeRender = null)
         {
             dirLight.enabled = true;
             spotLight.enabled = false;
@@ -492,8 +600,10 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
 
             Matrix4x4 usedView = Matrix4x4.identity, usedProj = Matrix4x4.identity;
             bool drew = false;
+            ShadowCullSrpAsset.OnParams = onParams;
             ShadowCullSrpAsset.OnCull = (ctx, c, cr) =>
             {
+                postCull?.Invoke();
                 for (int i = 0; i < cr.visibleLights.Length; i++)
                 {
                     if (cr.visibleLights[i].light != dirLight) continue;
@@ -524,10 +634,12 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
                     break;
                 }
             };
+            beforeRender?.Invoke();
             cam.Render();
+            ShadowCullSrpAsset.OnParams = null;
             ShadowCullSrpAsset.OnCull = null;
 
-            if (!drew) { RecStr("srp.draw." + key, "none"); return; }
+            if (!drew) { RecStr(key, "none"); return; }
             var prev = RenderTexture.active;
             RenderTexture.active = srpRt;
             srpRead.ReadPixels(new Rect(0, 0, 128, 128), 0, 0);
@@ -553,15 +665,34 @@ public sealed class LightLayerShadowCullProbe : MonoBehaviour
                             red = true;
                 hit += red ? labels[k] : ".";
             }
-            RecStr("srp.draw." + key, hit);
+            RecStr(key, hit);
         }
 
-        RunSrpDrawDir("default", false, null, null);
-        RunSrpDrawDir("lightOnly", false, null, MakeMask((LayerA, 12f)));
-        RunSrpDrawDir("minCamSmaller", false, MakeMask((LayerA, 12f)), MakeMask((LayerA, 25f)));
-        RunSrpDrawDir("planarInsideExtent", false, null, MakeMask((LayerD, 12f)));
-        RunSrpDrawDir("planarOutsideExtent", false, null, MakeMask((LayerD, 10.5f)));
-        RunSrpDrawDir("sphericalMid", true, null, MakeMask((LayerD, 14.5f)));
-        RunSrpDrawDir("sphericalOutsideCenter", true, null, MakeMask((LayerD, 16.5f)));
+        RunSrpDrawDir("srp.draw.default", false, null, null);
+        RunSrpDrawDir("srp.draw.lightOnly", false, null, MakeMask((LayerA, 12f)));
+        RunSrpDrawDir("srp.draw.minCamSmaller", false, MakeMask((LayerA, 12f)), MakeMask((LayerA, 25f)));
+        RunSrpDrawDir("srp.draw.planarInsideExtent", false, null, MakeMask((LayerD, 12f)));
+        RunSrpDrawDir("srp.draw.planarAabbVsSphere", false, null, MakeMask((LayerD, 10.9f)));
+        RunSrpDrawDir("srp.draw.planarOutsideExtent", false, null, MakeMask((LayerD, 10.5f)));
+        RunSrpDrawDir("srp.draw.sphericalMid", true, null, MakeMask((LayerD, 14.5f)));
+        RunSrpDrawDir("srp.draw.sphericalOutsideCenter", true, null, MakeMask((LayerD, 16.5f)));
+        RunSrpDrawDir("srp.draw.camSphericalMid", true, MakeMask((LayerD, 14.5f)), null);
+        RunSrpDrawDir("srp.draw.camSphericalOutsideCenter", true, MakeMask((LayerD, 16.5f)), null);
+        RunSrpDrawDir("srp.draw.paramOverride", false, null, null,
+            onParams: (ref ScriptableCullingParameters p) => p.SetLayerCullingDistance(LayerA, 12f));
+        RunSrpDrawDir("srp.draw.postCullMutate", false, MakeMask((LayerA, 12f)), null,
+            postCull: () => cam.layerCullDistances = new float[32]);
+
+        // SRP Graphics.DrawMesh shadow caster controls.
+        foreach (var go in casters) go.SetActive(false);
+        Action queueSrpDrawMesh = () =>
+        {
+            Graphics.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(-2f, 1.5f, 8f), Quaternion.identity, new Vector3(2f, 0.5f, 2f)), srpMat, LayerA, cam, 0, null, ShadowCastingMode.ShadowsOnly, false);
+            Graphics.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(-4f, 1.5f, 18f), Quaternion.identity, new Vector3(3f, 0.5f, 3f)), srpMat, LayerA, cam, 0, null, ShadowCastingMode.ShadowsOnly, false);
+        };
+        RunSrpDrawDir("srp.drawMesh.default", false, null, null, beforeRender: queueSrpDrawMesh);
+        RunSrpDrawDir("srp.drawMesh.lightOnly", false, null, MakeMask((LayerA, 12f)), beforeRender: queueSrpDrawMesh);
+        RunSrpDrawDir("srp.drawMesh.camOnly", false, MakeMask((LayerA, 12f)), null, beforeRender: queueSrpDrawMesh);
+        foreach (var go in casters) go.SetActive(true);
     }
 }

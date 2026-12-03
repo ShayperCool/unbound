@@ -780,7 +780,13 @@ namespace UnityEngine
             cullingParameters.cullingPlaneCount = planes.Length;
             for (int i = 0; i < planes.Length; i++) cullingParameters.SetCullingPlane(i, planes[i]);
             var distances = layerCullDistances;
-            for (int i = 0; i < 32; i++) cullingParameters.SetLayerCullingDistance(i, distances != null && i < distances.Length && distances[i] > 0 ? distances[i] : farClipPlane);
+            bool allowNegOrNan = Compat.RenderingMeasured;
+            for (int i = 0; i < 32; i++)
+            {
+                float d = distances != null && i < distances.Length ? distances[i] : 0f;
+                bool useLayer = allowNegOrNan ? d != 0f : d > 0f;
+                cullingParameters.SetLayerCullingDistance(i, useLayer ? d : farClipPlane);
+            }
             cullingParameters.shadowDistance = QualitySettings.shadowDistance;
             cullingParameters.cullingOptions = CullingOptions.NeedsLighting | CullingOptions.NeedsReflectionProbes | CullingOptions.ShadowCasters
                 | (useOcclusionCulling ? CullingOptions.OcclusionCull : CullingOptions.None);
