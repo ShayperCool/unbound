@@ -41,6 +41,15 @@ public static class AssetDbTextureRestProbe
     public static void Record()
     {
         s_Rows.Clear();
+        if (Environment.GetEnvironmentVariable("ASSETDB_TEXTURE_REST_TARGET_ONLY") == "1")
+        {
+            Add("plainHash", AssetDatabase.GetAssetDependencyHash(PlainTex).ToString());
+            Add("textHash", AssetDatabase.GetAssetDependencyHash(TextAssetPath).ToString());
+            WriteOut();
+            return;
+        }
+        Add("depHash/initialPlain", AssetDatabase.GetAssetDependencyHash(PlainTex).ToString());
+        Add("depHash/initialText", AssetDatabase.GetAssetDependencyHash(TextAssetPath).ToString());
         RecordTextureSpritesheet();
         RecordTextureFormat();
         RecordDependencyHashes();
@@ -138,6 +147,10 @@ public static class AssetDbTextureRestProbe
         var reloaded = (TextureImporter)AssetImporter.GetAtPath(SheetTex);
         Add("tex/spritesheet/reloaded", SheetStr(reloaded.spritesheet));
 
+        // Inspect saved .meta details for Custom_new (tessellationDetail, spriteID, internalID, nameFileIdTable)
+        string savedSheetMeta = File.ReadAllText(SheetTex + ".meta");
+        Add("tex/spritesheet/savedMetaDetail", SummarizeCustomNewMeta(savedSheetMeta));
+
         // Loaded Sprite sub-assets reflect updated spritesheet
         var loadedSprites = AssetDatabase.LoadAllAssetsAtPath(SheetTex).OfType<Sprite>().OrderBy(s => s.name, StringComparer.Ordinal).ToArray();
         Add("tex/spritesheet/loadedSprites", string.Join(";", loadedSprites.Select(s => $"{s.name}({F(s.rect.x)},{F(s.rect.y)},{F(s.rect.width)},{F(s.rect.height)}|b={F(s.border.x)},{F(s.border.y)},{F(s.border.z)},{F(s.border.w)})")));
@@ -147,6 +160,40 @@ public static class AssetDbTextureRestProbe
         string afterEmpty = SheetStr(reloaded.spritesheet);
         string afterNull = TryStr(() => { reloaded.spritesheet = null; return SheetStr(reloaded.spritesheet); });
         Add("tex/spritesheet/emptyAndNull", $"empty={afterEmpty}|null={afterNull}");
+    }
+
+    static string SummarizeCustomNewMeta(string meta)
+    {
+        var lines = meta.Replace("\r\n", "\n").Split('\n');
+        string tess = "<missing>";
+        string spriteIdPresent = "False";
+        string internalIdNonZero = "False";
+        bool inCustom = false;
+        bool inNameTable = false;
+        bool nameTableHasCustom = false;
+        foreach (var raw in lines)
+        {
+            string trimmed = raw.Trim();
+            if (trimmed == "name: Custom_new") { inCustom = true; continue; }
+            if (inCustom)
+            {
+                if (trimmed.StartsWith("tessellationDetail:")) tess = trimmed.Substring("tessellationDetail:".Length).Trim();
+                else if (trimmed.StartsWith("spriteID:")) spriteIdPresent = (trimmed.Substring("spriteID:".Length).Trim().Length > 0).ToString();
+                else if (trimmed.StartsWith("internalID:"))
+                {
+                    string v = trimmed.Substring("internalID:".Length).Trim();
+                    internalIdNonZero = (v.Length > 0 && v != "0").ToString();
+                }
+                else if (trimmed == "weights: []" || trimmed.StartsWith("- serializedVersion:")) inCustom = false;
+            }
+            if (trimmed == "nameFileIdTable:") { inNameTable = true; continue; }
+            if (inNameTable)
+            {
+                if (!raw.StartsWith("      ")) inNameTable = false;
+                else if (trimmed.StartsWith("Custom_new:")) nameTableHasCustom = true;
+            }
+        }
+        return $"tess={tess}|spriteId={spriteIdPresent}|internalIdNonZero={internalIdNonZero}|inNameTable={nameTableHasCustom}";
     }
 
     static string PlatformSnap(TextureImporter imp)
@@ -268,7 +315,16 @@ public static class AssetDbTextureRestProbe
         string sTruecolor = PlatformSnap(single);
         single.textureFormat = TextureImporterFormat.RGBA32;
         string sRgba32 = PlatformSnap(single);
-        Add("tex/format/freshControls", $"truecolor=({sTruecolor})|rgba32=({sRgba32})");
+        // HQ formats (BC7, Automatic16bit) starting from crunchedCompression = true
+        single.textureCompression = TextureImporterCompression.Compressed;
+        single.crunchedCompression = true;
+        single.textureFormat = TextureImporterFormat.BC7;
+        string sBc7FromCrunch = PlatformSnap(single);
+        single.textureCompression = TextureImporterCompression.Compressed;
+        single.crunchedCompression = true;
+        single.textureFormat = (TextureImporterFormat)(-2); // Automatic16bit
+        string sAuto16FromCrunch = PlatformSnap(single);
+        Add("tex/format/freshControls", $"truecolor=({sTruecolor})|rgba32=({sRgba32})|bc7FromCrunch=({sBc7FromCrunch})|auto16FromCrunch=({sAuto16FromCrunch})");
     }
 
     static void RecordDependencyHashes()
@@ -290,9 +346,10 @@ public static class AssetDbTextureRestProbe
         var prefabH1 = AssetDatabase.GetAssetDependencyHash(PrefabPath);
         var texH1 = AssetDatabase.GetAssetDependencyHash(PlainTex);
 
-        // Edit Text.txt source content
+        // Edit Text.txt source content (check before and after ImportAsset)
         string origTxt = File.ReadAllText(TextAssetPath);
         File.WriteAllText(TextAssetPath, origTxt + "\nchanged");
+        var textHBeforeImport = AssetDatabase.GetAssetDependencyHash(TextAssetPath);
         AssetDatabase.ImportAsset(TextAssetPath);
         var textHAfterEdit = AssetDatabase.GetAssetDependencyHash(TextAssetPath);
         File.WriteAllText(TextAssetPath, origTxt);
@@ -314,6 +371,24 @@ public static class AssetDbTextureRestProbe
         var matHAfterDep = AssetDatabase.GetAssetDependencyHash(MatPath);
         var prefabHAfterDep = AssetDatabase.GetAssetDependencyHash(PrefabPath);
 
+        // ProjectSettings asset (by path and by GUID)
+        const string tagMgrPath = "ProjectSettings/TagManager.asset";
+        var tagMgrPathH = AssetDatabase.GetAssetDependencyHash(tagMgrPath);
+        var tagMgrGuid = AssetDatabase.GUIDFromAssetPath(tagMgrPath);
+        var tagMgrGuidH = AssetDatabase.GetAssetDependencyHash(tagMgrGuid);
+
+        // Shader + .cginc include dependency
+        const string incPath = "Assets/Deps/TestInc.cginc";
+        const string shdPath = "Assets/Deps/TestInc.shader";
+        File.WriteAllText(incPath, "fixed4 HelperColor() { return fixed4(1,0,0,1); }\n");
+        File.WriteAllText(shdPath, "Shader \"Unbound/TestInc\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\n#pragma fragment frag\n#include \"TestInc.cginc\"\nfloat4 vert(float4 v : POSITION) : SV_POSITION { return v; }\nfixed4 frag() : SV_Target { return HelperColor(); }\nENDCG } } }\n");
+        AssetDatabase.ImportAsset(incPath);
+        AssetDatabase.ImportAsset(shdPath);
+        var shdH1 = AssetDatabase.GetAssetDependencyHash(shdPath);
+        File.WriteAllText(incPath, "fixed4 HelperColor() { return fixed4(0,1,0,1); }\n");
+        AssetDatabase.ImportAsset(incPath);
+        var shdHAfterInc = AssetDatabase.GetAssetDependencyHash(shdPath);
+
         Add("assetdb/depHash/behaviour", string.Join(";", new[]
         {
             "folderValid=" + folderH.isValid,
@@ -324,11 +399,17 @@ public static class AssetDbTextureRestProbe
             "pathEqGuid=" + (textH1 == textHGuid),
             "deterministic=" + (textH1 == textH2),
             "distinct=" + (textH1 != matH1 && matH1 != prefabH1 && textH1 != prefabH1),
+            "changesBeforeImport=" + (textHBeforeImport != textH1),
             "changesOnSourceEdit=" + (textHAfterEdit != textH1),
             "restoresOriginal=" + (textHAfterRestore == textH1),
             "changesOnMetaEdit=" + (texHAfterMeta != texH1),
             "matChangesOnTexDep=" + (matHAfterDep != matH1),
             "prefabChangesOnTexDep=" + (prefabHAfterDep != prefabH1),
+            "tagMgrPathValid=" + tagMgrPathH.isValid,
+            "tagMgrGuidValid=" + tagMgrGuidH.isValid,
+            "tagMgrPathEqGuid=" + (tagMgrPathH == tagMgrGuidH),
+            "shaderValid=" + shdH1.isValid,
+            "shaderChangesOnCgincDep=" + (shdHAfterInc != shdH1),
         }));
     }
 
@@ -361,9 +442,12 @@ public static class AssetDbTextureRestProbe
         var afterClear = CallGetAllLabels();
         AssetDatabase.ClearLabels(t2);
         var afterClear2 = CallGetAllLabels();
+        AssetDatabase.SetLabels(t1, new[] { "Dup", "Dup" });
+        var afterDup = CallGetAllLabels();
+        AssetDatabase.ClearLabels(t1);
 
         // Filter out any Unity built-in labels that exist before we set ours
-        var customKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Alpha", "Beta", "Gamma" };
+        var customKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Alpha", "Beta", "Gamma", "Dup" };
         Func<Dictionary<string, float>, string> customOnly = d =>
             DictStr(d.Where(kv => customKeys.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value));
 
@@ -375,6 +459,7 @@ public static class AssetDbTextureRestProbe
             "after3=[" + customOnly(after3) + "]",
             "afterClear=[" + customOnly(afterClear) + "]",
             "afterClear2=[" + customOnly(afterClear2) + "]",
+            "afterDup=[" + customOnly(afterDup) + "]",
         }));
     }
 
@@ -460,6 +545,35 @@ public static class AssetDbTextureRestProbe
             string c4 = $"prev={who(previewProp.GetValue(impEd))},ret={r4},imp=[{string.Join("|", impEd.Calls)}],asset=[{string.Join("|", assetEd.Calls)}]";
 
             Add("importerEditor/drawPreview", $"noAssetTrue=({c1});withAssetTrue=({c2});withAssetFalse=({c3});clearedAssetTrue=({c4})");
+
+            // Multi-target referenceTargetIndex sync with m_AssetEditor + MoveNextTarget / ResetTarget
+            var imp2 = AssetImporter.GetAtPath(SingleTex);
+            var tex2 = AssetDatabase.LoadMainAssetAtPath(SingleTex);
+            var multiAssetEd = (RecordingAssetEditor)Editor.CreateEditor(new UnityEngine.Object[] { tex, tex2 }, typeof(RecordingAssetEditor));
+            var multiImpEd = (ProbeImporterEditor)Editor.CreateEditor(new UnityEngine.Object[] { imp, imp2 }, typeof(ProbeImporterEditor));
+            var refIdxProp = typeof(Editor).GetProperty("referenceTargetIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            try
+            {
+                setTargetEd.Invoke(multiImpEd, new object[] { multiAssetEd });
+                int initImp = (int)refIdxProp.GetValue(multiImpEd);
+                int initAsset = (int)refIdxProp.GetValue(multiAssetEd);
+                refIdxProp.SetValue(multiImpEd, 1);
+                int afterSetImp = (int)refIdxProp.GetValue(multiImpEd);
+                int afterSetAsset = (int)refIdxProp.GetValue(multiAssetEd);
+                bool next1 = multiImpEd.MoveNextTarget();
+                int afterNextImp = (int)refIdxProp.GetValue(multiImpEd);
+                int afterNextAsset = (int)refIdxProp.GetValue(multiAssetEd);
+                multiImpEd.ResetTarget();
+                int afterResetImp = (int)refIdxProp.GetValue(multiImpEd);
+                int afterResetAsset = (int)refIdxProp.GetValue(multiAssetEd);
+                Add("importerEditor/referenceTargetIndex",
+                    $"init=({initImp},{initAsset})|afterSet1=({afterSetImp},{afterSetAsset})|moveNext=({next1},{afterNextImp},{afterNextAsset})|afterReset=({afterResetImp},{afterResetAsset})");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(multiImpEd);
+                UnityEngine.Object.DestroyImmediate(multiAssetEd);
+            }
         }
         finally
         {
