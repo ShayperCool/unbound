@@ -261,7 +261,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<float*, int, uint*, int, float*, float, float, float, float, float*, NativeBuffer*, int> UnwrapPerTriangleUv;
         /// <summary>
         /// (stream id, out interleaved float samples, sample capacity): writes whole decoded frames
-        /// without zero-padding and returns the number of frames written (0 when paused/empty).
+        /// without zero-padding and returns the number of frames written (0 when no decoded frames are available).
         /// </summary>
         internal delegate* unmanaged<ulong, float*, int, int> VideoAudioPull;
     }

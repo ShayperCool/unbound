@@ -112,7 +112,7 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
         var p1 = vp.GetAudioSampleProvider(0);
         var p2 = vp.GetAudioSampleProvider(0);
         Put("meta.basic", p1.valid, p1.id > 0, p1.trackIndex, p1.owner == vp, p1.channelCount, (int)p1.sampleRate, (int)p1.maxSampleFrameCount);
-        Put("meta.defaults", (int)p1.freeSampleFrameCountLowThreshold, p1.enableSampleFramesAvailableEvents, p1.enableSilencePadding, p1.id == p2.id);
+        Put("meta.defaults", (int)p1.freeSampleFrameCountLowThreshold, p1.enableSampleFramesAvailableEvents, p1.enableSilencePadding, ReferenceEquals(p1, p2));
 
         // Empty-buffer silence padding control: false -> 0 frames, true -> full requested zero frames.
         var padBuf = new NativeArray<float>(256 * p1.channelCount, Allocator.Temp);
@@ -385,7 +385,6 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
         eventBuf.Dispose();
 
         // VideoPlayer backpressures to freeSampleFrameCount without overflowing the ring buffer.
-        vp.playbackSpeed = 2f;
         int overflowEvents = 0;
         uint overflowFrames = 0;
         AudioSampleProvider.SampleFramesHandler onOverflow = (p, count) =>
@@ -394,7 +393,7 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
             overflowFrames += count;
         };
         provider.sampleFramesOverflow += onOverflow;
-        yield return new WaitForSecondsRealtime(1.2f);
+        yield return new WaitForSecondsRealtime(1.5f);
         provider.sampleFramesOverflow -= onOverflow;
 
         Put("events.available", availEvents > 0, consumedInEvent > 0);

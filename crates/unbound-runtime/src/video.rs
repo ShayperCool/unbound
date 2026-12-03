@@ -811,24 +811,10 @@ impl AudioStream {
         Ok(())
     }
 
-    /// Fills `out` (interleaved frames) for the mixer: silence while not playing, before the
-    /// decoder has caught up or while the player changes the stream; at a speed above 1 the
-    /// frames the pictures skip are dropped after.
-    pub fn provide(&self, out: &mut [f32]) {
-        out.fill(0.0);
-        let Ok(mut state) = self.state.try_lock() else {
-            return;
-        };
-        if !state.playing {
-            return;
-        }
+    /// Drains up to `out.len() / channels` interleaved frames from `state.queue` into `out`,
+    /// advancing `state.position` and skipping extra decoded frames when `state.speed > 1.0`.
+    fn drain_frames(&self, state: &mut AudioState, out: &mut [f32]) -> usize {
         let channels = self.channels.max(1);
-        let mut out = out;
-        if state.hold >= 1.0 {
-            let frames = (out.len() / channels).min(state.hold as usize);
-            state.hold -= frames as f64;
-            out = &mut out[frames * channels..];
-        }
         let taken = {
             let mut queue = state.queue.lock().unwrap();
             let n = out.len().min(queue.len()) / channels * channels;
@@ -850,6 +836,28 @@ impl AudioStream {
             state.skip -= dropped as f64;
             state.position += dropped as f64;
         }
+        taken
+    }
+
+    /// Fills `out` (interleaved frames) for the mixer: silence while not playing, before the
+    /// decoder has caught up or while the player changes the stream; at a speed above 1 the
+    /// frames the pictures skip are dropped after.
+    pub fn provide(&self, out: &mut [f32]) {
+        out.fill(0.0);
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
+        if !state.playing {
+            return;
+        }
+        let channels = self.channels.max(1);
+        let mut out = out;
+        if state.hold >= 1.0 {
+            let frames = (out.len() / channels).min(state.hold as usize);
+            state.hold -= frames as f64;
+            out = &mut out[frames * channels..];
+        }
+        self.drain_frames(&mut state, out);
     }
 
     /// Pulls up to `out.len() / channels` already-decoded interleaved frames without zero-padding
@@ -859,38 +867,10 @@ impl AudioStream {
         let Ok(mut state) = self.state.try_lock() else {
             return 0;
         };
-        let channels = self.channels.max(1);
-        let max_frames = out.len() / channels;
-        if max_frames == 0 {
+        if out.len() < self.channels.max(1) {
             return 0;
         }
-        if state.hold >= 1.0 {
-            let held = max_frames.min(state.hold as usize);
-            state.hold -= held as f64;
-            return 0;
-        }
-        let taken = {
-            let mut queue = state.queue.lock().unwrap();
-            let n = (max_frames * channels).min(queue.len()) / channels * channels;
-            for (slot, sample) in out[..n].iter_mut().zip(queue.drain(..n)) {
-                *slot = sample;
-            }
-            n / channels
-        };
-        state.position += taken as f64;
-        if state.speed > 1.0 && taken > 0 {
-            state.skip += (state.speed - 1.0) * taken as f64;
-            let whole = state.skip.floor() as usize;
-            let dropped = {
-                let mut queue = state.queue.lock().unwrap();
-                let samples = (whole * channels).min(queue.len()) / channels * channels;
-                queue.drain(..samples);
-                samples / channels
-            };
-            state.skip -= dropped as f64;
-            state.position += dropped as f64;
-        }
-        taken
+        self.drain_frames(&mut state, out)
     }
 
     /// How the sound given out stands against the pictures at `time` (seconds): more than
@@ -1175,7 +1155,7 @@ mod audio_stream_tests {
     }
 
     #[test]
-    fn pull_prebuffers_and_respects_hold_and_double_speed() {
+    fn pull_prebuffers_and_respects_double_speed() {
         let samples: Vec<f32> = (1..=8).flat_map(|f| [f as f32, -(f as f32)]).collect();
         // Pre-buffering pulls decoded frames even before playback starts.
         let pre = stream(&samples, false, 1.0, 10);

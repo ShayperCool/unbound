@@ -453,7 +453,7 @@ pub struct NativeApi {
     ) -> i32,
     // Version 105: VideoPlayer APIOnly audio sample pulling.
     /// (stream id, out interleaved float samples, sample capacity): writes whole decoded frames
-    /// without zero-padding and returns the number of frames written (0 when paused/empty).
+    /// without zero-padding and returns the number of frames written (0 when no decoded frames are available).
     pub video_audio_pull: extern "C" fn(u64, *mut f32, i32) -> i32,
 }
 
