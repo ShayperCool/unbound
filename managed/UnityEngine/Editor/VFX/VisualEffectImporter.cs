@@ -255,6 +255,7 @@ namespace Unbound.Runtime
                 if (!s_Pending.Contains(guid)) s_Pending.Add(guid);
                 return true;
             }
+            AssetDatabase.InvalidateDependencyHash(guid, path);
             if (resource.m_Object is VisualEffectAsset asset)
             {
                 var removed = new List<long>();

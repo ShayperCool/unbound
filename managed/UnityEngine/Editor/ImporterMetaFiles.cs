@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEngine;
@@ -446,15 +448,47 @@ namespace Unbound.Runtime
         static string QuoteYamlMapKey(string key)
         {
             if (string.IsNullOrEmpty(key)) return "''";
-            bool needsQuotes = char.IsWhiteSpace(key[0]) || char.IsWhiteSpace(key[key.Length - 1])
+            bool needsDoubleQuotes = false;
+            bool needsSingleQuotes = char.IsWhiteSpace(key[0]) || char.IsWhiteSpace(key[key.Length - 1])
                 || key[0] is '-' or '?' or '&' or '*' or '!' or '|' or '>' or '%' or '@' or '`';
-            for (int i = 0; !needsQuotes && i < key.Length; i++)
+            for (int i = 0; i < key.Length; i++)
             {
                 char c = key[i];
-                if (c is '[' or ']' or '{' or '}' or ':' or '#' or ',' or '\'' or '"' or '\r' or '\n')
-                    needsQuotes = true;
+                if (c is '\r' or '\n' || char.IsControl(c))
+                {
+                    needsDoubleQuotes = true;
+                    break;
+                }
+                if (c is '[' or ']' or '{' or '}' or ':' or '#' or ',' or '\'' or '"')
+                    needsSingleQuotes = true;
             }
-            return needsQuotes ? "'" + key.Replace("'", "''") + "'" : key;
+            if (needsDoubleQuotes)
+            {
+                var sb = new StringBuilder(key.Length + 4);
+                sb.Append('"');
+                for (int i = 0; i < key.Length; i++)
+                {
+                    char c = key[i];
+                    switch (c)
+                    {
+                        case '\\': sb.Append("\\\\"); break;
+                        case '"': sb.Append("\\\""); break;
+                        case '\r': sb.Append("\\r"); break;
+                        case '\n': sb.Append("\\n"); break;
+                        case '\t': sb.Append("\\t"); break;
+                        case '\0': sb.Append("\\0"); break;
+                        default:
+                            if (char.IsControl(c))
+                                sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                            else
+                                sb.Append(c);
+                            break;
+                    }
+                }
+                sb.Append('"');
+                return sb.ToString();
+            }
+            return needsSingleQuotes ? "'" + key.Replace("'", "''") + "'" : key;
         }
 
         static YText SpriteSubNodeToYText(string key, YNode node)

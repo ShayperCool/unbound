@@ -6,7 +6,9 @@ using System.Threading;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditor.AssetImporters;
+using UnityEditor.VFX;
 using UnityEngine.UIElements;
+using UnityEngine.VFX;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -497,7 +499,7 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin("6000.0.71f1");
 
             var sheet = LoadTextureImporter(SheetPath, SheetGuid);
-            var specialNames = new[] { "ui.button_0", "[UI].icon", "btn", "btn.hover", "- hero", "*star" };
+            var specialNames = new[] { "ui.button_0", "[UI].icon", "btn", "btn.hover", "- hero", "*star", "line1\nline2" };
             var slices = new SpriteMetaData[specialNames.Length];
             for (int i = 0; i < specialNames.Length; i++)
             {
@@ -517,6 +519,7 @@ namespace UnityEngine.Tests
             Assert.NotNull(written);
             Assert.Contains("'- hero':", written);
             Assert.Contains("'*star':", written);
+            Assert.Contains("\"line1\\nline2\":", written);
 
             // Re-parse the written .meta and confirm nameFileIdTable stays a flat YKind.Map with every literal key
             var parsedTable = UnityYamlText.ParseTopLevel(written).Get("TextureImporter").Get("spriteSheet").Get("nameFileIdTable");
@@ -529,6 +532,10 @@ namespace UnityEngine.Tests
                 Assert.Equal(YKind.Scalar, entry.Kind);
                 Assert.NotEqual("0", entry.Scalar);
             }
+
+            // Re-loading from disk and writing unchanged spritesheet is a no-op (double-quoted key matches FindRawKey)
+            var reloaded = LoadTextureImporter(SheetPath, SheetGuid);
+            Assert.Null(RewriteTextureMeta(reloaded, SheetPath));
         }
 
         [Fact]
@@ -764,6 +771,63 @@ namespace UnityEngine.Tests
             Assert.Equal(2f, labels["Beta"]);
             Assert.Equal(1f, labels["Gamma"]);
             Assert.Equal(1f, labels["beta"]);
+        }
+
+        [Fact]
+        public void VisualEffectImportDefersDependencyHashInvalidationDuringAssetEditing()
+        {
+            using var release = TestRelease.Pin("6000.0.71f1");
+
+            const string vfxGuid = "77777777777777777777777777777777";
+            const string vfxPath = "Assets/Deps/TestGraph.vfx";
+            string diskVfx = Path.Combine(m_TempRoot, vfxPath);
+            File.WriteAllText(diskVfx, "%YAML 1.1\n# v1\n");
+            File.WriteAllText(diskVfx + ".meta", "fileFormatVersion: 2\nguid: " + vfxGuid + "\nVisualEffectImporter:\n  userData: \n");
+            AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + vfxPath + "\",\"guid\":\"" + vfxGuid + "\",\"kind\":\"vfx\",\"importer\":\"VisualEffectImporter\"}]}");
+
+            var vfxAsset = VisualEffectAsset.Create();
+            var vfxRes = new VisualEffectResource { m_Object = vfxAsset, m_AssetGuid = vfxGuid };
+            m_Objects.Add(vfxAsset);
+            m_Objects.Add(vfxRes);
+            try
+            {
+                var file = AssetDatabaseRuntime.Adopt(vfxGuid, vfxPath, vfxAsset, VisualEffectImports.AssetFileId);
+                AssetDatabaseRuntime.AddObject(file, vfxRes, 11400000L);
+
+                var hash1 = AssetDatabase.GetAssetDependencyHash(vfxPath);
+                Assert.True(hash1.isValid);
+
+                // Edit source on disk so a real reimport produces a different dependency hash
+                File.WriteAllText(diskVfx, "%YAML 1.1\n# v2\n");
+                ProjectImports.Wrote(vfxPath);
+
+                // Inside NoReimport scope, ImportAsset does not reimport or invalidate the cached dependency hash
+                using (VisualEffectImports.NoReimport())
+                {
+                    AssetDatabase.ImportAsset(vfxPath);
+                    Assert.Equal(hash1, AssetDatabase.GetAssetDependencyHash(vfxPath));
+                }
+
+                // Inside StartAssetEditing, VisualEffectImports.Reimport defers until StopAssetEditing (ReimportPending)
+                AssetDatabase.StartAssetEditing();
+                try
+                {
+                    AssetDatabase.ImportAsset(vfxPath);
+                    Assert.Equal(hash1, AssetDatabase.GetAssetDependencyHash(vfxPath));
+                }
+                finally
+                {
+                    AssetDatabase.StopAssetEditing();
+                }
+
+                var hash2 = AssetDatabase.GetAssetDependencyHash(vfxPath);
+                Assert.True(hash2.isValid);
+                Assert.NotEqual(hash1, hash2);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(vfxGuid);
+            }
         }
 
         [Fact]

@@ -5,6 +5,7 @@
   "summary": "assetdbtexturerest: .*",
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
     "managed/UnityEngine/Editor/AssetImporterEditor.cs",
     "managed/UnityEngine/Editor/EditorFilePanels.cs",
     "managed/UnityEngine/Editor/EditorSpriteMetaData.cs",
@@ -12,6 +13,8 @@
     "managed/UnityEngine/Editor/ImporterSettings.cs",
     "managed/UnityEngine/Editor/ObjectPreview.cs",
     "managed/UnityEngine/Editor/TextureImporterPlatforms.cs",
+    "managed/UnityEngine/Editor/UnityYamlText.cs",
+    "managed/UnityEngine/Editor/VFX/VisualEffectImporter.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/assetdependencies/Assets/Deps/",
     "tests/projects/assetdependencies/Assets/Deps.meta",
