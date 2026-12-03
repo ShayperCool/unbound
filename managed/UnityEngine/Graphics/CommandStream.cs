@@ -125,6 +125,14 @@ namespace Unbound.Runtime
 
         static byte[] s_Buffer = new byte[64 * 1024];
         static int s_Length;
+        internal static int RecordedLength => s_Length;
+        internal static byte[] CopyForTests(int start)
+        {
+            int count = Math.Max(0, s_Length - start);
+            var copy = new byte[count];
+            if (count > 0) Buffer.BlockCopy(s_Buffer, start, copy, 0, count);
+            return copy;
+        }
 
         /// <summary>The state the last commands set, to put back after a nested sequence (a blit or a
         /// command buffer inside a camera's rendering).</summary>
@@ -801,6 +809,8 @@ namespace Unbound.Runtime
         static readonly byte[] s_HasLastPositionDataFramed = Shader.FramedUtf8("_HasLastPositionData");
         static readonly byte[] s_ForceNoMotionFramed = Shader.FramedUtf8("_ForceNoMotion");
         static readonly byte[] s_MotionVectorDepthBiasFramed = Shader.FramedUtf8("_MotionVectorDepthBias");
+        static readonly byte[] s_RenderingLayerFramed = Shader.FramedUtf8("unity_RenderingLayer");
+        static readonly int s_RenderingLayerId = Shader.PropertyToID("unity_RenderingLayer");
 
         static readonly List<PropertyValue> s_Properties = new List<PropertyValue>();
 
@@ -827,33 +837,43 @@ namespace Unbound.Runtime
                 s_Properties.Add(new PropertyValue { FramedName = s_ForceNoMotionFramed, Kind = FloatKind, Vector = s_MotionParams });
                 s_Properties.Add(new PropertyValue { FramedName = s_MotionVectorDepthBiasFramed, Kind = FloatKind });
             }
-            if (properties == null) return;
-            foreach (var p in properties)
+            // In Built-in RP (measured on Unity 6000.0.71f1, tests/projects/renderparams builtin.rlm.*),
+            // unity_RenderingLayer defaults to 0 across all draw paths (scene renderers, RenderMesh,
+            // CommandBuffer.DrawRenderer, CommandBuffer.DrawMesh, etc.), whereas SRP defaults to 1.
+            bool builtinZeroRlm = Compat.RenderingMeasured && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null;
+            bool hasRlm = false;
+            if (properties != null)
             {
-                if (command >= 0 && p.Key == s_BaseCommandId) continue;
-                if (IsMotionValue(motion, p.Key)) continue;
-                var framedName = Shader.IdToFramedUtf8(p.Key);
-                if (framedName == null) continue;
-                var value = new PropertyValue { FramedName = framedName };
-                switch (p.Value)
+                foreach (var p in properties)
                 {
-                    case float f: value.Kind = FloatKind; value.Vector = new Vector4(f, 0, 0, 0); break;
-                    case int i: value.Kind = IntKind; value.Int = i; break;
-                    case Vector4 v: value.Kind = VectorKind; value.Vector = v; break;
-                    case Color c: value.Kind = VectorKind; value.Vector = c; break;
-                    case Matrix4x4 m: value.Kind = MatrixKind; value.Matrix = m; break;
-                    case Texture t: value.Kind = TextureKind; value.Texture = TextureHandles.Of(t); break;
-                    case TextureElement e: value.Kind = TextureKind; value.Texture = TextureElements.MaterialHandle(e.Texture, e.Element); break;
-                    case ComputeBuffer or GraphicsBuffer: value.Kind = BufferKind; value.Texture = Material.BufferHandle(p.Value); break;
-                    case GraphicsBufferHandle h: value.Kind = BufferKind; value.Texture = h.value; break;
-                    case SharedArray shared: value.Kind = SharedArrayKind; value.Shared = shared; break;
-                    default:
-                        if (!ArrayData(p.Value, out value.Components, out value.Array)) continue;
-                        value.Kind = ArrayKind;
-                        break;
+                    if (command >= 0 && p.Key == s_BaseCommandId) continue;
+                    if (IsMotionValue(motion, p.Key)) continue;
+                    if (p.Key == s_RenderingLayerId) hasRlm = true;
+                    var framedName = Shader.IdToFramedUtf8(p.Key);
+                    if (framedName == null) continue;
+                    var value = new PropertyValue { FramedName = framedName };
+                    switch (p.Value)
+                    {
+                        case float f: value.Kind = FloatKind; value.Vector = new Vector4(f, 0, 0, 0); break;
+                        case int i: value.Kind = IntKind; value.Int = i; break;
+                        case Vector4 v: value.Kind = VectorKind; value.Vector = v; break;
+                        case Color c: value.Kind = VectorKind; value.Vector = c; break;
+                        case Matrix4x4 m: value.Kind = MatrixKind; value.Matrix = m; break;
+                        case Texture t: value.Kind = TextureKind; value.Texture = TextureHandles.Of(t); break;
+                        case TextureElement e: value.Kind = TextureKind; value.Texture = TextureElements.MaterialHandle(e.Texture, e.Element); break;
+                        case ComputeBuffer or GraphicsBuffer: value.Kind = BufferKind; value.Texture = Material.BufferHandle(p.Value); break;
+                        case GraphicsBufferHandle h: value.Kind = BufferKind; value.Texture = h.value; break;
+                        case SharedArray shared: value.Kind = SharedArrayKind; value.Shared = shared; break;
+                        default:
+                            if (!ArrayData(p.Value, out value.Components, out value.Array)) continue;
+                            value.Kind = ArrayKind;
+                            break;
+                    }
+                    s_Properties.Add(value);
                 }
-                s_Properties.Add(value);
             }
+            if (builtinZeroRlm && !hasRlm)
+                s_Properties.Add(new PropertyValue { FramedName = s_RenderingLayerFramed, Kind = VectorKind, Vector = default });
         }
 
         /// <summary>A mesh's submesh with a material: <paramref name="pass"/> <see cref="ForwardPasses"/>

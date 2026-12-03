@@ -96,6 +96,11 @@ public sealed class RenderParamsProbe : MonoBehaviour
         var builtinMotionShader = Shader.Find("Hidden/RenderParamsMotionBuiltin");
         var readMotionShader = Shader.Find("Hidden/ReadMotionTex");
         var mvShader = Shader.Find("Hidden/RenderParamsMv");
+        var noMvShader = Shader.Find("Hidden/RenderParamsNoMv");
+
+        var matNoMv = new Material(noMvShader);
+        matNoMv.SetColor("_Color", new Color(1f, 0f, 0f, 1f));
+        m_Owned.Add(matNoMv);
 
         var matMv = new Material(mvShader);
         m_Owned.Add(matMv);
@@ -326,6 +331,16 @@ public sealed class RenderParamsProbe : MonoBehaviour
             cbRlm.Dispose();
             RecInt("builtin.rlm.cmdDrawRenderer", DecodeLayerMask(ReadCenter(rtFloat)));
         }
+        {
+            var cbMeshRlm = new CommandBuffer { name = "BuiltinCmdMeshRlm" };
+            cbMeshRlm.SetRenderTarget(rtFloat);
+            cbMeshRlm.ClearRenderTarget(true, true, new Color(0f, 0f, 0f, 0f));
+            cbMeshRlm.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
+            cbMeshRlm.DrawMesh(quad, quadMat, builtinLayer, 0, 0);
+            Graphics.ExecuteCommandBuffer(cbMeshRlm);
+            cbMeshRlm.Dispose();
+            RecInt("builtin.rlm.cmdDrawMesh", DecodeLayerMask(ReadCenter(rtFloat)));
+        }
         builtinSceneGo.SetActive(false);
 
         // 2b. Built-in RP ignores RenderParams.rendererPriority (swapping priority does not flip the winner):
@@ -366,6 +381,30 @@ public sealed class RenderParamsProbe : MonoBehaviour
             return string.Format(CultureInfo.InvariantCulture, "vx={0:F3}|vy={1:F3}", c.r, c.g);
         }
 
+        // Wide quad translated to x = 1.5 so current (1.50), prevTranslated (3.25), and
+        // null/identity (0.00) are all distinct and cover the screen center.
+        var wideQuad = new Mesh { name = "ProbeWideQuad" };
+        m_Owned.Add(wideQuad);
+        wideQuad.vertices = new[]
+        {
+            new Vector3(-4f, -1f, 0f), new Vector3(-4f, 1f, 0f),
+            new Vector3(4f, 1f, 0f), new Vector3(4f, -1f, 0f),
+        };
+        wideQuad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+        wideQuad.RecalculateBounds();
+        var curShift = Matrix4x4.Translate(new Vector3(1.5f, 0f, 5f));
+
+        void SubmitMvMesh(Material m, MotionVectorGenerationMode mode, Matrix4x4? prevMatrix = null)
+        {
+            var rp = new RenderParams(m)
+            {
+                camera = cam,
+                worldBounds = new Bounds(new Vector3(1.5f, 0f, 5f), new Vector3(8f, 2f, 0.5f)),
+                motionVectorMode = mode,
+            };
+            Graphics.RenderMesh(rp, wideQuad, 0, curShift, prevMatrix);
+        }
+
         // Camera static: object moved from x=-0.5 to x=0 in ortho size 2 (width 4 -> delta UV = +0.125 in X).
         var prevShiftX = Matrix4x4.Translate(new Vector3(-0.5f, 0f, 5f));
         RecStr("builtin.mv.camera", RunBuiltinMv(() =>
@@ -376,6 +415,8 @@ public sealed class RenderParamsProbe : MonoBehaviour
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.Object }, quadMat)));
         RecStr("builtin.mv.objectNoPrev", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.Object }, null)));
+        RecStr("builtin.mv.objectNoPrevOffOrigin", RunBuiltinMv(() =>
+            SubmitMvMesh(builtinMvMat, MotionVectorGenerationMode.Object, null)));
         RecStr("builtin.mv.forceNoMotion", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion })));
 
@@ -390,6 +431,8 @@ public sealed class RenderParamsProbe : MonoBehaviour
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion })));
         RecStr("builtin.mvCamMove.objectNoPrev", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.Object }, null)));
+        RecStr("builtin.mvCamMove.objectNoPrevOffOrigin", RunBuiltinMv(() =>
+            SubmitMvMesh(builtinMvMat, MotionVectorGenerationMode.Object, null)));
         RecStr("builtin.mvCamMove.objectWithPrev", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderMesh", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.Object }, prevShiftX)));
         var builtinMvInstMat = new Material(builtinMotionShader) { enableInstancing = true };
@@ -406,6 +449,8 @@ public sealed class RenderParamsProbe : MonoBehaviour
             SubmitMethodPlaced("RenderMeshIndirect", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.Object })));
         RecStr("builtin.mvCamMove.meshIndForceNoMotion", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderMeshIndirect", new RenderParams(builtinMvMat) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion })));
+        RecStr("builtin.mvCamMove.procObject", RunBuiltinMv(() =>
+            SubmitMethodPlaced("RenderPrimitives", new RenderParams(procRed) { motionVectorMode = MotionVectorGenerationMode.Object })));
         RecStr("builtin.mvCamMove.procForceNoMotion", RunBuiltinMv(() =>
             SubmitMethodPlaced("RenderPrimitives", new RenderParams(procRed) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion })));
         RecStr("builtin.mvCamMove.procDisabledMvForceNoMotion", RunBuiltinMv(() =>
@@ -529,6 +574,11 @@ public sealed class RenderParamsProbe : MonoBehaviour
         RecStr("srp.exclMv.sceneDisabledPassObject", ClassifyRgb(RunSrp(() => { }, "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
         sceneMr.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
         RecStr("srp.exclMv.sceneDisabledPassForceNoMotion", ClassifyRgb(RunSrp(() => { }, "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
+        sceneMr.sharedMaterial = matNoMv;
+        sceneMr.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+        RecStr("srp.exclMv.noMvPass.sceneObject", ClassifyRgb(RunSrp(() => { }, "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
+        sceneMr.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+        RecStr("srp.exclMv.noMvPass.sceneForceNoMotion", ClassifyRgb(RunSrp(() => { }, "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
         sceneMr.sharedMaterial = matBlue;
 
         sceneGo.SetActive(false);
@@ -574,32 +624,14 @@ public sealed class RenderParamsProbe : MonoBehaviour
         RecStr("srp.exclMv.disabledPassForceNoMotion", ClassifyRgb(RunSrp(() =>
             SubmitMethodPlaced("RenderMesh", new RenderParams(matDisabledMv) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion }),
             "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
+        RecStr("srp.exclMv.noMvPass.renderMeshObject", ClassifyRgb(RunSrp(() =>
+            SubmitMethodPlaced("RenderMesh", new RenderParams(matNoMv) { motionVectorMode = MotionVectorGenerationMode.Object }, prevTranslated),
+            "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
+        RecStr("srp.exclMv.noMvPass.renderMeshForceNoMotion", ClassifyRgb(RunSrp(() =>
+            SubmitMethodPlaced("RenderMesh", new RenderParams(matNoMv) { motionVectorMode = MotionVectorGenerationMode.ForceNoMotion }),
+            "SRPDefaultUnlit", SortingCriteria.None, uint.MaxValue, excludeMotionVectorObjects: true)));
 
         // 5b. SRP MotionVectors pass (PerObjectData.MotionVectors) with enabled & disabled pass:
-        // Use a wide quad translated to x = 1.5 so current (1.50), prevTranslated (3.25), and
-        // null/identity (0.00) are all distinct and cover the screen center.
-        var wideQuad = new Mesh { name = "ProbeWideQuad" };
-        m_Owned.Add(wideQuad);
-        wideQuad.vertices = new[]
-        {
-            new Vector3(-4f, -1f, 0f), new Vector3(-4f, 1f, 0f),
-            new Vector3(4f, 1f, 0f), new Vector3(4f, -1f, 0f),
-        };
-        wideQuad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-        wideQuad.RecalculateBounds();
-        var curShift = Matrix4x4.Translate(new Vector3(1.5f, 0f, 5f));
-
-        void SubmitMvMesh(Material m, MotionVectorGenerationMode mode, Matrix4x4? prevMatrix = null)
-        {
-            var rp = new RenderParams(m)
-            {
-                camera = cam,
-                worldBounds = new Bounds(new Vector3(1.5f, 0f, 5f), new Vector3(8f, 2f, 0.5f)),
-                motionVectorMode = mode,
-            };
-            Graphics.RenderMesh(rp, wideQuad, 0, curShift, prevMatrix);
-        }
-
         RecStr("srp.mv.camera", FmtMv(RunSrp(() =>
             SubmitMvMesh(matMv, MotionVectorGenerationMode.Camera),
             "MotionVectors", SortingCriteria.None, uint.MaxValue, perObjectData: PerObjectData.MotionVectors)));

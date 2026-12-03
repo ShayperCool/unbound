@@ -981,7 +981,7 @@ namespace Unbound.Runtime
             return context;
         }
 
-        static readonly List<string> s_PassTagScratch = new List<string>();
+        internal static readonly List<string> s_PassTagScratch = new List<string>();
         static readonly Dictionary<ShaderPassInfo, (bool HasAny, int FirstPass, int Count)> s_ListPassMatch =
             new Dictionary<ShaderPassInfo, (bool, int, int)>(ReferenceEqualityComparer.Instance);
         static bool s_ListPassMatchActive;
@@ -1285,7 +1285,7 @@ namespace Unbound.Runtime
             if (excludeMotion && item.Dots == null)
             {
                 var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
-                if (mode != MotionVectorGenerationMode.Camera && (item.Material == null || !item.Material.PassDisabled("MotionVectors")))
+                if (mode != MotionVectorGenerationMode.Camera && HasEnabledMotionVectorsPass(item.Material))
                     return true;
             }
             if (OutsideList(item.Material, item.Queue, range, s_PassTagScratch)) return true;
@@ -1293,6 +1293,21 @@ namespace Unbound.Runtime
             if (info == null) return false;
             return drawing.overrideMaterial == null && drawing.overrideShader == null && item.Material.HasDisabledPasses
                 && TaggedPasses(item.Material, info, s_PassTagScratch).Count == 0 && !(motion && MovingObject(item));
+        }
+
+        /// <summary>Whether <paramref name="material"/> has an enabled MotionVectors pass in its
+        /// active SubShader (measured on Unity 6000.0.71f1, tests/projects/renderparams
+        /// <c>srp.exclMv.*</c>: both a disabled MotionVectors pass and a shader without a
+        /// MotionVectors pass are not excluded by <see cref="FilteringSettings.excludeMotionVectorObjects"/>).</summary>
+        static bool HasEnabledMotionVectorsPass(Material material)
+        {
+            if (material == null) return true;
+            if (material.PassDisabled("MotionVectors")) return false;
+            var info = ShaderPassInfo.Of(material.shader);
+            if (info == null) return true;
+            for (int p = 0; p < info.Passes.Count; p++)
+                if (info.CanDraw(p) && info.LightMode(p) == "MotionVectors") return true;
+            return false;
         }
 
         /// <summary>The passes a renderer list draws of a material: per LightMode of the list in
@@ -1347,30 +1362,22 @@ namespace Unbound.Runtime
         const uint DefaultRenderingLayerMask = 1u;
         /// <summary>The boxed unity_RenderingLayer of each mask drawn (a box is never changed).</summary>
         static readonly Dictionary<uint, object> s_RenderingLayerValues = new Dictionary<uint, object>();
-        /// <summary>Shared read-only dictionary for Built-in RP draws with no per-draw properties
-        /// (unity_RenderingLayer.x = 0, measured on Unity 6000.0.71f1, tests/projects/renderparams):
-        /// avoids copying a pooled dictionary on every null-property Built-in RP draw.</summary>
-        static readonly Dictionary<int, object> s_ZeroRenderingLayerProperties = new Dictionary<int, object>(1)
-        {
-            [s_RenderingLayerId] = new Vector4(0f, 0f, 0f, 0f),
-        };
 
         /// <summary>A draw's properties with its rendering layer mask (a renderer's, or a
         /// Graphics.RenderMesh draw's RenderParams.renderingLayerMask) as unity_RenderingLayer.x,
         /// the mask's bits as a float, as URP's shaders read it with asuint: URP's light layers
         /// light a renderer by it (Unity 6000.0.71f1, tests/projects/urp paths-opengl
-        /// light_layers). In Built-in RP (<paramref name="srp"/> == false under
-        /// <see cref="Compat.RenderingMeasured"/>), unity_RenderingLayer.x is 0 (measured:
-        /// tests/projects/renderparams builtin.rlm.*). A mask equal to the native default, or no
-        /// mask (an engine-made draw), keeps the properties as they are. The draw's own value of
+        /// light_layers). In Built-in RP (<paramref name="srp"/> == false), per-renderer masks are
+        /// not attached; <see cref="GfxStream.Draw"/> supplies the Built-in RP default
+        /// <c>unity_RenderingLayer = 0</c> across all Built-in draw paths (measured:
+        /// tests/projects/renderparams <c>builtin.rlm.*</c>). A mask equal to the native default, or
+        /// no mask (an engine-made draw), keeps the properties as they are. The draw's own value of
         /// the constant wins (Unbound's choice, as for unity_LightData in a block; unmeasured for
         /// this constant).</summary>
         internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, bool srp = true)
         {
-            if (renderingLayerMask is not uint mask) return properties;
-            if (!srp && Compat.RenderingMeasured) mask = 0u;
+            if (!srp || renderingLayerMask is not uint mask) return properties;
             if (mask == DefaultRenderingLayerMask || (properties != null && properties.ContainsKey(s_RenderingLayerId))) return properties;
-            if (mask == 0u && properties == null) return s_ZeroRenderingLayerProperties;
             if (!s_RenderingLayerValues.TryGetValue(mask, out var value))
                 s_RenderingLayerValues[mask] = value = new Vector4(BitConverter.Int32BitsToSingle((int)mask), 0f, 0f, 0f);
             var merged = DrawPropertyPool.Copy(properties);
