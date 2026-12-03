@@ -140,7 +140,17 @@ namespace UnityEditor
                     ImportOne(canonicalDst, mainId);
                     InvalidateDependencyHash(existingGuid, canonicalDst);
                 }
+                if (AssetDatabaseRuntime.LoadedOrNull(existingGuid) is { } replaced)
+                {
+                    foreach (var old in replaced.Objects.Values)
+                    {
+                        if (old == null) continue;
+                        old.IsPersistentAsset = false;
+                        EditorUtility.ClearDirty(old);
+                    }
+                }
                 AssetDatabaseRuntime.Invalidate(existingGuid);
+                AssetDatabaseRuntime.ForgetPersistentIds(existingGuid);
                 Track(existingGuid, created);
                 EditorUtility.ClearDirty(copy);
                 extracted = copy;

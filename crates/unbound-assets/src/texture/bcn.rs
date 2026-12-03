@@ -1648,8 +1648,11 @@ fn editor_compress_level_honors_quality_setting() {
 
     let bc7_fast = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 0, true, 0, true);
     let bc7_best = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 100, true, 0, true);
+    let bc7_ispc = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 100, true, 1, true);
     assert_eq!(bc7_fast.len(), BlockFormat::Bc7.level_size(8, 8));
     assert_ne!(bc7_fast, bc7_best);
+    assert_eq!(bc7_ispc, compress_level(BlockFormat::Bc7, &gradient, 8, 8));
+    assert_ne!(bc7_best, bc7_ispc);
 
     let astc_fast = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 0, true, 0, true);
     let astc_best =
