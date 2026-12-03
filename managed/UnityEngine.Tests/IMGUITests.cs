@@ -98,17 +98,120 @@ namespace UnityEngine.Tests
         [Fact]
         public void MouseEventsBelongToTheHotControl()
         {
-            var e = new Event { type = EventType.MouseDown };
-            GUIUtility.hotControl = 0;
-            Assert.Equal(EventType.MouseDown, e.GetTypeForControl(5));
-            GUIUtility.hotControl = 7;
-            Assert.Equal(EventType.Ignore, e.GetTypeForControl(5));
-            Assert.Equal(EventType.MouseDown, e.GetTypeForControl(7));
-            var key = new Event { type = EventType.KeyDown };
-            Assert.Equal(EventType.KeyDown, key.GetTypeForControl(5));
-            GUIUtility.hotControl = 0;
-            e.Use();
-            Assert.Equal(EventType.Used, e.type);
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var savedClip = GUIClip.Save();
+            bool prevGuiEnabled = GUI.enabled;
+            int prevHot = GUIUtility.hotControl;
+            int prevKb = GUIUtility.keyboardControl;
+            var prevCurrent = Event.current;
+            try
+            {
+                GUI.enabled = true;
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 0;
+
+                // Before any GUI pass, GUIClip.enabled is false: MouseDown/Up/DragUpdated/DragPerform/ContextClick filter to Ignore.
+                GUIClip.ClearForTests();
+                var down = new Event { type = EventType.MouseDown };
+                var move = new Event { type = EventType.MouseMove };
+                var key = new Event { type = EventType.KeyDown };
+                var dragUpd = new Event { type = EventType.DragUpdated };
+                Assert.False(GUIClip.enabled);
+                Assert.Equal(EventType.Ignore, down.type);
+                Assert.False(down.isMouse);
+                Assert.Equal(EventType.MouseDown, down.rawType);
+                Assert.Equal(EventType.MouseMove, move.type);
+                Assert.True(move.isMouse);
+                Assert.Equal(EventType.KeyDown, key.type);
+                Assert.Equal(EventType.Ignore, dragUpd.type);
+                Assert.Equal(EventType.Ignore, down.GetTypeForControl(5));
+
+                // With GUIClip.enabled == false and hotControl == 7, only owner 7 sees Mouse/Key/Scroll (or keyboardControl for Key/Scroll).
+                GUIUtility.hotControl = 7;
+                Assert.Equal(EventType.Ignore, down.GetTypeForControl(5));
+                Assert.Equal(EventType.MouseDown, down.GetTypeForControl(7));
+                Assert.Equal(EventType.Ignore, key.GetTypeForControl(5));
+                Assert.Equal(EventType.KeyDown, key.GetTypeForControl(7));
+                GUIUtility.keyboardControl = 5;
+                Assert.Equal(EventType.KeyDown, key.GetTypeForControl(5));
+                Assert.Equal(EventType.Ignore, down.GetTypeForControl(5));
+                Assert.Equal(EventType.DragUpdated, dragUpd.GetTypeForControl(5));
+
+                // Inside OnGUI root clip (mouse inside root): GUIClip.enabled becomes true.
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 0;
+                Event.current = new Event { type = EventType.MouseDown, mousePosition = new Vector2(10f, 10f) };
+                GUIClip.Begin(new Rect(0f, 0f, 200f, 200f));
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, down.type);
+                Assert.True(down.isMouse);
+                GUIUtility.hotControl = 7;
+                Assert.Equal(EventType.MouseDown, down.GetTypeForControl(5));
+                Assert.Equal(EventType.MouseDown, down.GetTypeForControl(7));
+
+                // Inside a clipped-out group: GUIClip.enabled becomes false again; Pop restores true; End preserves true.
+                GUIClip.Push(new Rect(5000f, 5000f, 10f, 10f), Vector2.zero, Vector2.zero, false);
+                Assert.False(GUIClip.enabled);
+                Assert.Equal(EventType.Ignore, down.type);
+                Assert.Equal(EventType.Ignore, down.GetTypeForControl(5));
+                Assert.Equal(EventType.MouseDown, down.GetTypeForControl(7));
+                GUIClip.Pop();
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, down.type);
+                GUIClip.End();
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, down.type);
+
+                // GUI.enabled == false filters Event.type except Repaint/Layout/Used, while hotControl != 0 still passes non-mouse/non-key events in GetTypeForControl.
+                GUI.enabled = false;
+                Assert.Equal(EventType.Ignore, down.type);
+                Assert.Equal(EventType.Ignore, key.type);
+                Assert.Equal(EventType.Repaint, new Event { type = EventType.Repaint }.type);
+                Assert.Equal(EventType.Ignore, down.GetTypeForControl(7));
+                Assert.Equal(EventType.DragUpdated, dragUpd.GetTypeForControl(5));
+
+                GUI.enabled = true;
+                GUIUtility.hotControl = 0;
+                down.Use();
+                Assert.Equal(EventType.Used, down.type);
+            }
+            finally
+            {
+                Event.current = prevCurrent;
+                GUIUtility.keyboardControl = prevKb;
+                GUIUtility.hotControl = prevHot;
+                GUI.enabled = prevGuiEnabled;
+                GUIClip.Restore(savedClip);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredFamilyKeepsLegacyEventControlFilter()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Unmeasured);
+            var savedClip = GUIClip.Save();
+            bool prevGuiEnabled = GUI.enabled;
+            int prevHot = GUIUtility.hotControl;
+            try
+            {
+                GUI.enabled = true;
+                GUIClip.ClearForTests();
+                var e = new Event { type = EventType.MouseDown };
+                GUIUtility.hotControl = 0;
+                Assert.Equal(EventType.MouseDown, e.type);
+                Assert.Equal(EventType.MouseDown, e.GetTypeForControl(5));
+                GUIUtility.hotControl = 7;
+                Assert.Equal(EventType.Ignore, e.GetTypeForControl(5));
+                Assert.Equal(EventType.MouseDown, e.GetTypeForControl(7));
+                var key = new Event { type = EventType.KeyDown };
+                Assert.Equal(EventType.KeyDown, key.GetTypeForControl(5));
+            }
+            finally
+            {
+                GUIUtility.hotControl = prevHot;
+                GUI.enabled = prevGuiEnabled;
+                GUIClip.Restore(savedClip);
+            }
         }
 
         [Fact]

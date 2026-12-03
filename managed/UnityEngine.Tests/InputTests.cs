@@ -293,7 +293,7 @@ namespace UnityEngine.Tests
                 // IMGUI: the same order; mouse events carry the button's key code.
                 var gui = new List<string>();
                 foreach (var g in GuiEvents.Frame)
-                    gui.Add($"{g.type} {g.keyCode} {(int)g.character}");
+                    gui.Add($"{g.rawType} {g.keyCode} {(int)g.character}");
                 Assert.Equal(new[] { "KeyDown A 0", "KeyDown None 97", "mouseDown Mouse0 0", "keyUp A 0", "mouseUp Mouse0 0" }, gui);
 
                 // The next frame: nothing pressed, nothing held.
@@ -328,7 +328,7 @@ namespace UnityEngine.Tests
             }
             var gui = new List<string>();
             foreach (var g in GuiEvents.Frame)
-                gui.Add($"{g.type} {g.keyCode} {g.modifiers}");
+                gui.Add($"{g.rawType} {g.keyCode} {g.modifiers}");
             // Measured (tests/projects/inputframes, frames 420-424): Shift's press has Shift, its
             // release none; modifier keys are function keys.
             Assert.Equal(new[]

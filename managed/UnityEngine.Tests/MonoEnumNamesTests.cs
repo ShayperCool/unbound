@@ -167,7 +167,16 @@ public static class Probe
         public void EngineTextsUseMonosNames()
         {
             // tests/projects/enumtext unity.UnityEngine.EventType.0: "mouseDown".
-            Assert.StartsWith("Event: mouseDown   Position:", new Event { type = EventType.MouseDown }.ToString());
+            var savedClip = GUIClip.Save();
+            try
+            {
+                GUIClip.Begin(new Rect(0f, 0f, 100f, 100f));
+                Assert.StartsWith("Event: mouseDown   Position:", new Event { type = EventType.MouseDown }.ToString());
+            }
+            finally
+            {
+                GUIClip.Restore(savedClip);
+            }
             Assert.Equal("SolidColor", MonoNumberFormat.ObjectToString(CameraClearFlags.SolidColor));
             Assert.Equal("SolidColor", MonoNumberFormat.ToString((Enum)CameraClearFlags.Color));
             // Unsorted constants with one alias: insertion sort keeps declaration order (P5, P5b), the
