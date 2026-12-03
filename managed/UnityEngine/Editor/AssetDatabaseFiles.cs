@@ -138,11 +138,13 @@ namespace UnityEditor
         static void Relist(string path, Imported asset)
         {
             UnityEditor.Presets.Preset.ResetDefaultsCache();
+            InvalidateDependencyHash(asset?.Guid, path);
             if (s_Entries == null) return;  // listed from the engine when first asked
             Entry replaced = null;
             if (s_ByPath.TryGetValue(path, out var old))
             {
                 replaced = old;
+                InvalidateDependencyHash(old.Guid, old.Path);
                 InvalidateUnicodeIconPath(old.Path);
                 s_Entries.Remove(old);
                 s_ByPath.Remove(path);
@@ -151,6 +153,7 @@ namespace UnityEditor
             if (asset == null || string.IsNullOrEmpty(asset.Guid)) return;
             if (s_ByGuid.TryGetValue(asset.Guid, out var moved))
             {
+                InvalidateDependencyHash(moved.Guid, moved.Path);
                 InvalidateUnicodeIconPath(moved.Path);
                 s_Entries.Remove(moved);
                 s_ByPath.Remove(moved.Path);
@@ -316,6 +319,7 @@ namespace UnityEditor
             {
                 var guid = AssetPathToGUID(path);
                 if (string.IsNullOrEmpty(guid)) continue;
+                InvalidateDependencyHash(guid, path);
                 // A folder has nothing to import again; scripts go to the compilation (and are not
                 // reported: SessionImports).
                 if (!IsValidFolder(path) && !CompilesScripts(path))
@@ -390,6 +394,7 @@ namespace UnityEditor
                 {
                     s_DeletedGuidByPath[change.Path] = change.Removed;
                     s_DeletedPathByGuid[change.Removed] = change.Path;
+                    InvalidateDependencyHash(change.Removed, change.Path);
                     AssetDatabaseRuntime.Invalidate(change.Removed);
                     AssetDatabaseRuntime.ForgetPersistentIds(change.Removed);
                     SessionImports.Deleted(change.Path);
@@ -865,6 +870,7 @@ namespace UnityEditor
                 if (string.IsNullOrEmpty(guid)) continue;
                 s_DeletedGuidByPath[p] = guid;
                 s_DeletedPathByGuid[guid] = p;
+                InvalidateDependencyHash(guid, p);
                 AssetDatabaseRuntime.Invalidate(guid);
                 AssetDatabaseRuntime.ForgetPersistentIds(guid);
             }

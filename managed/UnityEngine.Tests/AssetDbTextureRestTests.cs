@@ -479,6 +479,56 @@ namespace UnityEngine.Tests
             Assert.Contains("- {x: 0, y: 0}", written);
             Assert.Contains("- 'weight[0]': 1", written);
             Assert.Contains("  'boneIndex[0]': 0", written);
+
+            // Renaming a sprite with bones keeps bones[0].color as a block map (not flow {serializedVersion: 2, ...})
+            var boneSprites = MetaSettings.Find(imp.m_Settings, "spriteSheet.sprites");
+            var renamedEntry = MetaSettings.Clone(boneSprites.Items[0]);
+            MetaSettings.Set(renamedEntry, "name", "Rich_renamed");
+            MetaSettings.SetNode(imp.m_Settings, "spriteSheet.sprites", new YNode { Kind = YKind.Seq, Items = new[] { renamedEntry } });
+            string renamedWritten = RewriteTextureMeta(imp, SheetPath);
+            Assert.NotNull(renamedWritten);
+            Assert.Contains("color:\n          serializedVersion: 2\n          rgba: 4294967295", renamedWritten);
+            Assert.DoesNotContain("color: {serializedVersion:", renamedWritten);
+        }
+
+        [Fact]
+        public void SpriteNamesWithDotsBracketsAndYamlIndicatorsSerializeCleanlyInNameFileIdTable()
+        {
+            using var release = TestRelease.Pin("6000.0.71f1");
+
+            var sheet = LoadTextureImporter(SheetPath, SheetGuid);
+            var specialNames = new[] { "ui.button_0", "[UI].icon", "btn", "btn.hover", "- hero", "*star" };
+            var slices = new SpriteMetaData[specialNames.Length];
+            for (int i = 0; i < specialNames.Length; i++)
+            {
+                slices[i] = new SpriteMetaData
+                {
+                    name = specialNames[i],
+                    rect = new Rect(i * 4, 0, 4, 4),
+                    alignment = 0,
+                    pivot = new Vector2(0.5f, 0.5f),
+                    border = Vector4.zero,
+                    customData = "",
+                };
+            }
+
+            sheet.spritesheet = slices;
+            string written = RewriteTextureMeta(sheet, SheetPath);
+            Assert.NotNull(written);
+            Assert.Contains("'- hero':", written);
+            Assert.Contains("'*star':", written);
+
+            // Re-parse the written .meta and confirm nameFileIdTable stays a flat YKind.Map with every literal key
+            var parsedTable = UnityYamlText.ParseTopLevel(written).Get("TextureImporter").Get("spriteSheet").Get("nameFileIdTable");
+            Assert.Equal(YKind.Map, parsedTable.Kind);
+            var tableNode = parsedTable.ToNode();
+            foreach (var name in specialNames)
+            {
+                var entry = tableNode.Get(name);
+                Assert.NotNull(entry);
+                Assert.Equal(YKind.Scalar, entry.Kind);
+                Assert.NotEqual("0", entry.Scalar);
+            }
         }
 
         [Fact]
@@ -622,23 +672,52 @@ namespace UnityEngine.Tests
             Assert.NotEqual(textHash1, folderHash);
             Assert.NotEqual(textHash1, plainHash);
 
-            // Content edit does not change hash before import/invalidation; invalidation recomputes; restore gives original
+            // Content edit does not change hash before import/refresh; ApplyRefresh (Relist <= 64) and ReimportChanged invalidate cleanly
             string diskText = Path.Combine(m_TempRoot, TextPath);
             File.WriteAllText(diskText, "hello modified");
             Assert.Equal(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
-            AssetDatabase.InvalidateDependencyHash(TextGuid, TextPath);
+            AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + TextPath + "\",\"guid\":\"" + TextGuid + "\",\"kind\":\"text\",\"importer\":\"TextScriptImporter\",\"labels\":[\"Alpha\",\"beta\"]}]}");
             var textHashEdited = AssetDatabase.GetAssetDependencyHash(TextPath);
             Assert.True(textHashEdited.isValid);
             Assert.NotEqual(textHash1, textHashEdited);
 
+            // Move via Relist (same GUID, new path) invalidates cached hash for old path
+            string movedPath = "Assets/Deps/TextMoved.txt";
+            File.Move(diskText, Path.Combine(m_TempRoot, movedPath));
+            File.Move(Path.Combine(m_TempRoot, TextPath + ".meta"), Path.Combine(m_TempRoot, movedPath + ".meta"));
+            AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + movedPath + "\",\"guid\":\"" + TextGuid + "\",\"kind\":\"text\",\"importer\":\"TextScriptImporter\",\"labels\":[\"Alpha\",\"beta\"]}]}");
+            var movedHash = AssetDatabase.GetAssetDependencyHash(movedPath);
+            Assert.True(movedHash.isValid);
+            Assert.NotEqual(textHashEdited, movedHash);
+            // Move back and restore original content via ReimportChanged
+            File.Move(Path.Combine(m_TempRoot, movedPath), diskText);
+            File.Move(Path.Combine(m_TempRoot, movedPath + ".meta"), Path.Combine(m_TempRoot, TextPath + ".meta"));
             File.WriteAllText(diskText, "hello world");
-            AssetDatabase.InvalidateDependencyHash(TextGuid, TextPath);
+            AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + TextPath + "\",\"guid\":\"" + TextGuid + "\",\"kind\":\"text\",\"importer\":\"TextScriptImporter\",\"labels\":[\"Alpha\",\"beta\"]}]}");
             Assert.Equal(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
 
-            // Meta edit changes hash after invalidation
+            // StartAssetEditing defers ImportAsset invalidation until StopAssetEditing
+            ProjectImports.Wrote(diskText);
+            File.WriteAllText(diskText, "hello batched");
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                AssetDatabase.ImportAsset(TextPath);
+                Assert.Equal(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
+            }
+            finally
+            {
+                AssetDatabase.StopAssetEditing();
+            }
+            Assert.NotEqual(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
+            File.WriteAllText(diskText, "hello world");
+            AssetDatabase.ReimportChanged(new[] { TextPath });
+            Assert.Equal(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
+
+            // Meta edit changes hash after ReimportChanged
             string diskMeta = Path.Combine(m_TempRoot, TextPath + ".meta");
             File.WriteAllText(diskMeta, "fileFormatVersion: 2\nguid: " + TextGuid + "\nTextScriptImporter:\n  userData: changed\n");
-            AssetDatabase.InvalidateDependencyHash(TextGuid, TextPath);
+            AssetDatabase.ReimportChanged(new[] { TextPath });
             Assert.NotEqual(textHash1, AssetDatabase.GetAssetDependencyHash(TextPath));
 
             // ProjectSettings asset (by path and by GUID)
@@ -647,13 +726,18 @@ namespace UnityEngine.Tests
             Assert.True(tagPathHash.isValid);
             Assert.Equal(tagPathHash, tagGuidHash);
 
-            // Shader + .cginc #include dependency
+            // Shader + .cginc #include dependency invalidated via SaveAssetIfDirty(GUID) and ApplyRefresh(Removed)
             var shaderHash1 = AssetDatabase.GetAssetDependencyHash(ShaderPath);
             Assert.True(shaderHash1.isValid);
             File.WriteAllText(Path.Combine(m_TempRoot, IncPath), "fixed4 HelperColor() { return fixed4(0,1,0,1); }\n");
-            AssetDatabase.InvalidateDependencyHash(IncGuid, IncPath);
+            AssetDatabase.SaveAssetIfDirty(new GUID(IncGuid));
             var shaderHash2 = AssetDatabase.GetAssetDependencyHash(ShaderPath);
             Assert.NotEqual(shaderHash1, shaderHash2);
+
+            File.Delete(Path.Combine(m_TempRoot, IncPath));
+            AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + IncPath + "\",\"removed\":\"" + IncGuid + "\"}]}");
+            var shaderHash3 = AssetDatabase.GetAssetDependencyHash(ShaderPath);
+            Assert.NotEqual(shaderHash2, shaderHash3);
 
             // Target platform affects TextureImporter hash, not TextScriptImporter hash
             BuildTarget prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
@@ -735,12 +819,21 @@ namespace UnityEngine.Tests
                 Calls.Add($"AssetEditor.OnPreviewGUI({r.x},{r.y},{r.width},{r.height}|{target?.name})");
         }
 
+        sealed class ExtraDataDummy : ScriptableObject
+        {
+            public int Index;
+        }
+
         sealed class RecordingImporterEditor : AssetImporterEditor
         {
             public bool UseAsset = true;
             public int UseAssetReads;
             public readonly List<string> Calls = new List<string>();
             protected override bool useAssetDrawPreview { get { UseAssetReads++; return UseAsset; } }
+            protected override Type extraDataType => typeof(ExtraDataDummy);
+            protected override void InitializeExtraDataInstance(Object extraData, int targetIndex) =>
+                ((ExtraDataDummy)extraData).Index = targetIndex;
+            public Object CurrentExtraDataTarget => extraDataTarget;
             public override void OnPreviewGUI(Rect r, GUIStyle background) =>
                 Calls.Add($"ImporterEditor.OnPreviewGUI({r.x},{r.y},{r.width},{r.height}|{target?.name}|{assetTarget?.name})");
         }
@@ -802,16 +895,19 @@ namespace UnityEngine.Tests
                 Assert.Empty(assetEd.Calls);
                 Assert.Equal(new[] { "ImporterEditor.OnPreviewGUI(10,20,100,80|Imp1|A1)" }, impEd.Calls);
 
-                // Multi-target asset editor: UseAsset=true and UseAsset=false both advance targets and sync referenceTargetIndex
+                // Multi-target asset editor: UseAsset=true and UseAsset=false both advance targets and sync referenceTargetIndex + extraDataTarget
                 multiImpEd.InternalSetAssetImporterTargetEditor(multiAssetEd);
                 Assert.Equal(0, multiImpEd.referenceTargetIndex);
                 Assert.Equal(0, multiAssetEd.referenceTargetIndex);
+                Assert.Equal(0, ((ExtraDataDummy)multiImpEd.CurrentExtraDataTarget).Index);
                 multiImpEd.referenceTargetIndex = 1;
                 Assert.Equal(1, multiImpEd.referenceTargetIndex);
                 Assert.Equal(1, multiAssetEd.referenceTargetIndex);
+                Assert.Equal(1, ((ExtraDataDummy)multiImpEd.CurrentExtraDataTarget).Index);
                 Assert.True(multiImpEd.MoveNextTarget());
                 Assert.Equal(0, multiImpEd.referenceTargetIndex);
                 Assert.Equal(0, multiAssetEd.referenceTargetIndex);
+                Assert.Equal(0, ((ExtraDataDummy)multiImpEd.CurrentExtraDataTarget).Index);
                 multiImpEd.ResetTarget();
 
                 using (var fixture = new IMGUIContainerTests.Fixture())

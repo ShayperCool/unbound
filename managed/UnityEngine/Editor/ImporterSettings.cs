@@ -102,6 +102,20 @@ namespace Unbound.Runtime
             Append(node, last, YNode.MakeScalar(scalar));
         }
 
+        /// <summary>Sets a literal map key directly on <paramref name="map"/> without splitting on
+        /// <c>'.'</c> or interpreting <c>'['</c> filters.</summary>
+        internal static void SetDirect(YNode map, string key, string scalar)
+        {
+            if (map == null || map.Kind != YKind.Map || key == null) return;
+            for (int i = 0; i < map.Keys.Length; i++)
+                if (map.Keys[i] == key)
+                {
+                    map.Values[i] = YNode.MakeScalar(scalar);
+                    return;
+                }
+            Append(map, key, YNode.MakeScalar(scalar));
+        }
+
         /// <summary>Removes the key at <paramref name="path"/> (of map keys), and each map on the way
         /// that this leaves empty.</summary>
         internal static void Remove(YNode root, string path)

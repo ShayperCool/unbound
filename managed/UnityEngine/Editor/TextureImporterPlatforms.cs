@@ -508,7 +508,7 @@ namespace UnityEditor
                     foreach (var (entryName, entryId) in newTableEntries)
                     {
                         if (nameTable.Get(entryName) == null)
-                            MetaSettings.Set(nameTable, entryName, entryId);
+                            MetaSettings.SetDirect(nameTable, entryName, entryId);
                     }
                 }
                 Changed();
