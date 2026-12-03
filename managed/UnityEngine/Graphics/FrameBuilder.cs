@@ -556,6 +556,7 @@ namespace Unbound.Runtime
             Screen.BeginRendering();
             if (screen) GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
+            GfxStream.SyncDefaultRenderingLayer();
             EmitLightingGlobals();
             EmitFrameGlobals();
             ReflectionProbe.UpdateRealtime();
@@ -607,6 +608,7 @@ namespace Unbound.Runtime
         /// vectors keep the renderers' matrices at the frame's end (<see cref="s_PlayerLoopPipeline"/>).</summary>
         internal static bool RenderPipelineCameras(List<Camera> cameras)
         {
+            GfxStream.SyncDefaultRenderingLayer();
             int offscreen = 0;
             foreach (var c in cameras) if (c.RendersOffscreen) offscreen++;
             s_PlayerLoopPipeline = true;
@@ -1763,6 +1765,7 @@ namespace Unbound.Runtime
             {
                 // From the camera's first callback to its last.
                 BeginCameraRendering();
+                GfxStream.SyncDefaultRenderingLayer();
                 // The camera's own message first, then the static event (measured:
                 // tests/projects/cullinggroup; also before and after rendering).
                 if (messages)
@@ -3032,7 +3035,11 @@ namespace UnityEngine
         public static RenderPipelineAsset renderPipeline
         {
             get => s_Level < names.Length ? GetRenderPipelineAssetAt(s_Level) : null;
-            set => s_Pipelines[s_Level] = value;
+            set
+            {
+                s_Pipelines[s_Level] = value;
+                Unbound.Runtime.GfxStream.SyncDefaultRenderingLayer();
+            }
         }
 
         public static RenderPipelineAsset GetRenderPipelineAssetAt(int index)

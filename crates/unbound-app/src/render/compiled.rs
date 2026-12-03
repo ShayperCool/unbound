@@ -568,6 +568,8 @@ pub struct CompiledPrograms {
 pub struct DrawValues<'a, 'buffers> {
     pub model: [f32; 16],
     pub gizmo_draw: bool,
+    /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
+    pub default_rendering_layer: u32,
     pub color: [f32; 4],
     /// `unity_SpriteColor`: a renderer's own color (white for other draws).
     pub sprite_color: [f32; 4],
@@ -1813,7 +1815,7 @@ fn builtin_value(
         // lights listed, the main light applies (z), no baked occlusion, rendering layer 1.
         LightData => vec([0.0, 0.0, 1.0, 0.0]),
         ProbesOcclusion => vec([1.0, 1.0, 1.0, 1.0]),
-        RenderingLayer => vec([f32::from_bits(1), 0.0, 0.0, 0.0]),
+        RenderingLayer => vec([f32::from_bits(v.default_rendering_layer), 0.0, 0.0, 0.0]),
     }
 }
 
@@ -3269,6 +3271,7 @@ mod tests {
                 .collect();
             let values = DrawValues {
                 gizmo_draw: false,
+                default_rendering_layer: 1,
                 color: [1.0; 4],
                 sprite_color: [1.0; 4],
                 globals_index: &globals_index,
@@ -3498,6 +3501,7 @@ mod tests {
         let globals_index = Default::default();
         let values = DrawValues {
             gizmo_draw: false,
+            default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
             globals_index: &globals_index,
@@ -3830,6 +3834,7 @@ mod tests {
         let none_cb = |_: &str| None;
         let base = DrawValues {
             gizmo_draw: false,
+            default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
             model: model1,
@@ -4206,6 +4211,7 @@ mod tests {
         };
         let base = DrawValues {
             gizmo_draw: false,
+            default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
             model: ident,
@@ -4494,6 +4500,7 @@ mod tests {
 
         let base = DrawValues {
             gizmo_draw: false,
+            default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
             model: model1,
@@ -4903,6 +4910,7 @@ mod tests {
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
             gizmo_draw: false,
+            default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
             view: [
@@ -4973,6 +4981,90 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0)
         );
+    }
+
+    #[test]
+    fn default_rendering_layer_follows_pipeline_state_and_material_override_wins() {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mat = Material {
+            shader: String::new(),
+            render_queue: 2000,
+            keywords: Vec::new(),
+            properties: Vec::new(),
+            index: Default::default(),
+        };
+        let lab = ShaderLab::default();
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let size = |_: &str| None;
+        let cb = |_: &str| None;
+        let base = DrawValues {
+            model: identity,
+            gizmo_draw: false,
+            default_rendering_layer: 0,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            view: identity,
+            proj: identity,
+            gpu_proj: identity,
+            flipped: false,
+            reversed_z: false,
+            camera_view: identity,
+            camera_proj: identity,
+            screen: [64.0, 64.0],
+            time: 0.0,
+            linear: false,
+            material: &mat,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            main_alpha_only: false,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let src = Source::of("unity_RenderingLayer");
+        let Some(Value::Vector(v0)) = value("unity_RenderingLayer", src, &base, &[]) else {
+            panic!("expected vector for unity_RenderingLayer");
+        };
+        assert_eq!(v0[0].to_bits(), 0);
+
+        let srp = DrawValues {
+            default_rendering_layer: 1,
+            ..base
+        };
+        let Some(Value::Vector(v1)) = value("unity_RenderingLayer", src, &srp, &[]) else {
+            panic!("expected vector for unity_RenderingLayer");
+        };
+        assert_eq!(v1[0].to_bits(), 1);
+
+        let mat_override = Material {
+            shader: String::new(),
+            render_queue: 2000,
+            keywords: Vec::new(),
+            properties: vec![(
+                "unity_RenderingLayer".into(),
+                PropertyValue::Vector([f32::from_bits(7), 0.0, 0.0, 0.0]),
+            )],
+            index: Default::default(),
+        };
+        let with_mat = DrawValues {
+            material: &mat_override,
+            ..base
+        };
+        let Some(Value::Vector(vm)) = value("unity_RenderingLayer", src, &with_mat, &[]) else {
+            panic!("expected vector for unity_RenderingLayer");
+        };
+        assert_eq!(vm[0].to_bits(), 7);
     }
 
     const BOUND: [u8; 16] = {

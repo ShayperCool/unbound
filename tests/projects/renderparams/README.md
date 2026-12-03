@@ -9,7 +9,7 @@ byte-identical Linux GPU batch Editor captures in `Reference/unity-6000.0.71f1/`
 * `defaults.*`: `new RenderParams(mat)` default `renderingLayerMask` (`1`), `rendererPriority` (`0`),
   and `motionVectorMode` (`0` = `Camera`).
 * `builtin.rlm.*`: Built-in RP `asuint(unity_RenderingLayer.x)` readback (`0`) for `RenderMesh`,
-  a scene `MeshRenderer`, and `CommandBuffer.DrawRenderer` with non-default `renderingLayerMask`.
+  a scene `MeshRenderer`, `CommandBuffer.DrawRenderer`, and `CommandBuffer.DrawMesh` with non-default `renderingLayerMask`.
 * `builtin.prio.*`: Built-in RP ignores `RenderParams.rendererPriority` (swapping priorities does
   not flip the winner).
 * `builtin.mv.*`, `builtin.mvCamMove.*`: Built-in RP `_CameraMotionVectorsTexture` velocity under

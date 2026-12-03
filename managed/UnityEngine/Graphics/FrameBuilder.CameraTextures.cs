@@ -197,7 +197,7 @@ namespace Unbound.Runtime
                 if (!ObjectMotion(item, out var previous, out bool moving, out bool force) || !moving) continue;
                 var info = ShaderPassInfo.Of(item.Material.shader);
                 int own = -1;
-                if (info != null && (Compat.RenderingMeasured || !item.Material.PassDisabled("MotionVectors")))
+                if (info != null && ((item.Renderer == null && Compat.RenderingMeasured) || !item.Material.PassDisabled("MotionVectors")))
                     for (int p = 0; p < info.Passes.Count; p++)
                         if (info.LightMode(p) == "MotionVectors") { own = p; break; }
                 // Set right before the draw: no other draw may take them.

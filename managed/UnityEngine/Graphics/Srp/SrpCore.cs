@@ -630,6 +630,7 @@ namespace UnityEngine.Rendering
             {
                 s_DefaultLoaded = true;
                 s_DefaultRenderPipeline = value;
+                GfxStream.SyncDefaultRenderingLayer();
             }
         }
 

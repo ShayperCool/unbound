@@ -1296,6 +1296,8 @@ pub struct UnityRenderer {
     screen_touched: bool,
     frame_number: u64,
     color_space: i32,
+    /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
+    default_rendering_layer: u32,
     /// QualitySettings.anisotropicFiltering: mode (0 off, 1 per texture, 2 forced), forced
     /// minimum, maximum level.
     anisotropy: [i32; 3],
@@ -1438,6 +1440,7 @@ impl UnityRenderer {
             screen_touched: false,
             frame_number: 0,
             color_space: 0,
+            default_rendering_layer: 1,
             anisotropy: [1, 9, 16],
             globals: Arc::new(Vec::new()),
             globals_index: Default::default(),
@@ -4704,6 +4707,7 @@ impl UnityRenderer {
                     }
                     Command::StateOverride(o) => self.state.state_override = o,
                     Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
+                    Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
                     Command::MipmapLimit(limit) => {
                         let limit = limit.max(0) as u32;
                         if limit != self.mipmap_limit {
@@ -6114,6 +6118,7 @@ impl UnityRenderer {
             let (camera_view, camera_proj) = self.state.camera.unwrap_or((view, projection));
             let values = compiled::DrawValues {
                 gizmo_draw: self.state.gizmo_draw,
+                default_rendering_layer: self.default_rendering_layer,
                 color: draw.color,
                 sprite_color: match draw.tint {
                     commands::DrawTint::None => [1.0; 4],
