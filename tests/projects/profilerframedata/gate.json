@@ -1,0 +1,12 @@
+{
+  "commands": [
+    "python3 tests/projects/profilerframedata/run.py gate"
+  ],
+  "summary": "profilerframedata: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/FrameDataViews.cs",
+    "managed/UnityEngine/Editor/ProfilerModuleTypes.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/profilerframedata/"
+  ]
+}

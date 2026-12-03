@@ -384,16 +384,18 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, 0, "", "Main Thread", 1));
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, "Sample"));
 
-            // Finding 6 (R1) + Finding 3 (R2): validation order (sampleName/sampleMarkerId, then threadName, then ProfilerDriver frame-data check)
+            // Validation order: sampleName/sampleMarkerId, then threadName, then no-frame-data Exception (even for trailing '/')
             var internalCtrl = new InternalSelectionController();
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(-1, "", "Main Thread", ""));
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(-1, "", "", "Sample"));
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(0, "", "Main Thread", FrameDataView.invalidMarkerId));
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(""));
-            int driverHitsBefore = StubHits("UnityEditorInternal.ProfilerDriver.firstFrameIndex");
-            Assert.False(internalCtrl.SetSelection("Root/Child/Leaf"));
-            Assert.False(internalCtrl.SetSelection("Root/Leaf", frameIndex: -2));
-            Assert.True(StubHits("UnityEditorInternal.ProfilerDriver.firstFrameIndex") >= driverHitsBefore + 2);
+            var ex1 = Assert.Throws<Exception>(() => internalCtrl.SetSelection("Root/Child/Leaf"));
+            Assert.Contains("No frame data", ex1.Message);
+            var ex2 = Assert.Throws<Exception>(() => internalCtrl.SetSelection("Root/Leaf", frameIndex: -2));
+            Assert.Contains("No frame data", ex2.Message);
+            var ex3 = Assert.Throws<Exception>(() => internalCtrl.SetSelection("Root/", frameIndex: 0));
+            Assert.Contains("No frame data", ex3.Message);
 
             var buf = new byte[16];
             int o1 = MemoryProfiler.WriteIntToByteArray(buf, 0, 305419896);
