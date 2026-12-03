@@ -1194,3 +1194,10 @@ captures (`q820-emb-a` and `q820-emb-b`). All 11 new rows match Unbound
 directly with zero new queued differences; none of the three types allocates a
 `UnityEngine.Object`, so all existing reference rows and queued `instanceID`
 values remain unchanged.
+
+The `WebCamTexture` defaults and no-camera readback slice (`slot/q813-webcam-defaults`)
+retires all three remaining `UnityEngine.WebCamTexture` entries from `debt.json`
+(`graphicsFormat` `enum:88`, `isReadable` `true`, and `deviceName`
+`string:no camera available.`), measured against Unity 6000.0.71f1 in
+`tests/projects/webcamdefaults` (`r2-a` and `r2-b`, 45/45 exact values) with no
+inventory or reference row changes.
