@@ -47,38 +47,51 @@ namespace UnityEngine.Tests
                 Assert.Throws<NullReferenceException>(() => TextCorePropertyDrawerUtilities.GetGlyphProxyFromSerializedProperty(null));
 
                 // High-bit uint index (> int.MaxValue) round-trips without sign truncation.
-                fa2.glyphTable.Add(new Glyph(0x80000001u, new GlyphMetrics(1f, 2f, 0f, 1f, 2f), new GlyphRect(0, 0, 1, 2), 1f, 0));
+                fa2.glyphTable.Add(new Glyph(2147483649u, new GlyphMetrics(1f, 2f, 0f, 1f, 2f), new GlyphRect(0, 0, 1, 2), 1f, 0));
                 so2.Update();
                 var highElem = so2.FindProperty("m_GlyphTable").GetArrayElementAtIndex(1);
-                Assert.Equal(0x80000001u, TextCorePropertyDrawerUtilities.GetGlyphProxyFromSerializedProperty(highElem).index);
+                Assert.Equal(2147483649u, TextCorePropertyDrawerUtilities.GetGlyphProxyFromSerializedProperty(highElem).index);
                 fa2.glyphTable.RemoveAt(1);
                 so2.Update();
 
-                // Refreshing an uncached SerializedObject is a no-op; subsequent Get reads updated table.
+                // Refreshing an uncached SerializedObject is a no-op and preserves s_RefreshGlyphProxyLookup.
+                TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup = true;
                 TextCorePropertyDrawerUtilities.RefreshGlyphProxyLookup(so2);
+                Assert.True(TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup);
                 fa2.glyphTable.Add(new Glyph(100, new GlyphMetrics(1f, 2f, 0f, 1f, 2f), new GlyphRect(0, 0, 1, 2), 1f, 0));
                 so2.Update();
                 var d2 = TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary(so2);
                 Assert.Equal(2, d2.Count);
 
-                // Refreshing a cached SerializedObject updates the dictionary in-place.
+                // Refreshing a cached SerializedObject updates in-place and clears s_RefreshGlyphProxyLookup.
                 fa.glyphTable.Add(new Glyph(66, new GlyphMetrics(5f, 6f, 0f, 5f, 7f), new GlyphRect(1, 2, 5, 6), 1f, 1));
                 so1a.Update();
                 Assert.Single(TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary(so1a));
+                TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup = true;
                 TextCorePropertyDrawerUtilities.RefreshGlyphProxyLookup(so1a);
+                Assert.False(TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup);
                 var d1Refreshed = TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary(so1a);
                 Assert.Same(d1, d1Refreshed);
                 Assert.Equal(2, d1Refreshed.Count);
                 Assert.Equal(1, d1Refreshed[66].atlasIndex);
+
+                // Refreshing a cached SerializedObject whose repopulation throws preserves s_RefreshGlyphProxyLookup.
+                fa.glyphTable.Add(new Glyph(66, new GlyphMetrics(1f, 1f, 0f, 1f, 1f), new GlyphRect(0, 0, 1, 1), 1f, 0));
+                so1a.Update();
+                TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup = true;
+                Assert.Throws<ArgumentException>(() => TextCorePropertyDrawerUtilities.RefreshGlyphProxyLookup(so1a));
+                Assert.True(TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup);
+                fa.glyphTable.RemoveAt(fa.glyphTable.Count - 1);
+                so1a.Update();
 
                 // Clear drops cached entries so next Get returns a fresh dictionary.
                 TextCorePropertyDrawerUtilities.ClearGlyphProxyLookups();
                 var d1AfterClear = TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary(so1a);
                 Assert.NotSame(d1, d1AfterClear);
 
-                // Domain-reload cleanup resets both the lookup cache and s_RefreshGlyphProxyLookup.
+                // EditStartupDomainReload.ClearDomainState clears lookup cache and resets s_RefreshGlyphProxyLookup.
                 TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup = true;
-                TextCorePropertyDrawerUtilities.ClearDomainState();
+                EditStartupDomainReload.ClearDomainState(null);
                 Assert.False(TextCorePropertyDrawerUtilities.s_RefreshGlyphProxyLookup);
                 Assert.NotSame(d1AfterClear, TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary(so1a));
 
@@ -129,12 +142,48 @@ namespace UnityEngine.Tests
                 Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var bmpMat));
                 Assert.Equal("Hidden/Internal-GUITextureClipText", bmpMat.shader.name);
                 Assert.Same(tex0, bmpMat.mainTexture);
+                bmpMat.color = Color.red;
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex1, out var bmpMat2));
+                Assert.Same(bmpMat, bmpMat2);
+                Assert.Equal(Color.white, bmpMat2.color);
 
                 so.FindProperty("m_AtlasRenderMode").intValue = (int)GlyphRenderMode.COLOR;
                 so.ApplyModifiedPropertiesWithoutUndo();
                 Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex1, out var colMat));
                 Assert.Equal("Hidden/Internal-GUITextureClip", colMat.shader.name);
                 Assert.Same(tex1, colMat.mainTexture);
+                colMat.color = Color.red;
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var colMat2));
+                Assert.Same(colMat, colMat2);
+                Assert.Equal(Color.white, colMat2.color);
+
+                // Non-enum raw bitmasks: color bit without bitmap bit routes to SDF; color+bitmap bits route to Bitmap.
+                so.FindProperty("m_AtlasRenderMode").intValue = 65536;
+                so.FindProperty("m_AtlasPadding").intValue = 4;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var rawColorOnlyMat));
+                Assert.Equal("Hidden/TextCore/Distance Field SSD", rawColorOnlyMat.shader.name);
+                Assert.Equal(5f, rawColorOnlyMat.GetFloat(TextShaderUtilities.ID_GradientScale));
+
+                so.FindProperty("m_AtlasRenderMode").intValue = 65552;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var rawColorBitmapMat));
+                Assert.Equal("Hidden/Internal-GUITextureClipText", rawColorBitmapMat.shader.name);
+
+                // EditStartupDomainReload.ClearDomainState clears cached preview materials so fresh instances are created.
+                EditStartupDomainReload.ClearDomainState(null);
+                so.FindProperty("m_AtlasRenderMode").intValue = (int)GlyphRenderMode.COLOR;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var colMatAfterReload));
+                Assert.NotSame(colMat, colMatAfterReload);
+                so.FindProperty("m_AtlasRenderMode").intValue = (int)GlyphRenderMode.SMOOTH;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var bmpMatAfterReload));
+                Assert.NotSame(bmpMat, bmpMatAfterReload);
+                so.FindProperty("m_AtlasRenderMode").intValue = (int)GlyphRenderMode.SDFAA;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Assert.True(TextCorePropertyDrawerUtilities.TryGetMaterial(so, tex0, out var sdfMatAfterReload));
+                Assert.NotSame(sdfMat1, sdfMatAfterReload);
             }
             finally
             {

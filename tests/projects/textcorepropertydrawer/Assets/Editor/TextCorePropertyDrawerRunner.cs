@@ -218,18 +218,24 @@ public static class TextCorePropertyDrawerRunner
         Emit("dict.refreshViaFlag",
             $"{ReferenceEquals(d1, dRefreshedViaFlag)}|{((IDictionary)dRefreshedViaFlag).Count}|flagAfter={flagAfterGet}");
 
-        // RefreshGlyphProxyLookup(so) directly after another mutation
+        // RefreshGlyphProxyLookup(so) directly with s_RefreshGlyphProxyLookup = true:
+        // verifies both cached refresh (clears flag) and uncached refresh (preserves flag).
         fa.glyphTable.Add(new Glyph(74, new GlyphMetrics(2f, 3f, 0f, 2f, 3f), new GlyphRect(10, 10, 2, 3), 1f, 0));
         fa2.glyphTable.Add(new Glyph(100, new GlyphMetrics(4f, 5f, 0f, 4f, 5f), new GlyphRect(11, 11, 4, 5), 1f, 0));
         so.Update();
         so2.Update();
-        fRefresh.SetValue(null, false);
+        var faUncachedFlag = ScriptableObject.CreateInstance<FontAsset>();
+        var soUncachedFlag = new SerializedObject(faUncachedFlag);
+        fRefresh.SetValue(null, true);
+        mRefresh.Invoke(null, new object[] { soUncachedFlag });
+        bool flagAfterUncachedRefresh = (bool)fRefresh.GetValue(null);
         mRefresh.Invoke(null, new object[] { so });
         bool flagAfterRefreshCall = (bool)fRefresh.GetValue(null);
         object dAfterRefresh = mGetDict.Invoke(null, new object[] { so });
         object d2AfterRefreshSo1 = mGetDict.Invoke(null, new object[] { so2 });
         Emit("dict.refreshExplicit",
-            $"{ReferenceEquals(dRefreshedViaFlag, dAfterRefresh)}|soCount={((IDictionary)dAfterRefresh).Count}|so2Count={((IDictionary)d2AfterRefreshSo1).Count}|flagAfter={flagAfterRefreshCall}");
+            $"{ReferenceEquals(dRefreshedViaFlag, dAfterRefresh)}|soCount={((IDictionary)dAfterRefresh).Count}|so2Count={((IDictionary)d2AfterRefreshSo1).Count}|flagAfter={flagAfterRefreshCall}|flagAfterUncached={flagAfterUncachedRefresh}");
+        Object.DestroyImmediate(faUncachedFlag);
 
         // ClearGlyphProxyLookups() clears both so and so2
         fRefresh.SetValue(null, true);
@@ -447,6 +453,51 @@ public static class TextCorePropertyDrawerRunner
             return $"{ok}|sh={sh}|gs={gs}";
         }));
         Object.DestroyImmediate(dMat);
+
+        // High-bit uint m_Index control (> int.MaxValue)
+        var faHigh = ScriptableObject.CreateInstance<FontAsset>();
+        faHigh.glyphTable.Add(new Glyph(2147483649u, new GlyphMetrics(1f, 2f, 0f, 1f, 2f), new GlyphRect(1, 2, 3, 4), 1f, 0));
+        var soHigh = new SerializedObject(faHigh);
+        Emit("prop.proxy.highBitUint", TryEval(() => FmtProxy(proxyType, mGetProxy.Invoke(null, new object[] { soHigh.FindProperty("m_GlyphTable").GetArrayElementAtIndex(0) }))));
+        Object.DestroyImmediate(faHigh);
+
+        // TryGetMaterial color reset control on cached bitmap and color preview materials
+        foreach (var (label, mode) in new[] { ("bitmap", GlyphRenderMode.SMOOTH), ("color", GlyphRenderMode.COLOR) })
+        {
+            var cFa = ScriptableObject.CreateInstance<FontAsset>();
+            var cSo = new SerializedObject(cFa);
+            cSo.FindProperty("m_AtlasRenderMode").intValue = (int)mode;
+            cSo.ApplyModifiedPropertiesWithoutUndo();
+            object[] a1 = { cSo, tex0, null };
+            bool ok1 = (bool)mTryMat.Invoke(null, a1);
+            var m1 = a1[2] as Material;
+            m1.color = Color.red;
+            object[] a2 = { cSo, tex1, null };
+            bool ok2 = (bool)mTryMat.Invoke(null, a2);
+            var m2 = a2[2] as Material;
+            Emit($"mat.colorReset.{label}", $"{ok1}|{ok2}|same={ReferenceEquals(m1, m2)}|c={m2.color.r.ToString("R", CultureInfo.InvariantCulture)},{m2.color.g.ToString("R", CultureInfo.InvariantCulture)},{m2.color.b.ToString("R", CultureInfo.InvariantCulture)},{m2.color.a.ToString("R", CultureInfo.InvariantCulture)}");
+            if (m1 != null) Object.DestroyImmediate(m1);
+            if (m2 != null && !ReferenceEquals(m1, m2)) Object.DestroyImmediate(m2);
+            Object.DestroyImmediate(cFa);
+        }
+
+        // TryGetMaterial non-enum raw bitmask controls (65536 = color bit without bitmap bit; 65552 = color+bitmap bits)
+        foreach (var (label, rawMode) in new[] { ("colorBitOnly", 65536), ("colorAndBitmapBits", 65552) })
+        {
+            var rFa = ScriptableObject.CreateInstance<FontAsset>();
+            var rSo = new SerializedObject(rFa);
+            rSo.FindProperty("m_AtlasRenderMode").intValue = rawMode;
+            rSo.FindProperty("m_AtlasPadding").intValue = 4;
+            rSo.ApplyModifiedPropertiesWithoutUndo();
+            object[] a = { rSo, tex0, null };
+            bool ok = (bool)mTryMat.Invoke(null, a);
+            var rm = a[2] as Material;
+            string sh = rm != null && rm.shader != null ? rm.shader.name : "null";
+            string gs = rm != null && rm.HasProperty("_GradientScale") ? rm.GetFloat("_GradientScale").ToString("R", CultureInfo.InvariantCulture) : "none";
+            Emit($"mat.rawMode.{label}", $"{ok}|sh={sh}|gs={gs}");
+            if (rm != null) Object.DestroyImmediate(rm);
+            Object.DestroyImmediate(rFa);
+        }
 
         // Cleanup
         mClear.Invoke(null, null);
