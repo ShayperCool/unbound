@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/assetdbtexturerest/run.py gate"
+  ],
+  "summary": "assetdbtexturerest: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetImporterEditor.cs",
+    "managed/UnityEngine/Editor/EditorFilePanels.cs",
+    "managed/UnityEngine/Editor/EditorSpriteMetaData.cs",
+    "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Editor/ObjectPreview.cs",
+    "managed/UnityEngine/Editor/TextureImporterPlatforms.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
+  ]
+}
