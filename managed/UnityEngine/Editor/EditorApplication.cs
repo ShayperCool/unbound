@@ -494,7 +494,9 @@ namespace UnityEditor
         /// <summary>The Editor's executable: <c>Editor/Unity</c>, on macOS the <c>Unity.app</c> bundle.</summary>
         public static string applicationPath => OperatingSystem.IsMacOS()
             ? System.IO.Path.GetDirectoryName(UnityInstallInfo.DataPath.TrimEnd('/'))
-            : System.IO.Path.Combine(UnityInstallInfo.DataPath, "..", "Unity");
+            : string.IsNullOrEmpty(UnityInstallInfo.DataPath)
+                ? System.IO.Path.Combine("..", "Unity")
+                : System.IO.Path.Combine(System.IO.Path.GetDirectoryName(UnityInstallInfo.DataPath.TrimEnd('/', '\\')) ?? "", "Unity");
 
         internal static string kLastOpenedScene
         {
@@ -1177,6 +1179,7 @@ namespace UnityEditor
         static int s_DefaultScreenHeight = 768;
         static bool s_AllowUnsafeCode;
         static bool s_StripEngineCode;
+        static bool s_UseDeterministicCompilation = true;
 
         internal static void ResetFallbackSettings()
         {
@@ -1184,6 +1187,7 @@ namespace UnityEditor
             s_DefaultScreenHeight = 768;
             s_AllowUnsafeCode = false;
             s_StripEngineCode = false;
+            s_UseDeterministicCompilation = true;
             s_Preloaded = null;
             s_PreloadedRefs.Clear();
             s_SetDefines.Clear();
@@ -1289,6 +1293,39 @@ namespace UnityEditor
                     Stubs.Ignored("UnityEditor.PlayerSettings.stripEngineCode", "the project has no readable ProjectSettings.asset");
                 else
                     Store("stripEngineCode", value ? 1 : 0);
+            }
+        }
+        internal static bool UseDeterministicCompilation
+        {
+            [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+            get
+            {
+                if (!Compat.ScriptCompilationMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayerSettings.UseDeterministicCompilation");
+                    return default;
+                }
+                return Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") != null
+                    ? StoredInt("useDeterministicCompilation", 1) != 0 : s_UseDeterministicCompilation;
+            }
+            [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+            set
+            {
+                if (!Compat.ScriptCompilationMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayerSettings.UseDeterministicCompilation");
+                    return;
+                }
+                s_UseDeterministicCompilation = value;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.PlayerSettings.UseDeterministicCompilation", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
+                if (SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.UseDeterministicCompilation", "the project has no readable ProjectSettings.asset");
+                else
+                    Store("useDeterministicCompilation", value ? 1 : 0);
             }
         }
 

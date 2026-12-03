@@ -78,8 +78,17 @@ namespace UnityEditor.Scripting.ScriptCompilation
 
         public static EditorCompilation Instance => s_Instance ??= new EditorCompilation();
 
-        public static EditorScriptCompilationOptions GetAdditionalEditorScriptCompilationOptions() =>
-            EditorScriptCompilationOptions.BuildingIncludingTestAssemblies;
+        public static EditorScriptCompilationOptions GetAdditionalEditorScriptCompilationOptions()
+        {
+            if (!Compat.ScriptCompilationMeasured)
+                return EditorScriptCompilationOptions.BuildingIncludingTestAssemblies;
+            var options = EditorScriptCompilationOptions.BuildingEmpty;
+            if (PlayerSettings.allowUnsafeCode)
+                options |= EditorScriptCompilationOptions.BuildingPredefinedAssembliesAllowUnsafeCode;
+            if (PlayerSettings.UseDeterministicCompilation)
+                options |= EditorScriptCompilationOptions.BuildingUseDeterministicCompilation;
+            return options;
+        }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
         public static EditorScriptCompilationOptions GetAdditionalEditorScriptCompilationOptions(AssembliesType assembliesType)
@@ -89,9 +98,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions");
                 return default;
             }
-            var options = EditorScriptCompilationOptions.BuildingEmpty;
-            if (PlayerSettings.allowUnsafeCode)
-                options |= EditorScriptCompilationOptions.BuildingPredefinedAssembliesAllowUnsafeCode;
+            var options = GetAdditionalEditorScriptCompilationOptions();
             if (EditorUserBuildSettings.development && (assembliesType == AssembliesType.Player || assembliesType == AssembliesType.PlayerWithoutTestAssemblies))
                 options |= EditorScriptCompilationOptions.BuildingDevelopmentBuild;
 
@@ -280,6 +287,14 @@ namespace UnityEditor.Scripting.ScriptCompilation
                     TryAddAsmdef(d.Asmdef, d);
 
             var asmRefFiles = new List<string>();
+            var seenAsmRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddAsmRef(string assetPath)
+            {
+                string norm = AssetPath.ReplaceSeparators(assetPath);
+                if (seenAsmRefs.Add(norm))
+                    asmRefFiles.Add(norm);
+            }
+
             if (Native.IsReady)
             {
                 foreach (var path in AssetDatabase.GetAllAssetPaths())
@@ -287,9 +302,40 @@ namespace UnityEditor.Scripting.ScriptCompilation
                     if (path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
                         TryAddAsmdef(path, null);
                     else if (path.EndsWith(".asmref", StringComparison.OrdinalIgnoreCase))
-                        asmRefFiles.Add(AssetPath.ReplaceSeparators(path));
+                        AddAsmRef(path);
                 }
             }
+
+            // Also scan Assets/ and registered packages on disk so .asmdef/.asmref files without
+            // AssetDatabase entries (matching unbound-project's assembly discovery) are found.
+            void ScanRoot(string physicalDir, string assetPrefix)
+            {
+                if (string.IsNullOrEmpty(physicalDir) || !Directory.Exists(physicalDir)) return;
+                string rootNorm = Path.TrimEndingDirectorySeparator(Path.GetFullPath(physicalDir)).Replace('\\', '/');
+                try
+                {
+                    foreach (var file in Directory.EnumerateFiles(physicalDir, "*.asmdef", SearchOption.AllDirectories))
+                    {
+                        string rel = file.Replace('\\', '/');
+                        if (rel.StartsWith(rootNorm + "/", StringComparison.OrdinalIgnoreCase))
+                            TryAddAsmdef(assetPrefix + "/" + rel.Substring(rootNorm.Length + 1), null);
+                    }
+                    foreach (var file in Directory.EnumerateFiles(physicalDir, "*.asmref", SearchOption.AllDirectories))
+                    {
+                        string rel = file.Replace('\\', '/');
+                        if (rel.StartsWith(rootNorm + "/", StringComparison.OrdinalIgnoreCase))
+                            AddAsmRef(assetPrefix + "/" + rel.Substring(rootNorm.Length + 1));
+                    }
+                }
+                catch { }
+            }
+
+            string projectRoot = UnityEngine.ProjectInfo.ProjectPath;
+            if (!string.IsNullOrEmpty(projectRoot))
+                ScanRoot(Path.Combine(projectRoot, "Assets"), "Assets");
+            foreach (var pkg in PackageManager.PackageInfo.GetAllRegisteredPackages())
+                if (!string.IsNullOrEmpty(pkg.name) && !string.IsNullOrEmpty(pkg.resolvedPath))
+                    ScanRoot(pkg.resolvedPath, "Packages/" + pkg.name);
 
             var byName = new Dictionary<string, CustomScriptAssembly>(StringComparer.Ordinal);
             var byGuid = new Dictionary<string, CustomScriptAssembly>(StringComparer.OrdinalIgnoreCase);
@@ -300,6 +346,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
             }
 
             var asmRefPrefixes = new List<(string Prefix, CustomScriptAssembly Assembly)>();
+            var additionalByTarget = new Dictionary<CustomScriptAssembly, List<string>>();
             foreach (var refPath in asmRefFiles)
             {
                 string full = FileUtil.PathToAbsolutePath(refPath);
@@ -320,9 +367,21 @@ namespace UnityEditor.Scripting.ScriptCompilation
                     {
                         string prefix = refPath.Substring(0, refPath.Length - AssetPath.GetFileName(refPath).Length);
                         asmRefPrefixes.Add((prefix, target));
+                        if (!additionalByTarget.TryGetValue(target, out var prefList))
+                        {
+                            prefList = new List<string>();
+                            additionalByTarget[target] = prefList;
+                        }
+                        if (!prefList.Contains(prefix, StringComparer.OrdinalIgnoreCase))
+                            prefList.Add(prefix);
                     }
                 }
                 catch { }
+            }
+            foreach (var kv in additionalByTarget)
+            {
+                kv.Value.Sort(StringComparer.Ordinal);
+                kv.Key.AdditionalPrefixes = kv.Value.ToArray();
             }
 
             m_PredefGlobal = new CustomScriptAssembly
@@ -412,11 +471,11 @@ namespace UnityEditor.Scripting.ScriptCompilation
 
         CustomScriptAssembly MatchScriptPath(string scriptPath)
         {
-            if (string.IsNullOrEmpty(scriptPath)) return null;
-            EnsureCustomAssemblies();
             string fullPath = AssetPath.IsPathRooted(scriptPath)
                 ? AssetPath.GetFullPath(scriptPath)
                 : AssetPath.ReplaceSeparators(scriptPath);
+            if (fullPath.Length == 0) return null;
+            EnsureCustomAssemblies();
 
             CustomScriptAssembly best = null;
             int bestLen = -1;
@@ -518,7 +577,9 @@ namespace UnityEditor.Scripting.ScriptCompilation
             }
             if (TryFindCustomScriptAssemblyFromAssemblyName(assemblyName, out var csa))
                 return csa;
-            throw new InvalidOperationException($"Cannot find CustomScriptAssembly with name '{assemblyName}'");
+            string cleanName = AssetPath.GetAssemblyNameWithoutExtension(assemblyName);
+            string names = m_CustomAssemblies == null ? "" : string.Join(", ", m_CustomAssemblies.Select(a => a.Name));
+            throw new InvalidOperationException($"Cannot find CustomScriptAssembly with name '{cleanName}'. Assembly names: {names}");
         }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
@@ -569,15 +630,32 @@ namespace UnityEditor.Scripting.ScriptCompilation
             var handlers = assemblyCompilationFinished;
             if (handlers == null) return;
             var description = GameDomain.Descriptions.FirstOrDefault(a => a.Name == name && a.PluginGuid == null);
-            var assembly = description != null ? ToScriptAssembly(description, Array.Empty<ScriptAssembly>(), m_OutputDirectory) : new ScriptAssembly
+            ScriptAssembly assembly;
+            if (description != null)
             {
-                Filename = name + ".dll",
-                OutputDirectory = m_OutputDirectory,
-                ScriptAssemblyReferences = Array.Empty<ScriptAssembly>(),
-                References = Array.Empty<string>(),
-                Defines = Array.Empty<string>(),
-                Files = Array.Empty<string>(),
-            };
+                if (Compat.ScriptCompilationMeasured)
+                {
+                    EnsureCustomAssemblies();
+                    var csa = m_CustomAssemblies.FirstOrDefault(c => c.Name == description.Name);
+                    assembly = ToScriptAssembly(description, csa, Array.Empty<ScriptAssembly>(), m_OutputDirectory);
+                }
+                else
+                {
+                    assembly = ToScriptAssemblyLegacy(description);
+                }
+            }
+            else
+            {
+                assembly = new ScriptAssembly
+                {
+                    Filename = name + ".dll",
+                    OutputDirectory = Compat.ScriptCompilationMeasured ? m_OutputDirectory : DefaultOutputDirectory,
+                    ScriptAssemblyReferences = Array.Empty<ScriptAssembly>(),
+                    References = Array.Empty<string>(),
+                    Defines = Array.Empty<string>(),
+                    Files = Array.Empty<string>(),
+                };
+            }
             if (defines != null) assembly.Defines = defines;
             assembly.HasCompileErrors = compilationFailed;
             foreach (Action<ScriptAssembly, UnityEditor.Compilation.CompilerMessage[]> handler in handlers.GetInvocationList())
@@ -597,12 +675,35 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 : (devBuild ? CodeOptimization.Debug : CodeOptimization.Release);
             string outDir = string.IsNullOrEmpty(m_OutputDirectory) ? DefaultOutputDirectory : m_OutputDirectory;
 
+            EnsureCustomAssemblies();
+            var csaByName = new Dictionary<string, CustomScriptAssembly>(StringComparer.Ordinal);
+            foreach (var csa in m_CustomAssemblies)
+                if (!string.IsNullOrEmpty(csa.Name) && !csaByName.ContainsKey(csa.Name))
+                    csaByName[csa.Name] = csa;
+
             var descriptions = GameDomain.Descriptions.Where(a => a.PluginGuid == null).ToList();
             if (!buildingForEditor)
             {
                 descriptions = descriptions.Where(d => !d.Editor).ToList();
                 if (!includeTests)
                     descriptions = descriptions.Where(d => !IsTestGameAssembly(d)).ToList();
+            }
+
+            if (extraScriptingDefines != null && extraScriptingDefines.Length > 0)
+            {
+                descriptions = descriptions.Where(d =>
+                {
+                    if (d.Asmdef.Length == 0 || !csaByName.TryGetValue(d.Name, out var csa))
+                        return true;
+                    var constraints = csa.DefineConstraints;
+                    if (constraints == null || constraints.Length == 0)
+                        return true;
+                    var combined = CompilationPipeline.WithDelegateDefines(d.Defines)
+                        .Concat(extraScriptingDefines)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    return DefineConstraintsHelper.IsDefineConstraintsCompatible(combined, constraints);
+                }).ToList();
             }
 
             var pending = new Dictionary<string, GameAssembly>(StringComparer.Ordinal);
@@ -619,7 +720,8 @@ namespace UnityEditor.Scripting.ScriptCompilation
                         refs.Add(Build(target, visiting));
                 visiting.Remove(d.Name);
 
-                var sa = ToScriptAssembly(d, refs.ToArray(), outDir, optimization, extraScriptingDefines);
+                csaByName.TryGetValue(d.Name, out var csa);
+                var sa = ToScriptAssembly(d, csa, refs.ToArray(), outDir, optimization, extraScriptingDefines);
                 byName[d.Name] = sa;
                 return sa;
             }
@@ -636,10 +738,14 @@ namespace UnityEditor.Scripting.ScriptCompilation
         /// <summary>The script assemblies Unbound compiled for the Editor (all of them: Editor Play
         /// mode compiles editor and runtime assemblies).</summary>
         public ScriptAssembly[] GetAllEditorScriptAssemblies(EditorScriptCompilationOptions additionalOptions) =>
-            BuildScriptAssemblies(additionalOptions | EditorScriptCompilationOptions.BuildingForEditor, null);
+            Compat.ScriptCompilationMeasured
+                ? BuildScriptAssemblies(EditorScriptCompilationOptions.BuildingForEditor | EditorScriptCompilationOptions.BuildingIncludingTestAssemblies | additionalOptions, null)
+                : GameDomain.Descriptions.Where(a => a.PluginGuid == null).Select(ToScriptAssemblyLegacy).ToArray();
 
         public ScriptAssembly[] GetAllEditorScriptAssemblies(EditorScriptCompilationOptions additionalOptions, string[] defines) =>
-            BuildScriptAssemblies(additionalOptions | EditorScriptCompilationOptions.BuildingForEditor, defines);
+            Compat.ScriptCompilationMeasured
+                ? BuildScriptAssemblies(EditorScriptCompilationOptions.BuildingForEditor | EditorScriptCompilationOptions.BuildingIncludingTestAssemblies | additionalOptions, defines)
+                : GameDomain.Descriptions.Where(a => a.PluginGuid == null).Select(ToScriptAssemblyLegacy).ToArray();
 
         public PrecompiledAssembly[] GetAllPrecompiledAssemblies() =>
             GameDomain.Descriptions.Where(a => a.PluginGuid != null).Select(a => new PrecompiledAssembly
@@ -648,43 +754,74 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Flags = a.Editor ? AssemblyFlags.EditorOnly : AssemblyFlags.None,
             }).ToArray();
 
-        static ScriptAssembly ToScriptAssembly(
-            GameAssembly a,
-            ScriptAssembly[] scriptRefs,
-            string outputDirectory,
-            CodeOptimization optimization = CodeOptimization.Debug,
-            string[] extraScriptingDefines = null)
+        static ScriptAssembly ToScriptAssemblyLegacy(GameAssembly a)
         {
             var flags = AssemblyFlags.None;
             if (a.Editor) flags |= AssemblyFlags.EditorOnly;
             if (a.Asmdef.Length == 0) flags |= AssemblyFlags.UserAssembly;
             if (a.Name.EndsWith("-firstpass", StringComparison.Ordinal) || a.Name.EndsWith("-firstpass-Editor", StringComparison.Ordinal)) flags |= AssemblyFlags.FirstPass;
-
-            var defines = CompilationPipeline.WithDelegateDefines(a.Defines);
-            if (extraScriptingDefines != null && extraScriptingDefines.Length > 0)
-                defines = defines.Concat(extraScriptingDefines).Distinct(StringComparer.Ordinal).ToArray();
-
-            var compilerOptions = CompilationPipeline.OptionsOf(a, optimization);
-            var sa = new ScriptAssembly
+            return new ScriptAssembly
             {
                 Filename = a.Name + ".dll",
                 OriginPath = a.Asmdef.Length > 0 ? Path.GetDirectoryName(a.Asmdef)?.Replace('\\', '/') + "/" : "Assets/",
                 Flags = flags,
+                OutputDirectory = DefaultOutputDirectory,
+                References = a.CompiledReferences,
+                Defines = a.Defines,
+                Files = a.Sources,
+                RootNamespace = a.RootNamespace,
+                AsmDefPath = a.Asmdef,
+                ScriptAssemblyReferences = Array.Empty<ScriptAssembly>(),
+            };
+        }
+
+        static ScriptAssembly ToScriptAssembly(
+            GameAssembly a,
+            CustomScriptAssembly csa,
+            ScriptAssembly[] scriptRefs,
+            string outputDirectory,
+            CodeOptimization optimization = CodeOptimization.Debug,
+            string[] extraScriptingDefines = null)
+        {
+            AssemblyFlags flags;
+            if (a.Asmdef.Length > 0 && csa != null)
+            {
+                flags = csa.AssemblyFlags;
+            }
+            else
+            {
+                flags = AssemblyFlags.UserAssembly;
+                if (a.Editor) flags |= AssemblyFlags.EditorOnly;
+                if (a.Name.EndsWith("-firstpass", StringComparison.Ordinal) || a.Name.EndsWith("-firstpass-Editor", StringComparison.Ordinal))
+                    flags |= AssemblyFlags.FirstPass;
+            }
+
+            var definesList = new List<string>(CompilationPipeline.WithDelegateDefines(a.Defines));
+            if (extraScriptingDefines != null && extraScriptingDefines.Length > 0)
+            {
+                foreach (var d in extraScriptingDefines)
+                    if (!string.IsNullOrEmpty(d) && !definesList.Contains(d))
+                        definesList.Add(d);
+            }
+            if ((flags & AssemblyFlags.EditorOnly) == AssemblyFlags.EditorOnly && !definesList.Contains("UNITY_EDITOR_ONLY_COMPILATION"))
+                definesList.Add("UNITY_EDITOR_ONLY_COMPILATION");
+
+            var compilerOptions = CompilationPipeline.OptionsOf(a, optimization);
+            return new ScriptAssembly
+            {
+                Filename = a.Name + ".dll",
+                OriginPath = a.Asmdef.Length > 0 ? Path.GetDirectoryName(a.Asmdef)?.Replace('\\', '/') + "/" : null,
+                Flags = flags,
                 OutputDirectory = outputDirectory,
                 References = a.CompiledReferences,
-                Defines = defines,
+                Defines = definesList.ToArray(),
                 Files = a.Sources,
                 RootNamespace = a.RootNamespace ?? "",
-                AsmDefPath = a.Asmdef,
+                AsmDefPath = a.Asmdef.Length > 0 ? a.Asmdef : null,
                 ScriptAssemblyReferences = scriptRefs,
+                BuildTarget = EditorUserBuildSettings.activeBuildTarget,
+                CompilerOptions = compilerOptions,
             };
-            if (Compat.ScriptCompilationMeasured)
-            {
-                sa.BuildTarget = EditorUserBuildSettings.activeBuildTarget;
-                sa.CompilerOptions = compilerOptions;
-                sa.m_ResponseFiles = compilerOptions.ResponseFiles;
-            }
-            return sa;
         }
     }
 
@@ -694,7 +831,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         ScriptCompilerOptions m_CompilerOptions;
         string m_GeneratedResponseFile;
         bool m_SkipCodeGen;
-        internal string[] m_ResponseFiles;
 
         public ScriptAssembly()
         {
@@ -812,7 +948,9 @@ namespace UnityEditor.Scripting.ScriptCompilation
         public string AsmDefPath { get; set; }
         /// <summary>Whether the compilation that compiled it failed.</summary>
         public bool HasCompileErrors { get; set; }
-        public string FullPath => OutputDirectory + "/" + Filename;
+        public string FullPath => Compat.ScriptCompilationMeasured
+            ? AssetPath.Combine(OutputDirectory, Filename)
+            : OutputDirectory + "/" + Filename;
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
         public string[] GetAllReferences()
@@ -848,18 +986,37 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.GetResponseFiles");
                 return Array.Empty<string>();
             }
-            if (m_ResponseFiles != null)
-                return (string[])m_ResponseFiles.Clone();
+            string projectPath = !string.IsNullOrEmpty(Application.dataPath)
+                ? Path.GetDirectoryName(Application.dataPath)
+                : UnityEngine.ProjectInfo.ProjectPath;
+            if (projectPath != null)
+                projectPath = AssetPath.ReplaceSeparators(projectPath);
+
             if (!string.IsNullOrEmpty(OriginPath))
             {
-                string dir = FileUtil.PathToAbsolutePath(OriginPath);
-                if (!string.IsNullOrEmpty(dir))
+                string folder = Path.IsPathRooted(OriginPath)
+                    ? AssetPath.ReplaceSeparators(OriginPath)
+                    : !string.IsNullOrEmpty(projectPath)
+                        ? AssetPath.Combine(projectPath, OriginPath)
+                        : FileUtil.PathToAbsolutePath(OriginPath);
+                if (!string.IsNullOrEmpty(folder))
                 {
-                    string csc = Path.Combine(dir, "csc.rsp");
-                    if (File.Exists(csc))
-                        return new[] { AssetPath.ReplaceSeparators(csc) };
+                    string folderCsc = AssetPath.Combine(folder, "csc.rsp");
+                    if (File.Exists(folderCsc))
+                        return new[] { folderCsc };
                 }
             }
+
+            if (!string.IsNullOrEmpty(projectPath))
+            {
+                string rootCsc = AssetPath.Combine(projectPath, "Assets", "csc.rsp");
+                if (File.Exists(rootCsc))
+                    return new[] { rootCsc };
+                string rootMcs = AssetPath.Combine(projectPath, "Assets", "mcs.rsp");
+                if (File.Exists(rootMcs))
+                    return new[] { rootMcs };
+            }
+
             return Array.Empty<string>();
         }
     }
