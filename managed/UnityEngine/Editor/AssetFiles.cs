@@ -33,10 +33,11 @@ namespace Unbound.Runtime
         /// OnWillSaveAssets get the paths first (with <paramref name="callWhenNone"/> false, only
         /// when there are any); with <paramref name="settings"/> the edited settings files are saved
         /// too, offered with the assets when <paramref name="willSave"/>. Prefab assets are written
-        /// by AssetDatabase.SaveAssets and SaveAssetIfDirty (<paramref name="writePrefabs"/>), not by
-        /// the Editor's exit (<paramref name="exit"/>; matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/scenesave prefab-dirty-saves exit.*); the save as a project first opens
-        /// warns that a dirty prefab is not written (unmeasured).</summary>
+        /// by AssetDatabase.SaveAssets, SaveAssetIfDirty and (on measured releases,
+        /// tests/projects/startupimportdirty) a project's first open (<paramref name="writePrefabs"/>),
+        /// not by the Editor's exit (<paramref name="exit"/>; matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenesave prefab-dirty-saves exit.*); on unmeasured releases the first-open
+        /// save warns that a dirty prefab is not written.</summary>
         internal static void SaveDirty(Object only = null, bool unchangedStays = false, ICollection<string> onlyFiles = null, bool willSave = false,
             bool settings = false, bool callWhenNone = true, bool writePrefabs = false, bool exit = false)
         {

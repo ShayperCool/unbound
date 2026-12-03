@@ -21,37 +21,40 @@ namespace Unbound.Runtime
         /// <summary>Constructs a component of a type and attaches it, without lifecycle calls.</summary>
         internal static Component Create(Type type, GameObject go, bool deserializing = false)
         {
-            t_Creating++;
-            Component c;
+            if (deserializing) t_Deserializing++;
             try
             {
-                if (Compat.UncreatedObjectWrappersMeasured)
-                    c = (Component)ObjectConstruction.CreateWithBacking(type, deserializing ? null : go?.m_Name);
-                else
+                t_Creating++;
+                Component c;
+                try
                 {
-                    using var construction = MainThreadCheck.Construct(typeof(MonoBehaviour).IsAssignableFrom(type) ? type : null,
-                        deserializing ? null : go?.m_Name);
-                    c = (Component)ObjectConstruction.Create(type);
+                    if (Compat.UncreatedObjectWrappersMeasured)
+                        c = (Component)ObjectConstruction.CreateWithBacking(type, deserializing ? null : go?.m_Name);
+                    else
+                    {
+                        using var construction = MainThreadCheck.Construct(typeof(MonoBehaviour).IsAssignableFrom(type) ? type : null,
+                            deserializing ? null : go?.m_Name);
+                        c = (Component)ObjectConstruction.Create(type);
+                    }
                 }
+                catch (TargetInvocationException e)
+                {
+                    throw e.InnerException ?? e;
+                }
+                finally
+                {
+                    t_Creating--;
+                }
+                c.m_GameObject = go;
+                if (!deserializing && go != null && go.HideFlagsNoThrow != HideFlags.None && Compat.EditorUtilsProgramMeasured)
+                    c.SetHideFlagsQuietly(go.HideFlagsNoThrow);
+                c.OnAttached();
+                return c;
             }
-            catch (TargetInvocationException e)
-            {
-                throw e.InnerException ?? e;
-            }
-            finally
-            {
-                t_Creating--;
-            }
-            c.m_GameObject = go;
-            if (!deserializing && go != null && go.HideFlagsNoThrow != HideFlags.None && Compat.EditorUtilsProgramMeasured)
-                c.SetHideFlagsQuietly(go.HideFlagsNoThrow);
-            if (deserializing) t_Deserializing++;
-            try { c.OnAttached(); }
             finally
             {
                 if (deserializing) t_Deserializing--;
             }
-            return c;
         }
 
         /// <summary>GameObject.AddComponent. On the measured release (Unity 6000.0.71f1,

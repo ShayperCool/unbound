@@ -886,6 +886,7 @@ namespace Unbound.Runtime
             if (!(obj is GameObject go))
             {
                 obj.hideFlags |= HideFlags.NotEditable;
+                UnityEditor.EditorUtility.ClearDirty(obj);
                 return;
             }
             var components = new List<Component>();
@@ -902,8 +903,12 @@ namespace Unbound.Runtime
                         flags.Add(component.hideFlags);
                     }
                 t.gameObject.hideFlags |= HideFlags.NotEditable;
+                UnityEditor.EditorUtility.ClearDirty(t.gameObject);
                 for (int i = 0; i < components.Count; i++)
+                {
                     components[i].hideFlags = flags[i] | HideFlags.HideInHierarchy | HideFlags.NotEditable;
+                    UnityEditor.EditorUtility.ClearDirty(components[i]);
+                }
             }
         }
 
