@@ -1,0 +1,10 @@
+{
+  "commands": [
+    "python3 tests/projects/embreegpubvh/run.py gate"
+  ],
+  "summary": "embreegpubvh: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EmbreeGpuBvh.cs",
+    "tests/projects/embreegpubvh/"
+  ]
+}
