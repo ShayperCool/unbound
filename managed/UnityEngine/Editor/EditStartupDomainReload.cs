@@ -220,6 +220,11 @@ namespace UnityEditor
                 }
                 else if (file != null)
                 {
+                    if (CanRetainEngineMainAsset(file, oldContext))
+                    {
+                        AssetDatabaseRuntime.EvictDomainSubObjectsForDomainReload(guid, obj => HoldsDomainReference(obj, oldContext));
+                        continue;
+                    }
                     var info = Native.IsReady ? AssetDatabaseRuntime.Info(guid) : null;
                     if (info != null && !string.IsNullOrEmpty(info.File) && !AssetDatabase.IsImmutablePackagePath(info.Path))
                     {
@@ -274,6 +279,35 @@ namespace UnityEditor
         static bool HoldsDomainReference(Object obj, AssemblyLoadContext oldContext) =>
             GameDomain.BelongsTo(obj.GetType(), oldContext)
             || (obj is MonoScript ms && ms.HoldsDomainType(oldContext));
+
+        /// <summary>Whether an imported asset's main object and all non-domain sub-objects are
+        /// pure engine leaf assets (such as a ShaderGraph's Shader plus Editor metadata
+        /// ScriptableObjects) that hold no references into <paramref name="oldContext"/> and
+        /// should survive the domain reload while only the domain sub-objects are evicted.</summary>
+        static bool CanRetainEngineMainAsset(LoadedFile file, AssemblyLoadContext oldContext)
+        {
+            if (file.MainObject is null || HoldsDomainReference(file.MainObject, oldContext))
+                return false;
+            if (!IsRetainableEngineLeaf(file.MainObject))
+                return false;
+            foreach (var obj in file.Objects.Values)
+            {
+                if (obj is null || HoldsDomainReference(obj, oldContext)) continue;
+                if (!IsRetainableEngineLeaf(obj)) return false;
+            }
+            return true;
+        }
+
+        static bool IsRetainableEngineLeaf(Object obj) =>
+            obj is Shader
+            || obj is ComputeShader
+            || obj is Material
+            || obj is Texture
+            || obj is Mesh
+            || obj is Sprite
+            || obj is Font
+            || obj is AudioClip
+            || (obj is TextAsset && obj is not MonoScript);
 
         internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {
