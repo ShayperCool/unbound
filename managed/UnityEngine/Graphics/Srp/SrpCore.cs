@@ -348,6 +348,7 @@ namespace UnityEngine.Rendering
         internal static bool Render(List<Camera> cameras)
         {
             var asset = GraphicsSettings.currentRenderPipeline;
+            GfxStream.SyncDefaultRenderingLayer();
             if (asset == null)
             {
                 if (s_CurrentPipelineAsset != null) CleanupRenderPipeline();
