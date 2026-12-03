@@ -371,15 +371,25 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
         // Drain one chunk so freeSampleFrameCount rises above threshold, then let the decoder refill across it.
         provider.ConsumeSampleFrames(eventBuf);
         provider.ConsumeSampleFrames(eventBuf);
+        // Configure threshold and enable events BEFORE subscribing so only decoder pushes can fire onAvail,
+        // and verify no synchronous firing as well as re-arming after draining above the threshold.
         AudioSampleProvider.SampleFramesHandler onAvail = (p, count) =>
         {
             availEvents++;
             consumedInEvent += p.ConsumeSampleFrames(eventBuf);
         };
-        provider.sampleFramesAvailable += onAvail;
         provider.freeSampleFrameCountLowThreshold = provider.maxSampleFrameCount - 1024;
         provider.enableSampleFramesAvailableEvents = true;
+        provider.sampleFramesAvailable += onAvail;
+        bool syncFired = availEvents > 0;
         yield return new WaitForSecondsRealtime(0.45f);
+        int eventsAfterFirst = availEvents;
+        while (provider.freeSampleFrameCount <= provider.freeSampleFrameCountLowThreshold)
+        {
+            if (provider.ConsumeSampleFrames(eventBuf) == 0) break;
+        }
+        yield return new WaitForSecondsRealtime(0.45f);
+        bool rearmedFired = availEvents > eventsAfterFirst;
         provider.sampleFramesAvailable -= onAvail;
         provider.enableSampleFramesAvailableEvents = false;
         eventBuf.Dispose();
@@ -396,7 +406,7 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
         yield return new WaitForSecondsRealtime(1.5f);
         provider.sampleFramesOverflow -= onOverflow;
 
-        Put("events.available", availEvents > 0, consumedInEvent > 0);
+        Put("events.available", !syncFired, eventsAfterFirst > 0, consumedInEvent > 0, rearmedFired);
         Put("events.overflow", overflowEvents > 0, overflowFrames > 0);
         vp.Stop();
         Destroy(go);
