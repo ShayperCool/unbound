@@ -1,5 +1,11 @@
 # Default state of implemented API types
 
+The texture mipmap limit groups slice adds 7 rows (including `@factory` `static` for
+`UnityEngine.TextureMipmapLimitGroups` and default struct properties for
+`UnityEngine.MipmapLimitDescriptor` and `UnityEngine.TextureMipmapLimitSettings`) and 3 inventory
+entries, appended before the completion row from two independent Linux GPU Editor captures
+(`6000.0.71f1`) that agree byte for byte; every earlier row and inventory entry is unchanged.
+
 The VideoPlayer `APIOnly` audio output slice adds two excluded `@factory` rows and two inventory entries for `UnityEngine.Experimental.Audio.AudioSampleProvider` (`no-public-parameterless-constructor`) and `UnityEngine.Experimental.Video.VideoPlayerExtensions` (`static`), appended before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier row and inventory entry is unchanged.
 
 The Q814 Slice B1 static/abstract 2D and TerrainTools slice adds 7 excluded `@factory` rows and 7

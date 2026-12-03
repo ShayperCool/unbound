@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/mipmaplimitgroups/run.py gate"
+  ],
+  "summary": "mipmaplimitgroups: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/MipmapLimitGroups.cs",
+    "managed/UnityEngine/Graphics/Texture.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/TextureArrays.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "crates/unbound-runtime/src/config.rs",
+    "tests/projects/mipmaplimitgroups/",
+    "tests/projects/mipmaplimit/",
+    "tests/projects/video/"
+  ]
+}
