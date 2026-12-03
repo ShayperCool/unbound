@@ -116,6 +116,17 @@ namespace UnityEditorInternal
         // type), expanded until collapsed; a material has its own, collapsed until expanded. It
         // lasts for the session (the Editor also keeps it in the project's Library: not done).
         static readonly Dictionary<Type, bool> s_ExpandedTypes = new Dictionary<Type, bool>();
+
+        internal static void ClearExpandedDomainTypes(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_ExpandedTypes.Count == 0) return;
+            List<Type> stale = null;
+            foreach (var key in s_ExpandedTypes.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    (stale ??= new List<Type>()).Add(key);
+            if (stale != null)
+                foreach (var key in stale) s_ExpandedTypes.Remove(key);
+        }
         static readonly Dictionary<int, bool> s_ExpandedMaterials = new Dictionary<int, bool>();
 
         /// <summary>Whether the Inspector shows an object's section open; false without an object.</summary>

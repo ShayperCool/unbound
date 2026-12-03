@@ -627,10 +627,24 @@ namespace Unity.Properties.Internal
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
-            foreach (var key in s_Bags.Keys)
-                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext)) s_Bags.TryRemove(key, out _);
-            lock (s_Types)
-                s_Types.RemoveAll(t => Unbound.Runtime.GameDomain.BelongsTo(t, oldContext));
+            HashSet<Type> removed = null;
+            foreach (var pair in s_Bags)
+            {
+                bool keyDomain = Unbound.Runtime.GameDomain.BelongsTo(pair.Key, oldContext);
+                bool bagDomain = pair.Value != null && Unbound.Runtime.GameDomain.BelongsTo(pair.Value.GetType(), oldContext);
+                if (!keyDomain && !bagDomain) continue;
+                if (s_Bags.TryRemove(pair.Key, out _))
+                {
+                    (removed ??= new HashSet<Type>()).Add(pair.Key);
+                    if (!keyDomain)
+                        typeof(TypedStore<>).MakeGenericType(pair.Key)
+                            .GetField(nameof(TypedStore<object>.PropertyBag), BindingFlags.Static | BindingFlags.Public)
+                            ?.SetValue(null, null);
+                }
+            }
+            if (removed != null)
+                lock (s_Types)
+                    s_Types.RemoveAll(t => removed.Contains(t));
         }
         static ReflectedPropertyBagProvider s_Provider;
         static int s_Initialized;

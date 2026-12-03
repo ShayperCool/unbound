@@ -28,6 +28,17 @@ namespace UnityEngine.UIElements
         static uint s_NextId;
         static readonly Dictionary<Type, string> s_TypeNames = new Dictionary<Type, string>();
 
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_TypeNames.Count == 0) return;
+            List<Type> stale = null;
+            foreach (var key in s_TypeNames.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    (stale ??= new List<Type>()).Add(key);
+            if (stale != null)
+                foreach (var key in stale) s_TypeNames.Remove(key);
+        }
+
         List<VisualElement> m_Children = s_EmptyChildren;
         VisualElement m_PhysicalParent;
         List<string> m_ClassList = s_EmptyClasses;

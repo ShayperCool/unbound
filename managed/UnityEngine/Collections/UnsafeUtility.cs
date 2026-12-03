@@ -283,7 +283,12 @@ namespace Unity.Collections.LowLevel.Unsafe
             return SysUnsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(target));
         }
 
-        public static void ReleaseGCObject(ulong gcHandle) => GCHandle.FromIntPtr((IntPtr)(long)gcHandle).Free();
+        public static void ReleaseGCObject(ulong gcHandle)
+        {
+            var ptr = (IntPtr)(long)gcHandle;
+            Unbound.MonoGCHandle.Untrack(ptr);
+            GCHandle.FromIntPtr(ptr).Free();
+        }
 
         public static void CopyObjectAddressToPtr(object target, void* dstPtr) => *(IntPtr*)dstPtr = SysUnsafe.As<object, IntPtr>(ref target);
 

@@ -734,6 +734,9 @@ namespace UnityEngine.UIElements
             protected override void VisitContainer<TContainer>(ref TContainer container) => result = binding.UpdateUI(context, ref container);
         }
 
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            UaNonContainerInvoker.ClearDomainCaches(oldContext);
+
         /// <summary>Hands a value that is not a container (a number, string, enum ...) to the binding
         /// as its own type.</summary>
         static class UaNonContainerInvoker
@@ -741,6 +744,17 @@ namespace UnityEngine.UIElements
             delegate BindingResult Invoker(DataBinding binding, in BindingContext context, object value);
 
             static readonly Dictionary<Type, Invoker> s_Invokers = new Dictionary<Type, Invoker>();
+
+            internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+            {
+                if (oldContext == null || s_Invokers.Count == 0) return;
+                List<Type> stale = null;
+                foreach (var key in s_Invokers.Keys)
+                    if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                        (stale ??= new List<Type>()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) s_Invokers.Remove(key);
+            }
             static readonly MethodInfo s_Typed = typeof(UaNonContainerInvoker).GetMethod(nameof(Typed), BindingFlags.Static | BindingFlags.NonPublic);
 
             public static BindingResult UpdateUI(DataBinding binding, in BindingContext context, object value)

@@ -55,6 +55,14 @@ namespace Unbound.Runtime.Jobs
 
         static readonly ConcurrentDictionary<Type, JobLayout> s_Layouts = new ConcurrentDictionary<Type, JobLayout>();
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            foreach (var key in s_Layouts.Keys)
+                if (GameDomain.BelongsTo(key, oldContext))
+                    s_Layouts.TryRemove(key, out _);
+        }
+
         internal static JobLayout For(Type jobType) => s_Layouts.GetOrAdd(jobType, t =>
         {
             var layout = new JobLayout();

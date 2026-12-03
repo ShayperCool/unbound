@@ -104,6 +104,17 @@ namespace UnityEngine.UIElements
 
         internal static bool TryGetCachedDescription(Type type, out UxmlAttributeNames[] attributes) =>
             s_NamesPerType.TryGetValue(type, out attributes);
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_NamesPerType.Count == 0) return;
+            List<Type> stale = null;
+            foreach (var key in s_NamesPerType.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    (stale ??= new List<Type>()).Add(key);
+            if (stale != null)
+                foreach (var key in stale) s_NamesPerType.Remove(key);
+        }
     }
 
     [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, Inherited = false)]

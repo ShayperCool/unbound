@@ -178,6 +178,78 @@ namespace Unbound.Runtime
         internal static SceneData Get(SceneHandle handle) =>
             s_Scenes.TryGetValue(handle.Value, out var scene) ? scene : null;
 
+        /// <summary>Detaches any component from an unloading collectible game domain held by live
+        /// scene, DontDestroyOnLoad, or detached GameObjects so the old domain can unload cleanly.
+        /// Pass 1 uses <see cref="Object.DestroyImmediate(Object)"/> so teardown callbacks can release
+        /// unmanaged resources; pass 2 silently detaches any component recreated during teardown
+        /// (for example lazy singleton helpers recreated from <c>OnDestroy</c>) without re-invoking
+        /// domain callbacks.</summary>
+        internal static void EvictDomainComponents(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            var toDestroy = new List<Component>();
+            CollectAllDomainComponents(oldContext, toDestroy);
+            for (int i = 0; i < toDestroy.Count; i++)
+            {
+                var c = toDestroy[i];
+                if (c is not null && !c.m_Destroyed) Object.DestroyImmediate(c);
+            }
+            toDestroy.Clear();
+            CollectAllDomainComponents(oldContext, toDestroy);
+            for (int i = 0; i < toDestroy.Count; i++)
+            {
+                var c = toDestroy[i];
+                if (c is null) continue;
+                var go = c.m_GameObject;
+                if (go is not null) go.m_Components.Remove(c);
+                c.m_Destroyed = true;
+                ObjectDispatch.Destroyed(c);
+                c.OnEngineDestroy();
+                ObjectRegistry.Unregister(c);
+                UnityEditor.EditorUtility.ForgetDestroyed(c.m_InstanceID);
+                // If a detached or HideAndDontSave helper GameObject now holds only its Transform, drop it too.
+                if (go is not null && !go.m_Destroyed
+                    && ((s_Detached != null && go.m_Scene == s_Detached.Handle)
+                        || (go.HideFlagsNoThrow & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave)
+                    && go.m_Components.Count == 1 && go.m_Components[0] is Transform && go.m_Transform.m_Children.Count == 0)
+                    Object.DestroyImmediate(go);
+            }
+        }
+
+        static void CollectAllDomainComponents(System.Runtime.Loader.AssemblyLoadContext oldContext, List<Component> into)
+        {
+            var scenes = new List<SceneData>(s_Scenes.Values);
+            if (s_DontDestroyOnLoad != null && !scenes.Contains(s_DontDestroyOnLoad)) scenes.Add(s_DontDestroyOnLoad);
+            if (s_Detached != null && !scenes.Contains(s_Detached)) scenes.Add(s_Detached);
+            foreach (var scene in scenes)
+            {
+                if (scene == null) continue;
+                var roots = new List<GameObject>(scene.Roots);
+                foreach (var root in roots)
+                {
+                    if (root is null || root.m_Destroyed) continue;
+                    CollectDomainComponents(root.m_Transform, oldContext, into);
+                }
+            }
+        }
+
+        static void CollectDomainComponents(Transform tr, System.Runtime.Loader.AssemblyLoadContext oldContext, List<Component> into)
+        {
+            if (tr is null) return;
+            var go = tr.m_GameObject;
+            if (go is not null && !go.m_Destroyed)
+            {
+                for (int i = 0; i < go.m_Components.Count; i++)
+                {
+                    var c = go.m_Components[i];
+                    if (c is not null && !c.m_Destroyed && GameDomain.BelongsTo(c.GetType(), oldContext))
+                        into.Add(c);
+                }
+            }
+            for (int i = 0; i < tr.m_Children.Count; i++)
+                CollectDomainComponents(tr.m_Children[i], oldContext, into);
+        }
+
         internal static void Forget(SceneData scene)
         {
             s_Scenes.Remove(scene.Handle.Value);

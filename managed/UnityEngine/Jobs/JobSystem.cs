@@ -154,7 +154,41 @@ namespace Unbound.Runtime.Jobs
                 reflection.Execute = function;
                 reflection.Invoke = InvokerFor(function.GetType());
             }
-            return GCHandle.ToIntPtr(GCHandle.Alloc(reflection));
+            var handle = GCHandle.Alloc(reflection);
+            lock (s_ReflectionLock) s_ReflectionHandles.Add(handle);
+            return GCHandle.ToIntPtr(handle);
+        }
+
+        static readonly object s_ReflectionLock = new object();
+        static readonly List<GCHandle> s_ReflectionHandles = new List<GCHandle>();
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            HashSet<IntPtr> freed = null;
+            lock (s_ReflectionLock)
+            {
+                for (int i = s_ReflectionHandles.Count - 1; i >= 0; i--)
+                {
+                    var handle = s_ReflectionHandles[i];
+                    if (!handle.IsAllocated) { s_ReflectionHandles.RemoveAt(i); continue; }
+                    if (handle.Target is JobReflection r
+                        && (GameDomain.BelongsTo(r.Wrapper, oldContext)
+                            || GameDomain.BelongsTo(r.User, oldContext)
+                            || GameDomain.BelongsTo(r.Execute, oldContext)))
+                    {
+                        (freed ??= new HashSet<IntPtr>()).Add(GCHandle.ToIntPtr(handle));
+                        handle.Free();
+                        s_ReflectionHandles.RemoveAt(i);
+                    }
+                }
+            }
+            if (freed != null)
+                Unity.Burst.LowLevel.BurstCompilerService.ZeroSharedPointers(freed);
+            foreach (var key in s_Invokers.Keys)
+                if (GameDomain.BelongsTo(key, oldContext))
+                    s_Invokers.TryRemove(key, out _);
+            JobLayout.ClearDomainState(oldContext);
         }
 
         static JobReflection Reflection(IntPtr reflectionData)

@@ -376,6 +376,23 @@ namespace UnityEngine.UIElements
 
         public void Unregister(Type source, Type destination) => m_Converters.Remove((source, destination));
 
+        internal void RemoveDomainConverters(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || m_Converters == null || m_Converters.Count == 0) return;
+            List<(Type, Type)> stale = null;
+            foreach (var pair in m_Converters)
+            {
+                if (Unbound.Runtime.GameDomain.BelongsTo(pair.Key.Item1, oldContext)
+                    || Unbound.Runtime.GameDomain.BelongsTo(pair.Key.Item2, oldContext)
+                    || Unbound.Runtime.GameDomain.BelongsTo(pair.Value, oldContext))
+                    (stale ??= new List<(Type, Type)>()).Add(pair.Key);
+            }
+            if (stale != null)
+                foreach (var key in stale) m_Converters.Remove(key);
+        }
+
+        internal bool IsEmpty => m_Converters == null || m_Converters.Count == 0;
+
         internal void Apply(TypeConverterRegistry registry)
         {
             foreach (var entry in registry.m_Converters) m_Converters[entry.Key] = entry.Value;
@@ -453,6 +470,29 @@ namespace UnityEngine.UIElements
         static ConverterGroups() => Unity.Properties.Internal.PropertyBagStore.EnsureInitialized();
 
         internal static ConverterGroup globalConverters => s_GlobalConverters;
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_GlobalConverters.registry.RemoveDomainConverters(oldContext);
+            if (s_Groups.Count == 0) return;
+            List<string> stale = null;
+            foreach (var pair in s_Groups)
+            {
+                var group = pair.Value;
+                if (group == null || Unbound.Runtime.GameDomain.BelongsTo(group.GetType(), oldContext))
+                {
+                    (stale ??= new List<string>()).Add(pair.Key);
+                    continue;
+                }
+                bool wasEmpty = group.registry.IsEmpty;
+                group.registry.RemoveDomainConverters(oldContext);
+                if (!wasEmpty && group.registry.IsEmpty)
+                    (stale ??= new List<string>()).Add(pair.Key);
+            }
+            if (stale != null)
+                foreach (var key in stale) s_Groups.Remove(key);
+        }
 
         public static void RegisterGlobalConverter<TSource, TDestination>(TypeConverter<TSource, TDestination> converter) =>
             s_GlobalConverters.AddConverter(converter);

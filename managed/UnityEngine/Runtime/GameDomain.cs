@@ -179,6 +179,8 @@ namespace Unbound.Runtime
 
         internal static int Generation => s_Generation;
 
+        internal static int CurrentCollectibleGeneration => s_Context != null && s_Context.IsCollectible ? s_Generation : 0;
+
         /// <summary>Remembers the project's script execution orders (script GUID to order) and
         /// applies them whenever the game domain loads or reloads.</summary>
         internal static void SetExecutionOrders(IReadOnlyDictionary<string, int> orders)

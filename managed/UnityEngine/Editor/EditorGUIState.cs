@@ -1785,6 +1785,12 @@ namespace UnityEditor
             { new Dictionary<string, Texture2D>(StringComparer.Ordinal), new Dictionary<string, Texture2D>(StringComparer.Ordinal),
               new Dictionary<string, Texture2D>(StringComparer.Ordinal), new Dictionary<string, Texture2D>(StringComparer.Ordinal) };
         static readonly Dictionary<Type, Texture2D>[] s_ClassIcons = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
+
+        internal static void ClearDomainCaches()
+        {
+            s_ClassIcons[0].Clear();
+            s_ClassIcons[1].Clear();
+        }
         static readonly Dictionary<string, Texture2D> s_Placeholders = new Dictionary<string, Texture2D>(StringComparer.Ordinal);
         static Texture2D s_Placeholder;
 

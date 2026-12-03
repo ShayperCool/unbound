@@ -95,6 +95,14 @@ namespace Unbound.Runtime
                 m_Members.Clear();
                 m_Removed = 0;
             }
+
+            internal void RemoveDomain(System.Runtime.Loader.AssemblyLoadContext oldContext)
+            {
+                if (oldContext == null) return;
+                m_Members.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+                m_Items.RemoveAll(entry => !m_Members.Contains(entry.Behaviour));
+                m_Removed = 0;
+            }
         }
 
         static readonly UpdateList s_Update = new UpdateList();
@@ -572,6 +580,18 @@ namespace Unbound.Runtime
             s_PendingStart.Clear();
             s_OnGUI.Clear();
             s_OnRenderObject.Clear();
+        }
+
+        /// <summary>Drops every reference to behaviours from an unloading collectible game domain.</summary>
+        internal static void RemoveDomainBehaviours(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_Update.RemoveDomain(oldContext);
+            s_LateUpdate.RemoveDomain(oldContext);
+            s_FixedUpdate.RemoveDomain(oldContext);
+            s_PendingStart.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_OnGUI.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_OnRenderObject.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
         }
 
         /// <summary>A message to every behaviour of the active objects, disabled ones too, in the
