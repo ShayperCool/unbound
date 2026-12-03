@@ -11,9 +11,10 @@ namespace Unbound.Tests
     /// <summary>Native rendering plugin calls as the managed side records them (the renderer runs
     /// them: tests/projects/nativegfx), their argument checks and the native pointers without a
     /// renderer.</summary>
+    [Collection("Frames")]
     public class NativePluginTests
     {
-        const byte SetTargetOp = 3, ViewportOp = 5, CameraOp = 6, PluginOp = 34;
+        const byte SetTargetOp = 3, ViewportOp = 5, CameraOp = 6, PluginOp = 34, DefaultRenderingLayerOp = 41;
         static readonly IntPtr Callback = (IntPtr)0x7f00_1234_5678;
 
         /// <summary>A plugin call as recorded: its kind and fields after the callback.</summary>
@@ -44,6 +45,9 @@ namespace Unbound.Tests
                         break;
                     case CameraOp:
                         at += 64 + 64 + 4;
+                        break;
+                    case DefaultRenderingLayerOp:
+                        at += 4;
                         break;
                     case PluginOp:
                         byte kind = bytes[at++];
