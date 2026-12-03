@@ -96,6 +96,17 @@
 {"k":"holes.cyl.diag.pad1.9","v":"[(0,0)]"}
 {"k":"holes.cyl.diag.pad2.2","v":"[]"}
 {"k":"holes.cyl.diag.pad2.6","v":"[]"}
+{"k":"holes.pad0.hm1025.c_809_134","v":"[]"}
+{"k":"holes.pad0.hm1025.c_809_135","v":"[]"}
+{"k":"holes.pad0.hm1025.c_803_142","v":"[(0,0)]"}
+{"k":"holes.pad0.hm1025.c_804_142","v":"[]"}
+{"k":"holes.pad0.hm1025.lt1e6_358_135","v":"[]"}
+{"k":"holes.pad0.hm1025.lt1e6_359_135","v":"[]"}
+{"k":"holes.pad0.hm1025.gt1e6_137_73","v":"[(0,0)]"}
+{"k":"holes.pad0.hm1025.gt1e6_137_74","v":"[]"}
+{"k":"holes.pad0.hm129.c_31_101","v":"[(0,0)]"}
+{"k":"holes.pad0.hm129.c_32_101","v":"[]"}
+{"k":"holes.pad0.hm129.c_34_101","v":"[(0,0)]"}
 {"k":"holes.cyl.2layer.pad1.65","v":"[(0,0)]"}
 {"k":"holes.cyl.2layer.pad1.80","v":"[(0,0)]"}
 {"k":"holes.cyl.2layer.pad1.95","v":"[]"}

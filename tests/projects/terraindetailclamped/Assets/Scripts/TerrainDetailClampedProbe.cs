@@ -719,6 +719,61 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             Row("holes.cyl.diag.pad2.6", Fmt(tdDiag.GetClampedDetailPatches(1f)));
             DestroyImmediate(tdDiag);
 
+            // holeEdgePadding = 0f exact cell-boundary controls (no epsilon bleed into adjacent cells):
+            // 1) hm1025 (holesRes=1024): bracket holeEdgePadding=0f minimum UV radius around 1e-6f:
+            //    - cell (lx=50, ly=8, c=15): uvz*1024 = 135.0000 (exact edge, dist=0) -> both (809,134) and (809,135) cull
+            //    - cell (lx=22, ly=8, c=15): uvx*1024 = 359.000977 (dist=9.54e-7 UV < 1e-6) -> (358,135) vs (359,135)
+            //    - cell (lx=8,  ly=4, c=15): uvz*1024 = 74.001709  (dist=1.67e-6 UV > 1e-6) -> (137,73) vs (137,74)
+            {
+                var tdB1 = new TerrainData { heightmapResolution = 1025, size = new Vector3(100, 10, 100) };
+                tdB1.SetDetailResolution(64, 64);
+                tdB1.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+                tdB1.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 0f, positionJitter = 0f } };
+                var mB1 = new int[64, 64];
+                mB1[0, 0] = 16; mB1[0, 1] = 16; mB1[0, 2] = 16; mB1[0, 3] = 2; mB1[8, 50] = 16;
+                tdB1.SetDetailLayer(0, 0, 0, mB1);
+                foreach (var pt in new[] { (809, 134), (809, 135), (803, 142), (804, 142) })
+                {
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[1, 1]);
+                    Row("holes.pad0.hm1025.c_" + pt.Item1 + "_" + pt.Item2, Fmt(tdB1.GetClampedDetailPatches(1f)));
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[,] { { true } });
+                }
+                mB1[8, 50] = 0; mB1[8, 22] = 16;
+                tdB1.SetDetailLayer(0, 0, 0, mB1);
+                foreach (var pt in new[] { (358, 135), (359, 135) })
+                {
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[1, 1]);
+                    Row("holes.pad0.hm1025.lt1e6_" + pt.Item1 + "_" + pt.Item2, Fmt(tdB1.GetClampedDetailPatches(1f)));
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[,] { { true } });
+                }
+                mB1[8, 22] = 0; mB1[4, 8] = 16;
+                tdB1.SetDetailLayer(0, 0, 0, mB1);
+                foreach (var pt in new[] { (137, 73), (137, 74) })
+                {
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[1, 1]);
+                    Row("holes.pad0.hm1025.gt1e6_" + pt.Item1 + "_" + pt.Item2, Fmt(tdB1.GetClampedDetailPatches(1f)));
+                    tdB1.SetHoles(pt.Item1, pt.Item2, new bool[,] { { true } });
+                }
+                DestroyImmediate(tdB1);
+            }
+            // 2) hm129 (holesRes=128): cell (lx=16, ly=50, c=11) at uvx*128 = 33.999512 (dist=3.81e-6 UV > 1e-6)
+            {
+                var tdB2 = new TerrainData { heightmapResolution = 129, size = new Vector3(100, 10, 100) };
+                tdB2.SetDetailResolution(64, 64);
+                tdB2.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+                tdB2.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 0f, positionJitter = 0f } };
+                var mB2 = new int[64, 64];
+                mB2[0, 0] = 16; mB2[0, 1] = 16; mB2[0, 2] = 16; mB2[0, 3] = 2; mB2[50, 16] = 16;
+                tdB2.SetDetailLayer(0, 0, 0, mB2);
+                foreach (var pt in new[] { (31, 101), (32, 101), (34, 101) })
+                {
+                    tdB2.SetHoles(pt.Item1, pt.Item2, new bool[1, 1]);
+                    Row("holes.pad0.hm129.c_" + pt.Item1 + "_" + pt.Item2, Fmt(tdB2.GetClampedDetailPatches(1f)));
+                    tdB2.SetHoles(pt.Item1, pt.Item2, new bool[,] { { true } });
+                }
+                DestroyImmediate(tdB2);
+            }
+
             // 2-layer patch with holes (Layer 0 far at ly=32, Layer 1 near hole at ly=0,lx=10 -> r2LayerOffset = 1)
             td.SetDetailResolution(64, 64);
             td.detailPrototypes = new[]

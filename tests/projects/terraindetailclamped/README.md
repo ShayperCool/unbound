@@ -16,7 +16,8 @@ Covered cases:
    render modes, non-instanced vs instanced meshes, invalid prototypes, 2x2 patch ordering,
    `CoverageMode` (`value = 255` and `value = 1` across the density threshold, 2-layer RNG carry,
    adjacent-patch, distant-patch `holeEdgePadding <= 0` vs `> 0`, and half-patch holes), and terrain
-   holes + `holeEdgePadding` (tight grass boundary, non-instanced cylinder mesh vertex XZ radius vs
+   holes + `holeEdgePadding` (tight grass boundary, `holeEdgePadding = 0` cell-boundary `1e-6` UV
+   minimum half-extent bracket on `hm1025`/`hm129`, non-instanced cylinder mesh vertex XZ radius vs
    AABB diagonal, single diagonal hole cell Chebyshev box vs Euclidean circle, R2 sequence indexing,
    multi-layer `r2LayerOffset`, `GrassBillboard` vs `Grass`/`VertexLit` RNG draws, `positionJitter`,
    `QualitySettings.useLegacyDetailDistribution`, `minWidth != maxWidth` world-space `PerlinNoise`
