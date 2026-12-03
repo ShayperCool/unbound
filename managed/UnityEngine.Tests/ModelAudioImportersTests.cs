@@ -506,7 +506,12 @@ namespace UnityEngine.Tests
             File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500Fbx(endOffset: 100L, propListLen: -32L));
             Assert.True(m.ExtractTextures("Assets/Extracted"));
 
-            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500Fbx(endOffset: 30L, propListLen: -32L));
+            // Malformed v7500 Objects -> Video -> Content with pos < endOffset < nameStart:
+            // Content starts at 27 + (25 + 7) + (25 + 5) = 89; setting endOffset = 92 (< 114)
+            // fails underflow check if endOffset < nameStart is omitted.
+            var malformedContent = BuildBinaryFbx(7500, "Content", BuildFbxRawProp(new byte[] { 1, 2, 3, 4 }));
+            BitConverter.GetBytes(92L).CopyTo(malformedContent, 89);
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), malformedContent);
             Assert.True(m.ExtractTextures("Assets/Extracted"));
         }
 
