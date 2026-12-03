@@ -125,14 +125,6 @@ namespace UnityEditor.TextCore.Text
         [global::Unbound.Stub] public GlyphPropertyDrawer() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.GlyphPropertyDrawer.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial struct GlyphProxy
-    {
-        [global::Unbound.Stub] public uint index;
-        [global::Unbound.Stub] public global::UnityEngine.TextCore.GlyphRect glyphRect;
-        [global::Unbound.Stub] public global::UnityEngine.TextCore.GlyphMetrics metrics;
-        [global::Unbound.Stub] public int atlasIndex;
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class GlyphRectPropertyDrawer : global::UnityEditor.PropertyDrawer
     {
         [global::Unbound.Stub] public override void OnGUI(global::UnityEngine.Rect position, global::UnityEditor.SerializedProperty property, global::UnityEngine.GUIContent label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.GlyphRectPropertyDrawer.OnGUI"); }
@@ -259,19 +251,6 @@ namespace UnityEditor.TextCore.Text
         [global::Unbound.Stub] public void OnPreprocessBuild(global::UnityEditor.Build.Reporting.BuildReport report) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePreBuildProcessor.OnPreprocessBuild"); }
         [global::Unbound.Stub] public TextCorePreBuildProcessor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePreBuildProcessor.ctor"); }
         public int callbackOrder { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePreBuildProcessor.callbackOrder"); return default; } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class TextCorePropertyDrawerUtilities
-    {
-        [global::Unbound.Stub] internal static bool s_RefreshGlyphProxyLookup;
-        [global::Unbound.Stub] internal static void ClearGlyphProxyLookups() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.ClearGlyphProxyLookups"); }
-        [global::Unbound.Stub] internal static void RefreshGlyphProxyLookup(global::UnityEditor.SerializedObject so) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.RefreshGlyphProxyLookup"); }
-        [global::Unbound.Stub] internal static global::System.Collections.Generic.Dictionary<uint, global::UnityEditor.TextCore.Text.GlyphProxy> GetGlyphProxyLookupDictionary(global::UnityEditor.SerializedObject so) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.GetGlyphProxyLookupDictionary"); return new global::System.Collections.Generic.Dictionary<uint, global::UnityEditor.TextCore.Text.GlyphProxy>(); }
-        [global::Unbound.Stub] internal static global::UnityEngine.TextCore.GlyphRect GetGlyphRectFromGlyphSerializedProperty(global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.GetGlyphRectFromGlyphSerializedProperty"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.TextCore.GlyphMetrics GetGlyphMetricsFromGlyphSerializedProperty(global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.GetGlyphMetricsFromGlyphSerializedProperty"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.TextCore.Text.GlyphProxy GetGlyphProxyFromSerializedProperty(global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.GetGlyphProxyFromSerializedProperty"); return default; }
-        [global::Unbound.Stub] internal static bool TryGetAtlasTextureFromSerializedObject(global::UnityEditor.SerializedObject serializedObject, int glyphIndex, out global::UnityEngine.Texture2D texture) { texture = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.TryGetAtlasTextureFromSerializedObject"); return default; }
-        [global::Unbound.Stub] internal static bool TryGetMaterial(global::UnityEditor.SerializedObject serializedObject, global::UnityEngine.Texture2D texture, out global::UnityEngine.Material mat) { mat = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.TryGetMaterial"); return default; }
     }
     [global::Unbound.Stub]
     public unsafe abstract partial class TextCoreShaderGUI : global::UnityEditor.ShaderGUI

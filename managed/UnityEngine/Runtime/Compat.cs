@@ -1713,10 +1713,12 @@ namespace Unbound.Runtime
         internal static bool EditorGoCallbacksMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary><c>TextEventManager</c>, <c>FastAction</c> family, <c>TextResourceManager</c>
-        /// cache rebuild/re-keying, <c>FontEngineEditorUtilities.SetAtlasTextureIsReadable</c>, and
+        /// cache rebuild/re-keying, <c>FontEngineEditorUtilities.SetAtlasTextureIsReadable</c>,
+        /// <c>TextCorePropertyDrawerUtilities</c>/<c>GlyphProxy</c>, and
         /// <c>AnimationMode</c> playback mode and lifecycle events measured on Unity 6000.0.71f1
-        /// (<c>tests/projects/textcoreevents</c>). Other release families keep reporting
-        /// <c>Stubs.NotImplemented</c> on those members and retain prior unmeasured behaviour.</summary>
+        /// (<c>tests/projects/textcoreevents</c>, <c>tests/projects/textcorepropertydrawer</c>).
+        /// Other release families keep reporting <c>Stubs.NotImplemented</c> on those members and
+        /// retain prior unmeasured behaviour.</summary>
         internal static bool TextCoreAndAnimationEventsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Non-visual Editor GUI, Handles, HandleUtility, EditorStyles, and drawer helpers
