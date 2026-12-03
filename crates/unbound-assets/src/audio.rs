@@ -113,10 +113,11 @@ impl AudioSettings {
             },
             preload_audio_data: boolean(v, "preloadAudioData").unwrap_or(preload_default),
         };
-        // Keyed by platform name in Unity 6000.0 (e.g. `Android`, `Standalone`, `iPhone`), or by
-        // `BuildTargetGroup` number in older `.meta` files.
+        // Keyed by platform name in Unity 6000.0 (e.g. `Android`, `Standalone`, `iPhone`,
+        // `Nintendo Switch`, `Windows Store Apps`, `GameCoreScarlett`), or by `BuildTargetGroup`
+        // number in older `.meta` files.
         let group = build_target_group(build_target);
-        let canonical = if build_target == "iOS" { "iPhone" } else { build_target };
+        let canonical = canonical_platform_name(build_target);
         let platform = imp
             .get("platformSettingOverrides")
             .and_then(Value::as_map)
@@ -136,15 +137,29 @@ impl AudioSettings {
     }
 }
 
-/// The `BuildTargetGroup` number of a build target name, as audio overrides are keyed.
+/// The `BuildTargetGroup` number of a build target name, as older audio overrides are keyed.
 fn build_target_group(build_target: &str) -> Option<&'static str> {
     Some(match build_target {
         "Standalone" => "1",
         "iPhone" | "iOS" => "4",
         "Android" => "7",
         "WebGL" => "13",
+        "WSA" | "Metro" | "Windows Store Apps" | "WindowsStoreApps" => "14",
+        "Switch" | "Nintendo Switch" => "27",
         _ => return None,
     })
+}
+
+/// Canonical `BuildPipeline.GetBuildTargetGroupName` key used by Unity 6000.0 `.meta` files.
+fn canonical_platform_name(build_target: &str) -> &str {
+    match build_target {
+        "iOS" => "iPhone",
+        "WSA" | "Metro" | "WindowsStoreApps" => "Windows Store Apps",
+        "Switch" => "Nintendo Switch",
+        "Switch2" => "Nintendo Switch 2",
+        "GameCoreXboxSeries" => "GameCoreScarlett",
+        _ => build_target,
+    }
 }
 
 /// A decoded clip.
@@ -203,7 +218,9 @@ impl Importer for AudioImporter {
     // 7: a .meta that names no importer imports with the oldest settings (compressed in memory).
     // 8: tracker modules (.mod, .xm, .s3m, .it) decode to stereo PCM at output_sample_rate and
     //    carry `is_tracker`.
-    const VERSION: u32 = 8;
+    // 9: `platformSettingOverrides` resolves Unity 6000.0 canonical platform names (e.g. `iPhone`
+    //    for `iOS`, `Nintendo Switch` for `Switch`, `Windows Store Apps` for `WSA`).
+    const VERSION: u32 = 9;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedAudio> {
         let oldest = if self.guid_only_section {
@@ -632,9 +649,9 @@ AudioImporter:
     }
 
     #[test]
-    fn reads_string_keyed_platform_overrides_including_ios_alias() {
+    fn reads_string_keyed_platform_overrides_including_aliases() {
         let meta = unbound_yaml::parse_value(
-            "AudioImporter:\n  serializedVersion: 8\n  defaultSettings:\n    loadType: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n  platformSettingOverrides:\n    Android:\n      serializedVersion: 2\n      loadType: 2\n      sampleRateSetting: 2\n      sampleRateOverride: 22050\n      compressionFormat: 2\n      quality: 0.5\n      conversionMode: 1\n      preloadAudioData: 1\n    iPhone:\n      serializedVersion: 2\n      loadType: 1\n      sampleRateSetting: 1\n      sampleRateOverride: 48000\n      compressionFormat: 1\n      quality: 0.75\n      conversionMode: 0\n      preloadAudioData: 0\n",
+            "AudioImporter:\n  serializedVersion: 8\n  defaultSettings:\n    loadType: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n  platformSettingOverrides:\n    Android:\n      serializedVersion: 2\n      loadType: 2\n      sampleRateSetting: 2\n      sampleRateOverride: 22050\n      compressionFormat: 2\n      quality: 0.5\n      conversionMode: 1\n      preloadAudioData: 1\n    Nintendo Switch:\n      serializedVersion: 2\n      loadType: 1\n      sampleRateSetting: 2\n      sampleRateOverride: 32000\n      compressionFormat: 0\n      quality: 1\n      conversionMode: 0\n      preloadAudioData: 1\n    Windows Store Apps:\n      serializedVersion: 2\n      loadType: 2\n      sampleRateSetting: 2\n      sampleRateOverride: 24000\n      compressionFormat: 1\n      quality: 0.6\n      conversionMode: 0\n      preloadAudioData: 0\n    iPhone:\n      serializedVersion: 2\n      loadType: 1\n      sampleRateSetting: 1\n      sampleRateOverride: 48000\n      compressionFormat: 1\n      quality: 0.75\n      conversionMode: 0\n      preloadAudioData: 0\n",
         )
         .unwrap();
         let android = AudioSettings::read(&meta, "Android");
@@ -648,6 +665,12 @@ AudioImporter:
         let iphone = AudioSettings::read(&meta, "iPhone");
         assert_eq!(iphone.sample.load_type, LoadType::CompressedInMemory);
         assert_eq!(iphone.sample.sample_rate_override, 48000);
+        let switch = AudioSettings::read(&meta, "Switch");
+        assert_eq!(switch.sample.load_type, LoadType::CompressedInMemory);
+        assert_eq!(switch.sample.sample_rate_override, 32000);
+        let wsa = AudioSettings::read(&meta, "WSA");
+        assert_eq!(wsa.sample.load_type, LoadType::Streaming);
+        assert_eq!(wsa.sample.sample_rate_override, 24000);
     }
 
     fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
