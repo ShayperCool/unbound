@@ -135,6 +135,19 @@ namespace UnityEngine
         internal bool m_DrawnWithWind;
         /// <summary>The tree's local wind (spherical zones reach it), if it has one.</summary>
         internal SpeedTreeWindSystem.LocalWind m_LocalWind;
+        /// <summary>Cached boxed <c>_Wind</c> vector for non-SpeedTree <see cref="Tree"/> components.</summary>
+        Vector4 m_SimpleWindValue;
+        object m_SimpleWindBox;
+
+        internal object BoxSimpleWind(Vector4 value)
+        {
+            if (m_SimpleWindBox == null || !FloatBits.Same(m_SimpleWindValue, value))
+            {
+                m_SimpleWindValue = value;
+                m_SimpleWindBox = value;
+            }
+            return m_SimpleWindBox;
+        }
 
         public Tree() { }
 

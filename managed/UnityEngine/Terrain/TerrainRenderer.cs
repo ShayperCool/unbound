@@ -179,7 +179,7 @@ namespace UnityEngine
             for (int i = 0; i < prototypes.Length; i++)
                 anyLegacy |= (m_Legacy[i] = TerrainData.IsPersistentPrefab(prototypes[i]?.prefab) ? LegacyOf(prototypes[i]) : null) != null;
             if (anyLegacy) LayOutAtlas();
-            if (anyLegacy && Object.FindAnyObjectByType<WindZone>() != null)
+            if (anyLegacy && !Compat.RenderingMeasured && Object.FindAnyObjectByType<WindZone>() != null)
                 Warn("terrain trees drawn with the Soft Occlusion or Tree Creator shaders are not bent by wind zones in Unbound.");
             foreach (var tree in data.treeInstances)
             {

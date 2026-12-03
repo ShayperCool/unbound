@@ -36,6 +36,9 @@ namespace UnityEngine
             internal Material[] ImposterMaterials;
             /// <summary>The prefab's own scale (its root's lossy scale).</summary>
             internal Vector3 Scale;
+            /// <summary>Mesh bounds extents scaled by the prefab's own absolute scale, and the prototype's bendFactor.</summary>
+            internal Vector3 BoundsExtents;
+            internal float BendFactor;
             /// <summary>The bounds' height, top, and width (the farthest the bounds reach from
             /// the tree's axis across the ground, twice, padded); width over height.</summary>
             internal float Height, Top, Width, Ratio;
@@ -54,6 +57,8 @@ namespace UnityEngine
             internal readonly BoxedVectors Boxes = new BoxedVectors(4);
             internal object SquashBox;
             internal float Squash = float.NaN;
+            internal Matrix4x4 BendMatrix = Matrix4x4.identity;
+            internal object BendMatrixBox = s_Identity;
         }
 
         /// <summary>The width of a legacy tree's billboard over its bounds' widest reach (both
@@ -135,6 +140,8 @@ namespace UnityEngine
             {
                 Mesh = mesh,
                 Scale = prefab.transform.lossyScale,
+                BoundsExtents = Vector3.Scale(e, Abs(prefab.transform.lossyScale)),
+                BendFactor = prototype.bendFactor,
                 Height = 2f * e.y,
                 Top = c.y + e.y,
                 Width = reach * BillboardWidthScale,
@@ -329,27 +336,58 @@ namespace UnityEngine
             offset = Mathf.Max(0.1f, Mathf.Abs(pitch) >= 40f ? 3f * t * t - 2f * t * t * t : 0f);
         }
 
+        /// <summary>The cross-fade factor of a mesh tree at <paramref name="distance"/> (across the
+        /// ground): 1 up to the billboard start, falling by a smoothstep to 0 at the end of the fade.</summary>
+        internal static float FadeAt(float distance, float start, float fade)
+        {
+            if (!(fade > NoFade)) return 1f;
+            float t = Mathf.Clamp01((start + fade - distance) / fade);
+            return 3f * t * t - 2f * t * t * t;
+        }
+
         /// <summary>The squash of a mesh tree at <paramref name="distance"/> (across the ground):
         /// 1 up to the billboard start, falling by a smoothstep to <see cref="FullSquash"/> at the end
         /// of the fade.</summary>
         internal static float SquashAt(float distance, float start, float fade)
         {
-            if (!(fade > NoFade)) return 1f;
-            float t = Mathf.Clamp01((start + fade - distance) / fade);
-            float s = 3f * t * t - 2f * t * t * t;
+            float s = FadeAt(distance, start, fade);
             return (1f - s) * FullSquash + s;
         }
 
-        /// <summary>A legacy tree drawn as its mesh: its scales, color, squash and an unbent bend.</summary>
+        /// <summary>A legacy tree drawn as its mesh: its scales, color, squash, wind, and bend.</summary>
         void AddLegacyMesh(in TreePart part, float distance, float start, float fade, Vector3 viewDirection, float offsetFactor,
             FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
             var tree = part.Legacy;
             var p = tree.Prototype;
-            float squash = SquashAt(distance, start, fade);
+            float fadeFactor = FadeAt(distance, start, fade);
+            float squash = (1f - fadeFactor) * FullSquash + fadeFactor;
             var props = tree.Properties;
-            props[s_TerrainEngineBendTree] = s_Identity;
-            props[s_Wind] = s_NoWind;
+            if (Compat.RenderingMeasured)
+            {
+                var treeBounds = new Bounds(part.Position, new Vector3(
+                    2f * p.BoundsExtents.x * tree.WidthScale,
+                    2f * p.BoundsExtents.y * tree.HeightScale,
+                    2f * p.BoundsExtents.z * tree.WidthScale));
+                WindZone.CalculateTreeBend(treeBounds, p.BendFactor * fadeFactor, Time.timeSinceLevelLoad, out var bend, out var wind);
+                if (bend == Matrix4x4.identity)
+                {
+                    tree.BendMatrix = Matrix4x4.identity;
+                    tree.BendMatrixBox = s_Identity;
+                }
+                else if (tree.BendMatrix != bend)
+                {
+                    tree.BendMatrix = bend;
+                    tree.BendMatrixBox = bend;
+                }
+                props[s_TerrainEngineBendTree] = tree.BendMatrixBox;
+                props[s_Wind] = wind == Vector4.zero ? s_NoWind : tree.Boxes.Box(3, wind);
+            }
+            else
+            {
+                props[s_TerrainEngineBendTree] = s_Identity;
+                props[s_Wind] = s_NoWind;
+            }
             // A color: made linear in a linear-space project.
             var tint = (Color)tree.Color;
             props[s_TreeInstanceColor] = tree.Boxes.Box(0, QualitySettings.activeColorSpace == ColorSpace.Linear ? tint.linear : tint);
