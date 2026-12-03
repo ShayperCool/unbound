@@ -79,7 +79,7 @@ namespace UnityEngine.Tests
             Assert.Equal(-2f, BitConverter.UInt32BitsToSingle(wOne[4]));
             Assert.Equal(7f, BitConverter.UInt32BitsToSingle(wOne[9]));
 
-            // Single-leaf root header AABB uses the lowest primID's bounds.
+            // Single-leaf root header AABB uses order[0]: lowest primID on Medium/High, first Morton primitive on Low.
             var twoRev = new[]
             {
                 new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 20u },
@@ -90,6 +90,19 @@ namespace UnityEngine.Tests
             Assert.Equal(16, wRev.Length);
             Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wRev[4]));
             Assert.Equal(1f, BitConverter.UInt32BitsToSingle(wRev[7]));
+
+            var twoIdSwap = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 20u },
+            };
+            uint[] wIdSwapMed = GpuBvh.Build(leaf24, twoIdSwap);
+            Assert.Equal(2f, BitConverter.UInt32BitsToSingle(wIdSwapMed[4]));
+            Assert.Equal(3f, BitConverter.UInt32BitsToSingle(wIdSwapMed[7]));
+            var lowLeaf24 = leaf24; lowLeaf24.quality = GpuBvhBuildQuality.Low;
+            uint[] wIdSwapLow = GpuBvh.Build(lowLeaf24, twoIdSwap);
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wIdSwapLow[4]));
+            Assert.Equal(1f, BitConverter.UInt32BitsToSingle(wIdSwapLow[7]));
 
             var two = new[]
             {
@@ -138,7 +151,7 @@ namespace UnityEngine.Tests
             Assert.Equal((1u << 31) | ((1u << 29) + 5u), wBig[16]);
             Assert.Equal((1u << 31) | ((2u << 29) + 7u), wBig[17]);
 
-            // Collinear zero-area scrambled points split spatially along X rather than by array half.
+            // Collinear zero-area points use binned SAH (including asymmetric 3- and 4-point distributions).
             var collinear = new[]
             {
                 new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
@@ -150,6 +163,91 @@ namespace UnityEngine.Tests
             Assert.Equal(80, wCol.Length);
             Assert.Equal(1f, BitConverter.UInt32BitsToSingle(wCol[23]));
             Assert.Equal(100f, BitConverter.UInt32BitsToSingle(wCol[26]));
+
+            var colAsym3 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(40, 0, 0), upperBound = new Vector3(40, 0, 0), primID = 3u },
+            };
+            uint[] wColAsym3 = GpuBvh.Build(opts, colAsym3);
+            Assert.Equal(60, wColAsym3.Length);
+            Assert.Equal(40f, BitConverter.UInt32BitsToSingle(wColAsym3[20]));
+            Assert.Equal(100f, BitConverter.UInt32BitsToSingle(wColAsym3[23]));
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wColAsym3[26]));
+            Assert.Equal(1u, wColAsym3[51]);
+            Assert.Equal(3u, wColAsym3[55]);
+            Assert.Equal(2u, wColAsym3[59]);
+
+            var colAsym4 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(20, 0, 0), upperBound = new Vector3(20, 0, 0), primID = 3u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(40, 0, 0), upperBound = new Vector3(40, 0, 0), primID = 4u },
+            };
+            uint[] wColAsym4 = GpuBvh.Build(opts, colAsym4);
+            Assert.Equal(80, wColAsym4.Length);
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wColAsym4[20]));
+            Assert.Equal(20f, BitConverter.UInt32BitsToSingle(wColAsym4[23]));
+            Assert.Equal(40f, BitConverter.UInt32BitsToSingle(wColAsym4[26]));
+            Assert.Equal(100f, BitConverter.UInt32BitsToSingle(wColAsym4[29]));
+            Assert.Equal(1u, wColAsym4[67]);
+            Assert.Equal(3u, wColAsym4[71]);
+            Assert.Equal(4u, wColAsym4[75]);
+            Assert.Equal(2u, wColAsym4[79]);
+
+            // Non-ascending primIDs: Medium/High stably sort by primID across BLAS, TLAS, and coincident leaves; Low keeps Morton order.
+            var fourRevIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 40u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4, 0, 0), upperBound = new Vector3(5, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(6, 0, 0), upperBound = new Vector3(7, 1, 1), primID = 10u },
+            };
+            var blasLeaf2 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 2, maxLeafSize = 2, isTopLevel = false };
+            uint[] wBlasRev = GpuBvh.Build(blasLeaf2, fourRevIds);
+            Assert.Equal(48, wBlasRev.Length);
+            Assert.Equal(30u, wBlasRev[35]);
+            Assert.Equal(40u, wBlasRev[39]);
+            Assert.Equal(10u, wBlasRev[43]);
+            Assert.Equal(20u, wBlasRev[47]);
+
+            uint[] wTlasRev = GpuBvh.Build(tlasLeaf2, fourRevIds);
+            Assert.Equal(32, wTlasRev.Length);
+            Assert.Equal((1u << 31) | 30u, wTlasRev[16]);
+            Assert.Equal((1u << 31) | 10u, wTlasRev[17]);
+
+            var lowLeaf2 = blasLeaf2; lowLeaf2.quality = GpuBvhBuildQuality.Low;
+            uint[] wLowRev = GpuBvh.Build(lowLeaf2, fourRevIds);
+            Assert.Equal(48, wLowRev.Length);
+            Assert.Equal(40u, wLowRev[35]);
+            Assert.Equal(30u, wLowRev[39]);
+            Assert.Equal(20u, wLowRev[43]);
+            Assert.Equal(10u, wLowRev[47]);
+
+            var coincRev = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 10u },
+            };
+            uint[] wCoincRev = GpuBvh.Build(opts, coincRev);
+            Assert.Equal(60, wCoincRev.Length);
+            Assert.Equal(10u, wCoincRev[51]);
+            Assert.Equal(20u, wCoincRev[55]);
+            Assert.Equal(30u, wCoincRev[59]);
+
+            // Tiny subnormal centroid extent (scale overflow to +Infinity) degrades cleanly to fallback split without crashing.
+            var subnormal = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(0f, 0f, 0f), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1e-38f, 0f, 0f), upperBound = new Vector3(1e-38f, 0f, 0f), primID = 2u },
+            };
+            uint[] wSub = GpuBvh.Build(opts, subnormal);
+            Assert.Equal(40, wSub.Length);
+            Assert.Equal(1u, wSub[0]);
+            Assert.Equal(2u, wSub[1]);
 
             // Early-leaf SAH stop threshold: dx=1.4 stays single leaf, dx=1.6 splits.
             var med14 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 1, maxLeafSize = 4 };
