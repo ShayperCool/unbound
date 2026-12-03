@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/treewind/run.py gate"
+  ],
+  "summary": "treewind: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Wind/WindZone.cs",
+    "managed/UnityEngine/Terrain/TerrainTreeBillboards.cs",
+    "managed/UnityEngine/Terrain/TerrainRenderer.cs",
+    "managed/UnityEngine/Terrain/SpeedTreeWind.cs",
+    "managed/UnityEngine/Terrain/SpeedTreeWindSimulation.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Math/Mathf.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}
