@@ -219,12 +219,16 @@ namespace Unbound.Runtime.Playables
             if (src == null) return;
             var dst = GetOutputTexture(src.width, src.height);
             if (dst == null) return;
+            if (src.graphicsFormat != dst.graphicsFormat)
+                Stubs.Ignored("CameraPlayable non-LDR targetTexture format",
+                    $"CameraPlayable.Process copies {src.graphicsFormat} into a DefaultFormat.LDR ({dst.graphicsFormat}) temporary render texture; non-ARGB32 camera targets are unmeasured");
             Graphics.CopyTexture(src, dst);
         }
     }
 
     internal sealed class MaterialEffectKind : TexturePlayableKind
     {
+        static readonly int s_MainTex = Shader.PropertyToID("_MainTex");
         public Material Material;
         public int Pass;
 
@@ -248,6 +252,7 @@ namespace Unbound.Runtime.Playables
 
             int maxW = 0, maxH = 0;
             RenderTexture firstTex = null;
+            RenderTexture lastTex = null;
             int bound = 0;
             for (int i = 0; i < node.Inputs.Count && bound < texPropCount; i++)
             {
@@ -258,8 +263,8 @@ namespace Unbound.Runtime.Playables
                 {
                     if (tex.width > maxW) maxW = tex.width;
                     if (tex.height > maxH) maxH = tex.height;
-                    mat.SetTexture(firstTexPropId, tex);
                     if (firstTex == null) firstTex = tex;
+                    lastTex = tex;
                 }
                 bound++;
             }
@@ -268,10 +273,18 @@ namespace Unbound.Runtime.Playables
             var dst = GetOutputTexture(maxW, maxH);
             if (dst == null) return;
 
-            var prevActive = RenderTexture.active;
+            if (firstTexPropId != s_MainTex)
+            {
+                Stubs.Ignored("MaterialEffectPlayable non-_MainTex first texture property",
+                    "MaterialEffectPlayable with a shader whose first texture property is not _MainTex is unmeasured");
+                mat.SetTexture(firstTexPropId, lastTex);
+            }
+
+            var prevActive = RenderTexture.ActiveTarget;
             var saved = GfxStream.Current;
             try
             {
+                GfxStream.Scissor(null);
                 GfxStream.SetTarget(dst.EnsureCreated());
                 GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.black, 1f);
                 Immediate.Blit(firstTex, dst, mat, Pass, Vector2.one, Vector2.zero);
@@ -340,10 +353,11 @@ namespace Unbound.Runtime.Playables
             var mat = GetMixMaterial();
             if (mat == null) return;
 
-            var prevActive = RenderTexture.active;
+            var prevActive = RenderTexture.ActiveTarget;
             var saved = GfxStream.Current;
             try
             {
+                GfxStream.Scissor(null);
                 GfxStream.SetTarget(dst.EnsureCreated());
                 GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.black, 1f);
                 mat.SetTexture(s_MainTex, tex0);
@@ -402,37 +416,44 @@ namespace Unbound.Runtime.Playables
             OutputSystems.Register(typeof(TexturePlayableOutput), s_Instance);
         }
 
-        static void ProcessSubtree(PlayableNode node, int viaPort, double parentDelay, int depth)
+        static void ProcessSubtree(PlayableNode node, int viaPort, bool parentPlaying, double parentDelay, int depth)
         {
             if (node == null || node.Destroyed || depth > MaxDepth) return;
-            double childDelay = parentDelay + node.Delay;
-            if (node.Traversal == PlayableTraversalMode.Passthrough)
+            if (node.Delay > 0.0)
+                Stubs.Ignored("TexturePlayableOutput node delay",
+                    "non-zero Playable.SetDelay on a texture playable graph is unmeasured");
+            double effectiveDelay = parentDelay + node.Delay;
+            bool playing = parentPlaying && node.State == PlayState.Playing;
+            if (playing)
             {
-                if (node.Inputs.Count > 0)
+                if (node.Traversal == PlayableTraversalMode.Passthrough)
                 {
-                    int index = viaPort >= 0 && viaPort < node.Inputs.Count ? viaPort : 0;
-                    var i = node.Inputs[index];
-                    if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, childDelay, depth + 1);
+                    if (viaPort >= 0 && viaPort < node.Inputs.Count)
+                    {
+                        var i = node.Inputs[viaPort];
+                        if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, true, effectiveDelay, depth + 1);
+                    }
                 }
-            }
-            else
-            {
-                for (int k = 0; k < node.Inputs.Count; k++)
+                else
                 {
-                    var i = node.Inputs[k];
-                    if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, childDelay, depth + 1);
+                    for (int k = 0; k < node.Inputs.Count; k++)
+                    {
+                        var i = node.Inputs[k];
+                        if (i.Node != null) ProcessSubtree(i.Node, i.SourcePort, true, effectiveDelay, depth + 1);
+                    }
                 }
+                if (effectiveDelay <= 0.0 && node.Kind is TexturePlayableKind kind)
+                    kind.Process(node);
             }
-            if (parentDelay <= 0.0 && node.State == PlayState.Playing && node.Kind is TexturePlayableKind kind)
-                kind.Process(node);
         }
 
         static void ClearTarget(RenderTexture target)
         {
-            var prevActive = RenderTexture.active;
+            var prevActive = RenderTexture.ActiveTarget;
             var saved = GfxStream.Current;
             try
             {
+                GfxStream.Scissor(null);
                 GfxStream.SetTarget(target.EnsureCreated());
                 GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil, Color.clear, 1f);
             }
@@ -445,7 +466,7 @@ namespace Unbound.Runtime.Playables
 
         public void Process(PlayableOutputData output, double dt, bool seek)
         {
-            if (!Compat.RenderingMeasured)
+            if (!Compat.RenderingMeasured || SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore)
             {
                 if (output.Source != null)
                     Stubs.NotImplemented(DrawingKey);
@@ -456,7 +477,7 @@ namespace Unbound.Runtime.Playables
             var target = (output.Engine as TextureOutputState)?.Target;
             if (target != null && output.Source != null)
             {
-                ProcessSubtree(output.Source, output.SourcePort, 0.0, 0);
+                ProcessSubtree(output.Source, output.SourcePort, true, 0.0, 0);
                 var srcTex = (output.Source.Kind as TexturePlayableKind)?.GetTexture();
                 if (srcTex == null)
                     ClearTarget(target);
