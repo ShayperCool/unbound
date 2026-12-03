@@ -194,7 +194,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < opaqueCount; i++)
             {
                 var item = s_Items[i];
-                if (!ObjectMotion(item, out var previous, out bool moving, out bool force) || !moving) continue;
+                if (!ObjectMotion(item, out var previous, out bool moving, out bool force, srp: false) || !moving) continue;
                 var info = ShaderPassInfo.Of(item.Material.shader);
                 int own = -1;
                 if (info != null && !item.Material.PassDisabled("MotionVectors"))
@@ -232,11 +232,40 @@ namespace Unbound.Runtime
         /// tests/projects/urp motion_blur_skinned*). Unbound draws such a skin with another matrix
         /// than that one (the identity: in world space); its previous matrix places this frame's
         /// skin where the object matrix was (the kept matrix times the current inverse).</summary>
-        internal static bool ObjectMotion(in DrawItem item, out Matrix4x4 previous, out bool moving, out bool forceNoMotion)
+        internal static bool ObjectMotion(in DrawItem item, out Matrix4x4 previous, out bool moving, out bool forceNoMotion, bool srp = true)
         {
             previous = default;
             moving = forceNoMotion = false;
             var renderer = item.Renderer;
+            // Queued Graphics.Render* draws with RenderParams.motionVectorMode != Camera
+            // (measured on Unity 6000.0.71f1, tests/projects/renderparams):
+            // - SRP: Object uses prevObjectToWorld (or identity when null) with moving = (previous != Model);
+            //   ForceNoMotion uses identity with forceNoMotion = true and moving = true.
+            // - Built-in RP: Object without prevObjectToWorld falls back to camera motion (returns false);
+            //   Object with prevObjectToWorld uses it; ForceNoMotion zeroes camera motion.
+            if (renderer == null)
+            {
+                if (!Compat.RenderingMeasured || item.Lighting == null) return false;
+                var qMode = item.MotionVectorMode;
+                if (qMode == MotionVectorGenerationMode.Camera) return false;
+                if (qMode == MotionVectorGenerationMode.ForceNoMotion)
+                {
+                    previous = srp ? Matrix4x4.identity : item.Model;
+                    forceNoMotion = true;
+                    moving = true;
+                    return true;
+                }
+                if (!srp)
+                {
+                    if (item.PrevObjectToWorld is not Matrix4x4 prev) return false;
+                    previous = prev;
+                    moving = prev != item.Model;
+                    return true;
+                }
+                previous = item.PrevObjectToWorld ?? Matrix4x4.identity;
+                moving = previous != item.Model;
+                return true;
+            }
             // A draw a script set up has no object motion; an effect's draws are set up as its
             // outputs ask (instances, indirect arguments) and have.
             if (item.Setup.HasValue && renderer is not UnityEngine.VFX.VFXRenderer) return false;

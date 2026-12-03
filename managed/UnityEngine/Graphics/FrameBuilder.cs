@@ -136,6 +136,14 @@ namespace Unbound.Runtime
             /// <summary>A Graphics.RenderMesh / DrawMesh draw's rendering layer mask (a renderer's
             /// draws read their renderer's; null for engine-made draws).</summary>
             internal uint? RenderingLayerMask;
+            /// <summary>A RenderParams draw's rendererPriority (a renderer's draws read their
+            /// renderer's).</summary>
+            internal int RendererPriority;
+            /// <summary>A RenderParams draw's motionVectorMode (Camera for legacy DrawMesh and
+            /// engine-made draws).</summary>
+            internal MotionVectorGenerationMode MotionVectorMode;
+            /// <summary>A Graphics.RenderMesh draw's explicit prevObjectToWorld, if supplied.</summary>
+            internal Matrix4x4? PrevObjectToWorld;
             /// <summary>A BatchRendererGroup draw command's draw; null for others.</summary>
             internal BatchCulling.DrawRef? Dots;
         }
@@ -1080,7 +1088,9 @@ namespace Unbound.Runtime
                     if (shadows.HasValue ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
                     if ((filtering.layerMask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
                     if ((filtering.renderingLayerMask & renderer.renderingLayerMask) == 0) continue;
-                    if (filtering.excludeMotionVectorObjects && renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) continue;
+                    if (filtering.excludeMotionVectorObjects && (Compat.RenderingMeasured
+                        ? renderer.motionVectorGenerationMode != MotionVectorGenerationMode.Camera
+                        : renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object)) continue;
                     if (!allLayers)
                     {
                         int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(renderer));
@@ -1117,6 +1127,8 @@ namespace Unbound.Runtime
                     stripLight, shadowCamDistances, shadowSpherical, shadowCamPos, shadowCamForward,
                     q.Layer, true)) continue;
                 if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
+                if (!shadows.HasValue && Compat.RenderingMeasured && filtering.excludeMotionVectorObjects
+                    && q.MotionVectorMode != MotionVectorGenerationMode.Camera) continue;
                 if (!defaultSortingLayer) continue;
                 if (ProceduralMeshes.IsIndirectQuads(q))
                 {
@@ -1377,7 +1389,9 @@ namespace Unbound.Runtime
                     properties = BakedLighting.ApplyProbes(lighting.Anchor != null ? lighting.Anchor.position : lighting.ProbePosition ?? item.Bounds.center, properties);
                 properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, srp);
             }
-            properties = WithRenderingLayer(item.Renderer != null ? item.Renderer.renderingLayerMask : item.RenderingLayerMask, properties);
+            var rlm = item.Renderer != null ? item.Renderer.renderingLayerMask : item.RenderingLayerMask;
+            if (!srp && Compat.RenderingMeasured && rlm.HasValue) rlm = 0u;
+            properties = WithRenderingLayer(rlm, properties);
             if (extra != null)
             {
                 var merged = DrawPropertyPool.Copy(properties);
@@ -1637,7 +1651,9 @@ namespace Unbound.Runtime
             }
             if (priority)
             {
-                c = (a.Renderer != null ? a.Renderer.rendererPriority : 0).CompareTo(b.Renderer != null ? b.Renderer.rendererPriority : 0);
+                int pa = a.Renderer != null ? a.Renderer.rendererPriority : (Compat.RenderingMeasured ? a.RendererPriority : 0);
+                int pb = b.Renderer != null ? b.Renderer.rendererPriority : (Compat.RenderingMeasured ? b.RendererPriority : 0);
+                c = pa.CompareTo(pb);
                 if (c != 0) return c;
             }
             if (queue)
@@ -2387,6 +2403,9 @@ namespace Unbound.Runtime
                 CullBounds = q.WorldBounds ?? bounds,
                 Layer = q.Layer,
                 RenderingLayerMask = q.RenderingLayerMask,
+                RendererPriority = q.RendererPriority,
+                MotionVectorMode = q.MotionVectorMode,
+                PrevObjectToWorld = q.PrevObjectToWorld,
             };
         }
 

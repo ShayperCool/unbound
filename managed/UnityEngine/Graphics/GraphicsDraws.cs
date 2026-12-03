@@ -207,7 +207,7 @@ namespace UnityEngine
         public static void RenderMesh(in RenderParams rparams, Mesh mesh, int submeshIndex, Matrix4x4 objectToWorld, Matrix4x4? prevObjectToWorld = null)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
-            Render(rparams, mesh, submeshIndex, objectToWorld, null);
+            Render(rparams, mesh, submeshIndex, objectToWorld, null, null, prevObjectToWorld);
         }
 
         /// <summary>A RenderParams draw queued for this frame's cameras: its material, layer, camera,
@@ -215,7 +215,8 @@ namespace UnityEngine
         /// settings; <paramref name="setup"/> for instanced or indirect draws. Set world bounds go
         /// with the draw: cameras cull and sort it by them ("Used to cull and sort the rendered
         /// geometry", RenderParams.worldBounds), each draw of one call alike.</summary>
-        static void Render(in RenderParams rparams, Mesh mesh, int submeshIndex, Matrix4x4 objectToWorld, DrawSetup? setup, Dictionary<int, object> properties = null)
+        static void Render(in RenderParams rparams, Mesh mesh, int submeshIndex, Matrix4x4 objectToWorld, DrawSetup? setup,
+            Dictionary<int, object> properties = null, Matrix4x4? prevObjectToWorld = null)
         {
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
             int queued = Immediate.Queued.Count;
@@ -229,17 +230,25 @@ namespace UnityEngine
                 entry.WorldBounds = rparams.worldBounds;
                 Immediate.Queued[queued] = entry;
             }
-            WithRenderingLayerMask(queued, rparams.renderingLayerMask);
+            WithRenderParams(queued, rparams, prevObjectToWorld);
         }
 
-        /// <summary>A RenderParams call's renderingLayerMask on every draw it queued (from
-        /// <paramref name="from"/> on): what scriptable pipeline renderer lists filter them by.</summary>
-        static void WithRenderingLayerMask(int from, uint mask)
+        /// <summary>Stamps a RenderParams call's renderingLayerMask, rendererPriority,
+        /// motionVectorMode, and optional prevObjectToWorld onto every draw it queued (from
+        /// <paramref name="from"/> on): measured on Unity 6000.0.71f1,
+        /// tests/projects/renderparams.</summary>
+        static void WithRenderParams(int from, in RenderParams rparams, Matrix4x4? prevObjectToWorld = null)
         {
             for (int i = from; i < Immediate.Queued.Count; i++)
             {
                 var entry = Immediate.Queued[i];
-                entry.RenderingLayerMask = mask;
+                entry.RenderingLayerMask = rparams.renderingLayerMask;
+                if (Compat.RenderingMeasured)
+                {
+                    entry.RendererPriority = rparams.rendererPriority;
+                    entry.MotionVectorMode = rparams.motionVectorMode;
+                    entry.PrevObjectToWorld = prevObjectToWorld;
+                }
                 Immediate.Queued[i] = entry;
             }
         }
@@ -283,7 +292,7 @@ namespace UnityEngine
             // The entity's sort key is the bounds' centre, ties within the call kept in call
             // order (Unbound's choice, unmeasured).
             WithWorldBounds(queued, automatic ? bounds : rparams.worldBounds);
-            WithRenderingLayerMask(queued, rparams.renderingLayerMask);
+            WithRenderParams(queued, rparams);
         }
 
         public static void RenderMeshInstanced<T>(in RenderParams rparams, Mesh mesh, int submeshIndex, T[] instanceData, int instanceCount = -1, int startInstance = 0) where T : unmanaged
@@ -307,14 +316,14 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ RenderPrimitives, RenderMeshIndirect, RenderMeshPrimitives
 
-        /// <summary>The RenderParams settings these draws do not act on yet, each warned once:
-        /// non-default rendering layer mask, renderer priority and motion vector mode. The world
-        /// bounds are honoured (cameras cull and sort the draw by them in FrameBuilder.CollectQueued), so
-        /// they are not warned.
+        /// <summary>The RenderParams settings unmeasured release families do not act on yet, each
+        /// warned once: non-default rendering layer mask, renderer priority and motion vector mode.
+        /// Measured for Unity 6000.0.71f1 in tests/projects/renderparams.
         /// The instance ID (Scene view picking) and the Scene culling mask are Editor scene-view
         /// settings a game's cameras do not observe.</summary>
         static void WarnUnhonoured(in RenderParams rparams, string method)
         {
+            if (Compat.RenderingMeasured) return;
             uint defaultMask = RenderingLayerMask.defaultRenderingLayerMask;
             if (rparams.renderingLayerMask != defaultMask) Stubs.Ignored("Graphics.Render* RenderParams.renderingLayerMask");
             if (rparams.rendererPriority != 0) Stubs.Ignored("Graphics.Render* RenderParams.rendererPriority");
