@@ -270,6 +270,8 @@ namespace UnityEngine
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
             if (!rparams.material.enableInstancing) throw new InvalidOperationException("Material needs to enable instancing for use with RenderMeshInstanced.");
             if (stride < 64) throw new InvalidOperationException("The instance data must start with an object-to-world Matrix4x4.");
+            if (Compat.RenderingMeasured && stride > 64 && rparams.motionVectorMode != MotionVectorGenerationMode.Camera)
+                Stubs.Ignored("Graphics.RenderMeshInstanced custom struct prevObjectToWorld", "per-instance prevObjectToWorld fields in custom instance structs are unmeasured");
             int available = data.Length / stride;
             if (instanceCount < 0) instanceCount = available - startInstance;
             if (startInstance < 0 || startInstance + instanceCount > available) throw new ArgumentOutOfRangeException(nameof(startInstance), "instance range out of the data's bounds");

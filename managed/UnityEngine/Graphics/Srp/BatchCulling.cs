@@ -540,7 +540,9 @@ namespace Unbound.Runtime
                     if (shadows ? filter.shadowCastingMode == ShadowCastingMode.Off : filter.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
                     if ((filtering.layerMask & (1 << filter.layer)) == 0) continue;
                     if ((filtering.renderingLayerMask & filter.renderingLayerMask) == 0) continue;
-                    if (filtering.excludeMotionVectorObjects && filter.motionMode == MotionVectorGenerationMode.Object) continue;
+                    if (filtering.excludeMotionVectorObjects && (Compat.RenderingMeasured
+                        ? filter.motionMode != MotionVectorGenerationMode.Camera
+                        : filter.motionMode == MotionVectorGenerationMode.Object)) continue;
                     switch (range.drawCommandsType)
                     {
                         case BatchDrawCommandType.Direct:

@@ -700,8 +700,9 @@ namespace UnityEngine.Rendering
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
                     ulong materialHandle = material.Sync(profileDraw: false);
                     c.ObserveMaterialDraw(material);
+                    bool srp = GraphicsSettings.currentRenderPipeline != null || RenderPipelineManager.currentPipeline != null;
                     GfxStream.Draw(mesh.Sync(), submeshIndex, materialHandle, pass, model, Color.white,
-                        properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values), flipWinding: renderer.DrawFlipWinding(model));
+                        properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values, srp), flipWinding: renderer.DrawFlipWinding(model));
                     return;
                 }
                 // Other renderers (sprites, lines, ...) draw the geometry they draw for a camera,
@@ -718,8 +719,9 @@ namespace UnityEngine.Rendering
                     if (items.Count > 1 && i != submeshIndex) continue;
                     material.MarkProfilerDrawEmitted();
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    bool srp = GraphicsSettings.currentRenderPipeline != null || RenderPipelineManager.currentPipeline != null;
                     GfxStream.Draw(item.Mesh, item.Submesh, handle, pass, item.Model, item.Color, item.MainTexture, item.ClipEnabled ? item.Clip : (Rect?)null,
-                        Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, item.Properties), tint: item.Tint);
+                        Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, item.Properties, srp), tint: item.Tint);
                 }
             });
         }
