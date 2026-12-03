@@ -77,14 +77,17 @@ namespace UnityEngine
 
         public EventType type
         {
-            get => UsesMouseButtonClip && OutsideGroupClip ? EventType.Ignore : m_Type;
+            get
+            {
+                if (!Compat.GuiMouseButtonClipMeasured) return m_Type;
+                if (!GUI.enabled)
+                    return m_Type is EventType.Repaint or EventType.Layout or EventType.Used ? m_Type : EventType.Ignore;
+                if (!GUIClip.enabled && m_Type is EventType.MouseDown or EventType.MouseUp or EventType.DragUpdated or EventType.DragPerform or EventType.ContextClick)
+                    return EventType.Ignore;
+                return m_Type;
+            }
             set => m_Type = value;
         }
-
-        bool UsesMouseButtonClip => (m_Type is EventType.MouseDown or EventType.MouseUp)
-            && Compat.GuiMouseButtonClipMeasured && ReferenceEquals(s_Current, this) && GUIClip.enabled;
-
-        bool OutsideGroupClip => GUIClip.Depth > 1 && !GUIClip.visibleRect.Contains(m_MousePosition);
 
         public Vector2 mousePosition
         {
@@ -192,10 +195,36 @@ namespace UnityEngine
 
         internal bool isDirectManipulationDevice => m_PointerType == PointerType.Pen || m_PointerType == PointerType.Touch;
 
-        /// <summary>The event's type as a control sees it: mouse events belong to the control
-        /// holding the mouse (the hot control), and a disabled GUI ignores input.</summary>
+        /// <summary>The event's type as a control sees it: filters by <see cref="GUI.enabled"/>,
+        /// <see cref="GUIClip.enabled"/>, <see cref="GUIUtility.hotControl"/>, and
+        /// <see cref="GUIUtility.keyboardControl"/> (measured on Unity 6000.0.71f1,
+        /// tests/projects/eventtypefilter and tests/projects/editortogglegroup).</summary>
         public EventType GetTypeForControl(int controlID)
         {
+            if (Compat.GuiMouseButtonClipMeasured)
+            {
+                int hot = GUIUtility.hotControl;
+                if (hot == 0) return type;
+                switch (m_Type)
+                {
+                    case EventType.MouseDown:
+                    case EventType.MouseUp:
+                    case EventType.MouseMove:
+                    case EventType.MouseDrag:
+                    case EventType.MouseEnterWindow:
+                    case EventType.MouseLeaveWindow:
+                        if (!GUI.enabled) return EventType.Ignore;
+                        return GUIClip.enabled || hot == controlID ? m_Type : EventType.Ignore;
+                    case EventType.KeyDown:
+                    case EventType.KeyUp:
+                    case EventType.ScrollWheel:
+                        if (!GUI.enabled) return EventType.Ignore;
+                        return GUIClip.enabled || hot == controlID || GUIUtility.keyboardControl == controlID ? m_Type : EventType.Ignore;
+                    default:
+                        return m_Type;
+                }
+            }
+
             switch (m_Type)
             {
                 case EventType.Repaint:
@@ -204,10 +233,8 @@ namespace UnityEngine
                     return m_Type;
             }
             if (!GUI.enabled) return EventType.Ignore;
-            int hot = GUIUtility.hotControl;
-            if (UsesMouseButtonClip)
-                return !OutsideGroupClip || (hot != 0 && hot == controlID) ? m_Type : EventType.Ignore;
-            if (hot != 0 && hot != controlID)
+            int legacyHot = GUIUtility.hotControl;
+            if (legacyHot != 0 && legacyHot != controlID)
             {
                 switch (m_Type)
                 {
@@ -341,17 +368,18 @@ namespace UnityEngine
 
         public override string ToString()
         {
+            var t = Compat.GuiMouseButtonClipMeasured ? type : m_Type;
             if (isKey)
             {
                 if (m_Character == '\0')
-                    return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event:{0}   Character:\\0   Modifiers:{1}   KeyCode:{2}", m_Type, m_Modifiers, m_KeyCode);
-                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event:{0}   Character:{1}   Modifiers:{2}   KeyCode:{3}", new object[] { m_Type, (int)m_Character, m_Modifiers, m_KeyCode });
+                    return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event:{0}   Character:\\0   Modifiers:{1}   KeyCode:{2}", t, m_Modifiers, m_KeyCode);
+                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event:{0}   Character:{1}   Modifiers:{2}   KeyCode:{3}", new object[] { t, (int)m_Character, m_Modifiers, m_KeyCode });
             }
             if (isMouse)
-                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event: {0}   Position: {1} Modifiers: {2}", m_Type, m_MousePosition, m_Modifiers);
-            if (m_Type == EventType.ExecuteCommand || m_Type == EventType.ValidateCommand)
-                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event: {0}  \"{1}\"", m_Type, m_CommandName);
-            return Unbound.MonoNumberFormat.ObjectToString(m_Type);
+                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event: {0}   Position: {1} Modifiers: {2}", t, m_MousePosition, m_Modifiers);
+            if (t == EventType.ExecuteCommand || t == EventType.ValidateCommand)
+                return Unbound.MonoNumberFormat.Format(System.Globalization.CultureInfo.InvariantCulture, "Event: {0}  \"{1}\"", t, m_CommandName);
+            return Unbound.MonoNumberFormat.ObjectToString(t);
         }
     }
 }
