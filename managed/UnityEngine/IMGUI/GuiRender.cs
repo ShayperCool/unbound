@@ -27,6 +27,10 @@ namespace UnityEngine
         // that replaces Event.current during the pass gets the pass's mouse position inside a clip
         // (matches the Unity 6000.0.71f1 Editor, tests/projects/imguitreeview script/*).
         static Vector2 s_WindowMouse;
+        // Whether the current clip's visible rect contains the pass's mouse position. Starts false
+        // before any GUI pass and is retained across End() (measured: tests/projects/defaultstate
+        // CoreControl/Small/event/changed/mouseDown and tests/projects/eventtypefilter between.*).
+        static bool s_Enabled;
 
         // A game OnGUI's root clip: GUIClip.visibleRect and topmostRect are (-10000, -10000,
         // 40000, 40000) there, so a group beyond the screen keeps its whole visible rect
@@ -34,6 +38,15 @@ namespace UnityEngine
         // for that root (EditorGUIUtility.CalcContextWidth). Drawing stays within s_DrawBounds.
         static readonly Rect k_RootClip = new Rect(-10000f, -10000f, 40000f, 40000f);
         static Rect s_DrawBounds;
+
+        static void RecomputeEnabled()
+        {
+            // At the root clip (OnGUI or IMGUIContainer) GUIClip.enabled is true even when the
+            // container's worldBound does not contain the cursor (tests/projects/imguicontainer
+            // mouse.down); nested clips (Depth > 1) enable only when the mouse lies inside them.
+            s_Enabled = s_Stack.Count == 1
+                || (s_Stack.Count > 1 && Top.Visible.Contains((Vector2)s_Inverse.MultiplyPoint(s_WindowMouse)));
+        }
 
         /// <summary>Starts a GUI pass over the whole screen.</summary>
         internal static void Begin(Rect screen)
@@ -44,11 +57,13 @@ namespace UnityEngine
             s_Matrix = Matrix4x4.identity;
             s_Inverse = Matrix4x4.identity;
             s_WindowMouse = Event.current != null ? Event.current.mousePosition : default;
+            RecomputeEnabled();
         }
 
         /// <summary>Ends a GUI pass: no clips, as before any pass, so GUI functions called between
         /// passes throw as outside OnGUI (measured: tests/projects/guioutside between.*, the same
-        /// answers as before the first OnGUI).</summary>
+        /// answers as before the first OnGUI). <see cref="s_Enabled"/> is preserved so post-OnGUI
+        /// event filtering matches Unity 6000.0 (tests/projects/eventtypefilter between.*).</summary>
         internal static void End()
         {
             s_Stack.Clear();
@@ -56,8 +71,12 @@ namespace UnityEngine
             s_Inverse = Matrix4x4.identity;
         }
 
-        /// <summary>The clips as outside OnGUI (<see cref="End"/>).</summary>
-        internal static void ClearForTests() => End();
+        /// <summary>The clips as before any GUI pass (for unit tests).</summary>
+        internal static void ClearForTests()
+        {
+            End();
+            s_Enabled = false;
+        }
 
         /// <summary>Starts the GUI of a UI Toolkit IMGUIContainer: its coordinates start at
         /// <paramref name="origin"/> and <paramref name="clip"/> (absolute) is all it shows. Not a
@@ -70,6 +89,7 @@ namespace UnityEngine
             s_Matrix = Matrix4x4.identity;
             s_Inverse = Matrix4x4.identity;
             s_WindowMouse = Event.current != null ? Event.current.mousePosition + origin : default;
+            RecomputeEnabled();
         }
 
         /// <summary>The clips and matrix of a GUI pass that another one interrupts.</summary>
@@ -79,9 +99,18 @@ namespace UnityEngine
             internal Matrix4x4 Matrix, Inverse;
             internal Vector2 WindowMouse;
             internal Rect DrawBounds;
+            internal bool Enabled;
         }
 
-        internal static State Save() => new State { Stack = s_Stack.ToArray(), Matrix = s_Matrix, Inverse = s_Inverse, WindowMouse = s_WindowMouse, DrawBounds = s_DrawBounds };
+        internal static State Save() => new State
+        {
+            Stack = s_Stack.ToArray(),
+            Matrix = s_Matrix,
+            Inverse = s_Inverse,
+            WindowMouse = s_WindowMouse,
+            DrawBounds = s_DrawBounds,
+            Enabled = s_Enabled,
+        };
 
         internal static void Restore(State state)
         {
@@ -91,11 +120,12 @@ namespace UnityEngine
             s_Inverse = state.Inverse;
             s_WindowMouse = state.WindowMouse;
             s_DrawBounds = state.DrawBounds;
+            s_Enabled = state.Enabled;
         }
 
         internal static int Depth => s_Stack.Count;
 
-        internal static bool enabled => s_Stack.Count > 0;
+        internal static bool enabled => Compat.GuiMouseButtonClipMeasured ? s_Enabled : s_Stack.Count > 0;
 
         static Entry Top => s_Stack.Count > 0 ? s_Stack[s_Stack.Count - 1] : new Entry { Rect = ScreenRect, Visible = ScreenRect };
 
@@ -110,6 +140,7 @@ namespace UnityEngine
             var visible = Intersect(parent.Visible, abs);
             var entry = new Entry { Rect = abs, Visible = visible, Offset = abs.position + scrollOffset + renderOffset };
             s_Stack.Add(entry);
+            RecomputeEnabled();
             ApplyMouse();
         }
 
@@ -121,6 +152,7 @@ namespace UnityEngine
                 return;
             }
             s_Stack.RemoveAt(s_Stack.Count - 1);
+            RecomputeEnabled();
             ApplyMouse();
         }
 
@@ -183,6 +215,7 @@ namespace UnityEngine
             }
             s_Matrix = m;
             s_Inverse = m.inverse;
+            RecomputeEnabled();
             ApplyMouse();
         }
 

@@ -682,8 +682,10 @@ namespace Unbound.Runtime
         /// in Unity 6000.0.71f1 (tests/projects/editortogglegroup).</summary>
         internal static bool GuiControlKeySubmitMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Mouse-button events and explicit mouse capture across GUI group clips in
-        /// Unity 6000.0.71f1 (tests/projects/editortogglegroup).</summary>
+        /// <summary>Event.type, Event.GetTypeForControl, GUIClip.enabled, and explicit mouse
+        /// capture across GUI group clips in Unity 6000.0.71f1
+        /// (tests/projects/editortogglegroup, tests/projects/eventtypefilter, and
+        /// tests/projects/defaultstate CoreControl/Small/event/changed/mouseDown).</summary>
         internal static bool GuiMouseButtonClipMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Explicit group size options keep the opposite axis's outer child margins
