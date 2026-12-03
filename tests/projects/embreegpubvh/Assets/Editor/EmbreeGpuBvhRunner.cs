@@ -227,6 +227,142 @@ public static class EmbreeGpuBvhRunner
             };
             Emit("build.coincident.three", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, coincident))));
 
+            // TLAS multi-prim leaves and primID >= 2^29
+            var tlasLeaf2Opts = new GpuBvhBuildOptions
+            {
+                quality = GpuBvhBuildQuality.Medium,
+                minLeafSize = 2,
+                maxLeafSize = 2,
+                allowPrimitiveSplits = false,
+                isTopLevel = true,
+            };
+            var fourIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4, 0, 0), upperBound = new Vector3(5, 1, 1), primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(6, 0, 0), upperBound = new Vector3(7, 1, 1), primID = 40u },
+            };
+            Emit("tlas.four.leaf2", TryEval(() => FmtWords(GpuBvh.Build(tlasLeaf2Opts, fourIds))));
+            var bigIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = (1u << 29) + 5u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = (2u << 29) + 7u },
+            };
+            Emit("tlas.largePrimId", TryEval(() => FmtWords(GpuBvh.Build(topOpts, bigIds))));
+
+            // Asymmetric 3-prim and 5-prim splits
+            var rightHeavy = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(10, 0, 0), upperBound = new Vector3(11, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(12, 0, 0), upperBound = new Vector3(13, 1, 1), primID = 30u },
+            };
+            Emit("asym.three.rightHeavy", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, rightHeavy))));
+            var five = new GpuBvhPrimitiveDescriptor[5];
+            for (uint i = 0; i < 5; i++)
+                five[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i * 2, 0, 0), upperBound = new Vector3(i * 2 + 1, 1, 1), primID = 10u + i };
+            Emit("asym.five.line", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, five))));
+
+            // Early-leaf SAH stop threshold controls (minLeafSize=1, maxLeafSize=4)
+            var med14 = new GpuBvhBuildOptions
+            {
+                quality = GpuBvhBuildQuality.Medium,
+                minLeafSize = 1,
+                maxLeafSize = 4,
+                allowPrimitiveSplits = false,
+                isTopLevel = false,
+            };
+            var ov14 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0, 0), upperBound = new Vector3(1f, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1.4f, 0, 0), upperBound = new Vector3(2.4f, 1, 1), primID = 20u },
+            };
+            var ov16 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0, 0), upperBound = new Vector3(1f, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1.6f, 0, 0), upperBound = new Vector3(2.6f, 1, 1), primID = 20u },
+            };
+            Emit("overlap.two.1.4", TryEval(() => FmtWords(GpuBvh.Build(med14, ov14))));
+            Emit("overlap.two.1.6", TryEval(() => FmtWords(GpuBvh.Build(med14, ov16))));
+
+            // Collinear zero-area scrambled points
+            var colScrambled = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1, 0, 0), upperBound = new Vector3(1, 0, 0), primID = 3u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(101, 0, 0), upperBound = new Vector3(101, 0, 0), primID = 4u },
+            };
+            Emit("collinear.scrambled.max1", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, colScrambled))));
+            Emit("collinear.scrambled.max4", TryEval(() => FmtWords(GpuBvh.Build(med14, colScrambled))));
+
+            // Single-leaf root header AABB disambiguation controls
+            var twoRev = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
+            };
+            var twoIdSwap = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 20u },
+            };
+            var twoYMix = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 2, 0), upperBound = new Vector3(1, 3, 1), primID = 20u },
+            };
+            Emit("singleLeaf.two.rev", TryEval(() => FmtWords(GpuBvh.Build(leaf4Opts, twoRev))));
+            Emit("singleLeaf.two.idSwap", TryEval(() => FmtWords(GpuBvh.Build(leaf4Opts, twoIdSwap))));
+            Emit("singleLeaf.two.yMix", TryEval(() => FmtWords(GpuBvh.Build(leaf4Opts, twoYMix))));
+
+            // Clustered 20-prim X (Embree BinMapping bin count; dyadic coordinates avoid Mono vs CoreCLR float-gen drift)
+            var cl20 = new GpuBvhPrimitiveDescriptor[20];
+            for (uint i = 0; i < 18; i++)
+                cl20[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i * 0.0078125f, 0, 0), upperBound = new Vector3(i * 0.0078125f + 0.00390625f, 1, 1), primID = i + 1 };
+            cl20[18] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(10, 0, 0), upperBound = new Vector3(11, 1, 1), primID = 19u };
+            cl20[19] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(101, 1, 1), primID = 20u };
+            Emit("cluster.20.x", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, cl20))));
+
+            // 24 overlapping diagonal + small boxes across Low / Medium / High
+            var diag = new GpuBvhPrimitiveDescriptor[24];
+            for (uint i = 0; i < 12; i++)
+                diag[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i, i, i), upperBound = new Vector3(i + 10, i + 10, i + 10), primID = i + 1 };
+            for (uint i = 0; i < 12; i++)
+                diag[12 + i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i * 1.5f, i * 1.5f, i * 1.5f), upperBound = new Vector3(i * 1.5f + 0.5f, i * 1.5f + 0.5f, i * 1.5f + 0.5f), primID = 100u + i };
+            var low14 = med14; low14.quality = GpuBvhBuildQuality.Low;
+            var high14 = med14; high14.quality = GpuBvhBuildQuality.High;
+            Emit("diag.low.nosplit", TryEval(() => FmtWords(GpuBvh.Build(low14, diag))));
+            Emit("diag.med.nosplit", TryEval(() => FmtWords(GpuBvh.Build(med14, diag))));
+            Emit("diag.high.nosplit", TryEval(() => FmtWords(GpuBvh.Build(high14, diag))));
+
+            // 32 non-uniform 3D boxes across Low / Medium / High (dyadic coordinates for exact Mono/CoreCLR inputs)
+            var nonUnif = new GpuBvhPrimitiveDescriptor[32];
+            uint seed = 123456789u;
+            for (uint i = 0; i < 32; i++)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                float x = (seed & 1023u) * 0.0625f;
+                seed = seed * 1664525u + 1013904223u;
+                float y = (seed & 511u) * 0.0625f;
+                seed = seed * 1664525u + 1013904223u;
+                float z = (seed & 255u) * 0.0625f;
+                seed = seed * 1664525u + 1013904223u;
+                float sx = 0.5f + (seed & 63u) * 0.0625f;
+                float sy = 0.5f + ((seed >> 8) & 63u) * 0.0625f;
+                float sz = 0.5f + ((seed >> 16) & 63u) * 0.0625f;
+                nonUnif[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(x, y, z), upperBound = new Vector3(x + sx, y + sy, z + sz), primID = i + 1 };
+            }
+            Emit("nonunif32.low.max1", TryEval(() => FmtWords(GpuBvh.Build(lowOpts, nonUnif))));
+            Emit("nonunif32.med.max1", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, nonUnif))));
+            Emit("nonunif32.high.max1", TryEval(() => FmtWords(GpuBvh.Build(highOpts, nonUnif))));
+            Emit("nonunif32.low.max4", TryEval(() => FmtWords(GpuBvh.Build(low14, nonUnif))));
+            Emit("nonunif32.med.max4", TryEval(() => FmtWords(GpuBvh.Build(med14, nonUnif))));
+
+            var lowMin2 = leaf2Opts; lowMin2.quality = GpuBvhBuildQuality.Low;
+            Emit("low.four.min2", TryEval(() => FmtWords(GpuBvh.Build(lowMin2, fourIds))));
+
             s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
             File.WriteAllText(Path.Combine(dir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
         }
