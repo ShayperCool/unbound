@@ -419,9 +419,24 @@ namespace UnityEngine
 
         static void Restore(in GfxStream.State saved)
         {
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
             var active = ActiveTarget;
-            GfxStream.SetTarget(active != null ? active.EnsureCreated() : 0);
+            if (active != null)
+            {
+                ulong h = active.EnsureCreated();
+                if (saved.Color == h) { GfxStream.Restore(saved); return; }
+                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.SetTarget(h, 0, 0, 0, GfxStream.LayersOf(active));
+                return;
+            }
+            if (GraphicsTexture.ActiveStandalone is { } gt && gt.IsValidRenderTarget)
+            {
+                if (saved.Color == gt.Handle) { GfxStream.Restore(saved); return; }
+                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.SetTarget(gt.Handle, 0, 0, 0, gt.GpuLayers);
+                return;
+            }
+            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.SetTarget(0);
         }
 
         /// <summary>The variables Unity's include reads, for a face or slice: _CustomRenderTextureInfo

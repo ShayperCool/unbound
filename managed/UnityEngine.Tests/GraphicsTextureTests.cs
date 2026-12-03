@@ -438,6 +438,52 @@ namespace UnityEngine.Tests
                 gtHalf.UploadData(new IntPtr(1), 8 * 8 * 8);
                 Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
 
+                // UploadData(IntPtr, int) happy path on a valid byte-exact standalone GraphicsTexture reaches UploadRaw cleanly.
+                var uploadTex = new GraphicsTexture(new GraphicsTextureDescriptor
+                {
+                    width = 4, height = 4, depth = 1, arrayLength = 0,
+                    format = GraphicsFormat.R8G8B8A8_UNorm, dimension = TextureDimension.Tex2D,
+                    mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.None,
+                });
+                m_Textures.Add(uploadTex);
+                var rawBytes = new byte[4 * 4 * 4];
+                var pin = System.Runtime.InteropServices.GCHandle.Alloc(rawBytes, System.Runtime.InteropServices.GCHandleType.Pinned);
+                try
+                {
+                    logs.Clear();
+                    uploadTex.UploadData(pin.AddrOfPinnedObject(), rawBytes.Length);
+                    Assert.Empty(logs);
+                }
+                finally
+                {
+                    pin.Free();
+                }
+
+                // CustomRenderTexture initialization & update preserve a standalone active GraphicsTexture slice & layers,
+                // and Immediate.EnsureActiveTarget forwards standalone GpuLayers when rebinding.
+                var crt = new CustomRenderTexture(4, 4, RenderTextureFormat.ARGB32)
+                {
+                    initializationSource = CustomRenderTextureInitializationSource.TextureAndColor,
+                    initializationColor = Color.red,
+                    material = mat,
+                };
+                m_Objects.Add(crt);
+                Graphics.SetRenderTarget(gtArr, 0, CubemapFace.Unknown, 2);
+                crt.RunInitialization();
+                Assert.Same(gtArr, GraphicsTexture.active);
+                Assert.Equal(gtArr.Handle, Unbound.Runtime.GfxStream.Current.Color);
+                Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
+                crt.RunUpdates(1);
+                Assert.Same(gtArr, GraphicsTexture.active);
+                Assert.Equal(gtArr.Handle, Unbound.Runtime.GfxStream.Current.Color);
+                Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
+                Unbound.Runtime.GfxStream.SetTarget(0);
+                Unbound.Runtime.Immediate.EnsureActiveTarget();
+                Assert.Equal(gtArr.Handle, Unbound.Runtime.GfxStream.Current.Color);
+                Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
+
                 // RestoreActive and RestoreActiveAndBind clear active cleanly without warning if saved standalone was disposed.
                 var dispGt = new GraphicsTexture(standDesc);
                 m_Textures.Add(dispGt);
