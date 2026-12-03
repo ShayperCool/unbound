@@ -726,9 +726,10 @@ namespace UnityEditor.Presets
         }
 
         /// <summary>The Preset Manager's default presets by type, as ProjectSettings/PresetManager.asset
-        /// lists them: serializedVersion 2 <c>m_DefaultPresets</c> (<c>first</c>/<c>second</c>) or
-        /// legacy v1 <c>m_DefaultList</c> (<c>type</c>/<c>defaultPresets</c>, measured in
-        /// tests/projects/defaultpresets --profile legacy-v1).</summary>
+        /// lists them: <c>serializedVersion &gt;= 2</c> reads <c>m_DefaultPresets</c>
+        /// (<c>first</c>/<c>second</c>) only; <c>serializedVersion &lt; 2</c> (default 1) reads
+        /// legacy v1 <c>m_DefaultList</c> (<c>type</c>/<c>defaultPresets</c>) only (measured in
+        /// Unity 6000.0.71f1, tests/projects/defaultpresets --profile legacy-v1).</summary>
         static List<(PresetType Type, List<DefaultPreset> Presets)> ManagerDefaults()
         {
             if (s_TestDefaults != null) return s_TestDefaults;
@@ -741,9 +742,10 @@ namespace UnityEditor.Presets
             var body = ytext.ToNode();
             if (body == null) return result;
             var resolver = new AssetReferences();
-            ReadDefaultPresetEntries(body.Get("m_DefaultPresets"), "first", "second", resolver, result);
-            if (result.Count == 0)
-                ReadDefaultPresetEntries(body.Get("m_DefaultList"), "type", "defaultPresets", resolver, result);
+            if (PresetManager.IsLegacyV1(body))
+                ReadDefaultPresetEntries(body.Get("m_DefaultList"), "type", "defaultPresets", isLegacyV1: true, resolver, result);
+            else
+                ReadDefaultPresetEntries(body.Get("m_DefaultPresets"), "first", "second", isLegacyV1: false, resolver, result);
             s_CachedSettingsFile = file;
             s_CachedSettingsBody = ytext;
             s_CachedDefaults = result;
@@ -753,19 +755,31 @@ namespace UnityEditor.Presets
         internal const string UnrecognizedV1EntryNotice = "UnityEditor.Presets.PresetManager (unrecognized v1 m_DefaultList entry)";
 
         static void ReadDefaultPresetEntries(
-            YNode listNode, string typeKey, string presetsKey, AssetReferences resolver,
+            YNode listNode, string typeKey, string presetsKey, bool isLegacyV1, AssetReferences resolver,
             List<(PresetType Type, List<DefaultPreset> Presets)> result)
         {
             if (listNode == null) return;
+            if (listNode.Kind != YKind.Seq)
+            {
+                bool nonEmpty = listNode.Kind == YKind.Map
+                    ? listNode.Keys.Length > 0
+                    : listNode.Kind == YKind.Scalar && !string.IsNullOrWhiteSpace(listNode.Scalar);
+                if (isLegacyV1 && nonEmpty)
+                    Stubs.NotImplemented(UnrecognizedV1EntryNotice);
+                return;
+            }
+            var seen = new HashSet<PresetType>();
             foreach (var entry in listNode.Seq())
             {
                 var presetsNode = entry.Get(presetsKey);
-                if (presetsNode == null)
+                if (presetsNode == null || presetsNode.Kind != YKind.Seq)
                 {
-                    if (presetsKey == "defaultPresets")
+                    if (isLegacyV1)
                         Stubs.NotImplemented(UnrecognizedV1EntryNotice);
                     continue;
                 }
+                var type = PresetType.Read(entry.Get(typeKey), resolver);
+                if (!seen.Add(type)) continue;
                 var presets = new List<DefaultPreset>();
                 foreach (var d in presetsNode.Seq())
                 {
@@ -773,21 +787,18 @@ namespace UnityEditor.Presets
                     var preset = reference.IsNull ? null : resolver.Resolve(reference, typeof(Preset)) as Preset;
                     presets.Add(new DefaultPreset(d.Str("m_Filter"), preset, d.Int("m_Disabled") == 0));
                 }
-                result.Add((PresetType.Read(entry.Get(typeKey), resolver), presets));
+                result.Add((type, presets));
             }
         }
 
-        /// <summary>Whether ProjectSettings/PresetManager.asset holds any v2 <c>m_DefaultPresets</c>
-        /// or legacy v1 <c>m_DefaultList</c> entries on the measured release family (fast check for
+        /// <summary>Whether ProjectSettings/PresetManager.asset holds any configured default preset
+        /// entries for its <c>serializedVersion</c> on the measured release family (fast check for
         /// ObjectFactory and new imports).</summary>
         internal static bool HasConfiguredDefaults()
         {
             if (!Compat.EditorTitlebarMeasured) return false;
             if (s_TestDefaults != null) return s_TestDefaults.Count > 0;
-            var body = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset")?.Body;
-            if (body == null) return false;
-            return PresetManager.HasEntries(body.Get("m_DefaultPresets"))
-                || PresetManager.HasEntries(body.Get("m_DefaultList"));
+            return PresetManager.HasConfiguredEntries(SettingsAssets.AtPath("ProjectSettings/PresetManager.asset")?.Body);
         }
 
         /// <summary>Applies all matching enabled default presets from ProjectSettings/PresetManager.asset
@@ -951,7 +962,7 @@ namespace UnityEditor.Presets
         }
 
         /// <summary>References to assets, as a settings file holds them.</summary>
-        sealed class AssetReferences : IReferenceResolver
+        internal sealed class AssetReferences : IReferenceResolver
         {
             public Object Resolve(ObjectRef reference, Type expected)
             {

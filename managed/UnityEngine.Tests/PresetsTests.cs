@@ -1365,6 +1365,27 @@ Preset:
                 Assert.Equal("", defaults[2].filter);
                 Assert.False(defaults[2].enabled);
 
+                // SerializedObject(PresetManager) projects legacy v1 m_DefaultList into m_DefaultPresets without dirtying disk.
+                var pmFileObj = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset");
+                Assert.NotNull(pmFileObj?.Object);
+                string v1DiskBefore = System.IO.File.ReadAllText(pmFile);
+                using (var so = new SerializedObject(pmFileObj.Object))
+                {
+                    Assert.Null(so.FindProperty("m_DefaultList"));
+                    var dp = so.FindProperty("m_DefaultPresets");
+                    Assert.NotNull(dp);
+                    Assert.Equal(1, dp.arraySize);
+                    Assert.Equal(4, dp.GetArrayElementAtIndex(0).FindPropertyRelative("first.m_NativeTypeID").intValue);
+                    var second = dp.GetArrayElementAtIndex(0).FindPropertyRelative("second");
+                    Assert.Equal(3, second.arraySize);
+                    Assert.Equal("", second.GetArrayElementAtIndex(0).FindPropertyRelative("m_Filter").stringValue);
+                    Assert.False(second.GetArrayElementAtIndex(0).FindPropertyRelative("m_Disabled").boolValue);
+                    Assert.Equal("glob:\"Hero*\"", second.GetArrayElementAtIndex(1).FindPropertyRelative("m_Filter").stringValue);
+                    Assert.True(second.GetArrayElementAtIndex(2).FindPropertyRelative("m_Disabled").boolValue);
+                }
+                Assert.False(pmFileObj.Dirty);
+                Assert.Equal(v1DiskBefore, System.IO.File.ReadAllText(pmFile));
+
                 // Unmeasured release family must not claim configured defaults.
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                     Assert.False(Preset.HasConfiguredDefaults());
@@ -1377,7 +1398,76 @@ Preset:
                 var afterEdit = Preset.GetDefaultPresetsForType(transformType);
                 Assert.Equal("EditedV1", afterEdit[0].filter);
 
-                // When v2 m_DefaultPresets is non-empty alongside m_DefaultList, v2 takes precedence.
+                // Editing projected m_DefaultPresets via SerializedObject upgrades in memory to v2 and invalidates cache.
+                using (var so = new SerializedObject(pmFileObj.Object))
+                {
+                    var fProp = so.FindProperty("m_DefaultPresets.Array.data[0].second.Array.data[0].m_Filter");
+                    Assert.NotNull(fProp);
+                    fProp.stringValue = "EditedViaSO";
+                    Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                }
+                Assert.Equal("EditedViaSO", Preset.GetDefaultPresetsForType(transformType)[0].filter);
+
+                // Duplicate PresetType entries in v1 m_DefaultList deduplicate (first entry wins) in both Preset APIs and SerializedObject.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n    - m_Preset: {fileID: 0}\n      m_Filter: FirstWins\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n    - m_Preset: {fileID: 0}\n      m_Filter: SecondDropped\n");
+                SettingsAssets.Reset();
+                Assert.Single(Preset.GetAllDefaultTypes());
+                var dupDefaults = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(dupDefaults);
+                Assert.Equal("FirstWins", dupDefaults[0].filter);
+                using (var so = new SerializedObject(SettingsAssets.AtPath("ProjectSettings/PresetManager.asset").Object))
+                {
+                    var dp = so.FindProperty("m_DefaultPresets");
+                    Assert.Equal(1, dp.arraySize);
+                    Assert.Equal("FirstWins", dp.GetArrayElementAtIndex(0).FindPropertyRelative("second.Array.data[0].m_Filter").stringValue);
+                }
+
+                // Cross-version serializedVersion gating (matches Unity 6000.0.71f1):
+                // 1) serializedVersion: 2 with empty m_DefaultPresets and non-empty m_DefaultList -> empty.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n" +
+                    "  m_DefaultPresets: {}\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n    - m_Preset: {fileID: 0}\n      m_Filter: IgnoredV1\n");
+                SettingsAssets.Reset();
+                Assert.False(Preset.HasConfiguredDefaults());
+                Assert.Empty(Preset.GetAllDefaultTypes());
+                Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
+
+                // 2) serializedVersion omitted (1) with both m_DefaultPresets and m_DefaultList -> v1 m_DefaultList wins.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
+                    "  m_DefaultPresets:\n" +
+                    "  - first:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    second:\n    - m_Preset: {fileID: 0}\n      m_Filter: IgnoredV2\n      m_Disabled: 0\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n    - m_Preset: {fileID: 0}\n      m_Filter: FromV1\n");
+                SettingsAssets.Reset();
+                Assert.True(Preset.HasConfiguredDefaults());
+                var v1Wins = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(v1Wins);
+                Assert.Equal("FromV1", v1Wins[0].filter);
+
+                // 3) serializedVersion omitted (1) with only m_DefaultPresets -> empty (ignores v2 field).
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
+                    "  m_DefaultPresets:\n" +
+                    "  - first:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    second:\n    - m_Preset: {fileID: 0}\n      m_Filter: IgnoredV2Only\n      m_Disabled: 0\n");
+                SettingsAssets.Reset();
+                Assert.False(Preset.HasConfiguredDefaults());
+                Assert.Empty(Preset.GetAllDefaultTypes());
+                Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
+
+                // 4) serializedVersion: 2 with both m_DefaultPresets and m_DefaultList -> v2 m_DefaultPresets wins.
                 System.IO.File.WriteAllText(pmFile,
                     "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n" +
                     "  m_DefaultPresets:\n" +
@@ -1391,18 +1481,24 @@ Preset:
                 Assert.Single(precedence);
                 Assert.Equal("FromV2", precedence[0].filter);
 
-                // Unrecognized v1 m_DefaultList entry without defaultPresets reports loudly via Stubs.NotImplemented.
-                System.IO.File.WriteAllText(pmFile,
-                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
-                    "  m_DefaultList:\n" +
-                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
-                    "    preset: {fileID: 0}\n");
-                SettingsAssets.Reset();
-                Stubs.Forget(Preset.UnrecognizedV1EntryNotice);
-                using (var logs = new LogCapture())
+                // Unrecognized v1 m_DefaultList schemas (missing defaultPresets, non-Seq defaultPresets, map-shaped m_DefaultList) report loudly.
+                string[] badV1Assets =
                 {
-                    Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
-                    Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(Preset.UnrecognizedV1EntryNotice));
+                    "  m_DefaultList:\n  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    preset: {fileID: 0}\n",
+                    "  m_DefaultList:\n  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets: {fileID: 0}\n",
+                    "  m_DefaultList:\n    unexpectedKey: 1\n",
+                };
+                foreach (var badYaml in badV1Assets)
+                {
+                    System.IO.File.WriteAllText(pmFile,
+                        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" + badYaml);
+                    SettingsAssets.Reset();
+                    Stubs.Forget(Preset.UnrecognizedV1EntryNotice);
+                    using (var logs = new LogCapture())
+                    {
+                        Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
+                        Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(Preset.UnrecognizedV1EntryNotice));
+                    }
                 }
             }
             finally

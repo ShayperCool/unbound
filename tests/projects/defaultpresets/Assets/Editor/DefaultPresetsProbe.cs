@@ -140,6 +140,33 @@ public static class DefaultPresetsProbe
         Row("v1.disk.hasDefaultPresets", text.Contains("m_DefaultPresets:").ToString());
         Row("v1.disk.hasSerializedV2", text.Contains("serializedVersion: 2").ToString());
 
+        var pmObj = AssetDatabase.LoadMainAssetAtPath(pmPath);
+        if (pmObj != null)
+        {
+            using (var so = new SerializedObject(pmObj))
+            {
+                var dpProp = so.FindProperty("m_DefaultPresets");
+                var dlProp = so.FindProperty("m_DefaultList");
+                Row("v1.so.defaultListNull", (dlProp == null).ToString());
+                Row("v1.so.defaultPresetsSize", dpProp != null ? dpProp.arraySize.ToString(CultureInfo.InvariantCulture) : "null");
+                if (dpProp != null && dpProp.arraySize > 0)
+                {
+                    var first = dpProp.GetArrayElementAtIndex(0);
+                    Row("v1.so.firstNativeTypeID", first.FindPropertyRelative("first.m_NativeTypeID").intValue.ToString(CultureInfo.InvariantCulture));
+                    var second = first.FindPropertyRelative("second");
+                    Row("v1.so.firstPresetCount", second.arraySize.ToString(CultureInfo.InvariantCulture));
+                    if (second.arraySize > 0)
+                    {
+                        var item0 = second.GetArrayElementAtIndex(0);
+                        Row("v1.so.firstFilter", item0.FindPropertyRelative("m_Filter").stringValue);
+                        Row("v1.so.firstDisabled", item0.FindPropertyRelative("m_Disabled").boolValue.ToString());
+                    }
+                }
+            }
+        }
+        AssetDatabase.SaveAssets();
+        Row("v1.disk.unchangedAfterSave", (File.Exists(pmPath) && File.ReadAllText(pmPath) == text).ToString());
+
         var types = Preset.GetAllDefaultTypes();
         Row("v1.api.allTypes", string.Join(",", types.Select(t => t.GetManagedTypeName()).OrderBy(s => s, StringComparer.Ordinal)));
 

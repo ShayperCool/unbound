@@ -780,6 +780,8 @@ namespace Unbound.Runtime
             };
             var body = file.Body ?? YText.Map();
             bool tagManager = file is SettingsFile { Name: "TagManager" } && Compat.TagManagerScalarLayoutMeasured;
+            bool presetManagerV1 = file is SettingsFile { Name: "PresetManager" } && Compat.EditorTitlebarMeasured
+                && UnityEditor.Presets.PresetManager.IsLegacyV1(body);
             foreach (var s in file.Tree)
             {
                 var value = body.Get(s.Name);
@@ -788,6 +790,10 @@ namespace Unbound.Runtime
                     if (s.Name == "layers") value = SettingsAssets.OrdinaryLayerProperty(value);
                     else if (s.Name == "m_RenderingLayers") value = SettingsAssets.RenderingLayerProperty(value);
                     else if (s.Name == "m_SortingLayers") value = SettingsAssets.SortingLayerProperty(value);
+                }
+                else if (presetManagerV1 && s.Name == "m_DefaultPresets")
+                {
+                    value = UnityEditor.Presets.PresetManager.ProjectLegacyV1ToDefaultPresets(body);
                 }
                 Add(root, Build(root, s, value, -1));
             }
@@ -1277,9 +1283,19 @@ namespace Unbound.Runtime
                 && !SettingsAssets.RecordPlayTagManagerEdit(settings) && !SettingsAssets.IsKeptFromPlayMode(settings.Name)
                 && settings.PrePlayText == null && settings.Documents != null)
                 settings.PrePlayText = UnityYamlText.Write(settings.Documents);
+            bool presetManagerV1 = file is SettingsFile { Name: "PresetManager" } && Compat.EditorTitlebarMeasured
+                && UnityEditor.Presets.PresetManager.IsLegacyV1(body);
             foreach (var child in root.Children)
             {
                 if (!child.Dirty || child.Schema == null) continue;
+                if (presetManagerV1 && child.Name == "m_DefaultPresets")
+                {
+                    body.Set("serializedVersion", YText.Scalar("2"));
+                    for (int k = body.Keys.Count - 1; k >= 0; k--)
+                        if (body.Keys[k] == "m_DefaultList") { body.Keys.RemoveAt(k); body.Values.RemoveAt(k); }
+                    body.Set(child.Name, Write(child, null, 2 + child.Name.Length + 2, 2));
+                    continue;
+                }
                 body.Set(child.Name, Write(child, body.Get(child.Name), 2 + child.Name.Length + 2, 2));
             }
             file.Applied();
