@@ -331,6 +331,8 @@ namespace Unbound.Runtime
             w.Int("m_Layer", go.m_Layer);
             w.String("m_Name", go.m_Name);
             w.String("m_TagString", go.m_Tag);
+            if (go.m_Icon != null)
+                Stubs.Ignored("SceneFiles.WriteGameObject(m_Icon)", "GameObject.m_Icon is not serialized when writing scenes or prefabs (writes {fileID: 0})");
             w.Line(1, "m_Icon", "{fileID: 0}");
             w.Int("m_NavMeshLayer", go.m_NavMeshLayer);
             w.Int("m_StaticEditorFlags", go.m_StaticEditorFlags);

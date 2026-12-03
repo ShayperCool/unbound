@@ -1785,11 +1785,14 @@ namespace UnityEditor
             { new Dictionary<string, Texture2D>(StringComparer.Ordinal), new Dictionary<string, Texture2D>(StringComparer.Ordinal),
               new Dictionary<string, Texture2D>(StringComparer.Ordinal), new Dictionary<string, Texture2D>(StringComparer.Ordinal) };
         static readonly Dictionary<Type, Texture2D>[] s_ClassIcons = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
+        static readonly Dictionary<Type, Texture2D>[] s_OwnClassIcons = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
 
         internal static void ClearDomainCaches()
         {
             s_ClassIcons[0].Clear();
             s_ClassIcons[1].Clear();
+            s_OwnClassIcons[0].Clear();
+            s_OwnClassIcons[1].Clear();
         }
         static readonly Dictionary<string, Texture2D> s_Placeholders = new Dictionary<string, Texture2D>(StringComparer.Ordinal);
         static Texture2D s_Placeholder;
@@ -1879,13 +1882,22 @@ namespace UnityEditor
             bool engine = t.Assembly == typeof(Object).Assembly;
             if (!engine && string.IsNullOrEmpty(t.Namespace)) return null;
             bool dark = EditorGUIUtility.isProSkin;
+            var cache = s_OwnClassIcons[dark ? 1 : 0];
+            if (cache.TryGetValue(t, out var cached)) return cached;
             string name = t.Name + " Icon";
+            Texture2D icon;
             if (!Unbound.Runtime.Native.IsReady)
-                return Names.Contains(dark ? "d_" + name : name) ? PlaceholderNamed(dark ? "d_" + name : name) : null;
-            string folder = string.IsNullOrEmpty(t.Namespace) ? "" : t.Namespace.ToLowerInvariant().Replace('.', '/') + "/";
-            Texture2D icon = null;
-            if (dark) icon = Unbound.UIElements.UiResources.EditorLoad("icons/processed/" + folder + "d_" + name + ".asset") as Texture2D;
-            return icon ?? Unbound.UIElements.UiResources.EditorLoad("icons/processed/" + folder + name + ".asset") as Texture2D;
+            {
+                icon = Names.Contains(dark ? "d_" + name : name) ? PlaceholderNamed(dark ? "d_" + name : name) : null;
+            }
+            else
+            {
+                string folder = string.IsNullOrEmpty(t.Namespace) ? "" : t.Namespace.ToLowerInvariant().Replace('.', '/') + "/";
+                icon = dark ? Unbound.UIElements.UiResources.EditorLoad("icons/processed/" + folder + "d_" + name + ".asset") as Texture2D : null;
+                icon ??= Unbound.UIElements.UiResources.EditorLoad("icons/processed/" + folder + name + ".asset") as Texture2D;
+            }
+            cache[t] = icon;
+            return icon;
         }
 
         /// <summary>One transparent texel (managed tests, which have no installation).</summary>

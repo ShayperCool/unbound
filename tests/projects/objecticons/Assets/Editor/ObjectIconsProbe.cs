@@ -168,6 +168,7 @@ public static class ObjectIconsProbe
         Add("go.setGetCloneAndSerialized", TryCall(() =>
         {
             EditorGUIUtility.SetIconForObject(go1, tex1);
+            bool go2InitialNull = EditorGUIUtility.GetIconForObject(go2) == null;
             var soGo1 = new SerializedObject(go1);
             var prop1 = soGo1.FindProperty("m_Icon");
             bool propMatches = ReferenceEquals(prop1.objectReferenceValue, tex1);
@@ -197,7 +198,7 @@ public static class ObjectIconsProbe
             string clearedThumb = DescribeTex(AssetPreview.GetMiniThumbnail(go1));
 
             return "go1=" + propMatches
-                + "|go2InitialNull=" + (EditorGUIUtility.GetIconForObject(go2) == tex2)
+                + "|go2InitialNull=" + go2InitialNull
                 + "|clone=" + cloneHasIcon
                 + "|cloneIndep=" + cloneClearedGo1Kept
                 + "|go2FromProp=" + go2FromProp
@@ -340,6 +341,19 @@ public static class ObjectIconsProbe
         Object.DestroyImmediate(skin2);
         Object.DestroyImmediate(bareSo);
         Object.DestroyImmediate(secSo);
+
+        // ============================================================
+        // 5b. GetMiniTypeThumbnail for abstract, namespaced, and derived .cs scripts
+        // ============================================================
+        Add("miniType.scripts", TryCall(() =>
+        {
+            return "abstractMb=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(AbstractDepBehaviour)))
+                + "|abstractSo=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(AbstractDepData)))
+                + "|nsImage=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(UnityEngine.UI.Image)))
+                + "|nsSignal=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(UnityEngine.Timeline.SignalAsset)))
+                + "|derivedSignal=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(DerivedSignalAsset)))
+                + "|secondarySo=" + DescribeTex(AssetPreview.GetMiniTypeThumbnail(typeof(SecondaryFileSo)));
+        }));
 
         // ============================================================
         // 6. MonoImporter.SetIcon + SaveAndReimport round-trip

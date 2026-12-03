@@ -2727,22 +2727,18 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>The loaded main object for <paramref name="guid"/>, if already loaded.</summary>
-        internal static UnityEngine.Object TryGetLoadedMain(string guid) =>
-            !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(guid, out var file) ? file?.MainObject : null;
-
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
         /// that load is an import of this session.</summary>
         internal static void Invalidate(string guid)
         {
             UnityEditor.Presets.Preset.ResetDefaultsCache();
+            UnityEditor.MonoScript.ResetMetaIconCache(guid);
             ImportedInSession(guid);
             if (s_Files.Remove(guid, out var file))
             {
                 if (file != null)
                 {
                     if (file.MainObject is Shader mainShader) Shader.Unregister(mainShader);
-                    if (file.MainObject is UnityEditor.MonoScript mainScript) mainScript.ResetCustomIconFromMeta();
                     foreach (var obj in file.Objects.Values)
                         if (obj is Shader shader) Shader.Unregister(shader);
                 }

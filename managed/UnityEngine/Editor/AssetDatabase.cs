@@ -1131,10 +1131,8 @@ namespace UnityEditor
                 bool isScript = Compat.EditorWindowGuiMeasured && Kind(existing) == "script";
                 if (force && isScript)
                 {
-                    if (AssetDatabaseRuntime.TryGetLoadedMain(guid) is MonoScript loadedScript)
-                        loadedScript.ResetCustomIconFromMeta();
-                    if (AssetImporter.TryGetCached(existing) is MonoImporter cachedMono)
-                        cachedMono.Reimported();
+                    if (Editing) s_PendingScriptReimports.Add(existing);
+                    else ReimportScriptMetadata(existing, guid);
                 }
                 // Reported imported whether or not it changed (tests/projects/scenesave
                 // session-imports plain-import, force-import).
@@ -1150,6 +1148,14 @@ namespace UnityEditor
         /// <summary>Unchanged assets ImportAsset was asked for while StartAssetEditing held imports
         /// back: imported again at the last StopAssetEditing.</summary>
         static readonly List<string> s_PendingImportsAgain = new List<string>();
+        static readonly List<string> s_PendingScriptReimports = new List<string>();
+
+        internal static void ReimportScriptMetadata(string path, string guid)
+        {
+            MonoScript.ResetMetaIconCache(guid);
+            if (AssetImporter.TryGetCached(path) is MonoImporter cachedMono)
+                cachedMono.Reimported();
+        }
 
         /// <summary>Whether an asset's loaded objects are the asset itself, read from its file (a
         /// YAML asset, a prefab, a scene), not made by an importer from it.</summary>
@@ -1268,23 +1274,39 @@ namespace UnityEditor
         /// <summary>A plugin DLL's script: the class it stands for, which GetClass answers.</summary>
         Type m_PluginClass;
         internal bool m_FromPlugin;
+        /// <summary>Transient custom icons for persistent scripts keyed by (guid, fileId), so
+        /// held MonoScript references stay synchronized across MonoImporter reimports.</summary>
+        static readonly Dictionary<(string Guid, long FileId), Texture2D> s_TransientIcons = new Dictionary<(string, long), Texture2D>();
+        /// <summary>Lazily cached .cs.meta MonoImporter icon refs keyed by script GUID.</summary>
+        static readonly Dictionary<string, ObjectRef> s_MetaIconRefs = new Dictionary<string, ObjectRef>(StringComparer.OrdinalIgnoreCase);
         Texture2D m_Icon;
         bool m_HasIconOverride;
-        ObjectRef m_MetaIconRef;
-        Texture2D m_MetaIconCached;
-        bool m_MetaIconResolved;
 
         internal bool HoldsDomainType(System.Runtime.Loader.AssemblyLoadContext context) =>
             m_PluginClass != null && GameDomain.BelongsTo(m_PluginClass, context);
 
-        internal void LoadMetaIconRef(string guid)
+        internal static void ClearAllIconCaches()
         {
-            m_MetaIconRef = ReadMetaIconRef(guid);
-            m_MetaIconCached = null;
-            m_MetaIconResolved = false;
+            s_TransientIcons.Clear();
+            s_MetaIconRefs.Clear();
         }
 
-        internal static ObjectRef ReadMetaIconRef(string guid)
+        internal static void ResetMetaIconCache(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            s_MetaIconRefs.Remove(guid);
+            if (s_TransientIcons.Count == 0) return;
+            List<(string, long)> remove = null;
+            foreach (var key in s_TransientIcons.Keys)
+            {
+                if (string.Equals(key.Guid, guid, StringComparison.OrdinalIgnoreCase))
+                    (remove ??= new List<(string, long)>()).Add(key);
+            }
+            if (remove != null)
+                for (int i = 0; i < remove.Count; i++) s_TransientIcons.Remove(remove[i]);
+        }
+
+        static ObjectRef ReadMetaIconRef(string guid)
         {
             if (string.IsNullOrEmpty(guid) || !Native.IsReady) return default;
             List<YDocument> docs;
@@ -1296,35 +1318,32 @@ namespace UnityEditor
 
         internal Texture2D GetCustomIcon()
         {
+            if (!string.IsNullOrEmpty(m_Guid))
+            {
+                if (s_TransientIcons.TryGetValue((m_Guid, m_FileId), out var transient))
+                    return transient ? transient : null;
+                if (m_FromPlugin) return null;
+                if (!s_MetaIconRefs.TryGetValue(m_Guid, out var metaRef))
+                    s_MetaIconRefs[m_Guid] = metaRef = ReadMetaIconRef(m_Guid);
+                if (metaRef.IsNull) return null;
+                var resolved = ImporterMetaRefs.ResolveStored(metaRef, typeof(Texture2D)) as Texture2D;
+                return resolved ? resolved : null;
+            }
             if (m_HasIconOverride)
-            {
-                if (m_Icon) return m_Icon;
-                m_Icon = null;
-                return null;
-            }
-            if (m_MetaIconRef.IsNull) return null;
-            if (!m_MetaIconResolved)
-            {
-                m_MetaIconCached = ImporterMetaRefs.ResolveStored(m_MetaIconRef, typeof(Texture2D)) as Texture2D;
-                m_MetaIconResolved = true;
-            }
-            return m_MetaIconCached ? m_MetaIconCached : null;
+                return m_Icon ? m_Icon : null;
+            return null;
         }
 
         internal void SetCustomIcon(Texture2D icon)
         {
+            var live = icon ? icon : null;
+            if (!string.IsNullOrEmpty(m_Guid))
+            {
+                s_TransientIcons[(m_Guid, m_FileId)] = live;
+                return;
+            }
             m_HasIconOverride = true;
-            m_Icon = icon ? icon : null;
-        }
-
-        internal void ResetCustomIconFromMeta()
-        {
-            m_HasIconOverride = false;
-            m_Icon = null;
-            m_MetaIconCached = null;
-            m_MetaIconResolved = false;
-            if (!m_FromPlugin && !string.IsNullOrEmpty(m_Guid))
-                m_MetaIconRef = ReadMetaIconRef(m_Guid);
+            m_Icon = live;
         }
 
         internal const long ScriptFileId = 11500000;
