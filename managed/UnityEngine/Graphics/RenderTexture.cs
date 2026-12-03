@@ -299,6 +299,7 @@ namespace UnityEngine
             get => s_Active != null && s_Active == ScreenStandIn ? null : s_Active;
             set
             {
+                GraphicsTexture.ClearActiveStandalone();
                 s_Active = value ?? ScreenStandIn;
                 GfxStream.SetTarget(s_Active != null ? s_Active.EnsureCreated() : 0);
             }
@@ -325,7 +326,11 @@ namespace UnityEngine
         internal static RenderTexture ActiveTarget => s_Active;
 
         /// <summary>Sets <see cref="active"/> for a caller that sets the stream's target itself.</summary>
-        internal static void SetActiveQuietly(RenderTexture value) => s_Active = value;
+        internal static void SetActiveQuietly(RenderTexture value)
+        {
+            if (value != null) GraphicsTexture.ClearActiveStandalone();
+            s_Active = value;
+        }
 
         public bool Create()
         {
@@ -645,10 +650,11 @@ namespace UnityEngine
         /// 8-bit R/RG/RGBA (BGRA as RGBA) as themselves (as linear RGBA8, with a warning, where the device cannot
         /// keep them), 8/16/32-bit integer formats as themselves, RGBA8 otherwise (an sRGB view for
         /// sRGB ones; other signed normalized formats with a warning: they lose their sign).</summary>
-        internal int PacketFormat()
+        internal int PacketFormat() => PacketFormatOf(m_Descriptor.graphicsFormat, m_Descriptor.depthStencilFormat, name);
+
+        internal static int PacketFormatOf(GraphicsFormat f, GraphicsFormat depthStencilFormat, string label)
         {
-            var f = m_Descriptor.graphicsFormat;
-            if (f == GraphicsFormat.None && m_Descriptor.depthStencilFormat != GraphicsFormat.None) return 5;
+            if (f == GraphicsFormat.None && depthStencilFormat != GraphicsFormat.None) return 5;
             if (f == GraphicsFormat.B10G11R11_UFloatPack32) return 4;
             // Extended-range 10-bit codes step by 1/510: half floats keep every value they encode.
             if (f == GraphicsFormat.R10G10B10_XRUNormPack32) return 2;
@@ -667,9 +673,9 @@ namespace UnityEngine
             int integer = IntegerPacketFormat(f);
             if (integer >= 0) return integer;
             if (GraphicsFormatUtility.IsIntegerFormat(f) && s_WarnedIntegerFormats.Add(f))
-                Debug.LogWarning($"Unbound: render texture '{name}' has the packed integer format {f}, which Unbound does not store yet: it is kept as 8-bit RGBA (values beyond 8 bits per channel are lost).");
+                Debug.LogWarning($"Unbound: render texture '{label}' has the packed integer format {f}, which Unbound does not store yet: it is kept as 8-bit RGBA (values beyond 8 bits per channel are lost).");
             else if (GraphicsFormatUtility.IsSNormFormat(f) && s_WarnedIntegerFormats.Add(f))
-                Debug.LogWarning($"Unbound: render texture '{name}' has the signed normalized format {f}, which Unbound does not store yet: it is kept as 8-bit RGBA (negative values read as 0).");
+                Debug.LogWarning($"Unbound: render texture '{label}' has the signed normalized format {f}, which Unbound does not store yet: it is kept as 8-bit RGBA (negative values read as 0).");
             return GraphicsFormatUtility.IsSRGBFormat(f) ? 0 : 1;
         }
 
@@ -762,11 +768,13 @@ namespace UnityEngine
         /// <summary>The packet bits of a 5-6-5, 1-5-5-5 or (GraphicsDeviceProfile.Packs4444Targets)
         /// 4-4-4-4 target whose drawn values the device keeps at its channels' bits
         /// (GraphicsDeviceProfile.PackedTargetsKeepChannelBits), else 0.</summary>
-        internal int PackedChannelBits()
+        internal int PackedChannelBits() => PackedChannelBitsOf(m_Descriptor.graphicsFormat);
+
+        internal static int PackedChannelBitsOf(GraphicsFormat format)
         {
             var device = GraphicsDeviceProfile.Current;
             if (!device.PackedTargetsKeepChannelBits) return 0;
-            return m_Descriptor.graphicsFormat switch
+            return format switch
             {
                 GraphicsFormat.R5G6B5_UNormPack16 or GraphicsFormat.B5G6R5_UNormPack16 => Packed565,
                 GraphicsFormat.A1R5G5B5_UNormPack16 or GraphicsFormat.B5G5R5A1_UNormPack16 or GraphicsFormat.R5G5B5A1_UNormPack16 => Packed5551,
@@ -774,6 +782,8 @@ namespace UnityEngine
                 _ => 0,
             };
         }
+
+        internal static int StoredDepthBitsOf(GraphicsFormat depthFormat) => StoredDepthBits(depthFormat);
 
         /// <summary>Stored as the screen is (a screen camera's stand-in): the renderer keeps it in
         /// the screen's channel order and shows it to native plugins as the screen.</summary>

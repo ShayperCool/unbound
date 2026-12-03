@@ -446,6 +446,7 @@ namespace Unbound.Runtime
             ReflectionProbe.ClearDomainState();
             Halos.ClearDomainState();
             Immediate.Queued.Clear();
+            GraphicsTexture.ClearActiveStandalone();
             Culling.ClearDomainState();
             Camera.Internal_SetCurrent(null);
         }
