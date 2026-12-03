@@ -10,6 +10,7 @@
     "managed/UnityEngine/Terrain/SpeedTreeWind.cs",
     "managed/UnityEngine/Terrain/SpeedTreeWindSimulation.cs",
     "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/Renderer.cs",
     "managed/UnityEngine/Math/Mathf.cs",
     "tests/projects/rendersettingssun/Assets/Scenes/",
     "tests/projects/rendersettingssun/Assets/Scenes.meta",

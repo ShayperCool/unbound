@@ -1557,11 +1557,16 @@ namespace UnityEngine
         /// drawn material) is made again after the block is edited.</summary>
         internal int m_Version;
 
+        /// <summary>True when this block holds a pre-boxed <see cref="Vector4"/> updated in place
+        /// via <see cref="ReplaceWithBoxedVector"/>, so <see cref="CopyFrom"/> clones it.</summary>
+        bool m_HasMutableBox;
+
         public bool isEmpty => m_Values.Count == 0;
 
         public void Clear()
         {
             m_Values.Clear();
+            m_HasMutableBox = false;
             m_Version++;
         }
 
@@ -1585,8 +1590,9 @@ namespace UnityEngine
 
         internal void CopyFrom(MaterialPropertyBlock other)
         {
+            bool cloneVectors = other.m_HasMutableBox;
             foreach (var p in other.m_Values)
-                m_Values[p.Key] = p.Value is Array a ? a.Clone() : p.Value is Vector4 v ? (object)v : p.Value;
+                m_Values[p.Key] = p.Value is Array a ? a.Clone() : cloneVectors && p.Value is Vector4 v ? (object)v : p.Value;
             m_Version++;
         }
 
@@ -1605,6 +1611,7 @@ namespace UnityEngine
             System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(box) = value;
             m_Values.Clear();
             m_Values[nameID] = box;
+            m_HasMutableBox = true;
             m_Version++;
             return true;
         }
@@ -1616,6 +1623,7 @@ namespace UnityEngine
         {
             if (SameValues(other)) return;
             m_Values.Clear();
+            m_HasMutableBox = false;
             CopyFrom(other);
         }
 

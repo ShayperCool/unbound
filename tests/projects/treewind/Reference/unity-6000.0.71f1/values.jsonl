@@ -20,6 +20,7 @@
 {"k":"time.t1","v":0.2667}
 {"k":"standalone.dirPulseLater","v":[1.1973,0.0000,1.5888,0.9947]}
 {"k":"standalone.sphericalInside","v":[1.3723,0.4574,1.8298,0.3888]}
+{"k":"standalone.sphericalPulse","v":[1.7159,0.5720,2.2879,0.4861]}
 {"k":"standalone.sphericalOutside","v":[0.0000,0.0000,0.0000,0.0000]}
 {"k":"standalone.multiZoneSum","v":[2.5723,0.4574,1.8298,0.6888]}
 {"k":"terrain.noWind.wind","v":[0.0000,0.0000,0.0000,0.0000]}

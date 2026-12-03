@@ -7,7 +7,7 @@ in `Reference/unity-6000.0.71f1/`). Tolerance `1e-3`.
 * `standalone.*`: standalone `Tree` (`windAsset == null`) `_Wind` with no wind, directional wind,
   rotated tree (`InverseTransformDirection`), non-uniformly scaled tree, negatively scaled
   `WindZone` parent, spatial and temporal pulse, post-`SceneManager.LoadScene` clock check
-  (`Time.timeSinceLevelLoad` vs `Time.time`), spherical `WindZone` inside/outside (75% height
+  (`Time.timeSinceLevelLoad` vs `Time.time`), spherical `WindZone` inside/pulsing/outside (75% height
   target), multi-zone sum, disabled `WindZone`, non-`Tree` renderer control, and user
   `MaterialPropertyBlock` replacement (`HasPropertyBlock`, `GetPropertyBlock` for `_Wind` and
   `_UserColor` with and without wind zones).
