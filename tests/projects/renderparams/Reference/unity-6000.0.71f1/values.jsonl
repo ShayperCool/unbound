@@ -4,15 +4,18 @@
 {"k":"builtin.rlm.RenderMesh","v":0}
 {"k":"builtin.rlm.sceneRenderer","v":0}
 {"k":"builtin.rlm.cmdDrawRenderer","v":0}
+{"k":"builtin.rlm.cmdDrawMesh","v":0}
 {"k":"builtin.prio.ignoresPriority","v":"true"}
 {"k":"builtin.mv.camera","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mv.objectWithPrev","v":"vx=0.125|vy=0.000"}
 {"k":"builtin.mv.objectSamePrev","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mv.objectNoPrev","v":"vx=0.000|vy=0.000"}
+{"k":"builtin.mv.objectNoPrevOffOrigin","v":"vx=0.375|vy=0.000"}
 {"k":"builtin.mv.forceNoMotion","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.camera","v":"vx=-0.125|vy=0.000"}
 {"k":"builtin.mvCamMove.forceNoMotion","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.objectNoPrev","v":"vx=-0.125|vy=0.000"}
+{"k":"builtin.mvCamMove.objectNoPrevOffOrigin","v":"vx=0.250|vy=0.000"}
 {"k":"builtin.mvCamMove.objectWithPrev","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.instObject","v":"vx=-0.125|vy=0.000"}
 {"k":"builtin.mvCamMove.instForceNoMotion","v":"vx=-0.125|vy=0.000"}
@@ -20,6 +23,7 @@
 {"k":"builtin.mvCamMove.meshPrimForceNoMotion","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.meshIndObject","v":"vx=-0.125|vy=0.000"}
 {"k":"builtin.mvCamMove.meshIndForceNoMotion","v":"vx=0.000|vy=0.000"}
+{"k":"builtin.mvCamMove.procObject","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.procForceNoMotion","v":"vx=0.000|vy=0.000"}
 {"k":"builtin.mvCamMove.procDisabledMvForceNoMotion","v":"vx=0.000|vy=0.000"}
 {"k":"rlm.RenderMesh.matchShader","v":36}
@@ -61,6 +65,8 @@
 {"k":"srp.exclMv.sceneForceNoMotion","v":"none"}
 {"k":"srp.exclMv.sceneDisabledPassObject","v":"Y"}
 {"k":"srp.exclMv.sceneDisabledPassForceNoMotion","v":"Y"}
+{"k":"srp.exclMv.noMvPass.sceneObject","v":"R"}
+{"k":"srp.exclMv.noMvPass.sceneForceNoMotion","v":"R"}
 {"k":"srp.exclMv.camera","v":"R"}
 {"k":"srp.exclMv.objectWithPrev","v":"none"}
 {"k":"srp.exclMv.objectSamePrev","v":"none"}
@@ -72,6 +78,8 @@
 {"k":"srp.exclMv.disabledPassWithPrev","v":"Y"}
 {"k":"srp.exclMv.disabledPassSamePrev","v":"Y"}
 {"k":"srp.exclMv.disabledPassForceNoMotion","v":"Y"}
+{"k":"srp.exclMv.noMvPass.renderMeshObject","v":"R"}
+{"k":"srp.exclMv.noMvPass.renderMeshForceNoMotion","v":"R"}
 {"k":"srp.mv.camera","v":"none"}
 {"k":"srp.mv.objectWithPrev","v":"prevX=3.25|y=1.00|z=0.00"}
 {"k":"srp.mv.objectSamePrev","v":"prevX=1.50|y=1.00|z=0.00"}

@@ -138,49 +138,37 @@ namespace UnityEngine.Tests
             var cur = Matrix4x4.Translate(new Vector3(1.5f, 0f, 5f));
             var prev = Matrix4x4.Translate(new Vector3(3.25f, 0f, 5f));
 
-            // Camera mode: no object motion in either SRP or Built-in.
+            // Camera mode: no object motion.
             var camItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.Camera };
-            Assert.False(FrameBuilder.ObjectMotion(camItem, out _, out _, out _, srp: true));
-            Assert.False(FrameBuilder.ObjectMotion(camItem, out _, out _, out _, srp: false));
+            Assert.False(FrameBuilder.ObjectMotion(camItem, out _, out _, out _));
 
-            // Object with distinct prevObjectToWorld: moving = true, previous = prev in both SRP and Built-in.
+            // Object with distinct prevObjectToWorld: moving = true, previous = prev.
             var movedItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = prev };
-            Assert.True(FrameBuilder.ObjectMotion(movedItem, out var pSrp, out bool mSrp, out bool fSrp, srp: true));
-            Assert.Equal(prev, pSrp);
-            Assert.True(mSrp);
-            Assert.False(fSrp);
-            Assert.True(FrameBuilder.ObjectMotion(movedItem, out var pBi, out bool mBi, out bool fBi, srp: false));
-            Assert.Equal(prev, pBi);
-            Assert.True(mBi);
-            Assert.False(fBi);
+            Assert.True(FrameBuilder.ObjectMotion(movedItem, out var pOut, out bool mOut, out bool fOut));
+            Assert.Equal(prev, pOut);
+            Assert.True(mOut);
+            Assert.False(fOut);
 
             // Object with identical prevObjectToWorld: moving = false, previous = cur.
             var sameItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = cur };
-            Assert.True(FrameBuilder.ObjectMotion(sameItem, out pSrp, out mSrp, out fSrp, srp: true));
-            Assert.Equal(cur, pSrp);
-            Assert.False(mSrp);
-            Assert.False(fSrp);
-            Assert.True(FrameBuilder.ObjectMotion(sameItem, out pBi, out mBi, out fBi, srp: false));
-            Assert.Equal(cur, pBi);
-            Assert.False(mBi);
-            Assert.False(fBi);
+            Assert.True(FrameBuilder.ObjectMotion(sameItem, out pOut, out mOut, out fOut));
+            Assert.Equal(cur, pOut);
+            Assert.False(mOut);
+            Assert.False(fOut);
 
-            // Object with prevObjectToWorld == null: SRP uses identity (moving vs cur), Built-in falls back to camera motion (returns false).
+            // Object with prevObjectToWorld == null: uses identity with moving = true (both SRP and Built-in RP).
             var noPrevItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = null };
-            Assert.True(FrameBuilder.ObjectMotion(noPrevItem, out pSrp, out mSrp, out fSrp, srp: true));
-            Assert.Equal(Matrix4x4.identity, pSrp);
-            Assert.True(mSrp);
-            Assert.False(fSrp);
-            Assert.False(FrameBuilder.ObjectMotion(noPrevItem, out _, out _, out _, srp: false));
+            Assert.True(FrameBuilder.ObjectMotion(noPrevItem, out pOut, out mOut, out fOut));
+            Assert.Equal(Matrix4x4.identity, pOut);
+            Assert.True(mOut);
+            Assert.False(fOut);
 
-            // Object with prevObjectToWorld == null at identity Model: SRP still reports moving = true
-            // (matches srp.mvDisabled.identityNoPrev / procObject / meshPrimObject), Built-in falls back to camera motion.
+            // Object with prevObjectToWorld == null at identity Model: still reports moving = true.
             var identityNoPrevItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = Matrix4x4.identity, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = null };
-            Assert.True(FrameBuilder.ObjectMotion(identityNoPrevItem, out pSrp, out mSrp, out fSrp, srp: true));
-            Assert.Equal(Matrix4x4.identity, pSrp);
-            Assert.True(mSrp);
-            Assert.False(fSrp);
-            Assert.False(FrameBuilder.ObjectMotion(identityNoPrevItem, out _, out _, out _, srp: false));
+            Assert.True(FrameBuilder.ObjectMotion(identityNoPrevItem, out pOut, out mOut, out fOut));
+            Assert.Equal(Matrix4x4.identity, pOut);
+            Assert.True(mOut);
+            Assert.False(fOut);
 
             // RenderMeshInstanced (MeshInstanceCount > 0): returns false in both SRP and Built-in RP.
             var instItem = new FrameBuilder.DrawItem
@@ -190,19 +178,14 @@ namespace UnityEngine.Tests
                 Setup = new DrawSetup { Instances = 1, MeshInstance = 0, MeshInstanceCount = 1 },
                 MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion,
             };
-            Assert.False(FrameBuilder.ObjectMotion(instItem, out _, out _, out _, srp: true));
-            Assert.False(FrameBuilder.ObjectMotion(instItem, out _, out _, out _, srp: false));
+            Assert.False(FrameBuilder.ObjectMotion(instItem, out _, out _, out _));
 
-            // ForceNoMotion: forceNoMotion = true, moving = true; SRP previous = identity, Built-in previous = Model.
+            // ForceNoMotion: forceNoMotion = true, moving = true, previous = identity.
             var forceItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
-            Assert.True(FrameBuilder.ObjectMotion(forceItem, out pSrp, out mSrp, out fSrp, srp: true));
-            Assert.Equal(Matrix4x4.identity, pSrp);
-            Assert.True(mSrp);
-            Assert.True(fSrp);
-            Assert.True(FrameBuilder.ObjectMotion(forceItem, out pBi, out mBi, out fBi, srp: false));
-            Assert.Equal(cur, pBi);
-            Assert.True(mBi);
-            Assert.True(fBi);
+            Assert.True(FrameBuilder.ObjectMotion(forceItem, out pOut, out mOut, out fOut));
+            Assert.Equal(Matrix4x4.identity, pOut);
+            Assert.True(mOut);
+            Assert.True(fOut);
         }
 
         struct CustomInstancedData
@@ -211,16 +194,70 @@ namespace UnityEngine.Tests
             public Matrix4x4 prevObjectToWorld;
         }
 
+        sealed class DummyPipelineAsset : RenderPipelineAsset
+        {
+            protected override RenderPipeline CreatePipeline() => new DummyPipeline();
+            sealed class DummyPipeline : RenderPipeline
+            {
+                protected override void Render(ScriptableRenderContext context, Camera[] cameras) { }
+            }
+        }
+
         [Fact]
-        public void BuiltinRenderingLayerUsesZeroFastPathAndCustomInstancedMotionWarns()
+        public void BuiltinRenderingLayerDefaultsZeroAcrossDrawsAfterSrpSwitchAndCustomInstancedMotionWarns()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
-            // Built-in RP (srp: false) returns shared zero-mask dictionary for null properties without copying.
-            var a = FrameBuilder.WithRenderingLayer(36u, null, srp: false);
-            var b = FrameBuilder.WithRenderingLayer(1u, null, srp: false);
-            Assert.Same(a, b);
-            int rlmId = Shader.PropertyToID("unity_RenderingLayer");
-            Assert.Equal(0, BitConverter.SingleToInt32Bits(((Vector4)a[rlmId]).x));
+            // Built-in RP (srp: false) does not inject per-renderer mask in WithRenderingLayer;
+            // GfxStream.Draw supplies unity_RenderingLayer = 0 across all Built-in draw paths.
+            Assert.Null(FrameBuilder.WithRenderingLayer(36u, null, srp: false));
+
+            // Switching from SRP back to Built-in RP leaves RenderPipelineManager.currentPipeline
+            // non-null until another SRP renders; CommandBuffer.DrawRenderer and DrawMesh must
+            // still emit unity_RenderingLayer = 0 (not 36) because GraphicsSettings.currentRenderPipeline == null.
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var srp = ScriptableObject.CreateInstance<DummyPipelineAsset>();
+            m_Objects.Add(srp);
+            try
+            {
+                var camGo = new GameObject("SwitchCam");
+                m_Objects.Add(camGo);
+                var cam = camGo.AddComponent<Camera>();
+                GraphicsSettings.defaultRenderPipeline = srp;
+                cam.Render();
+                Assert.NotNull(RenderPipelineManager.currentPipeline);
+
+                GraphicsSettings.defaultRenderPipeline = null;
+                Assert.Null(GraphicsSettings.currentRenderPipeline);
+                Assert.NotNull(RenderPipelineManager.currentPipeline);
+
+                var go = new GameObject("SwitchQuad");
+                m_Objects.Add(go);
+                var mesh = MakeQuad();
+                var mat = MakeMaterial();
+                go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr = go.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = mat;
+                mr.renderingLayerMask = 36u;
+
+                using var cb = new CommandBuffer { name = "BuiltinAfterSrp" };
+                cb.DrawRenderer(mr, mat, 0, 0);
+                cb.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0);
+                int start = GfxStream.RecordedLength;
+                cb.Execute(new CommandBuffer.Context());
+                var stream = GfxStream.CopyForTests(start);
+                int drawCount = 0;
+                foreach (var entry in InspectDrawRenderingLayers(stream))
+                {
+                    drawCount++;
+                    Assert.Equal(0u, entry);
+                }
+                Assert.Equal(2, drawCount);
+            }
+            finally
+            {
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                GfxStream.Flush();
+            }
 
             var logs = new List<string>();
             var prevHandler = Debug.unityLogger.logHandler;
@@ -241,29 +278,79 @@ namespace UnityEngine.Tests
             }
         }
 
+        static List<uint> InspectDrawRenderingLayers(byte[] stream)
+        {
+            var result = new List<uint>();
+            byte[] needle = System.Text.Encoding.UTF8.GetBytes("unity_RenderingLayer");
+            for (int i = 0; i + needle.Length + 17 <= stream.Length; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < needle.Length; j++)
+                    if (stream[i + j] != needle[j]) { match = false; break; }
+                if (!match) continue;
+                int kindPos = i + needle.Length;
+                if (stream[kindPos] == GfxStream.VectorKind)
+                {
+                    uint bits = BitConverter.ToUInt32(stream, kindPos + 1);
+                    result.Add(bits);
+                }
+            }
+            return result;
+        }
+
         [Fact]
-        public void LeftOutExcludesMotionVectorObjectsOnlyWhenPassEnabled()
+        public void LeftOutExcludesMotionVectorObjectsOnlyWhenPassExistsAndIsEnabled()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
-            var enabledMat = MakeMaterial();
-            var disabledMat = MakeMaterial();
-            disabledMat.SetShaderPassEnabled("MotionVectors", false);
+            ShaderPassInfo.ResetForTests();
+            try
+            {
+                ShaderPassInfo.s_CallForTests = name =>
+                {
+                    if (name.Contains("NoMvShader", StringComparison.Ordinal))
+                        return "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"Unlit\",\"tags\":{\"LightMode\":\"SRPDefaultUnlit\"}}]}";
+                    return "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"Unlit\",\"tags\":{\"LightMode\":\"SRPDefaultUnlit\"}},{\"name\":\"MotionVectors\",\"tags\":{\"LightMode\":\"MotionVectors\"}}]}";
+                };
+                var withMvShader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/WithMvShader\" { SubShader { Pass {} } }");
+                var noMvShader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/NoMvShader\" { SubShader { Pass {} } }");
+                m_Objects.Add(withMvShader);
+                m_Objects.Add(noMvShader);
 
-            var drawing = default(DrawingSettings);
-            var range = RenderQueueRange.all;
+                var enabledMat = new Material(withMvShader);
+                var disabledMat = new Material(withMvShader);
+                disabledMat.SetShaderPassEnabled("MotionVectors", false);
+                var noMvMat = new Material(noMvShader);
+                m_Objects.Add(enabledMat);
+                m_Objects.Add(disabledMat);
+                m_Objects.Add(noMvMat);
 
-            var camItem = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Camera };
-            var objEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
-            var forceEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
-            var objDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
-            var forceDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+                var drawing = new DrawingSettings(new ShaderTagId("SRPDefaultUnlit"), default);
+                var range = RenderQueueRange.all;
+                FrameBuilder.s_PassTagScratch.Clear();
+                FrameBuilder.s_PassTagScratch.Add("SRPDefaultUnlit");
 
-            Assert.False(FrameBuilder.LeftOut(camItem, range, drawing, motion: false, excludeMotion: true));
-            Assert.True(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: true));
-            Assert.True(FrameBuilder.LeftOut(forceEnabled, range, drawing, motion: false, excludeMotion: true));
-            Assert.False(FrameBuilder.LeftOut(objDisabled, range, drawing, motion: false, excludeMotion: true));
-            Assert.False(FrameBuilder.LeftOut(forceDisabled, range, drawing, motion: false, excludeMotion: true));
-            Assert.False(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: false));
+                var camItem = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Camera };
+                var objEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
+                var forceEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+                var objDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
+                var forceDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+                var objNoMv = new FrameBuilder.DrawItem { Material = noMvMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
+                var forceNoMv = new FrameBuilder.DrawItem { Material = noMvMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+
+                Assert.False(FrameBuilder.LeftOut(camItem, range, drawing, motion: false, excludeMotion: true));
+                Assert.True(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: true));
+                Assert.True(FrameBuilder.LeftOut(forceEnabled, range, drawing, motion: false, excludeMotion: true));
+                Assert.False(FrameBuilder.LeftOut(objDisabled, range, drawing, motion: false, excludeMotion: true));
+                Assert.False(FrameBuilder.LeftOut(forceDisabled, range, drawing, motion: false, excludeMotion: true));
+                Assert.False(FrameBuilder.LeftOut(objNoMv, range, drawing, motion: false, excludeMotion: true));
+                Assert.False(FrameBuilder.LeftOut(forceNoMv, range, drawing, motion: false, excludeMotion: true));
+                Assert.False(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: false));
+            }
+            finally
+            {
+                FrameBuilder.s_PassTagScratch.Clear();
+                ShaderPassInfo.ResetForTests();
+            }
         }
 
         [Fact]
@@ -296,8 +383,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(MotionVectorGenerationMode.Camera, q.MotionVectorMode);
 
                 var item = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = Matrix4x4.identity };
-                Assert.False(FrameBuilder.ObjectMotion(item, out _, out _, out _, srp: true));
-                Assert.False(FrameBuilder.ObjectMotion(item, out _, out _, out _, srp: false));
+                Assert.False(FrameBuilder.ObjectMotion(item, out _, out _, out _));
 
                 var low = new FrameBuilder.DrawItem { RendererPriority = -5, Sequence = 2 };
                 var high = new FrameBuilder.DrawItem { RendererPriority = 5, Sequence = 1 };

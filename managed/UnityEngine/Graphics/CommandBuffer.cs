@@ -694,13 +694,13 @@ namespace UnityEngine.Rendering
                 // The draw's properties are copied into the stream at once: pooled copies serve.
                 using var pooled = Unbound.Runtime.DrawPropertyPool.Begin();
                 int pass = shaderPass < 0 ? GfxStream.AllPasses : shaderPass;
+                bool srp = GraphicsSettings.currentRenderPipeline != null;
                 var mesh = renderer.DrawGeometry(out var model);
                 if (mesh != null)
                 {
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
                     ulong materialHandle = material.Sync(profileDraw: false);
                     c.ObserveMaterialDraw(material);
-                    bool srp = GraphicsSettings.currentRenderPipeline != null || RenderPipelineManager.currentPipeline != null;
                     GfxStream.Draw(mesh.Sync(), submeshIndex, materialHandle, pass, model, Color.white,
                         properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values, srp), flipWinding: renderer.DrawFlipWinding(model));
                     return;
@@ -719,7 +719,6 @@ namespace UnityEngine.Rendering
                     if (items.Count > 1 && i != submeshIndex) continue;
                     material.MarkProfilerDrawEmitted();
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                    bool srp = GraphicsSettings.currentRenderPipeline != null || RenderPipelineManager.currentPipeline != null;
                     GfxStream.Draw(item.Mesh, item.Submesh, handle, pass, item.Model, item.Color, item.MainTexture, item.ClipEnabled ? item.Clip : (Rect?)null,
                         Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, item.Properties, srp), tint: item.Tint);
                 }
