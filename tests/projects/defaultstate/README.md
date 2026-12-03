@@ -1133,3 +1133,19 @@ agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`q820-s15-ds-a` and
 `q820-s15-ds-b`). All 6 new rows match Unbound directly with zero new queued
 differences; neither type allocates a `UnityEngine.Object`, so all existing
 reference rows and queued `instanceID` values remain unchanged.
+
+The terrain wizards, layer inspector, and shortcut context slice
+(`mac/q814-terrain-wizards-layers`, Q846) adds seven inventory entries
+(`UnityEditor.ScriptableWizard`, `UnityEditor.TerrainWizard`,
+`UnityEditor.TerrainDetailMeshWizard`, `UnityEditor.TerrainDetailTextureWizard`,
+`UnityEditor.TerrainInspector`, `UnityEditor.TerrainLayerInspector` as
+`scriptable` candidates, plus
+`UnityEditor.TerrainTools.TerrainToolShortcutContext` as `class`) and 128
+byte-identical rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor
+captures (`q846-twl-a` and `q846-twl-b`). 124 of the 128 new rows match Unbound
+directly; the four new `EditorWindow.rootVisualElement` rows follow the
+existing `rootVisualContainer` debt pattern, shifting the two later
+`EditorWindow` container numbers (`SearchableEditorWindow` and
+`SpriteUtilityWindow`), and the 121 new `ScriptableObject` property rows shift
+the two queued `TextCore.Text` `instanceID` entries by `-242`
+(`-24688 -> -24930`, `-24714 -> -24956`).
