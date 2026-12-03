@@ -1184,3 +1184,13 @@ inventory entries (`UnityEditor.Profiling.FrameDataView` `abstract`,
 new rows match Unbound directly with zero new queued differences; none of the
 12 types allocates a `UnityEngine.Object`, so all existing reference rows and
 queued `instanceID` values remain unchanged.
+
+The Embree GPU BVH slice (`slot/q820-embree-gpubvh`) adds three inventory
+entries (`UnityEditor.Embree.GpuBvh` `static` excluded,
+`UnityEditor.Embree.GpuBvhBuildOptions` `struct` candidate, and
+`UnityEditor.Embree.GpuBvhPrimitiveDescriptor` `struct` candidate) and 11
+byte-identical rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor
+captures (`q820-emb-a` and `q820-emb-b`). All 11 new rows match Unbound
+directly with zero new queued differences; none of the three types allocates a
+`UnityEngine.Object`, so all existing reference rows and queued `instanceID`
+values remain unchanged.
