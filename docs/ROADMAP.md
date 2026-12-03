@@ -308,8 +308,10 @@ In dependency order; each item ends with an Editor-reference probe.
       subsystems answer as the Editor with no XR provider (`tests/projects/xr`: all records match).
 - [x] Wind zones: WindZone as the Editor has it and its wind on particles (External Forces):
       directional and spherical zones, the pulse, the influence filter (`tests/projects/wind`: all
-      records match but two pulsing scenarios that depend on the frame times). Left: wind on trees
-      (the Nature shaders' `_Wind`, SpeedTree wind).
+      records match but two pulsing scenarios that depend on the frame times); Nature shaders'
+      `_Wind` and `_TerrainEngineBendTree` on standalone `Tree` components and Terrain legacy trees
+      (`tests/projects/treewind`: 31/31); SpeedTree 8 and 9 wind (`tests/projects/speedtree8wind`,
+      `tests/projects/speedtree9wind`). Left: SpeedTree 7 wind.
 - [x] Vehicles: WheelColliders on PhysX's own vehicle SDK (PxVehicleNoDrive) with Unity's tire
       model and set-up, the input-clearing quirk (`tests/projects/vehicles`: 36/53 records match;
       9 chaotic ones end within millimeters, 8 small known differences).

@@ -553,6 +553,7 @@ namespace UnityEngine
         /// never the global or material value (tests/projects/speedtree8wind); before that the
         /// draw reads the global value as any constant. Bound as zero here.</summary>
         static readonly int s_Animation8 = Shader.PropertyToID("_ST_WindAnimation"), s_AnimationHistory8 = Shader.PropertyToID("_ST_WindAnimationHistory");
+        static readonly int s_SimpleWindId = Shader.PropertyToID("_Wind");
         static readonly object s_ZeroVector = Vector4.zero;
         /// <summary>Whether a spherical zone was active at this frame's wind update (the draws
         /// look for local winds only then, though they take the zones active when they draw).</summary>
@@ -921,6 +922,16 @@ namespace UnityEngine
             for (int p = first; p < BufferParams; p++) *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = Vector4.zero;
         }
 
+        /// <summary>Clears a standalone non-SpeedTree <see cref="Tree"/> renderer's root property block
+        /// before <see cref="Renderer.DrawnMaterial"/> runs, matching Unity 6000.0.71f1 simple tree
+        /// wind property replacement (<c>tests/projects/treewind</c> <c>standalone.mpbUserColor</c>).</summary>
+        internal static void PrepareSimpleWind(Renderer renderer)
+        {
+            if (!Compat.RenderingMeasured || s_Trees.Count == 0 || renderer == null || renderer is TreeRenderer) return;
+            if (!s_Trees.TryGetValue(renderer.m_GameObject, out var tree) || tree.windAsset != null) return;
+            renderer.m_PropertyBlock = null;
+        }
+
         /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
         /// one. The previous frame's constants are only for a renderer that draws per-object
         /// motion vectors (others draw with zeros there).</summary>
@@ -928,12 +939,19 @@ namespace UnityEngine
         {
             if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree)) return properties;
             var asset = tree.windAsset;
-            // A tree without a wind asset binds no wind constants: in the Unity 6000.0.71f1 Editor
-            // its draw reads the constants an earlier draw left (tests/projects/speedtree9wind
-            // `Windless`, a recorded residual: the draw order is the renderer's); here it reads
-            // none. A destroyed asset's wind is no longer advanced, and its tree draws the same
-            // way (unmeasured).
-            if (asset == null) return properties;
+            if (asset == null)
+            {
+                if (!Compat.RenderingMeasured || renderer is TreeRenderer) return properties;
+                Vector4 simpleWind = WindZone.ComputeWindForce(renderer.bounds, Time.timeSinceLevelLoad);
+                if (simpleWind != Vector4.zero)
+                {
+                    Vector3 local = renderer.transform.InverseTransformDirection(new Vector3(simpleWind.x, simpleWind.y, simpleWind.z));
+                    simpleWind = new Vector4(local.x, local.y, local.z, simpleWind.w);
+                }
+                var simple = DrawPropertyPool.Copy(properties);
+                simple[s_SimpleWindId] = simpleWind == Vector4.zero ? s_ZeroVector : tree.BoxSimpleWind(simpleWind);
+                return simple;
+            }
             if (s_AnyWind) tree.m_DrawnWithWind = true;
             if (asset.IsSpeedTree8)
             {

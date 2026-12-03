@@ -292,6 +292,7 @@ namespace Unbound.Runtime
                 ? sprite.transform.position : renderer.bounds.center;
             float distance = Distance(camera, center);
             var groups = GroupsOf(renderer, camera);
+            SpeedTreeWindSystem.PrepareSimpleWind(renderer);
             int submeshes = Math.Max(1, mesh.subMeshCount);
             for (int i = firstMaterial; i < end; i++)
             {
