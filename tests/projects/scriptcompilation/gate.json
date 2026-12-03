@@ -1,0 +1,22 @@
+{
+  "commands": [
+    "python3 tests/projects/scriptcompilation/run.py gate"
+  ],
+  "summary": "scriptcompilation: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/CompilationPipeline.cs",
+    "managed/UnityEngine/Editor/CustomScriptAssembly.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorMisc.cs",
+    "managed/UnityEngine/Editor/EditorProgram.cs",
+    "managed/UnityEngine/Editor/MonoAndManagedProgram.cs",
+    "managed/UnityEngine/Editor/ScriptCompilation.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/GameDomain.cs",
+    "tests/projects/scriptcompilation/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
