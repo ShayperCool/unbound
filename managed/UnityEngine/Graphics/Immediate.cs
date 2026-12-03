@@ -211,6 +211,7 @@ namespace Unbound.Runtime
             UnityEngine.Rect? viewport = null, bool profileDraw = true)
         {
             FlushGuiIfTargeting(target);
+            GfxStream.SyncDefaultRenderingLayer();
             ulong mesh = BlitQuad.Sync();
             ulong handle = material.Sync(profileDraw);
             var saved = GfxStream.Current;
@@ -233,6 +234,7 @@ namespace Unbound.Runtime
             }
             ulong drawTarget = ActiveTargetHandle();
             FlushGuiIfTargeting(drawTarget);
+            GfxStream.SyncDefaultRenderingLayer();
             ulong meshHandle = mesh.Sync();
             ulong material = PassMaterial.Sync();
             if (GfxStream.Current.Color != drawTarget) GfxStream.SetTarget(drawTarget);
@@ -502,6 +504,7 @@ namespace UnityEngine
         {
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
             Immediate.FlushGuiIfTargeting(GuiRender.PassGfxTarget);
+            GfxStream.SyncDefaultRenderingLayer();
             var active = RenderTexture.ActiveTarget;
             // Outside a camera's rendering the commands start from GL's matrices, as immediate
             // drawing does (GL.LoadOrtho's inside it; Camera.Render gives back the ones before

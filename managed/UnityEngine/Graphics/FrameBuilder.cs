@@ -1369,8 +1369,9 @@ namespace Unbound.Runtime
         /// Graphics.RenderMesh draw's RenderParams.renderingLayerMask) as unity_RenderingLayer.x,
         /// the mask's bits as a float, as URP's shaders read it with asuint: URP's light layers
         /// light a renderer by it (Unity 6000.0.71f1, tests/projects/urp paths-opengl
-        /// light_layers). In Built-in RP (<paramref name="srp"/> == false), per-renderer masks are
-        /// not attached; <see cref="GfxStream.Draw"/> supplies the Built-in RP default
+        /// light_layers). In Built-in RP (<paramref name="srp"/> == false) on measured releases,
+        /// per-renderer masks are not attached; <see cref="GfxStream.SyncDefaultRenderingLayer"/>
+        /// emits <c>DefaultRenderingLayer(0)</c> for the pipeline-level default
         /// <c>unity_RenderingLayer = 0</c> across all Built-in draw paths (measured:
         /// tests/projects/renderparams <c>builtin.rlm.*</c>). A mask equal to the native default, or
         /// no mask (an engine-made draw), keeps the properties as they are. The draw's own value of
@@ -1378,7 +1379,7 @@ namespace Unbound.Runtime
         /// this constant).</summary>
         internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, bool srp = true)
         {
-            if (!srp || renderingLayerMask is not uint mask) return properties;
+            if ((!srp && Compat.RenderingMeasured) || renderingLayerMask is not uint mask) return properties;
             if (mask == DefaultRenderingLayerMask || (properties != null && properties.ContainsKey(s_RenderingLayerId))) return properties;
             if (!s_RenderingLayerValues.TryGetValue(mask, out var value))
                 s_RenderingLayerValues[mask] = value = new Vector4(BitConverter.Int32BitsToSingle((int)mask), 0f, 0f, 0f);
