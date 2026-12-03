@@ -837,12 +837,11 @@ namespace UnityEditor.Profiling
             return controller.GetProfilerModuleByType(typeof(T)) as T;
         }
 
-        static bool TryValidateFrameAndThreadSelection(
+        static int ValidateFrameAndThreadSelection(
             long frameIndex,
             string threadGroupName,
             string threadName,
-            ulong threadId,
-            out int threadIndex)
+            ref ulong threadId)
         {
             if (string.IsNullOrEmpty(threadName))
                 throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
@@ -850,11 +849,13 @@ namespace UnityEditor.Profiling
                 throw new Exception("No frame data is loaded, so there's no data to select from.");
             if (frameIndex > ProfilerDriver.lastFrameIndex || frameIndex < ProfilerDriver.firstFrameIndex)
                 throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index is out of range.");
-            threadIndex = ProfilerTimeSampleSelection.GetThreadIndex((int)frameIndex, threadGroupName, threadName, threadId);
-            return threadIndex != FrameDataView.invalidThreadIndex;
+            int threadIndex = ProfilerTimeSampleSelection.GetThreadIndex((int)frameIndex, threadGroupName, threadName, threadId);
+            if (threadIndex == FrameDataView.invalidThreadIndex)
+                throw new ArgumentException($"A Thread named: \"{threadName}\" in group: \"{threadGroupName}\" could not be found in frame {frameIndex}.");
+            return threadIndex;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -873,8 +874,7 @@ namespace UnityEditor.Profiling
                 throw new ArgumentNullException(nameof(controller));
             if (string.IsNullOrEmpty(sampleName))
                 throw new ArgumentException("Sample name cannot be null or empty.", nameof(sampleName));
-            if (!TryValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, threadId, out int threadIndex))
-                return false;
+            int threadIndex = ValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, ref threadId);
             int rawSampleIndex = internalController.FindMarkerPathAndRawSampleIndexToFirstMatchingSampleInCurrentView(
                 (int)frameIndex, threadIndex, sampleName, out var markerIdPath, markerNamePath);
             if (rawSampleIndex < 0)
@@ -885,7 +885,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -904,8 +904,7 @@ namespace UnityEditor.Profiling
                 throw new ArgumentNullException(nameof(controller));
             if (sampleMarkerId == k_InvalidMarkerId)
                 throw new ArgumentException("Sample marker ID cannot be invalid.", nameof(sampleMarkerId));
-            if (!TryValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, threadId, out int threadIndex))
-                return false;
+            int threadIndex = ValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, ref threadId);
             string sampleName = null;
             var path = markerIdPath;
             int rawSampleIndex = internalController.FindMarkerPathAndRawSampleIndexToFirstMatchingSampleInCurrentView(
@@ -918,7 +917,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             string markerNameOrMarkerNamePath,
@@ -939,8 +938,7 @@ namespace UnityEditor.Profiling
             long targetFrame = frameIndex == k_InvalidOrCurrentFrameIndex
                 ? internalController.GetActiveVisibleFrameIndexOrLatestFrameForSettingTheSelection()
                 : frameIndex;
-            if (!TryValidateFrameAndThreadSelection(targetFrame, threadGroupName, threadName, threadId, out int threadIndex))
-                return false;
+            int threadIndex = ValidateFrameAndThreadSelection(targetFrame, threadGroupName, threadName, ref threadId);
             int slash = markerNameOrMarkerNamePath.LastIndexOf('/');
             string sampleName = slash >= 0 ? markerNameOrMarkerNamePath.Substring(slash + 1) : markerNameOrMarkerNamePath;
             string markerNamePath = slash >= 0 ? markerNameOrMarkerNamePath : null;

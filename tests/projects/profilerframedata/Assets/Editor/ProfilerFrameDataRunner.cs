@@ -185,9 +185,16 @@ public static class ProfilerFrameDataRunner
                 $"cs={TryEval(() => { raw.GetSampleCallstack(0, cs); return cs.Count; })}|" +
                 $"sfe={TryEval(() => { raw.GetSampleFlowEvents(0, fe); return fe.Count; })}|" +
                 $"fe={TryEval(() => { raw.GetFlowEvents(fe); return fe.Count; })}");
+            Emit("raw.invalid.nullLists",
+                $"markers={TryEval(() => { raw.GetMarkers(null); return 0; })}|" +
+                $"cats={TryEval(() => { raw.GetAllCategories(null); return 0; })}|" +
+                $"cs={TryEval(() => { raw.GetSampleCallstack(0, null); return 0; })}|" +
+                $"sfe={TryEval(() => { raw.GetSampleFlowEvents(0, null); return 0; })}|" +
+                $"fe={TryEval(() => { raw.GetFlowEvents(null); return 0; })}");
 
             var raw2 = ProfilerDriver.GetRawFrameDataView(-1, 0);
-            Emit("raw.invalid.eq", $"sameEq={raw.Equals(raw)}|otherEq={raw.Equals(raw2)}|nullEq={raw.Equals(null)}");
+            Emit("raw.invalid.eq",
+                $"sameEq={raw.Equals(raw)}|otherEq={raw.Equals(raw2)}|nullEq={raw.Equals(null)}|hash={TryEval(() => raw.GetHashCode())}");
             raw2?.Dispose();
         }
         finally
@@ -237,10 +244,23 @@ public static class ProfilerFrameDataRunner
                 $"rcs={TryEval(() => hier.ResolveItemMergedSampleCallstack(0, 0))}|" +
                 $"idPath={TryEval(() => { hier.GetItemMarkerIDPath(0, ints); return ints.Count; })}|" +
                 $"sort={TryEval(() => { hier.Sort(HierarchyFrameDataView.columnName, true); return "ok"; })}");
+            Emit("hier.invalid.nullLists",
+                $"ch={TryEval(() => { hier.GetItemChildren(0, null); return 0; })}|" +
+                $"anc={TryEval(() => { hier.GetItemAncestors(0, null); return 0; })}|" +
+                $"desc={TryEval(() => { hier.GetItemDescendantsThatHaveChildren(0, null); return 0; })}|" +
+                $"rawIdx={TryEval(() => { hier.GetItemRawFrameDataViewIndices(0, null); return 0; })}|" +
+                $"cs={TryEval(() => { hier.GetItemCallstack(0, null); return 0; })}|" +
+                $"mcs={TryEval(() => { hier.GetItemMergedSampleCallstack(0, 0, null); return 0; })}|" +
+                $"idPath={TryEval(() => { hier.GetItemMarkerIDPath(0, null); return 0; })}|" +
+                $"mcStr={TryEval(() => { hier.GetItemMergedSamplesColumnData(0, 0, null); return 0; })}|" +
+                $"mcFlt={TryEval(() => { hier.GetItemMergedSamplesColumnDataAsFloats(0, 0, null); return 0; })}|" +
+                $"mcDbl={TryEval(() => { hier.GetItemMergedSamplesColumnDataAsDoubles(0, 0, null); return 0; })}|" +
+                $"mcInst={TryEval(() => { hier.GetItemMergedSamplesInstanceID(0, null); return 0; })}");
 
             var hier2 = ProfilerDriver.GetHierarchyFrameDataView(-1, 0, HierarchyFrameDataView.ViewModes.Default, HierarchyFrameDataView.columnName, true);
             var rawOther = ProfilerDriver.GetRawFrameDataView(-1, 0);
-            Emit("hier.invalid.eq", $"sameEq={hier.Equals(hier)}|otherEq={hier.Equals(hier2)}|rawEq={hier.Equals(rawOther)}|nullEq={hier.Equals(null)}");
+            Emit("hier.invalid.eq",
+                $"sameEq={hier.Equals(hier)}|otherEq={hier.Equals(hier2)}|rawEq={hier.Equals(rawOther)}|nullEq={hier.Equals(null)}|hash={TryEval(() => hier.GetHashCode())}");
             hier2?.Dispose();
             rawOther?.Dispose();
         }
@@ -261,7 +281,10 @@ public static class ProfilerFrameDataRunner
             var c = (Color32)mCatColor.Invoke(null, new object[] { id });
             return $"{c.r},{c.g},{c.b},{c.a}";
         });
-        Emit("static.catColors", $"c0={CatColor(0)}|c1={CatColor(1)}|c5={CatColor(5)}|cMax={CatColor(65535)}");
+        var customCat = new ProfilerCategory("ProbeCustomFrameDataCat", ProfilerCategoryColor.Animation);
+        Emit("static.catColors",
+            $"c0={CatColor(0)}|c1={CatColor(1)}|c5={CatColor(5)}|c38={CatColor(38)}|c39={CatColor(39)}|custom={CatColor((ushort)customCat)}|cMax={CatColor(65535)}");
+        Emit("struct.catRef", System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<ProfilerCategoryInfo>());
         var mThreadIdx = typeof(ProfilerTimeSampleSelection).GetMethod("GetThreadIndex", AnyStatic, null, new[] { typeof(int), typeof(string), typeof(string), typeof(ulong) }, null);
         Emit("static.threadIdx",
             $"neg={TryEval(() => mThreadIdx.Invoke(null, new object[] { -1, "", "Main Thread", 0UL }))}|" +
