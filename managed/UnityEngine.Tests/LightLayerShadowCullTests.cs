@@ -388,9 +388,8 @@ namespace UnityEngine.Tests
                 var dir = MakeLight("BrgDir", LightType.Directional);
                 dir.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
                 dir.shadows = LightShadows.Hard;
-                var d = new float[32];
-                d[8] = 12f;
-                dir.layerShadowCullDistances = d;
+                // All-zero array must not emit the unmeasured-BRG warning.
+                dir.layerShadowCullDistances = new float[32];
 
                 Assert.True(cam.TryGetCullingParameters(out var p));
                 p.shadowDistance = 50f;
@@ -413,6 +412,13 @@ namespace UnityEngine.Tests
                         projectionType = BatchCullingProjectionType.Orthographic,
                     };
                     var infos = new ShadowCastersCullingInfos { splitBuffer = splits, perLightInfos = perLight };
+                    BatchCulling.CullShadows(data, infos);
+                    Assert.DoesNotContain(logs, m => m.Contains(key, StringComparison.Ordinal));
+
+                    // Nonzero entry emits the unmeasured-BRG warning once.
+                    var d = new float[32];
+                    d[8] = 12f;
+                    dir.layerShadowCullDistances = d;
                     BatchCulling.CullShadows(data, infos);
                 }
                 finally
