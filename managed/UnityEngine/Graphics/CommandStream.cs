@@ -608,6 +608,11 @@ namespace Unbound.Runtime
                 int mip = Math.Max(0, s_State.Mip);
                 return new Rect(0, 0, Math.Max(1, active.width >> mip), Math.Max(1, active.height >> mip));
             }
+            if (UnityEngine.Rendering.GraphicsTexture.ActiveStandalone is { } gt)
+            {
+                int mip = Math.Max(0, s_State.Mip);
+                return new Rect(0, 0, Math.Max(1, gt.Width >> mip), Math.Max(1, gt.Height >> mip));
+            }
             return new Rect(0, 0, Screen.width, Screen.height);
         }
 

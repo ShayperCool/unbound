@@ -259,7 +259,7 @@ namespace Unbound.Runtime
             PlayerLoopDriver.RegisterFrameCleanup(() =>
             {
                 InDrawingFrame = false;
-                if (RenderTexture.active != null) RenderTexture.active = null;
+                if (RenderTexture.active != null || GraphicsTexture.ActiveStandalone != null) RenderTexture.active = null;
                 Immediate.LoadScreenPixels();
             });
             UnityEngine.Rendering.OnDemandRendering.EnsureRegistered();
@@ -1749,7 +1749,7 @@ namespace Unbound.Runtime
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
             using var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;
-            var previousActive = RenderTexture.ActiveTarget;
+            var previousActive = RenderTexture.SaveActive();
             var previousStandIn = RenderTexture.ScreenStandIn;
             var previousProjection = Immediate.Projection;
             var previousModelView = Immediate.ModelView;
@@ -2227,7 +2227,8 @@ namespace Unbound.Runtime
                 CommandBuffer.ReleaseNamedTemporaries();
                 Camera.Internal_SetCurrent(previousCamera);
                 // RenderDontRestore leaves the camera's target active (measured).
-                RenderTexture.SetActiveQuietly(restoreActive ? previousActive : camera.targetTexture ?? camera.BufferTarget);
+                if (restoreActive) RenderTexture.RestoreActive(previousActive);
+                else RenderTexture.SetActiveQuietly(camera.targetTexture ?? camera.BufferTarget);
                 // Camera.Render gives GL's matrices back; the frame's own camera rendering leaves
                 // its last camera's until the frame ends, so end-of-frame callbacks draw with them
                 // (Unity 6000.0.71f1 windowed Editor, OpenGL Core and Vulkan:

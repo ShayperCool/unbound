@@ -37,7 +37,7 @@ namespace Unbound.Runtime
             var state = camera.SaveRenderState();
             var stream = GfxStream.Current;
             var previousCamera = Camera.current;
-            var active = RenderTexture.ActiveTarget;
+            var active = RenderTexture.SaveActive();
             bool inverted = GL.invertCulling;
             bool srp = GraphicsSettings.currentRenderPipeline != null;
             List<Camera> single = null;
@@ -84,7 +84,7 @@ namespace Unbound.Runtime
                 Halos.CubeFaces--;
                 GL.invertCulling = inverted;
                 GfxStream.Restore(stream);
-                RenderTexture.SetActiveQuietly(active);
+                RenderTexture.RestoreActive(active);
                 camera.RestoreRenderState(state);
                 Camera.Internal_SetCurrent(previousCamera);
                 RenderTexture.ReleaseTemporary(face);
@@ -184,7 +184,7 @@ namespace UnityEngine
             var face = RenderTexture.GetTemporary(cube.descriptor.width, cube.descriptor.height, 0, RenderTextureFormat.ARGB32,
                 cube.sRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear);
             var stream = GfxStream.Current;
-            var active = RenderTexture.ActiveTarget;
+            var active = RenderTexture.SaveActive();
             try
             {
                 if (GraphicsSettings.currentRenderPipeline == null) FrameBuilder.EmitLightingGlobals();
@@ -204,7 +204,7 @@ namespace UnityEngine
             finally
             {
                 GfxStream.Restore(stream);
-                RenderTexture.SetActiveQuietly(active);
+                RenderTexture.RestoreActive(active);
                 RenderTexture.ReleaseTemporary(face);
                 RenderTexture.ReleaseTemporary(cube);
             }

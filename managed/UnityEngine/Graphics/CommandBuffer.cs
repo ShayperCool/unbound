@@ -259,6 +259,9 @@ namespace UnityEngine.Rendering
                 case BuiltinRenderTextureType.Depth:
                     return context.CameraTarget;
                 case BuiltinRenderTextureType.CurrentActive:
+                    if (RenderTexture.ActiveTarget == null && GraphicsTexture.ActiveStandalone != null)
+                        Stubs.Ignored("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture",
+                            "resolving CurrentActive to a standalone GraphicsTexture is not supported yet");
                     return RenderTexture.ActiveTarget;
                 case BuiltinRenderTextureType.PropertyName:
                     if (NamedTemporaries.TryGetValue(id.NameID, out var temporary)) return temporary;

@@ -149,7 +149,7 @@ namespace Unbound.UIElements
             ulong target = rt != null ? rt.EnsureCreated() : (s_IntoCurrentTarget ? saved.Color : 0);
             bool isolateCamera = Compat.CameraSetupCurrentMeasured && rt != null;
             var savedCamera = isolateCamera ? Camera.current : null;
-            var savedActive = isolateCamera ? RenderTexture.ActiveTarget : null;
+            var savedActive = isolateCamera ? RenderTexture.SaveActive() : default;
             if (isolateCamera)
             {
                 Camera.Internal_SetCurrent(null);
@@ -201,7 +201,7 @@ namespace Unbound.UIElements
                 if (isolateCamera)
                 {
                     Camera.RestoreCurrentAfterPanel(savedCamera);
-                    RenderTexture.SetActiveQuietly(savedActive != null ? savedActive : null);
+                    RenderTexture.RestoreActive(savedActive);
                 }
                 GfxStream.Restore(saved);
             }
