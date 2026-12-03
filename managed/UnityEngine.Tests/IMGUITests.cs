@@ -271,6 +271,44 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SetMatrixOutsideGuiAndNonNestedIMGUIContainerPreserveClipEnabled()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var savedClip = GUIClip.Save();
+            bool prevGuiEnabled = GUI.enabled;
+            Matrix4x4 prevMatrix = GUI.matrix;
+            try
+            {
+                GUI.enabled = true;
+                // Complete a root GUI pass so s_Stack is empty and GUIClip.enabled is preserved as true.
+                GUIClip.Begin(new Rect(0f, 0f, 100f, 100f));
+                GUIClip.End();
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, new Event { type = EventType.MouseDown }.type);
+
+                // Setting GUI.matrix outside OnGUI must not clear GUIClip.enabled.
+                GUI.matrix = Matrix4x4.identity;
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, new Event { type = EventType.MouseDown }.type);
+
+                // A non-nested IMGUIContainer pass runs RestoreGlobals (GUI.matrix = ...) after EndContainerGUI.
+                using (var f = new IMGUIContainerTests.Fixture())
+                {
+                    f.Add(() => GUILayout.Label("after-container", GUILayout.Height(20f)));
+                    f.Tick();
+                }
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, new Event { type = EventType.MouseDown }.type);
+            }
+            finally
+            {
+                GUI.matrix = prevMatrix;
+                GUI.enabled = prevGuiEnabled;
+                GUIClip.Restore(savedClip);
+            }
+        }
+
+        [Fact]
         public void UnmeasuredFamilyKeepsLegacyEventControlFilter()
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);

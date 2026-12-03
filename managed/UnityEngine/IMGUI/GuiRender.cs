@@ -218,7 +218,7 @@ namespace UnityEngine
             }
             s_Matrix = m;
             s_Inverse = m.inverse;
-            RecomputeEnabled();
+            if (s_Stack.Count > 0) RecomputeEnabled();
             ApplyMouse();
         }
 
