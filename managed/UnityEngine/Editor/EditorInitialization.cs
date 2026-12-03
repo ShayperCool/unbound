@@ -336,9 +336,10 @@ namespace UnityEditor
                 }
                 var files = ChangedDuring(() => AssetPostprocessing.ProjectOpened(start, deferred), o =>
                     o.IsPersistentAsset && AssetDatabaseRuntime.TryGetLocation(o, out var guid, out _) ? guid : null);
-                // The saves are one import of those files (tests/projects/firstimport session.0).
+                // The saves are one import of those files (tests/projects/firstimport session.0;
+                // dirty prefabs are written on first open too, tests/projects/startupimportdirty).
                 if (files.Count > 0 && !ProjectInfo.ReadOnly)
-                    using (SessionImports.Write()) AssetFiles.SaveDirty(onlyFiles: files);
+                    using (SessionImports.Write()) AssetFiles.SaveDirty(onlyFiles: files, writePrefabs: Compat.StartupImportDomainReloadMeasured);
             }
             finally { ProjectImports.CommitStart(); }
         }

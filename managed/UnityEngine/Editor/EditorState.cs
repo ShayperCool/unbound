@@ -909,7 +909,7 @@ namespace UnityEditor
         internal static void MarkObjectDirty(Object target)
         {
             if (target is null || target == null) return;
-            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
+            if (ComponentFactory.IsDeserializing || ObjectConstruction.Loading || PrefabRecordTiming.Quiet > 0 || SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
             MarkObjectDirtyDirect(target);
         }
 
