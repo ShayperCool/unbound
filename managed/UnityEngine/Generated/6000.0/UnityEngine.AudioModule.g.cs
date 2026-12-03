@@ -81,15 +81,6 @@ namespace UnityEngine
         FrontFacing = 1,
         AutoFocusPointSupported = 2,
     }
-    unsafe partial class WebCamTexture
-    {
-        [global::Unbound.Stub] public global::UnityEngine.Color GetPixel(int x, int y) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixel"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.Color[] GetPixels() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels"); return global::System.Array.Empty<global::UnityEngine.Color>(); }
-        [global::Unbound.Stub] public global::UnityEngine.Color[] GetPixels(int x, int y, int blockWidth, int blockHeight) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels"); return global::System.Array.Empty<global::UnityEngine.Color>(); }
-        [global::Unbound.Stub] public global::UnityEngine.Color32[] GetPixels32() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels32"); return global::System.Array.Empty<global::UnityEngine.Color32>(); }
-        [global::Unbound.Stub] public global::UnityEngine.Color32[] GetPixels32(global::UnityEngine.Color32[] colors) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels32"); return global::System.Array.Empty<global::UnityEngine.Color32>(); }
-        internal global::UnityEngine.Vector2 internalAutoFocusPoint { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.internalAutoFocusPoint"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.internalAutoFocusPoint"); } }
-    }
 }
 namespace UnityEngine.Audio
 {
