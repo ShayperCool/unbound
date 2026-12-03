@@ -2688,13 +2688,35 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(guid)) return;
             if (s_Files.TryGetValue(guid, out var file) && file != null)
             {
+                // Clear dirtiness and mark every evicted object destroyed before running
+                // OnEngineDestroy/ObjectDispatch so component teardown (e.g. Canvas.OnEngineDestroy)
+                // matches Object.MarkDestroyed's invariant and never sends callbacks into prefabs.
                 foreach (var obj in file.Objects.Values)
                 {
                     if (obj is null) continue;
                     UnityEditor.EditorUtility.ClearDirty(obj);
+                    obj.m_Destroyed = true;
+                }
+                bool separateMain = file.MainObject is not null && !file.Objects.ContainsValue(file.MainObject);
+                if (separateMain)
+                {
+                    UnityEditor.EditorUtility.ClearDirty(file.MainObject);
+                    file.MainObject.m_Destroyed = true;
+                }
+                foreach (var obj in file.Objects.Values)
+                {
+                    if (obj is null) continue;
+                    if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
                     ObjectDispatch.Destroyed(obj);
                     if (obj is Component comp) comp.OnEngineDestroy();
                     ObjectRegistry.Unregister(obj);
+                }
+                if (separateMain)
+                {
+                    if (file.MainObject is GameObject evictedMainGo) SceneRegistry.RemoveRoot(evictedMainGo);
+                    ObjectDispatch.Destroyed(file.MainObject);
+                    if (file.MainObject is Component mainComp) mainComp.OnEngineDestroy();
+                    ObjectRegistry.Unregister(file.MainObject);
                 }
             }
             if (s_Files.Remove(guid))

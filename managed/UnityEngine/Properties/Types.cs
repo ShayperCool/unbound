@@ -471,15 +471,20 @@ namespace Unity.Properties
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
+            bool removedString = false;
             foreach (var pair in s_Constructors)
             {
                 bool keyDomain = Unbound.Runtime.GameDomain.BelongsTo(pair.Key, oldContext);
                 if (keyDomain || pair.Value.HoldsDomainReference(oldContext))
                 {
                     if (s_Constructors.TryRemove(pair.Key, out var removed) && !keyDomain)
+                    {
                         removed.ClearCache();
+                        if (pair.Key == typeof(string)) removedString = true;
+                    }
                 }
             }
+            if (removedString) SetExplicitInstantiationMethod(() => string.Empty);
             foreach (var key in s_DisplayNames.Keys)
                 if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
                     s_DisplayNames.TryRemove(key, out _);

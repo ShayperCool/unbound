@@ -465,6 +465,7 @@ namespace UnityEngine.UIElements
     {
         static readonly ConverterGroup s_GlobalConverters = new ConverterGroup("__global_converters");
         static readonly Dictionary<string, ConverterGroup> s_Groups = new Dictionary<string, ConverterGroup>();
+        static readonly Dictionary<string, WeakReference<System.Runtime.Loader.AssemblyLoadContext>> s_CollectibleGroupOwners = new Dictionary<string, WeakReference<System.Runtime.Loader.AssemblyLoadContext>>();
 
         // The built-in converters (style values) are registered with the built-in property bags.
         static ConverterGroups() => Unity.Properties.Internal.PropertyBagStore.EnsureInitialized();
@@ -480,18 +481,21 @@ namespace UnityEngine.UIElements
             foreach (var pair in s_Groups)
             {
                 var group = pair.Value;
-                if (group == null || Unbound.Runtime.GameDomain.BelongsTo(group.GetType(), oldContext))
+                bool ownedByDomain = s_CollectibleGroupOwners.TryGetValue(pair.Key, out var weak)
+                    && (!weak.TryGetTarget(out var owner) || ReferenceEquals(owner, oldContext));
+                if (group == null || ownedByDomain || Unbound.Runtime.GameDomain.BelongsTo(group.GetType(), oldContext))
                 {
                     (stale ??= new List<string>()).Add(pair.Key);
                     continue;
                 }
-                bool wasEmpty = group.registry.IsEmpty;
                 group.registry.RemoveDomainConverters(oldContext);
-                if (!wasEmpty && group.registry.IsEmpty)
-                    (stale ??= new List<string>()).Add(pair.Key);
             }
             if (stale != null)
-                foreach (var key in stale) s_Groups.Remove(key);
+                foreach (var key in stale)
+                {
+                    s_Groups.Remove(key);
+                    s_CollectibleGroupOwners.Remove(key);
+                }
         }
 
         public static void RegisterGlobalConverter<TSource, TDestination>(TypeConverter<TSource, TDestination> converter) =>
@@ -514,6 +518,7 @@ namespace UnityEngine.UIElements
             group.AddConverter(converter);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public static void RegisterConverterGroup(ConverterGroup converterGroup)
         {
             if (string.IsNullOrWhiteSpace(converterGroup?.id))
@@ -524,6 +529,11 @@ namespace UnityEngine.UIElements
             if (s_Groups.ContainsKey(converterGroup.id))
                 Debug.LogWarning("[UI Toolkit] Replacing converter group with id: " + converterGroup.id);
             s_Groups[converterGroup.id] = converterGroup;
+            var callerAlc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(System.Reflection.Assembly.GetCallingAssembly());
+            if (callerAlc != null && callerAlc.IsCollectible)
+                s_CollectibleGroupOwners[converterGroup.id] = new WeakReference<System.Runtime.Loader.AssemblyLoadContext>(callerAlc);
+            else
+                s_CollectibleGroupOwners.Remove(converterGroup.id);
         }
 
         public static bool TryGetConverterGroup(string groupId, out ConverterGroup converterGroup) =>

@@ -188,12 +188,30 @@ namespace Unbound.Runtime
         {
             if (oldContext == null) return;
             var toDestroy = new List<Component>();
+            var touchedGos = new List<GameObject>();
             CollectAllDomainComponents(oldContext, toDestroy);
-            for (int i = 0; i < toDestroy.Count; i++)
+            // Pass 1: destroy in dependency-safe order so [RequireComponent] pairs don't log
+            // "Can't remove ... because ... depends on it"; any remaining components (e.g.
+            // required by a surviving host component or recreated during OnDestroy) fall through
+            // to Pass 2 silent detachment.
+            bool progress = true;
+            while (progress)
             {
-                var c = toDestroy[i];
-                if (c is not null && !c.m_Destroyed) Object.DestroyImmediate(c);
+                progress = false;
+                for (int i = 0; i < toDestroy.Count; i++)
+                {
+                    var c = toDestroy[i];
+                    if (c is null || c.m_Destroyed) continue;
+                    if (Destruction.RequiredBy(c) != null) continue;
+                    var go = c.m_GameObject;
+                    if (go is not null) touchedGos.Add(go);
+                    Object.DestroyImmediate(c);
+                    progress = true;
+                }
             }
+            for (int i = 0; i < touchedGos.Count; i++)
+                DestroyEmptyHelperGameObject(touchedGos[i]);
+
             toDestroy.Clear();
             CollectAllDomainComponents(oldContext, toDestroy);
             for (int i = 0; i < toDestroy.Count; i++)
@@ -207,13 +225,46 @@ namespace Unbound.Runtime
                 c.OnEngineDestroy();
                 ObjectRegistry.Unregister(c);
                 UnityEditor.EditorUtility.ForgetDestroyed(c.m_InstanceID);
-                // If a detached or HideAndDontSave helper GameObject now holds only its Transform, drop it too.
-                if (go is not null && !go.m_Destroyed
-                    && ((s_Detached != null && go.m_Scene == s_Detached.Handle)
-                        || (go.HideFlagsNoThrow & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave)
-                    && go.m_Components.Count == 1 && go.m_Components[0] is Transform && go.m_Transform.m_Children.Count == 0)
-                    Object.DestroyImmediate(go);
+                DestroyEmptyHelperGameObject(go);
             }
+
+            EvictDomainSceneIdMaps(oldContext);
+        }
+
+        static void DestroyEmptyHelperGameObject(GameObject go)
+        {
+            // If a detached or HideAndDontSave helper GameObject now holds only its Transform, drop it too.
+            if (go is not null && !go.m_Destroyed
+                && ((s_Detached != null && go.m_Scene == s_Detached.Handle)
+                    || (go.HideFlagsNoThrow & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave)
+                && go.m_Components.Count == 1 && go.m_Components[0] is Transform && go.m_Transform.m_Children.Count == 0)
+                Object.DestroyImmediate(go);
+        }
+
+        static void EvictDomainSceneIdMaps(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            var scenes = new List<SceneData>(s_Scenes.Values);
+            if (s_DontDestroyOnLoad != null && !scenes.Contains(s_DontDestroyOnLoad)) scenes.Add(s_DontDestroyOnLoad);
+            if (s_Detached != null && !scenes.Contains(s_Detached)) scenes.Add(s_Detached);
+            List<Object> stale = null;
+            foreach (var scene in scenes)
+            {
+                if (scene == null) continue;
+                EvictDomainKeys(scene.FileIds, oldContext, ref stale);
+                EvictDomainKeys(scene.StrippedIds, oldContext, ref stale);
+            }
+        }
+
+        static void EvictDomainKeys(Dictionary<Object, long> map, System.Runtime.Loader.AssemblyLoadContext oldContext, ref List<Object> stale)
+        {
+            if (map == null || map.Count == 0) return;
+            stale?.Clear();
+            foreach (var key in map.Keys)
+                if (key is null || GameDomain.BelongsTo(key.GetType(), oldContext))
+                    (stale ??= new List<Object>()).Add(key);
+            if (stale == null || stale.Count == 0) return;
+            for (int i = 0; i < stale.Count; i++)
+                map.Remove(stale[i]);
         }
 
         static void CollectAllDomainComponents(System.Runtime.Loader.AssemblyLoadContext oldContext, List<Component> into)

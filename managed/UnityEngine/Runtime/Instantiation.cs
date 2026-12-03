@@ -688,7 +688,7 @@ namespace Unbound.Runtime
 
         /// <summary>The first live component of <paramref name="c"/>'s GameObject that requires
         /// c's type when no other component satisfies the requirement, or null.</summary>
-        static Component RequiredBy(Component c)
+        internal static Component RequiredBy(Component c)
         {
             var go = c.m_GameObject;
             if (go == null) return null;
@@ -776,6 +776,51 @@ namespace Unbound.Runtime
         {
             into.Add(t.m_GameObject);
             foreach (var child in t.m_Children) Collect(child, into);
+        }
+
+        internal static void EvictDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            for (int i = s_EndOfFrame.Count - 1; i >= 0; i--)
+            {
+                var obj = s_EndOfFrame[i];
+                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                {
+                    s_EndOfFrame.RemoveAt(i);
+                    EvictPendingDomainObject(obj);
+                }
+            }
+            for (int i = s_Requested.Count - 1; i >= 0; i--)
+            {
+                var obj = s_Requested[i];
+                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                {
+                    s_Requested.RemoveAt(i);
+                    EvictPendingDomainObject(obj);
+                }
+            }
+            for (int i = s_Delayed.Count - 1; i >= 0; i--)
+            {
+                var obj = s_Delayed[i].Target;
+                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                {
+                    s_Delayed.RemoveAt(i);
+                    EvictPendingDomainObject(obj);
+                }
+            }
+        }
+
+        static void EvictPendingDomainObject(Object obj)
+        {
+            if (obj is null) return;
+            obj.m_PendingDestroy = false;
+            obj.m_DestroyAtScriptingPoint = false;
+            if (!obj.m_Destroyed)
+            {
+                if (obj is Component c && c.m_GameObject is not null)
+                    IdentityLists.Remove(c.m_GameObject.m_Components, c);
+                obj.MarkDestroyed();
+            }
         }
 
         internal static void Reset()
