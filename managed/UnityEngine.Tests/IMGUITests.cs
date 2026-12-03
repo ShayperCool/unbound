@@ -162,6 +162,15 @@ namespace UnityEngine.Tests
                 Assert.True(GUIClip.enabled);
                 Assert.Equal(EventType.MouseDown, down.type);
 
+                // Unbalanced End() from inside a clipped-out nested group unwinds back to root (s_Enabled == true).
+                Event.current = new Event { type = EventType.MouseDown, mousePosition = new Vector2(10f, 10f) };
+                GUIClip.Begin(new Rect(0f, 0f, 200f, 200f));
+                GUIClip.Push(new Rect(5000f, 5000f, 10f, 10f), Vector2.zero, Vector2.zero, false);
+                Assert.False(GUIClip.enabled);
+                GUIClip.End();
+                Assert.True(GUIClip.enabled);
+                Assert.Equal(EventType.MouseDown, down.type);
+
                 // GUI.enabled == false filters Event.type except Repaint/Layout/Used, while hotControl != 0 still passes non-mouse/non-key events in GetTypeForControl.
                 GUI.enabled = false;
                 Assert.Equal(EventType.Ignore, down.type);
@@ -177,6 +186,82 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Event.current = prevCurrent;
+                GUIUtility.keyboardControl = prevKb;
+                GUIUtility.hotControl = prevHot;
+                GUI.enabled = prevGuiEnabled;
+                GUIClip.Restore(savedClip);
+            }
+        }
+
+        sealed class MouseDownProbeBehaviour : MonoBehaviour
+        {
+            public bool ConsumeMouseDown;
+            public bool LeaveDisabled;
+            public int SawMouseDown;
+
+            void OnGUI()
+            {
+                var e = Event.current;
+                if (e != null && e.type == EventType.MouseDown)
+                {
+                    SawMouseDown++;
+                    if (ConsumeMouseDown) e.Use();
+                }
+                if (LeaveDisabled) GUI.enabled = false;
+            }
+        }
+
+        [Fact]
+        public void SendQueuedEventsClearsKeyboardFocusOnUnusedMouseDown()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var savedClip = GUIClip.Save();
+            bool prevGuiEnabled = GUI.enabled;
+            int prevHot = GUIUtility.hotControl;
+            int prevKb = GUIUtility.keyboardControl;
+            var prevCurrent = Event.current;
+            var go = new GameObject("GuiDispatchFocusTest");
+            try
+            {
+                var mb = go.AddComponent<MouseDownProbeBehaviour>();
+
+                // Case A: GUIClip.enabled == false before the first OnGUI pass; unused MouseDown must still clear keyboardControl.
+                GUIClip.ClearForTests();
+                GUI.enabled = true;
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 42;
+                Event.ClearEvents();
+                Event.QueueEvent(new Event { type = EventType.MouseDown, mousePosition = new Vector2(10f, 10f) });
+                Unbound.Runtime.GuiDispatch.SendQueuedEvents();
+                Assert.Equal(1, mb.SawMouseDown);
+                Assert.Equal(0, GUIUtility.keyboardControl);
+
+                // Case B: previous OnGUI left GUI.enabled == false; unused MouseDown on next frame must still clear keyboardControl.
+                mb.LeaveDisabled = true;
+                GUI.enabled = false;
+                GUIUtility.keyboardControl = 42;
+                Event.ClearEvents();
+                Event.QueueEvent(new Event { type = EventType.MouseDown, mousePosition = new Vector2(10f, 10f) });
+                Unbound.Runtime.GuiDispatch.SendQueuedEvents();
+                Assert.Equal(2, mb.SawMouseDown);
+                Assert.Equal(0, GUIUtility.keyboardControl);
+
+                // Control C: MouseDown consumed by OnGUI preserves keyboardControl.
+                mb.LeaveDisabled = false;
+                mb.ConsumeMouseDown = true;
+                GUI.enabled = false;
+                GUIUtility.keyboardControl = 42;
+                Event.ClearEvents();
+                Event.QueueEvent(new Event { type = EventType.MouseDown, mousePosition = new Vector2(10f, 10f) });
+                Unbound.Runtime.GuiDispatch.SendQueuedEvents();
+                Assert.Equal(3, mb.SawMouseDown);
+                Assert.Equal(42, GUIUtility.keyboardControl);
+            }
+            finally
+            {
+                Event.ClearEvents();
+                Object.DestroyImmediate(go);
                 Event.current = prevCurrent;
                 GUIUtility.keyboardControl = prevKb;
                 GUIUtility.hotControl = prevHot;
