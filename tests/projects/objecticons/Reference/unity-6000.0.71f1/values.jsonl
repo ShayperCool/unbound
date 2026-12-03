@@ -1,0 +1,35 @@
+{"k":"pre.initial","v":"result=script=Texture2D:Tex|sameTex1=True|mbSame=True|imp=Texture2D:Tex|thumbScript=Texture2D:Tex|thumbMb=Texture2D:Tex|objContentMb=Texture2D:Tex|objContentNullType=Texture2D:Tex|logs=<none>"}
+{"k":"pre.overrideAndReimport","v":"result=overridden(script=Texture2D:Tex2|mb=Texture2D:Tex2|imp=Texture2D:Tex|meta=icon: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3})|reimport(script=Texture2D:Tex|mb=Texture2D:Tex|sameTex1=True)|cleared(script=<null>|mb=<null>|thumbMb=Texture2D:d_cs Script Icon)|logs=<none>"}
+{"k":"err.getNull","v":"throws=ArgumentNullException|logs=<none>"}
+{"k":"err.setNullWithTex","v":"throws=ArgumentNullException|logs=<none>"}
+{"k":"err.setNullWithNull","v":"throws=ArgumentNullException|logs=<none>"}
+{"k":"err.getDeadGo","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.setDeadGo","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.getDeadMb","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.setDeadMb","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.getDeadSo","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.setDeadSo","v":"throws=MissingReferenceException|logs=<none>"}
+{"k":"err.destroyedIconTex","v":"result=before=True,True|afterDestroy(go=<null>|script=<null>)|setDeadTex=<null>|logs=<none>"}
+{"k":"go.setGetCloneAndSerialized","v":"result=go1=True|go2InitialNull=True|clone=True|cloneIndep=True|go2FromProp=True|thumbGo1=Texture2D:Tex|objContentGo1=Texture2D:Tex|rt=True|clearedProp=True|clearedThumb=Texture2D:d_GameObject Icon|logs=<none>"}
+{"k":"mb.setOnInstanceSharesWithScriptAndSiblings","v":"result=mb1=True|mb2=True|script=True|goA=<null>|derivedMb=<null>|derivedScript=<null>|imp=<null>|meta=icon: {instanceID: 0}|logs=<none>"}
+{"k":"mb.thumbnailsAndObjectContent","v":"result=thumbMb1=Texture2D:Tex|thumbMb2=Texture2D:Tex|thumbScript=Texture2D:Tex|thumbDerived=Texture2D:d_cs Script Icon|miniTypeMb=Texture2D:Tex|miniTypeDerived=Texture2D:d_cs Script Icon|contentMb1=Texture2D:Tex|contentScript=Texture2D:Tex|contentNullType=Texture2D:Tex|logs=<none>"}
+{"k":"mb.saveAssetsDoesNotWriteMeta","v":"result=metaAfterSave=icon: {instanceID: 0}|stillSet=True|logs=<none>"}
+{"k":"mb.setOnScriptAndRuntimeAndClear","v":"result=fromScript=True|fromRuntime=True|cleared=True|derivedOnly=True|logs=<none>"}
+{"k":"script.plainNonBehaviourMonoScript","v":"result=get=True|thumb=Texture2D:Tex|content=Texture2D:Tex|cleared=True|logs=<none>"}
+{"k":"so.userScriptSharedWithMonoScript","v":"result=miniTypeBefore=Texture2D:d_cs Script Icon|so1=True|so2=True|asset=True|script=True|thumbSo1=Texture2D:Tex|thumbScript=Texture2D:Tex|miniTypeSo=Texture2D:Tex|contentSo1=Texture2D:Tex|contentNullType=Texture2D:Tex|fromScript=True|cleared=True|logs=<none>"}
+{"k":"so.builtinAndSecondaryScript","v":"result=skin1Icon=Texture2D:Tex|skin2Icon=Texture2D:Tex|skinThumb=Texture2D:Tex|skinMiniType=Texture2D:Tex|bareIcon=<null>|secIcon=<null>|secScriptNull=True|logs=<none>"}
+{"k":"importer.roundTrip","v":"result=beforeSave=<null>,<null>|afterSave=Texture2D:Tex,Texture2D:Tex,thumb=Texture2D:Tex|afterTransient=Texture2D:Tex2,imp=Texture2D:Tex|afterReimport=Texture2D:Tex,Texture2D:Tex|afterClear=<null>,<null>|logs=<none>"}
+{"k":"nonIconable.transform","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.camera","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.meshRenderer","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.boxCollider","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.materialAsset","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.materialRuntime","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.textureAsset","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.textureRuntime","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.textAsset","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.animationClip","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.mesh","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.shader","v":"result=<null>|logs=<none>"}
+{"k":"nonIconable.folder","v":"result=<null>|logs=<none>"}
+{"k":"complete","v":true}
