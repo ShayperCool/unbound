@@ -87,8 +87,20 @@ namespace UnityEngine
         const bool ScriptTextureIgnoresMipmapLimit = true;
 
         public Texture2D(int width, int height, GraphicsFormat format, int mipCount, TextureCreationFlags flags)
+            : this(width, height, format, mipCount, flags, new MipmapLimitDescriptor(!ScriptTextureIgnoresMipmapLimit, null)) { }
+
+        public Texture2D(int width, int height, DefaultFormat format, TextureCreationFlags flags)
+            : this(width, height, SystemInfo.GetGraphicsFormat(format), flags) { }
+
+        public Texture2D(int width, int height, DefaultFormat format, int mipCount, TextureCreationFlags flags)
+            : this(width, height, SystemInfo.GetGraphicsFormat(format), mipCount, flags) { }
+
+        public Texture2D(int width, int height, DefaultFormat format, int mipCount, TextureCreationFlags flags, MipmapLimitDescriptor mipmapLimitDescriptor)
+            : this(width, height, SystemInfo.GetGraphicsFormat(format), mipCount, flags, mipmapLimitDescriptor) { }
+
+        public Texture2D(int width, int height, GraphicsFormat format, int mipCount, TextureCreationFlags flags, MipmapLimitDescriptor mipmapLimitDescriptor)
         {
-            m_IgnoreMipmapLimit = ScriptTextureIgnoresMipmapLimit;
+            ApplyMipmapLimitDescriptor(mipmapLimitDescriptor);
             // A format the device cannot sample is refused: the texture is left destroyed (== null),
             // as the Editor's (measured for A2B10G10R10_UNormPack32 and integer formats on its
             // OpenGLCore device, tests/projects/textureformats .new).
@@ -102,8 +114,37 @@ namespace UnityEngine
                 requestedFormat: format);
         }
 
-        public Texture2D(int width, int height, DefaultFormat format, TextureCreationFlags flags)
-            : this(width, height, SystemInfo.GetGraphicsFormat(format), flags) { }
+        public Texture2D(int width, int height, TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized)
+        {
+            m_IgnoreMipmapLimit = ScriptTextureIgnoresMipmapLimit;
+            Init(width, height, textureFormat, mipCount, linear, createUninitialized: createUninitialized);
+        }
+
+        public Texture2D(int width, int height, TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, MipmapLimitDescriptor mipmapLimitDescriptor)
+        {
+            ApplyMipmapLimitDescriptor(mipmapLimitDescriptor);
+            Init(width, height, textureFormat, mipCount, linear, createUninitialized: createUninitialized);
+        }
+
+        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument", false)]
+        public Texture2D(int width, int height, DefaultFormat format, int mipCount, string mipmapLimitGroupName, TextureCreationFlags flags)
+            : this(width, height, format, mipCount, flags, new MipmapLimitDescriptor(true, mipmapLimitGroupName)) { }
+
+        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument", false)]
+        public Texture2D(int width, int height, GraphicsFormat format, int mipCount, string mipmapLimitGroupName, TextureCreationFlags flags)
+            : this(width, height, format, mipCount, flags, new MipmapLimitDescriptor(true, mipmapLimitGroupName)) { }
+
+        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument", false)]
+        public Texture2D(int width, int height, TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, bool ignoreMipmapLimit, string mipmapLimitGroupName)
+            : this(width, height, textureFormat, mipCount, linear, createUninitialized, new MipmapLimitDescriptor(!ignoreMipmapLimit, mipmapLimitGroupName)) { }
+
+        internal override string ImportedAssetGuid => m_AssetGuid;
+
+        void ApplyMipmapLimitDescriptor(MipmapLimitDescriptor descriptor)
+        {
+            m_IgnoreMipmapLimit = !descriptor.useMipmapLimit;
+            ApplyMipmapLimitDescriptorInternal(descriptor);
+        }
 
         /// <summary>The texture format holding a graphics format's pixels (RGBA32 for formats with
         /// no texture format).</summary>
@@ -281,9 +322,23 @@ namespace UnityEngine
 
         internal override int MipmapLimitMaxDrop => m_IgnoreMipmapLimit ? 0 : MaxMipmapLimit(m_Width, m_Height, MipmapCount());
 
+        public string mipmapLimitGroup
+        {
+            get
+            {
+                if (!Compat.MipmapLimitGroupsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture2D.mipmapLimitGroup");
+                    return null;
+                }
+                EnsureImportedMipmapLimitGroup();
+                return m_MipmapLimitGroupName ?? "";
+            }
+        }
+
         /// <summary>The top mips the quality level's limit drops: what the renderer samples
-        /// (tests/projects/mipmaplimit).</summary>
-        public int activeMipmapLimit => Math.Min(ActiveMipmapLimit, MipmapLimitMaxDrop);
+        /// (tests/projects/mipmaplimit, tests/projects/mipmaplimitgroups).</summary>
+        public int activeMipmapLimit => Math.Min(EffectiveActiveMipmapLimit, MipmapLimitMaxDrop);
 
 
 
@@ -1068,6 +1123,8 @@ namespace UnityEngine
             anisoLevel = info.AnisoLevel;
             ReadSamplerMetadata();
             m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
+            m_MipmapLimitGroupLoaded = false;
+            RegisterImportedMipmapLimitCandidate();
             SyncMipmapLimit();
         }
 
@@ -1175,6 +1232,8 @@ namespace UnityEngine
             m_FrozenMipmapLimit = -1;
             // Files written before the setting's rename keep its former name.
             m_IgnoreMipmapLimit = body.Bool("m_IgnoreMipmapLimit", body.Bool("m_IgnoreMasterTextureLimit"));
+            m_MipmapLimitGroupLoaded = true;
+            SetMipmapLimitGroupInternal(body.Str("m_MipmapLimitGroupName"));
             // m_ColorSpace 0 is linear data (TextMeshPro's Alpha8 atlases, terrain splat maps).
             m_Linear = body.Int("m_ColorSpace", 1) == 0;
             m_UsageMode = body.Int("m_LightmapFormat");

@@ -171,6 +171,7 @@ public sealed class RenderPipelineConfig
     public List<AllQualityLevelConfig> AllQualityLevels { get; set; } = new();
     public int CurrentQuality { get; set; }
     public Dictionary<string, AssetRefConfig?> GlobalSettings { get; set; } = new();
+    public List<string> TextureMipmapLimitGroupNames { get; set; } = new();
 }
 
 public sealed class QualityLevelConfig
@@ -515,6 +516,7 @@ public static unsafe class Game
         {
             QualitySettings.Internal_SetNames(rp.QualityLevels.ConvertAll(l => l.Name).ToArray());
             QualitySettings.s_LevelSettings = rp.QualityLevels.ConvertAll(l => l.Settings);
+            QualitySettings.Internal_SetTextureMipmapLimitGroupNames(rp.TextureMipmapLimitGroupNames);
             QualitySettings.Internal_SetInitialQualityLevel(rp.CurrentQuality);
         }
         if (rp.AllQualityLevels.Count > 0)

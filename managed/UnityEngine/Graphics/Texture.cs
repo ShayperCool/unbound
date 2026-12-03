@@ -176,8 +176,136 @@ namespace UnityEngine
 
         internal int FrozenMipmapLimit => m_FrozenMipmapLimit;
 
+        internal string m_MipmapLimitGroupName;
+        internal bool m_MipmapLimitGroupLoaded;
+        bool m_RegisteredGrouped;
+        bool m_RegisteredImportedCandidate;
+        static readonly System.Collections.Generic.List<WeakReference<Texture>> s_GroupedTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
+        static readonly System.Collections.Generic.List<WeakReference<Texture>> s_ImportedMipmapTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
+
+        internal virtual string ImportedAssetGuid => null;
+
+        internal void ApplyMipmapLimitDescriptorInternal(MipmapLimitDescriptor descriptor)
+        {
+            m_MipmapLimitGroupLoaded = true;
+            if (Unbound.Runtime.Compat.MipmapLimitGroupsMeasured)
+            {
+                SetMipmapLimitGroupInternal(descriptor.groupName);
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(descriptor.groupName))
+                    Unbound.Runtime.Stubs.Ignored("UnityEngine.MipmapLimitDescriptor.groupName", "texture mipmap limit groups are unmeasured on this release and fall back to the global texture mipmap limit");
+                SetMipmapLimitGroupInternal(null);
+            }
+        }
+
+        internal void RegisterImportedMipmapLimitCandidate()
+        {
+            if (m_MipmapLimitGroupLoaded || string.IsNullOrEmpty(ImportedAssetGuid)) return;
+            if (QualitySettings.HasAnyMipmapLimitGroups && Unbound.Runtime.Compat.MipmapLimitGroupsMeasured)
+            {
+                EnsureImportedMipmapLimitGroup();
+                return;
+            }
+            lock (s_ImportedMipmapTextures)
+            {
+                if (m_RegisteredImportedCandidate) return;
+                m_RegisteredImportedCandidate = true;
+                s_ImportedMipmapTextures.Add(new WeakReference<Texture>(this));
+            }
+        }
+
+        internal static void LoadPendingImportedMipmapLimitGroups()
+        {
+            if (!Unbound.Runtime.Compat.MipmapLimitGroupsMeasured) return;
+            System.Collections.Generic.List<Texture> pending = null;
+            lock (s_ImportedMipmapTextures)
+            {
+                for (int i = s_ImportedMipmapTextures.Count - 1; i >= 0; i--)
+                {
+                    if (s_ImportedMipmapTextures[i].TryGetTarget(out var tex) && tex != null && tex && !tex.m_MipmapLimitGroupLoaded)
+                    {
+                        tex.m_RegisteredImportedCandidate = false;
+                        pending ??= new System.Collections.Generic.List<Texture>();
+                        pending.Add(tex);
+                    }
+                    s_ImportedMipmapTextures.RemoveAt(i);
+                }
+            }
+            if (pending == null) return;
+            for (int i = 0; i < pending.Count; i++)
+                pending[i].EnsureImportedMipmapLimitGroup();
+        }
+
+        internal void EnsureImportedMipmapLimitGroup()
+        {
+            if (m_MipmapLimitGroupLoaded) return;
+            m_MipmapLimitGroupLoaded = true;
+            string guid = ImportedAssetGuid;
+            if (string.IsNullOrEmpty(guid) || !Unbound.Runtime.Native.IsReady) return;
+            try
+            {
+                var docs = Unbound.Runtime.Native.LoadDocuments("meta:" + guid);
+                if (docs.Count > 0)
+                {
+                    var group = docs[0].Body.Str("mipmapLimitGroupName");
+                    if (!string.IsNullOrEmpty(group)) SetMipmapLimitGroupInternal(group);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        internal void SetMipmapLimitGroupInternal(string groupName)
+        {
+            string normalized = string.IsNullOrEmpty(groupName) ? null : groupName;
+            m_MipmapLimitGroupName = normalized;
+            if (normalized != null) RegisterGroupedTexture(this);
+        }
+
+        internal static void RegisterGroupedTexture(Texture texture)
+        {
+            if (texture == null) return;
+            lock (s_GroupedTextures)
+            {
+                if (texture.m_RegisteredGrouped) return;
+                texture.m_RegisteredGrouped = true;
+                s_GroupedTextures.Add(new WeakReference<Texture>(texture));
+            }
+        }
+
+        internal static void ResyncGroupedTextures(string groupName)
+        {
+            if (!Unbound.Runtime.Compat.MipmapLimitGroupsMeasured) return;
+            System.Collections.Generic.List<Texture> toSync = null;
+            lock (s_GroupedTextures)
+            {
+                for (int i = s_GroupedTextures.Count - 1; i >= 0; i--)
+                {
+                    if (!s_GroupedTextures[i].TryGetTarget(out var tex) || tex == null || !tex)
+                    {
+                        s_GroupedTextures.RemoveAt(i);
+                        continue;
+                    }
+                    if (groupName == null || tex.m_MipmapLimitGroupName == groupName)
+                    {
+                        toSync ??= new System.Collections.Generic.List<Texture>();
+                        toSync.Add(tex);
+                    }
+                }
+            }
+            if (toSync == null) return;
+            for (int i = 0; i < toSync.Count; i++)
+                toSync[i].SyncMipmapLimit();
+        }
+
+        internal int EffectiveActiveMipmapLimit =>
+            m_MipmapLimitGroupName != null && Unbound.Runtime.Compat.MipmapLimitGroupsMeasured
+                ? QualitySettings.ResolveMipmapLimitForGroup(m_MipmapLimitGroupName, s_ActiveMipmapLimit)
+                : s_ActiveMipmapLimit;
+
         /// <summary>Whether the renderer samples fewer mips of this texture than it holds.</summary>
-        internal bool UnderMipmapLimit => FrozenMipmapLimit > 0 || (FrozenMipmapLimit < 0 && Math.Min(s_ActiveMipmapLimit, MipmapLimitMaxDrop) > 0);
+        internal bool UnderMipmapLimit => FrozenMipmapLimit > 0 || (FrozenMipmapLimit < 0 && Math.Min(EffectiveActiveMipmapLimit, MipmapLimitMaxDrop) > 0);
 
         /// <summary>A GPU copy or readback of a texture under the mipmap limit reads or writes its
         /// whole chain; the Editor's mip 0 is the dropped size there (Scripting API 6000.0,
@@ -202,13 +330,16 @@ namespace UnityEngine
         ulong m_SentMipmapLimitHandle;
 
         /// <summary>Tells the renderer the most top mips this texture drops under the quality
-        /// level's limit (or the fixed count of a frozen texture), when that changed.</summary>
+        /// level's limit (or the fixed count of a frozen or grouped texture), when that changed.</summary>
         internal void SyncMipmapLimit()
         {
             if (m_NativeHandle == 0 || !Unbound.Runtime.Native.IsReady) return;
             int frozen = FrozenMipmapLimit;
-            bool isFixed = frozen >= 0;
-            int drop = isFixed ? frozen : MipmapLimitMaxDrop;
+            bool grouped = m_MipmapLimitGroupName != null && Unbound.Runtime.Compat.MipmapLimitGroupsMeasured;
+            bool isFixed = frozen >= 0 || grouped;
+            int drop = frozen >= 0
+                ? frozen
+                : (grouped ? Math.Min(EffectiveActiveMipmapLimit, MipmapLimitMaxDrop) : MipmapLimitMaxDrop);
             bool known = m_SentMipmapLimitHandle == m_NativeHandle;
             int sent = known ? m_SentMipmapLimit : 0;
             bool sentFixed = known && m_SentMipmapLimitFixed;
@@ -273,6 +404,7 @@ namespace UnityEngine
             if (s_ActiveMipmapLimit > 0 && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal)
                 Unbound.Runtime.Stubs.Ignored("the texture mipmap limit on Metal", "keeps the 8-texel floor measured on OpenGL Core and Vulkan (tests/projects/mipmaplimit); the Metal device's is not measured");
             Unbound.Runtime.GfxStream.MipmapLimit(s_ActiveMipmapLimit);
+            ResyncGroupedTextures(null);
         }
 
         [global::System.@ObsoleteAttribute("masterTextureLimit has been deprecated. Use globalMipmapLimit instead (UnityUpgradable) -> globalMipmapLimit", false)] public static int masterTextureLimit { get => s_ActiveMipmapLimit; set => SetActiveMipmapLimit(value); }

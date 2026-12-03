@@ -709,6 +709,27 @@ namespace UnityEngine
 
         public Texture2DArray(int width, int height, int depth, DefaultFormat format, TextureCreationFlags flags) : this(width, height, depth, SystemInfo.GetGraphicsFormat(format), flags) { }
         public Texture2DArray(int width, int height, int depth, DefaultFormat format, TextureCreationFlags flags, int mipCount) : this(width, height, depth, SystemInfo.GetGraphicsFormat(format), flags, mipCount) { }
+        public Texture2DArray(int width, int height, int depth, DefaultFormat format, TextureCreationFlags flags, int mipCount, MipmapLimitDescriptor mipmapLimitDescriptor)
+            : this(width, height, depth, SystemInfo.GetGraphicsFormat(format), flags, mipCount, mipmapLimitDescriptor) { }
+        public Texture2DArray(int width, int height, int depth, GraphicsFormat format, TextureCreationFlags flags, int mipCount, MipmapLimitDescriptor mipmapLimitDescriptor)
+            : this(width, height, depth, format, flags, mipCount)
+        {
+            ApplyMipmapLimitDescriptor(mipmapLimitDescriptor);
+        }
+        public Texture2DArray(int width, int height, int depth, TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, MipmapLimitDescriptor mipmapLimitDescriptor)
+            : this(width, height, depth, textureFormat, mipCount, linear, createUninitialized)
+        {
+            ApplyMipmapLimitDescriptor(mipmapLimitDescriptor);
+        }
+
+        internal override string ImportedAssetGuid => m_AssetGuid;
+
+        void ApplyMipmapLimitDescriptor(MipmapLimitDescriptor descriptor)
+        {
+            m_IgnoreMipmapLimit = !descriptor.useMipmapLimit;
+            ApplyMipmapLimitDescriptorInternal(descriptor);
+            SyncMipmapLimit();
+        }
 
         /// <summary>The format a layered texture keeps: its own, else RGBA32 texels (warned for a
         /// compressed format Unbound keeps no blocks of: crunched ones, and PVRTC of sizes its
@@ -748,9 +769,23 @@ namespace UnityEngine
 
         internal override int MipmapLimitMaxDrop => m_IgnoreMipmapLimit ? 0 : MaxMipmapLimit(m_Width, m_Height, m_MipCount);
 
+        public string mipmapLimitGroup
+        {
+            get
+            {
+                if (!Unbound.Runtime.Compat.MipmapLimitGroupsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.mipmapLimitGroup");
+                    return null;
+                }
+                EnsureImportedMipmapLimitGroup();
+                return m_MipmapLimitGroupName ?? "";
+            }
+        }
+
         /// <summary>The top mips the quality level's limit drops from every slice
-        /// (tests/projects/mipmaplimit array.*).</summary>
-        public int activeMipmapLimit => Math.Min(ActiveMipmapLimit, MipmapLimitMaxDrop);
+        /// (tests/projects/mipmaplimit array.*, tests/projects/mipmaplimitgroups).</summary>
+        public int activeMipmapLimit => Math.Min(EffectiveActiveMipmapLimit, MipmapLimitMaxDrop);
         internal override GraphicsFormat GraphicsFormatOf() => GraphicsFormatUtility.GetGraphicsFormat(m_Format, !m_Linear && QualitySettings.activeColorSpace == ColorSpace.Linear);
 
         LayeredPixels Pixels(string api)
@@ -859,6 +894,8 @@ namespace UnityEngine
             m_Readable = read.Readable;
             m_FrozenMipmapLimit = -1;
             m_IgnoreMipmapLimit = body.Bool("m_IgnoreMipmapLimit", body.Bool("m_IgnoreMasterTextureLimit"));
+            m_MipmapLimitGroupLoaded = true;
+            SetMipmapLimitGroupInternal(body.Str("m_MipmapLimitGroupName"));
             m_Pixels?.Release();
             m_Pixels = null;
             if (read.Data == null) return;
@@ -897,6 +934,8 @@ namespace UnityEngine
                 (TextureWrapMode)info.WrapW, info.AnisoLevel, mipBias);
             texture.ReadSamplerMetadata();
             texture.m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
+            texture.m_MipmapLimitGroupLoaded = false;
+            texture.RegisterImportedMipmapLimitCandidate();
             texture.SyncMipmapLimit();
             return texture;
         }

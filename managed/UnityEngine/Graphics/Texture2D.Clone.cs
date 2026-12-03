@@ -44,6 +44,9 @@ namespace UnityEngine
                 m_IgnoreMipmapLimit = m_IgnoreMipmapLimit,
                 m_PixelsDirty = true,
             };
+            EnsureImportedMipmapLimitGroup();
+            copy.m_MipmapLimitGroupLoaded = true;
+            copy.SetMipmapLimitGroupInternal(m_MipmapLimitGroupName);
             copy.SetSamplerQuietly(filterMode, wrapModeU, wrapModeV, wrapModeW, anisoLevel, mipMapBias);
             CopyStreamingTo(copy);
             // A clone uploads its own retained CPU snapshot, including unapplied edits. No
