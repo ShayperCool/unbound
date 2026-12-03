@@ -326,14 +326,25 @@ namespace UnityEditor
                 {
                     // (A failed earlier load counts as not loaded: its file is imported now.)
                     bool unloaded = AssetDatabaseRuntime.LoadedOrNull(guid) == null;
-                    AssetDatabaseRuntime.ReimportInPlace(guid);
-                    if (unloaded && !NativeFormat(path))
+                    if (!unloaded && Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
                     {
-                        // One asset's failed import does not stop the others' (said).
-                        try { ImportUnloadedNow(guid); }
+                        try { ReimportModelFromDiskMeta(guid, path); }
                         catch (Exception e) when (e is not OutOfMemoryException)
                         {
                             Debug.LogError($"Unbound: '{path}' changed and could not be imported again: {e.Message}");
+                        }
+                    }
+                    else
+                    {
+                        AssetDatabaseRuntime.ReimportInPlace(guid);
+                        if (unloaded && !NativeFormat(path))
+                        {
+                            // One asset's failed import does not stop the others' (said).
+                            try { ImportUnloadedNow(guid); }
+                            catch (Exception e) when (e is not OutOfMemoryException)
+                            {
+                                Debug.LogError($"Unbound: '{path}' changed and could not be imported again: {e.Message}");
+                            }
                         }
                     }
                 }

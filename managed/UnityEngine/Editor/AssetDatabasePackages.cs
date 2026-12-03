@@ -296,24 +296,28 @@ namespace UnityEditor
                 if (string.IsNullOrEmpty(guid))
                     throw new UnityException($"ExportPackage: asset '{raw}' not found.");
 
-                bool isFolder = AssetDatabase.IsValidFolder(path);
+                string canonical = AssetDatabase.GUIDToAssetPath(guid);
+                if (string.IsNullOrEmpty(canonical)) canonical = path;
+                bool isFolder = AssetDatabase.IsValidFolder(canonical);
                 if (!byGuid.ContainsKey(guid))
-                    byGuid[guid] = new Entry { Guid = guid, Path = path, IsFolder = isFolder };
+                    byGuid[guid] = new Entry { Guid = guid, Path = canonical, IsFolder = isFolder };
 
                 if (isFolder && recurse)
                 {
                     allPaths ??= AssetDatabase.GetAllAssetPaths();
-                    string prefix = path + "/";
+                    string prefix = canonical + "/";
                     foreach (var candidate in allPaths)
                     {
                         if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
                         string childGuid = AssetDatabase.AssetPathToGUID(candidate, AssetPathToGUIDOptions.OnlyExistingAssets);
                         if (string.IsNullOrEmpty(childGuid) || byGuid.ContainsKey(childGuid)) continue;
+                        string childCanonical = AssetDatabase.GUIDToAssetPath(childGuid);
+                        if (string.IsNullOrEmpty(childCanonical)) childCanonical = candidate;
                         byGuid[childGuid] = new Entry
                         {
                             Guid = childGuid,
-                            Path = candidate,
-                            IsFolder = AssetDatabase.IsValidFolder(candidate),
+                            Path = childCanonical,
+                            IsFolder = AssetDatabase.IsValidFolder(childCanonical),
                         };
                     }
                 }
@@ -333,13 +337,15 @@ namespace UnityEditor
                     if (string.IsNullOrEmpty(depNorm)) continue;
                     string depGuid = AssetDatabase.AssetPathToGUID(depNorm, AssetPathToGUIDOptions.OnlyExistingAssets);
                     if (string.IsNullOrEmpty(depGuid) || byGuid.ContainsKey(depGuid)) continue;
-                    string disk = AssetDatabase.FileOf(depNorm);
+                    string depCanonical = AssetDatabase.GUIDToAssetPath(depGuid);
+                    if (string.IsNullOrEmpty(depCanonical)) depCanonical = depNorm;
+                    string disk = AssetDatabase.FileOf(depCanonical);
                     if (string.IsNullOrEmpty(disk) || (!File.Exists(disk) && !Directory.Exists(disk))) continue;
                     byGuid[depGuid] = new Entry
                     {
                         Guid = depGuid,
-                        Path = depNorm,
-                        IsFolder = AssetDatabase.IsValidFolder(depNorm),
+                        Path = depCanonical,
+                        IsFolder = AssetDatabase.IsValidFolder(depCanonical),
                     };
                 }
             }

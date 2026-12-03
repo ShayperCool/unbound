@@ -93,7 +93,7 @@ namespace UnityEditor
             string srcPath = GetAssetPath(asset);
             if (string.IsNullOrEmpty(srcPath) || IsMainAsset(asset))
                 return $"Asset '{asset.name}' is not an embedded sub-asset.";
-            if (asset is not Material sourceMaterial || Kind(srcPath) != "model")
+            if (asset is not Material sourceMaterial || !IsModelImporterAsset(srcPath))
                 return $"Cannot extract {asset.GetType().Name} '{asset.name}' from '{srcPath}': only materials embedded in model assets can be extracted.";
             if (string.IsNullOrEmpty(sourceMaterial.name))
                 return $"Cannot extract unnamed material from '{srcPath}'.";
@@ -118,8 +118,50 @@ namespace UnityEditor
 
             var id = new AssetImporter.SourceAssetIdentifier(typeof(Material), sourceMaterial.name);
             var copy = new Material(sourceMaterial);
-            CreateAsset(copy, normalized);
-            var extracted = LoadAssetAtPath<Material>(normalized) ?? copy;
+            string existingGuid = AssetPathToGUID(normalized, AssetPathToGUIDOptions.OnlyExistingAssets);
+            Material extracted;
+            if (!string.IsNullOrEmpty(existingGuid) && Exists(normalized) && !IsValidFolder(normalized))
+            {
+                // Extracting over an existing asset overwrites its file while preserving its .meta
+                // GUID (measured on Unity 6000.0.71f1).
+                string canonicalDst = GUIDToAssetPath(existingGuid);
+                if (string.IsNullOrEmpty(canonicalDst)) canonicalDst = normalized;
+                using var write = SessionImports.Write();
+                copy.name = Path.GetFileNameWithoutExtension(canonicalDst);
+                var created = new CreatedAsset { Path = canonicalDst, Main = copy };
+                long mainId = MainFileId(copy);
+                created.Objects[copy] = mainId;
+                File.WriteAllText(FileOf(canonicalDst), created.Text());
+                AssetFiles.Written(created.Objects.Keys);
+                ProjectImports.Wrote(canonicalDst);
+                if (Native.IsReady)
+                {
+                    ImportOne(canonicalDst, mainId);
+                    InvalidateDependencyHash(existingGuid, canonicalDst);
+                    if (AssetDatabaseRuntime.IsLoaded(existingGuid))
+                    {
+                        AssetDatabaseRuntime.ReimportInPlace(existingGuid);
+                        Object.DestroyImmediate(copy, true);
+                        extracted = LoadAssetAtPath<Material>(canonicalDst);
+                    }
+                    else
+                    {
+                        Track(existingGuid, created);
+                        extracted = copy;
+                    }
+                }
+                else
+                {
+                    AssetDatabaseRuntime.Invalidate(existingGuid);
+                    Track(existingGuid, created);
+                    extracted = copy;
+                }
+            }
+            else
+            {
+                CreateAsset(copy, normalized);
+                extracted = LoadAssetAtPath<Material>(normalized) ?? copy;
+            }
             var importer = AssetImporter.GetAtPath(srcPath);
             if (importer != null)
                 importer.AddRemap(id, extracted);

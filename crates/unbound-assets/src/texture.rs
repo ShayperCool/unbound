@@ -3450,7 +3450,7 @@ pub fn decode_block_texel(format: BlockFormat, block: &[u8], index: usize) -> Op
 }
 pub use astc::{decode_f32 as decode_blocks_f32, decode_hdr_block};
 pub use bcn::{
-    BlockFormat, compress_level, compress_runtime_level, decode_bc6h_f32,
+    BlockFormat, compress_editor_level, compress_level, compress_runtime_level, decode_bc6h_f32,
     decode_level as decode_blocks, decode_level_as_gpu,
 };
 /// A cube's mip chain as the texture importer convolves a cubemap for glossy reflection

@@ -4,6 +4,9 @@
   ],
   "summary": "packageextractcompress: .*",
   "engine_paths": [
+    "crates/unbound-assets/src/texture.rs",
+    "crates/unbound-assets/src/texture/bcn.rs",
+    "crates/unbound-runtime/src/state.rs",
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseCreate.cs",
     "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
@@ -13,6 +16,7 @@
     "managed/UnityEngine/Editor/ImporterSettings.cs",
     "managed/UnityEngine/Editor/ScriptedImporter.cs",
     "managed/UnityEngine/Graphics/Texture2D.Blocks.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Texels.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/assetdependencies/Assets/Deps/",
     "tests/projects/assetdependencies/Assets/Deps.meta",

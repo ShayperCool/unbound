@@ -550,6 +550,38 @@ pub(super) fn compress_import_level(
     blocks.into_iter().flat_map(u64::to_le_bytes).collect()
 }
 
+/// Compresses one RGBA8 level for `EditorUtility.CompressTexture`, honoring the clamped
+/// `quality` (0..=100) for ASTC, BC7, and (under the measured runtime encoder) DXT1/DXT5.
+/// ETC/EAC formats use Unbound's single encoder.
+pub fn compress_editor_level(
+    format: BlockFormat,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: i32,
+    srgb: bool,
+    measured_runtime: bool,
+) -> Vec<u8> {
+    let quality = quality.clamp(0, 100);
+    match format {
+        BlockFormat::Astc4x4
+        | BlockFormat::Astc5x5
+        | BlockFormat::Astc6x6
+        | BlockFormat::Astc8x8
+        | BlockFormat::Astc10x10
+        | BlockFormat::Astc12x12 => {
+            super::astc::Encoder::new(format, quality, 0).compress(rgba, width, height)
+        }
+        BlockFormat::Bc4 | BlockFormat::Bc5 | BlockFormat::Bc7 => {
+            compress_import_level(format, rgba, width, height, quality, srgb, 0)
+        }
+        BlockFormat::Bc1 | BlockFormat::Bc3 if measured_runtime => {
+            compress_runtime_level(format, rgba, width, height, quality >= 100)
+        }
+        _ => compress_level(format, rgba, width, height),
+    }
+}
+
 /// Compresses one RGBA32F level (little-endian floats, rows bottom-up) to BC6H.
 pub fn compress_level_f32(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     compress_f32_with_settings(rgba, width, height, &intel_tex_2::bc6h::fast_settings())
@@ -1597,4 +1629,28 @@ fn runtime_dxt5_constant_rgb_with_varying_alpha_matches_fast_and_high_modes() {
         &compress_runtime_level(BlockFormat::Bc3, &mid_var, 4, 4, true)[8..],
         &[0x06, 0x23, 0x26, 0x0b, 0xff, 0xff, 0xff, 0xff]
     );
+}
+
+#[test]
+fn editor_compress_level_honors_quality_setting() {
+    let mut gradient = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            gradient.extend_from_slice(&[x * 31 + 10, y * 29 + 15, (x ^ y) * 33, 200 - y * 15]);
+        }
+    }
+    let dxt_fast = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 0, true, true);
+    let dxt_best = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 100, true, true);
+    assert_eq!(dxt_fast.len(), BlockFormat::Bc3.level_size(8, 8));
+    assert_ne!(dxt_fast, dxt_best);
+
+    let bc7_fast = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 0, true, true);
+    let bc7_best = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 100, true, true);
+    assert_eq!(bc7_fast.len(), BlockFormat::Bc7.level_size(8, 8));
+    assert_ne!(bc7_fast, bc7_best);
+
+    let astc_fast = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 0, true, true);
+    let astc_best = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 100, true, true);
+    assert_eq!(astc_fast.len(), BlockFormat::Astc4x4.level_size(8, 8));
+    assert_ne!(astc_fast, astc_best);
 }

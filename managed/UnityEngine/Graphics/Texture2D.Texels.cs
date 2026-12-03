@@ -67,7 +67,7 @@ namespace Unbound.Runtime
         static byte Widen5(int n) => (byte)((n << 3) | (n >> 2));
         static byte Widen6(int n) => (byte)((n << 2) | (n >> 4));
         static int Quantize(float v, int max) => (int)Math.Floor(Mathf.Clamp01(v) * max + 0.5f);
-        static int Norm16Of(float v) => (int)Math.Round(v * 65535.0);
+        static int Norm16Of(float v) => (int)Math.Round(Mathf.Clamp01(v) * 65535.0);
 
         /// <summary>The 16-bit cell of a color's nearest steps (channels the format lacks 1).</summary>
         static Color Norm16Cell(TextureFormat format, Color c)

@@ -965,16 +965,11 @@ namespace UnityEditor
         }
 
         /// <summary>Collects project-relative asset paths of <c>#include</c> files reachable from
-        /// a shader/compute/include asset, reusing <see cref="AppendShaderIncludes"/>.</summary>
+        /// a shader/compute/raytrace/include asset, reusing <see cref="AppendShaderIncludes"/>.</summary>
         internal static void CollectShaderIncludeAssetPaths(string assetPath, List<string> results)
         {
             if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
-            string ext = System.IO.Path.GetExtension(assetPath);
-            if (!ext.Equals(".shader", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".compute", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".cginc", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".hlsl", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".glslinc", StringComparison.OrdinalIgnoreCase))
+            if (!IsShaderIncludeExtension(assetPath))
                 return;
             string disk = FileOf(assetPath);
             if (string.IsNullOrEmpty(disk) || !System.IO.File.Exists(disk)) return;
@@ -1168,7 +1163,7 @@ namespace UnityEditor
                 ImportNow(guid);
                 return;
             }
-            else if (Compat.PackageExtractCompressMeasured && Kind(path) == "model")
+            else if (Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
                 ReimportModelFromDiskMeta(guid, path);
             else if (AssetDatabaseRuntime.LoadedRefusal(guid) is string why)
                 Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
@@ -1177,11 +1172,21 @@ namespace UnityEditor
             SessionImports.Imported(GUIDToAssetPath(guid));
         }
 
-        /// <summary>Reimports a loaded model asset from its <c>.meta</c> on disk so edits written by
-        /// <see cref="WriteImportSettingsIfDirty"/> (such as <see cref="ExtractAsset"/>'s
-        /// <c>externalObjects</c> remaps) take effect without leaking unsaved in-memory importer
-        /// mutations.</summary>
-        static void ReimportModelFromDiskMeta(string guid, string path)
+        /// <summary>Whether <paramref name="path"/> is a model asset imported by <see cref="ModelImporter"/>
+        /// rather than overridden by a <see cref="ScriptedImporter"/>.</summary>
+        internal static bool IsModelImporterAsset(string path)
+        {
+            if (Kind(path) != "model") return false;
+            if (Native.IsReady) return AssetImporter.GetAtPath(path) is ModelImporter;
+            if (AssetImporter.TryGetCached(path) is AssetImporter cached) return cached is ModelImporter;
+            return ImporterOf(path) == "ModelImporter";
+        }
+
+        /// <summary>Reimports a loaded <see cref="ModelImporter"/> asset from its <c>.meta</c> on
+        /// disk (running preprocessors, native import, and postprocessors during the call) so edits
+        /// written to <c>.meta</c> (such as <see cref="ExtractAsset"/>'s <c>externalObjects</c>
+        /// remaps) take effect without leaking unsaved in-memory importer mutations.</summary>
+        internal static void ReimportModelFromDiskMeta(string guid, string path)
         {
             string disk = FileOf(path);
             string metaFile = string.IsNullOrEmpty(disk) ? null : disk + ".meta";
@@ -1204,6 +1209,8 @@ namespace UnityEditor
             AssetDatabaseRuntime.Invalidate(guid);
             AssetPostprocessing.ForgetPreprocessed(path);
             AssetImporter.Evict(path);
+            if (Native.IsReady)
+                ImportUnloadedNow(guid);
         }
 
         /// <summary>An asset not loaded yet imported now, its preprocessors run again (they run
