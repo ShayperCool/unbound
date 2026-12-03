@@ -310,7 +310,7 @@ In dependency order; each item ends with an Editor-reference probe.
       directional and spherical zones, the pulse, the influence filter (`tests/projects/wind`: all
       records match but two pulsing scenarios that depend on the frame times); Nature shaders'
       `_Wind` and `_TerrainEngineBendTree` on standalone `Tree` components and Terrain legacy trees
-      (`tests/projects/treewind`: 46/46); SpeedTree 8 and 9 wind (`tests/projects/speedtree8wind`,
+      (`tests/projects/treewind`: 48/48); SpeedTree 8 and 9 wind (`tests/projects/speedtree8wind`,
       `tests/projects/speedtree9wind`). Left: SpeedTree 7 wind.
 - [x] Vehicles: WheelColliders on PhysX's own vehicle SDK (PxVehicleNoDrive) with Unity's tire
       model and set-up, the input-clearing quirk (`tests/projects/vehicles`: 36/53 records match;
