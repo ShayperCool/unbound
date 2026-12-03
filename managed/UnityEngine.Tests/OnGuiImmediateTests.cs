@@ -71,7 +71,7 @@ namespace UnityEngine.Tests
                 };
                 Native.Initialize(&api);
 
-                Save(typeof(GUIClip), "s_Stack", "s_Matrix", "s_Inverse");
+                Save(typeof(GUIClip), "s_Stack", "s_Matrix", "s_Inverse", "s_Enabled");
                 Save(typeof(GUI), "s_Color", "s_Enabled");
                 Save(typeof(Event), "s_Current");
                 Save(typeof(BuiltinGuiSkin), "s_Skin");

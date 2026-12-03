@@ -66,6 +66,9 @@ namespace UnityEngine
         /// event filtering matches Unity 6000.0 (tests/projects/eventtypefilter between.*).</summary>
         internal static void End()
         {
+            // Unwinding any unbalanced nested clips back to the root clip restores s_Enabled = true
+            // (matching root-clip visibility); normal root End() preserves s_Enabled = true.
+            if (s_Stack.Count > 1) s_Enabled = true;
             s_Stack.Clear();
             s_Matrix = Matrix4x4.identity;
             s_Inverse = Matrix4x4.identity;
@@ -974,19 +977,19 @@ namespace Unbound.Runtime
             for (int i = 0; i < events.Count; i++)
             {
                 var e = new Event(events[i]);
-                var type = e.type;
+                var type = e.rawType;
                 foreach (var mb in s_Order)
                     if (mb != null && mb.isActiveAndEnabled) Layout(mb, e);
                 foreach (var mb in InputOrder())
                 {
-                    if (e.type == EventType.Used) break;
+                    if (e.rawType == EventType.Used) break;
                     if (mb == null || !mb.isActiveAndEnabled) continue;
                     Call(mb, e);
                 }
-                if (type == EventType.MouseDown && e.type != EventType.Used)
+                if (type == EventType.MouseDown && e.rawType != EventType.Used)
                     GUIUtility.keyboardControl = 0;
                 // The measured release keeps explicit capture until its owner releases it.
-                if (!Compat.GuiMouseButtonClipMeasured && type == EventType.MouseUp && e.type != EventType.Used)
+                if (!Compat.GuiMouseButtonClipMeasured && type == EventType.MouseUp && e.rawType != EventType.Used)
                     GUIUtility.hotControl = 0;
             }
         }
