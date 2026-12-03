@@ -349,6 +349,14 @@ namespace UnityEngine
             GraphicsTexture.SetActiveStandaloneQuietly(saved.RenderTexture == null ? saved.Standalone : null);
         }
 
+        internal static void RestoreActiveAndBind(in ActiveTargetState saved)
+        {
+            if (saved.RenderTexture == null && saved.Standalone != null)
+                GraphicsTexture.active = saved.Standalone;
+            else
+                active = saved.RenderTexture;
+        }
+
         public bool Create()
         {
             EnsureCreated();

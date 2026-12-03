@@ -226,7 +226,7 @@ namespace Unbound.UIElements
             var projection = Immediate.Projection;
             var modelView = Immediate.ModelView;
             var camera = Camera.current;
-            var active = RenderTexture.active;
+            var active = RenderTexture.SaveActive();
             if (target != null) RenderTexture.active = target;
             Immediate.Projection = Matrix4x4.Ortho(0f, width, height, 0f, -0.001f, 1.001f) * Matrix4x4.Scale(new Vector3(pixelsPerPoint, pixelsPerPoint, 1f));
             Immediate.ModelView = owner.worldTransform;
@@ -240,7 +240,7 @@ namespace Unbound.UIElements
                 exception = e;
             }
             Camera.Internal_SetCurrent(camera);
-            if (target != null || RenderTexture.active != active) RenderTexture.active = active;
+            RenderTexture.RestoreActive(active);
             Immediate.ModelView = modelView;
             Immediate.Projection = projection;
             GfxStream.Restore(stream);

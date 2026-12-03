@@ -427,11 +427,16 @@ namespace UnityEngine.Rendering
                 Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
                 return;
             }
-            if (m_StandaloneHandle == 0 || !Native.IsReady) return;
             if (GpuLayers > 1 || MipCount > 1)
             {
                 Stubs.Ignored("GraphicsTexture.UploadData multi-mip or multi-layer",
                     "uploading data to multi-mip, 3D, cube, or array standalone GraphicsTexture is not supported yet");
+                return;
+            }
+            if (!IsByteExactUploadFormat(m_Descriptor.format))
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData non-byte-exact format",
+                    $"uploading raw bytes to standalone GraphicsTexture format {m_Descriptor.format} is not supported yet");
                 return;
             }
             uint expected = GraphicsFormatUtility.ComputeMipmapSize(m_Descriptor.width, m_Descriptor.height, m_Descriptor.format);
@@ -440,6 +445,7 @@ namespace UnityEngine.Rendering
                 Debug.LogError($"GraphicsTexture: Insufficient data size {data.Length} to upload to graphics texture with total size {expected}");
                 return;
             }
+            if (m_StandaloneHandle == 0 || !Native.IsReady) return;
             fixed (byte* p = data)
             {
                 var packet = BuildStandalonePacket(m_Descriptor);
@@ -448,6 +454,17 @@ namespace UnityEngine.Rendering
                 Native.UploadTexture(m_StandaloneHandle, &packet);
             }
         }
+
+        /// <summary>Formats whose raw caller byte layout matches the native texture uploader
+        /// without float4/RGBA8 conversion.</summary>
+        static bool IsByteExactUploadFormat(GraphicsFormat f) => f switch
+        {
+            GraphicsFormat.R8_UNorm or GraphicsFormat.R8G8_UNorm
+                or GraphicsFormat.R8G8B8A8_UNorm or GraphicsFormat.R8G8B8A8_SRGB
+                or GraphicsFormat.B8G8R8A8_UNorm or GraphicsFormat.B8G8R8A8_SRGB
+                or GraphicsFormat.R32G32B32A32_SFloat => true,
+            _ => false,
+        };
 
         internal unsafe static partial class BindingsMarshaller
         {

@@ -642,7 +642,7 @@ namespace Unbound.Runtime
             var buffers = s_LightBuffers.ToArray();
             s_LightBuffers.Clear();
             var saved = GfxStream.Current;
-            var previous = RenderTexture.active;
+            var previous = RenderTexture.SaveActive();
             RenderTexture.SetActiveQuietly(active);
             foreach (var buffer in buffers)
             {
@@ -651,7 +651,7 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
             GfxStream.Restore(saved);
-            RenderTexture.SetActiveQuietly(previous);
+            RenderTexture.RestoreActive(previous);
         }
 
         static RenderTexture Temporary(RenderTextureDescriptor descriptor)

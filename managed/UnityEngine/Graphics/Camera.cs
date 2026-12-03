@@ -738,7 +738,7 @@ namespace UnityEngine
         /// one (matches the Unity 6000.0.71f1 Editor, tests/projects/camerarender2d *.activeAfter).</summary>
         public void Render()
         {
-            var active = RenderTexture.active;
+            var active = RenderTexture.SaveActive();
             try
             {
                 // A scriptable pipeline renders it as one of its cameras.
@@ -749,7 +749,7 @@ namespace UnityEngine
             }
             finally
             {
-                RenderTexture.active = active;
+                RenderTexture.RestoreActiveAndBind(active);
             }
         }
 

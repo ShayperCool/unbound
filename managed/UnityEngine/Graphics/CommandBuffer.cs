@@ -1167,7 +1167,7 @@ namespace UnityEngine.Rendering
                 case BuiltinRenderTextureType.CameraTarget when c.Screen && (c.CameraTarget == null || c.CameraTarget == RenderTexture.ScreenStandIn):
                     Shader.SetGlobalTexture(nameID, TextureElements.Gray);
                     return;
-                case BuiltinRenderTextureType.CurrentActive when c.Screen && (RenderTexture.ActiveTarget == null || RenderTexture.ActiveTarget == RenderTexture.ScreenStandIn):
+                case BuiltinRenderTextureType.CurrentActive when c.Screen && GraphicsTexture.ActiveStandalone == null && (RenderTexture.ActiveTarget == null || RenderTexture.ActiveTarget == RenderTexture.ScreenStandIn):
                     Shader.SetGlobalTexture(nameID, TextureElements.Gray);
                     return;
             }
@@ -1240,12 +1240,12 @@ namespace UnityEngine.Rendering
                 return;
             }
             var previous = GfxStream.Current;
-            var previousActive = RenderTexture.active;
+            var previousActive = RenderTexture.SaveActive();
             ulong handle = TextureHandles.Of(destination);
             RenderTexture.SetActiveQuietly(destination);
             GfxStream.SetTarget(handle, 0, 0, 0, GfxStream.LayersOf(destination));
             GfxStream.PluginCustomBlit(callback, command, NativePlugins.TextureId(TextureHandles.Of(sourceTexture)), buffer, commandParam, commandFlags);
-            RenderTexture.SetActiveQuietly(previousActive);
+            RenderTexture.RestoreActive(previousActive);
             GfxStream.Restore(previous);
         });
 

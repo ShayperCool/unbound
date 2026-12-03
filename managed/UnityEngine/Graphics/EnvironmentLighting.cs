@@ -159,10 +159,10 @@ namespace UnityEngine
             // pipeline's: tests/projects/realtimegi `--pipeline urp` pipeline-sky*).
             FrameBuilder.EmitLightingGlobals();
             FrameBuilder.RenderCamera(camera);
-            var previous = RenderTexture.active;
+            var previous = RenderTexture.SaveActive();
             RenderTexture.active = target;
             readback.ReadPixels(new Rect(0, 0, n, n), 0, 0, false);
-            RenderTexture.active = previous;
+            RenderTexture.RestoreActiveAndBind(previous);
             camera.targetTexture = null;
         }
 
