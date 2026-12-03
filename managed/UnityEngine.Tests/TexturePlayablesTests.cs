@@ -61,37 +61,71 @@ namespace UnityEngine.Tests
         public void MeasuredTextureOutputDrawingPreservesAndUpdatesActiveTargetAndReleasesTemporaries()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
+            var prevDevice = Unbound.Runtime.GraphicsDeviceProfile.Current;
             var key = Unbound.Runtime.Playables.TextureOutputs.DrawingKey;
+            const string nonLdrKey = "CameraPlayable non-LDR targetTexture format";
+            const string nonMainTexKey = "MaterialEffectPlayable non-_MainTex first texture property";
+            const string delayKey = "TexturePlayableOutput node delay";
             Unbound.Runtime.Stubs.Forget(key);
+            Unbound.Runtime.Stubs.Forget(nonLdrKey);
+            Unbound.Runtime.Stubs.Forget(nonMainTexKey);
+            Unbound.Runtime.Stubs.Forget(delayKey);
 
             var rtCam = new RenderTexture(8, 8, 0);
+            var rtHdr = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGBHalf);
             var rtOut8 = new RenderTexture(8, 8, 0);
             var rtOut16 = new RenderTexture(16, 16, 0);
             var rtSentinel = new RenderTexture(4, 4, 0);
+            var rtStandIn = new RenderTexture(4, 4, 0);
             rtCam.Create();
+            rtHdr.Create();
             rtOut8.Create();
             rtOut16.Create();
             rtSentinel.Create();
+            rtStandIn.Create();
 
             var camGo = new GameObject("TexPlayableTestCam");
             var cam = camGo.AddComponent<Camera>();
             cam.enabled = false;
             cam.targetTexture = rtCam;
 
+            var hdrCamGo = new GameObject("TexPlayableHdrCam");
+            var hdrCam = hdrCamGo.AddComponent<Camera>();
+            hdrCam.enabled = false;
+            hdrCam.targetTexture = rtHdr;
+
             var mat = new Material(Shader.Find("Hidden/BlitCopy"));
+            var nonMainShader = Shader.Create("UnboundTest/NonMainFirstTex", 2000);
+            nonMainShader.m_Properties.Clear();
+            nonMainShader.m_Properties.Add(new ShaderPropertyInfo
+            {
+                Name = "_AltTex",
+                Type = Rendering.ShaderPropertyType.Texture,
+            });
+            var nonMainMat = new Material(nonMainShader);
             var graph = PlayableGraph.Create("TextureDraw");
+            var prevStandIn = RenderTexture.ScreenStandIn;
             try
             {
+                // Non-OpenGLCore backends retain Stubs.NotImplemented even on Unity 6000.0.
+                Unbound.Runtime.GraphicsDeviceProfile.Select("Vulkan");
                 var cp = CameraPlayable.Create(graph, cam);
+                var cpEff = CameraPlayable.Create(graph, cam);
                 var eff = MaterialEffectPlayable.Create(graph, mat, 0);
                 eff.SetInputCount(1);
-                graph.Connect(cp, 0, eff, 0);
+                graph.Connect(cpEff, 0, eff, 0);
                 var mixer = TextureMixerPlayable.Create(graph);
                 graph.Connect(cp, 0, mixer, 0);
                 mixer.SetInputWeight(0, 0.5f);
 
                 var output = TexturePlayableOutput.Create(graph, "Out", rtOut8);
                 output.SetSourcePlayable(cp);
+                graph.Evaluate();
+                Assert.Equal(1, Hits(key));
+
+                // OpenGLCore measured path runs drawing without Stubs.NotImplemented.
+                Unbound.Runtime.Stubs.Forget(key);
+                Unbound.Runtime.GraphicsDeviceProfile.Select("OpenGLCore");
 
                 // Same-size copy preserves RenderTexture.active and does not hit Stubs.NotImplemented.
                 RenderTexture.active = rtSentinel;
@@ -105,24 +139,82 @@ namespace UnityEngine.Tests
                 graph.Evaluate();
                 Assert.Same(rtOut16, RenderTexture.active);
 
-                // Fresh null camera clears target while preserving RenderTexture.active.
+                // Fresh null camera clears target while preserving ScreenStandIn active target and scissor.
                 var cpNull = CameraPlayable.Create(graph, null);
                 output.SetTarget(rtOut8);
                 output.SetSourcePlayable(cpNull);
-                RenderTexture.active = rtSentinel;
+                var scissor = new Rect(1, 2, 3, 4);
+                RenderTexture.ScreenStandIn = rtStandIn;
+                RenderTexture.SetActiveQuietly(rtStandIn);
+                Unbound.Runtime.GfxStream.Scissor(scissor);
                 graph.Evaluate();
-                Assert.Same(rtSentinel, RenderTexture.active);
+                Assert.Same(rtStandIn, RenderTexture.ActiveTarget);
+                Assert.Equal(scissor, Unbound.Runtime.GfxStream.Current.Scissor);
 
-                // MaterialEffectPlayable and TextureMixerPlayable preserve RenderTexture.active on same-size copy.
+                // MaterialEffectPlayable (with its own connected CameraPlayable) actually runs and preserves ScreenStandIn & scissor.
                 output.SetSourcePlayable(eff);
-                RenderTexture.active = rtSentinel;
                 graph.Evaluate();
-                Assert.Same(rtSentinel, RenderTexture.active);
+                var effNode = Unbound.Runtime.Playables.PlayableGraphData.Get(eff.GetHandle());
+                var effKind = Assert.IsType<Unbound.Runtime.Playables.MaterialEffectKind>(effNode.Kind);
+                Assert.NotNull(effKind.GetTexture());
+                Assert.Same(rtStandIn, RenderTexture.ActiveTarget);
+                Assert.Equal(scissor, Unbound.Runtime.GfxStream.Current.Scissor);
 
+                // TextureMixerPlayable preserves ScreenStandIn & scissor.
                 output.SetSourcePlayable(mixer);
-                RenderTexture.active = rtSentinel;
                 graph.Evaluate();
-                Assert.Same(rtSentinel, RenderTexture.active);
+                Assert.Same(rtStandIn, RenderTexture.ActiveTarget);
+                Assert.Equal(scissor, Unbound.Runtime.GfxStream.Current.Scissor);
+                Unbound.Runtime.GfxStream.Scissor(null);
+                RenderTexture.ScreenStandIn = prevStandIn;
+                RenderTexture.active = rtSentinel;
+
+                // Paused parent skips descendant CameraPlayable processing.
+                var cpUnderPaused = CameraPlayable.Create(graph, cam);
+                var pausedEff = MaterialEffectPlayable.Create(graph, mat, 0);
+                pausedEff.SetInputCount(1);
+                graph.Connect(cpUnderPaused, 0, pausedEff, 0);
+                pausedEff.Pause();
+                output.SetSourcePlayable(pausedEff);
+                graph.Evaluate();
+                var cpUnderPausedKind = Assert.IsType<Unbound.Runtime.Playables.CameraPlayableKind>(
+                    Unbound.Runtime.Playables.PlayableGraphData.Get(cpUnderPaused.GetHandle()).Kind);
+                Assert.Null(cpUnderPausedKind.GetTexture());
+
+                // Passthrough out-of-range port traverses nothing (matches sibling PlayableEngine traversals).
+                var cpPass = CameraPlayable.Create(graph, cam);
+                var passEff = MaterialEffectPlayable.Create(graph, mat, 0);
+                passEff.SetInputCount(1);
+                passEff.SetTraversalMode(PlayableTraversalMode.Passthrough);
+                graph.Connect(cpPass, 0, passEff, 0);
+                output.SetSourcePlayable(passEff, 1);
+                graph.Evaluate();
+                var cpPassKind = Assert.IsType<Unbound.Runtime.Playables.CameraPlayableKind>(
+                    Unbound.Runtime.Playables.PlayableGraphData.Get(cpPass.GetHandle()).Kind);
+                Assert.Null(cpPassKind.GetTexture());
+
+                // Unmeasured cases emit loud Stubs.Ignored notices: non-zero Delay, non-LDR CameraPlayable, non-_MainTex first prop.
+                var cpDelayed = CameraPlayable.Create(graph, cam);
+                cpDelayed.SetDelay(5.0);
+                output.SetSourcePlayable(cpDelayed);
+                graph.Evaluate();
+                Assert.Equal(1, Hits(delayKey));
+                var cpDelayedKind = Assert.IsType<Unbound.Runtime.Playables.CameraPlayableKind>(
+                    Unbound.Runtime.Playables.PlayableGraphData.Get(cpDelayed.GetHandle()).Kind);
+                Assert.Null(cpDelayedKind.GetTexture());
+
+                var cpHdr = CameraPlayable.Create(graph, hdrCam);
+                output.SetSourcePlayable(cpHdr);
+                graph.Evaluate();
+                Assert.Equal(1, Hits(nonLdrKey));
+
+                var nonMainEff = MaterialEffectPlayable.Create(graph, nonMainMat, 0);
+                nonMainEff.SetInputCount(1);
+                var cpAlt = CameraPlayable.Create(graph, cam);
+                graph.Connect(cpAlt, 0, nonMainEff, 0);
+                output.SetSourcePlayable(nonMainEff);
+                graph.Evaluate();
+                Assert.Equal(1, Hits(nonMainTexKey));
 
                 // Cached temporary RTs are released when nodes are destroyed or domain-reloaded.
                 var cpNode = Unbound.Runtime.Playables.PlayableGraphData.Get(cp.GetHandle());
@@ -138,18 +230,31 @@ namespace UnityEngine.Tests
                 // Domain-reload cleanup via ForgetAll() releases remaining node temporary RTs.
                 Unbound.Runtime.Playables.PlayableGraphData.ForgetAll();
                 Assert.Null(mixerKind.GetTexture());
+                Assert.Null(effKind.GetTexture());
                 Assert.Equal(0, Hits(key));
             }
             finally
             {
+                Unbound.Runtime.GfxStream.Scissor(null);
+                RenderTexture.ScreenStandIn = prevStandIn;
                 RenderTexture.active = null;
+                Unbound.Runtime.GraphicsDeviceProfile.Select(prevDevice.Type.ToString());
+                Unbound.Runtime.Stubs.Forget(key);
+                Unbound.Runtime.Stubs.Forget(nonLdrKey);
+                Unbound.Runtime.Stubs.Forget(nonMainTexKey);
+                Unbound.Runtime.Stubs.Forget(delayKey);
                 if (graph.IsValid()) graph.Destroy();
                 Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(hdrCamGo);
                 Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(nonMainMat);
+                Object.DestroyImmediate(nonMainShader);
                 Object.DestroyImmediate(rtCam);
+                Object.DestroyImmediate(rtHdr);
                 Object.DestroyImmediate(rtOut8);
                 Object.DestroyImmediate(rtOut16);
                 Object.DestroyImmediate(rtSentinel);
+                Object.DestroyImmediate(rtStandIn);
             }
         }
 
