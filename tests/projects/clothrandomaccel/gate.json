@@ -1,0 +1,14 @@
+{
+  "commands": ["python3 tests/projects/clothrandomaccel/run.py gate"],
+  "summary": "clothrandomaccel: .*",
+  "engine_paths": [
+    "native/unbound_cloth.cpp",
+    "managed/UnityEngine/Cloth/Cloth.cs",
+    "managed/UnityEngine/Cloth/ClothWorld.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/cloth/Assets/Scenes/",
+    "tests/projects/cloth/Assets/Scenes.meta",
+    "tests/projects/cloth/Packages/",
+    "tests/projects/cloth/ProjectSettings/"
+  ]
+}
