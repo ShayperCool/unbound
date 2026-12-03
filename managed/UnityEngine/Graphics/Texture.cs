@@ -88,6 +88,7 @@ namespace UnityEngine
         public virtual bool isReadable => false;
         public virtual GraphicsFormat graphicsFormat => GraphicsFormatOf();
         internal virtual GraphicsFormat GraphicsFormatOf() => GraphicsFormat.R8G8B8A8_SRGB;
+        public GraphicsTexture graphicsTexture => GraphicsTexture.Wrap(this);
 
         internal void RecordInitialAstcMemory(TextureFormat format, bool createUninitialized)
         {

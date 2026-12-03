@@ -606,6 +606,8 @@ namespace UnityEngine
         static int CheckedUVChannel(int channel) =>
             IsUVChannel(channel) ? channel : throw new ArgumentOutOfRangeException("uvIndex", channel, InvalidUVChannel);
 
+        internal void SetUVsNoCopy(int channel, Vector4[] values, int dimension) => SetUVsInternal(channel, values, dimension);
+
         void SetUVsInternal(int channel, Vector4[] values, int dimension)
         {
             if (!IsUVChannel(channel))

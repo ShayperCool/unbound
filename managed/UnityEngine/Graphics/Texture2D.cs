@@ -596,12 +596,14 @@ namespace UnityEngine
         {
             RequireReadable();
             // The active target as drawn into: a screen camera's stand-in while it renders (what
-            // the screen shows once it is presented).
+            // the screen shows once it is presented), or an active standalone GraphicsTexture.
             var active = RenderTexture.ActiveTarget;
+            var activeGt = active == null ? Rendering.GraphicsTexture.ActiveStandalone : null;
             // The level and layer Graphics.SetRenderTarget bound (a cube face, an array slice).
-            ulong activeHandle = active != null ? active.EnsureCreated() : 0;
+            ulong activeHandle = active != null ? active.EnsureCreated() : (activeGt != null ? activeGt.Handle : 0);
             var bound = GfxStream.Current;
-            bool level = active != null && bound.Color == activeHandle && (bound.Mip > 0 || bound.Slice > 0);
+            bool hasTarget = active != null || activeGt != null;
+            bool level = hasTarget && bound.Color == activeHandle && (bound.Mip > 0 || bound.Slice > 0);
             int mip = level ? bound.Mip : 0, layer = level ? Math.Max(0, bound.Slice) : 0;
             // A dynamically scaled render texture while it is scaled: a rect past its scaled images
             // is refused with this error, one inside them reads zeros (the macOS Editor's Metal
@@ -618,8 +620,10 @@ namespace UnityEngine
                 ReadZeros(source, destX, destY, recalculateMipMaps);
                 return;
             }
-            int sourceWidth = active != null ? Math.Max(1, active.width >> mip) : Screen.width;
-            int sourceHeight = active != null ? Math.Max(1, active.height >> mip) : Screen.height;
+            int sourceWidth = active != null ? Math.Max(1, active.width >> mip)
+                : activeGt != null ? Math.Max(1, activeGt.Width >> mip) : Screen.width;
+            int sourceHeight = active != null ? Math.Max(1, active.height >> mip)
+                : activeGt != null ? Math.Max(1, activeGt.Height >> mip) : Screen.height;
             int x0 = Math.Max(0, (int)source.x), y0 = Math.Max(0, (int)source.y);
             int x1 = Math.Min(sourceWidth, (int)(source.x + source.width)), y1 = Math.Min(sourceHeight, (int)(source.y + source.height));
             // The destination clips too.
@@ -633,26 +637,27 @@ namespace UnityEngine
             int w = x1 - x0, h = y1 - y0;
             // Outside the frame's drawing the Editor reads its window's framebuffer (measured in
             // Update: tests/projects/screencapture read.update), with an error.
-            if (active == null && !FrameBuilder.InDrawingFrame
+            if (!hasTarget && !FrameBuilder.InDrawingFrame
                 && (Compat.CameraSetupCurrentMeasured ? !FrameBuilder.CameraRendering : Camera.current == null))
                 Debug.LogError("ReadPixels was called to read pixels from system frame buffer, while not inside drawing frame.");
             // A screen camera's stand-in is read as the screen it stands for (its texels, the
             // screen's checks: tests/projects/nativegfx screenself.read.pixels).
             var target = active != null && ReferenceEquals(active, RenderTexture.ScreenStandIn) ? null : active;
+            GraphicsFormat? targetFormat = target != null ? target.graphicsFormat : (activeGt != null ? activeGt.Format : (GraphicsFormat?)null);
             // The Editor's OpenGLCore device cannot read an integer target (a GL error; the texels
             // stay as they were: tests/projects/textureformats).
-            if (target != null && RenderTexture.IntegerPacketFormat(target.graphicsFormat) >= 0)
+            if (targetFormat is { } tf && RenderTexture.IntegerPacketFormat(tf) >= 0)
             {
-                Debug.LogError($"Unbound: ReadPixels cannot read the integer render texture '{target.name}' ({target.graphicsFormat}); the texture is left unchanged.");
+                Debug.LogError($"Unbound: ReadPixels cannot read the integer render texture '{(target != null ? target.name : "GraphicsTexture")}' ({tf}); the texture is left unchanged.");
                 return;
             }
             bool conversion = Compat.DeviceTextureReadback && !GraphicsDeviceProfile.Current.FramebufferReadback;
-            if (conversion && target != null && RefusesTarget(target.graphicsFormat))
+            if (conversion && targetFormat is { } ctf && RefusesTarget(ctf))
                 return;
-            int channels = target == null ? 4 : (int)GraphicsFormatUtility.GetComponentCount(target.graphicsFormat);
-            bool signedTransfer = Compat.DeviceTextureReadback && !conversion && target != null
-                && GraphicsFormatUtility.IsSNormFormat(target.graphicsFormat);
-            int componentBits = signedTransfer ? (int)GraphicsFormatUtility.GetBlockSize(target.graphicsFormat) * 8 / Math.Max(1, channels) : 0;
+            int channels = targetFormat is { } chf ? (int)GraphicsFormatUtility.GetComponentCount(chf) : 4;
+            bool signedTransfer = Compat.DeviceTextureReadback && !conversion && targetFormat is { } stf
+                && GraphicsFormatUtility.IsSNormFormat(stf);
+            int componentBits = signedTransfer && targetFormat is { } cbf ? (int)GraphicsFormatUtility.GetBlockSize(cbf) * 8 / Math.Max(1, channels) : 0;
             var bytes = level ? Native.ReadTexture(activeHandle, mip, layer, x0, y0, w, h, true, currentAttachment: true)
                 : Native.ReadPixels(activeHandle, x0, y0, w, h, true);
             if (bytes == null)
@@ -660,17 +665,17 @@ namespace UnityEngine
                 Debug.LogWarning("Unbound: Texture2D.ReadPixels has nothing to read (a headless run, or no screen of this size yet); the texture is left unchanged.");
                 return;
             }
-            if (target != null) RenderTexture.QuantizeReadTexels(target.graphicsFormat, bytes);
+            if (targetFormat is { } qf) RenderTexture.QuantizeReadTexels(qf, bytes);
             // ReadPixels copies attachment values, including float-to-byte reads, regardless
             // of the destination's linear flag; the screen's are its 8-bit (in Linear,
             // sRGB-encoded) bytes.
-            bool eightBit = target != null && ReadsAsBytes(target.graphicsFormat);
+            bool eightBit = targetFormat is { } ebf && ReadsAsBytes(ebf);
             // A signed normalized target read through the device's conversion into 8-bit texels
             // truncates where that is measured: the macOS Editor's Metal device reads 32/127, 64/127, 95/127, 79/127 as 64,
             // 128, 190, 158 (Unity 6000.0.71f1, tests/projects/textureformats metal.jsonl
             // readback.B8G8R8A8_SNorm.read.RGBA32; float texels read the stored values).
             bool truncateSigned = conversion && GraphicsDeviceProfile.Current.TargetReadback?.SignedToBytesTruncates == true
-                && target != null && GraphicsFormatUtility.IsSNormFormat(target.graphicsFormat)
+                && targetFormat is { } tsf && GraphicsFormatUtility.IsSNormFormat(tsf)
                 && AsyncReadbacks.EightBit(GraphicsFormatOf());
             unsafe
             {

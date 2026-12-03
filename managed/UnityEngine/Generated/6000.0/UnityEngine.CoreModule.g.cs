@@ -892,28 +892,9 @@ namespace UnityEngine
         [global::Unbound.Stub] internal static void SetRenderTargetImpl(global::UnityEngine.RenderTargetSetup setup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.SetRenderTargetImpl"); }
         [global::Unbound.Stub] internal static void SetRenderTargetImpl(global::UnityEngine.RenderBuffer colorBuffer, global::UnityEngine.RenderBuffer depthBuffer, int mipLevel, global::UnityEngine.CubemapFace face, int depthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.SetRenderTargetImpl"); }
         [global::Unbound.Stub] internal static void SetRenderTargetImpl(global::UnityEngine.RenderTexture rt, int mipLevel, global::UnityEngine.CubemapFace face, int depthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.SetRenderTargetImpl"); }
-        [global::Unbound.Stub] internal static void SetRenderTargetImpl(global::UnityEngine.Rendering.GraphicsTexture rt, int mipLevel, global::UnityEngine.CubemapFace face, int depthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.SetRenderTargetImpl"); }
-        [global::Unbound.Stub] public static void SetRenderTarget(global::UnityEngine.Rendering.GraphicsTexture rt, int mipLevel, global::UnityEngine.CubemapFace face, int depthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.SetRenderTarget"); }
-        [global::Unbound.Stub] public static void CopyTexture(global::UnityEngine.Rendering.GraphicsTexture src, global::UnityEngine.Rendering.GraphicsTexture dst) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.CopyTexture"); }
-        [global::Unbound.Stub] public static void CopyTexture(global::UnityEngine.Rendering.GraphicsTexture src, int srcElement, global::UnityEngine.Rendering.GraphicsTexture dst, int dstElement) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.CopyTexture"); }
-        [global::Unbound.Stub] public static void CopyTexture(global::UnityEngine.Rendering.GraphicsTexture src, int srcElement, int srcMip, global::UnityEngine.Rendering.GraphicsTexture dst, int dstElement, int dstMip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.CopyTexture"); }
-        [global::Unbound.Stub] public static void CopyTexture(global::UnityEngine.Rendering.GraphicsTexture src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight, global::UnityEngine.Rendering.GraphicsTexture dst, int dstElement, int dstMip, int dstX, int dstY) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.CopyTexture"); }
-        [global::Unbound.Stub] public static bool ConvertTexture(global::UnityEngine.Rendering.GraphicsTexture src, global::UnityEngine.Rendering.GraphicsTexture dst) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.ConvertTexture"); return default; }
-        [global::Unbound.Stub] public static bool ConvertTexture(global::UnityEngine.Rendering.GraphicsTexture src, int srcElement, global::UnityEngine.Rendering.GraphicsTexture dst, int dstElement) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.ConvertTexture"); return default; }
         [global::Unbound.Stub] internal static void ValidateCopyBuffer(global::UnityEngine.GraphicsBuffer source, global::UnityEngine.GraphicsBuffer dest) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.ValidateCopyBuffer"); }
         [global::Unbound.Stub] internal static global::UnityEngine.RenderInstancedDataLayout GetCachedRenderInstancedDataLayout(global::System.Type type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.GetCachedRenderInstancedDataLayout"); return default; }
         [global::Unbound.Stub] public static void DrawMesh(global::UnityEngine.Mesh mesh, global::UnityEngine.Matrix4x4 matrix, global::UnityEngine.Material material, int layer, global::UnityEngine.Camera camera, int submeshIndex, global::UnityEngine.MaterialPropertyBlock properties, global::UnityEngine.Rendering.ShadowCastingMode castShadows, bool receiveShadows, global::UnityEngine.Transform probeAnchor, global::UnityEngine.Rendering.LightProbeUsage lightProbeUsage, global::UnityEngine.LightProbeProxyVolume lightProbeProxyVolume) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.DrawMesh"); }
-        [global::Unbound.Stub] public static void BlitMultiTap(global::UnityEngine.Texture source, global::UnityEngine.RenderTexture dest, global::UnityEngine.Material mat, params global::UnityEngine.Vector2[] offsets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.BlitMultiTap"); }
-        [global::Unbound.Stub] public static void BlitMultiTap(global::UnityEngine.Texture source, global::UnityEngine.RenderTexture dest, global::UnityEngine.Material mat, int destDepthSlice, params global::UnityEngine.Vector2[] offsets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.BlitMultiTap"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, int sourceDepthSlice, int destDepthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Vector2 scale, global::UnityEngine.Vector2 offset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Vector2 scale, global::UnityEngine.Vector2 offset, int sourceDepthSlice, int destDepthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Material mat, int pass) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Material mat, int pass, int destDepthSlice) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void Blit(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Material mat) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.Blit"); }
-        [global::Unbound.Stub] public static void BlitMultiTap(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Material mat, params global::UnityEngine.Vector2[] offsets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.BlitMultiTap"); }
-        [global::Unbound.Stub] public static void BlitMultiTap(global::UnityEngine.Texture source, global::UnityEngine.Rendering.GraphicsTexture dest, global::UnityEngine.Material mat, int destDepthSlice, params global::UnityEngine.Vector2[] offsets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.BlitMultiTap"); }
         [global::System.Obsolete("Method DrawProcedural has been deprecated. Use Graphics.DrawProceduralNow instead. (UnityUpgradable) -> DrawProceduralNow(*)")] [global::Unbound.Stub] public static void DrawProcedural(global::UnityEngine.MeshTopology topology, int vertexCount, int instanceCount = 1) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.DrawProcedural"); }
         [global::System.Obsolete("Method DrawProceduralIndirect has been deprecated. Use Graphics.DrawProceduralIndirectNow instead. (UnityUpgradable) -> DrawProceduralIndirectNow(*)")] [global::Unbound.Stub] public static void DrawProceduralIndirect(global::UnityEngine.MeshTopology topology, global::UnityEngine.ComputeBuffer bufferWithArgs, int argsOffset = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.DrawProceduralIndirect"); }
         [global::System.Obsolete("CreateGPUFence has been deprecated. Use CreateGraphicsFence instead (UnityUpgradable) -> CreateAsyncGraphicsFence(*)")] [global::Unbound.Stub] public static global::UnityEngine.Rendering.GPUFence CreateGPUFence(global::UnityEngine.Rendering.SynchronisationStage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Graphics.CreateGPUFence"); return default; }
@@ -1833,7 +1814,6 @@ namespace UnityEngine
         public static ulong nonStreamingTextureCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.nonStreamingTextureCount"); return default; } }
         public static ulong streamingTexturePendingLoadCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingTexturePendingLoadCount"); return default; } }
         public static ulong streamingTextureLoadingCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingTextureLoadingCount"); return default; } }
-        public global::UnityEngine.Rendering.GraphicsTexture graphicsTexture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.graphicsTexture"); return default; } }
     }
     unsafe partial class Texture2D
     {
@@ -3273,55 +3253,6 @@ namespace UnityEngine.Rendering
         public static global::UnityEngine.Camera.GateFitMode defaultGateFitMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.defaultGateFitMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.defaultGateFitMode"); } }
         public static global::UnityEngine.Rendering.VideoShadersIncludeMode videoShadersIncludeMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.videoShadersIncludeMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.videoShadersIncludeMode"); } }
         public static global::UnityEngine.Rendering.LightProbeOutsideHullStrategy lightProbeOutsideHullStrategy { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.lightProbeOutsideHullStrategy"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.lightProbeOutsideHullStrategy"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class GraphicsTexture : global::System.IDisposable
-    {
-        [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.Dispose"); }
-        [global::Unbound.Stub] public GraphicsTexture(global::UnityEngine.Rendering.GraphicsTextureDescriptor desc) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.ctor"); }
-        [global::Unbound.Stub] internal void UploadData(global::System.IntPtr data, int size) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.UploadData"); }
-        [global::Unbound.Stub] internal void UploadData(byte[] data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.UploadData"); }
-        public global::UnityEngine.Rendering.GraphicsTextureDescriptor descriptor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.descriptor"); return default; } }
-        public global::UnityEngine.Rendering.GraphicsTextureState state { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.state"); return default; } }
-        public static global::UnityEngine.Rendering.GraphicsTexture active { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.active"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.active"); } }
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Rendering.GraphicsTexture graphicsTexture) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.BindingsMarshaller.ConvertToNative"); return default; }
-            [global::Unbound.Stub] public static global::UnityEngine.Rendering.GraphicsTexture ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTexture.BindingsMarshaller.ConvertToManaged"); return default; }
-        }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe partial struct GraphicsTextureDescriptor
-    {
-        [global::Unbound.Stub] public int width;
-        [global::Unbound.Stub] public int height;
-        [global::Unbound.Stub] public int depth;
-        [global::Unbound.Stub] public int arrayLength;
-        [global::Unbound.Stub] public global::UnityEngine.Experimental.Rendering.GraphicsFormat format;
-        [global::Unbound.Stub] public global::UnityEngine.Rendering.TextureDimension dimension;
-        [global::Unbound.Stub] public int mipCount;
-        [global::Unbound.Stub] public int numSamples;
-        [global::Unbound.Stub] public global::UnityEngine.Rendering.GraphicsTextureDescriptorFlags flags;
-        [global::Unbound.Stub] public GraphicsTextureDescriptor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTextureDescriptor.ctor"); }
-        [global::Unbound.Stub] internal GraphicsTextureDescriptor(int width, int height, int depth, int arrayLength, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, global::UnityEngine.Rendering.TextureDimension dimension, int mipCount = 0, int numSamples = 1, global::UnityEngine.Rendering.GraphicsTextureDescriptorFlags flags = (global::UnityEngine.Rendering.GraphicsTextureDescriptorFlags)0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsTextureDescriptor.ctor"); }
-    }
-    [global::System.Flags]
-    public enum GraphicsTextureDescriptorFlags
-    {
-        None = 0,
-        RenderTarget = 1,
-        RandomWriteTarget = 2,
-    }
-    public enum GraphicsTextureState
-    {
-        Constructed = 0,
-        Initializing = 1,
-        InitializedOnRenderThread = 2,
-        DestroyQueued = 3,
-        Destroyed = 4,
     }
     public enum LightProbeOutsideHullStrategy
     {
