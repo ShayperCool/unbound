@@ -6691,6 +6691,12 @@
       "type": "UnityEngine.MinAttribute"
     },
     {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
+      "type": "UnityEngine.MipmapLimitDescriptor"
+    },
+    {
       "category": "class",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
@@ -9791,6 +9797,18 @@
       "module": "UnityEngine.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEngine.Texture3D"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.CoreModule",
+      "status": "static",
+      "type": "UnityEngine.TextureMipmapLimitGroups"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
+      "type": "UnityEngine.TextureMipmapLimitSettings"
     },
     {
       "category": "class",
