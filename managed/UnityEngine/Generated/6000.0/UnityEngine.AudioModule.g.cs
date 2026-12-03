@@ -159,44 +159,6 @@ namespace UnityEngine.Experimental.Audio
         [global::Unbound.Stub] public static uint Internal_CreateAudioClipSampleProvider(this global::UnityEngine.AudioClip audioClip, ulong start, long end, bool loop, bool allowDrop, bool loopPointIsStart = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioClipExtensionsInternal.Internal_CreateAudioClipSampleProvider"); return default; }
     }
     [global::Unbound.Stub]
-    public unsafe partial class AudioSampleProvider : global::System.IDisposable
-    {
-        [global::Unbound.Stub] internal static global::UnityEngine.Experimental.Audio.AudioSampleProvider Lookup(uint providerId, global::UnityEngine.Object ownerObj, ushort trackIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.Lookup"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Experimental.Audio.AudioSampleProvider Create(ushort channelCount, uint sampleRate) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.Create"); return default; }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.Dispose"); }
-        [global::Unbound.Stub] public uint ConsumeSampleFrames(global::Unity.Collections.NativeArray<float> sampleFrames) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.ConsumeSampleFrames"); return default; }
-        [global::Unbound.Stub] internal uint QueueSampleFrames(global::Unity.Collections.NativeArray<float> sampleFrames) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.QueueSampleFrames"); return default; }
-        [global::Unbound.Stub] public void SetSampleFramesAvailableNativeHandler(global::UnityEngine.Experimental.Audio.AudioSampleProvider.SampleFramesEventNativeFunction handler, global::System.IntPtr userData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.SetSampleFramesAvailableNativeHandler"); }
-        [global::Unbound.Stub] public void ClearSampleFramesAvailableNativeHandler() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.ClearSampleFramesAvailableNativeHandler"); }
-        [global::Unbound.Stub] public void SetSampleFramesOverflowNativeHandler(global::UnityEngine.Experimental.Audio.AudioSampleProvider.SampleFramesEventNativeFunction handler, global::System.IntPtr userData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.SetSampleFramesOverflowNativeHandler"); }
-        [global::Unbound.Stub] public void ClearSampleFramesOverflowNativeHandler() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.ClearSampleFramesOverflowNativeHandler"); }
-        [global::Unbound.Stub] internal static void InternalRemove(uint providerId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.InternalRemove"); }
-        [global::Unbound.Stub] internal static bool InternalIsValid(uint providerId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.InternalIsValid"); return default; }
-        public uint id { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.id"); return default; } }
-        public ushort trackIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.trackIndex"); return default; } }
-        public global::UnityEngine.Object owner { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.owner"); return default; } }
-        public bool valid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.valid"); return default; } }
-        public ushort channelCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.channelCount"); return default; } }
-        public uint sampleRate { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.sampleRate"); return default; } }
-        public uint maxSampleFrameCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.maxSampleFrameCount"); return default; } }
-        public uint availableSampleFrameCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.availableSampleFrameCount"); return default; } }
-        public uint freeSampleFrameCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.freeSampleFrameCount"); return default; } }
-        public uint freeSampleFrameCountLowThreshold { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.freeSampleFrameCountLowThreshold"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.freeSampleFrameCountLowThreshold"); } }
-        public bool enableSampleFramesAvailableEvents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.enableSampleFramesAvailableEvents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.enableSampleFramesAvailableEvents"); } }
-        public bool enableSilencePadding { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.enableSilencePadding"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.enableSilencePadding"); } }
-        public static global::UnityEngine.Experimental.Audio.AudioSampleProvider.ConsumeSampleFramesNativeFunction consumeSampleFramesNativeFunction { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.consumeSampleFramesNativeFunction"); return default; } }
-        public event global::UnityEngine.Experimental.Audio.AudioSampleProvider.SampleFramesHandler sampleFramesAvailable { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.sampleFramesAvailable"); } [global::Unbound.Stub] remove { } }
-        public event global::UnityEngine.Experimental.Audio.AudioSampleProvider.SampleFramesHandler sampleFramesOverflow { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProvider.sampleFramesOverflow"); } [global::Unbound.Stub] remove { } }
-        public unsafe delegate uint ConsumeSampleFramesNativeFunction(uint providerId, global::System.IntPtr interleavedSampleFrames, uint sampleFrameCount);
-        public unsafe delegate void SampleFramesHandler(global::UnityEngine.Experimental.Audio.AudioSampleProvider provider, uint sampleFrameCount);
-        public unsafe delegate void SampleFramesEventNativeFunction(global::System.IntPtr userData, uint providerId, uint sampleFrameCount);
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class AudioSampleProviderExtensionsInternal
-    {
-        [global::Unbound.Stub] public static float GetSpeed(this global::UnityEngine.Experimental.Audio.AudioSampleProvider provider) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSampleProviderExtensionsInternal.GetSpeed"); return default; }
-    }
-    [global::Unbound.Stub]
     internal unsafe static partial class AudioSourceExtensionsInternal
     {
         [global::Unbound.Stub] public static void RegisterSampleProvider(this global::UnityEngine.AudioSource source, global::UnityEngine.Experimental.Audio.AudioSampleProvider provider) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Audio.AudioSourceExtensionsInternal.RegisterSampleProvider"); }

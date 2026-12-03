@@ -275,6 +275,16 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Pulls decoded interleaved audio frames for a VideoPlayer APIOnly stream into
+        /// <paramref name="output"/> without zero-padding; returns frames written (0 when paused or
+        /// empty).</summary>
+        internal static int VideoAudioPull(ulong stream, Span<float> output)
+        {
+            if (!s_Ready || stream == 0 || output.Length == 0 || s_Api.VideoAudioPull == null) return 0;
+            fixed (float* p = output)
+                return s_Api.VideoAudioPull(stream, p, output.Length);
+        }
+
         // Resource changes take effect in order with the rendering commands: what was recorded
         // before them executes first.
 

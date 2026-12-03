@@ -2,20 +2,53 @@ using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
+using UnityEngine.Experimental.Audio;
+
+namespace UnityEngine.Experimental.Video
+{
+    public unsafe static partial class VideoPlayerExtensions
+    {
+        public static AudioSampleProvider GetAudioSampleProvider(this global::UnityEngine.Video.VideoPlayer vp, ushort trackIndex)
+        {
+            if (vp == null) throw new NullReferenceException();
+            if (trackIndex >= vp.controlledAudioTrackCount)
+                throw new ArgumentOutOfRangeException(nameof(trackIndex), $"VideoPlayer is currently configured with {vp.controlledAudioTrackCount} tracks.");
+            if (vp.audioOutputMode != global::UnityEngine.Video.VideoAudioOutputMode.APIOnly)
+                throw new InvalidOperationException("VideoPlayer.GetAudioSampleProvider requires audioOutputMode to be APIOnly.");
+            if (!Compat.VideoAudioApiOnlyMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.Experimental.Video.VideoPlayerExtensions.GetAudioSampleProvider");
+                return null;
+            }
+            uint id = vp.InternalGetAudioSampleProviderId(trackIndex);
+            var provider = AudioSampleProvider.Lookup(id, vp, trackIndex);
+            if (provider == null)
+                throw new InvalidOperationException($"VideoPlayer.GetAudioSampleProvider could not get provider for track {trackIndex}.");
+            return provider;
+        }
+
+        internal static uint InternalGetAudioSampleProviderId(this global::UnityEngine.Video.VideoPlayer vp, ushort trackIndex)
+        {
+            if (vp == null || !Compat.VideoAudioApiOnlyMeasured) return 0u;
+            return vp.GetAudioSampleProviderIdInternal(trackIndex);
+        }
+    }
+}
 
 namespace UnityEngine.Video
 {
     /// <summary>
     /// A VideoPlayer's sound: each enabled audio track it controls is decoded by the host (ffmpeg)
     /// into a streamed clip played by a voice of the track's AudioSource (AudioSource output: the
-    /// source's settings, volume and filters apply; its clip is left alone) or of a hidden 2D source
-    /// (Direct output: the track's direct volume and mute). The sound plays while the pictures play,
+    /// source's settings, volume and filters apply; its clip is left alone), of a hidden 2D source
+    /// (Direct output: the track's direct volume and mute), or into an
+    /// <see cref="AudioSampleProvider"/> ring buffer (APIOnly output: measured in
+    /// tests/projects/videoaudioapi, Unity 6000.0.71f1). The sound plays while the pictures play,
     /// is silent while they are paused, starts again at their time when they start, are sought or
     /// loop, and keeps its pitch at another playback speed, skipping what faster pictures leave
     /// behind (measured: tests/projects/videoaudio, Unity 6000.0.71f1). A target source reports
     /// itself playing from the time a track plays through it, also after the player stops (as the
-    /// Editor's does). API Only output (an AudioSampleProvider) and sound below normal speed are not
-    /// implemented (said once; the latter is silent).
+    /// Editor's does). Sound below normal speed is not implemented (said once; silent).
     /// </summary>
     public sealed partial class VideoPlayer
     {
@@ -29,9 +62,15 @@ namespace UnityEngine.Video
             internal bool VoicePlaying;
             internal bool Playing;
             internal float Speed = 1f;
+            internal bool ApiOnly;
+            internal uint ProviderId;
+            internal int Channels;
+            internal uint SampleRate;
+            internal float[] PullBuffer;
         }
 
         readonly List<AudioTrack> m_AudioPlayback = new List<AudioTrack>();
+        readonly List<uint> m_DeferredRemoveProviders = new List<uint>();
         /// <summary>The time a seek or loop starts the sound again at on its next update.</summary>
         double? m_AudioRestart;
         /// <summary>A start: the sound syncs to the pictures (decoding again only when it drifted).</summary>
@@ -98,16 +137,32 @@ namespace UnityEngine.Video
             return m_DirectAudio.GetComponent<AudioSource>();
         }
 
+        const int ApiPullChunkFrames = 4096;
+
+        internal uint GetAudioSampleProviderIdInternal(ushort trackIndex)
+        {
+            if (!m_Prepared || m_AudioOutputMode != VideoAudioOutputMode.APIOnly) return 0u;
+            for (int i = 0; i < m_AudioPlayback.Count; i++)
+            {
+                var track = m_AudioPlayback[i];
+                if (track.Index == trackIndex && track.ApiOnly) return track.ProviderId;
+            }
+            return 0u;
+        }
+
         /// <summary>Keeps every controlled track's sound in step with the pictures this update.</summary>
         void UpdateAudio()
         {
-            if (m_AudioOutputMode == VideoAudioOutputMode.APIOnly && m_SourceAudioTracks > 0 && m_Playing && !m_ApiOnlyWarned)
+            FlushDeferredProviders();
+            bool apiOnly = m_AudioOutputMode == VideoAudioOutputMode.APIOnly && Compat.VideoAudioApiOnlyMeasured;
+            if (m_AudioOutputMode == VideoAudioOutputMode.APIOnly && !Compat.VideoAudioApiOnlyMeasured
+                && m_SourceAudioTracks > 0 && m_Playing && !m_ApiOnlyWarned)
             {
                 m_ApiOnlyWarned = true;
                 Stubs.Ignored("UnityEngine.Video.VideoPlayer API Only audio output", "no AudioSampleProvider receives the video's sound");
             }
             bool output = m_Prepared && m_File != null
-                && (m_AudioOutputMode == VideoAudioOutputMode.AudioSource || m_AudioOutputMode == VideoAudioOutputMode.Direct);
+                && (m_AudioOutputMode == VideoAudioOutputMode.AudioSource || m_AudioOutputMode == VideoAudioOutputMode.Direct || apiOnly);
             int count = output ? Math.Min((int)controlledAudioTrackCount, m_SourceAudioTracks) : 0;
             bool playing = m_Playing && !m_Paused && !m_StartPending;
             float speed = EffectiveAudioSpeed;
@@ -128,11 +183,16 @@ namespace UnityEngine.Video
             for (ushort i = 0; i < count; i++)
             {
                 var settings = Track(i);
-                var source = AudioTarget(i);
+                var source = apiOnly ? null : AudioTarget(i);
                 AudioTrack track = null;
                 foreach (var t in m_AudioPlayback)
                     if (t.Index == i) { track = t; break; }
-                if (!settings.Enabled || source == null)
+                if (track != null && track.ApiOnly != apiOnly)
+                {
+                    CloseAudio(track);
+                    track = null;
+                }
+                if (!settings.Enabled || (!apiOnly && source == null))
                 {
                     if (track != null) CloseAudio(track);
                     continue;
@@ -142,9 +202,33 @@ namespace UnityEngine.Video
                 bool opened = false;
                 if (track == null)
                 {
-                    track = OpenAudio(i);
+                    track = apiOnly ? OpenApiOnlyAudio(i) : OpenAudio(i);
                     if (track == null) continue;
                     opened = true;
+                }
+                bool wasPlaying = track.Playing;
+                var (again, syncTo) = AudioControlTimes(opened, restart, sync, check, m_Time);
+                if (apiOnly)
+                {
+                    if (again.HasValue || playing != track.Playing || speed != track.Speed)
+                    {
+                        AudioCall("video-audio-control", new
+                        {
+                            id = track.Stream,
+                            playing,
+                            speed = (double)speed,
+                            restart = again,
+                            sync = (double?)null,
+                        });
+                        track.Playing = playing;
+                        track.Speed = speed;
+                    }
+                    if (restart.HasValue)
+                        AudioSampleProvider.ClearBufferedFramesInternal(track.ProviderId);
+                    AudioSampleProvider.SetOutputEnabledInternal(track.ProviderId, playing);
+                    if (!m_Paused && (playing || !m_Playing))
+                        PumpApiOnlyAudio(track);
+                    continue;
                 }
                 if (track.Source != source)
                 {
@@ -163,7 +247,6 @@ namespace UnityEngine.Video
                 // The decoder is told first (a seek or loop starts it over, so the voice reads no
                 // earlier sound), then a seek or loop starts the voice again too: what the mixer read
                 // ahead is dropped and the streamed clip's frames count from 0 again.
-                var (again, syncTo) = AudioControlTimes(opened, restart, sync, check, m_Time);
                 if (again.HasValue || syncTo.HasValue || playing != track.Playing || speed != track.Speed)
                 {
                     AudioCall("video-audio-control", new
@@ -187,6 +270,59 @@ namespace UnityEngine.Video
             }
             for (int k = m_AudioPlayback.Count - 1; k >= 0; k--)
                 if (m_AudioPlayback[k].Index >= count) CloseAudio(m_AudioPlayback[k]);
+        }
+
+        static void PumpApiOnlyAudio(AudioTrack track)
+        {
+            int channels = track.Channels;
+            if (channels <= 0 || track.PullBuffer == null) return;
+            int remainingBudget = (int)track.SampleRate;
+            while (remainingBudget > 0)
+            {
+                uint free = AudioSampleProvider.FreeSampleFrameCountInternal(track.ProviderId);
+                if (free == 0) break;
+                int wantFrames = Math.Min(ApiPullChunkFrames, Math.Min((int)free, remainingBudget));
+                if (wantFrames <= 0) break;
+                int gotFrames = Native.VideoAudioPull(track.Stream, track.PullBuffer.AsSpan(0, wantFrames * channels));
+                if (gotFrames <= 0) break;
+                AudioSampleProvider.QueueSampleFramesInternal(track.ProviderId, track.PullBuffer.AsSpan(0, gotFrames * channels), (uint)gotFrames);
+                remainingBudget -= gotFrames;
+                if (gotFrames < wantFrames) break;
+            }
+        }
+
+        AudioTrack OpenApiOnlyAudio(ushort index)
+        {
+            var info = m_SourceAudioTrackInfo != null && index < m_SourceAudioTrackInfo.Length ? m_SourceAudioTrackInfo[index] : default;
+            ushort channels = (ushort)Math.Max(1, (int)info.Channels);
+            uint rate = info.SampleRate > 0 ? info.SampleRate : 48000u;
+            uint providerId = AudioSampleProvider.CreateProviderInternal(channels, rate);
+            AudioSampleProvider.SetOutputEnabledInternal(providerId, false);
+            try
+            {
+                using var reply = JsonDocument.Parse(VideoClip.Call("video-audio-open", JsonSerializer.Serialize(new
+                {
+                    clip = 0UL, path = m_File, track = (int)index, channels = (int)channels, rate = (int)rate,
+                })));
+                var track = new AudioTrack
+                {
+                    Index = index,
+                    Stream = reply.RootElement.GetProperty("id").GetUInt64(),
+                    ApiOnly = true,
+                    ProviderId = providerId,
+                    Channels = channels,
+                    SampleRate = rate,
+                    PullBuffer = new float[ApiPullChunkFrames * channels],
+                };
+                m_AudioPlayback.Add(track);
+                return track;
+            }
+            catch (Exception e)
+            {
+                AudioSampleProvider.InternalRemove(providerId);
+                Debug.LogWarning($"Unbound: the sound of video '{m_Name}' could not be played: {e.Message}");
+                return null;
+            }
         }
 
         AudioTrack OpenAudio(ushort index)
@@ -223,8 +359,24 @@ namespace UnityEngine.Video
             track.VoicePlaying = false;
         }
 
+        void FlushDeferredProviders()
+        {
+            if (m_DeferredRemoveProviders.Count == 0) return;
+            for (int i = 0; i < m_DeferredRemoveProviders.Count; i++)
+                AudioSampleProvider.InternalRemove(m_DeferredRemoveProviders[i]);
+            m_DeferredRemoveProviders.Clear();
+        }
+
         void CloseAudio(AudioTrack track)
         {
+            if (track.ApiOnly)
+            {
+                AudioSampleProvider.SetOutputEnabledInternal(track.ProviderId, false);
+                m_DeferredRemoveProviders.Add(track.ProviderId);
+                AudioCall("video-audio-close", new { id = track.Stream });
+                m_AudioPlayback.Remove(track);
+                return;
+            }
             StopVoice(track);
             AudioBackend.Current.ReleaseSource(track.Voice);
             AudioFilters.Forget(track.Voice);

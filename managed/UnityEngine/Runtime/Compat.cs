@@ -1935,6 +1935,12 @@ namespace Unbound.Runtime
         internal const string WebCamTextureDefaultsFamily = "6000.0";
         internal static bool WebCamTextureDefaultsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.Video.VideoAudioOutputMode.APIOnly"/> and
+        /// <see cref="UnityEngine.Experimental.Video.VideoPlayerExtensions.GetAudioSampleProvider"/>
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/videoaudioapi</c>). Other release
+        /// families keep reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
+        internal static bool VideoAudioApiOnlyMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

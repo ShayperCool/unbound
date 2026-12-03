@@ -28,12 +28,6 @@ namespace UnityEngine.Experimental.Video
         [global::Unbound.Stub] public void Seek(double startTime, double startDelay) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Video.VideoClipPlayable.Seek"); }
         [global::Unbound.Stub] public void Seek(double startTime, double startDelay, double duration) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Video.VideoClipPlayable.Seek"); }
     }
-    [global::Unbound.Stub]
-    public unsafe static partial class VideoPlayerExtensions
-    {
-        [global::Unbound.Stub] public static global::UnityEngine.Experimental.Audio.AudioSampleProvider GetAudioSampleProvider(this global::UnityEngine.Video.VideoPlayer vp, ushort trackIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Video.VideoPlayerExtensions.GetAudioSampleProvider"); return default; }
-        [global::Unbound.Stub] internal static uint InternalGetAudioSampleProviderId(this global::UnityEngine.Video.VideoPlayer vp, ushort trackIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Experimental.Video.VideoPlayerExtensions.InternalGetAudioSampleProviderId"); return default; }
-    }
 }
 namespace UnityEngineInternal.Video
 {

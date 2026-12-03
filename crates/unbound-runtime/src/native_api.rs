@@ -121,7 +121,8 @@ use std::ffi::c_void;
 /// `RenderTexture.SetShadowSamplingMode`).
 /// 103: `unwrap_per_triangle_uv` (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
 /// 104: the `DefaultRenderingLayer` render command (pipeline-level default `unity_RenderingLayer`).
-pub const NATIVE_API_VERSION: u32 = 104;
+/// 105: `video_audio_pull` (allocation-free pull of decoded video audio frames for `APIOnly`).
+pub const NATIVE_API_VERSION: u32 = 105;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -450,6 +451,10 @@ pub struct NativeApi {
         *mut f32,
         *mut NativeBuffer,
     ) -> i32,
+    // Version 105: VideoPlayer APIOnly audio sample pulling.
+    /// (stream id, out interleaved float samples, sample capacity): writes whole decoded frames
+    /// without zero-padding and returns the number of frames written (0 when paused/empty).
+    pub video_audio_pull: extern "C" fn(u64, *mut f32, i32) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -527,6 +532,7 @@ pub fn api() -> NativeApi {
         audio_get_ambisonic_float,
         gamepads_rumble,
         unwrap_per_triangle_uv,
+        video_audio_pull,
     }
 }
 
@@ -933,6 +939,17 @@ extern "C" fn video_frame(
             -1
         }
     }
+}
+
+extern "C" fn video_audio_pull(id: u64, out: *mut f32, capacity: i32) -> i32 {
+    if out.is_null() || capacity <= 0 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        let slice = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
+        crate::video::audio_pull(id, slice) as i32
+    })
+    .unwrap_or(0)
 }
 
 extern "C" fn font_glyph_index(font: u64, codepoint: u32) -> u32 {

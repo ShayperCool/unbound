@@ -302,8 +302,9 @@ In dependency order; each item ends with an Editor-reference probe.
       orthographic cameras, cullingMask, and transparent sorting). Network URL sources prepare
       asynchronously with the Editor's errors
       (`tests/projects/videourl`, Q841). VP8 alpha decodes with the pictures
-      (`tests/projects/videoalpha`, Q841). Audio output (AudioSource and
-      Direct) plays through ffmpeg and the mixer (`tests/projects/videoaudio`, Q841); API Only output is left.
+      (`tests/projects/videoalpha`, Q841). Audio output (AudioSource, Direct, and APIOnly via
+      `VideoPlayerExtensions.GetAudioSampleProvider` and `AudioSampleProvider`) plays through ffmpeg
+      and the mixer or ring buffer (`tests/projects/videoaudio`, `tests/projects/videoaudioapi`, Q841).
 - [x] XR without a device: XRSettings, XRDevice, XRStats, input devices and tracking, usages and
       subsystems answer as the Editor with no XR provider (`tests/projects/xr`: all records match).
 - [x] Wind zones: WindZone as the Editor has it and its wind on particles (External Forces):
