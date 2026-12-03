@@ -35,8 +35,9 @@ namespace UnityEngine.Tests
             UnityInstallInfo.DataPath = OperatingSystem.IsMacOS() ? "/fake/Unity.app/Contents" : "/fake/Editor/Data";
             try
             {
+                Assert.DoesNotContain("..", EditorApplication.applicationPath);
                 string fw = MonoInstallationFinder.GetFrameWorksFolder();
-                Assert.False(string.IsNullOrEmpty(fw));
+                Assert.Equal(UnityInstallInfo.DataPath, fw);
                 Assert.Equal("Mono", MonoInstallationFinder.MonoInstallation);
                 Assert.Equal("MonoBleedingEdge", MonoInstallationFinder.MonoBleedingEdgeInstallation);
                 Assert.Equal("NetStandard", NetStandardFinder.NetStandardInstallation);
@@ -95,6 +96,25 @@ namespace UnityEngine.Tests
             {
                 Assert.Equal("\"\"", CommandLineFormatter.EscapeCharsWindows("a\u0001b"));
                 Assert.Contains("Warning: Cannot escape control characters in string", logs.Logged);
+            }
+
+            // GenerateResponseFile creates Temp/ automatically on a clean project directory and skips nulls
+            string tmpDir = Path.Combine(Path.GetTempPath(), "unbound-rsp-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string prevCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                Directory.SetCurrentDirectory(tmpDir);
+                Assert.False(Directory.Exists(Path.Combine(tmpDir, "Temp")));
+                string rspPath = CommandLineFormatter.GenerateResponseFile(new[] { "-define:FOO", null, "-unsafe" });
+                Assert.StartsWith("Temp/UnityTempFile-", rspPath.Replace('\\', '/'));
+                Assert.True(File.Exists(rspPath));
+                Assert.Equal(new[] { "-define:FOO", "-unsafe" }, File.ReadAllLines(rspPath));
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(prevCwd);
+                if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
             }
 
             bool setupCalled = false;
@@ -177,6 +197,10 @@ namespace UnityEngine.Tests
             Assert.False(CustomScriptAssembly.IsDeprecatedPlatformName("Editor"));
             Assert.Equal(BuildTarget.NoTarget, CustomScriptAssembly.GetPlatformFromName("Editor").BuildTarget);
             Assert.Equal(BuildTarget.Android, CustomScriptAssembly.GetPlatformFromBuildTarget(BuildTarget.Android).BuildTarget);
+            Assert.Equal("CloudRendering", CustomScriptAssembly.GetPlatformFromBuildTarget(BuildTarget.LinuxHeadlessSimulation).Name);
+            Assert.Equal("PlayStation\u00AE5", CustomScriptAssembly.GetPlatformFromBuildTarget(BuildTarget.PS5).DisplayName);
+            Assert.Equal("Nintendo Switch 2", CustomScriptAssembly.GetPlatformFromBuildTarget(BuildTarget.Switch2).DisplayName);
+            Assert.Equal(22, CustomScriptAssembly.Platforms.Count(p => !p.HasSubTarget));
             Assert.Throws<ArgumentException>(() => CustomScriptAssembly.GetPlatformFromName("NotARealPlatform"));
 
             // ExcludePlatforms Editor makes IsCompatibleWithEditor false
@@ -207,6 +231,7 @@ namespace UnityEngine.Tests
             Assert.True(AssetPath.ComparePaths("Assets\\Foo/Bar.cs", "assets/foo\\bar.cs"));
             Assert.Equal("My.Asm", AssetPath.GetAssemblyNameWithoutExtension("Library/ScriptAssemblies/My.Asm.dll"));
             Assert.Equal("My.Asm", AssetPath.GetAssemblyNameWithoutExtension("My.Asm"));
+            Assert.Throws<NullReferenceException>(() => AssetPath.GetAssemblyNameWithoutExtension(null));
         }
 
         [Fact]
@@ -234,15 +259,39 @@ namespace UnityEngine.Tests
                 EditorCompilationInterface.SetCompileScriptsOutputDirectory(origOut);
             }
 
-            var edOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Editor);
-            Assert.True((edOpts & EditorScriptCompilationOptions.BuildingForEditor) != 0);
-            Assert.True((edOpts & EditorScriptCompilationOptions.BuildingIncludingTestAssemblies) != 0);
-            var plOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Player);
-            Assert.False((plOpts & EditorScriptCompilationOptions.BuildingForEditor) != 0);
-            Assert.True((plOpts & EditorScriptCompilationOptions.BuildingIncludingTestAssemblies) != 0);
-            var noTestOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.PlayerWithoutTestAssemblies);
-            Assert.False((noTestOpts & EditorScriptCompilationOptions.BuildingIncludingTestAssemblies) != 0);
-            Assert.Throws<ArgumentOutOfRangeException>(() => EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions((AssembliesType)99));
+            bool origDet = PlayerSettings.UseDeterministicCompilation;
+            bool origDev = EditorUserBuildSettings.development;
+            try
+            {
+                Assert.True(origDet);
+                Assert.Equal(EditorScriptCompilationOptions.BuildingUseDeterministicCompilation, EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions());
+                var edOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Editor);
+                Assert.Equal(
+                    EditorScriptCompilationOptions.BuildingForEditor | EditorScriptCompilationOptions.BuildingIncludingTestAssemblies | EditorScriptCompilationOptions.BuildingUseDeterministicCompilation,
+                    edOpts);
+                var plOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Player);
+                Assert.Equal(
+                    EditorScriptCompilationOptions.BuildingIncludingTestAssemblies | EditorScriptCompilationOptions.BuildingUseDeterministicCompilation,
+                    plOpts);
+                var noTestOpts = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.PlayerWithoutTestAssemblies);
+                Assert.Equal(EditorScriptCompilationOptions.BuildingUseDeterministicCompilation, noTestOpts);
+
+                PlayerSettings.UseDeterministicCompilation = false;
+                Assert.Equal(EditorScriptCompilationOptions.BuildingEmpty, EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions());
+                Assert.Equal(
+                    EditorScriptCompilationOptions.BuildingForEditor | EditorScriptCompilationOptions.BuildingIncludingTestAssemblies,
+                    EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Editor));
+
+                PlayerSettings.UseDeterministicCompilation = true;
+                EditorUserBuildSettings.development = true;
+                Assert.True((EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Player) & EditorScriptCompilationOptions.BuildingDevelopmentBuild) != 0);
+                Assert.Throws<ArgumentOutOfRangeException>(() => EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions((AssembliesType)99));
+            }
+            finally
+            {
+                PlayerSettings.UseDeterministicCompilation = origDet;
+                EditorUserBuildSettings.development = origDev;
+            }
 
             // Predefined assembly path matching without project files
             var ec = EditorCompilationInterface.Instance;
@@ -253,13 +302,47 @@ namespace UnityEngine.Tests
             Assert.Null(ec.FindCustomScriptAssemblyFromScriptPath("Packages/com.unknown/Foo.cs"));
             Assert.False(ec.TryFindCustomScriptAssemblyFromScriptPath("Assets/Scripts/Foo.cs", out var predefOut));
             Assert.Null(predefOut);
-            Assert.False(ec.TryFindCustomScriptAssemblyFromAssemblyName(null, out _));
-            Assert.Throws<InvalidOperationException>(() => ec.FindCustomScriptAssemblyFromAssemblyName("NoSuchAssembly"));
+            Assert.Throws<NullReferenceException>(() => ec.TryFindCustomScriptAssemblyFromAssemblyName(null, out _));
+            Assert.Throws<NullReferenceException>(() => ec.FindCustomScriptAssemblyFromScriptPath(null));
+            var exName = Assert.Throws<InvalidOperationException>(() => ec.FindCustomScriptAssemblyFromAssemblyName("NoSuchAssembly"));
+            Assert.Contains("Cannot find CustomScriptAssembly with name 'NoSuchAssembly'. Assembly names:", exName.Message);
             Assert.Throws<InvalidOperationException>(() => ec.FindCustomScriptAssemblyFromAssemblyReference("GUID:00000000000000000000000000000000"));
 
-            // CompilationPipeline.GetScriptAssemblies null check & ToAssemblies round-trip
+            // CompilationPipeline.GetScriptAssemblies null check, FullPath trailing slash & ToAssemblies round-trip
             Assert.Throws<NullReferenceException>(() =>
                 CompilationPipeline.GetScriptAssemblies(null, EditorScriptCompilationOptions.BuildingForEditor, null));
+            Assert.Equal("Temp/Out/A.dll", new ScriptAssembly { OutputDirectory = "Temp/Out/", Filename = "A.dll" }.FullPath);
+
+            // ScriptAssembly.GetResponseFiles fallback order (folder csc.rsp > Assets/csc.rsp > Assets/mcs.rsp)
+            string rspProj = Path.Combine(Path.GetTempPath(), "unbound-sa-rsp-" + Guid.NewGuid().ToString("N"));
+            string prevProj = UnityEngine.ProjectInfo.ProjectPath;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(rspProj, "Assets", "Rt"));
+                UnityEngine.ProjectInfo.ProjectPath = rspProj;
+                var probeSa = new ScriptAssembly { OriginPath = "Assets/Rt/" };
+                Assert.Empty(probeSa.GetResponseFiles());
+
+                string mcs = Path.Combine(rspProj, "Assets", "mcs.rsp");
+                string rootCsc = Path.Combine(rspProj, "Assets", "csc.rsp");
+                string ownCsc = Path.Combine(rspProj, "Assets", "Rt", "csc.rsp");
+                File.WriteAllText(mcs, "-define:A\n");
+                Assert.Equal(new[] { mcs.Replace('\\', '/') }, probeSa.GetResponseFiles());
+                File.WriteAllText(rootCsc, "-define:B\n");
+                Assert.Equal(new[] { rootCsc.Replace('\\', '/') }, probeSa.GetResponseFiles());
+                File.WriteAllText(ownCsc, "-define:C\n");
+                Assert.Equal(new[] { ownCsc.Replace('\\', '/') }, probeSa.GetResponseFiles());
+            }
+            finally
+            {
+                UnityEngine.ProjectInfo.ProjectPath = prevProj;
+                if (Directory.Exists(rspProj)) Directory.Delete(rspProj, true);
+            }
+
+            // Public GetAssemblies agrees with internal GetAssemblies on output dir & development build
+            Assert.Equal(
+                CompilationPipeline.GetAssemblies(AssembliesType.Editor).Select(a => a.outputPath).ToArray(),
+                CompilationPipeline.GetAssemblies(ec, AssembliesType.Editor).Select(a => a.outputPath).ToArray());
 
             var rtSa = new ScriptAssembly
             {
@@ -335,6 +418,7 @@ namespace UnityEngine.Tests
                 "UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies",
                 "UnityEditor.Compilation.CompilationPipeline.ToAssemblies",
                 "UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions",
+                "UnityEditor.PlayerSettings.UseDeterministicCompilation",
                 "UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.SetCompileScriptsOutputDirectory",
                 "UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetCompileScriptsOutputDirectory",
                 "UnityEditor.Scripting.ScriptCompilation.EditorCompilation.SetCompileScriptsOutputDirectory",
@@ -421,6 +505,8 @@ namespace UnityEngine.Tests
             _ = CompilationPipeline.ToAssemblies(Array.Empty<ScriptAssembly>());
 
             _ = EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(AssembliesType.Editor);
+            _ = PlayerSettings.UseDeterministicCompilation;
+            Assert.Equal(EditorScriptCompilationOptions.BuildingIncludingTestAssemblies, EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions());
             EditorCompilationInterface.SetCompileScriptsOutputDirectory("x");
             _ = EditorCompilationInterface.GetCompileScriptsOutputDirectory();
 

@@ -294,6 +294,9 @@ namespace UnityEditor.Scripting.Compilers
                 return default;
             }
             string tempFile = FileUtil.GetUniqueTempPathInProject();
+            string dir = Path.GetDirectoryName(tempFile);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
             File.WriteAllLines(tempFile, arguments.Where(a => a != null).ToArray());
             return tempFile;
         }

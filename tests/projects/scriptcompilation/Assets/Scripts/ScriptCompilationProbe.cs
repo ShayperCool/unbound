@@ -161,6 +161,20 @@ public class ScriptCompilationProbe : MonoBehaviour
             Row("clf.win.ctrl", escWin.Invoke(null, new object[] { "a\x01b" }));
             Row("clf.win.ctrl01", escWin.Invoke(null, new object[] { "a\u0001b" }));
             Row("clf.prep", Norm((string)prepFile.Invoke(null, new object[] { "Assets/Scripts/ScriptCompilationProbe.cs" })));
+            var genRsp = clf.GetMethod("GenerateResponseFile", AnyStatic);
+            string rspPath = null;
+            try
+            {
+                rspPath = (string)genRsp.Invoke(null, new object[] { new[] { "-define:FOO", null, "-unsafe" } });
+                Row("clf.rsp.prefix", rspPath != null && Norm(rspPath).StartsWith("Temp/UnityTempFile-", StringComparison.Ordinal));
+                Row("clf.rsp.exists", rspPath != null && File.Exists(rspPath));
+                Row("clf.rsp.lines", rspPath != null && File.Exists(rspPath) ? string.Join("|", File.ReadAllLines(rspPath)) : "<missing>");
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(rspPath) && File.Exists(rspPath))
+                    File.Delete(rspPath);
+            }
         }
 
         // 5. ManagedProgram
@@ -212,13 +226,39 @@ public class ScriptCompilationProbe : MonoBehaviour
                 setOut.Invoke(null, new object[] { origOut });
             }
 
+            var psDetProp = typeof(PlayerSettings).GetProperty("UseDeterministicCompilation", AnyStatic);
+            bool origDet = (bool)psDetProp.GetValue(null);
+            Row("ps.det.default", origDet);
+
+            var getOpts0 = eci.GetMethod("GetAdditionalEditorScriptCompilationOptions", AnyStatic, null, Type.EmptyTypes, null);
+            Row("eci.opts0", Convert.ToInt32(getOpts0.Invoke(null, null), CultureInfo.InvariantCulture));
+
             var getOpts = eci.GetMethod("GetAdditionalEditorScriptCompilationOptions", AnyStatic, null, new[] { typeof(AssembliesType) }, null);
             foreach (var at in new[] { AssembliesType.Editor, AssembliesType.Player, AssembliesType.PlayerWithoutTestAssemblies })
             {
                 int val = Convert.ToInt32(getOpts.Invoke(null, new object[] { at }), CultureInfo.InvariantCulture);
-                bool forEd = (val & 2) != 0;
-                bool inclTests = (val & 0x20) != 0;
-                Row("eci.opts." + at, forEd + "|" + inclTests);
+                Row("eci.opts." + at, val);
+            }
+
+            try
+            {
+                psDetProp.SetValue(null, false);
+                Row("eci.opts.Editor.noDet", Convert.ToInt32(getOpts.Invoke(null, new object[] { AssembliesType.Editor }), CultureInfo.InvariantCulture));
+            }
+            finally
+            {
+                psDetProp.SetValue(null, origDet);
+            }
+
+            bool origDev = EditorUserBuildSettings.development;
+            try
+            {
+                EditorUserBuildSettings.development = true;
+                Row("eci.opts.Player.dev", Convert.ToInt32(getOpts.Invoke(null, new object[] { AssembliesType.Player }), CultureInfo.InvariantCulture));
+            }
+            finally
+            {
+                EditorUserBuildSettings.development = origDev;
             }
         }
 
@@ -271,6 +311,16 @@ public class ScriptCompilationProbe : MonoBehaviour
                     return GetProp(pl, "Name") + "|" + GetProp(pl, "DisplayName") + "|" + GetProp(pl, "HasSubTarget") + "|" + GetProp(pl, "SubTarget");
                 }));
             }
+            var platforms = ((IEnumerable)csaType.GetProperty("Platforms", AnyStatic).GetValue(null)).Cast<object>().ToList();
+            var basePlatforms = platforms.Where(pl => !(bool)GetProp(pl, "HasSubTarget")).ToList();
+            Row("csa.platforms.baseCount", basePlatforms.Count);
+            Row("csa.platforms.base", string.Join(";", basePlatforms.Select(pl =>
+                GetProp(pl, "Name") + "|" + GetProp(pl, "DisplayName") + "|" + GetProp(pl, "BuildTarget") + "|" + GetProp(pl, "HasSubTarget") + "|" + GetProp(pl, "SubTarget"))));
+            string hostServerName = Application.platform == RuntimePlatform.OSXEditor ? "macOSStandaloneServer"
+                : Application.platform == RuntimePlatform.LinuxEditor ? "LinuxStandalone64Server"
+                : "WindowsStandalone64Server";
+            var hostServer = platforms.FirstOrDefault(pl => (string)GetProp(pl, "Name") == hostServerName);
+            Row("csa.platforms.hostServer", hostServer == null ? "<missing>" : (GetProp(hostServer, "HasSubTarget") + "|" + GetProp(hostServer, "SubTarget")));
 
             // DefineConstraintsHelper
             var dch = edAsm.GetType("UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper");
@@ -304,15 +354,18 @@ public class ScriptCompilationProbe : MonoBehaviour
             Row("ap.cmp", ap.GetMethod("ComparePaths", AnyStatic).Invoke(null, new object[] { "Assets\\Foo/Bar.cs", "assets/foo\\bar.cs" })
                 + "|" + ap.GetMethod("GetAssemblyNameWithoutExtension", AnyStatic).Invoke(null, new object[] { "Library/ScriptAssemblies/My.Asm.dll" })
                 + "|" + ap.GetMethod("GetAssemblyNameWithoutExtension", AnyStatic).Invoke(null, new object[] { "My.Asm" }));
+            Row("ap.null.getName", TryStr(() => (string)ap.GetMethod("GetAssemblyNameWithoutExtension", AnyStatic).Invoke(null, new object[] { null }) ?? "<null>").Split(':')[1]);
         }
 
-        // 8. EditorCompilation.FindCustomScriptAssemblyFromScriptPath & TryFind*
+        // 8. EditorCompilation.FindCustomScriptAssemblyFromScriptPath & TryFind* & Find*
         {
             var ecType = ecInst.GetType();
             var findFromPath = ecType.GetMethod("FindCustomScriptAssemblyFromScriptPath", AnyInst);
             var tryFromPath = ecType.GetMethod("TryFindCustomScriptAssemblyFromScriptPath", AnyInst);
             var tryFromName = ecType.GetMethod("TryFindCustomScriptAssemblyFromAssemblyName", AnyInst);
+            var findFromName = ecType.GetMethod("FindCustomScriptAssemblyFromAssemblyName", AnyInst);
             var tryFromRef = ecType.GetMethod("TryFindCustomScriptAssemblyFromAssemblyReference", AnyInst);
+            var findFromRef = ecType.GetMethod("FindCustomScriptAssemblyFromAssemblyReference", AnyInst);
 
             string DescribeCsa(object csa)
             {
@@ -332,9 +385,25 @@ public class ScriptCompilationProbe : MonoBehaviour
                     + "|" + (!string.IsNullOrEmpty((string)GetProp(csa, "GUID")));
             }
 
-            Row("ec.find.editor", DescribeCsa(findFromPath.Invoke(ecInst, new object[] { "Assets/EditorAsm/EditorAsmMarker.cs" })));
-            Row("ec.find.runtime", DescribeCsa(findFromPath.Invoke(ecInst, new object[] { "Assets/RuntimeAsm/RuntimeAsmMarker.cs" })));
+            string DescribeAddPrefixes(object csa)
+            {
+                if (csa == null) return "<nullCsa>";
+                var arr = (string[])GetProp(csa, "AdditionalPrefixes");
+                if (arr == null) return "<null>";
+                return arr.Length + ":" + string.Join(",", arr.Select(Norm).OrderBy(x => x, StringComparer.Ordinal));
+            }
+
+            var edCsa = findFromPath.Invoke(ecInst, new object[] { "Assets/EditorAsm/EditorAsmMarker.cs" });
+            var rtCsa = findFromPath.Invoke(ecInst, new object[] { "Assets/RuntimeAsm/RuntimeAsmMarker.cs" });
+            Row("ec.find.editor", DescribeCsa(edCsa));
+            Row("ec.find.runtime", DescribeCsa(rtCsa));
             Row("ec.find.consumer", DescribeCsa(findFromPath.Invoke(ecInst, new object[] { "Assets/ConsumerAsm/ConsumerAsmMarker.cs" })));
+            Row("ec.addPrefixes.editor", DescribeAddPrefixes(edCsa));
+            Row("ec.addPrefixes.runtime", DescribeAddPrefixes(rtCsa));
+            var refByNameCsa = findFromPath.Invoke(ecInst, new object[] { "Assets/RefByNameAsm/RefByNameMarker.cs" });
+            var refByGuidCsa = findFromPath.Invoke(ecInst, new object[] { "Assets/RefByGuidAsm/RefByGuidMarker.cs" });
+            Row("ec.find.refByName", refByNameCsa == null ? "<null>" : GetProp(refByNameCsa, "Name") + "|" + DescribeAddPrefixes(refByNameCsa));
+            Row("ec.find.refByGuid", refByGuidCsa == null ? "<null>" : GetProp(refByGuidCsa, "Name") + "|" + DescribeAddPrefixes(refByGuidCsa));
             var predef = findFromPath.Invoke(ecInst, new object[] { "Assets/Scripts/ScriptCompilationProbe.cs" });
             Row("ec.find.predef", predef == null ? "<null>" : (GetProp(predef, "Name") + "|" + GetProp(predef, "IsPredefined") + "|" + GetProp(predef, "AssemblyFlags")));
             string absRuntime = Path.Combine(projectRoot, "Assets/RuntimeAsm/RuntimeAsmMarker.cs");
@@ -354,6 +423,8 @@ public class ScriptCompilationProbe : MonoBehaviour
             foreach (var pair in new[] {
                 ("editor", "Assets/EditorAsm/EditorAsmMarker.cs"),
                 ("runtime", "Assets/RuntimeAsm/RuntimeAsmMarker.cs"),
+                ("refByName", "Assets/RefByNameAsm/RefByNameMarker.cs"),
+                ("refByGuid", "Assets/RefByGuidAsm/RefByGuidMarker.cs"),
                 ("predef", "Assets/Scripts/ScriptCompilationProbe.cs"),
                 ("missing", "Assets/NoSuchFolder/Missing.cs") })
             {
@@ -372,6 +443,13 @@ public class ScriptCompilationProbe : MonoBehaviour
                 bool ok = (bool)tryFromName.Invoke(ecInst, args);
                 Row("ec.tryName." + pair.Item1, ok + "|" + (args[1] == null ? "<null>" : GetProp(args[1], "Name")));
             }
+            Row("ec.findName.ok", GetProp(findFromName.Invoke(ecInst, new object[] { "ProbeRuntimeAsm" }), "Name"));
+            Row("ec.findName.miss", TryStr(() =>
+            {
+                findFromName.Invoke(ecInst, new object[] { "NoSuchAsm" });
+                return "ok";
+            }).Split(new[] { " Assembly names:" }, StringSplitOptions.None)[0]);
+
             foreach (var pair in new[] {
                 ("name", "ProbeRuntimeAsm"),
                 ("guid", "GUID:" + rtGuid),
@@ -381,22 +459,30 @@ public class ScriptCompilationProbe : MonoBehaviour
                 bool ok = (bool)tryFromRef.Invoke(ecInst, args);
                 Row("ec.tryRef." + pair.Item1, ok + "|" + (args[1] == null ? "<null>" : GetProp(args[1], "Name")));
             }
+            Row("ec.findRef.ok", GetProp(findFromRef.Invoke(ecInst, new object[] { "ProbeRuntimeAsm" }), "Name"));
+            Row("ec.findRef.guid", GetProp(findFromRef.Invoke(ecInst, new object[] { "GUID:" + rtGuid }), "Name"));
+            Row("ec.findRef.miss", TryStr(() => { findFromRef.Invoke(ecInst, new object[] { "GUID:00000000000000000000000000000000" }); return "ok"; }));
+
+            // Null-arg checks (exception type only: Mono vs CoreCLR NRE message differs by trailing period)
+            Row("ec.null.tryName", TryStr(() => { var args = new object[] { null, null }; return tryFromName.Invoke(ecInst, args).ToString(); }).Split(':')[1]);
+            Row("ec.null.findPath", TryStr(() => { var r = findFromPath.Invoke(ecInst, new object[] { null }); return r == null ? "<null>" : GetProp(r, "Name").ToString(); }).Split(':')[1]);
         }
 
-        // 9. CompilationPipeline.GetScriptAssemblies & ToAssemblies
+        // 9. CompilationPipeline.GetScriptAssemblies, GetAssemblies, ToAssemblies, ScriptAssembly.GetResponseFiles
         {
             var iEdComp = edAsm.GetType("UnityEditor.Scripting.ScriptCompilation.IEditorCompilation");
             var optsType = edAsm.GetType("UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions");
             var saType = edAsm.GetType("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly");
             var getSaByType = typeof(CompilationPipeline).GetMethod("GetScriptAssemblies", AnyStatic, null, new[] { iEdComp, typeof(AssembliesType), typeof(string[]) }, null);
             var getSaByOpts = typeof(CompilationPipeline).GetMethod("GetScriptAssemblies", AnyStatic, null, new[] { iEdComp, optsType, typeof(string[]) }, null);
+            var getAsmInternal = typeof(CompilationPipeline).GetMethod("GetAssemblies", AnyStatic, null, new[] { ecInst.GetType(), typeof(AssembliesType), typeof(string[]) }, null);
             var toAsm = typeof(CompilationPipeline).GetMethod("ToAssemblies", AnyStatic, null, new[] { saType.MakeArrayType() }, null);
 
             var edSas = (Array)getSaByType.Invoke(null, new object[] { ecInst, AssembliesType.Editor, null });
             var edMap = new Dictionary<string, object>(StringComparer.Ordinal);
             foreach (var sa in edSas) edMap[(string)GetProp(sa, "Filename")] = sa;
 
-            foreach (var fn in new[] { "ProbeEditorAsm.dll", "ProbeRuntimeAsm.dll", "ProbeConsumerAsm.dll" })
+            foreach (var fn in new[] { "ProbeEditorAsm.dll", "ProbeRuntimeAsm.dll", "ProbeConsumerAsm.dll", "Assembly-CSharp.dll" })
             {
                 bool found = edMap.TryGetValue(fn, out var sa);
                 Row("cp.sa.ed." + fn, found ? (
@@ -404,11 +490,17 @@ public class ScriptCompilationProbe : MonoBehaviour
                     + "|" + Norm((string)GetProp(sa, "OriginPath"))
                     + "|" + Norm((string)GetProp(sa, "AsmDefPath"))
                     + "|" + (GetProp(sa, "RootNamespace") ?? "<null>")
-                    + "|" + ((Convert.ToInt32(GetProp(sa, "Flags"), CultureInfo.InvariantCulture) & 1) != 0)
+                    + "|" + GetProp(sa, "Flags")
                     + "|" + ((ScriptCompilerOptions)GetProp(sa, "CompilerOptions")).AllowUnsafeCode
-                    + "|" + string.Join(",", ((Array)GetProp(sa, "ScriptAssemblyReferences")).Cast<object>().Select(r => (string)GetProp(r, "Filename")).OrderBy(x => x, StringComparer.Ordinal)))
+                    + "|" + string.Join(",", ((Array)GetProp(sa, "ScriptAssemblyReferences")).Cast<object>().Select(r => (string)GetProp(r, "Filename")).Where(x => x.StartsWith("Probe", StringComparison.Ordinal)).OrderBy(x => x, StringComparer.Ordinal)))
                     : "<missing>");
             }
+
+            // ScriptAssembly.FullPath with trailing slash
+            var saTrailing = Activator.CreateInstance(saType);
+            SetProp(saTrailing, "OutputDirectory", "Temp/Out/");
+            SetProp(saTrailing, "Filename", "A.dll");
+            Row("sa.fullPath.trailing", Norm((string)GetProp(saTrailing, "FullPath")));
 
             // Consumer GetAllReferences & AllRecursiveScripAssemblyReferencesIncludingSelf
             if (edMap.TryGetValue("ProbeConsumerAsm.dll", out var consSa))
@@ -420,6 +512,36 @@ public class ScriptCompilationProbe : MonoBehaviour
                 Row("cp.sa.cons.recursive", string.Join(",", rec));
             }
 
+            // extraScriptingDefines filtering (ProbeRuntimeAsm has defineConstraints: ["!PROBE_EXCLUDED"])
+            var saExcl = (Array)getSaByType.Invoke(null, new object[] { ecInst, AssembliesType.Editor, new[] { "PROBE_EXCLUDED", "PROBE_EXTRA_DEF" } });
+            var exclMap = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var sa in saExcl) exclMap[(string)GetProp(sa, "Filename")] = sa;
+            bool edHasExtra = exclMap.TryGetValue("ProbeEditorAsm.dll", out var edExclSa)
+                && ((string[])GetProp(edExclSa, "Defines")).Contains("PROBE_EXTRA_DEF");
+            Row("cp.sa.extra.excl", exclMap.ContainsKey("ProbeEditorAsm.dll")
+                + "|" + exclMap.ContainsKey("ProbeRuntimeAsm.dll")
+                + "|" + exclMap.ContainsKey("ProbeConsumerAsm.dll")
+                + "|" + edHasExtra);
+
+            // EditorCompilation.GetAllEditorScriptAssemblies (both 1-arg and 2-arg with defines)
+            var getAllEd = ecInst.GetType().GetMethod("GetAllEditorScriptAssemblies", AnyInst, null, new[] { optsType }, null);
+            var allEdSas = ((Array)getAllEd.Invoke(ecInst, new object[] { Enum.ToObject(optsType, 0) })).Cast<object>().ToDictionary(s => (string)GetProp(s, "Filename"), StringComparer.Ordinal);
+            if (allEdSas.TryGetValue("ProbeEditorAsm.dll", out var allEdProbe))
+            {
+                var defs = (string[])GetProp(allEdProbe, "Defines");
+                Row("ec.allEd.editor", Norm((string)GetProp(allEdProbe, "OutputDirectory"))
+                    + "|" + GetProp(allEdProbe, "Flags")
+                    + "|" + defs.Contains("UNITY_EDITOR_ONLY_COMPILATION"));
+            }
+            var getAllEd2 = ecInst.GetType().GetMethod("GetAllEditorScriptAssemblies", AnyInst, null, new[] { optsType, typeof(string[]) }, null);
+            var allEdExclSas = ((Array)getAllEd2.Invoke(ecInst, new object[] { Enum.ToObject(optsType, 0), new[] { "PROBE_EXCLUDED", "PROBE_EXTRA_DEF" } })).Cast<object>().ToDictionary(s => (string)GetProp(s, "Filename"), StringComparer.Ordinal);
+            bool allEdHasExtra = allEdExclSas.TryGetValue("ProbeEditorAsm.dll", out var allEdExtraProbe)
+                && ((string[])GetProp(allEdExtraProbe, "Defines")).Contains("PROBE_EXTRA_DEF");
+            Row("ec.allEd.extra", allEdExclSas.ContainsKey("ProbeEditorAsm.dll")
+                + "|" + allEdExclSas.ContainsKey("ProbeRuntimeAsm.dll")
+                + "|" + allEdExclSas.ContainsKey("ProbeConsumerAsm.dll")
+                + "|" + allEdHasExtra);
+
             // Options overload (BuildingForEditor vs BuildingEmpty)
             var optEd = Enum.ToObject(optsType, 2); // BuildingForEditor
             var optPl = Enum.ToObject(optsType, 0); // BuildingEmpty
@@ -430,6 +552,71 @@ public class ScriptCompilationProbe : MonoBehaviour
 
             var plSas = ((Array)getSaByType.Invoke(null, new object[] { ecInst, AssembliesType.Player, null })).Cast<object>().Select(s => (string)GetProp(s, "Filename")).ToHashSet(StringComparer.Ordinal);
             Row("cp.sa.player", plSas.Contains("ProbeEditorAsm.dll") + "|" + plSas.Contains("ProbeRuntimeAsm.dll") + "|" + plSas.Contains("ProbeConsumerAsm.dll"));
+
+            // Internal GetAssemblies vs public GetAssemblies agreement
+            var pubEd = CompilationPipeline.GetAssemblies(AssembliesType.Editor).ToDictionary(a => a.name, StringComparer.Ordinal);
+            var intEd = ((UnityEditor.Compilation.Assembly[])getAsmInternal.Invoke(null, new object[] { ecInst, AssembliesType.Editor, null })).ToDictionary(a => a.name, StringComparer.Ordinal);
+            Row("cp.getAsm.ed.eq",
+                (pubEd["ProbeRuntimeAsm"].outputPath == intEd["ProbeRuntimeAsm"].outputPath)
+                + "|" + (pubEd["ProbeRuntimeAsm"].flags == intEd["ProbeRuntimeAsm"].flags)
+                + "|" + (pubEd["ProbeRuntimeAsm"].compilerOptions.CodeOptimization == intEd["ProbeRuntimeAsm"].compilerOptions.CodeOptimization)
+                + "|" + (pubEd["ProbeEditorAsm"].compilerOptions.AllowUnsafeCode == intEd["ProbeEditorAsm"].compilerOptions.AllowUnsafeCode));
+
+            bool origDev2 = EditorUserBuildSettings.development;
+            try
+            {
+                EditorUserBuildSettings.development = true;
+                var pubPlDev = CompilationPipeline.GetAssemblies(AssembliesType.Player).First(a => a.name == "ProbeRuntimeAsm");
+                var intPlDev = ((UnityEditor.Compilation.Assembly[])getAsmInternal.Invoke(null, new object[] { ecInst, AssembliesType.Player, null })).First(a => a.name == "ProbeRuntimeAsm");
+                Row("cp.getAsm.player.dev", pubPlDev.compilerOptions.CodeOptimization + "|" + intPlDev.compilerOptions.CodeOptimization);
+            }
+            finally
+            {
+                EditorUserBuildSettings.development = origDev2;
+            }
+
+            var setOut2 = eci.GetMethod("SetCompileScriptsOutputDirectory", AnyStatic);
+            var getOut2 = eci.GetMethod("GetCompileScriptsOutputDirectory", AnyStatic);
+            string origOut2 = (string)getOut2.Invoke(null, null);
+            try
+            {
+                setOut2.Invoke(null, new object[] { "Temp/CustomAsmOut" });
+                var pubCustom = CompilationPipeline.GetAssemblies(AssembliesType.Editor).First(a => a.name == "ProbeRuntimeAsm");
+                var intCustom = ((UnityEditor.Compilation.Assembly[])getAsmInternal.Invoke(null, new object[] { ecInst, AssembliesType.Editor, null })).First(a => a.name == "ProbeRuntimeAsm");
+                Row("cp.getAsm.customOut", Norm(pubCustom.outputPath) + "|" + Norm(intCustom.outputPath));
+            }
+            finally
+            {
+                setOut2.Invoke(null, new object[] { origOut2 });
+            }
+
+            // ScriptAssembly.GetResponseFiles (folder csc.rsp, Assets/csc.rsp, Assets/mcs.rsp)
+            var getRspFiles = saType.GetMethod("GetResponseFiles", AnyInst);
+            var saRt = Activator.CreateInstance(saType);
+            SetProp(saRt, "OriginPath", "Assets/RuntimeAsm/");
+            var saEmpty = Activator.CreateInstance(saType);
+            SetProp(saEmpty, "OriginPath", "");
+            string rootCsc = Path.Combine(projectRoot, "Assets", "csc.rsp");
+            string rootMcs = Path.Combine(projectRoot, "Assets", "mcs.rsp");
+            string ownCsc = Path.Combine(projectRoot, "Assets", "RuntimeAsm", "csc.rsp");
+            string RelRsp(string[] arr) => string.Join(",", arr.Select(p => RelTo(p, projectRoot)));
+            try
+            {
+                Row("rsp.none", RelRsp((string[])getRspFiles.Invoke(saRt, null)));
+                File.WriteAllText(rootMcs, "-define:MCS_TEST\n");
+                Row("rsp.fallbackMcs", RelRsp((string[])getRspFiles.Invoke(saRt, null)));
+                File.WriteAllText(rootCsc, "-define:CSC_TEST\n");
+                Row("rsp.fallbackCsc", RelRsp((string[])getRspFiles.Invoke(saRt, null)));
+                Row("rsp.emptyOrigin", RelRsp((string[])getRspFiles.Invoke(saEmpty, null)));
+                File.WriteAllText(ownCsc, "-define:OWN_TEST\n");
+                Row("rsp.ownCsc", RelRsp((string[])getRspFiles.Invoke(saRt, null)));
+            }
+            finally
+            {
+                if (File.Exists(ownCsc)) File.Delete(ownCsc);
+                if (File.Exists(rootCsc)) File.Delete(rootCsc);
+                if (File.Exists(rootMcs)) File.Delete(rootMcs);
+            }
 
             // ToAssemblies round-trip
             var converted = (UnityEditor.Compilation.Assembly[])toAsm.Invoke(null, new object[] { edSas });

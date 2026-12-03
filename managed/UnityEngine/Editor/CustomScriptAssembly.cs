@@ -135,7 +135,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetFileName");
                 return default;
             }
-            return Path.GetFileName(path?.NormalizePath());
+            return Path.GetFileName(path.NormalizePath());
         }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
@@ -146,7 +146,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetExtension");
                 return default;
             }
-            return Path.GetExtension(path?.NormalizePath());
+            return Path.GetExtension(path.NormalizePath());
         }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
@@ -157,7 +157,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetDirectoryName");
                 return default;
             }
-            return ReplaceSeparators(Path.GetDirectoryName(path?.NormalizePath()));
+            return ReplaceSeparators(Path.GetDirectoryName(path.NormalizePath()));
         }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
@@ -196,8 +196,8 @@ namespace UnityEditor.Scripting.ScriptCompilation
                 return default;
             }
             if (GetExtension(assemblyName) == ".dll")
-                return Path.GetFileNameWithoutExtension(assemblyName?.NormalizePath());
-            return Path.GetFileName(assemblyName?.NormalizePath());
+                return Path.GetFileNameWithoutExtension(assemblyName.NormalizePath());
+            return Path.GetFileName(assemblyName.NormalizePath());
         }
     }
 
@@ -682,32 +682,38 @@ namespace UnityEditor.Scripting.ScriptCompilation
         static List<CustomScriptAssemblyPlatform> EnsurePlatforms()
         {
             if (s_Platforms != null) return s_Platforms;
-            s_Platforms = new List<CustomScriptAssemblyPlatform>
+            var list = new List<CustomScriptAssemblyPlatform>
             {
                 new CustomScriptAssemblyPlatform("Editor", "Editor", BuildTarget.NoTarget),
-                new CustomScriptAssemblyPlatform("WindowsStandalone32", "Windows 32-bit", BuildTarget.StandaloneWindows),
                 new CustomScriptAssemblyPlatform("WindowsStandalone64", "Windows 64-bit", BuildTarget.StandaloneWindows64),
+                new CustomScriptAssemblyPlatform("WindowsStandalone32", "Windows 32-bit", BuildTarget.StandaloneWindows),
                 new CustomScriptAssemblyPlatform("macOSStandalone", "macOS", BuildTarget.StandaloneOSX),
                 new CustomScriptAssemblyPlatform("LinuxStandalone64", "Linux", BuildTarget.StandaloneLinux64),
                 new CustomScriptAssemblyPlatform("Android", "Android\u2122", BuildTarget.Android),
                 new CustomScriptAssemblyPlatform("iOS", "iOS", BuildTarget.iOS),
+                new CustomScriptAssemblyPlatform("PS4", "PlayStation\u00AE4", BuildTarget.PS4),
+                new CustomScriptAssemblyPlatform("PS5", "PlayStation\u00AE5", BuildTarget.PS5),
+                new CustomScriptAssemblyPlatform("XboxOne", "Xbox One (Legacy XDK)", BuildTarget.XboxOne),
+                new CustomScriptAssemblyPlatform("GameCoreXboxOne", "Xbox One", BuildTarget.GameCoreXboxOne),
+                new CustomScriptAssemblyPlatform("GameCoreScarlett", "Xbox Series X|S", BuildTarget.GameCoreXboxSeries),
+                new CustomScriptAssemblyPlatform("Switch", "Nintendo Switch\u2122", BuildTarget.Switch),
                 new CustomScriptAssemblyPlatform("WebGL", "WebGL", BuildTarget.WebGL),
                 new CustomScriptAssemblyPlatform("WSA", "Universal Windows Platform", BuildTarget.WSAPlayer),
                 new CustomScriptAssemblyPlatform("tvOS", "tvOS", BuildTarget.tvOS),
                 new CustomScriptAssemblyPlatform("VisionOS", "visionOS", BuildTarget.VisionOS),
-                new CustomScriptAssemblyPlatform("LinuxHeadlessSimulation", "Linux Headless Simulation", BuildTarget.LinuxHeadlessSimulation),
+                new CustomScriptAssemblyPlatform("CloudRendering", "Linux Headless Simulation", BuildTarget.LinuxHeadlessSimulation),
                 new CustomScriptAssemblyPlatform("EmbeddedLinux", "Embedded Linux", BuildTarget.EmbeddedLinux),
-                new CustomScriptAssemblyPlatform("QNX", "QNX", BuildTarget.QNX),
-                new CustomScriptAssemblyPlatform("PS4", "PS4", BuildTarget.PS4),
-                new CustomScriptAssemblyPlatform("PS5", "PS5", BuildTarget.PS5),
-                new CustomScriptAssemblyPlatform("XboxOne", "Xbox One", BuildTarget.XboxOne),
-                new CustomScriptAssemblyPlatform("GameCoreXboxOne", "GameCore - Xbox One", BuildTarget.GameCoreXboxOne),
-                new CustomScriptAssemblyPlatform("GameCoreScarlett", "GameCore - Xbox Series", BuildTarget.GameCoreXboxSeries),
-                new CustomScriptAssemblyPlatform("Switch", "Nintendo Switch", BuildTarget.Switch),
-                new CustomScriptAssemblyPlatform("WindowsStandalone64Server", "Windows Dedicated Server", BuildTarget.StandaloneWindows64, true, 1),
-                new CustomScriptAssemblyPlatform("macOSStandaloneServer", "macOS Dedicated Server", BuildTarget.StandaloneOSX, true, 1),
-                new CustomScriptAssemblyPlatform("LinuxStandalone64Server", "Linux Dedicated Server", BuildTarget.StandaloneLinux64, true, 1),
+                new CustomScriptAssemblyPlatform("QNX", "QNX\u00AE", BuildTarget.QNX),
+                new CustomScriptAssemblyPlatform("Kepler", "Kepler", BuildTarget.Kepler),
+                new CustomScriptAssemblyPlatform("Switch2", "Nintendo Switch 2", BuildTarget.Switch2),
             };
+            if (OperatingSystem.IsWindows())
+                list.Insert(2, new CustomScriptAssemblyPlatform("WindowsStandalone64Server", "Windows Dedicated Server", BuildTarget.StandaloneWindows64, true, 1));
+            else if (OperatingSystem.IsMacOS())
+                list.Insert(4, new CustomScriptAssemblyPlatform("macOSStandaloneServer", "macOS Dedicated Server", BuildTarget.StandaloneOSX, true, 1));
+            else if (OperatingSystem.IsLinux())
+                list.Insert(5, new CustomScriptAssemblyPlatform("LinuxStandalone64Server", "Linux Dedicated Server", BuildTarget.StandaloneLinux64, true, 1));
+            s_Platforms = list;
             return s_Platforms;
         }
 

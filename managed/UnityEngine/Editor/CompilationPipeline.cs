@@ -260,6 +260,8 @@ namespace UnityEditor.Compilation
 
         public static Assembly[] GetAssemblies(AssembliesType assembliesType)
         {
+            if (Compat.ScriptCompilationMeasured)
+                return GetAssemblies(UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance, assembliesType);
             var all = All(player: assembliesType != AssembliesType.Editor);
             switch (assembliesType)
             {
@@ -325,9 +327,11 @@ namespace UnityEditor.Compilation
             }
             if (editorCompilation == null)
                 throw new NullReferenceException();
+            // Matches Unity 6000.0 CompilationPipeline.GetScriptAssemblies: extraScriptingDefines
+            // is forwarded only to precompiled assembly lookup, passing null to script assembly build.
             if (editorCompilation is UnityEditor.Scripting.ScriptCompilation.EditorCompilation ec)
-                return ec.BuildScriptAssemblies(options, extraScriptingDefines);
-            return UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.BuildScriptAssemblies(options, extraScriptingDefines);
+                return ec.BuildScriptAssemblies(options, null);
+            return UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.BuildScriptAssemblies(options, null);
         }
 
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]

@@ -29,6 +29,9 @@
 {"k":"clf.win.ctrl","v":"\"a\u001b\""}
 {"k":"clf.win.ctrl01","v":"\"\""}
 {"k":"clf.prep","v":"\"Assets/Scripts/ScriptCompilationProbe.cs\""}
+{"k":"clf.rsp.prefix","v":"True"}
+{"k":"clf.rsp.exists","v":"True"}
+{"k":"clf.rsp.lines","v":"-define:FOO|-unsafe"}
 {"k":"mp.c5.setup","v":"True"}
 {"k":"mp.c5.file","v":"/fake/mono/bin/mono"}
 {"k":"mp.c5.args","v":"\"/fake/tool.exe\" --arg 1"}
@@ -42,9 +45,13 @@
 {"k":"eci.out.custom","v":"Temp/ProbeScriptOut"}
 {"k":"eci.out.emptyEcThrows","v":"EX:Exception:Must set an output directory through SetCompileScriptsOutputDirectory before compiling"}
 {"k":"eci.out.emptyEci","v":""}
-{"k":"eci.opts.Editor","v":"True|True"}
-{"k":"eci.opts.Player","v":"False|True"}
-{"k":"eci.opts.PlayerWithoutTestAssemblies","v":"False|False"}
+{"k":"ps.det.default","v":"True"}
+{"k":"eci.opts0","v":"512"}
+{"k":"eci.opts.Editor","v":"546"}
+{"k":"eci.opts.Player","v":"544"}
+{"k":"eci.opts.PlayerWithoutTestAssemblies","v":"512"}
+{"k":"eci.opts.Editor.noDet","v":"34"}
+{"k":"eci.opts.Player.dev","v":"545"}
 {"k":"csa.fromData.name","v":"SampleAsm|Sample.NS|0123456789abcdef0123456789abcdef"}
 {"k":"csa.fromData.paths","v":"Assets/Sample/SampleAsm.asmdef|Assets/Sample/"}
 {"k":"csa.fromData.refs","v":"Unity.RenderPipelines.Lightweight.Runtime,Unity.RenderPipelines.Universal.Runtime"}
@@ -69,14 +76,22 @@
 {"k":"csa.plat.WebGL","v":"WebGL|WebGL|False|0"}
 {"k":"csa.plat.WSAPlayer","v":"WSA|Universal Windows Platform|False|0"}
 {"k":"csa.plat.tvOS","v":"tvOS|tvOS|False|0"}
+{"k":"csa.platforms.baseCount","v":"22"}
+{"k":"csa.platforms.base","v":"Editor|Editor|NoTarget|False|0;WindowsStandalone64|Windows 64-bit|StandaloneWindows64|False|0;WindowsStandalone32|Windows 32-bit|StandaloneWindows|False|0;macOSStandalone|macOS|StandaloneOSX|False|0;LinuxStandalone64|Linux|StandaloneLinux64|False|0;Android|Android™|Android|False|0;iOS|iOS|iOS|False|0;PS4|PlayStation®4|PS4|False|0;PS5|PlayStation®5|PS5|False|0;XboxOne|Xbox One (Legacy XDK)|XboxOne|False|0;GameCoreXboxOne|Xbox One|GameCoreXboxOne|False|0;GameCoreScarlett|Xbox Series X|S|GameCoreScarlett|False|0;Switch|Nintendo Switch™|Switch|False|0;WebGL|WebGL|WebGL|False|0;WSA|Universal Windows Platform|WSAPlayer|False|0;tvOS|tvOS|tvOS|False|0;VisionOS|visionOS|VisionOS|False|0;CloudRendering|Linux Headless Simulation|CloudRendering|False|0;EmbeddedLinux|Embedded Linux|EmbeddedLinux|False|0;QNX|QNX®|QNX|False|0;Kepler|Kepler|Kepler|False|0;Switch2|Nintendo Switch 2|Switch2|False|0"}
+{"k":"csa.platforms.hostServer","v":"True|1"}
 {"k":"dch.compat","v":"True|False|True"}
 {"k":"dch.valid","v":"True|True|True|False|False"}
 {"k":"dch.status","v":"Compatible|Incompatible|Invalid"}
 {"k":"cg.vals","v":"True|True|False|True|True"}
 {"k":"ap.cmp","v":"True|My.Asm|My.Asm"}
+{"k":"ap.null.getName","v":"NullReferenceException"}
 {"k":"ec.find.editor","v":"ProbeEditorAsm|Probe.Ed|Assets/EditorAsm/ProbeEditorAsm.asmdef|Assets/EditorAsm/|EditorOnly, UserAssembly, ExplicitlyReferenced, ExplicitReferences, NoEngineReferences|True|False|True|False|0||True|True"}
 {"k":"ec.find.runtime","v":"ProbeRuntimeAsm|Probe.Rt|Assets/RuntimeAsm/ProbeRuntimeAsm.asmdef|Assets/RuntimeAsm/|UserAssembly|False|True|False|False|0||False|True"}
 {"k":"ec.find.consumer","v":"ProbeConsumerAsm||Assets/ConsumerAsm/ProbeConsumerAsm.asmdef|Assets/ConsumerAsm/|UserAssembly|False|True|False|False|0|ProbeRuntimeAsm|False|True"}
+{"k":"ec.addPrefixes.editor","v":"<null>"}
+{"k":"ec.addPrefixes.runtime","v":"2:Assets/RefByGuidAsm/,Assets/RefByNameAsm/"}
+{"k":"ec.find.refByName","v":"ProbeRuntimeAsm|2:Assets/RefByGuidAsm/,Assets/RefByNameAsm/"}
+{"k":"ec.find.refByGuid","v":"ProbeRuntimeAsm|2:Assets/RefByGuidAsm/,Assets/RefByNameAsm/"}
 {"k":"ec.find.predef","v":"Assembly-CSharp|True|UserAssembly, ExplicitlyReferenced"}
 {"k":"ec.find.abs","v":"<null>"}
 {"k":"ec.find.missing","v":"Assembly-CSharp|True"}
@@ -86,23 +101,45 @@
 {"k":"ec.find.unkPkg","v":"<null>"}
 {"k":"ec.tryPath.editor","v":"True|ProbeEditorAsm"}
 {"k":"ec.tryPath.runtime","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryPath.refByName","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryPath.refByGuid","v":"True|ProbeRuntimeAsm"}
 {"k":"ec.tryPath.predef","v":"False|<null>"}
 {"k":"ec.tryPath.missing","v":"False|<null>"}
 {"k":"ec.tryName.name","v":"True|ProbeRuntimeAsm"}
 {"k":"ec.tryName.dll","v":"True|ProbeRuntimeAsm"}
 {"k":"ec.tryName.missing","v":"False|<null>"}
+{"k":"ec.findName.ok","v":"ProbeRuntimeAsm"}
+{"k":"ec.findName.miss","v":"EX:InvalidOperationException:Cannot find CustomScriptAssembly with name 'NoSuchAsm'."}
 {"k":"ec.tryRef.name","v":"True|ProbeRuntimeAsm"}
 {"k":"ec.tryRef.guid","v":"True|ProbeRuntimeAsm"}
 {"k":"ec.tryRef.badGuid","v":"False|<null>"}
-{"k":"cp.sa.ed.ProbeEditorAsm.dll","v":"Library/ScriptAssemblies/ProbeEditorAsm.dll|Assets/EditorAsm/|Assets/EditorAsm/ProbeEditorAsm.asmdef|Probe.Ed|True|True|"}
-{"k":"cp.sa.ed.ProbeRuntimeAsm.dll","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Assets/RuntimeAsm/|Assets/RuntimeAsm/ProbeRuntimeAsm.asmdef|Probe.Rt|False|False|"}
-{"k":"cp.sa.ed.ProbeConsumerAsm.dll","v":"Library/ScriptAssemblies/ProbeConsumerAsm.dll|Assets/ConsumerAsm/|Assets/ConsumerAsm/ProbeConsumerAsm.asmdef||False|False|ProbeRuntimeAsm.dll"}
+{"k":"ec.findRef.ok","v":"ProbeRuntimeAsm"}
+{"k":"ec.findRef.guid","v":"ProbeRuntimeAsm"}
+{"k":"ec.findRef.miss","v":"EX:InvalidOperationException:Cannot find CustomScriptAssembly with reference 'GUID:00000000000000000000000000000000'"}
+{"k":"ec.null.tryName","v":"NullReferenceException"}
+{"k":"ec.null.findPath","v":"NullReferenceException"}
+{"k":"cp.sa.ed.ProbeEditorAsm.dll","v":"Library/ScriptAssemblies/ProbeEditorAsm.dll|Assets/EditorAsm/|Assets/EditorAsm/ProbeEditorAsm.asmdef|Probe.Ed|EditorOnly, UserAssembly, ExplicitlyReferenced, ExplicitReferences, NoEngineReferences|True|"}
+{"k":"cp.sa.ed.ProbeRuntimeAsm.dll","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Assets/RuntimeAsm/|Assets/RuntimeAsm/ProbeRuntimeAsm.asmdef|Probe.Rt|UserAssembly|False|"}
+{"k":"cp.sa.ed.ProbeConsumerAsm.dll","v":"Library/ScriptAssemblies/ProbeConsumerAsm.dll|Assets/ConsumerAsm/|Assets/ConsumerAsm/ProbeConsumerAsm.asmdef||UserAssembly|False|ProbeRuntimeAsm.dll"}
+{"k":"cp.sa.ed.Assembly-CSharp.dll","v":"Library/ScriptAssemblies/Assembly-CSharp.dll|<null>|<null>||UserAssembly|False|ProbeConsumerAsm.dll,ProbeRuntimeAsm.dll"}
+{"k":"sa.fullPath.trailing","v":"Temp/Out/A.dll"}
 {"k":"cp.sa.cons.hasRtRef","v":"True"}
 {"k":"cp.sa.cons.recursive","v":"ProbeConsumerAsm.dll,ProbeRuntimeAsm.dll"}
+{"k":"cp.sa.extra.excl","v":"True|True|True|False"}
+{"k":"ec.allEd.editor","v":"Library/ScriptAssemblies|EditorOnly, UserAssembly, ExplicitlyReferenced, ExplicitReferences, NoEngineReferences|True"}
+{"k":"ec.allEd.extra","v":"True|False|True|True"}
 {"k":"cp.sa.opts.ed","v":"True|True|True"}
 {"k":"cp.sa.opts.pl","v":"False|True|True"}
 {"k":"cp.sa.player","v":"False|True|True"}
+{"k":"cp.getAsm.ed.eq","v":"True|True|True|True"}
+{"k":"cp.getAsm.player.dev","v":"Debug|Debug"}
+{"k":"cp.getAsm.customOut","v":"Temp/CustomAsmOut/ProbeRuntimeAsm.dll|Temp/CustomAsmOut/ProbeRuntimeAsm.dll"}
+{"k":"rsp.none","v":""}
+{"k":"rsp.fallbackMcs","v":"Assets/mcs.rsp"}
+{"k":"rsp.fallbackCsc","v":"Assets/csc.rsp"}
+{"k":"rsp.emptyOrigin","v":"Assets/csc.rsp"}
+{"k":"rsp.ownCsc","v":"Assets/RuntimeAsm/csc.rsp"}
 {"k":"cp.toAsm.ProbeEditorAsm","v":"Library/ScriptAssemblies/ProbeEditorAsm.dll|Probe.Ed|EditorAssembly|True||Assets/EditorAsm/EditorAsmMarker.cs"}
-{"k":"cp.toAsm.ProbeRuntimeAsm","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Probe.Rt|None|False||Assets/RuntimeAsm/RuntimeAsmMarker.cs"}
+{"k":"cp.toAsm.ProbeRuntimeAsm","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Probe.Rt|None|False||Assets/RefByGuidAsm/RefByGuidMarker.cs,Assets/RefByNameAsm/RefByNameMarker.cs,Assets/RuntimeAsm/RuntimeAsmMarker.cs"}
 {"k":"cp.toAsm.ProbeConsumerAsm","v":"Library/ScriptAssemblies/ProbeConsumerAsm.dll||None|False|ProbeRuntimeAsm|Assets/ConsumerAsm/ConsumerAsmMarker.cs"}
 {"k":"complete","v":true}
