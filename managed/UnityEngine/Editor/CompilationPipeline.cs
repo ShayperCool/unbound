@@ -198,7 +198,7 @@ namespace UnityEditor.Compilation
         /// flag, the project's API compatibility level (Editor assemblies too), the release's
         /// language version, arguments and analyzers, and the optimization it builds with (Unity 6000.0.71f1, tests/projects/gameinterop
         /// compilation.*.options).</summary>
-        static ScriptCompilerOptions OptionsOf(GameAssembly d, CodeOptimization optimization) => new ScriptCompilerOptions
+        internal static ScriptCompilerOptions OptionsOf(GameAssembly d, CodeOptimization optimization) => new ScriptCompilerOptions
         {
             AllowUnsafeCode = d.AllowUnsafe,
             ApiCompatibilityLevel = s_Compiler.NetStandard ? ApiCompatibilityLevel.NET_Standard : ApiCompatibilityLevel.NET_Unity_4_8,
@@ -270,6 +270,117 @@ namespace UnityEditor.Compilation
                 default:
                     return (Assembly[])all.Clone();
             }
+        }
+
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        public static string[] GetSystemAssemblyDirectories(ApiCompatibilityLevel apiCompatibilityLevel)
+        {
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetSystemAssemblyDirectories");
+                return Array.Empty<string>();
+            }
+            return UnityEditor.Scripting.ScriptCompilation.MonoLibraryHelpers.GetSystemReferenceDirectories(apiCompatibilityLevel);
+        }
+
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        internal static Assembly[] GetAssemblies(
+            UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation,
+            AssembliesType assembliesType,
+            string[] extraScriptingDefines = null)
+        {
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblies");
+                return Array.Empty<Assembly>();
+            }
+            return ToAssemblies(GetScriptAssemblies(editorCompilation, assembliesType, extraScriptingDefines));
+        }
+
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        internal static UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(
+            UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation,
+            AssembliesType assembliesType,
+            string[] extraScriptingDefines = null)
+        {
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies");
+                return Array.Empty<UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>();
+            }
+            var options = UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions(assembliesType);
+            return GetScriptAssemblies(editorCompilation, options, extraScriptingDefines);
+        }
+
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        internal static UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(
+            UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation,
+            UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options,
+            string[] extraScriptingDefines = null)
+        {
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies");
+                return Array.Empty<UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>();
+            }
+            if (editorCompilation == null)
+                throw new NullReferenceException();
+            if (editorCompilation is UnityEditor.Scripting.ScriptCompilation.EditorCompilation ec)
+                return ec.BuildScriptAssemblies(options, extraScriptingDefines);
+            return UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.BuildScriptAssemblies(options, extraScriptingDefines);
+        }
+
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        internal static Assembly[] ToAssemblies(UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] scriptAssemblies)
+        {
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.ToAssemblies");
+                return Array.Empty<Assembly>();
+            }
+            if (scriptAssemblies == null)
+                throw new NullReferenceException();
+
+            var assemblies = new Assembly[scriptAssemblies.Length];
+            for (int i = 0; i < scriptAssemblies.Length; ++i)
+            {
+                var scriptAssembly = scriptAssemblies[i];
+                var name = UnityEditor.Scripting.ScriptCompilation.AssetPath.GetAssemblyNameWithoutExtension(scriptAssembly.Filename);
+                var outputPath = scriptAssembly.FullPath;
+                var sourceFiles = scriptAssembly.Files;
+                var defines = scriptAssembly.Defines;
+                var compiledAssemblyReferences = (scriptAssembly.References ?? Array.Empty<string>()).Select(FileUtil.GetPhysicalPath).ToArray();
+
+                var flags = AssemblyFlags.None;
+                if ((scriptAssembly.Flags & UnityEditor.Scripting.ScriptCompilation.AssemblyFlags.EditorOnly) == UnityEditor.Scripting.ScriptCompilation.AssemblyFlags.EditorOnly)
+                    flags |= AssemblyFlags.EditorAssembly;
+
+                var compilerOptions = scriptAssembly.CompilerOptions ?? new ScriptCompilerOptions();
+                compilerOptions.ResponseFiles = scriptAssembly.GetResponseFiles();
+
+                assemblies[i] = new Assembly(
+                    name,
+                    outputPath,
+                    sourceFiles,
+                    defines,
+                    null,
+                    compiledAssemblyReferences,
+                    flags,
+                    compilerOptions,
+                    scriptAssembly.RootNamespace);
+            }
+
+            var scriptAssemblyToAssembly = new Dictionary<UnityEditor.Scripting.ScriptCompilation.ScriptAssembly, Assembly>(scriptAssemblies.Length);
+            for (int i = 0; i < scriptAssemblies.Length; ++i)
+                scriptAssemblyToAssembly[scriptAssemblies[i]] = assemblies[i];
+
+            for (int i = 0; i < scriptAssemblies.Length; ++i)
+            {
+                var refs = scriptAssemblies[i].ScriptAssemblyReferences ?? Array.Empty<UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>();
+                assemblies[i].assemblyReferences = refs.Select(a => scriptAssemblyToAssembly[a]).ToArray();
+            }
+
+            return assemblies;
         }
 
         static bool IsTestAssembly(Assembly a) =>
@@ -426,7 +537,7 @@ namespace UnityEditor.Compilation
         }
 
         /// <summary>Defines with those the BuildDefines delegates add for the active target.</summary>
-        static string[] WithDelegateDefines(string[] defines) =>
+        internal static string[] WithDelegateDefines(string[] defines) =>
             UnityEditor.Build.BuildDefines.HasDelegates
                 ? UnityEditor.Build.BuildDefines.GetScriptCompilationDefines(EditorUserBuildSettings.activeBuildTarget, defines)
                 : (string[])defines.Clone();
@@ -533,6 +644,8 @@ namespace UnityEditor.Compilation
         /// a constraint being alternatives joined by "||", each a define or a "!define".</summary>
         public static bool IsDefineConstraintsCompatible(string[] defines, string[] defineConstraints)
         {
+            if (Compat.ScriptCompilationMeasured)
+                return UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.IsDefineConstraintsCompatible(defines, defineConstraints);
             if (defineConstraints == null || defineConstraints.Length == 0) return true;
             var set = new HashSet<string>(defines ?? Array.Empty<string>(), StringComparer.Ordinal);
             foreach (var constraint in defineConstraints)

@@ -320,6 +320,7 @@ namespace UnityEditor
             EditorSession.ClearDomainCaches();
             HierarchyPostprocessing.ClearDomainCaches();
             CompilationPipeline.ClearDomainCaches();
+            UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.ClearDomainState();
             AssetDatabaseRuntime.Reachability.ClearCaches();
             Unbound.MonoEnumNames.ClearCache();
             ClassCoverage.ClearCache();
