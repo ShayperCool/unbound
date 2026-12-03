@@ -113,9 +113,9 @@ namespace UnityEngine
             m_NormalmapSource.SetPixelData(m_NormalmapTexels, 0);
             m_NormalmapSource.Apply(false);
             // Blit makes its destination the active render texture: the script's stays active.
-            var active = RenderTexture.active;
+            var active = RenderTexture.SaveActive();
             Graphics.Blit(m_NormalmapSource, m_Normalmap);
-            RenderTexture.active = active;
+            RenderTexture.RestoreActiveAndBind(active);
             m_Normalmap.GenerateMips();
             m_NormalmapVersion = data.m_HeightsVersion;
         }
