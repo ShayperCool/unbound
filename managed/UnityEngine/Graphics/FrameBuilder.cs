@@ -1280,7 +1280,7 @@ namespace Unbound.Runtime
         /// tests/projects/renderparams), or with every matching pass disabled by the material (an
         /// override draws the eligible object even so, and so does an object that moved its motion
         /// vector pass).</summary>
-        static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion = false)
+        internal static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion = false)
         {
             if (excludeMotion && item.Dots == null)
             {

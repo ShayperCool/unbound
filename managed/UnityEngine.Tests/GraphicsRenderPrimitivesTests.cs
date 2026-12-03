@@ -215,20 +215,31 @@ namespace Unbound.Tests
             const string priority = "Graphics.Render* RenderParams.rendererPriority";
             const string motion = "Graphics.Render* RenderParams.motionVectorMode";
             var plain = new RenderParams(NewMaterial()) { worldBounds = new Bounds(Vector3.zero, Vector3.one * 10f) };
-            int b0 = Hits(bounds), m0 = Hits(mask), p0 = Hits(priority), v0 = Hits(motion);
-            Graphics.RenderPrimitives(plain, MeshTopology.Triangles, 3);
-            Assert.Equal(b0, Hits(bounds));
-            Assert.Equal((m0, p0, v0), (Hits(mask), Hits(priority), Hits(motion)));
             var set = new RenderParams(NewMaterial())
             {
                 renderingLayerMask = 4u,
                 rendererPriority = 2,
                 motionVectorMode = MotionVectorGenerationMode.Object,
             };
-            Graphics.RenderPrimitives(set, MeshTopology.Triangles, 3);
-            Assert.Equal(b0, Hits(bounds));
-            Assert.Equal((m0 + 1, p0 + 1, v0 + 1), (Hits(mask), Hits(priority), Hits(motion)));
-            Assert.Equal(2, TakeQueued().Length);
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                int bm0 = Hits(bounds), mm0 = Hits(mask), pm0 = Hits(priority), vm0 = Hits(motion);
+                Graphics.RenderPrimitives(set, MeshTopology.Triangles, 3);
+                Assert.Equal(bm0, Hits(bounds));
+                Assert.Equal((mm0, pm0, vm0), (Hits(mask), Hits(priority), Hits(motion)));
+                Assert.Single(TakeQueued());
+            }
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                int b0 = Hits(bounds), m0 = Hits(mask), p0 = Hits(priority), v0 = Hits(motion);
+                Graphics.RenderPrimitives(plain, MeshTopology.Triangles, 3);
+                Assert.Equal(b0, Hits(bounds));
+                Assert.Equal((m0, p0, v0), (Hits(mask), Hits(priority), Hits(motion)));
+                Graphics.RenderPrimitives(set, MeshTopology.Triangles, 3);
+                Assert.Equal(b0, Hits(bounds));
+                Assert.Equal((m0 + 1, p0 + 1, v0 + 1), (Hits(mask), Hits(priority), Hits(motion)));
+                Assert.Equal(2, TakeQueued().Length);
+            }
         }
 
         // ---------------------------------------------------------------- argument checks
