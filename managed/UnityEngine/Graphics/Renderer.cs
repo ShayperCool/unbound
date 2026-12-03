@@ -444,7 +444,7 @@ namespace UnityEngine
 
         /// <summary>The renderer's own copy of the block last set with <see cref="SetPropertyBlock(MaterialPropertyBlock)"/>
         /// (kept for the next set while none is set).</summary>
-        MaterialPropertyBlock m_OwnBlock;
+        internal MaterialPropertyBlock m_OwnBlock;
 
         /// <summary>Per material slot: the material drawn under the property block, and what it was
         /// made from (source and block, with the versions of their values).</summary>
@@ -1585,8 +1585,28 @@ namespace UnityEngine
 
         internal void CopyFrom(MaterialPropertyBlock other)
         {
-            foreach (var p in other.m_Values) m_Values[p.Key] = p.Value is Array a ? a.Clone() : p.Value;
+            foreach (var p in other.m_Values)
+                m_Values[p.Key] = p.Value is Array a ? a.Clone() : p.Value is Vector4 v ? (object)v : p.Value;
             m_Version++;
+        }
+
+        /// <summary>Replaces all properties in this block with a single pre-boxed <see cref="Vector4"/>
+        /// updated in place (zero per-frame allocation). Returns true if the block contents changed.</summary>
+        internal bool ReplaceWithBoxedVector(int nameID, object box, Vector4 value)
+        {
+            if (m_Values.Count == 1 && m_Values.TryGetValue(nameID, out var existing) && ReferenceEquals(existing, box))
+            {
+                ref var slot = ref System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(box);
+                if (FloatBits.Same(slot, value)) return false;
+                slot = value;
+                m_Version++;
+                return true;
+            }
+            System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(box) = value;
+            m_Values.Clear();
+            m_Values[nameID] = box;
+            m_Version++;
+            return true;
         }
 
         /// <summary>Makes this block hold <paramref name="other"/>'s values, as a copy (later edits

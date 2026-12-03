@@ -108,7 +108,9 @@ namespace UnityEngine.Tests
                 WindZone.CalculateTreeBend(new Bounds(new Vector3(25f, 0f, 35f), Vector3.one), float.NaN, 0.1f, out var bendNan, out _);
                 Assert.Equal(Matrix4x4.identity, bendNan);
 
-                // 4. Standalone Tree (windAsset == null) transforms _Wind into local space without scale and clears root MPB.
+                // 4. Standalone Tree (windAsset == null) replaces root MPB with local-space _Wind (without scale),
+                // leaves HasPropertyBlock == true, clears _UserColor, reuses the box without aliasing snapshots,
+                // ignores non-mesh renderers, and clears _UserColor even with zero wind.
                 var treeGo = new GameObject("StandaloneTree");
                 cleanup.Add(treeGo);
                 treeGo.transform.rotation = Quaternion.Euler(0f, 90f, 0f);
@@ -118,22 +120,54 @@ namespace UnityEngine.Tests
                 mpb.SetVector("_UserColor", Vector4.one);
                 mr.SetPropertyBlock(mpb);
                 Assert.True(mr.HasPropertyBlock());
-                treeGo.AddComponent<Tree>();
+                var treeComp = treeGo.AddComponent<Tree>();
 
                 SpeedTreeWindSystem.PrepareSimpleWind(mr);
-                Assert.False(mr.HasPropertyBlock());
+                Assert.True(mr.HasPropertyBlock());
+                var snap1 = new MaterialPropertyBlock();
+                mr.GetPropertyBlock(snap1);
+                Assert.Equal(Vector4.zero, snap1.GetVector("_UserColor"));
+                var w = snap1.GetVector("_Wind");
+                // World (1.2, 0, 1.6) rotated -90 deg Y -> (-1.6, 0, 1.2).
+                AssertClose(-1.6f, w.x);
+                AssertClose(0f, w.y, 1e-4f);
+                AssertClose(1.2f, w.z);
+                AssertClose(0.6f, w.w);
+                object boxRef1 = treeComp.SimpleWindBox();
 
-                using (Unbound.Runtime.DrawPropertyPool.Begin())
-                {
-                    var applied = SpeedTreeWindSystem.Apply(mr, null);
-                    Assert.NotNull(applied);
-                    var w = (Vector4)applied[Shader.PropertyToID("_Wind")];
-                    // World (1.2, 0, 1.6) rotated -90 deg Y -> (-1.6, 0, 1.2).
-                    AssertClose(-1.6f, w.x);
-                    AssertClose(0f, w.y, 1e-4f);
-                    AssertClose(1.2f, w.z);
-                    AssertClose(0.6f, w.w);
-                }
+                // Second call with changed wind reuses the same box without mutating snap1.
+                diag.windMain = 4f;
+                SpeedTreeWindSystem.PrepareSimpleWind(mr);
+                Assert.Same(boxRef1, treeComp.SimpleWindBox());
+                var snap2 = new MaterialPropertyBlock();
+                mr.GetPropertyBlock(snap2);
+                AssertClose(-3.2f, snap2.GetVector("_Wind").x);
+                AssertClose(-1.6f, snap1.GetVector("_Wind").x);
+
+                // Non-mesh renderer (LineRenderer) on a GameObject with Tree is not modified by PrepareSimpleWind.
+                var lineGo = new GameObject("LineWithTree");
+                cleanup.Add(lineGo);
+                var lr = lineGo.AddComponent<LineRenderer>();
+                var lineMpb = new MaterialPropertyBlock();
+                lineMpb.SetVector("_UserColor", Vector4.one);
+                lr.SetPropertyBlock(lineMpb);
+                lineGo.AddComponent<Tree>();
+                SpeedTreeWindSystem.PrepareSimpleWind(lr);
+                var lineSnap = new MaterialPropertyBlock();
+                lr.GetPropertyBlock(lineSnap);
+                Assert.Equal(Vector4.one, lineSnap.GetVector("_UserColor"));
+
+                // Zero wind zones still clears user MPB and keeps HasPropertyBlock == true with _Wind = 0.
+                Object.DestroyImmediate(diagGo);
+                var mpbZero = new MaterialPropertyBlock();
+                mpbZero.SetVector("_UserColor", Vector4.one);
+                mr.SetPropertyBlock(mpbZero);
+                SpeedTreeWindSystem.PrepareSimpleWind(mr);
+                Assert.True(mr.HasPropertyBlock());
+                var snapZero = new MaterialPropertyBlock();
+                mr.GetPropertyBlock(snapZero);
+                Assert.Equal(Vector4.zero, snapZero.GetVector("_UserColor"));
+                Assert.Equal(Vector4.zero, snapZero.GetVector("_Wind"));
 
                 // 5. FadeAt smoothstep control: 1 before start, 0.5 at midpoint, 0 past end.
                 AssertClose(1f, TerrainRenderer.FadeAt(40f, 50f, 10f), 1e-4f);
@@ -142,6 +176,139 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                DisposeAll(cleanup);
+            }
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+                => Entries.Add((logType, string.Format(format, args)));
+            public void LogException(Exception exception, Object context)
+                => Entries.Add((LogType.Exception, exception.Message));
+        }
+
+        [Fact]
+        public void LegacyTerrainTreeWindWarningAndFallbackRespectReleaseFamily()
+        {
+            var cleanup = new List<Object>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            Unbound.Runtime.ShaderPassInfo.ResetForTests();
+            Unbound.Runtime.ShaderPassInfo.s_CallForTests = name =>
+                name == "Hidden/BlitCopy"
+                    ? "{\"shader\":\"Hidden/BlitCopy\",\"found\":true,\"known\":true,\"tags\":{},\"dependencies\":{\"BillboardShader\":\"Hidden/BlitCopy\"},\"passes\":[]}"
+                    : "{\"shader\":\"" + name + "\",\"found\":true,\"known\":true,\"tags\":{},\"dependencies\":{},\"passes\":[]}";
+            try
+            {
+                var wzGo = new GameObject("TerrainWindZone");
+                cleanup.Add(wzGo);
+                var wz = wzGo.AddComponent<WindZone>();
+                wz.mode = WindZoneMode.Directional;
+                wz.windMain = 2f;
+                wz.windTurbulence = 0.6f;
+                wz.windPulseMagnitude = 0f;
+
+                var prefab = new GameObject("LegacyTreePrefab");
+                cleanup.Add(prefab);
+                prefab.m_IsPrefabAsset = true;
+                var mf = prefab.AddComponent<MeshFilter>();
+                var mesh = new Mesh { name = "LegacyQuad" };
+                cleanup.Add(mesh);
+                mesh.vertices = new[] { new Vector3(-1f, 2f, 0f), new Vector3(1f, 2f, 0f), new Vector3(-1f, 10f, 0f), new Vector3(1f, 10f, 0f) };
+                mesh.triangles = new[] { 0, 2, 1, 1, 2, 3 };
+                mesh.RecalculateBounds();
+                mf.sharedMesh = mesh;
+                var mr = prefab.AddComponent<MeshRenderer>();
+                var shader = Shader.Find("Hidden/BlitCopy");
+                var mat = new Material(shader);
+                cleanup.Add(mat);
+                mr.sharedMaterial = mat;
+
+                var td = new TerrainData();
+                cleanup.Add(td);
+                td.size = new Vector3(100f, 10f, 100f);
+                td.treePrototypes = new[] { new TreePrototype { prefab = prefab, bendFactor = 1f } };
+                // Include negative widthScale/heightScale to exercise Mathf.Abs extents guard.
+                td.SetTreeInstances(new[]
+                {
+                    new TreeInstance
+                    {
+                        position = new Vector3(0.5f, 0f, 0.5f),
+                        widthScale = -1f,
+                        heightScale = -1f,
+                        color = Color.white,
+                        lightmapColor = Color.white,
+                        prototypeIndex = 0,
+                    },
+                }, false);
+
+                var camGo = new GameObject("TreeTestCam");
+                cleanup.Add(camGo);
+                camGo.transform.position = new Vector3(50f, 2f, 40f);
+                var cam = camGo.AddComponent<Camera>();
+                var camCtx = new Unbound.Runtime.FrameBuilder.CameraContext
+                {
+                    Camera = cam,
+                    Position = camGo.transform.position,
+                    Forward = Vector3.forward,
+                };
+
+                // Measured release (6000.0): no wind warning, non-identity bend matrix, non-zero _Wind, reusable boxes.
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    TerrainRenderer.s_Warned.Clear();
+                    capture.Entries.Clear();
+                    var terGo = Terrain.CreateTerrainGameObject(td);
+                    cleanup.Add(terGo);
+                    var ter = terGo.GetComponent<Terrain>();
+                    var tr = TerrainRenderer.For(ter);
+                    var draws = new List<Unbound.Runtime.FrameBuilder.DrawItem>();
+                    tr.CollectTrees(ter, td, camCtx, draws);
+                    Assert.DoesNotContain(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("wind", StringComparison.OrdinalIgnoreCase));
+                    var item = Assert.Single(draws);
+                    var bend = Assert.IsType<Matrix4x4>(item.Properties[Shader.PropertyToID("_TerrainEngineBendTree")]);
+                    var wind = Assert.IsType<Vector4>(item.Properties[Shader.PropertyToID("_Wind")]);
+                    Assert.NotEqual(Matrix4x4.identity, bend);
+                    AssertClose(2f, wind.z);
+                    AssertClose(0.6f, wind.w);
+
+                    // Second draw reuses the same boxed Matrix4x4 and Vector4 objects (zero per-frame boxing).
+                    object bendBox1 = item.Properties[Shader.PropertyToID("_TerrainEngineBendTree")];
+                    object windBox1 = item.Properties[Shader.PropertyToID("_Wind")];
+                    wz.windMain = 3f;
+                    draws.Clear();
+                    tr.CollectTrees(ter, td, camCtx, draws);
+                    var item2 = Assert.Single(draws);
+                    Assert.Same(bendBox1, item2.Properties[Shader.PropertyToID("_TerrainEngineBendTree")]);
+                    Assert.Same(windBox1, item2.Properties[Shader.PropertyToID("_Wind")]);
+                    AssertClose(3f, ((Vector4)windBox1).z);
+                }
+
+                // Unmeasured release (6000.3): logs the unbent wind warning and draws with identity bend & zero wind.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    TerrainRenderer.s_Warned.Clear();
+                    capture.Entries.Clear();
+                    var terGo = Terrain.CreateTerrainGameObject(td);
+                    cleanup.Add(terGo);
+                    var ter = terGo.GetComponent<Terrain>();
+                    var tr = TerrainRenderer.For(ter);
+                    var draws = new List<Unbound.Runtime.FrameBuilder.DrawItem>();
+                    tr.CollectTrees(ter, td, camCtx, draws);
+                    Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("not bent by wind zones", StringComparison.Ordinal));
+                    var item = Assert.Single(draws);
+                    Assert.Equal(Matrix4x4.identity, Assert.IsType<Matrix4x4>(item.Properties[Shader.PropertyToID("_TerrainEngineBendTree")]));
+                    Assert.Equal(Vector4.zero, Assert.IsType<Vector4>(item.Properties[Shader.PropertyToID("_Wind")]));
+                }
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                TerrainRenderer.s_Warned.Clear();
+                Unbound.Runtime.ShaderPassInfo.ResetForTests();
                 DisposeAll(cleanup);
             }
         }
@@ -168,6 +335,10 @@ namespace UnityEngine.Tests
 
                 SpeedTreeWindSystem.PrepareSimpleWind(mr);
                 Assert.True(mr.HasPropertyBlock());
+                var snap = new MaterialPropertyBlock();
+                mr.GetPropertyBlock(snap);
+                Assert.Equal(Vector4.one, snap.GetVector("_UserColor"));
+                Assert.Equal(Vector4.zero, snap.GetVector("_Wind"));
                 Assert.Null(SpeedTreeWindSystem.Apply(mr, null));
             }
             finally

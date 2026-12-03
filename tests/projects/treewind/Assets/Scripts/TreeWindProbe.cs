@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -19,12 +20,15 @@ public sealed class TreeWindProbe : MonoBehaviour
     Mesh m_Quad;
     GameObject m_Prefab;
     GameObject m_PrefabScaled;
+    GameObject m_PrefabOffset;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
     {
         Time.captureFramerate = 30;
-        new GameObject("TreeWindProbe").AddComponent<TreeWindProbe>();
+        var go = new GameObject("TreeWindProbe");
+        DontDestroyOnLoad(go);
+        go.AddComponent<TreeWindProbe>();
     }
 
     static string F(float v) => v.ToString("F4", CultureInfo.InvariantCulture);
@@ -143,6 +147,7 @@ public sealed class TreeWindProbe : MonoBehaviour
         m_Read = new Texture2D(6, 1, TextureFormat.RGBAFloat, false);
 
         var camGo = new GameObject("ProbeCam");
+        DontDestroyOnLoad(camGo);
         m_Cam = camGo.AddComponent<Camera>();
         m_Cam.enabled = false;
         m_Cam.clearFlags = CameraClearFlags.Nothing;
@@ -152,6 +157,7 @@ public sealed class TreeWindProbe : MonoBehaviour
 
         m_Prefab = Resources.Load<GameObject>("WindTree");
         m_PrefabScaled = Resources.Load<GameObject>("WindTreeScaled");
+        m_PrefabOffset = Resources.Load<GameObject>("WindTreeOffset");
         m_Mat = Resources.Load<Material>("WindTree");
         m_Quad = m_Prefab.GetComponent<MeshFilter>().sharedMesh;
 
@@ -163,12 +169,25 @@ public sealed class TreeWindProbe : MonoBehaviour
         const int LayerStandalone = 10;
         const int LayerTerrain = 11;
 
-        // 1. Standalone Tree with no WindZone.
+        // 1. Standalone Tree with no WindZone, plus zero-wind MPB observation.
         {
             var tree = MakeStandaloneTree("S_NoWind", LayerStandalone, Vector3.zero, Quaternion.identity, Vector3.one, true);
             var px = Capture(new Vector3(0f, 0f, -5f), Vector3.zero, LayerStandalone);
             RecVec4("standalone.noWind", px[0]);
             DestroyImmediate(tree);
+
+            var mpb0 = new MaterialPropertyBlock();
+            mpb0.SetVector("_UserColor", new Vector4(0.25f, 0.5f, 0.75f, 1.0f));
+            var tMpb0 = MakeStandaloneTree("S_MpbNoWind", LayerStandalone, Vector3.zero, Quaternion.identity, Vector3.one, true, mpb0);
+            var mr0 = tMpb0.GetComponent<MeshRenderer>();
+            var pxMpb0 = Capture(new Vector3(0f, 0f, -5f), Vector3.zero, LayerStandalone);
+            RecVec4("standalone.mpbNoWindUserColor", pxMpb0[5]);
+            RecFloat("standalone.mpbNoWindHasBlock", mr0.HasPropertyBlock() ? 1f : 0f);
+            var outMpb0 = new MaterialPropertyBlock();
+            mr0.GetPropertyBlock(outMpb0);
+            RecVec4("standalone.mpbNoWindGetUserColor", outMpb0.GetVector("_UserColor"));
+            RecVec4("standalone.mpbNoWindGetWind", outMpb0.GetVector("_Wind"));
+            DestroyImmediate(tMpb0);
         }
 
         // 2. Standalone Tree: directional basic (pulse = 0) + rotated tree + non-uniform scaled tree + no-Tree control + MPB check.
@@ -193,13 +212,19 @@ public sealed class TreeWindProbe : MonoBehaviour
             RecVec4("standalone.noTreeComponent", Capture(new Vector3(0f, 0f, -5f), Vector3.zero, LayerStandalone)[0]);
             DestroyImmediate(noTree);
 
-            // Control: MaterialPropertyBlock custom property alongside Tree simple wind.
+            // Control: MaterialPropertyBlock custom property alongside Tree simple wind (shader + post-render API state).
             var mpb = new MaterialPropertyBlock();
             mpb.SetVector("_UserColor", new Vector4(0.25f, 0.5f, 0.75f, 1.0f));
             var tMpb = MakeStandaloneTree("S_Mpb", LayerStandalone, Vector3.zero, Quaternion.identity, Vector3.one, true, mpb);
+            var mrMpb = tMpb.GetComponent<MeshRenderer>();
             var pxMpb = Capture(new Vector3(0f, 0f, -5f), Vector3.zero, LayerStandalone);
             RecVec4("standalone.mpbWind", pxMpb[0]);
             RecVec4("standalone.mpbUserColor", pxMpb[5]);
+            RecFloat("standalone.mpbHasBlockAfterRender", mrMpb.HasPropertyBlock() ? 1f : 0f);
+            var outMpb = new MaterialPropertyBlock();
+            mrMpb.GetPropertyBlock(outMpb);
+            RecVec4("standalone.mpbGetWindAfterRender", outMpb.GetVector("_Wind"));
+            RecVec4("standalone.mpbGetUserColorAfterRender", outMpb.GetVector("_UserColor"));
             DestroyImmediate(tMpb);
 
             // Disabled WindZone GameObject contributes zero.
@@ -327,6 +352,42 @@ public sealed class TreeWindProbe : MonoBehaviour
             DestroyImmediate(terSph.terrainData);
             DestroyImmediate(terSph.gameObject);
             DestroyImmediate(wzSph.gameObject);
+
+            // 6g. Offset mesh.bounds.center (center = (0, 6, 0), extent = (1, 4, 0)) with spherical zone at y = 5:
+            // distinguishes AABB center = part.Position (target.y = 2 -> downward wind) vs part.Position + bounds.center (target.y = 8 -> upward wind).
+            var wzOff = MakeWindZone("T_SphOff", WindZoneMode.Spherical, new Vector3(47f, 5f, 46f), Quaternion.identity, 2.5f, 0.8f, 0f, 0f, radius: 12f);
+            var terOff = MakeTerrain("T_OffTer", LayerTerrain, Vector3.zero, new Vector3(100f, 10f, 100f), m_PrefabOffset, 0.5f, new Vector3(0.5f, 0f, 0.5f), 1.0f, 1.0f);
+            var pxOff = Capture(new Vector3(50f, 6f, 40f), new Vector3(50f, 6f, 50f), LayerTerrain);
+            RecVec4("terrain.offsetBoundsCenter.wind", pxOff[0]);
+            RecMat4("terrain.offsetBoundsCenter.bend", pxOff[1], pxOff[2], pxOff[3], pxOff[4]);
+            DestroyImmediate(terOff.terrainData);
+            DestroyImmediate(terOff.gameObject);
+            DestroyImmediate(wzOff.gameObject);
+        }
+
+        // 7. Post-LoadScene clock control: separates Time.timeSinceLevelLoad from Time.time.
+        {
+            for (int f = 0; f < 15; f++) yield return null;
+            SceneManager.LoadScene(0);
+            yield return null;
+            yield return null;
+            foreach (var c in FindObjectsByType<Camera>(FindObjectsSortMode.None))
+                if (c != m_Cam) c.enabled = false;
+            RecFloat("time.postLoadTime", Time.time);
+            RecFloat("time.postLoadSinceLevel", Time.timeSinceLevelLoad);
+
+            var wzPost = MakeWindZone("PostLoadPulse", WindZoneMode.Directional, Vector3.zero, Quaternion.Euler(0f, 37f, 0f), 1.8f, 0.9f, 0.8f, 2.5f);
+            var tPost = MakeStandaloneTree("S_PostLoad", LayerStandalone, Vector3.zero, Quaternion.identity, Vector3.one, true);
+            RecVec4("standalone.postLoadScenePulse", Capture(new Vector3(0f, 0f, -5f), Vector3.zero, LayerStandalone)[0]);
+            DestroyImmediate(tPost);
+
+            var terPost = MakeTerrain("T_PostLoad", LayerTerrain, Vector3.zero, new Vector3(100f, 10f, 100f), m_Prefab, 0.8f, new Vector3(0.25f, 0f, 0.25f), 1f, 1f);
+            var pxPost = Capture(new Vector3(25f, 2f, 15f), new Vector3(25f, 0f, 25f), LayerTerrain);
+            RecVec4("terrain.postLoadSceneBend.wind", pxPost[0]);
+            RecMat4("terrain.postLoadSceneBend.bend", pxPost[1], pxPost[2], pxPost[3], pxPost[4]);
+            DestroyImmediate(terPost.terrainData);
+            DestroyImmediate(terPost.gameObject);
+            DestroyImmediate(wzPost.gameObject);
         }
 
         m_Out.Append("{\"k\":\"complete\",\"v\":true}\n");

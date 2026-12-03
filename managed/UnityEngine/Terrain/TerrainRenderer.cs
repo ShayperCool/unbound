@@ -39,7 +39,7 @@ namespace UnityEngine
         /// from: it is made again only when they change.</summary>
         TerrainData m_HolesData;
         int m_HolesVersion = -1;
-        static readonly HashSet<string> s_Warned = new HashSet<string>();
+        internal static readonly HashSet<string> s_Warned = new HashSet<string>();
 
         internal static TerrainRenderer For(Terrain terrain)
         {
@@ -119,7 +119,7 @@ namespace UnityEngine
         /// <summary>The trees within the tree distance, each its prefab's meshes (a LODGroup's first
         /// level) at the tree's place, turned about up by its rotation and scaled by its width and
         /// height scales and the prefab's scale.</summary>
-        void CollectTrees(Terrain terrain, TerrainData data, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        internal void CollectTrees(Terrain terrain, TerrainData data, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
             var origin = terrain.GetPosition();
             if (m_TreesData != data || m_TreesVersion != data.m_TreesVersion || m_TreesOrigin != origin) BuildTrees(terrain, data, origin);
@@ -164,7 +164,7 @@ namespace UnityEngine
             AddBillboards(terrain, camera, distance, into);
         }
 
-        void BuildTrees(Terrain terrain, TerrainData data, Vector3 origin)
+        internal void BuildTrees(Terrain terrain, TerrainData data, Vector3 origin)
         {
             foreach (var part in m_Trees) part.Renderer.OnEngineDestroy();
             m_Trees.Clear();
