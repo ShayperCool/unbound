@@ -1115,12 +1115,14 @@ namespace UnityEngine.Video
         internal override void OnEngineDisable()
         {
             Stop();
+            FlushDeferredProviders();
             s_Active.Remove(this);
         }
 
         internal override void OnEngineDestroy()
         {
             Stop();
+            FlushDeferredProviders();
             ReleaseAudioClaims();
             s_Active.Remove(this);
             if (m_Texture != null) DestroyImmediate(m_Texture);

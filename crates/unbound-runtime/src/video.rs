@@ -852,6 +852,47 @@ impl AudioStream {
         }
     }
 
+    /// Pulls up to `out.len() / channels` already-decoded interleaved frames without zero-padding
+    /// when decoding has not caught up yet (used by `VideoAudioOutputMode.APIOnly`, both for
+    /// pre-buffering after `Prepare()` and while playing). Returns the number of frames written.
+    pub fn pull(&self, out: &mut [f32]) -> usize {
+        let Ok(mut state) = self.state.try_lock() else {
+            return 0;
+        };
+        let channels = self.channels.max(1);
+        let max_frames = out.len() / channels;
+        if max_frames == 0 {
+            return 0;
+        }
+        if state.hold >= 1.0 {
+            let held = max_frames.min(state.hold as usize);
+            state.hold -= held as f64;
+            return 0;
+        }
+        let taken = {
+            let mut queue = state.queue.lock().unwrap();
+            let n = (max_frames * channels).min(queue.len()) / channels * channels;
+            for (slot, sample) in out[..n].iter_mut().zip(queue.drain(..n)) {
+                *slot = sample;
+            }
+            n / channels
+        };
+        state.position += taken as f64;
+        if state.speed > 1.0 && taken > 0 {
+            state.skip += (state.speed - 1.0) * taken as f64;
+            let whole = state.skip.floor() as usize;
+            let dropped = {
+                let mut queue = state.queue.lock().unwrap();
+                let samples = (whole * channels).min(queue.len()) / channels * channels;
+                queue.drain(..samples);
+                samples / channels
+            };
+            state.skip -= dropped as f64;
+            state.position += dropped as f64;
+        }
+        taken
+    }
+
     /// How the sound given out stands against the pictures at `time` (seconds): more than
     /// [`AUDIO_DRIFT_SECONDS`] behind them, or more than the chunk the mixer reads ahead at this
     /// speed plus [`AUDIO_HOLD_SECONDS`] ahead, it starts again at their time; ahead by more than
@@ -962,6 +1003,17 @@ pub fn audio_control(
         .cloned()
         .context("no such video audio stream")?;
     stream.control(playing, speed, restart, sync)
+}
+
+pub fn audio_pull(id: u64, out: &mut [f32]) -> usize {
+    let stream = {
+        let streams = audio_streams().lock().unwrap();
+        streams.get(&id).cloned()
+    };
+    match stream {
+        Some(stream) => stream.pull(out),
+        None => 0,
+    }
 }
 
 pub fn audio_close(id: u64) {
@@ -1106,5 +1158,36 @@ mod audio_stream_tests {
         state.position = 3.0 * chunk;
         assert_eq!(s3.drift(&state, 0.0), Drift::InStep);
         assert_eq!(s3.drift(&state, 0.256 + 0.5), Drift::Restart);
+    }
+
+    #[test]
+    fn pull_returns_only_available_frames_without_zero_padding() {
+        let samples: Vec<f32> = (1..=8).map(|v| v as f32).collect();
+        let s = stream(&samples, true, 1.0, 10);
+        let mut out = [99.0; 6];
+        assert_eq!(s.pull(&mut out), 3);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        out.fill(99.0);
+        assert_eq!(s.pull(&mut out), 1);
+        assert_eq!(out, [7.0, 8.0, 99.0, 99.0, 99.0, 99.0]);
+        assert_eq!(s.pull(&mut out), 0);
+        assert_eq!(s.state.lock().unwrap().position, 4.0);
+    }
+
+    #[test]
+    fn pull_prebuffers_and_respects_hold_and_double_speed() {
+        let samples: Vec<f32> = (1..=8).flat_map(|f| [f as f32, -(f as f32)]).collect();
+        // Pre-buffering pulls decoded frames even before playback starts.
+        let pre = stream(&samples, false, 1.0, 10);
+        let mut out = [0.0; 4];
+        assert_eq!(pre.pull(&mut out), 2);
+        assert_eq!(out, [1.0, -1.0, 2.0, -2.0]);
+
+        let fast = stream(&samples, true, 2.0, 10);
+        assert_eq!(fast.pull(&mut out), 2);
+        assert_eq!(out, [1.0, -1.0, 2.0, -2.0]);
+        assert_eq!(fast.pull(&mut out), 2);
+        assert_eq!(out, [5.0, -5.0, 6.0, -6.0]);
+        assert_eq!(fast.state.lock().unwrap().position, 8.0);
     }
 }

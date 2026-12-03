@@ -1076,7 +1076,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             Ok(json!({ "id": id, "alpha": alpha }).to_string())
         }
         "video-audio-open" => {
-            // A video's audio track as the data of streamed clip `clip` (made by the managed side).
+            // A video's audio track decoded by ffmpeg: when `clip != 0`, attached as the data of
+            // streamed clip `clip` (AudioSource/Direct); when `clip == 0`, pulled directly by
+            // `video_audio_pull` (APIOnly).
             #[derive(serde::Deserialize)]
             struct Request {
                 clip: u64,
@@ -1087,10 +1089,12 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             let r: Request = serde_json::from_str(request)?;
             let (id, stream) = crate::video::audio_open(&r.path, r.track, r.channels, r.rate);
-            let provider = crate::audio::StreamProvider(std::sync::Arc::new(move |out: &mut [f32]| stream.provide(out)));
-            if !state().audio.mixer().set_clip_provider(r.clip, provider) {
-                crate::video::audio_close(id);
-                anyhow::bail!("no streamed clip {} for a video's audio", r.clip);
+            if r.clip != 0 {
+                let provider = crate::audio::StreamProvider(std::sync::Arc::new(move |out: &mut [f32]| stream.provide(out)));
+                if !state().audio.mixer().set_clip_provider(r.clip, provider) {
+                    crate::video::audio_close(id);
+                    anyhow::bail!("no streamed clip {} for a video's audio", r.clip);
+                }
             }
             Ok(json!({ "id": id }).to_string())
         }

@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 104;
+        internal const uint CurrentVersion = 105;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -259,5 +259,10 @@ namespace Unbound.Runtime
         /// error message otherwise.
         /// </summary>
         internal delegate* unmanaged<float*, int, uint*, int, float*, float, float, float, float, float*, NativeBuffer*, int> UnwrapPerTriangleUv;
+        /// <summary>
+        /// (stream id, out interleaved float samples, sample capacity): writes whole decoded frames
+        /// without zero-padding and returns the number of frames written (0 when paused/empty).
+        /// </summary>
+        internal delegate* unmanaged<ulong, float*, int, int> VideoAudioPull;
     }
 }
