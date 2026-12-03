@@ -197,7 +197,7 @@ namespace Unbound.Runtime
                 if (!ObjectMotion(item, out var previous, out bool moving, out bool force, srp: false) || !moving) continue;
                 var info = ShaderPassInfo.Of(item.Material.shader);
                 int own = -1;
-                if (info != null && !item.Material.PassDisabled("MotionVectors"))
+                if (info != null && (Compat.RenderingMeasured || !item.Material.PassDisabled("MotionVectors")))
                     for (int p = 0; p < info.Passes.Count; p++)
                         if (info.LightMode(p) == "MotionVectors") { own = p; break; }
                 // Set right before the draw: no other draw may take them.
@@ -239,13 +239,18 @@ namespace Unbound.Runtime
             var renderer = item.Renderer;
             // Queued Graphics.Render* draws with RenderParams.motionVectorMode != Camera
             // (measured on Unity 6000.0.71f1, tests/projects/renderparams):
-            // - SRP: Object uses prevObjectToWorld (or identity when null) with moving = (previous != Model);
-            //   ForceNoMotion uses identity with forceNoMotion = true and moving = true.
-            // - Built-in RP: Object without prevObjectToWorld falls back to camera motion (returns false);
-            //   Object with prevObjectToWorld uses it; ForceNoMotion zeroes camera motion.
+            // - RenderMeshInstanced (MeshInstanceCount > 0) does not draw object motion vectors
+            //   in either SRP or Built-in RP (plain Matrix4x4[] data).
+            // - SRP (other 7 methods): Object uses prevObjectToWorld (or identity when null) with
+            //   moving = (!prev.HasValue || prev != Model); ForceNoMotion uses identity with
+            //   forceNoMotion = true and moving = true.
+            // - Built-in RP (other 7 methods): Object without prevObjectToWorld falls back to camera
+            //   motion (returns false); Object with prevObjectToWorld uses it; ForceNoMotion zeroes
+            //   camera motion.
             if (renderer == null)
             {
                 if (!Compat.RenderingMeasured || item.Lighting == null) return false;
+                if (item.Setup is { MeshInstanceCount: > 0 }) return false;
                 var qMode = item.MotionVectorMode;
                 if (qMode == MotionVectorGenerationMode.Camera) return false;
                 if (qMode == MotionVectorGenerationMode.ForceNoMotion)
@@ -263,7 +268,7 @@ namespace Unbound.Runtime
                     return true;
                 }
                 previous = item.PrevObjectToWorld ?? Matrix4x4.identity;
-                moving = previous != item.Model;
+                moving = !item.PrevObjectToWorld.HasValue || item.PrevObjectToWorld.Value != item.Model;
                 return true;
             }
             // A draw a script set up has no object motion; an effect's draws are set up as its

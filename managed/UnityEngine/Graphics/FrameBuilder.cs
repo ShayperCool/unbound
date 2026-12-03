@@ -1088,9 +1088,7 @@ namespace Unbound.Runtime
                     if (shadows.HasValue ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
                     if ((filtering.layerMask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
                     if ((filtering.renderingLayerMask & renderer.renderingLayerMask) == 0) continue;
-                    if (filtering.excludeMotionVectorObjects && (Compat.RenderingMeasured
-                        ? renderer.motionVectorGenerationMode != MotionVectorGenerationMode.Camera
-                        : renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object)) continue;
+                    if (!Compat.RenderingMeasured && filtering.excludeMotionVectorObjects && renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) continue;
                     if (!allLayers)
                     {
                         int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(renderer));
@@ -1127,8 +1125,6 @@ namespace Unbound.Runtime
                     stripLight, shadowCamDistances, shadowSpherical, shadowCamPos, shadowCamForward,
                     q.Layer, true)) continue;
                 if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
-                if (!shadows.HasValue && Compat.RenderingMeasured && filtering.excludeMotionVectorObjects
-                    && q.MotionVectorMode != MotionVectorGenerationMode.Camera) continue;
                 if (!defaultSortingLayer) continue;
                 if (ProceduralMeshes.IsIndirectQuads(q))
                 {
@@ -1172,8 +1168,9 @@ namespace Unbound.Runtime
             var items = CollectionsMarshal.AsSpan(s_Items);
             if (s_Order.Length < items.Length) s_Order = new int[Math.Max(items.Length, s_Order.Length * 2)];
             int count = 0;
+            bool excludeMotion = Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
             for (int i = 0; i < items.Length; i++)
-                if (!LeftOut(items[i], range, drawing, motion)) s_Order[count++] = i;
+                if (!LeftOut(items[i], range, drawing, motion, excludeMotion)) s_Order[count++] = i;
             var order = s_Order.AsSpan(0, count);
             SortRendererList(s_Items, order, sorting.criteria);
 
@@ -1278,10 +1275,19 @@ namespace Unbound.Runtime
         static int[] s_Order = new int[64];
 
         /// <summary>Whether a renderer list leaves a collected draw out: outside its queues or
-        /// LightModes, or with every matching pass disabled by the material (an override draws the
-        /// eligible object even so, and so does an object that moved its motion vector pass).</summary>
-        static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion)
+        /// LightModes, excluded by <see cref="FilteringSettings.excludeMotionVectorObjects"/>
+        /// (mode != Camera with an enabled MotionVectors pass, measured on Unity 6000.0.71f1,
+        /// tests/projects/renderparams), or with every matching pass disabled by the material (an
+        /// override draws the eligible object even so, and so does an object that moved its motion
+        /// vector pass).</summary>
+        static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion = false)
         {
+            if (excludeMotion && item.Dots == null)
+            {
+                var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
+                if (mode != MotionVectorGenerationMode.Camera && (item.Material == null || !item.Material.PassDisabled("MotionVectors")))
+                    return true;
+            }
             if (OutsideList(item.Material, item.Queue, range, s_PassTagScratch)) return true;
             var info = ShaderPassInfo.Of(item.Material.shader);
             if (info == null) return false;
@@ -1341,18 +1347,30 @@ namespace Unbound.Runtime
         const uint DefaultRenderingLayerMask = 1u;
         /// <summary>The boxed unity_RenderingLayer of each mask drawn (a box is never changed).</summary>
         static readonly Dictionary<uint, object> s_RenderingLayerValues = new Dictionary<uint, object>();
+        /// <summary>Shared read-only dictionary for Built-in RP draws with no per-draw properties
+        /// (unity_RenderingLayer.x = 0, measured on Unity 6000.0.71f1, tests/projects/renderparams):
+        /// avoids copying a pooled dictionary on every null-property Built-in RP draw.</summary>
+        static readonly Dictionary<int, object> s_ZeroRenderingLayerProperties = new Dictionary<int, object>(1)
+        {
+            [s_RenderingLayerId] = new Vector4(0f, 0f, 0f, 0f),
+        };
 
         /// <summary>A draw's properties with its rendering layer mask (a renderer's, or a
         /// Graphics.RenderMesh draw's RenderParams.renderingLayerMask) as unity_RenderingLayer.x,
         /// the mask's bits as a float, as URP's shaders read it with asuint: URP's light layers
         /// light a renderer by it (Unity 6000.0.71f1, tests/projects/urp paths-opengl
-        /// light_layers). A mask equal to the native default, or no mask (an engine-made draw),
-        /// keeps the properties as they are. The draw's own value of the constant wins (Unbound's
-        /// choice, as for unity_LightData in a block; unmeasured for this constant).</summary>
-        internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties)
+        /// light_layers). In Built-in RP (<paramref name="srp"/> == false under
+        /// <see cref="Compat.RenderingMeasured"/>), unity_RenderingLayer.x is 0 (measured:
+        /// tests/projects/renderparams builtin.rlm.*). A mask equal to the native default, or no
+        /// mask (an engine-made draw), keeps the properties as they are. The draw's own value of
+        /// the constant wins (Unbound's choice, as for unity_LightData in a block; unmeasured for
+        /// this constant).</summary>
+        internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, bool srp = true)
         {
             if (renderingLayerMask is not uint mask) return properties;
+            if (!srp && Compat.RenderingMeasured) mask = 0u;
             if (mask == DefaultRenderingLayerMask || (properties != null && properties.ContainsKey(s_RenderingLayerId))) return properties;
+            if (mask == 0u && properties == null) return s_ZeroRenderingLayerProperties;
             if (!s_RenderingLayerValues.TryGetValue(mask, out var value))
                 s_RenderingLayerValues[mask] = value = new Vector4(BitConverter.Int32BitsToSingle((int)mask), 0f, 0f, 0f);
             var merged = DrawPropertyPool.Copy(properties);
@@ -1390,8 +1408,7 @@ namespace Unbound.Runtime
                 properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, srp);
             }
             var rlm = item.Renderer != null ? item.Renderer.renderingLayerMask : item.RenderingLayerMask;
-            if (!srp && Compat.RenderingMeasured && rlm.HasValue) rlm = 0u;
-            properties = WithRenderingLayer(rlm, properties);
+            properties = WithRenderingLayer(rlm, properties, srp);
             if (extra != null)
             {
                 var merged = DrawPropertyPool.Copy(properties);

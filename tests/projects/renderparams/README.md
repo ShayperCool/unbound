@@ -8,14 +8,15 @@ byte-identical Linux GPU batch Editor captures in `Reference/unity-6000.0.71f1/`
 
 * `defaults.*`: `new RenderParams(mat)` default `renderingLayerMask` (`1`), `rendererPriority` (`0`),
   and `motionVectorMode` (`0` = `Camera`).
-* `builtin.rlm.*`: Built-in RP `asuint(unity_RenderingLayer.x)` readback for `RenderMesh` and a
-  scene `MeshRenderer` with non-default `renderingLayerMask`.
+* `builtin.rlm.*`: Built-in RP `asuint(unity_RenderingLayer.x)` readback (`0`) for `RenderMesh`,
+  a scene `MeshRenderer`, and `CommandBuffer.DrawRenderer` with non-default `renderingLayerMask`.
 * `builtin.prio.*`: Built-in RP ignores `RenderParams.rendererPriority` (swapping priorities does
   not flip the winner).
-* `builtin.mv.*`, `builtin.mvCamMove.*`: Built-in RP `_CameraMotionVectorsTexture` velocity for
-  `RenderMesh` under static and moving cameras across `Camera`, `Object` with shifted
-  `prevObjectToWorld`, `Object` with identical `prevObjectToWorld`, `Object` with `prevObjectToWorld = null`
-  (falls back to camera motion), and `ForceNoMotion` (zeroes camera motion).
+* `builtin.mv.*`, `builtin.mvCamMove.*`: Built-in RP `_CameraMotionVectorsTexture` velocity under
+  static and moving cameras across `RenderMesh` (`Camera`, `Object` with shifted/same/null
+  `prevObjectToWorld`, `ForceNoMotion`), `RenderMeshInstanced` (plain `Matrix4x4[]` falls back to
+  camera motion), `RenderMeshPrimitives`, `RenderMeshIndirect`, and `RenderPrimitives` (enabled and
+  disabled `"MotionVectors"` pass).
 * `rlm.<method>.*`: `FilteringSettings.renderingLayerMask` inclusion/exclusion and shader
   `asuint(unity_RenderingLayer.x)` readback across all eight `Graphics.Render*` methods
   (`RenderMesh`, `RenderMeshInstanced`, `RenderPrimitives`, `RenderMeshPrimitives`,
@@ -24,11 +25,13 @@ byte-identical Linux GPU batch Editor captures in `Reference/unity-6000.0.71f1/`
 * `prio.<method>.*`, `prio.mixed.*`: `SortingCriteria.RendererPriority` draw ordering (lower first,
   higher last) across all eight `Graphics.Render*` methods and mixed against a scene `MeshRenderer`.
 * `srp.exclMv.*`: `FilteringSettings.excludeMotionVectorObjects = true` for scene `MeshRenderer`
-  and `RenderParams` draws across `Camera` (kept), `Object` (excluded), and `ForceNoMotion` (excluded).
+  and `RenderParams` draws across `Camera` (kept), `Object` (excluded when `"MotionVectors"` pass
+  is enabled; kept when disabled), and `ForceNoMotion` (excluded when enabled; kept when disabled).
 * `srp.mv.*`, `srp.mvDisabled.*`: SRP `PerObjectData.MotionVectors` pass drawing (enabled and
   disabled `"MotionVectors"` pass) and `unity_MatrixPreviousM` / `unity_MotionVectorsParams`
-  readback across `Camera`, `Object` (`prevTranslated`, `curShift`, `null`), `ForceNoMotion`,
-  `RenderPrimitives`, and `RenderMeshPrimitives`.
+  readback across all eight `Graphics.Render*` methods (`RenderMesh` with shifted/same/null
+  `prevObjectToWorld` including identity `objectToWorld`, `RenderMeshInstanced` plain `Matrix4x4[]`
+  returning `"none"`, and all six procedural/indirect/indexed methods).
 
     python3 tests/projects/renderparams/run.py record --label L   # twice, then publish
     python3 tests/projects/renderparams/run.py publish L1 L2

@@ -173,6 +173,26 @@ namespace UnityEngine.Tests
             Assert.False(fSrp);
             Assert.False(FrameBuilder.ObjectMotion(noPrevItem, out _, out _, out _, srp: false));
 
+            // Object with prevObjectToWorld == null at identity Model: SRP still reports moving = true
+            // (matches srp.mvDisabled.identityNoPrev / procObject / meshPrimObject), Built-in falls back to camera motion.
+            var identityNoPrevItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = Matrix4x4.identity, MotionVectorMode = MotionVectorGenerationMode.Object, PrevObjectToWorld = null };
+            Assert.True(FrameBuilder.ObjectMotion(identityNoPrevItem, out pSrp, out mSrp, out fSrp, srp: true));
+            Assert.Equal(Matrix4x4.identity, pSrp);
+            Assert.True(mSrp);
+            Assert.False(fSrp);
+            Assert.False(FrameBuilder.ObjectMotion(identityNoPrevItem, out _, out _, out _, srp: false));
+
+            // RenderMeshInstanced (MeshInstanceCount > 0): returns false in both SRP and Built-in RP.
+            var instItem = new FrameBuilder.DrawItem
+            {
+                Lighting = ImmediateLighting.Default,
+                Model = cur,
+                Setup = new DrawSetup { Instances = 1, MeshInstance = 0, MeshInstanceCount = 1 },
+                MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion,
+            };
+            Assert.False(FrameBuilder.ObjectMotion(instItem, out _, out _, out _, srp: true));
+            Assert.False(FrameBuilder.ObjectMotion(instItem, out _, out _, out _, srp: false));
+
             // ForceNoMotion: forceNoMotion = true, moving = true; SRP previous = identity, Built-in previous = Model.
             var forceItem = new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, Model = cur, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
             Assert.True(FrameBuilder.ObjectMotion(forceItem, out pSrp, out mSrp, out fSrp, srp: true));
@@ -183,6 +203,42 @@ namespace UnityEngine.Tests
             Assert.Equal(cur, pBi);
             Assert.True(mBi);
             Assert.True(fBi);
+        }
+
+        struct CustomInstancedData
+        {
+            public Matrix4x4 objectToWorld;
+            public Matrix4x4 prevObjectToWorld;
+        }
+
+        [Fact]
+        public void BuiltinRenderingLayerUsesZeroFastPathAndCustomInstancedMotionWarns()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            // Built-in RP (srp: false) returns shared zero-mask dictionary for null properties without copying.
+            var a = FrameBuilder.WithRenderingLayer(36u, null, srp: false);
+            var b = FrameBuilder.WithRenderingLayer(1u, null, srp: false);
+            Assert.Same(a, b);
+            int rlmId = Shader.PropertyToID("unity_RenderingLayer");
+            Assert.Equal(0, BitConverter.SingleToInt32Bits(((Vector4)a[rlmId]).x));
+
+            var logs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Stubs.Forget("Graphics.RenderMeshInstanced custom struct prevObjectToWorld");
+            try
+            {
+                Debug.unityLogger.logHandler = new CaptureHandler(logs);
+                var mesh = MakeQuad();
+                var mat = MakeMaterial(instancing: true);
+                var rp = new RenderParams(mat) { motionVectorMode = MotionVectorGenerationMode.Object };
+                Graphics.RenderMeshInstanced(rp, mesh, 0, new[] { new CustomInstancedData { objectToWorld = Matrix4x4.identity, prevObjectToWorld = Matrix4x4.identity } });
+                Assert.Contains(logs, m => m.Contains("custom struct prevObjectToWorld", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Stubs.Forget("Graphics.RenderMeshInstanced custom struct prevObjectToWorld");
+            }
         }
 
         [Fact]
