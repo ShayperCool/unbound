@@ -390,6 +390,37 @@ public sealed class ParticleLightsProbe : MonoBehaviour
             Cleanup(ps, tpl);
         }
         {
+            // In-range 3D billboard control: d = 0.5 < sqrt(0.2*2.0) = 0.6325, while size.x = 0.2 < 0.5.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 1.0f);
+            var ps = MakeSystem("ps_size_3d_bb_hit", tpl, (s, r) =>
+            {
+                var m = s.main; m.startSize3D = true;
+                var l = s.lights; l.sizeAffectsRange = true;
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+            });
+            ps.Play();
+            EmitOne(ps, new Vector3(0f, 0f, -0.5f), Vector3.zero, new Color32(255, 255, 255, 255), size3D: new Vector3(0.2f, 2.0f, 4.0f));
+            yield return null;
+            RecordRgb("size.3dBillboardHit", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
+            // 3D size supplied via EmitParams.startSize3D while main.startSize3D == false.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 1.0f);
+            var ps = MakeSystem("ps_size_3d_ep_only", tpl, (s, r) =>
+            {
+                var m = s.main; m.startSize3D = false;
+                var l = s.lights; l.sizeAffectsRange = true;
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = m_UnitQuad;
+            });
+            ps.Play();
+            EmitOne(ps, new Vector3(0f, 0f, -0.8f), Vector3.zero, new Color32(255, 255, 255, 255), size3D: new Vector3(0.2f, 2.0f, 4.0f));
+            yield return null;
+            RecordRgb("size.3dEmitParamsOnly", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
             var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 1.0f);
             var ps = MakeSystem("ps_size_3d_mesh", tpl, (s, r) =>
             {
@@ -405,8 +436,8 @@ public sealed class ParticleLightsProbe : MonoBehaviour
             Cleanup(ps, tpl);
         }
         {
-            // Non-uniform transform scale (1, 4, 2) -> cbrt(8) = 2.0 -> range 1.0 * 2.0 = 2.0 > 1.2!
-            var tpl = MakeTemplate(LightType.Point, Color.white, 3f, 1.0f);
+            // Non-uniform transform scale (1, 4, 2) -> cbrt(8) = 2.0 -> unsaturated intensity 0.8 pins cbrt over arithmetic mean (2.333) and max (4.0).
+            var tpl = MakeTemplate(LightType.Point, Color.white, 0.8f, 1.0f);
             var ps = MakeSystem("ps_scale", tpl, (s, r) =>
             {
                 var m = s.main; m.scalingMode = ParticleSystemScalingMode.Hierarchy;
@@ -416,6 +447,20 @@ public sealed class ParticleLightsProbe : MonoBehaviour
             EmitOne(ps, new Vector3(0f, 0f, -1.2f), Vector3.zero, new Color32(255, 255, 255, 255));
             yield return null;
             RecordRgb("scale.nonUniform", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Zero transform scale with huge template range: checks whether scale is clamped to 1e-5 or collapses range to 0.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 2f, 100000f);
+            var ps = MakeSystem("ps_scale_zero", tpl, (s, r) =>
+            {
+                var m = s.main; m.scalingMode = ParticleSystemScalingMode.Hierarchy;
+            });
+            ps.transform.localScale = Vector3.zero;
+            ps.Play();
+            EmitOne(ps, new Vector3(0f, 0f, -0.5f), Vector3.zero, new Color32(255, 255, 255, 255));
+            yield return null;
+            RecordRgb("scale.zeroLargeRange", RenderAndSample());
             Cleanup(ps, tpl);
         }
 
@@ -635,6 +680,61 @@ public sealed class ParticleLightsProbe : MonoBehaviour
             EmitOne(ps, new Vector3(0f, 0f, -0.5f), Vector3.zero, new Color32(255, 255, 255, 255));
             ps.Simulate(0.05f, false, false);
             RecordRgb("life.simulateImmediate", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Tiny template intensity (< 0.001) scaled up by LightsModule.intensity multiplier -> product 1.0.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 0.0005f, 3f);
+            var ps = MakeSystem("ps_tiny_tpl_intensity", tpl, (s, r) => { var l = s.lights; l.intensity = 2000f; });
+            ps.Play();
+            EmitOne(ps, new Vector3(0f, 0f, -0.5f), Vector3.zero, new Color32(255, 255, 255, 255));
+            yield return null;
+            RecordRgb("template.tinyIntensityScaledUp", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
+            // New particle added via SetParticles on an empty system with lights enabled.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 2f, 3f);
+            var ps = MakeSystem("ps_setparticles_new", tpl, null);
+            ps.Play();
+            var arr = new[]
+            {
+                new ParticleSystem.Particle
+                {
+                    position = new Vector3(0f, 0f, -0.5f),
+                    velocity = Vector3.zero,
+                    startColor = new Color32(255, 255, 255, 255),
+                    startSize = 1f,
+                    remainingLifetime = 10f,
+                    startLifetime = 10f,
+                    randomSeed = 1234u,
+                },
+            };
+            ps.SetParticles(arr, 1);
+            yield return null;
+            RecordRgb("dist.setParticlesNewSlot", RenderAndSample());
+            Cleanup(ps, tpl);
+        }
+        {
+            // Particle emitted via 1-arg Emit(Particle) on an empty system with lights enabled.
+            var tpl = MakeTemplate(LightType.Point, Color.white, 2f, 3f);
+            var ps = MakeSystem("ps_emit_particle", tpl, null);
+            ps.Play();
+            var p = new ParticleSystem.Particle
+            {
+                position = new Vector3(0f, 0f, -0.5f),
+                velocity = Vector3.zero,
+                startColor = new Color32(255, 255, 255, 255),
+                startSize = 1f,
+                remainingLifetime = 10f,
+                startLifetime = 10f,
+                randomSeed = 5678u,
+            };
+#pragma warning disable 618
+            ps.Emit(p);
+#pragma warning restore 618
+            yield return null;
+            RecordRgb("dist.emitLegacyParticle", RenderAndSample());
             Cleanup(ps, tpl);
         }
 

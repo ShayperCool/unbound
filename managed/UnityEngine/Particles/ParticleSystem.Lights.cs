@@ -44,24 +44,25 @@ namespace UnityEngine
             m_LightAccumulator = 0f;
         }
 
-        void StartLights(int fromIndex, int count, int paddedCount)
+        void StartLights(int fromIndex, int count, int paddedCount, bool stampPadding = false)
         {
             if (!m_Lights.enabled || count <= 0) return;
             if (!Compat.RenderingMeasured) return;
             EnsureModuleRandom();
-            float ratio = m_Lights.ratio;
+            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
             if (m_Lights.useRandomDistribution)
             {
                 int total = Math.Max(count, paddedCount);
+                int writeCount = stampPadding ? total : count;
                 for (int i = 0; i < total; i++)
                 {
                     if (ratio == 0f)
                     {
-                        if (i < count) m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
+                        if (i < writeCount) m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
                         continue;
                     }
                     float u = m_LightsRandom.NextValue();
-                    if (i < count)
+                    if (i < writeCount)
                     {
                         if (u <= ratio) m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
                         else m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
@@ -70,18 +71,49 @@ namespace UnityEngine
             }
             else
             {
-                for (int i = 0; i < count; i++)
+                StartLightsAccumulator(fromIndex, count, ratio);
+            }
+        }
+
+        void StartLightsRandom(int fromIndex, int lanes)
+        {
+            if (!m_Lights.enabled || !m_Lights.useRandomDistribution || lanes <= 0) return;
+            if (!Compat.RenderingMeasured) return;
+            EnsureModuleRandom();
+            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
+            for (int i = 0; i < lanes; i++)
+            {
+                if (ratio == 0f)
                 {
-                    m_LightAccumulator += ratio;
-                    if (m_LightAccumulator >= 1f)
-                    {
-                        m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
-                        m_LightAccumulator -= 1f;
-                    }
-                    else
-                    {
-                        m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
-                    }
+                    m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
+                    continue;
+                }
+                if (m_LightsRandom.NextValue() <= ratio) m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
+                else m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
+            }
+        }
+
+        void StartLightsNonRandom(int fromIndex, int count)
+        {
+            if (!m_Lights.enabled || m_Lights.useRandomDistribution || count <= 0) return;
+            if (!Compat.RenderingMeasured) return;
+            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
+            StartLightsAccumulator(fromIndex, count, ratio);
+        }
+
+        void StartLightsAccumulator(int fromIndex, int count, float ratio)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                m_LightAccumulator += ratio;
+                if (m_LightAccumulator >= 1f)
+                {
+                    m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
+                    m_LightAccumulator -= 1f;
+                }
+                else
+                {
+                    m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
                 }
             }
         }
@@ -114,7 +146,7 @@ namespace UnityEngine
             int used = 0;
             if (L.enabled && template != null && !template.m_Destroyed && m_GameObject != null && m_GameObject.activeInHierarchy)
             {
-                var psRenderer = m_GameObject.GetComponent<ParticleSystemRenderer>();
+                var psRenderer = CullingRenderer;
                 bool templateTypeOk = template.type == LightType.Point || template.type == LightType.Spot;
                 if (template.type == LightType.Box || template.type == LightType.Pyramid)
                     Stubs.Ignored("ParticleSystem.LightsModule Box/Pyramid template light",
@@ -159,7 +191,7 @@ namespace UnityEngine
                         if (L.sizeAffectsRange)
                         {
                             var size = CurrentSize3D(ref p);
-                            if (!m_Main.startSize3D && (p.m_Flags & Particle.FlagSize3DSet) == 0)
+                            if (!m_Storage3DSize)
                                 range *= size.x;
                             else if (isMeshRenderer)
                                 range *= MathF.Cbrt(Mathf.Max(0f, size.x * size.y * size.z));
