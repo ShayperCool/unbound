@@ -49,8 +49,7 @@ namespace UnityEngine
     public sealed partial class WebCamTexture : Texture
     {
         const string NoCameraDeviceName = "no camera available.";
-        // Linear buffer format of Unity 6000.0.71f1's WebCamTexture backing buffer (TextureFormat.ARGB32 linear).
-        const Experimental.Rendering.GraphicsFormat DefaultBufferGraphicsFormat = (Experimental.Rendering.GraphicsFormat)88;
+        static int s_VideoDeviceCheck; // 0 = unchecked, 1 = none, 2 = present
 
         string m_DeviceName;
         int m_RequestedWidth;
@@ -86,8 +85,20 @@ namespace UnityEngine
 
         static bool HasVideoDevices()
         {
-            try { return Directory.GetFiles("/dev", "video*").Length > 0; }
-            catch (Exception) { return false; }
+            int state = s_VideoDeviceCheck;
+            if (state != 0) return state == 2;
+            bool found = false;
+            try
+            {
+                if (Directory.Exists("/dev"))
+                {
+                    using var enumerator = Directory.EnumerateFiles("/dev", "video*").GetEnumerator();
+                    found = enumerator.MoveNext();
+                }
+            }
+            catch (Exception) { found = false; }
+            s_VideoDeviceCheck = found ? 2 : 1;
+            return found;
         }
 
         public static WebCamDevice[] devices
@@ -114,7 +125,10 @@ namespace UnityEngine
         internal override Experimental.Rendering.GraphicsFormat GraphicsFormatOf()
         {
             ThrowIfNullArgument(this, "texture");
-            return Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured ? DefaultBufferGraphicsFormat : base.GraphicsFormatOf();
+            return Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured
+                ? Experimental.Rendering.GraphicsFormatUtility.Texture2DGraphicsFormat(
+                    TextureFormat.ARGB32, QualitySettings.activeColorSpace == ColorSpace.Linear)
+                : base.GraphicsFormatOf();
         }
 
         public bool isPlaying
@@ -178,12 +192,14 @@ namespace UnityEngine
         {
             get
             {
+                ThrowIfDestroyed();
                 if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured) return m_AutoFocusPoint;
                 Vector2 p = internalAutoFocusPoint;
                 return p.x < 0f ? null : p;
             }
             set
             {
+                ThrowIfDestroyed();
                 if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
                 {
                     m_AutoFocusPoint = value;

@@ -1,0 +1,68 @@
+{"k":"colorSpace","v":"Linear"}
+{"k":"devices.len","v":"ok:0"}
+{"k":"ctor.default","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.emptyName","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.nullName","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.named","v":"ok:dev=cam|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.wh","v":"ok:dev=no camera available.|req=320x240@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.whFps","v":"ok:dev=no camera available.|req=320x240@15|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.namedWh","v":"ok:dev=cam|req=320x240@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.namedWhFps","v":"ok:dev=cam|req=320x240@15|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"ctor.negative","v":"ok:dev=no camera available.|req=-10x-20@-5|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"set.device.custom","v":"ok:custom"}
+{"k":"set.device.empty","v":"ok:no camera available."}
+{"k":"set.device.null","v":"ok:no camera available."}
+{"k":"set.device.again","v":"ok:again"}
+{"k":"set.requested","v":"ok:640x480@29.5"}
+{"k":"af.internal.initial","v":"ok:(-1,-1)"}
+{"k":"set.af.valid","v":"ok:null"}
+{"k":"af.internal.afterSet","v":"ok:(-1,-1)"}
+{"k":"set.af.null","v":"ok:null"}
+{"k":"set.af.neg","v":"ok:null"}
+{"k":"set.af.gt1","v":"ok:null"}
+{"k":"life.afterPlay","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"life.afterPause","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"life.afterStop","v":"ok:dev=no camera available.|req=0x0@0|sz=16x16|gf=87|read=True|srgb=True|dim=2|mip=1|aniso=1|flt=1|wrap=0|play=False|upd=False|rot=0|mir=False|depth=False|af=null"}
+{"k":"pix.getPixel.0_0","v":"ok:(0,0,0,1)"}
+{"k":"pix.getPixel.neg","v":"ok:(0,0,0,1)"}
+{"k":"pix.getPixel.oob","v":"ok:(0,0,0,1)"}
+{"k":"pix.getPixels.all","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels.rect","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels.rectOob","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels.rectZero","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels.rectNeg","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels32.all","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels32.bufSame","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: webcam is not running. (Texture '')"}
+{"k":"pix.getPixels32.bufSmall","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: the size of data to be written is outside the target buffer bounds. (Texture '')"}
+{"k":"pix.getPixels32.bufNull","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: webcam is not running. (Texture '')"}
+{"k":"pix.named.getPixels","v":"throw:System.ArgumentException:WebCamTexture.GetPixels: webcam is not running. (Texture 'MyCam')"}
+{"k":"pix.named.getPixels32Small","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: the size of data to be written is outside the target buffer bounds. (Texture 'MyCam')"}
+{"k":"pix.named.getPixels32All","v":"throw:System.ArgumentException:WebCamTexture.GetPixels32: webcam is not running. (Texture 'MyCam')"}
+{"k":"dead.deviceName","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.deviceName.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.graphicsFormat","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object. Parameter name: texture"}
+{"k":"dead.isReadable","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.isDataSRGB","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.play","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.pause","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.stop","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.isPlaying","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedFPS.get","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedFPS.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedWidth.get","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedWidth.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedHeight.get","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.requestedHeight.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.videoRotationAngle","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.videoVerticallyMirrored","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.didUpdateThisFrame","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.autoFocusPoint.get","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.autoFocusPoint.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.internalAutoFocusPoint.get","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.internalAutoFocusPoint.set","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.isDepth","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.getPixel","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.getPixels","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.getPixels32","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"dead.getPixels32Small","v":"throw:UnityEngine.MissingReferenceException:The object of type 'UnityEngine.WebCamTexture' has been destroyed but you are still trying to access it.\nYour script should either check if it is null or you should not destroy the object."}
+{"k":"complete","v":true}

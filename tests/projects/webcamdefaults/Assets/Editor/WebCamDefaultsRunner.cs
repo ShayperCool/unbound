@@ -54,6 +54,8 @@ public static class WebCamDefaultsRunner
     static string TryEval(Func<string> fn)
     {
         try { return "ok:" + fn(); }
+        catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException != null)
+        { return "throw:" + tie.InnerException.GetType().FullName + ":" + tie.InnerException.Message; }
         catch (Exception e) { return "throw:" + e.GetType().FullName + ":" + e.Message; }
     }
 
@@ -70,12 +72,13 @@ public static class WebCamDefaultsRunner
     {
         return string.Format(
             CultureInfo.InvariantCulture,
-            "dev={0}|req={1}x{2}@{3:R}|sz={4}x{5}|gf={6}|read={7}|dim={8}|mip={9}|aniso={10}|flt={11}|wrap={12}|play={13}|upd={14}|rot={15}|mir={16}|depth={17}|af={18}",
+            "dev={0}|req={1}x{2}@{3:R}|sz={4}x{5}|gf={6}|read={7}|srgb={8}|dim={9}|mip={10}|aniso={11}|flt={12}|wrap={13}|play={14}|upd={15}|rot={16}|mir={17}|depth={18}|af={19}",
             w.deviceName ?? "<null>",
             w.requestedWidth, w.requestedHeight, w.requestedFPS,
             w.width, w.height,
             (int)w.graphicsFormat,
             w.isReadable,
+            w.isDataSRGB,
             (int)w.dimension,
             w.mipmapCount,
             w.anisoLevel,
@@ -99,6 +102,7 @@ public static class WebCamDefaultsRunner
 
         try
         {
+            Emit("colorSpace", QualitySettings.activeColorSpace.ToString());
             Emit("devices.len", TryEval(() => WebCamTexture.devices.Length.ToString(CultureInfo.InvariantCulture)));
 
             var wDef = new WebCamTexture();
@@ -229,11 +233,32 @@ public static class WebCamDefaultsRunner
             var wDead = new WebCamTexture("deadCam");
             UnityEngine.Object.DestroyImmediate(wDead);
             Emit("dead.deviceName", TryEval(() => wDead.deviceName));
+            Emit("dead.deviceName.set", TryEval(() => { wDead.deviceName = "x"; return "set"; }));
             Emit("dead.graphicsFormat", TryEval(() => ((int)wDead.graphicsFormat).ToString(CultureInfo.InvariantCulture)));
             Emit("dead.isReadable", TryEval(() => wDead.isReadable.ToString()));
+            Emit("dead.isDataSRGB", TryEval(() => wDead.isDataSRGB.ToString()));
+            Emit("dead.play", TryEval(() => { wDead.Play(); return "ok"; }));
+            Emit("dead.pause", TryEval(() => { wDead.Pause(); return "ok"; }));
+            Emit("dead.stop", TryEval(() => { wDead.Stop(); return "ok"; }));
+            Emit("dead.isPlaying", TryEval(() => wDead.isPlaying.ToString()));
+            Emit("dead.requestedFPS.get", TryEval(() => wDead.requestedFPS.ToString(CultureInfo.InvariantCulture)));
+            Emit("dead.requestedFPS.set", TryEval(() => { wDead.requestedFPS = 30f; return "set"; }));
+            Emit("dead.requestedWidth.get", TryEval(() => wDead.requestedWidth.ToString(CultureInfo.InvariantCulture)));
+            Emit("dead.requestedWidth.set", TryEval(() => { wDead.requestedWidth = 640; return "set"; }));
+            Emit("dead.requestedHeight.get", TryEval(() => wDead.requestedHeight.ToString(CultureInfo.InvariantCulture)));
+            Emit("dead.requestedHeight.set", TryEval(() => { wDead.requestedHeight = 480; return "set"; }));
+            Emit("dead.videoRotationAngle", TryEval(() => wDead.videoRotationAngle.ToString(CultureInfo.InvariantCulture)));
+            Emit("dead.videoVerticallyMirrored", TryEval(() => wDead.videoVerticallyMirrored.ToString()));
+            Emit("dead.didUpdateThisFrame", TryEval(() => wDead.didUpdateThisFrame.ToString()));
+            Emit("dead.autoFocusPoint.get", TryEval(() => FmtVec2N(wDead.autoFocusPoint)));
+            Emit("dead.autoFocusPoint.set", TryEval(() => { wDead.autoFocusPoint = new Vector2(0.5f, 0.5f); return "set"; }));
+            Emit("dead.internalAutoFocusPoint.get", TryEval(() => { var v = (Vector2)iafProp.GetValue(wDead); return string.Format(CultureInfo.InvariantCulture, "({0:R},{1:R})", v.x, v.y); }));
+            Emit("dead.internalAutoFocusPoint.set", TryEval(() => { iafProp.SetValue(wDead, Vector2.zero); return "set"; }));
+            Emit("dead.isDepth", TryEval(() => wDead.isDepth.ToString()));
             Emit("dead.getPixel", TryEval(() => FmtColor(wDead.GetPixel(0, 0))));
             Emit("dead.getPixels", TryEval(() => wDead.GetPixels().Length.ToString(CultureInfo.InvariantCulture)));
             Emit("dead.getPixels32", TryEval(() => wDead.GetPixels32().Length.ToString(CultureInfo.InvariantCulture)));
+            Emit("dead.getPixels32Small", TryEval(() => wDead.GetPixels32(new Color32[4]).Length.ToString(CultureInfo.InvariantCulture)));
 
             // DestroyImmediate cleanup
             UnityEngine.Object.DestroyImmediate(wDef);

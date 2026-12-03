@@ -2,7 +2,7 @@
   "commands": [
     "python3 tests/projects/webcamdefaults/run.py gate"
   ],
-  "summary": "webcamdefaults: [0-9]+/[0-9]+ values match.*",
+  "summary": "webcamdefaults (Gamma|Linear): [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
     "managed/UnityEngine/Platform/Handheld.cs",
     "managed/UnityEngine/Graphics/Texture.cs",
