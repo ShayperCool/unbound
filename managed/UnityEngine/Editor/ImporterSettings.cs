@@ -2101,21 +2101,21 @@ namespace UnityEditor
         {
             uint version = BitConverter.ToUInt32(data, 23);
             bool wide = version >= 7500;
-            return BinaryFbxScanRange(data, 27, data.Length, wide, insideVideo: false);
+            return BinaryFbxScanRange(data, 27UL, (ulong)data.Length, wide, depth: 0);
         }
 
-        static bool BinaryFbxScanRange(byte[] data, long pos, long end, bool wide, bool insideVideo)
+        static bool BinaryFbxScanRange(byte[] data, ulong pos, ulong end, bool wide, int depth)
         {
-            int hdr = wide ? 25 : 13;
-            while (pos + hdr <= end)
+            ulong hdr = wide ? 25UL : 13UL;
+            while (pos <= end && end - pos >= hdr)
             {
-                long endOffset, numProps, propListLen;
+                ulong endOffset, numProps, propListLen;
                 int nameLen;
                 if (wide)
                 {
-                    endOffset = BitConverter.ToInt64(data, (int)pos);
-                    numProps = BitConverter.ToInt64(data, (int)pos + 8);
-                    propListLen = BitConverter.ToInt64(data, (int)pos + 16);
+                    endOffset = BitConverter.ToUInt64(data, (int)pos);
+                    numProps = BitConverter.ToUInt64(data, (int)pos + 8);
+                    propListLen = BitConverter.ToUInt64(data, (int)pos + 16);
                     nameLen = data[(int)pos + 24];
                 }
                 else
@@ -2125,22 +2125,84 @@ namespace UnityEditor
                     propListLen = BitConverter.ToUInt32(data, (int)pos + 8);
                     nameLen = data[(int)pos + 12];
                 }
-                if (endOffset == 0 && numProps == 0 && propListLen == 0 && nameLen == 0)
+                if ((endOffset | numProps | propListLen | (ulong)nameLen) == 0)
                     break; // null sentinel record
-                long nameStart = pos + hdr;
-                long childrenStart = nameStart + nameLen + propListLen;
-                if (endOffset <= pos || endOffset > end || childrenStart > endOffset)
+                if (endOffset <= pos || endOffset > end)
                     break;
-                if (insideVideo && nameLen == 7 && numProps > 0 && MatchAscii(data, (int)nameStart, "Content"))
-                    return true;
-                bool isObjects = !insideVideo && nameLen == 7 && MatchAscii(data, (int)nameStart, "Objects");
-                bool isVideo = !insideVideo && nameLen == 5 && MatchAscii(data, (int)nameStart, "Video");
-                if ((isObjects || isVideo) && childrenStart < endOffset)
+                ulong nameStart = pos + hdr;
+                if (endOffset - nameStart < (ulong)nameLen)
+                    break;
+                ulong propsStart = nameStart + (ulong)nameLen;
+                if (propListLen > endOffset - propsStart)
+                    break;
+                ulong childrenStart = propsStart + propListLen;
+
+                if (depth == 2)
                 {
-                    if (BinaryFbxScanRange(data, childrenStart, endOffset, wide, insideVideo: isVideo))
+                    if (nameLen == 7 && numProps > 0 && MatchAscii(data, (int)nameStart, "Content")
+                        && BinaryPropListHasNonEmptyPayload(data, (int)propsStart, (int)propListLen))
                         return true;
                 }
+                else if (depth == 0)
+                {
+                    if (nameLen == 7 && MatchAscii(data, (int)nameStart, "Objects") && childrenStart < endOffset)
+                    {
+                        if (BinaryFbxScanRange(data, childrenStart, endOffset, wide, depth: 1))
+                            return true;
+                    }
+                }
+                else if (depth == 1)
+                {
+                    if (nameLen == 5 && MatchAscii(data, (int)nameStart, "Video") && childrenStart < endOffset)
+                    {
+                        if (BinaryFbxScanRange(data, childrenStart, endOffset, wide, depth: 2))
+                            return true;
+                    }
+                }
                 pos = endOffset;
+            }
+            return false;
+        }
+
+        static bool BinaryPropListHasNonEmptyPayload(byte[] data, int start, int len)
+        {
+            int pos = start;
+            int end = start + len;
+            while (pos < end)
+            {
+                byte tag = data[pos++];
+                switch ((char)tag)
+                {
+                    case 'R':
+                    case 'S':
+                        if (end - pos < 4) return false;
+                        uint byteLen = BitConverter.ToUInt32(data, pos);
+                        pos += 4;
+                        if (byteLen > (uint)(end - pos)) return false;
+                        if (byteLen > 0) return true;
+                        break;
+                    case 'f':
+                    case 'd':
+                    case 'l':
+                    case 'i':
+                    case 'b':
+                        if (end - pos < 12) return false;
+                        uint arrLen = BitConverter.ToUInt32(data, pos);
+                        uint compLen = BitConverter.ToUInt32(data, pos + 8);
+                        pos += 12;
+                        if (compLen > (uint)(end - pos)) return false;
+                        if (arrLen > 0) return true;
+                        pos += (int)compLen;
+                        break;
+                    case 'C': pos += 1; break;
+                    case 'Y': pos += 2; break;
+                    case 'I':
+                    case 'F': pos += 4; break;
+                    case 'D':
+                    case 'L': pos += 8; break;
+                    default:
+                        return false;
+                }
             }
             return false;
         }
@@ -2156,6 +2218,7 @@ namespace UnityEditor
         static bool AsciiFbxHasVideoContent(string text)
         {
             if (string.IsNullOrEmpty(text)) return false;
+            bool pendingVideo = false;
             int videoDepth = -1;
             int depth = 0;
             using var reader = new System.IO.StringReader(text);
@@ -2163,11 +2226,17 @@ namespace UnityEditor
             while ((line = reader.ReadLine()) != null)
             {
                 var trimmed = line.Trim();
-                if (trimmed.StartsWith(";", StringComparison.Ordinal)) continue;
+                if (trimmed.Length == 0 || trimmed.StartsWith(";", StringComparison.Ordinal)) continue;
+                if (pendingVideo && !trimmed.StartsWith("{", StringComparison.Ordinal))
+                    pendingVideo = false;
                 if (videoDepth < 0 && trimmed.StartsWith("Video:", StringComparison.Ordinal))
-                    videoDepth = depth;
+                    pendingVideo = true;
                 if (videoDepth >= 0 && trimmed.StartsWith("Content:", StringComparison.Ordinal))
-                    return true;
+                {
+                    var payload = trimmed.Substring("Content:".Length).Trim().TrimStart(',').Trim();
+                    if (payload.Length > 0 && payload != "\"\"")
+                        return true;
+                }
                 bool inQuotes = false;
                 for (int i = 0; i < trimmed.Length; i++)
                 {
@@ -2175,7 +2244,15 @@ namespace UnityEditor
                     if (c == '"') inQuotes = !inQuotes;
                     else if (!inQuotes)
                     {
-                        if (c == '{') depth++;
+                        if (c == '{')
+                        {
+                            if (pendingVideo)
+                            {
+                                videoDepth = depth;
+                                pendingVideo = false;
+                            }
+                            depth++;
+                        }
                         else if (c == '}')
                         {
                             depth--;
@@ -2344,10 +2421,12 @@ namespace UnityEditor
                         || settings.compressionFormat == AudioCompressionFormat.ADPCM
                         || settings.compressionFormat == AudioCompressionFormat.MP3;
                 case BuildTargetGroup.WebGL:
-                    return settings.compressionFormat == AudioCompressionFormat.PCM
-                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
-                        || settings.compressionFormat == AudioCompressionFormat.MP3
-                        || settings.compressionFormat == AudioCompressionFormat.AAC;
+                    return settings.sampleRateSetting == AudioSampleRateSetting.OverrideSampleRate
+                        && settings.sampleRateOverride == 44100
+                        && (settings.compressionFormat == AudioCompressionFormat.PCM
+                            || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                            || settings.compressionFormat == AudioCompressionFormat.MP3
+                            || settings.compressionFormat == AudioCompressionFormat.AAC);
                 case BuildTargetGroup.PS4:
                 case BuildTargetGroup.PS5:
                     return settings.compressionFormat == AudioCompressionFormat.PCM
@@ -2374,19 +2453,43 @@ namespace UnityEditor
 
         static AudioImporterSampleSettings AdjustDefaultForPlatform(BuildTargetGroup group, AudioImporterSampleSettings defaults)
         {
-            // Measured in Unity 6000.0.71f1 (tests/projects/modelaudioimporters
+            // Measured across all 11 platforms in Unity 6000.0.71f1 (tests/projects/modelaudioimporters
             // audio/overrides/defaultAdjustments, audio/overrides/translatedDefaults).
-            if (group == BuildTargetGroup.WebGL)
+            switch (group)
             {
-                defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
-                defaults.compressionFormat = AudioCompressionFormat.AAC;
+                case BuildTargetGroup.WebGL:
+                    defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
+                    defaults.sampleRateOverride = 44100;
+                    defaults.compressionFormat = AudioCompressionFormat.AAC;
+                    return defaults;
+                case BuildTargetGroup.XboxOne:
+                    if (defaults.compressionFormat == AudioCompressionFormat.XMA)
+                    {
+                        defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
+                        defaults.sampleRateOverride = 48000;
+                    }
+                    return defaults;
+                case BuildTargetGroup.Standalone:
+                case BuildTargetGroup.Android:
+                case BuildTargetGroup.iOS:
+                case BuildTargetGroup.WSA:
+                case BuildTargetGroup.Switch:
+                case BuildTargetGroup.PS4:
+                case BuildTargetGroup.PS5:
+                case BuildTargetGroup.tvOS:
+                case BuildTargetGroup.VisionOS:
+                case BuildTargetGroup.Unknown:
+                    return defaults;
+                default:
+                    if (defaults.compressionFormat != AudioCompressionFormat.PCM
+                        && defaults.compressionFormat != AudioCompressionFormat.Vorbis
+                        && defaults.compressionFormat != AudioCompressionFormat.ADPCM)
+                    {
+                        Stubs.Ignored($"UnityEditor.AudioImporter.GetOverrideSampleSettings.UnmeasuredPlatform.{group}",
+                            $"AudioImporter.GetOverrideSampleSettings: default sample translation for platform {group} and format {defaults.compressionFormat} is not measured.");
+                    }
+                    return defaults;
             }
-            else if (group == BuildTargetGroup.XboxOne && defaults.compressionFormat == AudioCompressionFormat.XMA)
-            {
-                defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
-                defaults.sampleRateOverride = 48000;
-            }
-            return defaults;
         }
 
         YNode FindPlatformOverride(string canonical, BuildTargetGroup group)
