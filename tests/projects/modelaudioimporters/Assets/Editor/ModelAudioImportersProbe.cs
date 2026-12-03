@@ -146,7 +146,6 @@ public static class ModelAudioImportersProbe
             $"gScale={F(m.globalScale)}",
             $"useFileScale={m.useFileScale}",
             $"isFileScaleUsed={m.isFileScaleUsed}",
-            $"fileScale={F(m.fileScale)}",
             $"useFileUnits={m.useFileUnits}",
             $"isUseFileUnitsSup={m.isUseFileUnitsSupported}",
             $"vis={m.importVisibility}",
@@ -180,7 +179,6 @@ public static class ModelAudioImportersProbe
             $"tang={(int)m.importTangents}",
             $"tangObs={(int)m.tangentImportMode}",
             $"splitTang={m.splitTangentsAcrossSeams}",
-            $"isTangSup={m.isTangentImportSupported}",
             $"smoothAng={F(m.normalSmoothingAngle)}",
             $"normCalc={(int)m.normalCalculationMode}",
             $"normSrc={(int)m.normalSmoothingSource}",
@@ -189,7 +187,6 @@ public static class ModelAudioImportersProbe
             $"impAnim={m.importAnimation}",
             $"genAnim={(int)m.generateAnimations}",
             $"bakeIK={m.bakeIK}",
-            $"isBakeIKSup={m.isBakeIKSupported}",
             $"resamp={m.resampleCurves}",
             $"resampObs={m.resampleRotations}",
             $"remConstS={m.removeConstantScaleCurves}",
@@ -210,7 +207,6 @@ public static class ModelAudioImportersProbe
             $"srcAvatar={ObjDesc(m.sourceAvatar)}",
             $"autoMap={m.autoGenerateAvatarMappingIfUnspecified}",
             $"refClips={Arr(m.referencedClips)}",
-            $"older42={GetInternalProp(m, "isAssetOlderOr42")}",
         });
     }
 
@@ -243,6 +239,10 @@ public static class ModelAudioImportersProbe
         m.optimizeMeshPolygons = false; steps.Add($"all+polyF=>{OptTuple(m)}");
         m.meshOptimizationFlags = MeshOptimizationFlags.Everything;
         m.optimizeMeshVertices = false; steps.Add($"all+vertF=>{OptTuple(m)}");
+        m.meshOptimizationFlags = 0;
+        m.optimizeMesh = false; steps.Add($"0+meshF=>{OptTuple(m)}");
+        m.meshOptimizationFlags = MeshOptimizationFlags.VertexOrder;
+        m.optimizeMesh = false; steps.Add($"vert+meshF=>{OptTuple(m)}");
         m.meshOptimizationFlags = 0;
         m.optimizeMesh = true; steps.Add($"0+meshT=>{OptTuple(m)}");
         m.optimizeMesh = false; steps.Add($"+meshF=>{OptTuple(m)}");
@@ -392,6 +392,22 @@ public static class ModelAudioImportersProbe
         m.animationType = ModelImporterAnimationType.Generic;
         m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
         steps.Add($"setSetupCreate=>type={(int)m.animationType},setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
+        // Additional transitions for avatarSetup / sourceAvatar / animationType
+        m.sourceAvatar = rigAvatar;
+        m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+        steps.Add($"srcThenCreate=>setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
+        m.sourceAvatar = rigAvatar;
+        m.avatarSetup = ModelImporterAvatarSetup.NoAvatar;
+        steps.Add($"srcThenNoAvatar=>setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
+        m.sourceAvatar = rigAvatar;
+        m.animationType = ModelImporterAnimationType.None;
+        steps.Add($"srcThenAnimNone=>type={(int)m.animationType},setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
+        m.animationType = ModelImporterAnimationType.Human;
+        steps.Add($"noneToHuman=>type={(int)m.animationType},setup={(int)m.avatarSetup}");
+        m.animationType = ModelImporterAnimationType.None;
+        m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+        steps.Add($"noneSetCreate=>type={(int)m.animationType},setup={(int)m.avatarSetup}");
+        m.animationType = ModelImporterAnimationType.Generic;
         m.avatarSetup = ModelImporterAvatarSetup.CopyFromOther;
         m.sourceAvatar = rigAvatar;
         steps.Add($"setCopy+src=>type={(int)m.animationType},setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
@@ -471,6 +487,9 @@ public static class ModelAudioImportersProbe
 
         m.SaveAndReimport();
         Add("model/save/meta", File.ReadAllText(ObjPath + ".meta").Replace("\r\n", "\n"));
+        bool wroteIfDirty = AssetDatabase.WriteImportSettingsIfDirty(ObjPath);
+        string autoMapAfterDirty = FilterMetaLines(ObjPath + ".meta", "autoGenerateAvatarMappingIfUnspecified:");
+        Add("model/save/writeIfDirty", $"wrote={wroteIfDirty}|meta={autoMapAfterDirty}");
         Add("model/save/reloaded", SnapshotModel((ModelImporter)AssetImporter.GetAtPath(ObjPath)));
 
         var m2 = (ModelImporter)AssetImporter.GetAtPath(ObjPath);
@@ -640,5 +659,107 @@ public static class ModelAudioImportersProbe
 
         a2.SaveAndReimport();
         Add("audio/overrides/metaAfterClear", File.ReadAllText(WavPath + ".meta").Replace("\r\n", "\n"));
+
+        // Platform aliases, case-insensitivity, and error logging on unknown platforms
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, trace, type) => logs.Add($"{type}:{cond}");
+        Application.logMessageReceived += onLog;
+        try
+        {
+            var aliasSteps = new List<string>();
+            aliasSteps.Add("setLowerAndroid=" + a2.SetOverrideSampleSettings("android", androidSettings));
+            aliasSteps.Add("hasLowerAndroid=" + a2.ContainsSampleSettingsOverride("android"));
+            aliasSteps.Add("clearLowerAndroid=" + a2.ClearSampleSettingOverride("android"));
+            aliasSteps.Add("setSwitchGrp=" + a2.SetOverrideSampleSettings(BuildTargetGroup.Switch, standaloneSettings));
+            aliasSteps.Add("hasNintendoSwitch=" + a2.ContainsSampleSettingsOverride("Nintendo Switch"));
+            aliasSteps.Add("hasSwitchAlias=" + a2.ContainsSampleSettingsOverride("Switch"));
+            a2.SaveAndReimport();
+            aliasSteps.Add("switchMetaKey=" + FilterMetaLines(WavPath + ".meta", "Nintendo Switch:", "Switch:").Trim());
+            aliasSteps.Add("clearSwitch=" + a2.ClearSampleSettingOverride(BuildTargetGroup.Switch));
+            a2.SaveAndReimport();
+
+            logs.Clear();
+            aliasSteps.Add("errContains=" + a2.ContainsSampleSettingsOverride("NotAPlatform"));
+            aliasSteps.Add("errGet=" + SampleStr(a2.GetOverrideSampleSettings("NotAPlatform")));
+            aliasSteps.Add("errSet=" + a2.SetOverrideSampleSettings("NotAPlatform", standaloneSettings));
+            aliasSteps.Add("errClear=" + a2.ClearSampleSettingOverride("NotAPlatform"));
+            aliasSteps.Add("errUnknownGrp=" + a2.ContainsSampleSettingsOverride(BuildTargetGroup.Unknown));
+            aliasSteps.Add("logs=[" + string.Join("|", logs) + "]");
+            Add("audio/overrides/platformsAndLogs", string.Join(";", aliasSteps));
+        }
+        finally
+        {
+            Application.logMessageReceived -= onLog;
+        }
+
+        // Per-platform default adjustments (when no override exists) and capability matrix
+        var groups = new[]
+        {
+            BuildTargetGroup.Standalone,
+            BuildTargetGroup.Android,
+            BuildTargetGroup.iOS,
+            BuildTargetGroup.WebGL,
+            BuildTargetGroup.WSA,
+            BuildTargetGroup.Switch,
+            BuildTargetGroup.PS4,
+            BuildTargetGroup.PS5,
+            BuildTargetGroup.XboxOne,
+            BuildTargetGroup.tvOS,
+            BuildTargetGroup.VisionOS,
+        };
+        var adjList = new List<string>();
+        foreach (var g in groups)
+            adjList.Add($"{g}={SampleStr(a2.GetOverrideSampleSettings(g))}");
+        Add("audio/overrides/defaultAdjustments", string.Join(";", adjList));
+
+        var formats = new[]
+        {
+            AudioCompressionFormat.PCM,
+            AudioCompressionFormat.Vorbis,
+            AudioCompressionFormat.ADPCM,
+            AudioCompressionFormat.MP3,
+            AudioCompressionFormat.VAG,
+            AudioCompressionFormat.HEVAG,
+            AudioCompressionFormat.XMA,
+            AudioCompressionFormat.AAC,
+            AudioCompressionFormat.GCADPCM,
+            AudioCompressionFormat.ATRAC9,
+        };
+        var loadTypes = new[]
+        {
+            AudioClipLoadType.DecompressOnLoad,
+            AudioClipLoadType.CompressedInMemory,
+            AudioClipLoadType.Streaming,
+        };
+        var matrixRows = new List<string>();
+        foreach (var g in groups)
+        {
+            var ltParts = new List<string>();
+            foreach (var lt in loadTypes)
+            {
+                var okFmts = new List<int>();
+                foreach (var fmt in formats)
+                {
+                    var cand = new AudioImporterSampleSettings
+                    {
+                        loadType = lt,
+                        sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate,
+                        sampleRateOverride = 44100,
+                        compressionFormat = fmt,
+                        quality = 0.5f,
+                        conversionMode = 0,
+                        preloadAudioData = false,
+                    };
+                    if (a2.SetOverrideSampleSettings(g, cand))
+                    {
+                        okFmts.Add((int)fmt);
+                        a2.ClearSampleSettingOverride(g);
+                    }
+                }
+                ltParts.Add($"{(int)lt}:[{string.Join(",", okFmts)}]");
+            }
+            matrixRows.Add($"{g}={string.Join("/", ltParts)}");
+        }
+        Add("audio/overrides/capabilityMatrix", string.Join(";", matrixRows));
     }
 }
