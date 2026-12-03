@@ -1913,6 +1913,14 @@ namespace Unbound.Runtime
         internal const string PackageExtractCompressFamily = "6000.0";
         internal static bool PackageExtractCompressMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEditor.Embree.GpuBvh"/>,
+        /// <see cref="UnityEditor.Embree.GpuBvhBuildOptions"/>, and
+        /// <see cref="UnityEditor.Embree.GpuBvhPrimitiveDescriptor"/> measured on Unity
+        /// 6000.0.71f1 (<c>tests/projects/embreegpubvh</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string EmbreeGpuBvhFamily = "6000.0";
+        internal static bool EmbreeGpuBvhMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
