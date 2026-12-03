@@ -130,6 +130,7 @@ namespace Unbound.Runtime
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             importer.SettingsWritten();
+            EditorUtility.ClearDirty(importer);
             if (syncBundle && Native.IsReady)
                 AssetDatabase.BundleNameSet(path, importer.assetBundleName, importer.assetBundleVariant, true);
             return true;
@@ -182,6 +183,7 @@ namespace Unbound.Runtime
             }
             else if (type == "AudioImporter") MatchAudioPlatformOverrides(section, settings);
             else if (type == "ModelImporter") MatchModelDynamicFields(section, settings);
+            MatchExternalObjects(section, settings);
             Patch(section, settings, "", unwritten);
             SetCommonScalars(section, common);
             // A common setting the file lacks is not patched in: said, unless the section is laid
@@ -541,6 +543,53 @@ namespace Unbound.Runtime
                 default:
                     return true;
             }
+        }
+
+        /// <summary>Syncs <c>externalObjects</c> from <paramref name="settings"/> into
+        /// <paramref name="section"/> when remaps were added or removed, matching Unity 6000.0.71f1
+        /// (<c>tests/projects/packageextractcompress</c>). Untouched files keep their original text.</summary>
+        static void MatchExternalObjects(YText section, YNode settings)
+        {
+            var wanted = settings?.Get("externalObjects");
+            var existing = section.Get("externalObjects");
+            if (wanted == null || existing == null) return;
+            if (SameNode(existing, wanted)) return;
+            if (wanted.Kind == YKind.Map && wanted.Keys.Length == 0)
+            {
+                section.Set("externalObjects", YText.Map(flow: true));
+                return;
+            }
+            if (wanted.Kind != YKind.Seq) return;
+            if (wanted.Items.Length == 0)
+            {
+                section.Set("externalObjects", YText.Map(flow: true));
+                return;
+            }
+            var seq = YText.Seq();
+            foreach (var item in wanted.Items)
+            {
+                if (item.Kind != YKind.Map) continue;
+                var pair = YText.Map();
+                var firstNode = item.Get("first");
+                if (firstNode is { Kind: YKind.Map })
+                {
+                    var first = YText.Map();
+                    for (int i = 0; i < firstNode.Keys.Length; i++)
+                        first.Add(firstNode.Keys[i], YText.Scalar(Plain(firstNode.Values[i].Scalar ?? "")));
+                    pair.Add("first", first);
+                }
+                var secondNode = item.Get("second");
+                if (secondNode is { Kind: YKind.Map })
+                {
+                    var second = YText.Map(flow: true);
+                    second.Raw = null;
+                    for (int i = 0; i < secondNode.Keys.Length; i++)
+                        second.Add(secondNode.Keys[i], YText.Scalar(Plain(secondNode.Values[i].Scalar ?? "")));
+                    pair.Add("second", second);
+                }
+                seq.Items.Add(pair);
+            }
+            section.Set("externalObjects", seq);
         }
 
         /// <summary>Syncs <c>AudioImporter.platformSettingOverrides</c> from <paramref name="settings"/>

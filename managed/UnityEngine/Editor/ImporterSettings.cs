@@ -106,14 +106,21 @@ namespace Unbound.Runtime
         /// <c>'.'</c> or interpreting <c>'['</c> filters.</summary>
         internal static void SetDirect(YNode map, string key, string scalar)
         {
+            SetDirectNode(map, key, YNode.MakeScalar(scalar));
+        }
+
+        /// <summary>Sets a literal map key directly on <paramref name="map"/> to an arbitrary
+        /// <see cref="YNode"/> without splitting on <c>'.'</c> or interpreting <c>'['</c> filters.</summary>
+        internal static void SetDirectNode(YNode map, string key, YNode value)
+        {
             if (map == null || map.Kind != YKind.Map || key == null) return;
             for (int i = 0; i < map.Keys.Length; i++)
                 if (map.Keys[i] == key)
                 {
-                    map.Values[i] = YNode.MakeScalar(scalar);
+                    map.Values[i] = value;
                     return;
                 }
-            Append(map, key, YNode.MakeScalar(scalar));
+            Append(map, key, value);
         }
 
         /// <summary>Removes the key at <paramref name="path"/> (of map keys), and each map on the way

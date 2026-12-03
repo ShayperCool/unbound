@@ -1937,7 +1937,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static int GetScriptableObjectsWithMissingScriptCount(string assetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetScriptableObjectsWithMissingScriptCount"); return default; }
         [global::Unbound.Stub] public static int RemoveScriptableObjectsWithMissingScript(string assetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.RemoveScriptableObjectsWithMissingScript"); return default; }
         [global::Unbound.Stub] public static string GetCurrentCacheServerIp() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetCurrentCacheServerIp"); return default; }
-        [global::Unbound.Stub] public static string ExtractAsset(global::UnityEngine.Object asset, string newPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.ExtractAsset"); return default; }
         [global::Unbound.Stub] internal static void CreateAssetFromObjects(global::UnityEngine.Object[] assets, string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.CreateAssetFromObjects"); }
         [global::Unbound.Stub] internal static void AddInstanceIDToAssetWithRandomFileId(int instanceIDToAdd, global::UnityEngine.Object assetObject, bool hide) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.AddInstanceIDToAssetWithRandomFileId"); }
         [global::Unbound.Stub] public static void SetMainObject(global::UnityEngine.Object mainObject, string assetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.SetMainObject"); }
@@ -1952,10 +1951,6 @@ namespace UnityEditor
         [global::System.Obsolete("Method GetAssetBundleNames has been deprecated. Use GetAllAssetBundleNames instead.")] [global::Unbound.Stub] public string[] GetAssetBundleNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAssetBundleNames"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string[] GetAllAssetBundleNamesWithoutVariant() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAllAssetBundleNamesWithoutVariant"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string[] GetAllAssetBundleVariants() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAllAssetBundleVariants"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static void ExportPackage(string assetPathName, string fileName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.ExportPackage"); }
-        [global::Unbound.Stub] public static void ExportPackage(string assetPathName, string fileName, global::UnityEditor.ExportPackageOptions flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.ExportPackage"); }
-        [global::Unbound.Stub] public static void ExportPackage(string[] assetPathNames, string fileName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.ExportPackage"); }
-        [global::Unbound.Stub] public static void ExportPackage(string[] assetPathNames, string fileName, global::UnityEditor.ExportPackageOptions flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.ExportPackage"); }
         [global::Unbound.Stub] internal static string[] CollectAllChildren(string guid, string[] collection) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.CollectAllChildren"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static void CloseCachedFiles() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.CloseCachedFiles"); }
         [global::Unbound.Stub] internal static string[] GetSourceAssetImportDependenciesAsGUIDs(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.GetSourceAssetImportDependenciesAsGUIDs"); return global::System.Array.Empty<string>(); }
@@ -7250,7 +7245,6 @@ namespace UnityEditor
     }
     unsafe partial class EditorUtility
     {
-        [global::Unbound.Stub] public static void CompressTexture(global::UnityEngine.Texture2D texture, global::UnityEngine.TextureFormat format, int quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressTexture"); }
         [global::Unbound.Stub] public static void CompressCubemapTexture(global::UnityEngine.Cubemap texture, global::UnityEngine.TextureFormat format, int quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressCubemapTexture"); }
         [global::Unbound.Stub] internal static int[] RemapInstanceIds(global::UnityEngine.Object[] objects, global::System.Collections.Generic.Dictionary<int, int> idMap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.RemapInstanceIds"); return global::System.Array.Empty<int>(); }
         [global::Unbound.Stub] internal static void RemapAssetReferences(global::UnityEngine.Object[] objects, global::System.Collections.Generic.Dictionary<string, string> assetPathMap, global::System.Collections.Generic.Dictionary<int, int> idMap = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.RemapAssetReferences"); }
@@ -7280,7 +7274,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void LoadPlatformSupportNativeLibrary(string nativeLibrary) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.LoadPlatformSupportNativeLibrary"); }
         [global::Unbound.Stub] internal static void RequestPartialScriptReload() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.RequestPartialScriptReload"); }
         [global::Unbound.Stub] public static bool LoadWindowLayout(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.LoadWindowLayout"); return default; }
-        [global::Unbound.Stub] public static void CompressTexture(global::UnityEngine.Texture2D texture, global::UnityEngine.TextureFormat format, global::UnityEditor.TextureCompressionQuality quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressTexture"); }
         [global::Unbound.Stub] public static void CompressCubemapTexture(global::UnityEngine.Cubemap texture, global::UnityEngine.TextureFormat format, global::UnityEditor.TextureCompressionQuality quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressCubemapTexture"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture GetIconInActiveState(global::UnityEngine.Texture icon) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetIconInActiveState"); return default; }
         [global::Unbound.Stub] public static void DisplayPopupMenu(global::UnityEngine.Rect position, string menuItemPath, global::UnityEditor.MenuCommand command) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayPopupMenu"); }
@@ -7496,15 +7489,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public bool isFolder;
         [global::Unbound.Stub] public int enabledStatus;
         [global::Unbound.Stub] public ExportPackageItem() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ExportPackageItem.ctor"); }
-    }
-    [global::System.Flags]
-    public enum ExportPackageOptions
-    {
-        Default = 0,
-        Interactive = 1,
-        Recurse = 2,
-        IncludeDependencies = 4,
-        IncludeLibraryAssets = 8,
     }
     [global::Unbound.Stub]
     internal unsafe partial class ExposablePopupMenu
@@ -19806,12 +19790,6 @@ namespace UnityEditor
         DXTC = 5,
         BPTC = 6,
         DXTC_RGTC = 7,
-    }
-    public enum TextureCompressionQuality
-    {
-        Fast = 0,
-        Normal = 50,
-        Best = 100,
     }
     [global::System.Serializable]
     [global::Unbound.Stub]

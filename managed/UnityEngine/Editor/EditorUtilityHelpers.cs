@@ -15,6 +15,13 @@ namespace UnityEditor
         Highlight = 2,
     }
 
+    public enum TextureCompressionQuality
+    {
+        Fast = 0,
+        Normal = 50,
+        Best = 100,
+    }
+
     /// <summary>
     /// Resolves the active Play-mode UI tint from <see cref="PrefColor"/> <c>"Playmode tint"</c>
     /// (default <c>(0.8, 0.8, 0.8, 1)</c> in Play mode, <see cref="Color.white"/> in Edit mode),
@@ -541,5 +548,24 @@ namespace UnityEditor
             }
             return menuName.TrimEnd(' ');
         }
+
+        /// <summary>Compresses or converts <paramref name="texture"/> in-place to
+        /// <paramref name="format"/> with <paramref name="quality"/>, matching Unity 6000.0.71f1
+        /// (<c>tests/projects/packageextractcompress</c>).</summary>
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void CompressTexture(Texture2D texture, TextureFormat format, int quality)
+        {
+            if (!Compat.PackageExtractCompressMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.CompressTexture");
+                return;
+            }
+            if (texture == null) throw new ArgumentNullException(nameof(texture));
+            texture.EditorCompress(format, quality);
+        }
+
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void CompressTexture(Texture2D texture, TextureFormat format, TextureCompressionQuality quality) =>
+            CompressTexture(texture, format, (int)quality);
     }
 }

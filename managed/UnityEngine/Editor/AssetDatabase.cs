@@ -964,6 +964,37 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Collects project-relative asset paths of <c>#include</c> files reachable from
+        /// a shader/compute/include asset, reusing <see cref="AppendShaderIncludes"/>.</summary>
+        internal static void CollectShaderIncludeAssetPaths(string assetPath, List<string> results)
+        {
+            if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            string ext = System.IO.Path.GetExtension(assetPath);
+            if (!ext.Equals(".shader", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".compute", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".cginc", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".hlsl", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".glslinc", StringComparison.OrdinalIgnoreCase))
+                return;
+            string disk = FileOf(assetPath);
+            if (string.IsNullOrEmpty(disk) || !System.IO.File.Exists(disk)) return;
+            string root = System.IO.Path.GetFullPath(ProjectInfo.ProjectPath);
+            if (!root.EndsWith(System.IO.Path.DirectorySeparatorChar)) root += System.IO.Path.DirectorySeparatorChar;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { System.IO.Path.GetFullPath(disk) };
+            try
+            {
+                AppendShaderIncludes(disk, visited, _ => { }, full =>
+                {
+                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return;
+                    string rel = full.Substring(root.Length).Replace('\\', '/');
+                    if (!string.IsNullOrEmpty(AssetPathToGUID(rel, AssetPathToGUIDOptions.OnlyExistingAssets)))
+                        results.Add(rel);
+                });
+            }
+            catch (System.IO.IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         static string ResolveShaderInclude(string currentDir, string includePath)
         {
             if (string.IsNullOrEmpty(includePath)) return null;
@@ -1137,11 +1168,42 @@ namespace UnityEditor
                 ImportNow(guid);
                 return;
             }
+            else if (Compat.PackageExtractCompressMeasured && Kind(path) == "model")
+                ReimportModelFromDiskMeta(guid, path);
             else if (AssetDatabaseRuntime.LoadedRefusal(guid) is string why)
                 Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
             else AssetDatabaseRuntime.ReimportInPlace(guid, changed: false);
             ProjectImports.Wrote(GUIDToAssetPath(guid));
             SessionImports.Imported(GUIDToAssetPath(guid));
+        }
+
+        /// <summary>Reimports a loaded model asset from its <c>.meta</c> on disk so edits written by
+        /// <see cref="WriteImportSettingsIfDirty"/> (such as <see cref="ExtractAsset"/>'s
+        /// <c>externalObjects</c> remaps) take effect without leaking unsaved in-memory importer
+        /// mutations.</summary>
+        static void ReimportModelFromDiskMeta(string guid, string path)
+        {
+            string disk = FileOf(path);
+            string metaFile = string.IsNullOrEmpty(disk) ? null : disk + ".meta";
+            if (!string.IsNullOrEmpty(metaFile) && System.IO.File.Exists(metaFile) && Native.IsReady)
+            {
+                try
+                {
+                    var section = UnityYamlText.ParseTopLevel(System.IO.File.ReadAllText(metaFile)).Get("ModelImporter");
+                    if (section != null && section.Kind == YKind.Map)
+                    {
+                        Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid)
+                            + ",\"importer\":\"ModelImporter\",\"settings\":" + MetaSettings.ToJson(section.ToNode()) + "}");
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
+                }
+            }
+            AssetDatabaseRuntime.Invalidate(guid);
+            AssetPostprocessing.ForgetPreprocessed(path);
+            AssetImporter.Evict(path);
         }
 
         /// <summary>An asset not loaded yet imported now, its preprocessors run again (they run

@@ -10,6 +10,16 @@ using UnityEngine;
 
 namespace UnityEditor
 {
+    [Flags]
+    public enum ExportPackageOptions
+    {
+        Default = 0,
+        Interactive = 1,
+        Recurse = 2,
+        IncludeDependencies = 4,
+        IncludeLibraryAssets = 8,
+    }
+
     public sealed partial class AssetDatabase
     {
         public static event ImportPackageCallback importPackageStarted;
@@ -21,6 +31,29 @@ namespace UnityEditor
         public static Action<string[]> onImportPackageItemsCompleted;
 
         public static void ImportPackage(string packagePath, bool interactive) => PackageImports.Import(packagePath, interactive);
+
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void ExportPackage(string assetPathName, string fileName) =>
+            ExportPackage(new[] { assetPathName }, fileName, ExportPackageOptions.Default);
+
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void ExportPackage(string assetPathName, string fileName, ExportPackageOptions flags) =>
+            ExportPackage(new[] { assetPathName }, fileName, flags);
+
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void ExportPackage(string[] assetPathNames, string fileName) =>
+            ExportPackage(assetPathNames, fileName, ExportPackageOptions.Default);
+
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static void ExportPackage(string[] assetPathNames, string fileName, ExportPackageOptions flags)
+        {
+            if (!Compat.PackageExtractCompressMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.ExportPackage");
+                return;
+            }
+            PackageExports.Export(assetPathNames, fileName, flags);
+        }
 
         internal static void RaisePackageStarted(string name) => importPackageStarted?.Invoke(name);
 
@@ -223,6 +256,150 @@ namespace UnityEditor
                 foreach (var guid in replaced) AssetDatabaseRuntime.Invalidate(guid);
             }
             return written.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// AssetDatabase.ExportPackage to a <c>.unitypackage</c> gzipped tar archive (one directory
+    /// per GUID holding <c>pathname</c>, <c>asset</c> for files, and <c>asset.meta</c>), matching
+    /// Unity 6000.0.71f1 (<c>tests/projects/packageextractcompress</c>).
+    /// </summary>
+    static class PackageExports
+    {
+        sealed class Entry
+        {
+            internal string Guid;
+            internal string Path;
+            internal bool IsFolder;
+        }
+
+        internal static void Export(string[] assetPathNames, string fileName, ExportPackageOptions flags)
+        {
+            if (assetPathNames == null || assetPathNames.Length == 0)
+                throw new UnityException("ExportPackage: assetPathNames cannot be null or empty.");
+
+            if ((flags & ExportPackageOptions.Interactive) != 0)
+                Stubs.Ignored("AssetDatabase.ExportPackage's interactive dialog", "exports directly without showing a dialog");
+            if ((flags & ExportPackageOptions.IncludeLibraryAssets) != 0)
+                Stubs.Ignored("AssetDatabase.ExportPackageOptions.IncludeLibraryAssets", "exports only the selected project assets");
+
+            var byGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            bool recurse = (flags & ExportPackageOptions.Recurse) != 0;
+            string[] allPaths = null;
+
+            foreach (var raw in assetPathNames)
+            {
+                string path = AssetDatabase.Normalize(raw);
+                string guid = string.IsNullOrEmpty(path)
+                    ? ""
+                    : AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
+                if (string.IsNullOrEmpty(guid))
+                    throw new UnityException($"ExportPackage: asset '{raw}' not found.");
+
+                bool isFolder = AssetDatabase.IsValidFolder(path);
+                if (!byGuid.ContainsKey(guid))
+                    byGuid[guid] = new Entry { Guid = guid, Path = path, IsFolder = isFolder };
+
+                if (isFolder && recurse)
+                {
+                    allPaths ??= AssetDatabase.GetAllAssetPaths();
+                    string prefix = path + "/";
+                    foreach (var candidate in allPaths)
+                    {
+                        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        string childGuid = AssetDatabase.AssetPathToGUID(candidate, AssetPathToGUIDOptions.OnlyExistingAssets);
+                        if (string.IsNullOrEmpty(childGuid) || byGuid.ContainsKey(childGuid)) continue;
+                        byGuid[childGuid] = new Entry
+                        {
+                            Guid = childGuid,
+                            Path = candidate,
+                            IsFolder = AssetDatabase.IsValidFolder(candidate),
+                        };
+                    }
+                }
+            }
+
+            if ((flags & ExportPackageOptions.IncludeDependencies) != 0)
+            {
+                var seeds = byGuid.Values.Select(e => e.Path).ToArray();
+                var depPaths = new List<string>(AssetDatabase.GetDependencies(seeds, recursive: true));
+                var shaderIncludes = new List<string>();
+                foreach (var p in seeds) AssetDatabase.CollectShaderIncludeAssetPaths(p, shaderIncludes);
+                foreach (var p in depPaths) AssetDatabase.CollectShaderIncludeAssetPaths(p, shaderIncludes);
+                depPaths.AddRange(shaderIncludes);
+                foreach (var dep in depPaths)
+                {
+                    string depNorm = AssetDatabase.Normalize(dep);
+                    if (string.IsNullOrEmpty(depNorm)) continue;
+                    string depGuid = AssetDatabase.AssetPathToGUID(depNorm, AssetPathToGUIDOptions.OnlyExistingAssets);
+                    if (string.IsNullOrEmpty(depGuid) || byGuid.ContainsKey(depGuid)) continue;
+                    string disk = AssetDatabase.FileOf(depNorm);
+                    if (string.IsNullOrEmpty(disk) || (!File.Exists(disk) && !Directory.Exists(disk))) continue;
+                    byGuid[depGuid] = new Entry
+                    {
+                        Guid = depGuid,
+                        Path = depNorm,
+                        IsFolder = AssetDatabase.IsValidFolder(depNorm),
+                    };
+                }
+            }
+
+            bool hasNonFolder = false;
+            foreach (var e in byGuid.Values)
+            {
+                if (!e.IsFolder) { hasNonFolder = true; break; }
+            }
+            if (!hasNonFolder)
+            {
+                Debug.LogError("Error while exporting package: No assets to export - only folders. Did you mean to use ExportPackageOptions.Recurse?");
+                return;
+            }
+
+            if (string.IsNullOrEmpty(fileName)) return;
+            string dest = Path.IsPathRooted(fileName) ? fileName : Path.Combine(ProjectInfo.ProjectPath, fileName);
+            string parentDir = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                return;
+
+            var ordered = byGuid.Values
+                .OrderBy(e => e.Path, StringComparer.Ordinal)
+                .ThenBy(e => e.Guid, StringComparer.Ordinal)
+                .ToList();
+
+            string tempPath = dest + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var fs = File.Create(tempPath))
+                using (var gz = new GZipStream(fs, System.IO.Compression.CompressionLevel.Optimal))
+                using (var tar = new TarWriter(gz, TarEntryFormat.Ustar))
+                {
+                    foreach (var item in ordered)
+                    {
+                        string disk = AssetDatabase.FileOf(item.Path);
+                        WriteBytes(tar, item.Guid + "/pathname", Encoding.UTF8.GetBytes(item.Path));
+                        if (!item.IsFolder && !string.IsNullOrEmpty(disk) && File.Exists(disk))
+                            WriteBytes(tar, item.Guid + "/asset", File.ReadAllBytes(disk));
+                        string metaFile = string.IsNullOrEmpty(disk) ? null : disk + ".meta";
+                        if (!string.IsNullOrEmpty(metaFile) && File.Exists(metaFile))
+                            WriteBytes(tar, item.Guid + "/asset.meta", File.ReadAllBytes(metaFile));
+                    }
+                }
+                File.Move(tempPath, dest, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw;
+            }
+        }
+
+        static void WriteBytes(TarWriter tar, string entryName, byte[] data)
+        {
+            var entry = new UstarTarEntry(TarEntryType.RegularFile, entryName)
+            {
+                DataStream = new MemoryStream(data, writable: false),
+            };
+            tar.WriteEntry(entry);
         }
     }
 }

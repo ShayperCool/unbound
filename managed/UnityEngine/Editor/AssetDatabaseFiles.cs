@@ -238,7 +238,7 @@ namespace UnityEditor
 
         static bool Exists(string path) => File.Exists(FileOf(path)) || Directory.Exists(FileOf(path));
 
-        static string Normalize(string path) => path?.Replace('\\', '/').TrimEnd('/');
+        internal static string Normalize(string path) => path?.Replace('\\', '/').TrimEnd('/');
 
         /// <summary>A new file or folder at <paramref name="path"/>, and each parent folder
         /// without a <c>.meta</c>, imported now or (between Start/StopAssetEditing) later.</summary>

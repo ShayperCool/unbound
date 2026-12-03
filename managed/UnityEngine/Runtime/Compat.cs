@@ -1906,6 +1906,13 @@ namespace Unbound.Runtime
         internal const string ScriptCompilationFamily = "6000.0";
         internal static bool ScriptCompilationMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>AssetDatabase.ExportPackage</c>, <c>AssetDatabase.ExtractAsset</c>, and
+        /// <c>EditorUtility.CompressTexture</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/packageextractcompress</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string PackageExtractCompressFamily = "6000.0";
+        internal static bool PackageExtractCompressMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
