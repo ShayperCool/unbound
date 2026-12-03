@@ -329,6 +329,9 @@ namespace UnityEngine.Tests
             var prev = Debug.unityLogger.logHandler;
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
+            Unbound.Runtime.Stubs.Forget("GraphicsTexture.descriptor mipmap limit");
+            Unbound.Runtime.Stubs.Forget("Graphics.CopyTexture of a texture under the texture mipmap limit");
+            Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture of a texture under the texture mipmap limit");
             Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
             Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
             Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");
@@ -423,12 +426,91 @@ namespace UnityEngine.Tests
                 }
                 Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
 
-                // UploadData(IntPtr, int) checks wrapped Texture before IsRenderTarget or Marshal.Copy.
+                // UploadData(IntPtr, int) checks wrapped Texture and unsupported formats before Marshal.Copy.
                 logs.Clear();
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
                 depthRt.graphicsTexture.UploadData(new IntPtr(1), 16);
                 Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData wrapped Texture", StringComparison.Ordinal));
                 Assert.DoesNotContain(logs, m => m.Contains("initialized as a render target", StringComparison.Ordinal));
+                logs.Clear();
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+                gtHalf.UploadData(new IntPtr(1), 8 * 8 * 8);
+                Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
+
+                // RestoreActiveAndBind clears active cleanly without warning if saved standalone was disposed.
+                var dispGt = new GraphicsTexture(standDesc);
+                m_Textures.Add(dispGt);
+                GraphicsTexture.active = dispGt;
+                var savedDisp = RenderTexture.SaveActive();
+                dispGt.Dispose();
+                logs.Clear();
+                RenderTexture.RestoreActiveAndBind(savedDisp);
+                Assert.Null(GraphicsTexture.active);
+                Assert.Empty(logs);
+
+                // Mipmap limit: Texture.graphicsTexture.descriptor and mixed GraphicsTexture CopyTexture/ConvertTexture emit Stubs.Ignored.
+                int prevMipLimit = QualitySettings.globalTextureMipmapLimit;
+                try
+                {
+                    QualitySettings.globalTextureMipmapLimit = 1;
+                    var mipTex = new Texture2D(16, 16, TextureFormat.RGBA32, true);
+                    mipTex.ignoreMipmapLimit = false;
+                    mipTex.Apply(true, false);
+                    m_Objects.Add(mipTex);
+                    Assert.True(mipTex.UnderMipmapLimit);
+                    logs.Clear();
+                    _ = mipTex.graphicsTexture.descriptor;
+                    Assert.Contains(logs, m => m.Contains("GraphicsTexture.descriptor mipmap limit", StringComparison.Ordinal));
+
+                    var dstMipGt = new GraphicsTexture(new GraphicsTextureDescriptor
+                    {
+                        width = 16, height = 16, depth = 1, arrayLength = 0,
+                        format = GraphicsFormat.R8G8B8A8_UNorm, dimension = TextureDimension.Tex2D,
+                        mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.None,
+                    });
+                    m_Textures.Add(dstMipGt);
+                    logs.Clear();
+                    Graphics.CopyTexture(mipTex.graphicsTexture, dstMipGt);
+                    Assert.Contains(logs, m => m.Contains("Graphics.CopyTexture of a texture under the texture mipmap limit", StringComparison.Ordinal));
+                    logs.Clear();
+                    Graphics.ConvertTexture(mipTex.graphicsTexture, dstMipGt);
+                    Assert.Contains(logs, m => m.Contains("Graphics.ConvertTexture of a texture under the texture mipmap limit", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    QualitySettings.globalTextureMipmapLimit = prevMipLimit;
+                }
+
+                // Standalone ConvertTexture resets recycled temporary RT filterMode to Bilinear.
+                var convSrcDesc = new GraphicsTextureDescriptor
+                {
+                    width = 12, height = 12, depth = 1, arrayLength = 0,
+                    format = GraphicsFormat.R8G8B8A8_UNorm, dimension = TextureDimension.Tex2D,
+                    mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.RenderTarget,
+                };
+                var convDstDesc = new GraphicsTextureDescriptor
+                {
+                    width = 6, height = 6, depth = 1, arrayLength = 0,
+                    format = GraphicsFormat.R8G8B8A8_UNorm, dimension = TextureDimension.Tex2D,
+                    mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.None,
+                };
+                var convSrc = new GraphicsTexture(convSrcDesc);
+                var convDst = new GraphicsTexture(convDstDesc);
+                m_Textures.Add(convSrc);
+                m_Textures.Add(convDst);
+                var pooledRt = RenderTexture.GetTemporary(new RenderTextureDescriptor(12, 12, GraphicsFormat.R8G8B8A8_UNorm, 0));
+                pooledRt.filterMode = FilterMode.Point;
+                RenderTexture.ReleaseTemporary(pooledRt);
+                Assert.True(Graphics.ConvertTexture(convSrc, convDst));
+                var recycledRt = RenderTexture.GetTemporary(new RenderTextureDescriptor(12, 12, GraphicsFormat.R8G8B8A8_UNorm, 0));
+                try
+                {
+                    Assert.Equal(FilterMode.Bilinear, recycledRt.filterMode);
+                }
+                finally
+                {
+                    RenderTexture.ReleaseTemporary(recycledRt);
+                }
 
                 // ScreenCapture reading a standalone active GraphicsTexture warns via Stubs.Ignored on measured GL.
                 if (Unbound.Runtime.Compat.RenderingMeasured && Unbound.Runtime.GraphicsDeviceProfile.Current.ScreenCaptureUsesActiveRenderState)
@@ -477,6 +559,9 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = prev;
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.descriptor mipmap limit");
+                Unbound.Runtime.Stubs.Forget("Graphics.CopyTexture of a texture under the texture mipmap limit");
+                Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture of a texture under the texture mipmap limit");
                 Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
                 Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
                 Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");
