@@ -254,42 +254,12 @@ namespace UnityEditor.Embree
                 return single;
             }
 
-            // Assign internal node indices level-wise (children allocated consecutively before recursing)
-            // and leaf primitive offsets in left-to-right DFS order.
+            // Assign internal node indices and emit internal nodes + leaf primitives in a single BFS pass,
+            // matching Unity 6000.0's level-wise BVH2 buffer conversion.
             int internalCount = 0;
             for (int i = 0; i < nodes.Count; i++)
                 if (!nodes[i].IsLeaf)
                     internalCount++;
-
-            var internalIndexOf = new int[nodes.Count];
-            Array.Fill(internalIndexOf, -1);
-            var parentOfInternal = new uint[internalCount];
-            int nextInternal = 0;
-            internalIndexOf[rootIdx] = nextInternal++;
-            parentOfInternal[0] = RootParentSentinel;
-
-            var queue = new Queue<int>(internalCount);
-            queue.Enqueue(rootIdx);
-            while (queue.Count > 0)
-            {
-                int cur = queue.Dequeue();
-                uint curOut = (uint)internalIndexOf[cur];
-                var node = nodes[cur];
-                if (!nodes[node.Left].IsLeaf)
-                {
-                    int li = nextInternal++;
-                    internalIndexOf[node.Left] = li;
-                    parentOfInternal[li] = curOut;
-                    queue.Enqueue(node.Left);
-                }
-                if (!nodes[node.Right].IsLeaf)
-                {
-                    int ri = nextInternal++;
-                    internalIndexOf[node.Right] = ri;
-                    parentOfInternal[ri] = curOut;
-                    queue.Enqueue(node.Right);
-                }
-            }
 
             bool isTopLevel = options.isTopLevel;
             int totalWords = HeaderWords + internalCount * InternalNodeWords + (isTopLevel ? 0 : n * LeafPrimWords);
@@ -302,8 +272,28 @@ namespace UnityEditor.Embree
             WriteAabb(words, 4, nodes[rootIdx].Bounds.Min, nodes[rootIdx].Bounds.Max);
 
             int leafBaseWord = HeaderWords + internalCount * InternalNodeWords;
+            int nextInternal = 1;
             int nextLeafPrim = 0;
-            EmitSubtree(rootIdx, prims, order, nodes, internalIndexOf, parentOfInternal, isTopLevel, words, leafBaseWord, ref nextLeafPrim);
+            var queue = new Queue<(int NodeIdx, int OutIdx, uint ParentOut)>(internalCount);
+            queue.Enqueue((rootIdx, 0, RootParentSentinel));
+
+            while (queue.Count > 0)
+            {
+                var (curIdx, curOut, parentOut) = queue.Dequeue();
+                var node = nodes[curIdx];
+
+                uint leftRef = EmitChildRef(node.Left, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim);
+                uint rightRef = EmitChildRef(node.Right, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim);
+
+                int baseWord = HeaderWords + curOut * InternalNodeWords;
+                words[baseWord + 0] = leftRef;
+                words[baseWord + 1] = rightRef;
+                words[baseWord + 2] = parentOut;
+                words[baseWord + 3] = 0u;
+                WriteAabb(words, baseWord + 4, nodes[node.Left].Bounds.Min, nodes[node.Left].Bounds.Max);
+                WriteAabb(words, baseWord + 10, nodes[node.Right].Bounds.Min, nodes[node.Right].Bounds.Max);
+            }
+
             return words;
         }
 
@@ -313,46 +303,38 @@ namespace UnityEditor.Embree
             return LeafFlagBit | (countBits << LeafCountShift) | (payload & LeafPayloadMask);
         }
 
-        static uint EmitSubtree(
-            int nodeIdx,
+        static uint EmitChildRef(
+            int childIdx,
+            uint parentOut,
             Span<GpuBvhPrimitiveDescriptor> prims,
             int[] order,
             List<BuildNode> nodes,
-            int[] internalIndexOf,
-            uint[] parentOfInternal,
             bool isTopLevel,
             uint[] words,
             int leafBaseWord,
+            Queue<(int NodeIdx, int OutIdx, uint ParentOut)> queue,
+            ref int nextInternal,
             ref int nextLeafPrim)
         {
-            var node = nodes[nodeIdx];
-            if (node.IsLeaf)
+            var child = nodes[childIdx];
+            if (child.IsLeaf)
             {
                 if (isTopLevel)
-                    return EncodeLeafRef(node.PrimCount, prims[order[node.PrimStart]].primID);
+                    return EncodeLeafRef(child.PrimCount, prims[order[child.PrimStart]].primID);
 
                 uint startOffset = (uint)nextLeafPrim;
-                for (int i = 0; i < node.PrimCount; i++)
+                for (int i = 0; i < child.PrimCount; i++)
                 {
                     int w = leafBaseWord + nextLeafPrim * LeafPrimWords;
-                    words[w + 3] = prims[order[node.PrimStart + i]].primID;
+                    words[w + 3] = prims[order[child.PrimStart + i]].primID;
                     nextLeafPrim++;
                 }
-                return EncodeLeafRef(node.PrimCount, startOffset);
+                return EncodeLeafRef(child.PrimCount, startOffset);
             }
 
-            uint leftRef = EmitSubtree(node.Left, prims, order, nodes, internalIndexOf, parentOfInternal, isTopLevel, words, leafBaseWord, ref nextLeafPrim);
-            uint rightRef = EmitSubtree(node.Right, prims, order, nodes, internalIndexOf, parentOfInternal, isTopLevel, words, leafBaseWord, ref nextLeafPrim);
-
-            int outIdx = internalIndexOf[nodeIdx];
-            int baseWord = HeaderWords + outIdx * InternalNodeWords;
-            words[baseWord + 0] = leftRef;
-            words[baseWord + 1] = rightRef;
-            words[baseWord + 2] = parentOfInternal[outIdx];
-            words[baseWord + 3] = 0u;
-            WriteAabb(words, baseWord + 4, nodes[node.Left].Bounds.Min, nodes[node.Left].Bounds.Max);
-            WriteAabb(words, baseWord + 10, nodes[node.Right].Bounds.Min, nodes[node.Right].Bounds.Max);
-            return (uint)outIdx;
+            int childOut = nextInternal++;
+            queue.Enqueue((childIdx, childOut, parentOut));
+            return (uint)childOut;
         }
 
         static int BuildRecursive(
@@ -395,6 +377,10 @@ namespace UnityEditor.Embree
             int rightCount = count - leftCount;
             int leftIdx = BuildRecursive(prims, order, scratch, start, leftCount, minLeaf, maxLeaf, nodes);
             int rightIdx = BuildRecursive(prims, order, scratch, split, rightCount, minLeaf, maxLeaf, nodes);
+            if (rightCount > leftCount)
+            {
+                (leftIdx, rightIdx) = (rightIdx, leftIdx);
+            }
 
             int idx = nodes.Count;
             nodes.Add(new BuildNode
