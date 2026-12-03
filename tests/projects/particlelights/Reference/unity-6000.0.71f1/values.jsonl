@@ -19,6 +19,7 @@
 {"k":"size.3dMesh","v":[0.945,0.945,0.945]}
 {"k":"scale.nonUniform","v":[0.271,0.271,0.271]}
 {"k":"scale.zeroLargeRange","v":[0.816,0.816,0.816]}
+{"k":"scale.localParentScaled","v":[0.000,0.000,0.000]}
 {"k":"spot.velForward","v":[1.000,1.000,1.000]}
 {"k":"spot.velRight","v":[0.000,0.000,0.000]}
 {"k":"spot.velZero","v":[0.000,0.000,0.000]}
@@ -28,6 +29,9 @@
 {"k":"dist.randomSeeded","v":[0.000,0.996,1.000,1.000,0.996,0.996]}
 {"k":"dist.randomSeededBatch","v":[0.000,0.000,0.000,0.000,0.996,0.996]}
 {"k":"dist.maxLights2","v":[0.996,0.996,0.000,0.000,0.000,0.000]}
+{"k":"dist.maxLightsZeroAlpha","v":[0.000,0.000,0.000,0.000,0.000,0.000]}
+{"k":"dist.nonRandomUnalignedEmit","v":[0.000,0.000,1.000,0.000,0.000,0.996]}
+{"k":"dist.nonRandomUnalignedEmitParams","v":[0.000,0.000,1.000,0.000,0.000,0.996]}
 {"k":"dist.persistAfterRatioZero","v":[1.000,1.000,1.000]}
 {"k":"curve.rangeTwoConst","v":[0.337,0.447,0.000,0.494,0.404,0.514]}
 {"k":"curve.intensityTwoConst","v":[0.988,0.690,0.863,0.314,0.753,0.471]}

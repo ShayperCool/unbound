@@ -633,6 +633,7 @@ namespace UnityEngine
             if (index >= 0)
             {
                 MaterializeAxisOfRotation();
+                particle.m_Flags &= ~(Particle.FlagHasLight | Particle.FlagOrphanTrail);
                 m_Particles[index] = particle;
             }
         }
@@ -1866,8 +1867,6 @@ namespace Unbound.Runtime
             {
                 var ps = s_Snapshot[i];
                 if (ps == null) continue;
-                try { ps.UpdateModuleLights(); }
-                catch (Exception e) { Debug.LogException(e, ps); }
                 s_Updated.Add(ps);
             }
             for (int i = 0; i < n; i++)
@@ -1882,6 +1881,13 @@ namespace Unbound.Runtime
             // (6000.0.71f1, tests/projects/particlejobs sync.*, pending.*: a read in a message sees the
             // particles before its job, a read or a SetParticles after the job has run sees its writes).
             CompleteJobs();
+            for (int i = 0; i < n; i++)
+            {
+                var ps = s_Snapshot[i];
+                if (ps == null) continue;
+                try { ps.UpdateModuleLights(); }
+                catch (Exception e) { Debug.LogException(e, ps); }
+            }
             Array.Clear(s_Snapshot, 0, n);
             s_CompletionPending = true;
         }

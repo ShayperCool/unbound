@@ -44,34 +44,78 @@ namespace UnityEngine
             m_LightAccumulator = 0f;
         }
 
-        void StartLights(int fromIndex, int count, int paddedCount, bool stampPadding = false)
+        float ClampedLightsRatio() => float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
+
+        void StampRandomLightFlag(int slot, float ratio)
+        {
+            if (m_LightsRandom.NextValue() <= ratio) m_Particles[slot].m_Flags |= Particle.FlagHasLight;
+            else m_Particles[slot].m_Flags &= ~Particle.FlagHasLight;
+        }
+
+        void StampAccumulatorLightFlag(int slot, float ratio)
+        {
+            m_LightAccumulator += ratio;
+            if (m_LightAccumulator >= 1f)
+            {
+                m_Particles[slot].m_Flags |= Particle.FlagHasLight;
+                m_LightAccumulator -= 1f;
+            }
+            else
+            {
+                m_Particles[slot].m_Flags &= ~Particle.FlagHasLight;
+            }
+        }
+
+        void StartLights(int fromIndex, int count, int paddedCount)
         {
             if (!m_Lights.enabled || count <= 0) return;
             if (!Compat.RenderingMeasured) return;
             EnsureModuleRandom();
-            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
+            float ratio = ClampedLightsRatio();
             if (m_Lights.useRandomDistribution)
             {
                 int total = Math.Max(count, paddedCount);
-                int writeCount = stampPadding ? total : count;
                 for (int i = 0; i < total; i++)
                 {
                     if (ratio == 0f)
                     {
-                        if (i < writeCount) m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
+                        if (i < count) m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
                         continue;
                     }
-                    float u = m_LightsRandom.NextValue();
-                    if (i < writeCount)
-                    {
-                        if (u <= ratio) m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
-                        else m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
-                    }
+                    if (i < count) StampRandomLightFlag(fromIndex + i, ratio);
+                    else m_LightsRandom.NextValue();
                 }
             }
             else
             {
-                StartLightsAccumulator(fromIndex, count, ratio);
+                for (int i = 0; i < count; i++) StampAccumulatorLightFlag(fromIndex + i, ratio);
+            }
+        }
+
+        void StartLightsForSlots(ReadOnlySpan<int> slots)
+        {
+            int count = slots.Length;
+            if (!m_Lights.enabled || count <= 0) return;
+            if (!Compat.RenderingMeasured) return;
+            EnsureModuleRandom();
+            float ratio = ClampedLightsRatio();
+            if (m_Lights.useRandomDistribution)
+            {
+                int total = (count + 3) & ~3;
+                for (int i = 0; i < total; i++)
+                {
+                    if (ratio == 0f)
+                    {
+                        if (i < count) m_Particles[slots[i]].m_Flags &= ~Particle.FlagHasLight;
+                        continue;
+                    }
+                    if (i < count) StampRandomLightFlag(slots[i], ratio);
+                    else m_LightsRandom.NextValue();
+                }
+            }
+            else
+            {
+                for (int i = 0; i < count; i++) StampAccumulatorLightFlag(slots[i], ratio);
             }
         }
 
@@ -80,7 +124,7 @@ namespace UnityEngine
             if (!m_Lights.enabled || !m_Lights.useRandomDistribution || lanes <= 0) return;
             if (!Compat.RenderingMeasured) return;
             EnsureModuleRandom();
-            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
+            float ratio = ClampedLightsRatio();
             for (int i = 0; i < lanes; i++)
             {
                 if (ratio == 0f)
@@ -88,8 +132,7 @@ namespace UnityEngine
                     m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
                     continue;
                 }
-                if (m_LightsRandom.NextValue() <= ratio) m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
-                else m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
+                StampRandomLightFlag(fromIndex + i, ratio);
             }
         }
 
@@ -97,25 +140,8 @@ namespace UnityEngine
         {
             if (!m_Lights.enabled || m_Lights.useRandomDistribution || count <= 0) return;
             if (!Compat.RenderingMeasured) return;
-            float ratio = float.IsFinite(m_Lights.ratio) ? Mathf.Clamp01(m_Lights.ratio) : 0f;
-            StartLightsAccumulator(fromIndex, count, ratio);
-        }
-
-        void StartLightsAccumulator(int fromIndex, int count, float ratio)
-        {
-            for (int i = 0; i < count; i++)
-            {
-                m_LightAccumulator += ratio;
-                if (m_LightAccumulator >= 1f)
-                {
-                    m_Particles[fromIndex + i].m_Flags |= Particle.FlagHasLight;
-                    m_LightAccumulator -= 1f;
-                }
-                else
-                {
-                    m_Particles[fromIndex + i].m_Flags &= ~Particle.FlagHasLight;
-                }
-            }
+            float ratio = ClampedLightsRatio();
+            for (int i = 0; i < count; i++) StampAccumulatorLightFlag(fromIndex + i, ratio);
         }
 
         internal void DisableModuleLights()

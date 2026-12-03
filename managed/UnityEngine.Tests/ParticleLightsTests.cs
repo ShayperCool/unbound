@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using UnityEngine.ParticleSystemJobs;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -414,26 +415,214 @@ namespace UnityEngine.Tests
                     var lm = psBatch.lights;
                     lm.useRandomDistribution = useRand;
                     lm.ratio = 1f;
-                    // Find a seed where one of the 2 burst births expires during Simulate(0.05f) and a surviving padding lane is promoted.
-                    int verified = 0;
-                    for (uint seed = 1; seed <= 30 && verified == 0; seed++)
+                    // On seed 17, live lane 0 (0.0107s) expires in step 1 and SettleBatch promotes padding lane 3 (0.0676s) into slot 0.
+                    psBatch.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    psBatch.randomSeed = 17u;
+                    psBatch.Simulate(0.05f, false, true);
+                    Assert.Equal(1, psBatch.particleCount);
+                    var promoted = new ParticleSystem.Particle[1];
+                    Assert.Equal(1, psBatch.GetParticles(promoted));
+                    Assert.InRange(promoted[0].startLifetime, 0.06f, 0.075f);
+                    Assert.Single(ActiveModuleLights(psBatch));
+
+                    // Also check all seeds 1..30 so every surviving slot (original or promoted) stays lit.
+                    for (uint seed = 1; seed <= 30; seed++)
                     {
                         psBatch.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                         psBatch.randomSeed = seed;
                         psBatch.Simulate(0.05f, false, true);
-                        if (psBatch.particleCount == 1)
-                        {
-                            Assert.Single(ActiveModuleLights(psBatch));
-                            verified++;
-                        }
+                        Assert.Equal(psBatch.particleCount, ActiveModuleLights(psBatch).Count);
                     }
-                    Assert.Equal(1, verified);
+                }
+
+                // 12. Ring-buffer sub-emitter child overwriting existing slots stays lit (Finding #1 regression guard).
+                foreach (bool useRand in new[] { true, false })
+                {
+                    var (psParent, _, cParent) = Make();
+                    allCleanup.AddRange(cParent);
+                    var pLights = psParent.lights;
+                    pLights.enabled = false;
+
+                    var (psChild, _, cChild) = Make();
+                    allCleanup.AddRange(cChild);
+                    var cm = psChild.main;
+                    cm.maxParticles = 2;
+                    cm.ringBufferMode = ParticleSystemRingBufferMode.PauseUntilReplaced;
+                    var cem = psChild.emission;
+                    cem.enabled = true;
+                    cem.rateOverTime = 0f;
+                    cem.SetBursts(new[] { new ParticleSystem.Burst(0f, 2) });
+                    var cl = psChild.lights;
+                    cl.useRandomDistribution = useRand;
+                    cl.ratio = 1f;
+                    psChild.transform.SetParent(psParent.transform, false);
+
+                    var subs = psParent.subEmitters;
+                    subs.enabled = true;
+                    subs.AddSubEmitter(psChild, ParticleSystemSubEmitterType.Manual, ParticleSystemSubEmitterProperties.InheritNothing);
+
+                    psParent.Play();
+                    psParent.Emit(1);
+                    psParent.TriggerSubEmitter(0);
+                    psChild.UpdateModuleLights();
+                    Assert.Equal(2, psChild.particleCount);
+                    Assert.Equal(2, ActiveModuleLights(psChild).Count);
+
+                    // Second sub-emission wraps and overwrites slots 0 and 1 in the full ring buffer.
+                    psParent.TriggerSubEmitter(0);
+                    psChild.UpdateModuleLights();
+                    Assert.Equal(2, psChild.particleCount);
+                    Assert.Equal(2, ActiveModuleLights(psChild).Count);
+                }
+
+                // 13. Zero-alpha particles with FlagHasLight still consume maxLights (measured: dist.maxLightsZeroAlpha).
+                {
+                    var (psZeroAlpha, _, cZeroAlpha) = Make();
+                    allCleanup.AddRange(cZeroAlpha);
+                    var lm = psZeroAlpha.lights;
+                    lm.useRandomDistribution = false;
+                    lm.ratio = 1f;
+                    lm.maxLights = 2;
+                    lm.alphaAffectsIntensity = true;
+                    psZeroAlpha.Play();
+                    for (int i = 0; i < 4; i++)
+                    {
+                        psZeroAlpha.Emit(new ParticleSystem.EmitParams
+                        {
+                            position = new Vector3(i, 0f, 0f),
+                            startColor = new Color32(255, 255, 255, (byte)(i < 2 ? 0 : 255)),
+                            startLifetime = 10f,
+                            applyShapeToPosition = false,
+                        }, 1);
+                    }
+                    psZeroAlpha.UpdateModuleLights();
+                    Assert.Empty(ActiveModuleLights(psZeroAlpha));
+                }
+
+                // 14. Unaligned non-random batch (m_Count == 1 before 5 births): Emit(5) and Emit(ep, 5) both light slots 2 and 5.
+                foreach (bool useEmitParams in new[] { false, true })
+                {
+                    var (psUnaligned, _, cUnaligned) = Make();
+                    allCleanup.AddRange(cUnaligned);
+                    var lm = psUnaligned.lights;
+                    lm.useRandomDistribution = false;
+                    lm.ratio = 0f;
+                    psUnaligned.Play();
+                    psUnaligned.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 10f, applyShapeToPosition = false }, 1);
+                    lm.ratio = 0.5f;
+                    if (useEmitParams)
+                        psUnaligned.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 10f, applyShapeToPosition = false }, 5);
+                    else
+                        psUnaligned.Emit(5);
+                    var buf = new ParticleSystem.Particle[6];
+                    Assert.Equal(6, psUnaligned.GetParticles(buf));
+                    for (int i = 0; i < 6; i++)
+                    {
+                        buf[i].position = new Vector3(i * 10f, 0f, 0f);
+                        buf[i].startColor = new Color32(255, 255, 255, 255);
+                        buf[i].startSize = 1f;
+                    }
+                    psUnaligned.SetParticles(buf, 6);
+                    psUnaligned.UpdateModuleLights();
+                    var active = ActiveModuleLights(psUnaligned);
+                    Assert.Equal(2, active.Count);
+                    Assert.Equal(20f, active[0].transform.position.x, 3);
+                    Assert.Equal(50f, active[1].transform.position.x, 3);
+                }
+
+                // 15. ParticleSystemManager.UpdateAll updates module lights after IJobParticleSystem completes.
+                {
+                    float savedDt = Time.s_DeltaTime;
+                    float savedUnscaledDt = Time.s_UnscaledDeltaTime;
+                    bool savedFixed = Time.s_InFixedTimeStep;
+                    try
+                    {
+                        Time.s_DeltaTime = 0.02f;
+                        Time.s_UnscaledDeltaTime = 0.02f;
+                        Time.s_InFixedTimeStep = false;
+                        var (psJob, _, cJob) = Make();
+                        allCleanup.AddRange(cJob);
+                        var jm = psJob.main;
+                        jm.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+                        var jobRunner = psJob.gameObject.AddComponent<LightJobMover>();
+                        jobRunner.TargetPosition = new Vector3(7f, 0f, 0f);
+                        jobRunner.TargetColor = new Color32(0, 255, 0, 255);
+                        psJob.Play();
+                        psJob.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startColor = new Color32(255, 0, 0, 255), startLifetime = 10f, applyShapeToPosition = false }, 1);
+                        Unbound.Runtime.ParticleSystemManager.UpdateAll();
+                        Unbound.Runtime.ParticleSystemManager.EndUpdateAll();
+                        var light = Assert.Single(ActiveModuleLights(psJob));
+                        Assert.Equal(7f, light.transform.position.x, 3);
+                        Assert.Equal(0f, light.color.r, 3);
+                        Assert.Equal(1f, light.color.g, 3);
+                    }
+                    finally
+                    {
+                        Time.s_DeltaTime = savedDt;
+                        Time.s_UnscaledDeltaTime = savedUnscaledDt;
+                        Time.s_InFixedTimeStep = savedFixed;
+                    }
+                }
+
+                // 16. Deprecated Emit(Particle) strips FlagHasLight copied from another system's GetParticles.
+                {
+                    var (psSrc, _, cSrc) = Make();
+                    allCleanup.AddRange(cSrc);
+                    psSrc.Play();
+                    psSrc.Emit(1);
+                    var buf = new ParticleSystem.Particle[1];
+                    Assert.Equal(1, psSrc.GetParticles(buf));
+                    psSrc.UpdateModuleLights();
+                    Assert.Single(ActiveModuleLights(psSrc));
+
+                    var (psDst, _, cDst) = Make();
+                    allCleanup.AddRange(cDst);
+                    psDst.Play();
+#pragma warning disable CS0618
+                    psDst.Emit(buf[0]);
+#pragma warning restore CS0618
+                    psDst.UpdateModuleLights();
+                    Assert.Empty(ActiveModuleLights(psDst));
                 }
             }
             finally
             {
                 Unbound.Runtime.Stubs.Forget(boxKey);
                 DisposeAll(allCleanup);
+            }
+        }
+
+        struct MoveAndTintParticleJob : IJobParticleSystem
+        {
+            public Vector3 Pos;
+            public Color32 Col;
+
+            public void Execute(ParticleSystemJobData jobData)
+            {
+                var px = jobData.positions.x;
+                var py = jobData.positions.y;
+                var pz = jobData.positions.z;
+                var colors = jobData.startColors;
+                for (int i = 0; i < jobData.count; i++)
+                {
+                    px[i] = Pos.x;
+                    py[i] = Pos.y;
+                    pz[i] = Pos.z;
+                    colors[i] = Col;
+                }
+            }
+        }
+
+        sealed class LightJobMover : MonoBehaviour
+        {
+            public Vector3 TargetPosition;
+            public Color32 TargetColor;
+
+            void OnParticleUpdateJobScheduled()
+            {
+                var ps = GetComponent<ParticleSystem>();
+                if (ps != null)
+                    new MoveAndTintParticleJob { Pos = TargetPosition, Col = TargetColor }.Schedule(ps);
             }
         }
 

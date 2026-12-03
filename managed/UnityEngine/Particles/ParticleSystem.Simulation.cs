@@ -925,7 +925,6 @@ namespace UnityEngine
             StartLightsRandom(aligned, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             int prefix = SettleBatch(start, aligned, ref count, deathSubs);
-            StartLightsNonRandom(start, count);
             for (int i = start; i < m_Count; i++)
             {
                 int origin = i < aligned ? count - prefix + i - start : i - aligned;
@@ -944,8 +943,9 @@ namespace UnityEngine
         /// first multiple of four at or after <paramref name="start"/>, the live count before it) in
         /// four-slot groups: each lane marked dead, used or padding, lowers
         /// <paramref name="count"/> until it reaches zero (firing the Death sub-emitters while it
-        /// does) and leaves; the batch's first particles then fill the gap before
-        /// <paramref name="aligned"/> from its end. Returns how many moved there.</summary>
+        /// does) and leaves; non-random light assignment runs on the surviving births before the
+        /// batch's last particles fill the gap before <paramref name="aligned"/>. Returns how many
+        /// moved there.</summary>
         int SettleBatch(int start, int aligned, ref int count, bool deathSubs)
         {
             for (int i = aligned; i < m_Count;)
@@ -962,6 +962,9 @@ namespace UnityEngine
                 }
                 RemoveSlot(i);
             }
+            // Assign non-random lights in unrotated birth order over surviving slots (measured on
+            // Unity 6000.0.71f1, tests/projects/particlelights dist.nonRandomUnalignedEmit).
+            StartLightsNonRandom(aligned, count);
             int prefix = Math.Min(count, aligned - start);
             for (int i = 0; i < prefix; i++)
             {
@@ -1281,8 +1284,6 @@ namespace UnityEngine
                     RemoveNewborn(index, ref firstDiscarded);
                 else StartTrail(ref m_Particles[index], simulate ? trailBirthPosition : null);
             }
-            int emitted = m_Count - ringStart;
-            if (emitted > 0) StartLights(ringStart, emitted, (emitted + 3) & ~3);
             // Particles the shape texture discarded leave after the whole call, in ascending
             // slot order, each taking the last particle in (6000.0.71f1,
             // tests/projects/particlemeshshape texture/clip/emit).
@@ -1291,6 +1292,8 @@ namespace UnityEngine
                 if ((m_Particles[i].m_Flags & Particle.FlagShapeDiscarded) != 0) RemoveAt(i);
                 else i++;
             }
+            int emitted = m_Count - ringStart;
+            if (emitted > 0) StartLights(ringStart, emitted, (emitted + 3) & ~3);
             // Emit with EmitParams lays its particles out as a start batch: after an unaligned count
             // its last ones fill the slots before the next multiple of four (6000.0.71f1,
             // tests/projects/particlerandom ring/*/emitparams).
@@ -2603,10 +2606,14 @@ namespace UnityEngine
                 for (int i = aligned; i < m_Count; i++) ClearCustom(i);
                 marks = SlotMarksFrom(aligned, m_Count);
             }
+            Span<int> unbatchedSlots = !batched
+                ? (lanes <= 64 ? stackalloc int[64] : new int[lanes])
+                : Span<int>.Empty;
+            int unbatchedCount = 0;
             for (int k = 0; k < lanes; k++)
             {
                 int index = batched ? aligned + k : Allocate();
-                if (index < 0) return;
+                if (index < 0) break;
                 if (k == 0) BeginCustomStartRun();
                 ref var p = ref m_Particles[index];
                 // A padding lane takes the last particle's age and place.
@@ -2633,7 +2640,7 @@ namespace UnityEngine
                     else
                     {
                         if (m_ShapeTextureDiscarded) ReportUnbatchedTextureClip();
-                        RemoveAt(index);
+                        RemoveSubSlot(index, unbatchedSlots, ref unbatchedCount);
                     }
                     continue;
                 }
@@ -2658,8 +2665,12 @@ namespace UnityEngine
                     {
                         if (keepSpent) p.m_Lifetime = 0f;
                         else if (batched) marks[index] |= SlotMark.Dead;
-                        else RemoveAt(index);
-                        if (!batched && keepSpent) StartTrail(ref p);
+                        else RemoveSubSlot(index, unbatchedSlots, ref unbatchedCount);
+                        if (!batched && keepSpent)
+                        {
+                            StartTrail(ref p);
+                            unbatchedSlots[unbatchedCount++] = index;
+                        }
                         continue;
                     }
                 }
@@ -2676,19 +2687,21 @@ namespace UnityEngine
                 {
                     if (!alive) marks[index] |= SlotMark.Dead;
                 }
-                else if (alive && CatchUp(ref p, birthCatchup >= 0f ? birthCatchup : eventCatchup, prewarm, ref context)) StartTrail(ref p);
-                else RemoveAt(index);
+                else if (alive && CatchUp(ref p, birthCatchup >= 0f ? birthCatchup : eventCatchup, prewarm, ref context))
+                {
+                    StartTrail(ref p);
+                    unbatchedSlots[unbatchedCount++] = index;
+                }
+                else RemoveSubSlot(index, unbatchedSlots, ref unbatchedCount);
             }
             if (!batched)
             {
-                int subEmitted = m_Count - start;
-                if (subEmitted > 0) StartLights(start, subEmitted, (subEmitted + 3) & ~3);
+                if (unbatchedCount > 0) StartLightsForSlots(unbatchedSlots.Slice(0, unbatchedCount));
                 return;
             }
             StartLightsRandom(aligned, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             SettleBatch(start, aligned, ref used, deathSubs);
-            StartLightsNonRandom(start, used);
             m_MarkedFrom = outerMarkedFrom;
             m_MarkedSlots = outerMarkedSlots;
             // The batch's particles are caught up once it is settled, whichever lanes stayed; one
@@ -2701,6 +2714,26 @@ namespace UnityEngine
                 else RemoveAt(i);
             }
             NoteMostParticles();
+        }
+
+        void RemoveSubSlot(int index, Span<int> slots, ref int count)
+        {
+            for (int i = 0; i < count;)
+            {
+                if (slots[i] == index)
+                {
+                    for (int j = i + 1; j < count; j++) slots[j - 1] = slots[j];
+                    count--;
+                }
+                else i++;
+            }
+            int last = m_Count - 1;
+            RemoveAt(index);
+            if (last != index)
+            {
+                for (int i = 0; i < count; i++)
+                    if (slots[i] == last) slots[i] = index;
+            }
         }
 
         /// <summary>Advances a Birth child of a Simulate call over the call time left after its
