@@ -57,7 +57,7 @@ namespace UnityEngine
             };
             var chain = RenderTexture.GetTemporary(descriptor);
             chain.filterMode = FilterMode.Trilinear;
-            var active = RenderTexture.active;
+            var active = RenderTexture.SaveActive();
             var saved = GfxStream.Current;
             try
             {
@@ -67,7 +67,7 @@ namespace UnityEngine
             {
                 s_ConvolveProperties.Clear();
                 GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
-                RenderTexture.active = active;
+                RenderTexture.RestoreActiveAndBind(active);
                 RenderTexture.ReleaseTemporary(chain);
             }
         }

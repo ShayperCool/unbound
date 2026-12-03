@@ -82,7 +82,7 @@ namespace UnityEngine
             material.SetVector("_TexB_HDR", DecodeValues(dst));
             material.SetFloat("_value", blend);
             material.SetFloat("_Level", 0f);
-            var active = RenderTexture.active;
+            var active = RenderTexture.SaveActive();
             for (int face = 0; face < 6; face++)
             {
                 Graphics.SetRenderTarget(target, 0, (CubemapFace)face);
@@ -105,7 +105,7 @@ namespace UnityEngine
                 GL.End();
                 GL.PopMatrix();
             }
-            RenderTexture.active = active;
+            RenderTexture.RestoreActiveAndBind(active);
             Object.DestroyImmediate(material);
             return true;
         }

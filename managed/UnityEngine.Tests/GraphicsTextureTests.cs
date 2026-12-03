@@ -289,25 +289,110 @@ namespace UnityEngine.Tests
             RenderTexture.RestoreActive(saved);
             Assert.Same(gtRt, GraphicsTexture.active);
 
-            // UploadData throws ObjectDisposedException on disposed instance and logs error on empty/null data.
+            // UploadData throws ObjectDisposedException on disposed instance, logs error on empty/null
+            // data, warns via Stubs.Ignored on non-byte-exact formats, and accepts byte-exact formats.
             var nonRtDesc = standDesc;
             nonRtDesc.mipCount = 1;
             nonRtDesc.flags = GraphicsTextureDescriptorFlags.None;
             var gtTex = new GraphicsTexture(nonRtDesc);
             m_Textures.Add(gtTex);
+            var halfDesc = nonRtDesc;
+            halfDesc.format = GraphicsFormat.R16G16B16A16_SFloat;
+            var gtHalf = new GraphicsTexture(halfDesc);
+            m_Textures.Add(gtHalf);
             var logs = new List<string>();
             var prev = Debug.unityLogger.logHandler;
+            Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+            Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
             try
             {
                 Debug.unityLogger.logHandler = new CaptureHandler(logs);
                 gtTex.UploadData((byte[])null);
                 Assert.Contains(logs, m => m.Contains("No texture data provided to GraphicsTexture.UploadData", StringComparison.Ordinal));
+                logs.Clear();
+                gtTex.UploadData(new byte[8 * 8 * 16]);
+                Assert.Empty(logs);
+                gtHalf.UploadData(new byte[8 * 8 * 8]);
+                Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
                 gtTex.Dispose();
                 Assert.Throws<ObjectDisposedException>(() => gtTex.UploadData(new byte[4]));
+
+                // Blit(src, mat) and Blit(src, mat, pass) preserve standalone GraphicsTexture.active.
+                var t2d = new Texture2D(4, 4);
+                var mat = new Material(Shader.Find("Hidden/BlitCopy"));
+                m_Objects.Add(t2d);
+                m_Objects.Add(mat);
+                GraphicsTexture.active = gtRt;
+                Graphics.Blit(t2d, mat);
+                Assert.Same(gtRt, GraphicsTexture.active);
+                Graphics.Blit(t2d, mat, 0);
+                Assert.Same(gtRt, GraphicsTexture.active);
+
+                // Camera.Render() preserves standalone GraphicsTexture.active.
+                var camGo = new GameObject("GtActiveCam");
+                m_Objects.Add(camGo);
+                var cam = camGo.AddComponent<Camera>();
+                GraphicsTexture.active = gtRt;
+                cam.Render();
+                Assert.Same(gtRt, GraphicsTexture.active);
+
+                // ConvertTexture preserves GfxStream.Current slice on an active array GraphicsTexture.
+                var arrDesc = new GraphicsTextureDescriptor
+                {
+                    width = 8, height = 8, depth = 1, arrayLength = 3,
+                    format = GraphicsFormat.R32G32B32A32_SFloat, dimension = TextureDimension.Tex2DArray,
+                    mipCount = 1, numSamples = 1, flags = GraphicsTextureDescriptorFlags.RenderTarget,
+                };
+                var gtArr = new GraphicsTexture(arrDesc);
+                m_Textures.Add(gtArr);
+                Graphics.SetRenderTarget(gtArr, 0, CubemapFace.Unknown, 2);
+                Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                var dstT2d = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+                m_Objects.Add(dstT2d);
+                Graphics.ConvertTexture(t2d, dstT2d);
+                Assert.Same(gtArr, GraphicsTexture.active);
+                Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+
+                // CommandBuffer.SetGlobalTexture(..., CurrentActive) warns during screen camera when standalone active.
+                logs.Clear();
+                GraphicsTexture.active = gtRt;
+                using (var cb = new CommandBuffer { name = "StandaloneCurrentActive" })
+                {
+                    cb.SetGlobalTexture("_ProbeStandalone", BuiltinRenderTextureType.CurrentActive);
+                    cb.Execute(new CommandBuffer.Context { Screen = true });
+                }
+                Assert.Contains(logs, m => m.Contains("BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture", StringComparison.Ordinal));
+
+                // GuiRender.DrawsIntoGuiPass is false when a standalone GraphicsTexture is active.
+                bool prevPainting = Unbound.Runtime.GuiRender.Painting;
+                var prevPassTarget = Unbound.Runtime.GuiRender.PassTarget;
+                var prevProj = Unbound.Runtime.GuiRender.PassProjection;
+                var prevMv = Unbound.Runtime.GuiRender.PassModelView;
+                try
+                {
+                    Unbound.Runtime.GuiRender.Painting = true;
+                    Unbound.Runtime.GuiRender.PassTarget = null;
+                    Unbound.Runtime.GuiRender.PassProjection = Unbound.Runtime.Immediate.Projection;
+                    Unbound.Runtime.GuiRender.PassModelView = Unbound.Runtime.Immediate.ModelView;
+                    GraphicsTexture.active = null;
+                    Assert.True(Unbound.Runtime.GuiRender.DrawsIntoGuiPass);
+                    GraphicsTexture.active = gtRt;
+                    Assert.False(Unbound.Runtime.GuiRender.DrawsIntoGuiPass);
+                }
+                finally
+                {
+                    Unbound.Runtime.GuiRender.Painting = prevPainting;
+                    Unbound.Runtime.GuiRender.PassTarget = prevPassTarget;
+                    Unbound.Runtime.GuiRender.PassProjection = prevProj;
+                    Unbound.Runtime.GuiRender.PassModelView = prevMv;
+                }
             }
             finally
             {
                 Debug.unityLogger.logHandler = prev;
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+                Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
+                GraphicsTexture.active = null;
             }
         }
 

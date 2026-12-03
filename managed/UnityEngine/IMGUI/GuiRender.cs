@@ -330,7 +330,7 @@ namespace Unbound.Runtime
         /// target and GL's matrices the pass's own (a script that set another render texture or
         /// other matrices draws there instead).</summary>
         internal static bool DrawsIntoGuiPass =>
-            Painting && ReferenceEquals(RenderTexture.ActiveTarget, PassTarget)
+            Painting && UnityEngine.Rendering.GraphicsTexture.ActiveStandalone == null && ReferenceEquals(RenderTexture.ActiveTarget, PassTarget)
             && Immediate.Projection.Equals(PassProjection) && Immediate.ModelView.Equals(PassModelView);
 
         /// <summary>A mesh per flush in a frame: an earlier flush in the same frame may still be

@@ -980,10 +980,10 @@ namespace UnityEngine.Video
             }
             // The frame covers the middle of the target: sampled with the inverse scale around the center.
             var inverse = new Vector2(1f / scale.x, 1f / scale.y);
-            var previous = RenderTexture.active;
+            var previous = RenderTexture.SaveActive();
             RenderTexture.active = target;
             GL.Clear(false, true, Color.black);
-            RenderTexture.active = previous;
+            RenderTexture.RestoreActiveAndBind(previous);
             Graphics.Blit(source, target, inverse, (Vector2.one - inverse) * 0.5f);
         }
 

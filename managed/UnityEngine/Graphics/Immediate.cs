@@ -190,7 +190,6 @@ namespace Unbound.Runtime
             destination ??= UnityEngine.RenderTexture.ScreenStandIn;
             if (material == null && BlitArraySlice(source, destination, sourceSlice, destinationSlice, scale, offset))
             {
-                GraphicsTexture.ClearActiveStandalone();
                 UnityEngine.RenderTexture.SetActiveQuietly(destination);
                 return;
             }
@@ -201,7 +200,6 @@ namespace Unbound.Runtime
             if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
                 s_BlitProperties[UnityEngine.Shader.PropertyToID("_MainTex_ST")] = new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
             BlitWith(TargetHandle(destination), material, pass, s_BlitProperties, destinationSlice, profileDraw: false);
-            GraphicsTexture.ClearActiveStandalone();
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
@@ -214,7 +212,6 @@ namespace Unbound.Runtime
             var material = BlitCopy;
             material.SetTexture(s_MainTex, source);
             BlitWith(TargetHandle(destination), material, -1, null, 0, viewport);
-            GraphicsTexture.ClearActiveStandalone();
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
@@ -619,7 +616,7 @@ namespace UnityEngine
         public static void Blit(Texture source, RenderTexture dest, Material mat, int pass, int destDepthSlice) =>
             Immediate.Blit(source, dest, mat, pass, Vector2.one, Vector2.zero, 0, destDepthSlice);
         public static void Blit(Texture source, RenderTexture dest, Material mat) => Blit(source, dest, mat, -1);
-        public static void Blit(Texture source, Material mat, [Internal.DefaultValue("-1")] int pass) => Immediate.Blit(source, null, mat, pass, Vector2.one, Vector2.zero);
+        public static void Blit(Texture source, Material mat, [Internal.DefaultValue("-1")] int pass) => Blit(source, mat, pass, 0);
         // Into the active render texture (or standalone GraphicsTexture, or screen when none), its
         // first slice whatever destDepthSlice says (measured, tests/projects/droppedparams
         // slice.graphics.active.material.slice.1).
@@ -632,7 +629,7 @@ namespace UnityEngine
             }
             Immediate.Blit(source, RenderTexture.ActiveTarget, mat, pass, Vector2.one, Vector2.zero);
         }
-        public static void Blit(Texture source, Material mat) => Blit(source, mat, -1);
+        public static void Blit(Texture source, Material mat) => Blit(source, mat, -1, 0);
 
         public static void Blit(Texture source, GraphicsTexture dest)
         {
@@ -809,7 +806,6 @@ namespace UnityEngine
         public static void SetRenderTarget(RenderTexture rt, int mipLevel, CubemapFace face) => SetRenderTarget(rt, mipLevel, face, 0);
         public static void SetRenderTarget(RenderTexture rt, [Internal.DefaultValue("0")] int mipLevel, [Internal.DefaultValue("CubemapFace.Unknown")] CubemapFace face, [Internal.DefaultValue("0")] int depthSlice)
         {
-            GraphicsTexture.ClearActiveStandalone();
             RenderTexture.SetActiveQuietly(rt);
             GfxStream.SetTarget(rt != null ? rt.EnsureCreated() : 0, 0, mipLevel, face == CubemapFace.Unknown ? depthSlice : (int)face, GfxStream.LayersOf(rt));
         }
@@ -821,7 +817,6 @@ namespace UnityEngine
         {
             if (rt == null)
             {
-                GraphicsTexture.ClearActiveStandalone();
                 RenderTexture.SetActiveQuietly(null);
                 GfxStream.SetTarget(0, 0, mipLevel, face == CubemapFace.Unknown ? depthSlice : (int)face, 1);
                 return;
@@ -1046,35 +1041,43 @@ namespace UnityEngine
                 return true;
             }
             var active = RenderTexture.SaveActive();
+            var saved = GfxStream.Current;
             // The face is copied out first (blits read 2D sources): the first face, whatever
             // srcElement says (measured, convert.cubetocube*).
             RenderTexture faceCopy = null;
-            if (face)
+            RenderTexture temporary = null;
+            try
             {
-                var faceFormat = ConvertFaceFormat(src, out bool drawn);
-                if (faceFormat == GraphicsFormat.None)
+                if (face)
                 {
-                    Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{src.name}': the device renders into no format compatible with {src.graphicsFormat}.");
-                    return false;
+                    var faceFormat = ConvertFaceFormat(src, out bool drawn);
+                    if (faceFormat == GraphicsFormat.None)
+                    {
+                        Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{src.name}': the device renders into no format compatible with {src.graphicsFormat}.");
+                        return false;
+                    }
+                    faceCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.width, src.height, faceFormat, 0));
+                    faceCopy.filterMode = src.filterMode;
+                    if (!drawn)
+                        GfxStream.CopyTexture(TextureHandles.Of(src), 0, 0, new RectInt(0, 0, -1, -1), faceCopy.EnsureCreated(), 0, 0, 0, 0);
+                    else if (!ReflectionProbe.DrawCubeFace(src, 0, faceCopy))
+                    {
+                        Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{src.name}' (Hidden/CubeCopy is missing).");
+                        return false;
+                    }
                 }
-                faceCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.width, src.height, faceFormat, 0));
-                faceCopy.filterMode = src.filterMode;
-                if (!drawn)
-                    GfxStream.CopyTexture(TextureHandles.Of(src), 0, 0, new RectInt(0, 0, -1, -1), faceCopy.EnsureCreated(), 0, 0, 0, 0);
-                else if (!ReflectionProbe.DrawCubeFace(src, 0, faceCopy))
-                {
-                    RenderTexture.ReleaseTemporary(faceCopy);
-                    Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{src.name}' (Hidden/CubeCopy is missing).");
-                    return false;
-                }
+                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.width, dst.height, format, 0));
+                Immediate.Blit(faceCopy != null ? faceCopy : src, temporary, null, -1, Vector2.one, Vector2.zero);
+                GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), TextureHandles.Of(dst), dstElement, 0, 0, 0);
+                return true;
             }
-            var temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.width, dst.height, format, 0));
-            Immediate.Blit(faceCopy != null ? faceCopy : src, temporary, null, -1, Vector2.one, Vector2.zero);
-            GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), TextureHandles.Of(dst), dstElement, 0, 0, 0);
-            RenderTexture.RestoreActive(active);
-            RenderTexture.ReleaseTemporary(temporary);
-            if (faceCopy != null) RenderTexture.ReleaseTemporary(faceCopy);
-            return true;
+            finally
+            {
+                GfxStream.Restore(saved);
+                RenderTexture.RestoreActive(active);
+                if (temporary != null) RenderTexture.ReleaseTemporary(temporary);
+                if (faceCopy != null) RenderTexture.ReleaseTemporary(faceCopy);
+            }
         }
 
         public static void CopyTexture(GraphicsTexture src, GraphicsTexture dst)
@@ -1178,47 +1181,55 @@ namespace UnityEngine
                 return true;
             }
             var active = RenderTexture.SaveActive();
+            var saved = GfxStream.Current;
             RenderTexture srcCopy = null;
-            Texture blitSrc = src.Owner;
-            if (face && blitSrc != null)
+            RenderTexture temporary = null;
+            try
             {
-                var faceFormat = ConvertFaceFormat(blitSrc, out bool drawn);
-                if (faceFormat == GraphicsFormat.None)
+                Texture blitSrc = src.Owner;
+                if (face && blitSrc != null)
                 {
-                    Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{blitSrc.name}': the device renders into no format compatible with {blitSrc.graphicsFormat}.");
-                    return false;
+                    var faceFormat = ConvertFaceFormat(blitSrc, out bool drawn);
+                    if (faceFormat == GraphicsFormat.None)
+                    {
+                        Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{blitSrc.name}': the device renders into no format compatible with {blitSrc.graphicsFormat}.");
+                        return false;
+                    }
+                    srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, faceFormat, 0));
+                    srcCopy.filterMode = blitSrc.filterMode;
+                    if (!drawn)
+                        GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
+                    else if (!ReflectionProbe.DrawCubeFace(blitSrc, 0, srcCopy))
+                    {
+                        Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{blitSrc.name}' (Hidden/CubeCopy is missing).");
+                        return false;
+                    }
+                    blitSrc = srcCopy;
                 }
-                srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, faceFormat, 0));
-                srcCopy.filterMode = blitSrc.filterMode;
-                if (!drawn)
+                else if (blitSrc == null)
+                {
+                    if (!SystemInfo.IsFormatSupported(src.Format, GraphicsFormatUsage.Render))
+                    {
+                        Stubs.Ignored("Graphics.ConvertTexture standalone non-renderable source",
+                            $"converting from standalone GraphicsTexture format {src.Format} is not supported yet");
+                        return false;
+                    }
+                    srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, src.Format, 0));
                     GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
-                else if (!ReflectionProbe.DrawCubeFace(blitSrc, 0, srcCopy))
-                {
-                    RenderTexture.ReleaseTemporary(srcCopy);
-                    Debug.LogError($"Unbound: Graphics.ConvertTexture cannot read the cubemap '{blitSrc.name}' (Hidden/CubeCopy is missing).");
-                    return false;
+                    blitSrc = srcCopy;
                 }
-                blitSrc = srcCopy;
+                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.Width, dst.Height, format, 0));
+                Immediate.Blit(blitSrc, temporary, null, -1, Vector2.one, Vector2.zero);
+                GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), dst.Handle, dstElement, 0, 0, 0);
+                return true;
             }
-            else if (blitSrc == null)
+            finally
             {
-                if (!SystemInfo.IsFormatSupported(src.Format, GraphicsFormatUsage.Render))
-                {
-                    Stubs.Ignored("Graphics.ConvertTexture standalone non-renderable source",
-                        $"converting from standalone GraphicsTexture format {src.Format} is not supported yet");
-                    return false;
-                }
-                srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, src.Format, 0));
-                GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
-                blitSrc = srcCopy;
+                GfxStream.Restore(saved);
+                RenderTexture.RestoreActive(active);
+                if (temporary != null) RenderTexture.ReleaseTemporary(temporary);
+                if (srcCopy != null) RenderTexture.ReleaseTemporary(srcCopy);
             }
-            var temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.Width, dst.Height, format, 0));
-            Immediate.Blit(blitSrc, temporary, null, -1, Vector2.one, Vector2.zero);
-            GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), dst.Handle, dstElement, 0, 0, 0);
-            RenderTexture.RestoreActive(active);
-            RenderTexture.ReleaseTemporary(temporary);
-            if (srcCopy != null) RenderTexture.ReleaseTemporary(srcCopy);
-            return true;
         }
     }
 
