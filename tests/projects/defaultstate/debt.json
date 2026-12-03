@@ -28,19 +28,6 @@
       }
     },
     {
-      "key": "CoreControl/Small/event/changed/mouseDown",
-      "module": "UnityEngine.IMGUIModule",
-      "reason": "The raw mouse-down observation is filtered to Ignore outside an active GUI event context. Constructor values and raw event storage are ruled out; GUI event acceptance and enabled-state controls inside OnGUI are still needed. Other event kinds remain independently recorded.",
-      "expected": {
-        "status": "value",
-        "value": "[enum:0,false,enum:11,0.699999988]"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[enum:0,true,enum:0,0.699999988]"
-      }
-    },
-    {
       "key": "UnityEditor.AnnotationWindow/Property/UnityEditor.EditorWindow/rootVisualElement",
       "module": "UnityEditor.CoreModule",
       "reason": "Editor window roots are made as Unity's (EditorWindow.rootVisualElement) but without the default editor style sheet (styleSheets count 1 in the Editor), and the session's first root name goes to the toolbar root Unbound makes at startup (the batch Editor that recorded this has none), so this root is rootVisualContainer2.",
