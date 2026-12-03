@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/renderparams/run.py gate"
+  ],
+  "summary": "renderparams: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/GraphicsDraws.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.CameraTextures.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/Packages/",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}
