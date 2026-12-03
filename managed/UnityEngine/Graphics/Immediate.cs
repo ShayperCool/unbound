@@ -199,7 +199,7 @@ namespace Unbound.Runtime
             if (source != null) material.SetBlitSource(s_MainTex, source);
             if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
                 s_BlitProperties[UnityEngine.Shader.PropertyToID("_MainTex_ST")] = new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
-            BlitWith(TargetHandle(destination), material, pass, s_BlitProperties, destinationSlice, profileDraw: false);
+            BlitWith(TargetHandle(destination), material, pass, s_BlitProperties, destinationSlice, profileDraw: false, layers: GfxStream.LayersOf(destination));
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
@@ -211,7 +211,7 @@ namespace Unbound.Runtime
             destination ??= UnityEngine.RenderTexture.ScreenStandIn;
             var material = BlitCopy;
             material.SetTexture(s_MainTex, source);
-            BlitWith(TargetHandle(destination), material, -1, null, 0, viewport);
+            BlitWith(TargetHandle(destination), material, -1, null, 0, viewport, layers: GfxStream.LayersOf(destination));
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
@@ -233,23 +233,60 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A unit quad over a target (its slice <paramref name="slice"/>; only
-        /// <paramref name="viewport"/>, in pixels, when given) with a material. The destination
-        /// stays active; the current view and projection are restored after.</summary>
+        /// <paramref name="viewport"/>, in pixels, when given) with a material. When
+        /// <paramref name="setTarget"/> is true the destination is bound (staying active); when
+        /// false (material-only <c>Graphics.Blit</c>) the currently bound subresource and viewport
+        /// are preserved if <paramref name="target"/> is already bound. The current view and
+        /// projection are restored after.</summary>
         internal static void BlitWith(ulong target, UnityEngine.Material material, int pass, Dictionary<int, object> properties, int slice = 0,
-            UnityEngine.Rect? viewport = null, bool profileDraw = true)
+            UnityEngine.Rect? viewport = null, bool profileDraw = true, int layers = 1, bool setTarget = true)
         {
             FlushGuiIfTargeting(target);
             GfxStream.SyncDefaultRenderingLayer();
             ulong mesh = BlitQuad.Sync();
             ulong handle = material.Sync(profileDraw);
             var saved = GfxStream.Current;
-            GfxStream.SetTarget(target, 0, 0, slice);
+            if (setTarget || saved.Color != target)
+                GfxStream.SetTarget(target, 0, 0, slice, layers);
             if (viewport is { } pixels) GfxStream.Viewport(pixels);
             GfxStream.Camera(UnityEngine.Matrix4x4.identity, Ortho);
             if (pass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh, 0, handle, pass < 0 ? (Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses) : pass, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white,
                 properties: properties != null && properties.Count > 0 ? properties : null);
             GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+        }
+
+        /// <summary>Material-only <c>Graphics.Blit</c> into the already-active target (RenderTexture,
+        /// standalone GraphicsTexture, or screen) without rebinding slice/mip/viewport when the
+        /// active target is already bound on <see cref="GfxStream"/>.</summary>
+        internal static void BlitActive(UnityEngine.Texture source, UnityEngine.Material material, int pass)
+        {
+            var activeRt = UnityEngine.RenderTexture.ActiveTarget;
+            ulong target;
+            int layers;
+            if (activeRt != null)
+            {
+                target = activeRt.EnsureCreated();
+                layers = GfxStream.LayersOf(activeRt);
+            }
+            else if (GraphicsTexture.ActiveStandalone is { } gt)
+            {
+                if (!gt.IsValidRenderTarget)
+                    throw new ArgumentException("Graphics.Blit called with bad GraphicsTexture, not initialized as a render target.");
+                target = gt.Handle;
+                layers = gt.GpuLayers;
+            }
+            else
+            {
+                var standIn = UnityEngine.RenderTexture.ScreenStandIn;
+                target = TargetHandle(standIn);
+                layers = GfxStream.LayersOf(standIn);
+            }
+            s_BlitProperties.Clear();
+            material ??= BlitCopy;
+            material.ObserveProfilerPass(pass, allPasses: pass == -1);
+            if (source != null) material.SetBlitSource(s_MainTex, source);
+            BlitWith(target, material, pass, s_BlitProperties, 0, profileDraw: false, layers: layers, setTarget: false);
         }
 
         /// <summary>A mesh with the active pass (<c>Material.SetPass</c>) under GL's matrices.</summary>
@@ -304,15 +341,26 @@ namespace Unbound.Runtime
             if (source != null) material.SetBlitSource(s_MainTex, source);
             if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
                 s_BlitProperties[UnityEngine.Shader.PropertyToID("_MainTex_ST")] = new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
-            BlitWith(destination.Handle, material, pass, s_BlitProperties, destinationSlice, profileDraw: false);
+            BlitWith(destination.Handle, material, pass, s_BlitProperties, destinationSlice, profileDraw: false, layers: destination.GpuLayers);
             UnityEngine.RenderTexture.SetActiveQuietly(null);
             GraphicsTexture.SetActiveStandaloneQuietly(destination);
         }
 
-        static UnityEngine.Mesh s_MultiTapQuad;
-        static readonly UnityEngine.Vector4[][] s_MultiTapUvs = CreateMultiTapUvBuffers();
+        // A mesh per BlitMultiTap in a frame (matching s_GlMeshes): Mesh.Sync() uploads directly
+        // to the render worker while GfxStream buffers draws, so reusing one mesh across calls
+        // before GfxStream.Flush() would clobber earlier draws' UVs.
+        struct MultiTapQuadEntry
+        {
+            public UnityEngine.Mesh Mesh;
+            public UnityEngine.Vector4[][] Uvs;
+            public int UsedChannels;
+        }
+        static readonly List<MultiTapQuadEntry> s_MultiTapQuads = new List<MultiTapQuadEntry>();
+        static int s_MultiTapFrame = -1;
+        static int s_MultiTapUsed;
+        internal static UnityEngine.Mesh LastMultiTapQuadForTests =>
+            s_MultiTapUsed > 0 && s_MultiTapUsed <= s_MultiTapQuads.Count ? s_MultiTapQuads[s_MultiTapUsed - 1].Mesh : null;
         static readonly UnityEngine.Vector4[] s_ZeroUvs = new UnityEngine.Vector4[4];
-        static int s_MultiTapUsedChannels;
 
         static UnityEngine.Vector4[][] CreateMultiTapUvBuffers()
         {
@@ -321,16 +369,34 @@ namespace Unbound.Runtime
             return buffers;
         }
 
+        static UnityEngine.Mesh CreateMultiTapQuadMesh()
+        {
+            UnityEngine.Mesh mesh;
+            using (ObjectRegistry.AsAssets())
+                mesh = new UnityEngine.Mesh { name = "BlitMultiTap quad", hideFlags = UnityEngine.HideFlags.HideAndDontSave };
+            mesh.vertices = new[] { new UnityEngine.Vector3(0, 0, 0.1f), new UnityEngine.Vector3(0, 1, 0.1f), new UnityEngine.Vector3(1, 1, 0.1f), new UnityEngine.Vector3(1, 0, 0.1f) };
+            mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            for (int k = 0; k < 8; k++) mesh.SetUVsNoCopy(k, s_ZeroUvs, 2);
+            mesh.UpdateBounds();
+            return mesh;
+        }
+
         static UnityEngine.Mesh PrepareMultiTapQuad(UnityEngine.Texture source, UnityEngine.Vector2[] offsets)
         {
-            if (!s_MultiTapQuad)
+            int frame = UnityEngine.Time.frameCount;
+            if (s_MultiTapFrame != frame)
             {
-                using (ObjectRegistry.AsAssets())
-                    s_MultiTapQuad = new UnityEngine.Mesh { name = "BlitMultiTap quad", hideFlags = UnityEngine.HideFlags.HideAndDontSave };
-                s_MultiTapQuad.vertices = new[] { new UnityEngine.Vector3(0, 0, 0.1f), new UnityEngine.Vector3(0, 1, 0.1f), new UnityEngine.Vector3(1, 1, 0.1f), new UnityEngine.Vector3(1, 0, 0.1f) };
-                s_MultiTapQuad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-                s_MultiTapQuad.UpdateBounds();
-                s_MultiTapUsedChannels = 0;
+                s_MultiTapFrame = frame;
+                s_MultiTapUsed = 0;
+            }
+            int idx = s_MultiTapUsed++;
+            if (idx == s_MultiTapQuads.Count)
+                s_MultiTapQuads.Add(new MultiTapQuadEntry { Mesh = CreateMultiTapQuadMesh(), Uvs = CreateMultiTapUvBuffers(), UsedChannels = 0 });
+            var entry = s_MultiTapQuads[idx];
+            if (!entry.Mesh)
+            {
+                entry.Mesh = CreateMultiTapQuadMesh();
+                entry.UsedChannels = 0;
             }
             float invW = source != null && source.width > 0 ? 1f / source.width : 1f;
             float invH = source != null && source.height > 0 ? 1f / source.height : 1f;
@@ -339,23 +405,24 @@ namespace Unbound.Runtime
             {
                 float ox = offsets[k].x * invW;
                 float oy = offsets[k].y * invH;
-                var ch = s_MultiTapUvs[k];
+                var ch = entry.Uvs[k];
                 ch[0] = new UnityEngine.Vector4(ox, oy, 0f, 0f);
                 ch[1] = new UnityEngine.Vector4(ox, 1f + oy, 0f, 0f);
                 ch[2] = new UnityEngine.Vector4(1f + ox, 1f + oy, 0f, 0f);
                 ch[3] = new UnityEngine.Vector4(1f + ox, oy, 0f, 0f);
-                s_MultiTapQuad.SetUVsNoCopy(k, ch, 2);
+                entry.Mesh.SetUVsNoCopy(k, ch, 2);
             }
-            for (int k = count; k < s_MultiTapUsedChannels; k++)
-                s_MultiTapQuad.SetUVsNoCopy(k, s_ZeroUvs, 2);
-            s_MultiTapUsedChannels = count;
-            return s_MultiTapQuad;
+            for (int k = count; k < entry.UsedChannels; k++)
+                entry.Mesh.SetUVsNoCopy(k, s_ZeroUvs, 2);
+            entry.UsedChannels = count;
+            s_MultiTapQuads[idx] = entry;
+            return entry.Mesh;
         }
 
         /// <summary>Graphics.BlitMultiTap: unit quad with TEXCOORD[k] = uv + offsets[k] / sourceSize
         /// across all passes of <paramref name="material"/> (measured on Unity 6000.0.71f1,
         /// tests/projects/graphicstexture).</summary>
-        internal static void BlitMultiTapToHandle(UnityEngine.Texture source, ulong target, UnityEngine.Material material, int destDepthSlice, UnityEngine.Vector2[] offsets)
+        internal static void BlitMultiTapToHandle(UnityEngine.Texture source, ulong target, UnityEngine.Material material, int destDepthSlice, UnityEngine.Vector2[] offsets, int layers = 1)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
             material.ObserveProfilerPass(-1, allPasses: true);
@@ -364,7 +431,7 @@ namespace Unbound.Runtime
             ulong mesh = PrepareMultiTapQuad(source, offsets).Sync();
             ulong handle = material.Sync(profileDraw: false);
             var saved = GfxStream.Current;
-            GfxStream.SetTarget(target, 0, 0, destDepthSlice);
+            GfxStream.SetTarget(target, 0, 0, destDepthSlice, layers);
             GfxStream.Camera(UnityEngine.Matrix4x4.identity, Ortho);
             Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh, 0, handle, Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white);
@@ -617,18 +684,11 @@ namespace UnityEngine
             Immediate.Blit(source, dest, mat, pass, Vector2.one, Vector2.zero, 0, destDepthSlice);
         public static void Blit(Texture source, RenderTexture dest, Material mat) => Blit(source, dest, mat, -1);
         public static void Blit(Texture source, Material mat, [Internal.DefaultValue("-1")] int pass) => Blit(source, mat, pass, 0);
-        // Into the active render texture (or standalone GraphicsTexture, or screen when none), its
-        // first slice whatever destDepthSlice says (measured, tests/projects/droppedparams
-        // slice.graphics.active.material.slice.1).
-        public static void Blit(Texture source, Material mat, int pass, int destDepthSlice)
-        {
-            if (RenderTexture.ActiveTarget == null && GraphicsTexture.ActiveStandalone is { } gt)
-            {
-                Immediate.BlitGraphicsTexture(source, gt, mat, pass, Vector2.one, Vector2.zero);
-                return;
-            }
-            Immediate.Blit(source, RenderTexture.ActiveTarget, mat, pass, Vector2.one, Vector2.zero);
-        }
+        // Into the active render texture (or standalone GraphicsTexture, or screen when none),
+        // keeping its currently bound subresource/viewport whatever destDepthSlice says (measured,
+        // tests/projects/droppedparams slice.graphics.active.material.slice.1).
+        public static void Blit(Texture source, Material mat, int pass, int destDepthSlice) =>
+            Immediate.BlitActive(source, mat, pass);
         public static void Blit(Texture source, Material mat) => Blit(source, mat, -1, 0);
 
         public static void Blit(Texture source, GraphicsTexture dest)
@@ -663,7 +723,7 @@ namespace UnityEngine
             if (offsets.Length == 0) throw new ArgumentException("empty offsets list passed.", nameof(offsets));
             dest ??= RenderTexture.ScreenStandIn;
             ulong handle = dest != null ? dest.EnsureCreated() : (GuiRender.Painting && GuiRender.PassTarget == null ? GuiRender.PassGfxTarget : 0);
-            Immediate.BlitMultiTapToHandle(source, handle, mat, destDepthSlice, offsets);
+            Immediate.BlitMultiTapToHandle(source, handle, mat, destDepthSlice, offsets, GfxStream.LayersOf(dest));
             RenderTexture.SetActiveQuietly(dest);
         }
         public static void BlitMultiTap(Texture source, GraphicsTexture dest, Material mat, params Vector2[] offsets) =>
@@ -684,7 +744,7 @@ namespace UnityEngine
                 BlitMultiTap(source, ownerRt, mat, destDepthSlice, offsets);
                 return;
             }
-            Immediate.BlitMultiTapToHandle(source, dest.Handle, mat, destDepthSlice, offsets);
+            Immediate.BlitMultiTapToHandle(source, dest.Handle, mat, destDepthSlice, offsets, dest.GpuLayers);
             RenderTexture.SetActiveQuietly(null);
             GraphicsTexture.SetActiveStandaloneQuietly(dest);
         }
@@ -1084,7 +1144,7 @@ namespace UnityEngine
         {
             if (src == null) { Debug.LogError("Graphics.CopyTexture called with null source texture"); return; }
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
-            if (src.Handle == 0 || dst.Handle == 0) return;
+            if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, dst.Owner); return; }
             if (src.Dimension == TextureDimension.Tex2D && dst.Dimension == TextureDimension.Tex2D && (src.Width != dst.Width || src.Height != dst.Height))
             {
@@ -1093,6 +1153,7 @@ namespace UnityEngine
             }
             if (src.Dimension != TextureDimension.Tex3D && dst.Dimension != TextureDimension.Tex3D)
             {
+                if (src.Handle == 0 || dst.Handle == 0) return;
                 GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(-1, -1, -1, -1), dst.Handle, 0, 0, 0, 0);
                 return;
             }
@@ -1103,6 +1164,7 @@ namespace UnityEngine
                 Debug.LogError("Graphics.CopyTexture: whole volume copies require matching dimensions, sizes and mip counts.");
                 return;
             }
+            if (src.Handle == 0 || dst.Handle == 0) return;
             for (int mip = 0; mip < src.MipCount; mip++)
                 for (int slice = 0; slice < Math.Max(1, depth >> mip); slice++)
                     GfxStream.CopyTexture(src.Handle, slice, mip, new RectInt(-1, -1, -1, -1), dst.Handle, slice, mip, 0, 0);
@@ -1115,7 +1177,7 @@ namespace UnityEngine
         {
             if (src == null) { Debug.LogError("Graphics.CopyTexture called with null source texture"); return; }
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
-            if (src.Handle == 0 || dst.Handle == 0) return;
+            if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, srcElement, srcMip, dst.Owner, dstElement, dstMip); return; }
             if (!CopyLevelsExist(src.GpuLayers, src.MipCount, srcElement, srcMip, dst.GpuLayers, dst.MipCount, dstElement, dstMip)) return;
             int sw = Math.Max(1, src.Width >> srcMip), sh = Math.Max(1, src.Height >> srcMip);
@@ -1127,6 +1189,7 @@ namespace UnityEngine
                 Debug.LogError($"Graphics.CopyTexture called with mismatching data size (src ({sw}x{sh} with format {(int)sf} -> {sb} bytes) dst ({dw}x{dh} with format {(int)df} -> {db} bytes))");
                 return;
             }
+            if (src.Handle == 0 || dst.Handle == 0) return;
             GfxStream.CopyTexture(src.Handle, srcElement, srcMip, new RectInt(-1, -1, -1, -1), dst.Handle, dstElement, dstMip, 0, 0);
         }
 
@@ -1135,7 +1198,7 @@ namespace UnityEngine
         {
             if (src == null) { Debug.LogError("Graphics.CopyTexture called with null source texture"); return; }
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
-            if (src.Handle == 0 || dst.Handle == 0) return;
+            if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, srcElement, srcMip, srcX, srcY, srcWidth, srcHeight, dst.Owner, dstElement, dstMip, dstX, dstY); return; }
             if (!CopyLevelsExist(src.GpuLayers, src.MipCount, srcElement, srcMip, dst.GpuLayers, dst.MipCount, dstElement, dstMip)) return;
             if (srcWidth < 0 || srcHeight < 0)
@@ -1144,6 +1207,7 @@ namespace UnityEngine
                 return;
             }
             if (!CopyRegionFits(src.Width, src.Height, srcMip, srcX, srcY, srcWidth, srcHeight, dst.Width, dst.Height, dstMip, dstX, dstY)) return;
+            if (src.Handle == 0 || dst.Handle == 0) return;
             GfxStream.CopyTexture(src.Handle, srcElement, srcMip, new RectInt(srcX, srcY, srcWidth, srcHeight), dst.Handle, dstElement, dstMip, dstX, dstY);
         }
 
@@ -1153,7 +1217,7 @@ namespace UnityEngine
         {
             if (src == null) { Debug.LogError("Graphics.ConvertTexture called with null source texture"); return false; }
             if (dst == null) { Debug.LogError("Graphics.ConvertTexture called with null destination texture"); return false; }
-            if (src.Handle == 0 || dst.Handle == 0) return false;
+            if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return false;
             if (src.Owner != null && dst.Owner != null) return ConvertTexture(src.Owner, srcElement, dst.Owner, dstElement);
             if (dst.IsRenderTarget)
             {
@@ -1180,6 +1244,7 @@ namespace UnityEngine
                 Debug.LogError(InvalidDestinationElement(dstElement, layers));
                 return true;
             }
+            if (src.Handle == 0 || dst.Handle == 0) return false;
             var active = RenderTexture.SaveActive();
             var saved = GfxStream.Current;
             RenderTexture srcCopy = null;

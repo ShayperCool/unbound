@@ -244,11 +244,32 @@ namespace UnityEngine.Tests
             Assert.Equal("offsets", exGt.ParamName);
             Assert.Throws<NullReferenceException>(() => Graphics.BlitMultiTap(t2d, rt.graphicsTexture, mat, (Vector2[])null));
 
-            // Uncreated RenderTexture's GraphicsTexture is rejected by Blit and BlitMultiTap without creating rt.
+            // Uncreated RenderTexture's GraphicsTexture is rejected by Blit, BlitMultiTap,
+            // ConvertTexture, and mismatched CopyTexture without eagerly creating rt.
             var uncreatedGt = rt.graphicsTexture;
             Assert.Throws<ArgumentException>(() => Graphics.Blit(t2d, uncreatedGt));
             Assert.Throws<ArgumentException>(() => Graphics.BlitMultiTap(t2d, uncreatedGt, mat, Vector2.zero));
+            Assert.False(Graphics.ConvertTexture(t2d.graphicsTexture, uncreatedGt));
+            Graphics.CopyTexture(t2d.graphicsTexture, 0, 0, uncreatedGt, 0, 0);
             Assert.False(rt.IsCreated());
+
+            // Two consecutive BlitMultiTap calls in one frame must allocate distinct quad meshes so
+            // immediate Mesh.Sync() uploads do not overwrite the first call's UVs before Flush().
+            var rt1 = new RenderTexture(8, 8, 0, GraphicsFormat.R32G32B32A32_SFloat);
+            var rt2 = new RenderTexture(8, 8, 0, GraphicsFormat.R32G32B32A32_SFloat);
+            rt1.Create();
+            rt2.Create();
+            m_Objects.Add(rt1);
+            m_Objects.Add(rt2);
+            Graphics.BlitMultiTap(t2d, rt1, mat, new Vector2(-1f, -1f));
+            var mesh1 = Unbound.Runtime.Immediate.LastMultiTapQuadForTests;
+            Graphics.BlitMultiTap(t2d, rt2, mat, new Vector2(2f, 2f));
+            var mesh2 = Unbound.Runtime.Immediate.LastMultiTapQuadForTests;
+            Assert.NotNull(mesh1);
+            Assert.NotNull(mesh2);
+            Assert.NotSame(mesh1, mesh2);
+            Assert.Equal(new Vector2(-0.25f, -0.25f), mesh1.uv[0]);
+            Assert.Equal(new Vector2(0.5f, 0.5f), mesh2.uv[0]);
 
             // Disposed wrapped RenderTexture.graphicsTexture is rejected by Blit and BlitMultiTap.
             rt.Create();
@@ -300,9 +321,14 @@ namespace UnityEngine.Tests
             halfDesc.format = GraphicsFormat.R16G16B16A16_SFloat;
             var gtHalf = new GraphicsTexture(halfDesc);
             m_Textures.Add(gtHalf);
+            var bgraDesc = nonRtDesc;
+            bgraDesc.format = GraphicsFormat.B8G8R8A8_UNorm;
+            var gtBgra = new GraphicsTexture(bgraDesc);
+            m_Textures.Add(gtBgra);
             var logs = new List<string>();
             var prev = Debug.unityLogger.logHandler;
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+            Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
             Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
             try
             {
@@ -314,14 +340,24 @@ namespace UnityEngine.Tests
                 Assert.Empty(logs);
                 gtHalf.UploadData(new byte[8 * 8 * 8]);
                 Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
+                logs.Clear();
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+                gtBgra.UploadData(new byte[8 * 8 * 4]);
+                Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
                 gtTex.Dispose();
                 Assert.Throws<ObjectDisposedException>(() => gtTex.UploadData(new byte[4]));
 
-                // Blit(src, mat) and Blit(src, mat, pass) preserve standalone GraphicsTexture.active.
+                // Wrapped Texture2D.graphicsTexture UploadData reports wrapped Texture notice (not "format None").
                 var t2d = new Texture2D(4, 4);
                 var mat = new Material(Shader.Find("Hidden/BlitCopy"));
                 m_Objects.Add(t2d);
                 m_Objects.Add(mat);
+                logs.Clear();
+                t2d.graphicsTexture.UploadData(new byte[4 * 4 * 4]);
+                Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData wrapped Texture", StringComparison.Ordinal));
+                Assert.DoesNotContain(logs, m => m.Contains("format None", StringComparison.Ordinal));
+
+                // Blit(src, mat) and Blit(src, mat, pass) preserve standalone GraphicsTexture.active.
                 GraphicsTexture.active = gtRt;
                 Graphics.Blit(t2d, mat);
                 Assert.Same(gtRt, GraphicsTexture.active);
@@ -336,7 +372,8 @@ namespace UnityEngine.Tests
                 cam.Render();
                 Assert.Same(gtRt, GraphicsTexture.active);
 
-                // ConvertTexture preserves GfxStream.Current slice on an active array GraphicsTexture.
+                // ConvertTexture and material-only Blit preserve GfxStream.Current slice on an active array GraphicsTexture;
+                // BlitMultiTap forwards destination layer count.
                 var arrDesc = new GraphicsTextureDescriptor
                 {
                     width = 8, height = 8, depth = 1, arrayLength = 3,
@@ -347,11 +384,17 @@ namespace UnityEngine.Tests
                 m_Textures.Add(gtArr);
                 Graphics.SetRenderTarget(gtArr, 0, CubemapFace.Unknown, 2);
                 Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                Graphics.Blit(t2d, mat, 0);
+                Assert.Same(gtArr, GraphicsTexture.active);
+                Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
                 var dstT2d = new Texture2D(4, 4, TextureFormat.RGBA32, false);
                 m_Objects.Add(dstT2d);
                 Graphics.ConvertTexture(t2d, dstT2d);
                 Assert.Same(gtArr, GraphicsTexture.active);
                 Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                Graphics.BlitMultiTap(t2d, gtArr, mat, -1, Vector2.zero);
+                Assert.Same(gtArr, GraphicsTexture.active);
+                Assert.Equal(3, Unbound.Runtime.GfxStream.Current.Layers);
 
                 // CommandBuffer.SetGlobalTexture(..., CurrentActive) warns during screen camera when standalone active.
                 logs.Clear();
@@ -391,6 +434,7 @@ namespace UnityEngine.Tests
             {
                 Debug.unityLogger.logHandler = prev;
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData non-byte-exact format");
+                Unbound.Runtime.Stubs.Forget("GraphicsTexture.UploadData wrapped Texture");
                 Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
                 GraphicsTexture.active = null;
             }

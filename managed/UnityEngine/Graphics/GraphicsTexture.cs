@@ -422,6 +422,12 @@ namespace UnityEngine.Rendering
                 Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
                 return;
             }
+            if (m_Owner is not null)
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData wrapped Texture",
+                    "uploading raw bytes through a Texture.graphicsTexture wrapper is not supported yet");
+                return;
+            }
             if (IsRenderTarget)
             {
                 Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
@@ -456,12 +462,11 @@ namespace UnityEngine.Rendering
         }
 
         /// <summary>Formats whose raw caller byte layout matches the native texture uploader
-        /// without float4/RGBA8 conversion.</summary>
+        /// without float4/RGBA8 conversion or channel swizzling.</summary>
         static bool IsByteExactUploadFormat(GraphicsFormat f) => f switch
         {
             GraphicsFormat.R8_UNorm or GraphicsFormat.R8G8_UNorm
                 or GraphicsFormat.R8G8B8A8_UNorm or GraphicsFormat.R8G8B8A8_SRGB
-                or GraphicsFormat.B8G8R8A8_UNorm or GraphicsFormat.B8G8R8A8_SRGB
                 or GraphicsFormat.R32G32B32A32_SFloat => true,
             _ => false,
         };
