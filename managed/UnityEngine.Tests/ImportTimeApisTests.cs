@@ -117,12 +117,17 @@ namespace UnityEngine.Tests
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings("m_DefaultPresets: {}"))[0].Body);
             Assert.Empty(m_Logs.Lines);
-            const string v2 = "m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n      m_Filter: \n      m_Disabled: 0";
+            const string v2 = "serializedVersion: 2\n  m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n      m_Filter: \n      m_Disabled: 0";
             const string v1 = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
             const string v1Unrecognized = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
+            const string v1NonSeqPresets = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
+            const string v1MapList = "m_DefaultList:\n    a: 1";
+            const string v1UnrecognizedWithV2 = "m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n  m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n    preset: {fileID: 0}";
 
             // Measured release: empty m_DefaultList, v2 m_DefaultPresets, and recognized v1 m_DefaultList
-            // (type + defaultPresets) are applied silently; unrecognized v1 entries keep their notice.
+            // (type + defaultPresets Seq) are applied silently; unrecognized v1 schemas (missing defaultPresets,
+            // non-Seq defaultPresets, map-shaped m_DefaultList, even if m_DefaultPresets is also present under v1)
+            // keep their notice.
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings("m_DefaultList: []"))[0].Body);
             Assert.Empty(m_Logs.Lines);
@@ -135,9 +140,13 @@ namespace UnityEngine.Tests
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v1))[0].Body);
             Assert.Empty(m_Logs.Lines);
 
-            Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
-            UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v1Unrecognized))[0].Body);
-            Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
+            foreach (var bad in new[] { v1Unrecognized, v1NonSeqPresets, v1MapList, v1UnrecognizedWithV2 })
+            {
+                m_Logs.Lines.Clear();
+                Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+                UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(bad))[0].Body);
+                Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
+            }
 
             // Unmeasured release: both v2 and v1 report loudly.
             using (TestRelease.Pin(TestRelease.Unmeasured))
