@@ -36,11 +36,66 @@ namespace Unbound.Runtime
             for (int i = 0; i < infos.perLightInfos.Length; i++) data.ShadowLights.Add(infos.perLightInfos[i]);
         }
 
-        /// <summary>Tests ordinary shadow casters against their light's selected split.
-        /// Matches Unity 6000.0.71f1, tests/projects/stripshadows point-face controls.</summary>
-        internal static bool SeesSplit(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback)
+        /// <summary>Effective per-layer shadow cull distance for <paramref name="light"/> and
+        /// <paramref name="cameraDistances"/> (measured on Unity 6000.0.71f1,
+        /// tests/projects/lightlayershadowcull): 0 means no per-layer limit; directional lights
+        /// combine <see cref="Camera.layerCullDistances"/> and <see cref="Light.layerShadowCullDistances"/>
+        /// by taking the smaller of any nonzero entries, while spot and point lights use only the
+        /// camera's distances.</summary>
+        internal static float EffectiveLayerDistance(float[] cameraDistances, Light light, int layer)
+        {
+            if ((uint)layer >= 32u) return 0f;
+            float camD = cameraDistances != null && layer < cameraDistances.Length ? cameraDistances[layer] : 0f;
+            float lightD = light != null && light.type == LightType.Directional && light.m_LayerShadowCullDistances != null
+                ? light.m_LayerShadowCullDistances[layer]
+                : 0f;
+            if (camD == 0f) return lightD;
+            if (lightD == 0f) return camD;
+            return camD < lightD ? camD : lightD;
+        }
+
+        /// <summary>Whether a shadow caster with <paramref name="bounds"/> on <paramref name="layer"/>
+        /// passes the effective per-layer shadow cull distance (measured on Unity 6000.0.71f1,
+        /// tests/projects/lightlayershadowcull): spherical culling tests <c>bounds.center</c> against
+        /// <c>d * d</c>, while planar culling tests the AABB extent against the camera forward plane
+        /// at distance <c>d</c>.</summary>
+        internal static bool WithinLayerDistance(float[] cameraDistances, bool spherical, Light light, int layer, in Bounds bounds, Vector3 camPos, Vector3 camForward)
+        {
+            float d = EffectiveLayerDistance(cameraDistances, light, layer);
+            if (d == 0f) return true;
+            if (spherical)
+            {
+                var diff = bounds.center - camPos;
+                return diff.sqrMagnitude <= d * d;
+            }
+            var e = bounds.extents;
+            float radius = Mathf.Abs(camForward.x) * e.x + Mathf.Abs(camForward.y) * e.y + Mathf.Abs(camForward.z) * e.z;
+            return Vector3.Dot(bounds.center - camPos, camForward) - radius <= d;
+        }
+
+        static Vector3 CameraForward(CullingData data)
+        {
+            if (data.Parameters.cullingPlaneCount >= 6)
+            {
+                var n = -data.Parameters.GetCullingPlane(5).normal;
+                if (n.sqrMagnitude > 1e-6f) return n;
+            }
+            return data.Camera != null ? data.Camera.transform.forward : Vector3.forward;
+        }
+
+        /// <summary>Tests ordinary shadow casters against their light's selected split and per-layer
+        /// shadow cull distances. Matches Unity 6000.0.71f1, tests/projects/stripshadows and
+        /// tests/projects/lightlayershadowcull.</summary>
+        internal static bool SeesSplit(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback, int layer = -1, bool checkLayerDistance = false)
         {
             if (!Compat.RenderingMeasured) return true;
+            if (checkLayerDistance && (uint)layer < 32u && (uint)light < (uint)data.Lights.Length)
+            {
+                var l = data.Lights[light].light;
+                var cam = data.Camera;
+                if (!WithinLayerDistance(cam?.layerCullDistances, cam != null && cam.layerCullSpherical, l, layer, bounds, data.Parameters.origin, CameraForward(data)))
+                    return false;
+            }
             if ((uint)light < (uint)data.ShadowLights.Count)
             {
                 var info = data.ShadowLights[light];
@@ -254,11 +309,18 @@ namespace Unbound.Runtime
 
             bool any = false;
             int mask = light.cullingMask;
+            bool checkLayer = Compat.RenderingMeasured;
+            var camDistances = checkLayer ? data.Camera.layerCullDistances : null;
+            bool spherical = checkLayer && data.Camera.layerCullSpherical;
+            var camPos = data.Parameters.origin;
+            var camForward = checkLayer ? CameraForward(data) : Vector3.forward;
             foreach (var renderer in data.Renderers)
             {
                 if (!renderer || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
-                if ((mask & (1 << renderer.gameObject.layer)) == 0) continue;
+                int layer = renderer.gameObject.layer;
+                if ((mask & (1 << layer)) == 0) continue;
                 var b = renderer.bounds;
+                if (checkLayer && !WithinLayerDistance(camDistances, spherical, light, layer, b, camPos, camForward)) continue;
                 if (light.type == LightType.Point && b.SqrDistanceUnchecked(position) > light.range * light.range) continue;
                 if (volume != null && BoxOutside(volume, b)) continue;
                 if (BoxOutside(hull, b)) continue;

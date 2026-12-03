@@ -342,9 +342,13 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e, renderer); }
             }
             // Graphics.DrawMesh draws that cast shadows.
+            var camDistances = Compat.RenderingMeasured ? context.Camera.layerCullDistances : null;
+            bool spherical = Compat.RenderingMeasured && context.Camera.layerCullSpherical;
             foreach (var item in s_Queued)
             {
                 if (item.Lighting.Cast == ShadowCastingMode.Off || (light.cullingMask & (1 << item.Layer)) == 0) continue;
+                if (Compat.RenderingMeasured && !ShadowCasterCulling.WithinLayerDistance(camDistances, spherical, light, item.Layer, item.CullBounds, context.Position, context.Forward))
+                    continue;
                 s_Casters.Add(item);
             }
             for (int i = 0; i < s_Casters.Count; i++) s_Casters[i].Material.Sync(profileDraw: false);
