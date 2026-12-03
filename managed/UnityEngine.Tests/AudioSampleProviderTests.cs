@@ -236,7 +236,6 @@ namespace UnityEngine.Tests
         {
             using var provider = AudioSampleProvider.Create(2, 256);
             int availEvents = 0;
-            uint consumed = 0;
             var eventBuf = new NativeArray<float>(128 * 2, Allocator.Temp);
             var chunk = new NativeArray<float>(64 * 2, Allocator.Temp);
             try
@@ -247,7 +246,7 @@ namespace UnityEngine.Tests
                 provider.sampleFramesAvailable += (p, _) =>
                 {
                     availEvents++;
-                    consumed += p.ConsumeSampleFrames(eventBuf);
+                    p.ConsumeSampleFrames(eventBuf);
                 };
                 provider.freeSampleFrameCountLowThreshold = 256;
                 provider.enableSampleFramesAvailableEvents = true;
@@ -272,7 +271,6 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, availEvents);
 
                 // Configure threshold and enable events BEFORE subscribing: next push fires once.
-                AudioSampleProvider.ClearBufferedFramesInternal(provider.id);
                 using var p2 = AudioSampleProvider.Create(2, 256);
                 int p2Fires = 0;
                 uint p2Consumed = 0;
