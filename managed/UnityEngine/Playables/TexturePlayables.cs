@@ -221,7 +221,7 @@ namespace Unbound.Runtime.Playables
             if (dst == null) return;
             if (src.graphicsFormat != dst.graphicsFormat)
                 Stubs.Ignored("CameraPlayable non-LDR targetTexture format",
-                    $"CameraPlayable.Process copies {src.graphicsFormat} into a DefaultFormat.LDR ({dst.graphicsFormat}) temporary render texture; non-ARGB32 camera targets are unmeasured");
+                    "CameraPlayable.Process copies into a DefaultFormat.LDR temporary render texture; non-ARGB32 camera targets are unmeasured");
             Graphics.CopyTexture(src, dst);
         }
     }
@@ -419,10 +419,10 @@ namespace Unbound.Runtime.Playables
         static void ProcessSubtree(PlayableNode node, int viaPort, bool parentPlaying, double parentDelay, int depth)
         {
             if (node == null || node.Destroyed || depth > MaxDepth) return;
-            if (node.Delay > 0.0)
+            if (node.Delay != 0.0)
                 Stubs.Ignored("TexturePlayableOutput node delay",
                     "non-zero Playable.SetDelay on a texture playable graph is unmeasured");
-            double effectiveDelay = parentDelay + node.Delay;
+            double effectiveDelay = parentDelay + Math.Max(0.0, node.Delay);
             bool playing = parentPlaying && node.State == PlayState.Playing;
             if (playing)
             {
@@ -466,13 +466,16 @@ namespace Unbound.Runtime.Playables
 
         public void Process(PlayableOutputData output, double dt, bool seek)
         {
-            if (!Compat.RenderingMeasured || SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore)
+            if (!Compat.RenderingMeasured)
             {
                 if (output.Source != null)
                     Stubs.NotImplemented(DrawingKey);
                 output.Graph.DeliverNotifications(output);
                 return;
             }
+            if (output.Source != null && SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore)
+                Stubs.Ignored("TexturePlayableOutput non-OpenGLCore device",
+                    "TexturePlayableOutput drawing was measured on Linux OpenGLCore; other graphics backends use the same portable path");
 
             var target = (output.Engine as TextureOutputState)?.Target;
             if (target != null && output.Source != null)
@@ -484,7 +487,12 @@ namespace Unbound.Runtime.Playables
                 else if (srcTex.width == target.width && srcTex.height == target.height)
                     Graphics.CopyTexture(srcTex, target);
                 else
-                    Graphics.Blit(srcTex, target);
+                {
+                    var prevScissor = GfxStream.Current.Scissor;
+                    GfxStream.Scissor(null);
+                    try { Graphics.Blit(srcTex, target); }
+                    finally { GfxStream.Scissor(prevScissor); }
+                }
             }
             output.Graph.DeliverNotifications(output);
         }
