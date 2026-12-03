@@ -140,29 +140,111 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void IconsAreKeptForGameObjectsAndScriptableObjectsOnly()
+        public void IconsFollowGameObjectMonoScriptAndNonIconableRules()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             var go = new GameObject("icons");
-            var icon = new Texture2D(2, 2);
+            var go2 = new GameObject("icons-other");
+            var cam = go.AddComponent<Camera>();
+            var icon = new Texture2D(2, 2) { name = "IconOne" };
+            var icon2 = new Texture2D(2, 2) { name = "IconTwo" };
+            var tempIcon = new Texture2D(2, 2) { name = "IconTemp" };
+            var script = new MonoScript { name = "TestScript" };
+            var skin1 = ScriptableObject.CreateInstance<GUISkin>();
+            var skin2 = ScriptableObject.CreateInstance<GUISkin>();
+            var bareSo = ScriptableObject.CreateInstance<ScriptableObject>();
+            var textAsset = new TextAsset("plain");
+            var clip = new AnimationClip { name = "Clip" };
+            var mesh = new Mesh { name = "Mesh" };
+            var capture = new Capture();
+            var previous = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = capture;
+            GameObject clone = null;
             try
             {
                 Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.GetIconForObject(null));
                 Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.SetIconForObject(null, icon));
+                Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.SetIconForObject(null, null));
+
+                // GameObject: stored in m_Icon, independent per instance, copied by Instantiate.
                 EditorGUIUtility.SetIconForObject(go, icon);
                 Assert.Same(icon, EditorGUIUtility.GetIconForObject(go));
-                EditorGUIUtility.SetIconForObject(go.transform, icon);
-                Assert.Null(EditorGUIUtility.GetIconForObject(go.transform));
-                EditorGUIUtility.SetIconForObject(go, null);
+                Assert.Null(EditorGUIUtility.GetIconForObject(go2));
+                Assert.Same(icon, new SerializedObject(go).FindProperty("m_Icon").objectReferenceValue);
+                Assert.Same(icon, AssetPreview.GetMiniThumbnail(go));
+                Assert.Same(icon, EditorGUIUtility.ObjectContent(go, typeof(GameObject)).image);
+
+                clone = Object.Instantiate(go);
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(clone));
+                EditorGUIUtility.SetIconForObject(clone, null);
+                Assert.Null(EditorGUIUtility.GetIconForObject(clone));
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(go));
+
+                // SerializedProperty m_Icon updates GetIconForObject.
+                var soGo2 = new SerializedObject(go2);
+                soGo2.FindProperty("m_Icon").objectReferenceValue = icon2;
+                soGo2.ApplyModifiedPropertiesWithoutUndo();
+                Assert.Same(icon2, EditorGUIUtility.GetIconForObject(go2));
+
+                // Destroyed icon texture reads as null and setting a destroyed icon clears prior icon.
+                EditorGUIUtility.SetIconForObject(go, tempIcon);
+                Assert.Same(tempIcon, EditorGUIUtility.GetIconForObject(go));
+                Object.DestroyImmediate(tempIcon);
                 Assert.Null(EditorGUIUtility.GetIconForObject(go));
+                EditorGUIUtility.SetIconForObject(go, icon);
+                EditorGUIUtility.SetIconForObject(go, tempIcon);
+                Assert.Null(EditorGUIUtility.GetIconForObject(go));
+
+                // MonoScript: direct set/get/thumbnail/ObjectContent/clear.
+                EditorGUIUtility.SetIconForObject(script, icon);
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(script));
+                Assert.Same(icon, AssetPreview.GetMiniThumbnail(script));
+                Assert.Same(icon, EditorGUIUtility.ObjectContent(script, typeof(MonoScript)).image);
+                EditorGUIUtility.SetIconForObject(script, null);
+                Assert.Null(EditorGUIUtility.GetIconForObject(script));
+
+                // Built-in concrete ScriptableObject (GUISkin) shares per-type icon; bare ScriptableObject does not.
+                EditorGUIUtility.SetIconForObject(skin1, icon);
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(skin1));
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(skin2));
+                Assert.Same(icon, AssetPreview.GetMiniThumbnail(skin1));
+                Assert.Same(icon, AssetPreview.GetMiniTypeThumbnail(typeof(GUISkin)));
+                EditorGUIUtility.SetIconForObject(skin2, null);
+                Assert.Null(EditorGUIUtility.GetIconForObject(skin1));
+
+                EditorGUIUtility.SetIconForObject(bareSo, icon);
+                Assert.Null(EditorGUIUtility.GetIconForObject(bareSo));
+
+                // Non-iconable Components and Assets silently no-op with zero logs.
+                foreach (Object nonIconable in new Object[] { go.transform, cam, textAsset, icon2, clip, mesh })
+                {
+                    EditorGUIUtility.SetIconForObject(nonIconable, icon);
+                    Assert.Null(EditorGUIUtility.GetIconForObject(nonIconable));
+                }
+                Assert.Empty(capture.Lines);
+
+                // Destroyed target throws MissingReferenceException.
                 var target = new GameObject("destroyed");
                 Object.DestroyImmediate(target);
                 Assert.Throws<MissingReferenceException>(() => EditorGUIUtility.GetIconForObject(target));
+                Assert.Throws<MissingReferenceException>(() => EditorGUIUtility.SetIconForObject(target, icon));
             }
             finally
             {
+                Debug.unityLogger.logHandler = previous;
+                EditorGUIUtility.SetIconForObject(skin1, null);
+                if (clone != null) Object.DestroyImmediate(clone);
                 Object.DestroyImmediate(go);
+                Object.DestroyImmediate(go2);
                 Object.DestroyImmediate(icon);
+                Object.DestroyImmediate(icon2);
+                Object.DestroyImmediate(script);
+                Object.DestroyImmediate(skin1);
+                Object.DestroyImmediate(skin2);
+                Object.DestroyImmediate(bareSo);
+                Object.DestroyImmediate(textAsset);
+                Object.DestroyImmediate(clip);
+                Object.DestroyImmediate(mesh);
             }
         }
 
@@ -177,7 +259,11 @@ namespace UnityEngine.Tests
             {
                 using var release = TestRelease.Pin(TestRelease.Unmeasured);
                 var go = new GameObject("unmeasured");
+                var tex = new Texture2D(2, 2);
+                EditorGUIUtility.SetIconForObject(go, tex);
+                Assert.Null(go.m_Icon);
                 Assert.Null(EditorGUIUtility.GetIconForObject(go));
+                Object.DestroyImmediate(tex);
                 Object.DestroyImmediate(go);
                 var window = ScriptableObject.CreateInstance<GuiProbeWindow>();
                 window.Show();
@@ -191,6 +277,7 @@ namespace UnityEngine.Tests
             }
             finally { Debug.unityLogger.logHandler = previous; }
             Assert.Equal(new[] { "OnEnable" }, GuiProbeWindow.Calls);
+            Assert.Contains(capture.Lines, line => line.Contains("EditorGUIUtility.SetIconForObject is not implemented"));
             Assert.Contains(capture.Lines, line => line.Contains("EditorGUIUtility.GetIconForObject is not implemented"));
             Assert.Contains(capture.Lines, line => line.Contains("ReorderableList.DoList is not implemented"));
         }
