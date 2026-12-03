@@ -227,16 +227,23 @@ namespace UnityEngine.Tests
             // non-null until another SRP renders; CommandBuffer.DrawRenderer and DrawMesh must
             // still emit unity_RenderingLayer = 0 (not 36) because GraphicsSettings.currentRenderPipeline == null.
             var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevNames = QualitySettings.names;
             int prevQuality = QualitySettings.GetQualityLevel();
             var prevLevel0 = QualitySettings.GetRenderPipelineAssetAt(0);
-            var prevLevel1 = QualitySettings.names.Length > 1 ? QualitySettings.GetRenderPipelineAssetAt(1) : null;
             var srp = ScriptableObject.CreateInstance<DummyPipelineAsset>();
             m_Objects.Add(srp);
             try
             {
-                // Startup in Built-in RP (before any FrameBuilder.Render): ExecuteCommandBuffer must
-                // sync DefaultRenderingLayer(0) on first use.
+                // Startup in Built-in RP (before any FrameBuilder.Render): ExecuteCommandBuffer,
+                // Graphics.Blit, Graphics.DrawMeshNow, and CustomRenderTexture initialization must
+                // each sync DefaultRenderingLayer(0) on first use.
                 GraphicsSettings.defaultRenderPipeline = null;
+                var startupMesh = MakeQuad();
+                var startupMat = MakeMaterial();
+                var startupRt = new RenderTexture(4, 4, 0);
+                startupRt.Create();
+                m_Objects.Add(startupRt);
+
                 GfxStream.ResetDefaultRenderingLayerForTests();
                 using (var startupCb = new CommandBuffer { name = "StartupBuiltin" })
                 {
@@ -246,6 +253,35 @@ namespace UnityEngine.Tests
                     Assert.True(startupStream.Length >= 5 && startupStream[0] == 41 && startupStream[1] == 0
                         && startupStream[2] == 0 && startupStream[3] == 0 && startupStream[4] == 0);
                 }
+
+                GfxStream.ResetDefaultRenderingLayerForTests();
+                int blitStart = GfxStream.RecordedLength;
+                Graphics.Blit(null, startupRt, startupMat, 0);
+                var blitStream = GfxStream.CopyForTests(blitStart);
+                Assert.True(blitStream.Length >= 5 && blitStream[0] == 41 && blitStream[1] == 0
+                    && blitStream[2] == 0 && blitStream[3] == 0 && blitStream[4] == 0);
+
+                GfxStream.ResetDefaultRenderingLayerForTests();
+                startupMat.SetPass(0);
+                int drawNowStart = GfxStream.RecordedLength;
+                Graphics.DrawMeshNow(startupMesh, Matrix4x4.identity, 0);
+                var drawNowStream = GfxStream.CopyForTests(drawNowStart);
+                Assert.True(drawNowStream.Length >= 5 && drawNowStream[0] == 41 && drawNowStream[1] == 0
+                    && drawNowStream[2] == 0 && drawNowStream[3] == 0 && drawNowStream[4] == 0);
+
+                GfxStream.ResetDefaultRenderingLayerForTests();
+                var crt = new CustomRenderTexture(4, 4)
+                {
+                    initializationSource = CustomRenderTextureInitializationSource.Material,
+                    initializationMaterial = startupMat,
+                };
+                m_Objects.Add(crt);
+                int crtStart = GfxStream.RecordedLength;
+                crt.Initialize();
+                CustomRenderTextureManager.UpdateAll();
+                var crtStream = GfxStream.CopyForTests(crtStart);
+                Assert.True(crtStream.Length >= 5 && crtStream[0] == 41 && crtStream[1] == 0
+                    && crtStream[2] == 0 && crtStream[3] == 0 && crtStream[4] == 0);
 
                 GfxStream.ResetDefaultRenderingLayerForTests();
                 var camGo = new GameObject("SwitchCam");
@@ -286,27 +322,31 @@ namespace UnityEngine.Tests
                 // pipeline-level DefaultRenderingLayer(0) state supplies the default zero-alloc).
                 Assert.Empty(InspectDrawRenderingLayers(stream));
 
-                // Switching Built-in -> SRP via QualitySettings.SetQualityLevel followed by
-                // Camera.Render() must emit DefaultRenderingLayer(1) inside RenderPipelineManager.Render.
-                if (QualitySettings.names.Length > 1)
-                {
-                    QualitySettings.SetQualityLevel(1);
-                    QualitySettings.renderPipeline = srp;
-                    QualitySettings.SetQualityLevel(0);
-                    QualitySettings.renderPipeline = null;
-                    cam.Render(); // Built-in: DefaultRenderingLayer is 0.
-                    QualitySettings.SetQualityLevel(1); // Now SRP without touching setter.
-                    int qlStart = GfxStream.RecordedLength;
-                    cam.Render();
-                    var qlStream = GfxStream.CopyForTests(qlStart);
-                    Assert.True(qlStream.Length >= 5 && qlStream[0] == 41 && qlStream[1] == 1
-                        && qlStream[2] == 0 && qlStream[3] == 0 && qlStream[4] == 0);
-                    QualitySettings.SetQualityLevel(0);
-                    QualitySettings.renderPipeline = prevLevel0;
-                    QualitySettings.SetQualityLevel(1);
-                    QualitySettings.renderPipeline = prevLevel1;
-                    QualitySettings.SetQualityLevel(prevQuality);
-                }
+                // Switching Built-in <-> SRP via QualitySettings.SetQualityLevel emits
+                // DefaultRenderingLayer(1)/(0), and RenderPipelineManager.Render also syncs if
+                // native state was reset before Camera.Render().
+                QualitySettings.Internal_SetNames(new[] { "Builtin", "Srp" });
+                QualitySettings.SetQualityLevel(1);
+                QualitySettings.renderPipeline = srp;
+                QualitySettings.SetQualityLevel(0);
+                QualitySettings.renderPipeline = null;
+                cam.Render(); // Built-in: DefaultRenderingLayer is 0.
+                int qlSetStart = GfxStream.RecordedLength;
+                QualitySettings.SetQualityLevel(1); // Now SRP: SetQualityLevel emits DefaultRenderingLayer(1).
+                Assert.Equal(new byte[] { 41, 1, 0, 0, 0 }, GfxStream.CopyForTests(qlSetStart));
+                int qlBackStart = GfxStream.RecordedLength;
+                QualitySettings.SetQualityLevel(0); // Back to Built-in: emits DefaultRenderingLayer(0).
+                Assert.Equal(new byte[] { 41, 0, 0, 0, 0 }, GfxStream.CopyForTests(qlBackStart));
+                // Also verify RenderPipelineManager.Render syncs DefaultRenderingLayer(1) directly.
+                QualitySettings.Internal_SetInitialQualityLevel(1);
+                int rpmStart = GfxStream.RecordedLength;
+                cam.Render();
+                var rpmStream = GfxStream.CopyForTests(rpmStart);
+                Assert.True(rpmStream.Length >= 5 && rpmStream[0] == 41 && rpmStream[1] == 1
+                    && rpmStream[2] == 0 && rpmStream[3] == 0 && rpmStream[4] == 0);
+                QualitySettings.Internal_SetNames(prevNames);
+                QualitySettings.ClearPipelineCache();
+                QualitySettings.Internal_SetInitialQualityLevel(prevQuality);
 
                 // Switching back to SRP emits DefaultRenderingLayer(1) once.
                 GraphicsSettings.defaultRenderPipeline = null;
@@ -318,14 +358,10 @@ namespace UnityEngine.Tests
             finally
             {
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
-                if (QualitySettings.names.Length > 1)
-                {
-                    QualitySettings.SetQualityLevel(1);
-                    QualitySettings.renderPipeline = prevLevel1;
-                }
-                QualitySettings.SetQualityLevel(0);
-                QualitySettings.renderPipeline = prevLevel0;
-                QualitySettings.SetQualityLevel(prevQuality);
+                QualitySettings.Internal_SetNames(prevNames);
+                QualitySettings.ClearPipelineCache();
+                QualitySettings.Internal_SetInitialQualityLevel(prevQuality);
+                if (prevLevel0 != null) QualitySettings.renderPipeline = prevLevel0;
                 RenderPipelineManager.CleanupRenderPipeline();
                 GfxStream.ResetDefaultRenderingLayerForTests();
                 GfxStream.Flush();

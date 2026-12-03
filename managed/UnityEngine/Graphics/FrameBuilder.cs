@@ -2962,6 +2962,14 @@ namespace UnityEngine
 
         public static void SetQualityLevel(int index) => SetQualityLevel(index, true);
 
+        /// <summary>Selects the project's initial quality level during host boot before game
+        /// assemblies are loaded, without resolving render pipeline assets.</summary>
+        internal static void Internal_SetInitialQualityLevel(int index)
+        {
+            s_Level = Mathf.Clamp(index, 0, names.Length - 1);
+            ApplyLevel(s_Level);
+        }
+
         /// <summary>Selects a level and takes its settings; the change is announced when the level
         /// differs.</summary>
         public static void SetQualityLevel(int index, [Internal.DefaultValue("true")] bool applyExpensiveChanges)
@@ -2969,6 +2977,7 @@ namespace UnityEngine
             int previous = s_Level;
             s_Level = Mathf.Clamp(index, 0, names.Length - 1);
             ApplyLevel(s_Level);
+            Unbound.Runtime.GfxStream.SyncDefaultRenderingLayer();
             if (previous != s_Level) activeQualityLevelChanged?.Invoke(previous, s_Level);
         }
 
