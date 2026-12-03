@@ -929,10 +929,15 @@ namespace UnityEngine
         /// <c>mpbNoWind*</c>).</summary>
         internal static void PrepareSimpleWind(Renderer renderer)
         {
-            if (!Compat.RenderingMeasured || s_Trees.Count == 0 || renderer == null
-                || renderer is TreeRenderer || !FrameBuilder.IsMeshLike(renderer))
+            if (s_Trees.Count == 0 || renderer is not MeshRenderer)
                 return;
-            if (!s_Trees.TryGetValue(renderer.m_GameObject, out var tree) || tree.windAsset != null) return;
+            if (!s_Trees.TryGetValue(renderer.m_GameObject, out var tree) || tree.hasSpeedTreeWind) return;
+            if (!Compat.RenderingMeasured)
+            {
+                if (WindZone.All.Count > 0)
+                    Stubs.Ignored("UnityEngine.Tree._Wind", "standalone Tree simple wind (_Wind) is unmeasured for this Unity release family");
+                return;
+            }
             Vector4 simpleWind = WindZone.ComputeWindForce(renderer.bounds, Time.timeSinceLevelLoad);
             if (simpleWind != Vector4.zero)
             {

@@ -276,6 +276,15 @@ public sealed class TreeWindProbe : MonoBehaviour
             RecVec4("standalone.sphericalInside", Capture(new Vector3(4f, 0f, 0f), new Vector3(4f, 0f, 6f), LayerStandalone)[0]);
             DestroyImmediate(tIn);
 
+            // Pulsing spherical WindZone (non-zero pulseMagnitude and pulseFrequency).
+            wzSph.windPulseMagnitude = 0.5f;
+            wzSph.windPulseFrequency = 1.0f;
+            var tSphPulse = MakeStandaloneTree("S_SphPulse", LayerStandalone, new Vector3(4f, 0f, 6f), Quaternion.identity, new Vector3(1f, 4f, 1f), true);
+            RecVec4("standalone.sphericalPulse", Capture(new Vector3(4f, 0f, 0f), new Vector3(4f, 0f, 6f), LayerStandalone)[0]);
+            DestroyImmediate(tSphPulse);
+            wzSph.windPulseMagnitude = 0f;
+            wzSph.windPulseFrequency = 0f;
+
             var tOut = MakeStandaloneTree("S_SphOut", LayerStandalone, new Vector3(25f, 0f, 6f), Quaternion.identity, Vector3.one, true);
             RecVec4("standalone.sphericalOutside", Capture(new Vector3(25f, 0f, 0f), new Vector3(25f, 0f, 6f), LayerStandalone)[0]);
             DestroyImmediate(tOut);

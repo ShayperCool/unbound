@@ -144,7 +144,7 @@ namespace UnityEngine.Tests
                 AssertClose(-3.2f, snap2.GetVector("_Wind").x);
                 AssertClose(-1.6f, snap1.GetVector("_Wind").x);
 
-                // Non-mesh renderer (LineRenderer) on a GameObject with Tree is not modified by PrepareSimpleWind.
+                // Non-MeshRenderer renderers (LineRenderer, SkinnedMeshRenderer) on a GameObject with Tree are not modified by PrepareSimpleWind.
                 var lineGo = new GameObject("LineWithTree");
                 cleanup.Add(lineGo);
                 var lr = lineGo.AddComponent<LineRenderer>();
@@ -156,6 +156,21 @@ namespace UnityEngine.Tests
                 var lineSnap = new MaterialPropertyBlock();
                 lr.GetPropertyBlock(lineSnap);
                 Assert.Equal(Vector4.one, lineSnap.GetVector("_UserColor"));
+
+                var skinnedGo = new GameObject("SkinnedWithTree");
+                cleanup.Add(skinnedGo);
+                var smr = skinnedGo.AddComponent<SkinnedMeshRenderer>();
+                var smrMpb = new MaterialPropertyBlock();
+                smrMpb.SetVector("_UserColor", Vector4.one);
+                smr.SetPropertyBlock(smrMpb);
+                skinnedGo.AddComponent<Tree>();
+                SpeedTreeWindSystem.PrepareSimpleWind(smr);
+                var smrSnap = new MaterialPropertyBlock();
+                smr.GetPropertyBlock(smrSnap);
+                Assert.Equal(Vector4.one, smrSnap.GetVector("_UserColor"));
+                // Normal MPB without mutable box preserves existing boxed Vector4 reference across CopyFrom (no extra boxing).
+                int userColorId = Shader.PropertyToID("_UserColor");
+                Assert.Same(smrMpb.m_Values[userColorId], smrSnap.m_Values[userColorId]);
 
                 // Zero wind zones still clears user MPB and keeps HasPropertyBlock == true with _Wind = 0.
                 Object.DestroyImmediate(diagGo);
@@ -256,7 +271,8 @@ namespace UnityEngine.Tests
                     Forward = Vector3.forward,
                 };
 
-                // Measured release (6000.0): no wind warning, non-identity bend matrix, non-zero _Wind, reusable boxes.
+                // Measured release (6000.0): no wind warning, non-identity bend matrix, non-zero _Wind, reusable boxes,
+                // and negative widthScale/heightScale matches positive scale under a spherical WindZone.
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
                     TerrainRenderer.s_Warned.Clear();
@@ -285,6 +301,48 @@ namespace UnityEngine.Tests
                     Assert.Same(bendBox1, item2.Properties[Shader.PropertyToID("_TerrainEngineBendTree")]);
                     Assert.Same(windBox1, item2.Properties[Shader.PropertyToID("_Wind")]);
                     AssertClose(3f, ((Vector4)windBox1).z);
+
+                    // Spherical WindZone at (47, 0, 46) with radius 10 reads worldBounds.extents in
+                    // SqrDistanceUnchecked and target.y; negative scale must yield the exact same _Wind as positive scale.
+                    wz.mode = WindZoneMode.Spherical;
+                    wz.transform.position = new Vector3(47f, 0f, 46f);
+                    wz.radius = 10f;
+                    wz.windMain = 3f;
+                    wz.windTurbulence = 0.5f;
+                    wz.windPulseMagnitude = 0f;
+                    draws.Clear();
+                    tr.CollectTrees(ter, td, camCtx, draws);
+                    var negSphWind = Assert.IsType<Vector4>(Assert.Single(draws).Properties[Shader.PropertyToID("_Wind")]);
+
+                    var tdPos = new TerrainData();
+                    cleanup.Add(tdPos);
+                    tdPos.size = new Vector3(100f, 10f, 100f);
+                    tdPos.treePrototypes = new[] { new TreePrototype { prefab = prefab, bendFactor = 1f } };
+                    tdPos.SetTreeInstances(new[]
+                    {
+                        new TreeInstance
+                        {
+                            position = new Vector3(0.5f, 0f, 0.5f),
+                            widthScale = 1f,
+                            heightScale = 1f,
+                            color = Color.white,
+                            lightmapColor = Color.white,
+                            prototypeIndex = 0,
+                        },
+                    }, false);
+                    var terPosGo = Terrain.CreateTerrainGameObject(tdPos);
+                    cleanup.Add(terPosGo);
+                    var terPos = terPosGo.GetComponent<Terrain>();
+                    var trPos = TerrainRenderer.For(terPos);
+                    draws.Clear();
+                    trPos.CollectTrees(terPos, tdPos, camCtx, draws);
+                    var posSphWind = Assert.IsType<Vector4>(Assert.Single(draws).Properties[Shader.PropertyToID("_Wind")]);
+                    AssertClose(posSphWind.x, negSphWind.x);
+                    AssertClose(posSphWind.y, negSphWind.y);
+                    AssertClose(posSphWind.z, negSphWind.z);
+                    AssertClose(posSphWind.w, negSphWind.w);
+                    Assert.True(negSphWind.y > 0.2f);
+                    wz.mode = WindZoneMode.Directional;
                 }
 
                 // Unmeasured release (6000.3): logs the unbent wind warning and draws with identity bend & zero wind.
@@ -318,6 +376,11 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
             var cleanup = new List<Object>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            const string key = "UnityEngine.Tree._Wind";
+            Unbound.Runtime.Stubs.Forget(key);
             try
             {
                 var wzGo = new GameObject("UnmeasuredZone");
@@ -334,6 +397,7 @@ namespace UnityEngine.Tests
                 treeGo.AddComponent<Tree>();
 
                 SpeedTreeWindSystem.PrepareSimpleWind(mr);
+                Assert.Contains(capture.Entries, e => e.Message.Contains(key, StringComparison.Ordinal));
                 Assert.True(mr.HasPropertyBlock());
                 var snap = new MaterialPropertyBlock();
                 mr.GetPropertyBlock(snap);
@@ -343,6 +407,8 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevHandler;
+                Unbound.Runtime.Stubs.Forget(key);
                 DisposeAll(cleanup);
             }
         }
