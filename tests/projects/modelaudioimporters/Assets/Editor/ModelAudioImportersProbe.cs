@@ -743,25 +743,20 @@ public static class ModelAudioImportersProbe
 
         // Vary defaultSampleSettings and inspect GetOverrideSampleSettings when no override exists
         var origDef = a2.defaultSampleSettings;
-        var defCases = new (string name, AudioClipLoadType lt, AudioSampleRateSetting srs, AudioCompressionFormat cf)[]
+        var defCases = new (string name, AudioClipLoadType lt, AudioSampleRateSetting srs, uint sro, AudioCompressionFormat cf, float q, int cm, bool pre)[]
         {
-            ("stream_opt_pcm", AudioClipLoadType.Streaming, AudioSampleRateSetting.OptimizeSampleRate, AudioCompressionFormat.PCM),
-            ("comp_pres_adpcm", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.ADPCM),
-            ("stream_pres_vorbis", AudioClipLoadType.Streaming, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.Vorbis),
-            ("decomp_ovr_mp3", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, AudioCompressionFormat.MP3),
-            ("comp_opt_aac", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.OptimizeSampleRate, AudioCompressionFormat.AAC),
-            ("decomp_pres_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.XMA),
-            ("decomp_pres_atrac9", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.ATRAC9),
-        };
-        var transGroups = new[]
-        {
-            BuildTargetGroup.WebGL,
-            BuildTargetGroup.Standalone,
-            BuildTargetGroup.Android,
-            BuildTargetGroup.iOS,
-            BuildTargetGroup.PS4,
-            BuildTargetGroup.XboxOne,
-            BuildTargetGroup.Switch,
+            ("stream_opt_pcm", AudioClipLoadType.Streaming, AudioSampleRateSetting.OptimizeSampleRate, 44100, AudioCompressionFormat.PCM, 1f, 0, false),
+            ("comp_pres_adpcm", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.PreserveSampleRate, 44100, AudioCompressionFormat.ADPCM, 1f, 0, false),
+            ("stream_pres_vorbis", AudioClipLoadType.Streaming, AudioSampleRateSetting.PreserveSampleRate, 44100, AudioCompressionFormat.Vorbis, 1f, 0, false),
+            ("decomp_ovr_mp3", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, 44100, AudioCompressionFormat.MP3, 1f, 0, false),
+            ("comp_opt_aac", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.OptimizeSampleRate, 44100, AudioCompressionFormat.AAC, 1f, 0, false),
+            ("decomp_pres_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, 44100, AudioCompressionFormat.XMA, 1f, 0, false),
+            ("decomp_pres_atrac9", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, 44100, AudioCompressionFormat.ATRAC9, 1f, 0, false),
+            ("pres_22050_vorbis", AudioClipLoadType.Streaming, AudioSampleRateSetting.PreserveSampleRate, 22050, AudioCompressionFormat.Vorbis, 0.35f, 1, true),
+            ("ovr_22050_vorbis", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, 22050, AudioCompressionFormat.Vorbis, 0.35f, 1, true),
+            ("ovr_22050_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, 22050, AudioCompressionFormat.XMA, 0.5f, 0, true),
+            ("ovr_96000_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, 96000, AudioCompressionFormat.XMA, 0.5f, 0, true),
+            ("opt_22050_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OptimizeSampleRate, 22050, AudioCompressionFormat.XMA, 0.5f, 0, false),
         };
         var transRows = new List<string>();
         foreach (var c in defCases)
@@ -769,14 +764,48 @@ public static class ModelAudioImportersProbe
             var d = origDef;
             d.loadType = c.lt;
             d.sampleRateSetting = c.srs;
+            d.sampleRateOverride = c.sro;
             d.compressionFormat = c.cf;
+            d.quality = c.q;
+            d.conversionMode = c.cm;
+            d.preloadAudioData = c.pre;
             a2.defaultSampleSettings = d;
             var perGrp = new List<string>();
-            foreach (var g in transGroups)
+            foreach (var g in groups)
                 perGrp.Add($"{g}:{SampleStr(a2.GetOverrideSampleSettings(g))}");
             transRows.Add($"{c.name}=[{string.Join("|", perGrp)}]");
         }
         a2.defaultSampleSettings = origDef;
+        // Explicit override validation for WebGL / XboxOne sampleRateSetting & sampleRateOverride
+        var expChecks = new List<string>();
+        foreach (var (lbl, grp, srs, sro, cf) in new[]
+        {
+            ("webgl_pres_44100_aac", BuildTargetGroup.WebGL, AudioSampleRateSetting.PreserveSampleRate, 44100u, AudioCompressionFormat.AAC),
+            ("webgl_opt_44100_aac", BuildTargetGroup.WebGL, AudioSampleRateSetting.OptimizeSampleRate, 44100u, AudioCompressionFormat.AAC),
+            ("webgl_ovr_22050_aac", BuildTargetGroup.WebGL, AudioSampleRateSetting.OverrideSampleRate, 22050u, AudioCompressionFormat.AAC),
+            ("webgl_ovr_44100_vorbis", BuildTargetGroup.WebGL, AudioSampleRateSetting.OverrideSampleRate, 44100u, AudioCompressionFormat.Vorbis),
+            ("webgl_pres_22050_vorbis", BuildTargetGroup.WebGL, AudioSampleRateSetting.PreserveSampleRate, 22050u, AudioCompressionFormat.Vorbis),
+            ("xbox_pres_44100_xma", BuildTargetGroup.XboxOne, AudioSampleRateSetting.PreserveSampleRate, 44100u, AudioCompressionFormat.XMA),
+            ("xbox_ovr_22050_xma", BuildTargetGroup.XboxOne, AudioSampleRateSetting.OverrideSampleRate, 22050u, AudioCompressionFormat.XMA),
+            ("xbox_ovr_48000_xma", BuildTargetGroup.XboxOne, AudioSampleRateSetting.OverrideSampleRate, 48000u, AudioCompressionFormat.XMA),
+        })
+        {
+            var s = new AudioImporterSampleSettings
+            {
+                loadType = AudioClipLoadType.Streaming,
+                sampleRateSetting = srs,
+                sampleRateOverride = sro,
+                compressionFormat = cf,
+                quality = 0.4f,
+                conversionMode = 0,
+                preloadAudioData = true,
+            };
+            bool ok = a2.SetOverrideSampleSettings(grp, s);
+            var got = SampleStr(a2.GetOverrideSampleSettings(grp));
+            a2.ClearSampleSettingOverride(grp);
+            expChecks.Add($"{lbl}=set:{ok},get:{got}");
+        }
+        transRows.Add($"explicitChecks=[{string.Join("|", expChecks)}]");
         Add("audio/overrides/translatedDefaults", string.Join(";", transRows));
 
         var formats = new[]
