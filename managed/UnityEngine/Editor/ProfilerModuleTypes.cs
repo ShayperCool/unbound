@@ -846,14 +846,15 @@ namespace UnityEditor.Profiling
         {
             if (string.IsNullOrEmpty(threadName))
                 throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
-            // ProfilerDriver frame range and thread-index resolution live in the FrameDataView slice;
-            // fail loudly before checking frame range until that slice lands.
-            Stubs.NotImplemented("UnityEditorInternal.ProfilerDriver.firstFrameIndex");
-            threadIndex = -1;
-            return false;
+            if (ProfilerDriver.firstFrameIndex == FrameDataView.invalidOrCurrentFrameIndex)
+                throw new Exception("No frame data is loaded, so there's no data to select from.");
+            if (frameIndex > ProfilerDriver.lastFrameIndex || frameIndex < ProfilerDriver.firstFrameIndex)
+                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index is out of range.");
+            threadIndex = ProfilerTimeSampleSelection.GetThreadIndex((int)frameIndex, threadGroupName, threadName, threadId);
+            return threadIndex != FrameDataView.invalidThreadIndex;
         }
 
-        [Unbound.Stub]
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -884,7 +885,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.Stub]
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -917,7 +918,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.Stub]
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             string markerNameOrMarkerNamePath,
@@ -938,10 +939,19 @@ namespace UnityEditor.Profiling
             long targetFrame = frameIndex == k_InvalidOrCurrentFrameIndex
                 ? internalController.GetActiveVisibleFrameIndexOrLatestFrameForSettingTheSelection()
                 : frameIndex;
+            if (!TryValidateFrameAndThreadSelection(targetFrame, threadGroupName, threadName, threadId, out int threadIndex))
+                return false;
             int slash = markerNameOrMarkerNamePath.LastIndexOf('/');
             string sampleName = slash >= 0 ? markerNameOrMarkerNamePath.Substring(slash + 1) : markerNameOrMarkerNamePath;
             string markerNamePath = slash >= 0 ? markerNameOrMarkerNamePath : null;
-            return SetSelection(controller, targetFrame, threadGroupName, threadName, sampleName, markerNamePath, threadId);
+            int rawSampleIndex = internalController.FindMarkerPathAndRawSampleIndexToFirstMatchingSampleInCurrentView(
+                (int)targetFrame, threadIndex, sampleName, out var markerIdPath, markerNamePath);
+            if (rawSampleIndex < 0)
+                return false;
+            var sel = new ProfilerTimeSampleSelection(targetFrame, threadGroupName, threadName, threadId, rawSampleIndex, sampleName);
+            sel.frameIndexIsSafe = true;
+            internalController.SetSelectionWithoutIntegrityChecks(sel, markerIdPath);
+            return true;
         }
     }
 
