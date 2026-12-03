@@ -332,6 +332,7 @@ namespace UnityEngine.Tests
             Unbound.Runtime.Stubs.Forget("GraphicsTexture.descriptor mipmap limit");
             Unbound.Runtime.Stubs.Forget("Graphics.CopyTexture of a texture under the texture mipmap limit");
             Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture of a texture under the texture mipmap limit");
+            Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture standalone resize filtering");
             Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
             Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
             Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");
@@ -437,13 +438,16 @@ namespace UnityEngine.Tests
                 gtHalf.UploadData(new IntPtr(1), 8 * 8 * 8);
                 Assert.Contains(logs, m => m.Contains("GraphicsTexture.UploadData non-byte-exact format", StringComparison.Ordinal));
 
-                // RestoreActiveAndBind clears active cleanly without warning if saved standalone was disposed.
+                // RestoreActive and RestoreActiveAndBind clear active cleanly without warning if saved standalone was disposed.
                 var dispGt = new GraphicsTexture(standDesc);
                 m_Textures.Add(dispGt);
                 GraphicsTexture.active = dispGt;
                 var savedDisp = RenderTexture.SaveActive();
                 dispGt.Dispose();
                 logs.Clear();
+                RenderTexture.RestoreActive(savedDisp);
+                Assert.Null(GraphicsTexture.active);
+                Assert.Empty(logs);
                 RenderTexture.RestoreActiveAndBind(savedDisp);
                 Assert.Null(GraphicsTexture.active);
                 Assert.Empty(logs);
@@ -501,7 +505,9 @@ namespace UnityEngine.Tests
                 var pooledRt = RenderTexture.GetTemporary(new RenderTextureDescriptor(12, 12, GraphicsFormat.R8G8B8A8_UNorm, 0));
                 pooledRt.filterMode = FilterMode.Point;
                 RenderTexture.ReleaseTemporary(pooledRt);
+                logs.Clear();
                 Assert.True(Graphics.ConvertTexture(convSrc, convDst));
+                Assert.Contains(logs, m => m.Contains("Graphics.ConvertTexture standalone resize filtering", StringComparison.Ordinal));
                 var recycledRt = RenderTexture.GetTemporary(new RenderTextureDescriptor(12, 12, GraphicsFormat.R8G8B8A8_UNorm, 0));
                 try
                 {
@@ -562,6 +568,7 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.Stubs.Forget("GraphicsTexture.descriptor mipmap limit");
                 Unbound.Runtime.Stubs.Forget("Graphics.CopyTexture of a texture under the texture mipmap limit");
                 Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture of a texture under the texture mipmap limit");
+                Unbound.Runtime.Stubs.Forget("Graphics.ConvertTexture standalone resize filtering");
                 Unbound.Runtime.Stubs.Forget("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture");
                 Unbound.Runtime.Stubs.Forget("ScreenCapture.CaptureScreenshotIntoRenderTexture standalone GraphicsTexture");
                 Unbound.Runtime.Stubs.Forget("ScreenCapture.ReadScreen standalone GraphicsTexture");

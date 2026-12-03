@@ -1287,6 +1287,9 @@ namespace UnityEngine
                             $"converting from standalone GraphicsTexture format {src.Format} is not supported yet");
                         return false;
                     }
+                    if (src.Width != dst.Width || src.Height != dst.Height)
+                        Stubs.Ignored("Graphics.ConvertTexture standalone resize filtering",
+                            "resizing a standalone GraphicsTexture in ConvertTexture uses Bilinear filtering; non-uniform resize filtering is unmeasured");
                     srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, src.Format, 0));
                     srcCopy.filterMode = FilterMode.Bilinear;
                     GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
