@@ -254,6 +254,9 @@ namespace UnityEngine.Rendering
                 var fmt = rd.graphicsFormat != GraphicsFormat.None ? rd.graphicsFormat : rd.depthStencilFormat;
                 return new GraphicsTextureDescriptor(rd.width, rd.height, depth, arrLen, fmt, dim, rt.mipmapCount, Math.Max(1, rd.msaaSamples), flags);
             }
+            if (tex.UnderMipmapLimit)
+                Stubs.Ignored("GraphicsTexture.descriptor mipmap limit",
+                    "GraphicsTextureDescriptor width/height/mipCount does not reflect uploaded mipmap limit reductions yet");
             var tDim = tex.dimension;
             int tDepth = tex is Texture3D t3d ? t3d.depth : 1;
             int tArr = tex is Texture2DArray t2da ? t2da.depth
@@ -396,6 +399,40 @@ namespace UnityEngine.Rendering
             }
         }
 
+        bool ValidateUploadTarget(int dataLength)
+        {
+            if (m_Owner is not null)
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData wrapped Texture",
+                    "uploading raw bytes through a Texture.graphicsTexture wrapper is not supported yet");
+                return false;
+            }
+            if (IsRenderTarget)
+            {
+                Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
+                return false;
+            }
+            if (GpuLayers > 1 || MipCount > 1)
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData multi-mip or multi-layer",
+                    "uploading data to multi-mip, 3D, cube, or array standalone GraphicsTexture is not supported yet");
+                return false;
+            }
+            if (!IsByteExactUploadFormat(m_Descriptor.format))
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData non-byte-exact format",
+                    $"uploading raw bytes to standalone GraphicsTexture format {m_Descriptor.format} is not supported yet");
+                return false;
+            }
+            uint expected = GraphicsFormatUtility.ComputeMipmapSize(m_Descriptor.width, m_Descriptor.height, m_Descriptor.format);
+            if (dataLength < expected)
+            {
+                Debug.LogError($"GraphicsTexture: Insufficient data size {dataLength} to upload to graphics texture with total size {expected}");
+                return false;
+            }
+            return m_StandaloneHandle != 0 && Native.IsReady;
+        }
+
         internal void UploadData(IntPtr data, int size)
         {
             if (m_Ptr == IntPtr.Zero) throw new ObjectDisposedException(nameof(GraphicsTexture));
@@ -404,17 +441,7 @@ namespace UnityEngine.Rendering
                 Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
                 return;
             }
-            if (m_Owner is not null)
-            {
-                Stubs.Ignored("GraphicsTexture.UploadData wrapped Texture",
-                    "uploading raw bytes through a Texture.graphicsTexture wrapper is not supported yet");
-                return;
-            }
-            if (IsRenderTarget)
-            {
-                Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
-                return;
-            }
+            if (!ValidateUploadTarget(size)) return;
             var bytes = new byte[size];
             Marshal.Copy(data, bytes, 0, size);
             UploadData(bytes);
@@ -428,36 +455,7 @@ namespace UnityEngine.Rendering
                 Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
                 return;
             }
-            if (m_Owner is not null)
-            {
-                Stubs.Ignored("GraphicsTexture.UploadData wrapped Texture",
-                    "uploading raw bytes through a Texture.graphicsTexture wrapper is not supported yet");
-                return;
-            }
-            if (IsRenderTarget)
-            {
-                Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
-                return;
-            }
-            if (GpuLayers > 1 || MipCount > 1)
-            {
-                Stubs.Ignored("GraphicsTexture.UploadData multi-mip or multi-layer",
-                    "uploading data to multi-mip, 3D, cube, or array standalone GraphicsTexture is not supported yet");
-                return;
-            }
-            if (!IsByteExactUploadFormat(m_Descriptor.format))
-            {
-                Stubs.Ignored("GraphicsTexture.UploadData non-byte-exact format",
-                    $"uploading raw bytes to standalone GraphicsTexture format {m_Descriptor.format} is not supported yet");
-                return;
-            }
-            uint expected = GraphicsFormatUtility.ComputeMipmapSize(m_Descriptor.width, m_Descriptor.height, m_Descriptor.format);
-            if (data.Length < expected)
-            {
-                Debug.LogError($"GraphicsTexture: Insufficient data size {data.Length} to upload to graphics texture with total size {expected}");
-                return;
-            }
-            if (m_StandaloneHandle == 0 || !Native.IsReady) return;
+            if (!ValidateUploadTarget(data.Length)) return;
             fixed (byte* p = data)
             {
                 var packet = BuildStandalonePacket(m_Descriptor);

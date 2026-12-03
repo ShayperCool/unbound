@@ -1146,6 +1146,8 @@ namespace UnityEngine
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
             if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, dst.Owner); return; }
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", src.Owner);
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", dst.Owner);
             if (src.Dimension == TextureDimension.Tex2D && dst.Dimension == TextureDimension.Tex2D && (src.Width != dst.Width || src.Height != dst.Height))
             {
                 Debug.LogError($"Graphics.CopyTexture called with mismatching texture sizes (src {src.Width}x{src.Height}x1 (array length 0), dst {dst.Width}x{dst.Height}x1 (array length 0))");
@@ -1179,6 +1181,8 @@ namespace UnityEngine
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
             if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, srcElement, srcMip, dst.Owner, dstElement, dstMip); return; }
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", src.Owner);
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", dst.Owner);
             if (!CopyLevelsExist(src.GpuLayers, src.MipCount, srcElement, srcMip, dst.GpuLayers, dst.MipCount, dstElement, dstMip)) return;
             int sw = Math.Max(1, src.Width >> srcMip), sh = Math.Max(1, src.Height >> srcMip);
             int dw = Math.Max(1, dst.Width >> dstMip), dh = Math.Max(1, dst.Height >> dstMip);
@@ -1200,6 +1204,8 @@ namespace UnityEngine
             if (dst == null) { Debug.LogError("Graphics.CopyTexture called with null destination texture"); return; }
             if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return;
             if (src.Owner != null && dst.Owner != null) { CopyTexture(src.Owner, srcElement, srcMip, srcX, srcY, srcWidth, srcHeight, dst.Owner, dstElement, dstMip, dstX, dstY); return; }
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", src.Owner);
+            Texture.WarnCopyUnderMipmapLimit("Graphics.CopyTexture", dst.Owner);
             if (!CopyLevelsExist(src.GpuLayers, src.MipCount, srcElement, srcMip, dst.GpuLayers, dst.MipCount, dstElement, dstMip)) return;
             if (srcWidth < 0 || srcHeight < 0)
             {
@@ -1219,6 +1225,8 @@ namespace UnityEngine
             if (dst == null) { Debug.LogError("Graphics.ConvertTexture called with null destination texture"); return false; }
             if (src.m_Ptr == IntPtr.Zero || dst.m_Ptr == IntPtr.Zero) return false;
             if (src.Owner != null && dst.Owner != null) return ConvertTexture(src.Owner, srcElement, dst.Owner, dstElement);
+            Texture.WarnCopyUnderMipmapLimit("Graphics.ConvertTexture", src.Owner);
+            Texture.WarnCopyUnderMipmapLimit("Graphics.ConvertTexture", dst.Owner);
             if (dst.IsRenderTarget)
             {
                 Debug.LogError("Graphics.ConvertTexture called with a render target destination.  Please use Graphics.Blit instead.");
@@ -1280,6 +1288,7 @@ namespace UnityEngine
                         return false;
                     }
                     srcCopy = RenderTexture.GetTemporary(new RenderTextureDescriptor(src.Width, src.Height, src.Format, 0));
+                    srcCopy.filterMode = FilterMode.Bilinear;
                     GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
                     blitSrc = srcCopy;
                 }

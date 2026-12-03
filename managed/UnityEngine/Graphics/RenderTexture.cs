@@ -352,7 +352,7 @@ namespace UnityEngine
         internal static void RestoreActiveAndBind(in ActiveTargetState saved)
         {
             if (saved.RenderTexture == null && saved.Standalone != null)
-                GraphicsTexture.active = saved.Standalone;
+                GraphicsTexture.active = saved.Standalone.IsValidRenderTarget ? saved.Standalone : null;
             else
                 active = saved.RenderTexture;
         }
