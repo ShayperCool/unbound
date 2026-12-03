@@ -358,6 +358,12 @@ namespace Unbound.Runtime
             /// <summary>What a scriptable pipeline's renderer lists filter it by: a RenderParams
             /// draw's renderingLayerMask, else the default rendering layer.</summary>
             internal uint RenderingLayerMask;
+            /// <summary>A RenderParams draw's rendererPriority (0 for legacy DrawMesh calls).</summary>
+            internal int RendererPriority;
+            /// <summary>A RenderParams draw's motionVectorMode (Camera for legacy DrawMesh calls).</summary>
+            internal UnityEngine.MotionVectorGenerationMode MotionVectorMode;
+            /// <summary>A Graphics.RenderMesh draw's explicit prevObjectToWorld matrix, if supplied.</summary>
+            internal UnityEngine.Matrix4x4? PrevObjectToWorld;
         }
 
         /// <summary>Meshes queued with Graphics.DrawMesh, drawn by this frame's cameras.</summary>
