@@ -1,0 +1,19 @@
+{
+  "commands": [
+    "python3 tests/projects/graphicstexture/run.py gate"
+  ],
+  "summary": "graphicstexture: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/GraphicsTexture.cs",
+    "managed/UnityEngine/Graphics/Texture.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/RenderTexture.cs",
+    "managed/UnityEngine/Graphics/Mesh.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.CameraTextures.cs",
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/Packages/",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}

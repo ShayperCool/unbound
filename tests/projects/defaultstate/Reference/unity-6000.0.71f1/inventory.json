@@ -8500,6 +8500,18 @@
       "category": "class",
       "module": "UnityEngine.CoreModule",
       "status": "no-public-parameterless-constructor",
+      "type": "UnityEngine.Rendering.GraphicsTexture"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
+      "type": "UnityEngine.Rendering.GraphicsTextureDescriptor"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.CoreModule",
+      "status": "no-public-parameterless-constructor",
       "type": "UnityEngine.Rendering.InvalidImportException"
     },
     {
