@@ -238,23 +238,41 @@ namespace UnityEngine.Tests
             m.resampleRotations = false;
             Assert.False(m.resampleCurves);
 
-            // Range validation
+            // Range validation and Standard skinWeights warning (Unity 6000.0)
             var exBones = Assert.Throws<ArgumentOutOfRangeException>(() => m.maxBonesPerVertex = 0);
             Assert.Equal("maxBonesPerVertex", exBones.ParamName);
             Assert.Throws<ArgumentOutOfRangeException>(() => m.maxBonesPerVertex = 256);
-            m.maxBonesPerVertex = 1;
-            Assert.Equal(1, m.maxBonesPerVertex);
-            m.maxBonesPerVertex = 255;
-            Assert.Equal(255, m.maxBonesPerVertex);
-
             var exWeight = Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = -0.1f);
             Assert.Equal("minBoneWeight", exWeight.ParamName);
             Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = 1.1f);
             Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = float.NaN);
-            m.minBoneWeight = 0f;
-            Assert.Equal(0f, m.minBoneWeight);
-            m.minBoneWeight = 1f;
-            Assert.Equal(1f, m.minBoneWeight);
+            {
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                try
+                {
+                    m.skinWeights = ModelImporterSkinWeights.Standard;
+                    m.maxBonesPerVertex = 1;
+                    m.minBoneWeight = 0f;
+                    Assert.Equal(1, m.maxBonesPerVertex);
+                    Assert.Equal(0f, m.minBoneWeight);
+                    Assert.Contains("ModelImporter.maxBonesPerVertex is ignored unless ModelImporter.skinWeights is set to ModelImporterSkinWeights.Custom.", cap.Messages);
+                    Assert.Contains("ModelImporter.minBoneWeight is ignored unless ModelImporter.skinWeights is set to ModelImporterSkinWeights.Custom.", cap.Messages);
+
+                    cap.Messages.Clear();
+                    m.skinWeights = ModelImporterSkinWeights.Custom;
+                    m.maxBonesPerVertex = 255;
+                    m.minBoneWeight = 1f;
+                    Assert.Equal(255, m.maxBonesPerVertex);
+                    Assert.Equal(1f, m.minBoneWeight);
+                    Assert.Empty(cap.Messages);
+                }
+                finally
+                {
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
 
             // Null normalization
             m.extraExposedTransformPaths = null;
@@ -341,10 +359,12 @@ namespace UnityEngine.Tests
             Assert.Contains("  autoGenerateAvatarMappingIfUnspecified: 0\n", rewritten);
 
             // Reimported resets autoGenerateAvatarMappingIfUnspecified to true in memory without
-            // making an unedited importer dirty on disk (WriteImportSettingsIfDirty sees no diff).
+            // making an unedited importer dirty on disk (WriteImportSettingsIfDirty sees no diff)
+            // and refreshes m_ImportedSettings so no-op AssetPostprocessors don't re-trigger writes.
             m.SettingsWritten();
             m.Reimported();
             Assert.True(m.autoGenerateAvatarMappingIfUnspecified);
+            Assert.Equal(MetaSettings.ToJson(m.m_Settings), m.m_ImportedSettings);
             Assert.Null(ImporterMeta.Rewritten(rewritten, "ModelImporter", m.m_Settings, m.SavedSettings(), ("", "", ""), "", unwritten));
             // Subsequent unrelated edit writes the reset value (1) along with the new edit.
             m.keepQuads = true;
@@ -383,13 +403,33 @@ namespace UnityEngine.Tests
                 }
             }
 
-            // ExtractTextures: empty/null throw, no embedded textures returns true, embedded FBX logs Ignored
+            // ExtractTextures: empty/null throw with ParamName matching folderPath, external-texture FBX
+            // with "Content" in filename returns true (no false positive), embedded FBX logs Ignored
             var exEmpty = Assert.Throws<ArgumentException>(() => m.ExtractTextures(""));
             Assert.Equal("The path cannot be empty", exEmpty.Message);
-            Assert.Throws<ArgumentException>(() => m.ExtractTextures(null));
+            Assert.Equal("", exEmpty.ParamName);
+            var exNull = Assert.Throws<ArgumentException>(() => m.ExtractTextures(null));
+            Assert.Equal("The path cannot be empty", exNull.Message);
+            Assert.Null(exNull.ParamName);
             Assert.True(m.ExtractTextures("Assets/Extracted"));
 
-            File.WriteAllText(Path.Combine(m_TempRoot, FbxPath), "; FBX with Video and Content embedded\nVideo: { Content: 123 }");
+            File.WriteAllText(Path.Combine(m_TempRoot, FbxPath),
+                "; ASCII FBX with external texture path containing 'Content'\n" +
+                "Objects: {\n" +
+                "  Video: 1, \"Video::Tex\", \"Clip\" {\n" +
+                "    FileName: \"Assets/Content/Textures/albedo.png\"\n" +
+                "  }\n" +
+                "}\n");
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+
+            File.WriteAllText(Path.Combine(m_TempRoot, FbxPath),
+                "; ASCII FBX with embedded texture Content inside Video node\n" +
+                "Objects: {\n" +
+                "  Video: 1, \"Video::Tex\", \"Clip\" {\n" +
+                "    Type: \"Clip\"\n" +
+                "    Content: ,\"AAAA\"\n" +
+                "  }\n" +
+                "}\n");
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new TestLogCapture();
             Debug.unityLogger.logHandler = capture;
@@ -418,11 +458,32 @@ namespace UnityEngine.Tests
             Assert.False(a.ContainsSampleSettingsOverride("Default"));
             Assert.False(a.ContainsSampleSettingsOverride((string)null));
 
-            // WebGL default adjustment when no override exists
+            // WebGL default translation preserves loadType and overrides sampleRateSetting + compressionFormat;
+            // XboxOne XMA overrides sampleRateSetting + 48000 (measured in Unity 6000.0.71f1).
+            var origDef = a.defaultSampleSettings;
             var webglDef = a.GetOverrideSampleSettings("WebGL");
             Assert.Equal(AudioClipLoadType.DecompressOnLoad, webglDef.loadType);
             Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglDef.sampleRateSetting);
             Assert.Equal(AudioCompressionFormat.AAC, webglDef.compressionFormat);
+
+            var streamDef = origDef;
+            streamDef.loadType = AudioClipLoadType.Streaming;
+            streamDef.sampleRateSetting = AudioSampleRateSetting.OptimizeSampleRate;
+            streamDef.compressionFormat = AudioCompressionFormat.PCM;
+            a.defaultSampleSettings = streamDef;
+            var webglStream = a.GetOverrideSampleSettings(BuildTargetGroup.WebGL);
+            Assert.Equal(AudioClipLoadType.Streaming, webglStream.loadType);
+            Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglStream.sampleRateSetting);
+            Assert.Equal(AudioCompressionFormat.AAC, webglStream.compressionFormat);
+
+            var xmaDef = origDef;
+            xmaDef.compressionFormat = AudioCompressionFormat.XMA;
+            a.defaultSampleSettings = xmaDef;
+            var xboxXma = a.GetOverrideSampleSettings(BuildTargetGroup.XboxOne);
+            Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, xboxXma.sampleRateSetting);
+            Assert.Equal(48000u, xboxXma.sampleRateOverride);
+            Assert.Equal(AudioCompressionFormat.XMA, xboxXma.compressionFormat);
+            a.defaultSampleSettings = origDef;
 
             // Set Android (case-insensitive check), iPhone (check iOS alias), Switch (Nintendo Switch), Standalone
             var androidS = new AudioImporterSampleSettings
@@ -487,21 +548,27 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = prevHandler;
             }
 
-            // Unmeasured platform group + non-base format logs Stubs.Ignored loudly
+            // Unmeasured platform groups + non-base format log Stubs.Ignored independently per platform
             {
                 var prev = Debug.unityLogger.logHandler;
                 var cap = new TestLogCapture();
                 Debug.unityLogger.logHandler = cap;
-                Stubs.Forget("UnityEditor.AudioImporter.SampleSettingsSupport.GameCoreXboxSeries");
+                const string keyXboxSeries = "UnityEditor.AudioImporter.SetOverrideSampleSettings.UnmeasuredPlatform.GameCoreXboxSeries";
+                const string keySwitch2 = "UnityEditor.AudioImporter.SetOverrideSampleSettings.UnmeasuredPlatform.Switch2";
+                Stubs.Forget(keyXboxSeries);
+                Stubs.Forget(keySwitch2);
                 try
                 {
                     var xma = androidS; xma.compressionFormat = AudioCompressionFormat.XMA;
                     Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.GameCoreXboxSeries, xma));
+                    Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.Switch2, xma));
                     Assert.Contains(cap.Messages, m => m.Contains("GameCoreXboxSeries", StringComparison.Ordinal));
+                    Assert.Contains(cap.Messages, m => m.Contains("Switch2", StringComparison.Ordinal));
                 }
                 finally
                 {
-                    Stubs.Forget("UnityEditor.AudioImporter.SampleSettingsSupport.GameCoreXboxSeries");
+                    Stubs.Forget(keyXboxSeries);
+                    Stubs.Forget(keySwitch2);
                     Debug.unityLogger.logHandler = prev;
                 }
             }

@@ -784,6 +784,7 @@ namespace UnityEditor
                     m_AutoMapDiskValue = prev;
                     m_AutoMapResetOnReimport = true;
                     MetaSettings.SetBool(m_Settings, "autoGenerateAvatarMappingIfUnspecified", true);
+                    m_ImportedSettings = MetaSettings.ToJson(m_Settings);
                 }
             }
         }
@@ -1228,6 +1229,8 @@ namespace UnityEditor
                 if (!Measured(nameof(maxBonesPerVertex))) return;
                 if (value < 1 || value > 255)
                     throw new ArgumentOutOfRangeException("maxBonesPerVertex", value, "Value must be in the range 1 - 255.");
+                if (skinWeights != ModelImporterSkinWeights.Custom)
+                    Debug.LogWarning("ModelImporter.maxBonesPerVertex is ignored unless ModelImporter.skinWeights is set to ModelImporterSkinWeights.Custom.");
                 SetI("meshes.maxBonesPerVertex", value);
             }
         }
@@ -1248,6 +1251,8 @@ namespace UnityEditor
                 if (!Measured(nameof(minBoneWeight))) return;
                 if (!(value >= 0f && value <= 1f))
                     throw new ArgumentOutOfRangeException("minBoneWeight", value, "Value must be in the range 0 - 1.");
+                if (skinWeights != ModelImporterSkinWeights.Custom)
+                    Debug.LogWarning("ModelImporter.minBoneWeight is ignored unless ModelImporter.skinWeights is set to ModelImporterSkinWeights.Custom.");
                 SetF("meshes.minBoneWeight", value);
             }
         }
@@ -2054,7 +2059,7 @@ namespace UnityEditor
             CheckImporterState(nameof(ExtractTextures));
             if (!Measured(nameof(ExtractTextures))) return default;
             if (string.IsNullOrEmpty(folderPath))
-                throw new ArgumentException("The path cannot be empty");
+                throw new ArgumentException("The path cannot be empty", folderPath);
             if (HasEmbeddedFbxTextures())
             {
                 Stubs.Ignored("UnityEditor.ModelImporter.ExtractTextures.Embedded",
@@ -2064,6 +2069,8 @@ namespace UnityEditor
             return true;
         }
 
+        static readonly byte[] s_FbxBinaryMagic = Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0");
+
         bool HasEmbeddedFbxTextures()
         {
             if (!AssetExtension.Equals(".fbx", StringComparison.OrdinalIgnoreCase)) return false;
@@ -2072,9 +2079,9 @@ namespace UnityEditor
             try
             {
                 var bytes = System.IO.File.ReadAllBytes(file);
-                // Binary FBX starts with "Kaydara FBX Binary  \0"; embedded media carries a
-                // "Video" node with a "Content" child property.
-                return ContainsAsciiToken(bytes, "Video") && ContainsAsciiToken(bytes, "Content");
+                if (IsBinaryFbx(bytes))
+                    return BinaryFbxHasVideoContent(bytes);
+                return AsciiFbxHasVideoContent(Encoding.UTF8.GetString(bytes));
             }
             catch (Exception)
             {
@@ -2082,15 +2089,100 @@ namespace UnityEditor
             }
         }
 
-        static bool ContainsAsciiToken(byte[] data, string token)
+        static bool IsBinaryFbx(byte[] data)
         {
-            int n = token.Length;
-            if (data == null || data.Length < n) return false;
-            for (int i = 0; i <= data.Length - n; i++)
+            if (data == null || data.Length < 27) return false;
+            for (int i = 0; i < s_FbxBinaryMagic.Length; i++)
+                if (data[i] != s_FbxBinaryMagic[i]) return false;
+            return true;
+        }
+
+        static bool BinaryFbxHasVideoContent(byte[] data)
+        {
+            uint version = BitConverter.ToUInt32(data, 23);
+            bool wide = version >= 7500;
+            return BinaryFbxScanRange(data, 27, data.Length, wide, insideVideo: false);
+        }
+
+        static bool BinaryFbxScanRange(byte[] data, long pos, long end, bool wide, bool insideVideo)
+        {
+            int hdr = wide ? 25 : 13;
+            while (pos + hdr <= end)
             {
-                int j = 0;
-                while (j < n && data[i + j] == (byte)token[j]) j++;
-                if (j == n) return true;
+                long endOffset, numProps, propListLen;
+                int nameLen;
+                if (wide)
+                {
+                    endOffset = BitConverter.ToInt64(data, (int)pos);
+                    numProps = BitConverter.ToInt64(data, (int)pos + 8);
+                    propListLen = BitConverter.ToInt64(data, (int)pos + 16);
+                    nameLen = data[(int)pos + 24];
+                }
+                else
+                {
+                    endOffset = BitConverter.ToUInt32(data, (int)pos);
+                    numProps = BitConverter.ToUInt32(data, (int)pos + 4);
+                    propListLen = BitConverter.ToUInt32(data, (int)pos + 8);
+                    nameLen = data[(int)pos + 12];
+                }
+                if (endOffset == 0 && numProps == 0 && propListLen == 0 && nameLen == 0)
+                    break; // null sentinel record
+                long nameStart = pos + hdr;
+                long childrenStart = nameStart + nameLen + propListLen;
+                if (endOffset <= pos || endOffset > end || childrenStart > endOffset)
+                    break;
+                if (insideVideo && nameLen == 7 && numProps > 0 && MatchAscii(data, (int)nameStart, "Content"))
+                    return true;
+                bool isObjects = !insideVideo && nameLen == 7 && MatchAscii(data, (int)nameStart, "Objects");
+                bool isVideo = !insideVideo && nameLen == 5 && MatchAscii(data, (int)nameStart, "Video");
+                if ((isObjects || isVideo) && childrenStart < endOffset)
+                {
+                    if (BinaryFbxScanRange(data, childrenStart, endOffset, wide, insideVideo: isVideo))
+                        return true;
+                }
+                pos = endOffset;
+            }
+            return false;
+        }
+
+        static bool MatchAscii(byte[] data, int offset, string token)
+        {
+            if (offset < 0 || offset + token.Length > data.Length) return false;
+            for (int i = 0; i < token.Length; i++)
+                if (data[offset + i] != (byte)token[i]) return false;
+            return true;
+        }
+
+        static bool AsciiFbxHasVideoContent(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            int videoDepth = -1;
+            int depth = 0;
+            using var reader = new System.IO.StringReader(text);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                var trimmed = line.Trim();
+                if (trimmed.StartsWith(";", StringComparison.Ordinal)) continue;
+                if (videoDepth < 0 && trimmed.StartsWith("Video:", StringComparison.Ordinal))
+                    videoDepth = depth;
+                if (videoDepth >= 0 && trimmed.StartsWith("Content:", StringComparison.Ordinal))
+                    return true;
+                bool inQuotes = false;
+                for (int i = 0; i < trimmed.Length; i++)
+                {
+                    char c = trimmed[i];
+                    if (c == '"') inQuotes = !inQuotes;
+                    else if (!inQuotes)
+                    {
+                        if (c == '{') depth++;
+                        else if (c == '}')
+                        {
+                            depth--;
+                            if (videoDepth >= 0 && depth <= videoDepth) videoDepth = -1;
+                        }
+                    }
+                }
             }
             return false;
         }
@@ -2274,7 +2366,7 @@ namespace UnityEditor
                         || settings.compressionFormat == AudioCompressionFormat.Vorbis
                         || settings.compressionFormat == AudioCompressionFormat.ADPCM)
                         return true;
-                    Stubs.Ignored("UnityEditor.AudioImporter.SetOverrideSampleSettings.UnmeasuredPlatform",
+                    Stubs.Ignored($"UnityEditor.AudioImporter.SetOverrideSampleSettings.UnmeasuredPlatform.{group}",
                         $"AudioImporter.SetOverrideSampleSettings: format {settings.compressionFormat} validation for platform {group} is not measured.");
                     return false;
             }
@@ -2282,11 +2374,17 @@ namespace UnityEditor
 
         static AudioImporterSampleSettings AdjustDefaultForPlatform(BuildTargetGroup group, AudioImporterSampleSettings defaults)
         {
+            // Measured in Unity 6000.0.71f1 (tests/projects/modelaudioimporters
+            // audio/overrides/defaultAdjustments, audio/overrides/translatedDefaults).
             if (group == BuildTargetGroup.WebGL)
             {
-                defaults.loadType = AudioClipLoadType.DecompressOnLoad;
                 defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
                 defaults.compressionFormat = AudioCompressionFormat.AAC;
+            }
+            else if (group == BuildTargetGroup.XboxOne && defaults.compressionFormat == AudioCompressionFormat.XMA)
+            {
+                defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
+                defaults.sampleRateOverride = 48000;
             }
             return defaults;
         }
