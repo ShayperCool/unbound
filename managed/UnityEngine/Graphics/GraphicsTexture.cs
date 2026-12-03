@@ -433,6 +433,14 @@ namespace UnityEngine.Rendering
             return m_StandaloneHandle != 0 && Native.IsReady;
         }
 
+        void UploadRaw(byte* ptr, int length)
+        {
+            var packet = BuildStandalonePacket(m_Descriptor);
+            packet.Data = ptr;
+            packet.DataLength = length;
+            Native.UploadTexture(m_StandaloneHandle, &packet);
+        }
+
         internal void UploadData(IntPtr data, int size)
         {
             if (m_Ptr == IntPtr.Zero) throw new ObjectDisposedException(nameof(GraphicsTexture));
@@ -442,9 +450,7 @@ namespace UnityEngine.Rendering
                 return;
             }
             if (!ValidateUploadTarget(size)) return;
-            var bytes = new byte[size];
-            Marshal.Copy(data, bytes, 0, size);
-            UploadData(bytes);
+            UploadRaw((byte*)data, size);
         }
 
         internal void UploadData(byte[] data)
@@ -456,13 +462,7 @@ namespace UnityEngine.Rendering
                 return;
             }
             if (!ValidateUploadTarget(data.Length)) return;
-            fixed (byte* p = data)
-            {
-                var packet = BuildStandalonePacket(m_Descriptor);
-                packet.Data = p;
-                packet.DataLength = data.Length;
-                Native.UploadTexture(m_StandaloneHandle, &packet);
-            }
+            fixed (byte* p = data) UploadRaw(p, data.Length);
         }
 
         /// <summary>Formats whose raw caller byte layout matches the native texture uploader

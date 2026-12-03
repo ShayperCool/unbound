@@ -346,7 +346,9 @@ namespace UnityEngine
         internal static void RestoreActive(in ActiveTargetState saved)
         {
             s_Active = saved.RenderTexture;
-            GraphicsTexture.SetActiveStandaloneQuietly(saved.RenderTexture == null ? saved.Standalone : null);
+            var standalone = saved.RenderTexture == null && saved.Standalone != null && saved.Standalone.IsValidRenderTarget
+                ? saved.Standalone : null;
+            GraphicsTexture.SetActiveStandaloneQuietly(standalone);
         }
 
         internal static void RestoreActiveAndBind(in ActiveTargetState saved)
