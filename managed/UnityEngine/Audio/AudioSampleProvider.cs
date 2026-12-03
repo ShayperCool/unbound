@@ -34,7 +34,6 @@ namespace UnityEngine.Experimental.Audio
             internal uint TriggeredLowThreshold;
             internal bool EnableAvailableEvents;
             internal bool EnableSilencePadding;
-            internal bool InputEnabled = true;
             internal bool OutputEnabled = true;
             internal float Speed = 1f;
             internal bool Removed;
@@ -219,31 +218,7 @@ namespace UnityEngine.Experimental.Audio
             {
                 var state = FindState(id);
                 if (state == null) return;
-                bool fire = false;
-                uint avail = 0;
-                SampleFramesEventNativeFunction availNative = null;
-                IntPtr availUserData = IntPtr.Zero;
-                bool fireManaged = false;
-                AudioSampleProvider wrapper = null;
-                lock (state.Lock)
-                {
-                    state.FreeLowThreshold = value;
-                    if (!state.Removed && state.OutputEnabled && state.ChannelCount > 0)
-                    {
-                        uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
-                        if (freeNow <= value && value > state.TriggeredLowThreshold)
-                        {
-                            state.TriggeredLowThreshold = value;
-                            avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
-                            fire = true;
-                            availNative = state.AvailableNativeHandler;
-                            availUserData = state.AvailableNativeUserData;
-                            fireManaged = state.EnableAvailableEvents;
-                            wrapper = state.ScriptingWrapper;
-                        }
-                    }
-                }
-                if (fire) InvokeAvailableHandlers(id, avail, availNative, availUserData, fireManaged, wrapper);
+                lock (state.Lock) state.FreeLowThreshold = value;
             }
         }
 
@@ -259,27 +234,7 @@ namespace UnityEngine.Experimental.Audio
             {
                 var state = FindState(id);
                 if (state == null) return;
-                bool fire = false;
-                uint avail = 0;
-                AudioSampleProvider wrapper = null;
-                lock (state.Lock)
-                {
-                    bool wasEnabled = state.EnableAvailableEvents;
-                    state.EnableAvailableEvents = value;
-                    if (!wasEnabled && value && !state.Removed && state.OutputEnabled && state.ChannelCount > 0)
-                    {
-                        uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
-                        if (freeNow <= state.FreeLowThreshold)
-                        {
-                            state.TriggeredLowThreshold = state.FreeLowThreshold;
-                            avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
-                            fire = true;
-                            wrapper = state.ScriptingWrapper;
-                        }
-                    }
-                }
-                if (fire && wrapper != null)
-                    wrapper.GetAvailableHandler()?.Invoke(wrapper, avail);
+                lock (state.Lock) state.EnableAvailableEvents = value;
             }
         }
 
@@ -438,8 +393,13 @@ namespace UnityEngine.Experimental.Audio
         internal static uint QueueSampleFramesInternal(uint providerId, ReadOnlySpan<float> interleavedSamples, uint sampleFrameCount)
         {
             if (sampleFrameCount == 0 || interleavedSamples.Length == 0) return 0u;
+            var state = FindState(providerId);
+            if (state == null || state.ChannelCount == 0) return 0u;
+            uint maxSpanFrames = (uint)(interleavedSamples.Length / state.ChannelCount);
+            uint clampedFrames = Math.Min(sampleFrameCount, maxSpanFrames);
+            if (clampedFrames == 0) return 0u;
             fixed (float* ptr = interleavedSamples)
-                return QueueSampleFramesInternal(providerId, ptr, sampleFrameCount);
+                return QueueSampleFramesInternal(providerId, ptr, clampedFrames);
         }
 
         internal static uint QueueSampleFramesInternal(uint providerId, float* interleavedSamples, uint sampleFrameCount)
@@ -461,7 +421,7 @@ namespace UnityEngine.Experimental.Audio
 
             lock (state.Lock)
             {
-                if (state.Removed || !state.InputEnabled) return 0u;
+                if (state.Removed) return 0u;
                 int ch = state.ChannelCount;
                 int cap = state.Ring.Length;
                 long used = state.WritePos - state.ReadPos;
@@ -483,7 +443,8 @@ namespace UnityEngine.Experimental.Audio
 
                 uint freeAfter = freeBefore - writtenFrames;
                 uint threshold = state.FreeLowThreshold;
-                if (state.OutputEnabled &&
+                if (state.OutputEnabled && writtenFrames > 0 &&
+                    (state.EnableAvailableEvents || state.AvailableNativeHandler != null) &&
                     ((freeBefore > threshold && freeAfter <= threshold) ||
                      (freeBefore <= threshold && freeAfter <= threshold && threshold > state.TriggeredLowThreshold)))
                 {
@@ -523,32 +484,7 @@ namespace UnityEngine.Experimental.Audio
         {
             var state = FindState(providerId);
             if (state == null) return;
-            bool fire = false;
-            uint avail = 0;
-            SampleFramesEventNativeFunction availNative = null;
-            IntPtr availUserData = IntPtr.Zero;
-            bool fireManaged = false;
-            AudioSampleProvider wrapper = null;
-            lock (state.Lock)
-            {
-                bool wasEnabled = state.OutputEnabled;
-                state.OutputEnabled = enabled;
-                if (!wasEnabled && enabled && !state.Removed && state.ChannelCount > 0)
-                {
-                    uint freeNow = (uint)((state.Ring.Length - (state.WritePos - state.ReadPos)) / state.ChannelCount);
-                    if (freeNow <= state.FreeLowThreshold && state.WritePos > state.ReadPos)
-                    {
-                        state.TriggeredLowThreshold = state.FreeLowThreshold;
-                        avail = (uint)((state.WritePos - state.ReadPos) / state.ChannelCount);
-                        fire = true;
-                        availNative = state.AvailableNativeHandler;
-                        availUserData = state.AvailableNativeUserData;
-                        fireManaged = state.EnableAvailableEvents;
-                        wrapper = state.ScriptingWrapper;
-                    }
-                }
-            }
-            if (fire) InvokeAvailableHandlers(providerId, avail, availNative, availUserData, fireManaged, wrapper);
+            lock (state.Lock) state.OutputEnabled = enabled;
         }
 
         internal static uint FreeSampleFrameCountInternal(uint providerId)

@@ -232,39 +232,79 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SubscribeBeforeOutputEnabledTriggersOnEnableWithoutWedge()
+        public void AvailableEventsOnlyFireOnQueuePushAndRearmAfterDrain()
         {
             using var provider = AudioSampleProvider.Create(2, 256);
-            AudioSampleProvider.SetOutputEnabledInternal(provider.id, false);
             int availEvents = 0;
             uint consumed = 0;
             var eventBuf = new NativeArray<float>(128 * 2, Allocator.Temp);
-            var fill = new NativeArray<float>(256 * 2, Allocator.Temp);
+            var chunk = new NativeArray<float>(64 * 2, Allocator.Temp);
             try
             {
-                for (int i = 0; i < fill.Length; i++) fill[i] = 0.25f;
+                for (int i = 0; i < chunk.Length; i++) chunk[i] = 0.25f;
+
+                // Empty buffer with threshold >= capacity must not fire synchronously on setters.
                 provider.sampleFramesAvailable += (p, _) =>
                 {
                     availEvents++;
                     consumed += p.ConsumeSampleFrames(eventBuf);
                 };
-                provider.freeSampleFrameCountLowThreshold = 128;
+                provider.freeSampleFrameCountLowThreshold = 256;
                 provider.enableSampleFramesAvailableEvents = true;
-
-                // Pre-filling while output is disabled does not fire prematurely.
-                Assert.Equal(256u, provider.QueueSampleFrames(fill));
                 Assert.Equal(0, availEvents);
-                Assert.Equal(0u, consumed);
 
-                // Enabling output fires the armed threshold event and drains frames.
+                // Pre-filling while output is disabled does not fire; enabling output does not fire synchronously either.
+                AudioSampleProvider.SetOutputEnabledInternal(provider.id, false);
+                Assert.Equal(64u, provider.QueueSampleFrames(chunk));
+                Assert.Equal(0, availEvents);
                 AudioSampleProvider.SetOutputEnabledInternal(provider.id, true);
-                Assert.Equal(1, availEvents);
-                Assert.Equal(128u, consumed);
+                Assert.Equal(0, availEvents);
+
+                // Full buffer must not fire synchronously when configuring threshold/events.
+                provider.enableSampleFramesAvailableEvents = false;
+                provider.freeSampleFrameCountLowThreshold = 0;
+                Assert.Equal(64u, provider.QueueSampleFrames(chunk));
+                Assert.Equal(64u, provider.QueueSampleFrames(chunk));
+                Assert.Equal(64u, provider.QueueSampleFrames(chunk));
+                Assert.Equal(0u, provider.freeSampleFrameCount);
+                provider.freeSampleFrameCountLowThreshold = 192;
+                provider.enableSampleFramesAvailableEvents = true;
+                Assert.Equal(0, availEvents);
+
+                // Configure threshold and enable events BEFORE subscribing: next push fires once.
+                AudioSampleProvider.ClearBufferedFramesInternal(provider.id);
+                using var p2 = AudioSampleProvider.Create(2, 256);
+                int p2Fires = 0;
+                uint p2Consumed = 0;
+                Assert.Equal(64u, p2.QueueSampleFrames(chunk)); // free=192 <= threshold 200
+                p2.freeSampleFrameCountLowThreshold = 200;
+                p2.enableSampleFramesAvailableEvents = true;
+                p2.sampleFramesAvailable += (p, _) =>
+                {
+                    p2Fires++;
+                    p2Consumed += p.ConsumeSampleFrames(eventBuf);
+                };
+                Assert.Equal(0, p2Fires);
+
+                // Next push while free <= threshold fires handler and drains above threshold (free becomes 256 > 200).
+                Assert.Equal(64u, p2.QueueSampleFrames(chunk));
+                Assert.Equal(1, p2Fires);
+                Assert.Equal(128u, p2Consumed);
+                Assert.Equal(256u, p2.freeSampleFrameCount);
+
+                // Re-armed after draining above threshold: another push crossing threshold fires again.
+                Assert.Equal(64u, p2.QueueSampleFrames(chunk));
+                Assert.Equal(2, p2Fires);
+                Assert.Equal(192u, p2Consumed);
+
+                // Span overload clamps sampleFrameCount to available span length.
+                float[] tiny = { 0.5f, -0.5f, 0.25f, -0.25f }; // 2 stereo frames
+                Assert.Equal(2u, AudioSampleProvider.QueueSampleFramesInternal(p2.id, tiny, 100u));
             }
             finally
             {
                 eventBuf.Dispose();
-                fill.Dispose();
+                chunk.Dispose();
             }
         }
 
