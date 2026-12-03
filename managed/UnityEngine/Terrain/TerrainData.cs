@@ -617,6 +617,7 @@ namespace UnityEngine
             {
                 HeightsChanged();
             }
+            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         /// <summary>The holes render texture (<c>TerrainHolesMap</c>, <c>R8_UNorm</c>, point,
@@ -1109,6 +1110,7 @@ namespace UnityEngine
                 if (m_DetailLayers.Length > m_DetailPrototypes.Length) Array.Resize(ref m_DetailLayers, m_DetailPrototypes.Length);
                 TruncatePatchLayers(m_DetailPrototypes.Length);
                 m_DetailsVersion++;
+                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -1125,6 +1127,7 @@ namespace UnityEngine
             }
             RemovePatchLayer(index);
             m_DetailsVersion++;
+            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         public int detailWidth => m_DetailResolution;
@@ -1159,6 +1162,7 @@ namespace UnityEngine
             m_DetailLayers = new byte[m_DetailPrototypes.Length][];
             ResetPatchLayers();
             m_DetailsVersion++;
+            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         public float wavingGrassStrength { get => m_WavingGrassStrength; set => m_WavingGrassStrength = value; }

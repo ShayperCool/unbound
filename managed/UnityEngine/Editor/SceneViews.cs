@@ -27,6 +27,7 @@ namespace UnityEditor
     {
         static readonly ArrayList s_SceneViews = new ArrayList();
         static SceneView s_LastActiveSceneView;
+        internal static SceneView s_CurrentDrawingSceneView;
         static readonly PrefColor s_SelectedOutlineColor = new PrefColor("Scene/Selected Outline", 255f / 255f, 102f / 255f, 0f, 0f);
         internal const float k_MaxSceneViewSize = 3.2E+34f;
         SceneViewMotion m_SceneViewMotion;
@@ -163,6 +164,7 @@ namespace UnityEditor
             PruneSceneViews();
             if (s_LastActiveSceneView == null)
                 s_LastActiveSceneView = null;
+            s_CurrentDrawingSceneView = null;
         }
 
         static void PruneSceneViews()
@@ -1294,7 +1296,7 @@ namespace UnityEditor
             }
         }
 
-        public static SceneView currentDrawingSceneView => null;
+        public static SceneView currentDrawingSceneView => s_CurrentDrawingSceneView;
 
         public static Camera[] GetAllSceneCameras()
         {

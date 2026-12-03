@@ -15,7 +15,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] internal global::UnityEngine.Texture2D GetCompressedHolesTexture() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.GetCompressedHolesTexture"); return default; }
         [global::Unbound.Stub] internal void ResetDirtyDetails() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.ResetDirtyDetails"); }
-        [global::Unbound.Stub] public global::UnityEngine.Vector2Int[] GetClampedDetailPatches(float density) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.GetClampedDetailPatches"); return global::System.Array.Empty<global::UnityEngine.Vector2Int>(); }
         [global::Unbound.Stub] internal bool NeedUpgradeScaledTreePrototypes() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.NeedUpgradeScaledTreePrototypes"); return default; }
         [global::Unbound.Stub] internal void UpgradeScaledTreePrototype() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.UpgradeScaledTreePrototype"); }
         internal global::UnityEngine.TextureFormat atlasFormat { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.atlasFormat"); return default; } }

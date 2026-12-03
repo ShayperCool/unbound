@@ -75,6 +75,7 @@ namespace UnityEngine
             m_DetailLayers = new byte[m_DetailPrototypes.Length][];
             ResetPatchLayers();
             m_DetailsVersion++;
+            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         byte[] DetailLayer(int layer, bool create)
@@ -131,7 +132,12 @@ namespace UnityEngine
                 }
             // Each patch the area touches keeps the layer in its order while it has values there.
             int perPatch = m_DetailResolutionPerPatch, patches = detailPatchCount;
-            if (perPatch <= 0 || patches <= 0 || width <= 0 || height <= 0) { m_DetailsVersion++; return; }
+            if (perPatch <= 0 || patches <= 0 || width <= 0 || height <= 0)
+            {
+                m_DetailsVersion++;
+                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                return;
+            }
             if (m_PatchLayers.Length != patches * patches) ResetPatchLayers();
             int fromX = Math.Clamp(xBase / perPatch, 0, patches - 1), toX = Math.Clamp((xBase + width - 1) / perPatch, 0, patches - 1);
             int fromY = Math.Clamp(yBase / perPatch, 0, patches - 1), toY = Math.Clamp((yBase + height - 1) / perPatch, 0, patches - 1);
@@ -148,6 +154,7 @@ namespace UnityEngine
                     else if (!any && slot >= 0) list.RemoveAt(slot);
                 }
             m_DetailsVersion++;
+            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         /// <summary>An instance count sample's largest value.</summary>
@@ -296,6 +303,201 @@ namespace UnityEngine
             var result = new DetailInstanceTransform[placements.Count];
             for (int i = 0; i < result.Length; i++) result[i] = InstanceTransform(placements[i]);
             return result;
+        }
+
+        /// <summary>Returns the coordinates of every detail patch whose non-instanced patch mesh
+        /// for any <see cref="DetailRenderMode"/> would exceed the 65,536-vertex limit at the given
+        /// <paramref name="density"/> (measured on Unity 6000.0.71f1,
+        /// <c>tests/projects/terraindetailclamped</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
+        public Vector2Int[] GetClampedDetailPatches(float density)
+        {
+            if (!Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.TerrainData.GetClampedDetailPatches");
+                return Array.Empty<Vector2Int>();
+            }
+            int patches = detailPatchCount, perPatch = m_DetailResolutionPerPatch;
+            if (patches <= 0 || perPatch <= 0) return Array.Empty<Vector2Int>();
+            var result = new List<Vector2Int>();
+            for (int py = 0; py < patches; py++)
+                for (int px = 0; px < patches; px++)
+                {
+                    if (IsPatchClamped(px, py, DetailRenderMode.GrassBillboard, density)
+                        || IsPatchClamped(px, py, DetailRenderMode.VertexLit, density)
+                        || IsPatchClamped(px, py, DetailRenderMode.Grass, density))
+                    {
+                        result.Add(new Vector2Int(px, py));
+                    }
+                }
+            return result.Count == 0 ? Array.Empty<Vector2Int>() : result.ToArray();
+        }
+
+        static int PrototypeVertexCount(DetailPrototype p)
+        {
+            if (!p.usePrototypeMesh) return 4;
+            var mesh = p.m_Prototype != null && p.m_Prototype.GetComponent<MeshFilter>() is MeshFilter filter ? filter.sharedMesh : null;
+            if (mesh == null) return 0;
+            mesh.EnsureModelLoaded();
+            return mesh.vertexCount;
+        }
+
+        static float PrototypeHoleRadius(DetailPrototype p, in Bounds shape)
+        {
+            if (!p.usePrototypeMesh || p.m_Prototype == null) return shape.extents.x;
+            var mesh = p.m_Prototype.GetComponent<MeshFilter>() is MeshFilter filter ? filter.sharedMesh : null;
+            if (mesh == null) return 0f;
+            var b = mesh.bounds;
+            float maxX = Math.Max(Math.Abs(b.min.x), Math.Abs(b.max.x));
+            float maxZ = Math.Max(Math.Abs(b.min.z), Math.Abs(b.max.z));
+            return (float)Math.Sqrt(maxX * maxX + maxZ * maxZ);
+        }
+
+        bool HasHoleInUvRect(float minU, float minV, float maxU, float maxV)
+        {
+            int holesRes = holesResolution;
+            if (holesRes <= 0) return false;
+            float u0 = Math.Clamp(minU, 0f, 1f), v0 = Math.Clamp(minV, 0f, 1f);
+            float u1 = Math.Clamp(maxU, 0f, 1f), v1 = Math.Clamp(maxV, 0f, 1f);
+            int x0 = Math.Clamp((int)Math.Floor(u0 * holesRes), 0, holesRes);
+            int y0 = Math.Clamp((int)Math.Floor(v0 * holesRes), 0, holesRes);
+            int x1 = Math.Clamp((int)Math.Ceiling(u1 * holesRes), 0, holesRes);
+            int y1 = Math.Clamp((int)Math.Ceiling(v1 * holesRes), 0, holesRes);
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                    if (!Solid(x, y)) return true;
+            return false;
+        }
+
+        bool IsHoleAtUv(float u, float v, float radiusU, float radiusV)
+        {
+            float ru = Math.Max(radiusU, CoverageEpsilon);
+            float rv = Math.Max(radiusV, CoverageEpsilon);
+            return HasHoleInUvRect(u - ru, v - rv, u + ru, v + rv);
+        }
+
+        bool IsPatchClamped(int patchX, int patchY, DetailRenderMode mode, float density)
+        {
+            var order = PatchLayers(patchX, patchY);
+            if (order == null || order.Count == 0) return false;
+            int patches = detailPatchCount, perPatch = m_DetailResolutionPerPatch;
+            if (patches <= 0 || perPatch <= 0) return false;
+
+            var random = new Rand(0);
+            int usedVertices = 0;
+            int r2LayerOffset = 0;
+            var terrainSize = this.size;
+            float sampleUv = 1f / perPatch / patches;
+            float cellX = sampleUv * terrainSize.x, cellZ = sampleUv * terrainSize.z;
+            bool legacy = QualitySettings.useLegacyDetailDistribution;
+            bool hasAnyHoles = HasHoles;
+            bool coverage = m_DetailScatterMode == DetailScatterMode.CoverageMode;
+            int patchTerm = 1013 * (patchX * patches + patchY);
+            float patchU0 = (float)patchX / patches, patchV0 = (float)patchY / patches;
+            float patchU1 = (float)(patchX + 1) / patches, patchV1 = (float)(patchY + 1) / patches;
+            bool turns = mode != DetailRenderMode.GrassBillboard;
+
+            for (int slot = 0; slot < order.Count; slot++)
+            {
+                int layerIndex = order[slot];
+                if (layerIndex < 0 || layerIndex >= m_DetailPrototypes.Length) continue;
+                var prototype = m_DetailPrototypes[layerIndex];
+                if (prototype == null || prototype.renderMode != mode || prototype.useInstancing) continue;
+                if (!prototype.Validate()) continue;
+                int verticesPerInstance = PrototypeVertexCount(prototype);
+                if (verticesPerInstance <= 0) continue;
+
+                var values = DetailLayer(layerIndex, false);
+                if (values == null || values.Length != m_DetailResolution * m_DetailResolution)
+                {
+                    if (!legacy) r2LayerOffset++;
+                    continue;
+                }
+
+                var shape = PrototypeShape(prototype);
+                float perUnit = 0f;
+                if (coverage)
+                {
+                    float footprint = Footprint(prototype, shape);
+                    perUnit = footprint > 0f ? prototype.m_Density / footprint : 0f;
+                }
+
+                bool testHoles = false;
+                float holeRadiusU = 0f, holeRadiusV = 0f;
+                if (hasAnyHoles)
+                {
+                    float padded = Math.Max(prototype.m_HoleEdgePadding, 0f) * PrototypeHoleRadius(prototype, shape);
+                    holeRadiusU = terrainSize.x != 0f ? padded / terrainSize.x : 0f;
+                    holeRadiusV = terrainSize.z != 0f ? padded / terrainSize.z : 0f;
+                    float expandU = holeRadiusU * prototype.m_MaxWidth;
+                    float expandV = holeRadiusV * prototype.m_MaxWidth;
+                    testHoles = HasHoleInUvRect(patchU0 - expandU, patchV0 - expandV, patchU1 + expandU, patchV1 + expandV);
+                }
+
+                float scale = prototype.m_UseDensityScaling != 0 ? density : 1f;
+                int seedBase = prototype.m_NoiseSeed != 0 ? prototype.m_NoiseSeed : perPatch * perPatch * slot;
+
+                for (int ly = 0; ly < perPatch; ly++)
+                    for (int lx = 0; lx < perPatch; lx++)
+                    {
+                        int gx = patchX * perPatch + lx, gy = patchY * perPatch + ly;
+                        if (gx >= m_DetailResolution || gy >= m_DetailResolution) continue;
+                        byte value = values[gy * m_DetailResolution + gx];
+                        if (value == 0) continue;
+
+                        int count;
+                        if (!coverage)
+                        {
+                            float scaled = scale * value + (DensityDither[(lx & 7) * 8 + (ly & 7)] - 0.5f) * (1f / 64f);
+                            count = float.IsNaN(scaled) ? 0
+                                : (scaled >= int.MaxValue ? int.MaxValue
+                                : (scaled <= int.MinValue ? int.MinValue : (int)scaled));
+                        }
+                        else
+                        {
+                            count = CoverageCandidates(scale * perUnit, cellX, cellZ, ref random, lx, ly);
+                        }
+
+                        if (!testHoles)
+                        {
+                            long next = (long)usedVertices + (long)count * verticesPerInstance;
+                            if (next > MaxPatchMeshVertices) return true;
+                            usedVertices = (int)next;
+                        }
+                        else
+                        {
+                            int cellIndex = lx + ly * perPatch;
+                            uint seed = (uint)(seedBase + cellIndex + patchTerm);
+                            random = new Rand(seed);
+                            if (count < 1) continue;
+                            float spread = (float)Math.Sqrt(count);
+                            float cornerU = patchU0 + sampleUv * lx;
+                            float cornerV = patchV0 + sampleUv * ly;
+                            int point = (int)(seed % 4095u) + patchTerm + 2 + 255 * r2LayerOffset + cellIndex;
+                            for (int c = 0; c < count; c++, point++)
+                            {
+                                float u = random.Float(), v = random.Float();
+                                if (turns) random.Float();
+                                float fx = u, fz = v;
+                                if (!legacy)
+                                {
+                                    fx = Frac(Frac(point * s_R2X + 0.5f) - prototype.m_PositionJitter * ((u - 0.5f) / spread));
+                                    fz = Frac(Frac(point * s_R2Z + 0.5f) - prototype.m_PositionJitter * ((v - 0.5f) / spread));
+                                }
+                                float uvX = Frac(cornerU + fx * sampleUv);
+                                float uvZ = Frac(cornerV + fz * sampleUv);
+                                float noise = Mathf.PerlinNoise(uvX * terrainSize.x * prototype.m_NoiseSpread, uvZ * terrainSize.z * prototype.m_NoiseSpread);
+                                float width = prototype.m_MinWidth * (1f - noise) + prototype.m_MaxWidth * noise;
+                                if (IsHoleAtUv(uvX, uvZ, holeRadiusU * width, holeRadiusV * width)) continue;
+                                usedVertices += verticesPerInstance;
+                                if (usedVertices > MaxPatchMeshVertices) return true;
+                            }
+                        }
+                    }
+
+                if (!legacy) r2LayerOffset++;
+            }
+            return false;
         }
 
         /// <summary>

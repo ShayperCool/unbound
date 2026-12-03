@@ -1615,15 +1615,12 @@ namespace UnityEditor
         internal static bool fadeGizmos { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationUtility.fadeGizmos"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationUtility.fadeGizmos"); } }
         internal static bool useInspectorExpandedState { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationUtility.useInspectorExpandedState"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationUtility.useInspectorExpandedState"); } }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class AnnotationWindow : global::UnityEditor.EditorWindow
+    unsafe partial class AnnotationWindow
     {
         [global::Unbound.Stub] public void MonoScriptIconChanged(global::UnityEditor.MonoScript monoScript) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.MonoScriptIconChanged"); }
         [global::Unbound.Stub] public static void IconChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.IconChanged"); }
         [global::Unbound.Stub] internal static bool ShowAtPosition(global::UnityEngine.Rect buttonRect, bool isGameView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.ShowAtPosition"); return default; }
         [global::Unbound.Stub] internal void OnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.OnGUI"); }
-        [global::Unbound.Stub] public AnnotationWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.ctor"); }
-        public static bool ShowTerrainDebugWarnings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class AppStatusBar : global::UnityEditor.GUIView
