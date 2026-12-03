@@ -409,6 +409,7 @@ namespace UnityEngine
 
         static void DrawQuad(ulong target, int face, Material material, int pass, Dictionary<int, object> properties)
         {
+            GfxStream.SyncDefaultRenderingLayer();
             ulong mesh = Immediate.BlitQuad.Sync();
             ulong handle = material.Sync();
             GfxStream.SetTarget(target, 0, 0, face);
@@ -568,6 +569,7 @@ namespace UnityEngine
             ulong material = m_Material.Sync(profileDraw: false);
             bool selfBound = m_DoubleBuffered && m_Other != null;
             ulong target = selfBound ? m_Other.EnsureCreated() : EnsureCreated();
+            GfxStream.SyncDefaultRenderingLayer();
             // Every slice of a volume draws the batch; the include drops the zones whose slices
             // it is not in.
             for (int face = 0; face < Elements(); face++)

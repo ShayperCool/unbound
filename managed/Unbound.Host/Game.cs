@@ -515,7 +515,7 @@ public static unsafe class Game
         {
             QualitySettings.Internal_SetNames(rp.QualityLevels.ConvertAll(l => l.Name).ToArray());
             QualitySettings.s_LevelSettings = rp.QualityLevels.ConvertAll(l => l.Settings);
-            QualitySettings.SetQualityLevel(rp.CurrentQuality);
+            QualitySettings.Internal_SetInitialQualityLevel(rp.CurrentQuality);
         }
         if (rp.AllQualityLevels.Count > 0)
         {
