@@ -2524,7 +2524,9 @@ fn model_settings_reads_last_human_description_avatar_source() {
     );
     let settings = ModelSettings::read(&modern);
     assert_eq!(settings.avatar_setup, 2);
-    let src = settings.source_avatar.expect("source_avatar should be parsed");
+    let src = settings
+        .source_avatar
+        .expect("source_avatar should be parsed");
     assert_eq!(src.file_id, 9000000);
     assert_eq!(src.guid.to_string(), "a27eba44c20c79374a4695b6683fbfc6");
 

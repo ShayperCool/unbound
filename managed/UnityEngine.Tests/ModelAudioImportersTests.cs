@@ -207,6 +207,13 @@ namespace UnityEngine.Tests
 
             m.meshOptimizationFlags = 0;
             Assert.False(m.optimizeMesh);
+            m.optimizeMesh = false;
+            Assert.Equal(MeshOptimizationFlags.PolygonOrder, m.meshOptimizationFlags);
+            Assert.True(m.optimizeMeshPolygons);
+            Assert.False(m.optimizeMeshVertices);
+            m.meshOptimizationFlags = MeshOptimizationFlags.VertexOrder;
+            m.optimizeMesh = false;
+            Assert.Equal(MeshOptimizationFlags.PolygonOrder, m.meshOptimizationFlags);
             m.optimizeMesh = true;
             Assert.Equal(MeshOptimizationFlags.Everything, m.meshOptimizationFlags);
             m.optimizeMesh = false;
@@ -257,13 +264,30 @@ namespace UnityEngine.Tests
             m.motionNodeName = null;
             Assert.Equal("", m.motionNodeName);
 
-            // Extension capabilities
-            Assert.True(m.isTangentImportSupported);
-            Assert.False(m.isBakeIKSupported);
+            // Extension capabilities (Unity 6000.0 docs: UseFileUnits is supported only on .max files)
             Assert.False(m.isUseFileUnitsSupported);
-            Assert.False(m.isAssetOlderOr42);
-            var objM = CreateModelImporter(ObjPath, ObjGuid);
-            Assert.False(objM.isTangentImportSupported);
+            Assert.False(CreateModelImporter(ObjPath, ObjGuid).isUseFileUnitsSupported);
+            Assert.False(CreateModelImporter("Assets/Models/Test.mb", "55555555555555555555555555555555").isUseFileUnitsSupported);
+            Assert.False(CreateModelImporter("Assets/Models/Test.3ds", "66666666666666666666666666666666").isUseFileUnitsSupported);
+            Assert.True(CreateModelImporter("Assets/Models/Test.max", "77777777777777777777777777777777").isUseFileUnitsSupported);
+            Assert.True(CreateModelImporter("Assets/Models/Test.MAX", "88888888888888888888888888888888").isUseFileUnitsSupported);
+
+            // Legacy pre-19300 .meta fallbacks match crates/unbound-assets/src/model.rs
+            const string legacyMeta =
+                "fileFormatVersion: 2\n" +
+                "guid: 11111111111111111111111111111111\n" +
+                "ModelImporter:\n" +
+                "  serializedVersion: 23\n" +
+                "  materials:\n" +
+                "    materialImportMode: 2\n" +
+                "  meshes:\n" +
+                "    optimizeMeshForGPU: 0\n" +
+                "  animationType: 3\n";
+            var legacy = CreateModelImporter(FbxPath, FbxGuid, legacyMeta);
+            Assert.Equal(ModelImporterMaterialLocation.External, legacy.materialLocation);
+            Assert.Equal(ModelImporterSecondaryUVMarginMethod.Manual, legacy.secondaryUVMarginMethod);
+            Assert.Equal(MeshOptimizationFlags.PolygonOrder, legacy.meshOptimizationFlags);
+            Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, legacy.avatarSetup);
         }
 
         [Fact]
@@ -291,6 +315,10 @@ namespace UnityEngine.Tests
 
             m.animationType = ModelImporterAnimationType.None;
             Assert.Equal(ModelImporterAvatarSetup.NoAvatar, m.avatarSetup);
+            m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, m.avatarSetup);
+            m.animationType = ModelImporterAnimationType.Human;
+            Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, m.avatarSetup);
 
             m.animationType = ModelImporterAnimationType.Generic;
             m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
@@ -312,12 +340,48 @@ namespace UnityEngine.Tests
             Assert.Contains("    extraUserProperties:\n    - PropOne\n", rewritten);
             Assert.Contains("  autoGenerateAvatarMappingIfUnspecified: 0\n", rewritten);
 
-            // Reimported resets autoGenerateAvatarMappingIfUnspecified to true
+            // Reimported resets autoGenerateAvatarMappingIfUnspecified to true in memory without
+            // making an unedited importer dirty on disk (WriteImportSettingsIfDirty sees no diff).
+            m.SettingsWritten();
             m.Reimported();
             Assert.True(m.autoGenerateAvatarMappingIfUnspecified);
+            Assert.Null(ImporterMeta.Rewritten(rewritten, "ModelImporter", m.m_Settings, m.SavedSettings(), ("", "", ""), "", unwritten));
+            // Subsequent unrelated edit writes the reset value (1) along with the new edit.
+            m.keepQuads = true;
+            string afterNextEdit = ImporterMeta.Rewritten(rewritten, "ModelImporter", m.m_Settings, m.SavedSettings(), ("", "", ""), "", unwritten);
+            Assert.NotNull(afterNextEdit);
+            Assert.Contains("  autoGenerateAvatarMappingIfUnspecified: 1\n", afterNextEdit);
+            Assert.Contains("    keepQuads: 1\n", afterNextEdit);
+
             // Reload from written meta resolves sourceAvatar back
             var mReload = CreateModelImporter(FbxPath, FbxGuid, rewritten);
             Assert.Same(rigAvatar, mReload.sourceAvatar);
+
+            // Assigning a humanoid Avatar with populated HumanDescription logs Stubs.Ignored loudly
+            var humRoot = new GameObject("HumRoot");
+            m_Objects.Add(humRoot);
+            var humanAvatar = AvatarBuilder.BuildHumanAvatar(humRoot, new HumanDescription
+            {
+                human = new[] { new HumanBone { humanName = "Hips", boneName = "Hips" } },
+                skeleton = new[] { new SkeletonBone { name = "Hips", scale = Vector3.one } },
+            });
+            m_Objects.Add(humanAvatar);
+            {
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                Stubs.Forget("UnityEditor.ModelImporter.sourceAvatar.HumanDescription");
+                try
+                {
+                    m.sourceAvatar = humanAvatar;
+                    Assert.Contains(cap.Messages, msg => msg.Contains("sourceAvatar", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Stubs.Forget("UnityEditor.ModelImporter.sourceAvatar.HumanDescription");
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
 
             // ExtractTextures: empty/null throw, no embedded textures returns true, embedded FBX logs Ignored
             var exEmpty = Assert.Throws<ArgumentException>(() => m.ExtractTextures(""));
@@ -360,7 +424,7 @@ namespace UnityEngine.Tests
             Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglDef.sampleRateSetting);
             Assert.Equal(AudioCompressionFormat.AAC, webglDef.compressionFormat);
 
-            // Set Android, iPhone (check iOS alias), Standalone
+            // Set Android (case-insensitive check), iPhone (check iOS alias), Switch (Nintendo Switch), Standalone
             var androidS = new AudioImporterSampleSettings
             {
                 loadType = AudioClipLoadType.Streaming,
@@ -371,9 +435,13 @@ namespace UnityEngine.Tests
                 conversionMode = 1,
                 preloadAudioData = true,
             };
-            Assert.True(a.SetOverrideSampleSettings("Android", androidS));
+            Assert.True(a.SetOverrideSampleSettings("android", androidS));
             Assert.True(a.ContainsSampleSettingsOverride(BuildTargetGroup.Android));
             Assert.Equal(22050u, a.GetOverrideSampleSettings(BuildTargetGroup.Android).sampleRateOverride);
+            // Android supports MP3 (measured in Unity 6000.0.71f1)
+            var androidMp3 = androidS; androidMp3.compressionFormat = AudioCompressionFormat.MP3;
+            Assert.True(a.SetOverrideSampleSettings("Android", androidMp3));
+            Assert.True(a.SetOverrideSampleSettings("Android", androidS));
 
             var iosS = new AudioImporterSampleSettings
             {
@@ -390,26 +458,68 @@ namespace UnityEngine.Tests
             Assert.True(a.ContainsSampleSettingsOverride(BuildTargetGroup.iOS));
             Assert.Equal(48000u, a.Internal_GetOverrideSampleSettings("iPhone").sampleRateOverride);
 
-            // Validation rejects unsupported platform/codec combinations
+            // Switch maps to "Nintendo Switch" in .meta and accepts both aliases
+            var switchS = iosS; switchS.compressionFormat = AudioCompressionFormat.PCM;
+            Assert.True(a.SetOverrideSampleSettings(BuildTargetGroup.Switch, switchS));
+            Assert.True(a.ContainsSampleSettingsOverride("Nintendo Switch"));
+            Assert.True(a.ContainsSampleSettingsOverride("Switch"));
+
+            // Validation rejects unsupported platform/codec combinations and logs exact error on unknown platform
             var badAndroid = androidS; badAndroid.compressionFormat = AudioCompressionFormat.AAC;
             Assert.False(a.SetOverrideSampleSettings("Android", badAndroid));
-            Assert.False(a.SetOverrideSampleSettings("WebGL", androidS)); // Streaming unsupported on WebGL
-            Assert.False(a.SetOverrideSampleSettings("Default", androidS));
-            Assert.False(a.SetOverrideSampleSettings("NotAPlatform", androidS));
-            Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.Unknown, androidS));
+            Assert.False(a.SetOverrideSampleSettings("WebGL", androidS)); // ADPCM unsupported on WebGL
+            var webglMp3 = androidS; webglMp3.compressionFormat = AudioCompressionFormat.MP3;
+            Assert.True(a.SetOverrideSampleSettings("WebGL", webglMp3)); // MP3 supported on WebGL (all loadTypes)
+            Assert.True(a.ClearSampleSettingOverride("WebGL"));
 
-            // Rewrite .meta has sorted canonical keys (Android, iPhone) with serializedVersion: 2
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new TestLogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                Assert.False(a.SetOverrideSampleSettings("Default", androidS));
+                Assert.False(a.SetOverrideSampleSettings("NotAPlatform", androidS));
+                Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.Unknown, androidS));
+                Assert.Contains(capture.Messages, m => m == "Unknown platform passed to AudioImporter.SetOverrideSampleSettings (Unknown)");
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+
+            // Unmeasured platform group + non-base format logs Stubs.Ignored loudly
+            {
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                Stubs.Forget("UnityEditor.AudioImporter.SampleSettingsSupport.GameCoreXboxSeries");
+                try
+                {
+                    var xma = androidS; xma.compressionFormat = AudioCompressionFormat.XMA;
+                    Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.GameCoreXboxSeries, xma));
+                    Assert.Contains(cap.Messages, m => m.Contains("GameCoreXboxSeries", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Stubs.Forget("UnityEditor.AudioImporter.SampleSettingsSupport.GameCoreXboxSeries");
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
+
+            // Rewrite .meta has sorted canonical keys (Android, Nintendo Switch, iPhone) with serializedVersion: 2
             var unwritten = new List<string>();
             string rewritten = ImporterMeta.Rewritten(metaText, "AudioImporter", a.m_Settings, a.SavedSettings(), ("", "", ""), "", unwritten);
             Assert.NotNull(rewritten);
             Assert.Empty(unwritten);
             int idxAndroid = rewritten.IndexOf("    Android:\n      serializedVersion: 2\n", StringComparison.Ordinal);
+            int idxSwitch = rewritten.IndexOf("    Nintendo Switch:\n      serializedVersion: 2\n", StringComparison.Ordinal);
             int idxIphone = rewritten.IndexOf("    iPhone:\n      serializedVersion: 2\n", StringComparison.Ordinal);
-            Assert.True(idxAndroid > 0 && idxIphone > idxAndroid);
+            Assert.True(idxAndroid > 0 && idxSwitch > idxAndroid && idxIphone > idxSwitch);
 
             // Clear overrides restores {}
             Assert.True(a.ClearSampleSettingOverride("Android"));
             Assert.False(a.ClearSampleSettingOverride("Android"));
+            Assert.True(a.ClearSampleSettingOverride(BuildTargetGroup.Switch));
             Assert.True(a.Internal_ClearSampleSettingOverride("iPhone"));
             Assert.False(a.ClearSampleSettingOverride("Default"));
             string cleared = ImporterMeta.Rewritten(rewritten, "AudioImporter", a.m_Settings, a.SavedSettings(), ("", "", ""), "", unwritten);
