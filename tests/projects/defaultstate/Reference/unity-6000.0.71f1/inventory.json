@@ -1093,6 +1093,12 @@
       "type": "UnityEditor.Animations.StateMachineBehaviourContext"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.AnnotationWindow"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
