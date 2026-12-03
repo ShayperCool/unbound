@@ -1048,7 +1048,8 @@ impl Importer for ModelImporter {
     // 62: OBJ bindings a missing or incomplete material library does not resolve are dropped.
     // (`.blend` files, imported since, had no entries before: their key also holds Blender's.)
     // 64: a file whose content does not read imports as an empty file of its format (`read_error`).
-    const VERSION: u32 = 64;
+    // 65: `source_avatar` also reads Unity 6000.0 `lastHumanDescriptionAvatarSource`.
+    const VERSION: u32 = 65;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source

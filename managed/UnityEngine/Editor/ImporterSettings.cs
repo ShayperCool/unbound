@@ -714,6 +714,8 @@ namespace UnityEditor
     {
         Avatar m_LiveSourceAvatar;
         bool m_HasLiveSourceAvatar;
+        string m_AutoMapDiskValue;
+        bool m_AutoMapResetOnReimport;
 
         int I(string path, int fallback = 0) => MetaSettings.Int(m_Settings, path, fallback);
         float Flt(string path, float fallback = 0f) => MetaSettings.Float(m_Settings, path, fallback);
@@ -721,6 +723,19 @@ namespace UnityEditor
         void SetI(string path, long value) { MetaSettings.SetInt(m_Settings, path, value); Changed(); }
         void SetF(string path, float value) { MetaSettings.SetFloat(m_Settings, path, value); Changed(); }
         void SetB(string path, bool value) { MetaSettings.SetBool(m_Settings, path, value); Changed(); }
+
+        /// <summary>Matches crates/unbound-assets/src/model.rs: metas since Unity 2019.3
+        /// (serializedVersion >= 19300) use current defaults when keys are omitted.</summary>
+        bool IsCurrentMetaVersion => I("serializedVersion", 22200) >= 19300;
+
+        int ReadMeshOptimizationFlags()
+        {
+            if (MetaSettings.Find(m_Settings, "meshes.meshOptimizationFlags") is { } flagsNode)
+                return flagsNode.AsInt((int)MeshOptimizationFlags.Everything);
+            if (MetaSettings.Find(m_Settings, "meshes.optimizeMeshForGPU") is { } legacy)
+                return legacy.AsLong(1) == 0 ? (int)MeshOptimizationFlags.PolygonOrder : (int)MeshOptimizationFlags.Everything;
+            return (int)MeshOptimizationFlags.Everything;
+        }
 
         static bool Measured(string member)
         {
@@ -733,6 +748,25 @@ namespace UnityEditor
         {
             m_LiveSourceAvatar = null;
             m_HasLiveSourceAvatar = false;
+            m_AutoMapDiskValue = null;
+            m_AutoMapResetOnReimport = false;
+        }
+
+        internal override void SettingsWritten()
+        {
+            m_AutoMapDiskValue = null;
+            m_AutoMapResetOnReimport = false;
+        }
+
+        internal override YNode SavedSettings()
+        {
+            if (!m_AutoMapResetOnReimport || m_Settings == null) return m_Settings;
+            var copy = MetaSettings.Clone(m_Settings);
+            if (m_AutoMapDiskValue != null)
+                MetaSettings.Set(copy, "autoGenerateAvatarMappingIfUnspecified", m_AutoMapDiskValue);
+            else
+                MetaSettings.Remove(copy, "autoGenerateAvatarMappingIfUnspecified");
+            return copy;
         }
 
         internal override void Reimported()
@@ -741,9 +775,16 @@ namespace UnityEditor
             m_HasLiveSourceAvatar = false;
             if (Compat.ModelAudioImportersMeasured && m_Settings != null)
             {
-                // Unity 6000.0 resets autoGenerateAvatarMappingIfUnspecified to true after import
-                // (tests/projects/modelaudioimporters model/save/reloaded).
-                MetaSettings.SetBool(m_Settings, "autoGenerateAvatarMappingIfUnspecified", true);
+                // Unity 6000.0 resets autoGenerateAvatarMappingIfUnspecified to true in memory
+                // after import without marking the importer dirty on disk
+                // (tests/projects/modelaudioimporters model/save/writeIfDirty, model/save/reloaded).
+                var prev = MetaSettings.Find(m_Settings, "autoGenerateAvatarMappingIfUnspecified")?.Scalar;
+                if (prev != "1")
+                {
+                    m_AutoMapDiskValue = prev;
+                    m_AutoMapResetOnReimport = true;
+                    MetaSettings.SetBool(m_Settings, "autoGenerateAvatarMappingIfUnspecified", true);
+                }
             }
         }
 
@@ -780,17 +821,6 @@ namespace UnityEditor
             }
         }
 
-        public float fileScale
-        {
-            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
-            get
-            {
-                CheckImporterState("get_fileScale");
-                if (!Measured(nameof(fileScale))) return default;
-                return 1f;
-            }
-        }
-
         public bool useFileUnits
         {
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -816,13 +846,8 @@ namespace UnityEditor
             {
                 CheckImporterState("get_isUseFileUnitsSupported");
                 if (!Measured(nameof(isUseFileUnitsSupported))) return default;
-                var ext = AssetExtension;
-                return ext.Equals(".3ds", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".max", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".mb", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".ma", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".c4d", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".lxo", StringComparison.OrdinalIgnoreCase);
+                // Unity 6000.0 Scripting API: UseFileUnits is supported only on .max files.
+                return AssetExtension.Equals(".max", StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -881,7 +906,8 @@ namespace UnityEditor
             {
                 CheckImporterState("get_materialLocation");
                 if (!Measured(nameof(materialLocation))) return default;
-                return (ModelImporterMaterialLocation)I("materials.materialLocation", 1);
+                int fallback = IsCurrentMetaVersion ? (int)ModelImporterMaterialLocation.InPrefab : (int)ModelImporterMaterialLocation.External;
+                return (ModelImporterMaterialLocation)I("materials.materialLocation", fallback);
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
@@ -1095,7 +1121,7 @@ namespace UnityEditor
             {
                 CheckImporterState("get_meshOptimizationFlags");
                 if (!Measured(nameof(meshOptimizationFlags))) return default;
-                return (MeshOptimizationFlags)I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+                return (MeshOptimizationFlags)ReadMeshOptimizationFlags();
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
@@ -1113,14 +1139,14 @@ namespace UnityEditor
             {
                 CheckImporterState("get_optimizeMeshPolygons");
                 if (!Measured(nameof(optimizeMeshPolygons))) return default;
-                return (I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) & (int)MeshOptimizationFlags.PolygonOrder) != 0;
+                return (ReadMeshOptimizationFlags() & (int)MeshOptimizationFlags.PolygonOrder) != 0;
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
             {
                 CheckImporterState("set_optimizeMeshPolygons");
                 if (!Measured(nameof(optimizeMeshPolygons))) return;
-                int flags = I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+                int flags = ReadMeshOptimizationFlags();
                 flags = value ? (flags | (int)MeshOptimizationFlags.PolygonOrder) : (flags & ~(int)MeshOptimizationFlags.PolygonOrder);
                 SetI("meshes.meshOptimizationFlags", flags);
             }
@@ -1133,14 +1159,14 @@ namespace UnityEditor
             {
                 CheckImporterState("get_optimizeMeshVertices");
                 if (!Measured(nameof(optimizeMeshVertices))) return default;
-                return (I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) & (int)MeshOptimizationFlags.VertexOrder) != 0;
+                return (ReadMeshOptimizationFlags() & (int)MeshOptimizationFlags.VertexOrder) != 0;
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
             {
                 CheckImporterState("set_optimizeMeshVertices");
                 if (!Measured(nameof(optimizeMeshVertices))) return;
-                int flags = I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+                int flags = ReadMeshOptimizationFlags();
                 flags = value ? (flags | (int)MeshOptimizationFlags.VertexOrder) : (flags & ~(int)MeshOptimizationFlags.VertexOrder);
                 SetI("meshes.meshOptimizationFlags", flags);
             }
@@ -1154,7 +1180,7 @@ namespace UnityEditor
             {
                 CheckImporterState("get_optimizeMesh");
                 if (!Measured(nameof(optimizeMesh))) return default;
-                return I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) != 0;
+                return ReadMeshOptimizationFlags() != 0;
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
@@ -1163,7 +1189,7 @@ namespace UnityEditor
                 if (!Measured(nameof(optimizeMesh))) return;
                 int flags = value
                     ? (int)MeshOptimizationFlags.Everything
-                    : ((int)MeshOptimizationFlags.Everything & ~(int)MeshOptimizationFlags.VertexOrder);
+                    : ((ReadMeshOptimizationFlags() | (int)MeshOptimizationFlags.PolygonOrder) & ~(int)MeshOptimizationFlags.VertexOrder);
                 SetI("meshes.meshOptimizationFlags", flags);
             }
         }
@@ -1323,7 +1349,7 @@ namespace UnityEditor
             {
                 CheckImporterState("get_secondaryUVMarginMethod");
                 if (!Measured(nameof(secondaryUVMarginMethod))) return default;
-                return (ModelImporterSecondaryUVMarginMethod)I("meshes.secondaryUVMarginMethod", 1);
+                return (ModelImporterSecondaryUVMarginMethod)I("meshes.secondaryUVMarginMethod", 0);
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
@@ -1395,13 +1421,21 @@ namespace UnityEditor
             {
                 CheckImporterState("set_animationType");
                 MetaSettings.SetInt(m_Settings, "animationType", (int)value);
-                if (Compat.ModelAudioImportersMeasured
-                    && (value == ModelImporterAnimationType.None || value == ModelImporterAnimationType.Legacy))
+                if (Compat.ModelAudioImportersMeasured)
                 {
-                    MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.NoAvatar);
+                    if (value == ModelImporterAnimationType.None || value == ModelImporterAnimationType.Legacy)
+                        MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.NoAvatar);
+                    else if (value == ModelImporterAnimationType.Human && ReadAvatarSetup() == ModelImporterAvatarSetup.NoAvatar)
+                        MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CreateFromThisModel);
                 }
                 Changed();
             }
+        }
+
+        ModelImporterAvatarSetup ReadAvatarSetup()
+        {
+            int fallback = IsCurrentMetaVersion ? (int)ModelImporterAvatarSetup.NoAvatar : (int)ModelImporterAvatarSetup.CreateFromThisModel;
+            return (ModelImporterAvatarSetup)I("avatarSetup", fallback);
         }
 
         public ModelImporterGenerateAnimations generateAnimations
@@ -1437,19 +1471,6 @@ namespace UnityEditor
                 CheckImporterState("set_bakeIK");
                 if (!Measured(nameof(bakeIK))) return;
                 SetB("animations.bakeSimulation", value);
-            }
-        }
-
-        public bool isBakeIKSupported
-        {
-            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
-            get
-            {
-                CheckImporterState("get_isBakeIKSupported");
-                if (!Measured(nameof(isBakeIKSupported))) return default;
-                var ext = AssetExtension;
-                return ext.Equals(".mb", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".ma", StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -1734,14 +1755,18 @@ namespace UnityEditor
             {
                 CheckImporterState("get_avatarSetup");
                 if (!Measured(nameof(avatarSetup))) return default;
-                return (ModelImporterAvatarSetup)I("avatarSetup", 0);
+                return ReadAvatarSetup();
             }
             [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
             set
             {
                 CheckImporterState("set_avatarSetup");
                 if (!Measured(nameof(avatarSetup))) return;
-                SetI("avatarSetup", (int)value);
+                var animType = (ModelImporterAnimationType)I("animationType", 2);
+                var effective = animType == ModelImporterAnimationType.None || animType == ModelImporterAnimationType.Legacy
+                    ? ModelImporterAvatarSetup.NoAvatar
+                    : value;
+                SetI("avatarSetup", (int)effective);
             }
         }
 
@@ -1769,9 +1794,20 @@ namespace UnityEditor
                 var formatted = ImporterMetaRefs.FormatObjectRef(value, default, hasLive: true);
                 MetaSettings.SetNode(m_Settings, "lastHumanDescriptionAvatarSource", formatted.ToNode());
                 if (value != null)
+                {
+                    if (value.isHuman
+                        || (value.humanDescription.human != null && value.humanDescription.human.Length > 0)
+                        || (value.humanDescription.skeleton != null && value.humanDescription.skeleton.Length > 0))
+                    {
+                        Stubs.Ignored("UnityEditor.ModelImporter.sourceAvatar.HumanDescription",
+                            $"ModelImporter.sourceAvatar: copying HumanDescription from '{value.name}' into '{assetPath}' is not implemented.");
+                    }
                     MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CopyFromOther);
-                else if ((ModelImporterAvatarSetup)I("avatarSetup", 0) == ModelImporterAvatarSetup.CopyFromOther)
+                }
+                else if (ReadAvatarSetup() == ModelImporterAvatarSetup.CopyFromOther)
+                {
                     MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CreateFromThisModel);
+                }
                 Changed();
             }
         }
@@ -1790,6 +1826,8 @@ namespace UnityEditor
             {
                 CheckImporterState("set_autoGenerateAvatarMappingIfUnspecified");
                 if (!Measured(nameof(autoGenerateAvatarMappingIfUnspecified))) return;
+                m_AutoMapResetOnReimport = false;
+                m_AutoMapDiskValue = null;
                 SetB("autoGenerateAvatarMappingIfUnspecified", value);
             }
         }
@@ -1802,18 +1840,6 @@ namespace UnityEditor
                 CheckImporterState("get_referencedClips");
                 if (!Measured(nameof(referencedClips))) return Array.Empty<string>();
                 return MetaSettings.StringArray(m_Settings, "referencedClips");
-            }
-        }
-
-        internal bool isAssetOlderOr42
-        {
-            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
-            get
-            {
-                CheckImporterState("get_isAssetOlderOr42");
-                if (!Measured(nameof(isAssetOlderOr42))) return default;
-                int version = I("serializedVersion", 22200);
-                return version > 0 && version <= 10100;
             }
         }
 
@@ -1911,18 +1937,6 @@ namespace UnityEditor
                     SetI("tangentSpace.tangentImportMode", (int)ModelImporterTangents.CalculateLegacyWithSplitTangents);
                 else if (cur == ModelImporterTangents.CalculateLegacyWithSplitTangents && !value)
                     SetI("tangentSpace.tangentImportMode", (int)ModelImporterTangents.CalculateLegacy);
-            }
-        }
-
-        public bool isTangentImportSupported
-        {
-            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
-            get
-            {
-                CheckImporterState("get_isTangentImportSupported");
-                if (!Measured(nameof(isTangentImportSupported))) return default;
-                var ext = AssetExtension;
-                return !string.IsNullOrEmpty(ext) && !ext.Equals(".obj", StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -2178,92 +2192,91 @@ namespace UnityEditor
             },
         };
 
-        static string CanonicalPlatformName(BuildTargetGroup group) => group switch
-        {
-            BuildTargetGroup.Standalone => "Standalone",
-            BuildTargetGroup.iOS => "iPhone",
-            BuildTargetGroup.Android => "Android",
-            BuildTargetGroup.WebGL => "WebGL",
-            BuildTargetGroup.WSA => "Windows Store Apps",
-            BuildTargetGroup.PS4 => "PS4",
-            BuildTargetGroup.XboxOne => "XboxOne",
-            BuildTargetGroup.tvOS => "tvOS",
-            BuildTargetGroup.Switch => "Switch",
-            BuildTargetGroup.LinuxHeadlessSimulation => "LinuxHeadlessSimulation",
-            BuildTargetGroup.GameCoreXboxSeries => "GameCoreXboxSeries",
-            BuildTargetGroup.GameCoreXboxOne => "GameCoreXboxOne",
-            BuildTargetGroup.PS5 => "PS5",
-            BuildTargetGroup.EmbeddedLinux => "EmbeddedLinux",
-            BuildTargetGroup.QNX => "QNX",
-            BuildTargetGroup.VisionOS => "VisionOS",
-            BuildTargetGroup.Switch2 => "Switch2",
-            BuildTargetGroup.Kepler => "Kepler",
-            _ => null,
-        };
-
         static bool TryResolvePlatform(string platform, out string canonical, out BuildTargetGroup group)
         {
-            canonical = null;
-            group = BuildTargetGroup.Unknown;
-            if (string.IsNullOrEmpty(platform)) return false;
-            switch (platform)
+            group = BuildPipeline.GetBuildTargetGroupByName(platform);
+            if (group == BuildTargetGroup.Unknown)
             {
-                case "Standalone": canonical = "Standalone"; group = BuildTargetGroup.Standalone; return true;
-                case "iPhone":
-                case "iOS": canonical = "iPhone"; group = BuildTargetGroup.iOS; return true;
-                case "Android": canonical = "Android"; group = BuildTargetGroup.Android; return true;
-                case "WebGL": canonical = "WebGL"; group = BuildTargetGroup.WebGL; return true;
-                case "Windows Store Apps":
-                case "WSA": canonical = "Windows Store Apps"; group = BuildTargetGroup.WSA; return true;
-                case "PS4": canonical = "PS4"; group = BuildTargetGroup.PS4; return true;
-                case "XboxOne": canonical = "XboxOne"; group = BuildTargetGroup.XboxOne; return true;
-                case "tvOS": canonical = "tvOS"; group = BuildTargetGroup.tvOS; return true;
-                case "Switch": canonical = "Switch"; group = BuildTargetGroup.Switch; return true;
-                case "LinuxHeadlessSimulation": canonical = "LinuxHeadlessSimulation"; group = BuildTargetGroup.LinuxHeadlessSimulation; return true;
-                case "GameCoreXboxSeries": canonical = "GameCoreXboxSeries"; group = BuildTargetGroup.GameCoreXboxSeries; return true;
-                case "GameCoreXboxOne": canonical = "GameCoreXboxOne"; group = BuildTargetGroup.GameCoreXboxOne; return true;
-                case "PS5": canonical = "PS5"; group = BuildTargetGroup.PS5; return true;
-                case "EmbeddedLinux": canonical = "EmbeddedLinux"; group = BuildTargetGroup.EmbeddedLinux; return true;
-                case "QNX": canonical = "QNX"; group = BuildTargetGroup.QNX; return true;
-                case "VisionOS": canonical = "VisionOS"; group = BuildTargetGroup.VisionOS; return true;
-                case "Switch2": canonical = "Switch2"; group = BuildTargetGroup.Switch2; return true;
-                case "Kepler": canonical = "Kepler"; group = BuildTargetGroup.Kepler; return true;
-                default: return false;
+                canonical = null;
+                return false;
             }
+            canonical = BuildPipeline.GetBuildTargetGroupName(group);
+            return !string.IsNullOrEmpty(canonical);
         }
 
+        static bool TryResolveGroup(BuildTargetGroup group, out string canonical)
+        {
+            if (group == BuildTargetGroup.Unknown)
+            {
+                canonical = null;
+                return false;
+            }
+            canonical = BuildPipeline.GetBuildTargetGroupName(group);
+            return !string.IsNullOrEmpty(canonical);
+        }
+
+        static bool ValidatePlatform(string platform, string methodName, out string canonical, out BuildTargetGroup group)
+        {
+            if (TryResolvePlatform(platform, out canonical, out group))
+                return true;
+            Debug.LogErrorFormat("Unknown platform passed to {0} ({1})", methodName, group);
+            return false;
+        }
+
+        static bool ValidateGroup(BuildTargetGroup group, string methodName, out string canonical)
+        {
+            if (TryResolveGroup(group, out canonical))
+                return true;
+            Debug.LogErrorFormat("Unknown platform passed to {0} ({1})", methodName, group);
+            return false;
+        }
+
+        /// <summary>Matches the Unity 6000.0.71f1 capability matrix measured in
+        /// tests/projects/modelaudioimporters (audio/overrides/capabilityMatrix).</summary>
         static bool IsSupportedSampleSettings(BuildTargetGroup group, AudioImporterSampleSettings settings)
         {
             switch (group)
             {
-                case BuildTargetGroup.WebGL:
-                    return settings.loadType == AudioClipLoadType.DecompressOnLoad
-                        && (settings.compressionFormat == AudioCompressionFormat.AAC
-                            || settings.compressionFormat == AudioCompressionFormat.Vorbis);
-                case BuildTargetGroup.iOS:
+                case BuildTargetGroup.Standalone:
+                case BuildTargetGroup.WSA:
+                case BuildTargetGroup.Switch:
                 case BuildTargetGroup.tvOS:
                 case BuildTargetGroup.VisionOS:
                     return settings.compressionFormat == AudioCompressionFormat.PCM
                         || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM;
+                case BuildTargetGroup.Android:
+                case BuildTargetGroup.iOS:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
                         || settings.compressionFormat == AudioCompressionFormat.ADPCM
                         || settings.compressionFormat == AudioCompressionFormat.MP3;
+                case BuildTargetGroup.WebGL:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.MP3
+                        || settings.compressionFormat == AudioCompressionFormat.AAC;
                 case BuildTargetGroup.PS4:
                 case BuildTargetGroup.PS5:
                     return settings.compressionFormat == AudioCompressionFormat.PCM
                         || settings.compressionFormat == AudioCompressionFormat.Vorbis
                         || settings.compressionFormat == AudioCompressionFormat.ADPCM
+                        || settings.compressionFormat == AudioCompressionFormat.MP3
                         || settings.compressionFormat == AudioCompressionFormat.ATRAC9;
                 case BuildTargetGroup.XboxOne:
-                case BuildTargetGroup.GameCoreXboxOne:
-                case BuildTargetGroup.GameCoreXboxSeries:
                     return settings.compressionFormat == AudioCompressionFormat.PCM
                         || settings.compressionFormat == AudioCompressionFormat.Vorbis
                         || settings.compressionFormat == AudioCompressionFormat.ADPCM
+                        || settings.compressionFormat == AudioCompressionFormat.MP3
                         || settings.compressionFormat == AudioCompressionFormat.XMA;
                 default:
-                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                    if (settings.compressionFormat == AudioCompressionFormat.PCM
                         || settings.compressionFormat == AudioCompressionFormat.Vorbis
-                        || settings.compressionFormat == AudioCompressionFormat.ADPCM;
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM)
+                        return true;
+                    Stubs.Ignored("UnityEditor.AudioImporter.SetOverrideSampleSettings.UnmeasuredPlatform",
+                        $"AudioImporter.SetOverrideSampleSettings: format {settings.compressionFormat} validation for platform {group} is not measured.");
+                    return false;
             }
         }
 
@@ -2291,26 +2304,18 @@ namespace UnityEditor
             return null;
         }
 
-        bool ContainsOverrideCore(string platform)
+        bool ContainsOverrideCore(string canonical, BuildTargetGroup group) =>
+            FindPlatformOverride(canonical, group) != null;
+
+        AudioImporterSampleSettings GetOverrideCore(string canonical, BuildTargetGroup group)
         {
-            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
-            return FindPlatformOverride(canonical, group) != null;
+            if (FindPlatformOverride(canonical, group) is { } found)
+                return ReadSampleSettings(found);
+            return AdjustDefaultForPlatform(group, ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings")));
         }
 
-        AudioImporterSampleSettings GetOverrideCore(string platform)
+        bool SetOverrideCore(string canonical, BuildTargetGroup group, AudioImporterSampleSettings settings)
         {
-            if (TryResolvePlatform(platform, out var canonical, out var group))
-            {
-                if (FindPlatformOverride(canonical, group) is { } found)
-                    return ReadSampleSettings(found);
-                return AdjustDefaultForPlatform(group, ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings")));
-            }
-            return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
-        }
-
-        bool SetOverrideCore(string platform, AudioImporterSampleSettings settings)
-        {
-            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
             if (!IsSupportedSampleSettings(group, settings)) return false;
             var map = m_Settings?.Get("platformSettingOverrides");
             if (map == null || map.Kind != YKind.Map)
@@ -2325,9 +2330,8 @@ namespace UnityEditor
             return true;
         }
 
-        bool ClearOverrideCore(string platform)
+        bool ClearOverrideCore(string canonical, BuildTargetGroup group)
         {
-            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
             var map = m_Settings?.Get("platformSettingOverrides");
             if (map == null || map.Kind != YKind.Map) return false;
             bool removed = MetaSettings.RemoveKey(map, canonical);
@@ -2342,7 +2346,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(ContainsSampleSettingsOverride));
             if (!Measured(nameof(ContainsSampleSettingsOverride))) return default;
-            return ContainsOverrideCore(platform);
+            if (!ValidatePlatform(platform, "AudioImporter.ContainsSampleSettingsOverride", out var canonical, out var group))
+                return false;
+            return ContainsOverrideCore(canonical, group);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2350,8 +2356,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(ContainsSampleSettingsOverride));
             if (!Measured(nameof(ContainsSampleSettingsOverride))) return default;
-            var name = CanonicalPlatformName(platformGroup);
-            return name != null && ContainsOverrideCore(name);
+            if (!ValidateGroup(platformGroup, "AudioImporter.ContainsSampleSettingsOverride", out var canonical))
+                return false;
+            return ContainsOverrideCore(canonical, platformGroup);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2359,7 +2366,7 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(Internal_ContainsSampleSettingsOverride));
             if (!Measured(nameof(Internal_ContainsSampleSettingsOverride))) return default;
-            return ContainsOverrideCore(platform);
+            return TryResolvePlatform(platform, out var canonical, out var group) && ContainsOverrideCore(canonical, group);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2367,7 +2374,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(GetOverrideSampleSettings));
             if (!Measured(nameof(GetOverrideSampleSettings))) return default;
-            return GetOverrideCore(platform);
+            if (!ValidatePlatform(platform, "AudioImporter.GetOverrideSampleSettings", out var canonical, out var group))
+                return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
+            return GetOverrideCore(canonical, group);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2375,7 +2384,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(GetOverrideSampleSettings));
             if (!Measured(nameof(GetOverrideSampleSettings))) return default;
-            return GetOverrideCore(CanonicalPlatformName(platformGroup));
+            if (!ValidateGroup(platformGroup, "AudioImporter.GetOverrideSampleSettings", out var canonical))
+                return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
+            return GetOverrideCore(canonical, platformGroup);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2383,7 +2394,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(Internal_GetOverrideSampleSettings));
             if (!Measured(nameof(Internal_GetOverrideSampleSettings))) return default;
-            return GetOverrideCore(platform);
+            if (!TryResolvePlatform(platform, out var canonical, out var group))
+                return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
+            return GetOverrideCore(canonical, group);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2391,7 +2404,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(SetOverrideSampleSettings));
             if (!Measured(nameof(SetOverrideSampleSettings))) return default;
-            return SetOverrideCore(platform, settings);
+            if (!ValidatePlatform(platform, "AudioImporter.SetOverrideSampleSettings", out var canonical, out var group))
+                return false;
+            return SetOverrideCore(canonical, group, settings);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2399,8 +2414,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(SetOverrideSampleSettings));
             if (!Measured(nameof(SetOverrideSampleSettings))) return default;
-            var name = CanonicalPlatformName(platformGroup);
-            return name != null && SetOverrideCore(name, settings);
+            if (!ValidateGroup(platformGroup, "AudioImporter.SetOverrideSampleSettings", out var canonical))
+                return false;
+            return SetOverrideCore(canonical, platformGroup, settings);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2408,7 +2424,7 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(Internal_SetOverrideSampleSettings));
             if (!Measured(nameof(Internal_SetOverrideSampleSettings))) return default;
-            return SetOverrideCore(platform, settings);
+            return TryResolvePlatform(platform, out var canonical, out var group) && SetOverrideCore(canonical, group, settings);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2416,7 +2432,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(ClearSampleSettingOverride));
             if (!Measured(nameof(ClearSampleSettingOverride))) return default;
-            return ClearOverrideCore(platform);
+            if (!ValidatePlatform(platform, "AudioImporter.ClearSampleSettingOverride", out var canonical, out var group))
+                return false;
+            return ClearOverrideCore(canonical, group);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2424,8 +2442,9 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(ClearSampleSettingOverride));
             if (!Measured(nameof(ClearSampleSettingOverride))) return default;
-            var name = CanonicalPlatformName(platformGroup);
-            return name != null && ClearOverrideCore(name);
+            if (!ValidateGroup(platformGroup, "AudioImporter.ClearSampleSettingOverride", out var canonical))
+                return false;
+            return ClearOverrideCore(canonical, platformGroup);
         }
 
         [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
@@ -2433,7 +2452,7 @@ namespace UnityEditor
         {
             CheckImporterState(nameof(Internal_ClearSampleSettingOverride));
             if (!Measured(nameof(Internal_ClearSampleSettingOverride))) return default;
-            return ClearOverrideCore(platformGroup);
+            return TryResolvePlatform(platformGroup, out var canonical, out var group) && ClearOverrideCore(canonical, group);
         }
     }
 
