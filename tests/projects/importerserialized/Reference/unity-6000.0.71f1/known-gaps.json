@@ -1,11 +1,5 @@
 [
   {
-    "key": "edit/importer.spritesheet",
-    "reference": "Sheet_a,Sheet_renamed,Sheet_c",
-    "actual": "",
-    "reason": "TextureImporter.spritesheet (obsolete) is still a generated stub (it needs SpriteMetaData hand-written); the SerializedObject edit itself reaches the importer (edit/again.name)."
-  },
-  {
     "key": "schema/Plain/m_Output.textureImportInstructions.uncompressedFormat",
     "reference": "uncompressedFormat|int|0|2|-|editable|visible|3",
     "actual": "uncompressedFormat|int|0|2|-|editable|visible|4",

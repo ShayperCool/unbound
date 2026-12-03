@@ -12,6 +12,17 @@
     "managed/UnityEngine/Editor/ImporterSettings.cs",
     "managed/UnityEngine/Editor/ObjectPreview.cs",
     "managed/UnityEngine/Editor/TextureImporterPlatforms.cs",
-    "managed/UnityEngine/Runtime/Compat.cs"
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/assetdependencies/Assets/Deps/",
+    "tests/projects/assetdependencies/Assets/Deps.meta",
+    "tests/projects/assetdependencies/Assets/Scripts.meta",
+    "tests/projects/assetdependencies/Assets/Scripts/DepBehaviour.cs",
+    "tests/projects/assetdependencies/Assets/Scripts/DepBehaviour.cs.meta",
+    "tests/projects/assetdependencies/Assets/Scripts/DepData.cs",
+    "tests/projects/assetdependencies/Assets/Scripts/DepData.cs.meta",
+    "tests/projects/assetdependencies/Packages/",
+    "tests/projects/assetdependencies/ProjectSettings/",
+    "tests/projects/importerserialized/Assets/Tex/",
+    "tests/projects/importerserialized/Assets/Tex.meta"
   ]
 }
