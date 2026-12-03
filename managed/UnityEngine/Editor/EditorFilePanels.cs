@@ -160,5 +160,40 @@ namespace UnityEditor
         /// message after the title.</summary>
         public static string SaveFilePanelInProject(string title, string defaultName, string extension, string message, string path) =>
             CancelledPanel(title + " " + message);
+
+        /// <summary>A build output save panel nobody can answer: clears <paramref name="updateExistingBuild"/>
+        /// and cancels as batch-mode Unity 6000.0.71f1 does (tests/projects/assetdbtexturerest
+        /// editorUtility/saveBuildPanel).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        internal static string SaveBuildPanel(BuildTarget target, string title, string directory, string defaultName, string extension, out bool updateExistingBuild)
+        {
+            updateExistingBuild = false;
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.SaveBuildPanel");
+                return "";
+            }
+            return CancelledPanel(title);
+        }
+
+        /// <summary>Opens an existing file or folder with the desktop's default application
+        /// (<see cref="DesktopOpener"/>); null, empty, or missing paths return silently with no log
+        /// (matches Unity 6000.0.71f1, tests/projects/assetdbtexturerest
+        /// editorUtility/openWithDefaultApp).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        public static void OpenWithDefaultApp(string fileName)
+        {
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.OpenWithDefaultApp");
+                return;
+            }
+            if (string.IsNullOrEmpty(fileName)) return;
+            string fullPath = fileName;
+            if (!System.IO.Path.IsPathRooted(fullPath) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                fullPath = System.IO.Path.Combine(ProjectInfo.ProjectPath, fullPath);
+            if (!System.IO.File.Exists(fullPath) && !System.IO.Directory.Exists(fullPath)) return;
+            DesktopOpener.Open(fullPath, "EditorUtility.OpenWithDefaultApp");
+        }
     }
 }

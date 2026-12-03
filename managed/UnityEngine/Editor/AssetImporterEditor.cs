@@ -242,6 +242,41 @@ namespace UnityEditor.AssetImporters
         [Unbound.EditorFaithful("Unity's base implementation (tests/projects/importereditor settings.members)")]
         protected virtual bool useAssetDrawPreview => true;
 
+        /// <summary>The asset editor as previewable when <see cref="useAssetDrawPreview"/> is true
+        /// and an asset editor is attached, else the base <see cref="Editor.preview"/> (matches
+        /// Unity 6000.0.71f1, tests/projects/assetdbtexturerest importerEditor/drawPreview).</summary>
+        internal override IPreviewable preview
+        {
+            [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+            get
+            {
+                if (!Compat.AssetDbTextureRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.preview");
+                    return base.preview;
+                }
+                if (useAssetDrawPreview && m_AssetEditor != null)
+                    return (IPreviewable)(object)m_AssetEditor;
+                return base.preview;
+            }
+        }
+
+        /// <summary>Draws the preview using <see cref="preview"/> when <see cref="useAssetDrawPreview"/>
+        /// is true, else this importer editor, over <see cref="assetTargets"/> (matches Unity
+        /// 6000.0.71f1, tests/projects/assetdbtexturerest importerEditor/drawPreview).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+        public override void DrawPreview(Rect previewArea)
+        {
+            if (!Compat.AssetDbTextureRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.DrawPreview");
+                return;
+            }
+            var targetsToDraw = assetTargets ?? throw MonoExceptions.NullReference();
+            IPreviewable previewable = useAssetDrawPreview ? preview : (IPreviewable)(object)this;
+            ObjectPreview.DrawPreview(previewable, previewArea, targetsToDraw);
+        }
+
         [Unbound.EditorFaithful("Unity's base implementation (tests/projects/importereditor settings.members)")]
         public virtual bool showImportedObject => true;
 

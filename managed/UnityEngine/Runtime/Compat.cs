@@ -1865,6 +1865,15 @@ namespace Unbound.Runtime
         internal const string ModelAudioImportersFamily = "6000.0";
         internal static bool ModelAudioImportersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>TextureImporter.spritesheet</c> and <c>textureFormat</c>,
+        /// <c>AssetDatabase.GetAssetDependencyHash</c> and <c>GetAllLabels</c>,
+        /// <c>EditorUtility.SaveBuildPanel</c> and <c>OpenWithDefaultApp</c>, and
+        /// <c>AssetImporterEditor.DrawPreview</c> / <c>preview</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/assetdbtexturerest</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string AssetDbTextureRestFamily = "6000.0";
+        internal static bool AssetDbTextureRestMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
