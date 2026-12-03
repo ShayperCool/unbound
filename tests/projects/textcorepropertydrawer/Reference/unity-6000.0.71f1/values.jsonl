@@ -1,0 +1,74 @@
+{"k":"types.found","v":"True|True"}
+{"k":"proxy.default","v":"0|[0,0,0,0]|[0,0,0,0,0]|0"}
+{"k":"proxy.assigned","v":"42|[1,2,3,4]|[5,6,7,8,9]|2"}
+{"k":"refreshFlag.initial","v":"false"}
+{"k":"dict.fontAsset","v":"count=5;0=0|[2,3,10,12]|[10,12,1,11,13]|1;65=65|[14,15,20,24]|[20.5,24.25,1.5,22,25]|0;70=70|[40,41,15,18]|[15,18,-2,16,17]|1;71=71|[60,61,8,9]|[8,9,0,8,10]|5;72=72|[70,71,7,8]|[7,8,0,7,9]|-1"}
+{"k":"dict.identity","v":"True|False|False"}
+{"k":"dict.staleAfterUpdate","v":"True|5"}
+{"k":"dict.refreshViaFlag","v":"True|5|flagAfter=True"}
+{"k":"dict.refreshExplicit","v":"True|soCount=7|so2Count=1|flagAfter=False"}
+{"k":"dict.afterClear","v":"so2Same=False|so2Count=2|flagAfterClear=True"}
+{"k":"dict.duplicateIndex","v":"ERR:ArgumentException"}
+{"k":"dict.emptyFontAsset","v":"count=0"}
+{"k":"dict.spriteAsset","v":"ERR:NullReferenceException"}
+{"k":"dict.customWithGlyphTable","v":"count=1;88=88|[3,4,6,7]|[6,7,1,6,8]|0"}
+{"k":"dict.missingGlyphTable","v":"ERR:NullReferenceException"}
+{"k":"dict.refreshUncachedThenMutate","v":"count=2"}
+{"k":"dict.nullSo","v":"ERR:ArgumentNullException"}
+{"k":"refresh.nullSo","v":"ERR:ArgumentNullException"}
+{"k":"refresh.missingGlyphTable","v":"ok"}
+{"k":"prop.rect.fromGlyph","v":"14,15,20,24"}
+{"k":"prop.rect.fromSubProp","v":"ERR:NullReferenceException"}
+{"k":"prop.rect.fromOther","v":"ERR:NullReferenceException"}
+{"k":"prop.rect.null","v":"ERR:NullReferenceException"}
+{"k":"prop.metrics.fromGlyph","v":"20.5,24.25,1.5,22,25"}
+{"k":"prop.metrics.fromSubProp","v":"ERR:NullReferenceException"}
+{"k":"prop.metrics.fromOther","v":"ERR:NullReferenceException"}
+{"k":"prop.metrics.null","v":"ERR:NullReferenceException"}
+{"k":"prop.proxy.fromGlyph","v":"65|[14,15,20,24]|[20.5,24.25,1.5,22,25]|0"}
+{"k":"prop.proxy.fromOther","v":"ERR:NullReferenceException"}
+{"k":"prop.proxy.null","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.idx0","v":"True|AtlasTex0"}
+{"k":"atlas.fa.idx1","v":"True|AtlasTex1"}
+{"k":"atlas.fa.idx2NullSlot","v":"False|null"}
+{"k":"atlas.fa.idx3Oob","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.idxNeg","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.glyph65","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.glyph70","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.glyph71OobAtlas","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.glyph72NegAtlas","v":"ERR:NullReferenceException"}
+{"k":"atlas.fa.glyph999Missing","v":"ERR:NullReferenceException"}
+{"k":"atlas.faEmpty.idx0","v":"ERR:NullReferenceException"}
+{"k":"atlas.sprite.idx0","v":"ERR:NullReferenceException"}
+{"k":"atlas.sprite.glyph11","v":"ERR:NullReferenceException"}
+{"k":"atlas.dummy.idx0","v":"True|AtlasTex0"}
+{"k":"atlas.dummy.glyph88","v":"ERR:NullReferenceException"}
+{"k":"atlas.missingProp.idx0","v":"ERR:NullReferenceException"}
+{"k":"atlas.nullSo.idx0","v":"ERR:NullReferenceException"}
+{"k":"mat.fa.sameTex","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=AtlasTex0|flags=None"}
+{"k":"mat.fa.otherAtlasTex","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=AtlasTex1|flags=None"}
+{"k":"mat.fa.unrelatedTex","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=OtherTex|flags=None"}
+{"k":"mat.fa.nullTex","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=null|flags=None"}
+{"k":"mat.faNoMat.tex0","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=AtlasTex0|flags=None"}
+{"k":"mat.faNoMat.nullTex","v":"True|same=False|name=Hidden/TextCore/Distance Field SSD|shader=Hidden/TextCore/Distance Field SSD|mainTex=null|flags=None"}
+{"k":"mat.sprite.tex0","v":"ERR:NullReferenceException"}
+{"k":"mat.dummy.tex0","v":"ERR:NullReferenceException"}
+{"k":"mat.missingProp.tex0","v":"ERR:NullReferenceException"}
+{"k":"mat.nullSo.tex0","v":"ERR:NullReferenceException"}
+{"k":"mat.mode.DEFAULT","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SMOOTH","v":"True|True|sh=Hidden/Internal-GUITextureClipText|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SMOOTH_HINTED","v":"True|True|sh=Hidden/Internal-GUITextureClipText|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.RASTER","v":"True|True|sh=Hidden/Internal-GUITextureClipText|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.RASTER_HINTED","v":"True|True|sh=Hidden/Internal-GUITextureClipText|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDF","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDF8","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDF16","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDF32","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDFAA","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.SDFAA_HINTED","v":"True|True|sh=Hidden/TextCore/Distance Field SSD|tw=1024|th=1024|gs=8|sr=1|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.COLOR","v":"True|True|sh=Hidden/Internal-GUITextureClip|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.mode.COLOR_HINTED","v":"True|True|sh=Hidden/Internal-GUITextureClip|tw=none|th=none|gs=none|sr=none|pad=none|mt=AtlasTex1|sameMat=True"}
+{"k":"mat.sdf.pad0","v":"True|gs=1"}
+{"k":"mat.sdf.pad11","v":"True|gs=12"}
+{"k":"mat.customWithRenderMode","v":"True|sh=Hidden/TextCore/Distance Field SSD|gs=6"}
+{"k":"complete","v":true}
