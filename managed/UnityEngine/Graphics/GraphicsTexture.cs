@@ -404,6 +404,12 @@ namespace UnityEngine.Rendering
                 Debug.LogError("No texture data provided to GraphicsTexture.UploadData");
                 return;
             }
+            if (m_Owner is not null)
+            {
+                Stubs.Ignored("GraphicsTexture.UploadData wrapped Texture",
+                    "uploading raw bytes through a Texture.graphicsTexture wrapper is not supported yet");
+                return;
+            }
             if (IsRenderTarget)
             {
                 Debug.LogError("GraphicsTexture: Cannot upload data to graphics texture initialized as a render target.");
