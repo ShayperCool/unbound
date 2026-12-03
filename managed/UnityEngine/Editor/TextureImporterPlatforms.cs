@@ -463,35 +463,72 @@ namespace UnityEditor
                 var nameTable = MetaSettings.Find(m_Settings, "spriteSheet.nameFileIdTable");
                 var usedIds = new HashSet<string>(StringComparer.Ordinal);
                 var nodes = new YNode[sprites.Length];
+                var newTableEntries = new List<(string Name, string Id)>();
                 for (int i = 0; i < sprites.Length; i++)
                 {
                     var s = sprites[i];
                     string spriteName = s.name ?? "";
                     YNode node;
+                    string internalId;
                     if (!string.IsNullOrEmpty(spriteName) && existingByName.TryGetValue(spriteName, out var queue) && queue.Count > 0)
                     {
                         node = MetaSettings.Clone(queue.Dequeue());
-                        var idStr = node.Get("internalID")?.AsString();
-                        if (!string.IsNullOrEmpty(idStr) && idStr != "0") usedIds.Add(idStr);
+                        internalId = node.Get("internalID")?.AsString();
+                        if (string.IsNullOrEmpty(internalId) || internalId == "0" || !usedIds.Add(internalId))
+                        {
+                            internalId = AllocateSpriteInternalId(spriteName, i, usedIds);
+                            MetaSettings.Set(node, "internalID", internalId);
+                        }
+                        if (string.IsNullOrEmpty(node.Get("spriteID")?.AsString()))
+                            MetaSettings.Set(node, "spriteID", GUID.Generate().ToString());
                     }
                     else
                     {
-                        string internalId = "0";
+                        internalId = null;
                         if (!string.IsNullOrEmpty(spriteName) && nameTable?.Kind == YKind.Map
                             && nameTable.Get(spriteName)?.AsString() is { Length: > 0 } mappedId
                             && mappedId != "0" && usedIds.Add(mappedId))
                             internalId = mappedId;
-                        node = NewSpriteEntry(internalId);
+                        internalId ??= AllocateSpriteInternalId(spriteName, i, usedIds);
+                        node = NewSpriteEntry(GUID.Generate().ToString(), internalId);
                     }
                     ApplySpriteMetaData(node, s);
                     nodes[i] = node;
+                    if (!string.IsNullOrEmpty(spriteName))
+                        newTableEntries.Add((spriteName, internalId));
                 }
                 MetaSettings.SetNode(m_Settings, "spriteSheet.sprites", new YNode { Kind = YKind.Seq, Items = nodes });
+                if (newTableEntries.Count > 0)
+                {
+                    if (nameTable == null || nameTable.Kind != YKind.Map)
+                    {
+                        nameTable = new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() };
+                        MetaSettings.SetNode(m_Settings, "spriteSheet.nameFileIdTable", nameTable);
+                    }
+                    foreach (var (entryName, entryId) in newTableEntries)
+                    {
+                        if (nameTable.Get(entryName) == null)
+                            MetaSettings.Set(nameTable, entryName, entryId);
+                    }
+                }
                 Changed();
             }
         }
 
-        static YNode NewSpriteEntry(string internalId) => new YNode
+        static string AllocateSpriteInternalId(string spriteName, int index, HashSet<string> usedIds)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                byte[] input = System.Text.Encoding.UTF8.GetBytes($"Sprite:{spriteName}:{index}:{attempt}");
+                byte[] digest = System.Security.Cryptography.SHA256.HashData(input);
+                long id = BitConverter.ToInt64(digest, 0);
+                if (id == 0) id = 1;
+                string text = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (usedIds.Add(text)) return text;
+            }
+        }
+
+        static YNode NewSpriteEntry(string spriteId, string internalId) => new YNode
         {
             Kind = YKind.Map,
             Keys = new[]
@@ -533,9 +570,9 @@ namespace UnityEditor
                 YNode.MakeScalar(""),
                 new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() },
                 new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() },
-                YNode.MakeScalar("0"),
+                YNode.MakeScalar("-1"),
                 new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() },
-                YNode.MakeScalar(""),
+                YNode.MakeScalar(spriteId),
                 YNode.MakeScalar(internalId),
                 new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() },
                 YNode.MakeScalar(""),

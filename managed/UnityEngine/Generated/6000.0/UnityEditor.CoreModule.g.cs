@@ -22340,7 +22340,6 @@ namespace UnityEditor.AssetImporters
         [global::Unbound.Stub] internal override void OnHeaderIconGUI(global::UnityEngine.Rect iconRect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.OnHeaderIconGUI"); }
         [global::Unbound.Stub] internal bool AssetHasIssues() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.AssetHasIssues"); return default; }
         internal override string targetTitle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.targetTitle"); return default; } }
-        internal sealed override int referenceTargetIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.referenceTargetIndex"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.referenceTargetIndex"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class AssetImporterEditorPostProcessAsset : global::UnityEditor.AssetPostprocessor
