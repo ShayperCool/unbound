@@ -18478,4 +18478,15 @@
 {"key":"UnityEditor.TerrainWizard/Property/UnityEditor.ScriptableWizard/otherButtonName","status":"value","value":"string:"}
 {"key":"UnityEditor.TerrainWizard/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:52"}
 {"key":"UnityEditor.TerrainWizard/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEngine.Rendering.GraphicsTexture/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/arrayLength","status":"value","value":"0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/depth","status":"value","value":"1"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/dimension","status":"value","value":"enum:0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/flags","status":"value","value":"enum:0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/format","status":"value","value":"enum:0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/height","status":"value","value":"0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/mipCount","status":"value","value":"0"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/numSamples","status":"value","value":"1"}
+{"key":"UnityEngine.Rendering.GraphicsTextureDescriptor/Field/UnityEngine.Rendering.GraphicsTextureDescriptor/width","status":"value","value":"0"}
 {"key":"complete","status":"value","value":"1"}

@@ -1149,3 +1149,12 @@ existing `rootVisualContainer` debt pattern, shifting the two later
 `SpriteUtilityWindow`), and the 121 new `ScriptableObject` property rows shift
 the two queued `TextCore.Text` `instanceID` entries by `-242`
 (`-24688 -> -24930`, `-24714 -> -24956`).
+The `GraphicsTexture` slice (`slot/row4r-graphics-texture`) adds two inventory
+entries (`UnityEngine.Rendering.GraphicsTexture` `no-public-parameterless-constructor`
+excluded and `UnityEngine.Rendering.GraphicsTextureDescriptor` `struct` candidate)
+and 11 byte-identical rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor
+captures (`r11-gt-ds-a` and `r11-gt-ds-b`). All 11 new rows match Unbound directly
+with zero new queued differences, and implementing `Texture.graphicsTexture` retires
+the queued `UnityEngine.WebCamTexture/Property/UnityEngine.Texture/graphicsTexture`
+debt entry; neither added type allocates a `UnityEngine.Object`, so all existing
+reference rows and queued `instanceID` values remain unchanged.

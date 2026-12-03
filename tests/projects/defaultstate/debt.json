@@ -1779,19 +1779,6 @@
       }
     },
     {
-      "key": "UnityEngine.WebCamTexture/Property/UnityEngine.Texture/graphicsTexture",
-      "module": "UnityEngine.AudioModule",
-      "reason": "Q411 WebCamTexture device and backing-texture context remains unresolved. Empty constructor arguments alone do not explain device enumeration, the no-device name, readability or graphics-resource state. The current 16x16 placeholder has no capture backing; retain this exact NVIDIA-only observation for device/resource lifecycle controls instead of fitting its enum or name.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.Rendering.GraphicsTexture{descriptor=<System.InvalidOperationException>;state=enum:0}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
       "key": "UnityEngine.WebCamTexture/Property/UnityEngine.Texture/isReadable",
       "module": "UnityEngine.AudioModule",
       "reason": "Q411 WebCamTexture device and backing-texture context remains unresolved. Empty constructor arguments alone do not explain device enumeration, the no-device name, readability or graphics-resource state. The current 16x16 placeholder has no capture backing; retain this exact NVIDIA-only observation for device/resource lifecycle controls instead of fitting its enum or name.",
