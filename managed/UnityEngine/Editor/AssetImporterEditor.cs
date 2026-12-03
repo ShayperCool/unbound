@@ -242,6 +242,35 @@ namespace UnityEditor.AssetImporters
         [Unbound.EditorFaithful("Unity's base implementation (tests/projects/importereditor settings.members)")]
         protected virtual bool useAssetDrawPreview => true;
 
+        /// <summary>The active target index for multi-object preview drawing, forwarded to the
+        /// base editor and synced to <see cref="m_AssetEditor"/> (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbtexturerest importerEditor/referenceTargetIndex).</summary>
+        internal sealed override int referenceTargetIndex
+        {
+            [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+            get
+            {
+                if (!Compat.AssetDbTextureRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.referenceTargetIndex");
+                    return 0;
+                }
+                return base.referenceTargetIndex;
+            }
+            [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
+            set
+            {
+                if (!Compat.AssetDbTextureRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.referenceTargetIndex");
+                    return;
+                }
+                base.referenceTargetIndex = value;
+                if (m_AssetEditor != null)
+                    m_AssetEditor.referenceTargetIndex = value;
+            }
+        }
+
         /// <summary>The asset editor as previewable when <see cref="useAssetDrawPreview"/> is true
         /// and an asset editor is attached, else the base <see cref="Editor.preview"/> (matches
         /// Unity 6000.0.71f1, tests/projects/assetdbtexturerest importerEditor/drawPreview).</summary>
@@ -272,9 +301,8 @@ namespace UnityEditor.AssetImporters
                 Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditor.DrawPreview");
                 return;
             }
-            var targetsToDraw = assetTargets ?? throw MonoExceptions.NullReference();
             IPreviewable previewable = useAssetDrawPreview ? preview : (IPreviewable)(object)this;
-            ObjectPreview.DrawPreview(previewable, previewArea, targetsToDraw);
+            ObjectPreview.DrawPreview(previewable, previewArea, assetTargets);
         }
 
         [Unbound.EditorFaithful("Unity's base implementation (tests/projects/importereditor settings.members)")]

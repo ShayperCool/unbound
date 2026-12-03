@@ -245,6 +245,7 @@ namespace Unbound.Runtime
             if (importer is UnityEditor.U2D.SpriteAtlasImporter)
             {
                 UnityEditor.U2D.SpriteAtlasImporter.ReimportAsset(path, guid);
+                AssetDatabase.InvalidateDependencyHash(guid, path);
                 AssetPostprocessing.ForgetPreprocessed(path);
                 return;
             }
@@ -258,6 +259,7 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
             }
             AssetDatabaseRuntime.Invalidate(guid);
+            AssetDatabase.InvalidateDependencyHash(guid, path);
             AssetPostprocessing.ForgetPreprocessed(path);
             importer.Reimported();
         }
@@ -317,51 +319,175 @@ namespace Unbound.Runtime
             list.Flow = items.Count == 0;
         }
 
-        /// <summary>Syncs <c>TextureImporter.spriteSheet.sprites</c> from <paramref name="settings"/>
-        /// into <paramref name="section"/> when the slice list differs, keeping unchanged files
-        /// untouched (matches Unity 6000.0.71f1, tests/projects/assetdbtexturerest).</summary>
+        /// <summary>Syncs <c>TextureImporter.spriteSheet.sprites</c> and
+        /// <c>spriteSheet.nameFileIdTable</c> from <paramref name="settings"/> into
+        /// <paramref name="section"/> only when they differ, keeping untouched sprite entries and
+        /// unchanged files verbatim (matches Unity 6000.0.71f1, tests/projects/assetdbtexturerest).</summary>
         static void MatchSpriteSheetSprites(YText section, YNode settings)
         {
             if (settings?.Get("spriteSheet") is not { Kind: YKind.Map } setSheet
-                || setSheet.Get("sprites") is not { Kind: YKind.Seq } wantedSprites
                 || section.Get("spriteSheet") is not { Kind: YKind.Map } secSheet)
                 return;
-            var existingSprites = secSheet.Get("sprites");
-            if (existingSprites != null && SameNode(existingSprites, wantedSprites)) return;
-            if (existingSprites == null && wantedSprites.Items.Length == 0) return;
-            var seq = YText.Seq(flow: wantedSprites.Items.Length == 0);
-            foreach (var item in wantedSprites.Items)
-                seq.Items.Add(SpriteEntryToYText(item));
-            secSheet.Set("sprites", seq);
+
+            if (setSheet.Get("sprites") is { Kind: YKind.Seq } wantedSprites)
+            {
+                var existingSprites = secSheet.Get("sprites");
+                bool unchanged = (existingSprites != null && SameNode(existingSprites, wantedSprites))
+                    || (existingSprites == null && wantedSprites.Items.Length == 0);
+                if (!unchanged)
+                {
+                    var existingByName = new Dictionary<string, Queue<YText>>(StringComparer.Ordinal);
+                    if (existingSprites is { Kind: YKind.Seq })
+                    {
+                        foreach (var item in existingSprites.Items)
+                        {
+                            var name = item?.Kind == YKind.Map ? item.Get("name")?.Text : null;
+                            if (string.IsNullOrEmpty(name)) continue;
+                            if (!existingByName.TryGetValue(name, out var q))
+                                existingByName[name] = q = new Queue<YText>();
+                            q.Enqueue(item);
+                        }
+                    }
+
+                    var seq = YText.Seq(flow: wantedSprites.Items.Length == 0);
+                    foreach (var wantedItem in wantedSprites.Items)
+                    {
+                        var wantedName = wantedItem?.Kind == YKind.Map ? wantedItem.Get("name")?.AsString() : null;
+                        if (!string.IsNullOrEmpty(wantedName)
+                            && existingByName.TryGetValue(wantedName, out var q)
+                            && q.Count > 0)
+                        {
+                            var prev = q.Dequeue();
+                            if (SameNode(prev, wantedItem))
+                            {
+                                seq.Items.Add(prev.Clone());
+                                continue;
+                            }
+                            seq.Items.Add(MergeSpriteEntry(prev, wantedItem));
+                            continue;
+                        }
+                        seq.Items.Add(SpriteSubNodeToYText(null, wantedItem));
+                    }
+                    secSheet.Set("sprites", seq);
+                }
+            }
+
+            if (setSheet.Get("nameFileIdTable") is { Kind: YKind.Map } wantedTable)
+            {
+                var existingTable = secSheet.Get("nameFileIdTable");
+                bool tableUnchanged = (existingTable != null && SameNode(existingTable, wantedTable))
+                    || (existingTable == null && wantedTable.Keys.Length == 0);
+                if (!tableUnchanged)
+                {
+                    if (wantedTable.Keys.Length == 0)
+                    {
+                        secSheet.Set("nameFileIdTable", YText.Map(flow: true));
+                    }
+                    else
+                    {
+                        var map = YText.Map(flow: false);
+                        for (int i = 0; i < wantedTable.Keys.Length; i++)
+                            map.Add(QuoteYamlMapKey(wantedTable.Keys[i]), SpriteSubNodeToYText(wantedTable.Keys[i], wantedTable.Values[i]));
+                        secSheet.Set("nameFileIdTable", map);
+                    }
+                }
+            }
         }
 
-        static YText SpriteEntryToYText(YNode entry)
+        /// <summary>Merges changed fields from <paramref name="wanted"/> onto a clone of
+        /// <paramref name="existing"/> so untouched sub-fields (e.g. flow <c>outline</c>,
+        /// <c>vertices</c>, <c>bones</c>, quoted <c>'weight[0]'</c> entries) keep their original YAML
+        /// formatting.</summary>
+        static YText MergeSpriteEntry(YText existing, YNode wanted)
         {
-            if (entry?.Kind != YKind.Map) return FromNode(entry);
-            var map = YText.Map();
-            for (int i = 0; i < entry.Keys.Length; i++)
+            if (existing?.Kind != YKind.Map || wanted?.Kind != YKind.Map)
+                return SpriteSubNodeToYText(null, wanted);
+            var copy = existing.Clone();
+            var wantedKeys = new HashSet<string>(wanted.Keys, StringComparer.Ordinal);
+            for (int i = copy.Keys.Count - 1; i >= 0; i--)
             {
-                string key = entry.Keys[i];
-                var val = entry.Values[i];
-                if ((key == "pivot" || key == "border") && val?.Kind == YKind.Map)
+                if (!wantedKeys.Contains(YText.UnquoteKey(copy.Keys[i])))
                 {
-                    var flowMap = YText.Map(flow: true);
-                    flowMap.Raw = null;
-                    for (int j = 0; j < val.Keys.Length; j++)
-                        flowMap.Add(val.Keys[j], FromNode(val.Values[j]));
-                    map.Add(key, flowMap);
+                    copy.Keys.RemoveAt(i);
+                    copy.Values.RemoveAt(i);
+                }
+            }
+            for (int i = 0; i < wanted.Keys.Length; i++)
+            {
+                string key = wanted.Keys[i];
+                var wantedVal = wanted.Values[i];
+                var rawKey = copy.FindRawKey(key, out var existingChild);
+                if (existingChild != null)
+                {
+                    if (!SameNode(existingChild, wantedVal))
+                        copy.Set(rawKey, SpriteSubNodeToYText(key, wantedVal));
                 }
                 else
                 {
-                    map.Add(key, FromNode(val));
+                    copy.Add(QuoteYamlMapKey(key), SpriteSubNodeToYText(key, wantedVal));
                 }
             }
-            return map;
+            return copy;
+        }
+
+        static bool IsFlowSpriteMap(string key, YNode node)
+        {
+            if (node == null || node.Kind != YKind.Map || node.Keys.Length == 0) return false;
+            if (key is "pivot" or "border" or "position" or "rotation" or "color") return true;
+            for (int i = 0; i < node.Values.Length; i++)
+                if (node.Values[i]?.Kind is not (YKind.Scalar or YKind.Null)) return false;
+            if (node.Keys.Length == 1 && node.Keys[0] == "rgba") return true;
+            if (node.Keys.Length == 2 && node.Keys[0] == "x" && node.Keys[1] == "y") return true;
+            if (node.Keys.Length == 3 && node.Keys[0] == "x" && node.Keys[1] == "y" && node.Keys[2] == "z") return true;
+            if (node.Keys.Length == 4 && node.Keys[0] == "x" && node.Keys[1] == "y" && node.Keys[2] == "z" && node.Keys[3] == "w") return true;
+            return false;
+        }
+
+        static string QuoteYamlMapKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return "''";
+            bool needsQuotes = char.IsWhiteSpace(key[0]) || char.IsWhiteSpace(key[key.Length - 1]);
+            for (int i = 0; !needsQuotes && i < key.Length; i++)
+            {
+                char c = key[i];
+                if (c is '[' or ']' or '{' or '}' or ':' or '#' or ',' or '\'' or '"' or '\r' or '\n')
+                    needsQuotes = true;
+            }
+            return needsQuotes ? "'" + key.Replace("'", "''") + "'" : key;
+        }
+
+        static YText SpriteSubNodeToYText(string key, YNode node)
+        {
+            switch (node?.Kind ?? YKind.Null)
+            {
+                case YKind.Null:
+                    return YText.Scalar("");
+                case YKind.Scalar:
+                    return YText.Scalar(Plain(node.Scalar ?? ""));
+                case YKind.Seq:
+                    var seq = YText.Seq(flow: node.Items.Length == 0);
+                    foreach (var item in node.Items) seq.Items.Add(SpriteSubNodeToYText(null, item));
+                    return seq;
+                case YKind.Map:
+                    bool flow = node.Keys.Length == 0 || IsFlowSpriteMap(key, node);
+                    var map = YText.Map(flow: flow);
+                    if (flow) map.Raw = null;
+                    for (int i = 0; i < node.Keys.Length; i++)
+                        map.Add(QuoteYamlMapKey(node.Keys[i]), SpriteSubNodeToYText(node.Keys[i], node.Values[i]));
+                    return map;
+                default:
+                    return YText.Scalar("");
+            }
         }
 
         static bool SameNode(YText existing, YNode wanted)
         {
-            if (existing == null || wanted == null || existing.Kind != wanted.Kind) return false;
+            if (existing == null || wanted == null) return existing == null && wanted == null;
+            if (wanted.Kind == YKind.Null && existing.Kind == YKind.Scalar && string.IsNullOrEmpty(existing.Text))
+                return true;
+            if (existing.Kind == YKind.Null && wanted.Kind == YKind.Scalar && string.IsNullOrEmpty(wanted.Scalar))
+                return true;
+            if (existing.Kind != wanted.Kind) return false;
             switch (wanted.Kind)
             {
                 case YKind.Scalar:
@@ -374,7 +500,7 @@ namespace Unbound.Runtime
                 case YKind.Map:
                     if (existing.Keys.Count != wanted.Keys.Length) return false;
                     for (int i = 0; i < wanted.Keys.Length; i++)
-                        if (existing.Keys[i] != wanted.Keys[i] || !SameNode(existing.Values[i], wanted.Values[i]))
+                        if (YText.UnquoteKey(existing.Keys[i]) != wanted.Keys[i] || !SameNode(existing.Values[i], wanted.Values[i]))
                             return false;
                     return true;
                 default:

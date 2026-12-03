@@ -35,6 +35,11 @@ namespace UnityEditor
         static Dictionary<string, Entry> s_ByGuid;
         static Dictionary<string, Entry> s_ByPath;
         static HashSet<string> s_UnicodeIconPaths;
+        static readonly Dictionary<string, (Hash128 Hash, bool IsShader)> s_DependencyHashes =
+            new Dictionary<string, (Hash128, bool)>(StringComparer.OrdinalIgnoreCase);
+        static readonly System.Text.RegularExpressions.Regex s_ShaderIncludeDirective =
+            new System.Text.RegularExpressions.Regex(@"^\s*#\s*include(?:_with_pragmas)?\s+""([^""]+)""",
+                System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         static List<Entry> Entries
@@ -52,6 +57,7 @@ namespace UnityEditor
         {
             var previous = s_ByPath;
             s_UnicodeIconPaths = null;
+            s_DependencyHashes.Clear();
             s_Entries = JsonSerializer.Deserialize<List<Entry>>(json, s_Json) ?? new List<Entry>();
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
@@ -70,6 +76,7 @@ namespace UnityEditor
         {
             s_Entries = null;
             s_UnicodeIconPaths = null;
+            s_DependencyHashes.Clear();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 
@@ -90,6 +97,7 @@ namespace UnityEditor
             {
                 (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
                 s_UnicodeIconPaths = null;
+                s_DependencyHashes.Clear();
             }
         }
 
@@ -774,9 +782,10 @@ namespace UnityEditor
             return result;
         }
 
-        /// <summary>A content hash identifying the current state of the asset at
-        /// <paramref name="path"/> and its <c>.meta</c>; returns an invalid all-zero hash for
-        /// null, empty, or missing assets (matches Unity 6000.0.71f1,
+        /// <summary>A content hash identifying the imported state of the asset at
+        /// <paramref name="path"/>, its <c>.meta</c>, active target platform (for
+        /// platform-dependent importers), and transitive shader <c>#include</c> files; returns an
+        /// invalid all-zero hash for null, empty, or missing assets (matches Unity 6000.0.71f1,
         /// tests/projects/assetdbtexturerest assetdb/depHash/*).</summary>
         [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
         public static Hash128 GetAssetDependencyHash(string path)
@@ -788,14 +797,15 @@ namespace UnityEditor
             }
             if (string.IsNullOrEmpty(path)) return default;
             if (SettingsAssets.AtPath(path) is SettingsFile settings)
-                return ComputeAssetDependencyHash(settings.Guid, settings.AssetPath);
+                return CachedAssetDependencyHash(settings.Guid, settings.AssetPath, importer: null);
             var entry = ListedEntry(path);
-            return entry == null ? default : ComputeAssetDependencyHash(entry.Guid, entry.Path);
+            return entry == null ? default : CachedAssetDependencyHash(entry.Guid, entry.Path, entry.Importer);
         }
 
-        /// <summary>A content hash identifying the current state of the asset with
-        /// <paramref name="guid"/> and its <c>.meta</c>; returns an invalid all-zero hash for
-        /// empty or unknown GUIDs (matches Unity 6000.0.71f1,
+        /// <summary>A content hash identifying the imported state of the asset with
+        /// <paramref name="guid"/>, its <c>.meta</c>, active target platform (for
+        /// platform-dependent importers), and transitive shader <c>#include</c> files; returns an
+        /// invalid all-zero hash for empty or unknown GUIDs (matches Unity 6000.0.71f1,
         /// tests/projects/assetdbtexturerest assetdb/depHash/*).</summary>
         [Unbound.ImplementedIn(Compat.AssetDbTextureRestFamily)]
         public static Hash128 GetAssetDependencyHash(GUID guid)
@@ -808,14 +818,69 @@ namespace UnityEditor
             if (guid.Empty()) return default;
             string guidStr = guid.ToString();
             if (SettingsAssets.ByGuid(guidStr) is SettingsFile settings)
-                return ComputeAssetDependencyHash(settings.Guid, settings.AssetPath);
+                return CachedAssetDependencyHash(settings.Guid, settings.AssetPath, importer: null);
             _ = Entries;
             return s_ByGuid.TryGetValue(guidStr, out var entry)
-                ? ComputeAssetDependencyHash(entry.Guid, entry.Path)
+                ? CachedAssetDependencyHash(entry.Guid, entry.Path, entry.Importer)
                 : default;
         }
 
-        static Hash128 ComputeAssetDependencyHash(string guid, string canonicalPath)
+        internal static void InvalidateDependencyHash(string guid, string path = null)
+        {
+            if (!string.IsNullOrEmpty(guid))
+            {
+                s_DependencyHashes.Remove(guid);
+                string prefix = guid + "|";
+                var matching = new List<string>();
+                foreach (var key in s_DependencyHashes.Keys)
+                    if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) matching.Add(key);
+                foreach (var key in matching) s_DependencyHashes.Remove(key);
+            }
+            if (!string.IsNullOrEmpty(path) && IsShaderIncludeExtension(path))
+            {
+                var toRemove = new List<string>();
+                foreach (var kv in s_DependencyHashes)
+                    if (kv.Value.IsShader) toRemove.Add(kv.Key);
+                foreach (var key in toRemove) s_DependencyHashes.Remove(key);
+            }
+        }
+
+        static bool IsPlatformDependentImporter(string importer) => importer is
+            "TextureImporter" or "AudioImporter" or "ModelImporter" or "ShaderImporter"
+            or "ComputeShaderImporter" or "RayTracingShaderImporter" or "SpriteAtlasImporter"
+            or "PluginImporter" or "VideoClipImporter" or "SpeedTreeImporter";
+
+        static bool IsShaderIncludeExtension(string path)
+        {
+            string ext = System.IO.Path.GetExtension(path);
+            return ext.Equals(".cginc", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".hlsl", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".glslinc", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".shader", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".compute", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".raytrace", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsShaderImporter(string importer, string path) =>
+            importer is "ShaderImporter" or "ComputeShaderImporter" or "RayTracingShaderImporter"
+            || IsShaderIncludeExtension(path ?? "");
+
+        static Hash128 CachedAssetDependencyHash(string guid, string canonicalPath, string importer)
+        {
+            bool platformDep = IsPlatformDependentImporter(importer);
+            string cacheKey = platformDep
+                ? (guid ?? "") + "|" + ((int)EditorUserBuildSettings.activeBuildTarget).ToString(CultureInfo.InvariantCulture)
+                : (guid ?? "");
+            if (s_DependencyHashes.TryGetValue(cacheKey, out var cached))
+                return cached.Hash;
+            bool isShader = IsShaderImporter(importer, canonicalPath);
+            var hash = ComputeAssetDependencyHash(guid, canonicalPath, importer, isShader);
+            if (hash.isValid)
+                s_DependencyHashes[cacheKey] = (hash, isShader);
+            return hash;
+        }
+
+        static Hash128 ComputeAssetDependencyHash(string guid, string canonicalPath, string importer, bool isShader)
         {
             using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
             void AppendString(string s)
@@ -850,14 +915,21 @@ namespace UnityEditor
                     hasher.AppendData(new byte[] { 0 });
                 }
             }
-            AppendString("Unbound.AssetDependencyHash.v1");
+            AppendString("Unbound.AssetDependencyHash.v2");
             AppendString((guid ?? "").ToLowerInvariant());
             AppendString(canonicalPath ?? "");
+            if (IsPlatformDependentImporter(importer))
+                AppendString(((int)EditorUserBuildSettings.activeBuildTarget).ToString(CultureInfo.InvariantCulture));
             string file = string.IsNullOrEmpty(ProjectInfo.ProjectPath) ? null : FileOf(canonicalPath);
             try
             {
                 AppendFile(file);
                 AppendFile(file != null ? file + ".meta" : null);
+                if (isShader && !string.IsNullOrEmpty(file) && System.IO.File.Exists(file))
+                {
+                    var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { System.IO.Path.GetFullPath(file) };
+                    AppendShaderIncludes(file, visited, AppendString, AppendFile);
+                }
             }
             catch (System.IO.IOException)
             {
@@ -874,12 +946,52 @@ namespace UnityEditor
             return new Hash128(lo, hi);
         }
 
+        static void AppendShaderIncludes(string diskFile, HashSet<string> visited, Action<string> appendString, Action<string> appendFile)
+        {
+            string source = System.IO.File.ReadAllText(diskFile);
+            string dir = System.IO.Path.GetDirectoryName(diskFile) ?? "";
+            foreach (System.Text.RegularExpressions.Match match in s_ShaderIncludeDirective.Matches(source))
+            {
+                string includePath = match.Groups[1].Value.Replace('\\', '/');
+                string resolved = ResolveShaderInclude(dir, includePath);
+                if (resolved == null) continue;
+                string full = System.IO.Path.GetFullPath(resolved);
+                if (!visited.Add(full)) continue;
+                appendString("include:" + includePath);
+                appendFile(full);
+                AppendShaderIncludes(full, visited, appendString, appendFile);
+            }
+        }
+
+        static string ResolveShaderInclude(string currentDir, string includePath)
+        {
+            if (string.IsNullOrEmpty(includePath)) return null;
+            if (!string.IsNullOrEmpty(currentDir))
+            {
+                string rel = System.IO.Path.Combine(currentDir, includePath);
+                if (System.IO.File.Exists(rel)) return rel;
+            }
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                if (includePath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                    || includePath.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                {
+                    string assetFile = FileOf(includePath);
+                    if (System.IO.File.Exists(assetFile)) return assetFile;
+                }
+                string fromAssets = System.IO.Path.Combine(ProjectInfo.ProjectPath, "Assets", includePath);
+                if (System.IO.File.Exists(fromAssets)) return fromAssets;
+            }
+            return null;
+        }
+
         /// <summary>Writes edited settings assets (in Edit mode, as the Editor) and the files of
         /// dirty assets, in both modes (<see cref="AssetFiles"/>).</summary>
         public static void SaveAssets()
         {
             using var write = SessionImports.Write();
             AssetFiles.SaveDirty(willSave: true, settings: true, writePrefabs: true);
+            s_DependencyHashes.Clear();
         }
 
         /// <summary>Writes the asset of <paramref name="obj"/> when it is dirty. A prefab asset is
@@ -899,7 +1011,9 @@ namespace UnityEditor
         public static void SaveAssetIfDirty(GUID guid)
         {
             using var write = SessionImports.Write();
-            if (SettingsAssets.ByGuid(guid.ToString()) == null) AssetFiles.SaveFileIfDirty(guid.ToString());
+            string guidStr = guid.ToString();
+            if (SettingsAssets.ByGuid(guidStr) == null) AssetFiles.SaveFileIfDirty(guidStr);
+            InvalidateDependencyHash(guidStr);
         }
 
 
@@ -930,6 +1044,7 @@ namespace UnityEditor
             var existing = normalized;
             var guid = string.IsNullOrEmpty(existing) ? null : AssetPathToGUID(existing);
             if (string.IsNullOrEmpty(guid)) return;
+            InvalidateDependencyHash(guid, existing);
             if (Editing) s_PendingTransformFlush = true;
             else Transform.FlushAllPendingDirty();
             bool force = (options & ImportAssetOptions.ForceUpdate) != 0;
