@@ -6,6 +6,7 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
+    "managed/UnityEngine/Editor/EditorUserBuildSettingsRest.cs",
     "managed/UnityEngine/Editor/ImporterSettings.cs",
     "managed/UnityEngine/Editor/SessionImports.cs",
     "managed/UnityEngine/Runtime/Compat.cs",

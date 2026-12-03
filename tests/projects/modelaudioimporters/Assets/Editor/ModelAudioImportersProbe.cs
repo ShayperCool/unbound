@@ -348,6 +348,30 @@ public static class ModelAudioImportersProbe
         parts.Add("motNull=" + TrySet(() => m.motionNodeName = null, () => m.motionNodeName ?? "<null>"));
 
         Add("model/clamping", string.Join(";", parts));
+
+        var clampLogs = new List<string>();
+        Application.LogCallback onClampLog = (cond, trace, type) => clampLogs.Add($"{type}:{cond}");
+        Application.logMessageReceived += onClampLog;
+        try
+        {
+            var origSkin = m.skinWeights;
+            m.skinWeights = ModelImporterSkinWeights.Standard;
+            clampLogs.Clear();
+            m.maxBonesPerVertex = 8;
+            m.minBoneWeight = 0.05f;
+            var stdLogs = string.Join("|", clampLogs);
+            m.skinWeights = ModelImporterSkinWeights.Custom;
+            clampLogs.Clear();
+            m.maxBonesPerVertex = 4;
+            m.minBoneWeight = 0.001f;
+            var custLogs = string.Join("|", clampLogs);
+            m.skinWeights = origSkin;
+            Add("model/clampingLogs", $"std=[{stdLogs}];custom=[{custLogs}]");
+        }
+        finally
+        {
+            Application.logMessageReceived -= onClampLog;
+        }
     }
 
     static string FilterMetaLines(string metaPath, params string[] prefixes)
@@ -517,6 +541,11 @@ public static class ModelAudioImportersProbe
         results.Add("outside=" + TryStr(() => m.ExtractTextures("/tmp/modelaudioimporters_outside").ToString())
             + ",created=" + Directory.Exists("/tmp/modelaudioimporters_outside"));
         Add("model/extractTextures", string.Join(";", results));
+
+        string paramEmpty = "noex", paramNull = "noex";
+        try { m.ExtractTextures(""); } catch (ArgumentException ex) { paramEmpty = ex.ParamName == null ? "<null>" : $"'{ex.ParamName}'"; }
+        try { m.ExtractTextures(null); } catch (ArgumentException ex) { paramNull = ex.ParamName == null ? "<null>" : $"'{ex.ParamName}'"; }
+        Add("model/extractTexturesParam", $"empty={paramEmpty};null={paramNull}");
     }
 
     static string SampleStr(AudioImporterSampleSettings s) =>
@@ -711,6 +740,44 @@ public static class ModelAudioImportersProbe
         foreach (var g in groups)
             adjList.Add($"{g}={SampleStr(a2.GetOverrideSampleSettings(g))}");
         Add("audio/overrides/defaultAdjustments", string.Join(";", adjList));
+
+        // Vary defaultSampleSettings and inspect GetOverrideSampleSettings when no override exists
+        var origDef = a2.defaultSampleSettings;
+        var defCases = new (string name, AudioClipLoadType lt, AudioSampleRateSetting srs, AudioCompressionFormat cf)[]
+        {
+            ("stream_opt_pcm", AudioClipLoadType.Streaming, AudioSampleRateSetting.OptimizeSampleRate, AudioCompressionFormat.PCM),
+            ("comp_pres_adpcm", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.ADPCM),
+            ("stream_pres_vorbis", AudioClipLoadType.Streaming, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.Vorbis),
+            ("decomp_ovr_mp3", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.OverrideSampleRate, AudioCompressionFormat.MP3),
+            ("comp_opt_aac", AudioClipLoadType.CompressedInMemory, AudioSampleRateSetting.OptimizeSampleRate, AudioCompressionFormat.AAC),
+            ("decomp_pres_xma", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.XMA),
+            ("decomp_pres_atrac9", AudioClipLoadType.DecompressOnLoad, AudioSampleRateSetting.PreserveSampleRate, AudioCompressionFormat.ATRAC9),
+        };
+        var transGroups = new[]
+        {
+            BuildTargetGroup.WebGL,
+            BuildTargetGroup.Standalone,
+            BuildTargetGroup.Android,
+            BuildTargetGroup.iOS,
+            BuildTargetGroup.PS4,
+            BuildTargetGroup.XboxOne,
+            BuildTargetGroup.Switch,
+        };
+        var transRows = new List<string>();
+        foreach (var c in defCases)
+        {
+            var d = origDef;
+            d.loadType = c.lt;
+            d.sampleRateSetting = c.srs;
+            d.compressionFormat = c.cf;
+            a2.defaultSampleSettings = d;
+            var perGrp = new List<string>();
+            foreach (var g in transGroups)
+                perGrp.Add($"{g}:{SampleStr(a2.GetOverrideSampleSettings(g))}");
+            transRows.Add($"{c.name}=[{string.Join("|", perGrp)}]");
+        }
+        a2.defaultSampleSettings = origDef;
+        Add("audio/overrides/translatedDefaults", string.Join(";", transRows));
 
         var formats = new[]
         {
