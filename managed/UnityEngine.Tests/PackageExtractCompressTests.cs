@@ -94,7 +94,11 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
-            foreach (var guid in m_LoadedGuids) AssetDatabaseRuntime.Invalidate(guid);
+            foreach (var guid in m_LoadedGuids)
+            {
+                AssetDatabaseRuntime.Invalidate(guid);
+                AssetDatabaseRuntime.ForgetPersistentIds(guid);
+            }
             foreach (var o in m_Objects)
                 if (o != null) Object.DestroyImmediate(o, true);
             m_Listing.Dispose();
@@ -379,6 +383,7 @@ namespace UnityEngine.Tests
                 m_Objects.AddRange(new Object[] { existingLoadedBefore, existingSubBefore });
                 var existingFile = AssetDatabaseRuntime.Adopt(existingDstGuid, existingDstPath, existingLoadedBefore, 2100000L);
                 AssetDatabaseRuntime.AddObject(existingFile, existingSubBefore, 4300000L);
+                int oldSubId = existingSubBefore.GetInstanceID();
                 EditorUtility.SetDirty(existingLoadedBefore);
                 EditorUtility.SetDirty(existingSubBefore);
                 m_LoadedGuids.Add(existingDstGuid);
@@ -387,12 +392,28 @@ namespace UnityEngine.Tests
                 Assert.Equal(existingDstGuid, AssetDatabase.AssetPathToGUID(existingDstPath, AssetPathToGUIDOptions.OnlyExistingAssets));
                 Assert.Equal("", AssetDatabase.GetAssetPath(existingSubBefore));
                 Assert.False(AssetDatabase.Contains(existingSubBefore));
+                Assert.False(EditorUtility.IsDirty(existingLoadedBefore));
+                Assert.False(EditorUtility.IsDirty(existingSubBefore));
                 var existingLoadedAfter = AssetDatabase.LoadAssetAtPath<Material>(existingDstPath);
                 Assert.NotNull(existingLoadedAfter);
+                m_Objects.Add(existingLoadedAfter);
                 Assert.NotSame(existingLoadedBefore, existingLoadedAfter);
                 Assert.False(EditorUtility.IsDirty(existingLoadedAfter));
                 AssetDatabase.SaveAssets();
                 Assert.Empty(logs);
+                // Verify ForgetPersistentIds removed stale persistent ID table entries for replaced sub-assets
+                var prevExistsOverride = AssetDatabaseRuntime.AssetExistsOverride;
+                AssetDatabaseRuntime.AssetExistsOverride = g => string.Equals(g, existingDstGuid, StringComparison.OrdinalIgnoreCase);
+                try
+                {
+                    AssetDatabaseRuntime.Invalidate(existingDstGuid);
+                    Assert.False(AssetDatabaseRuntime.HasPersistentId(oldSubId));
+                    Assert.False(AssetDatabase.Contains(oldSubId));
+                }
+                finally
+                {
+                    AssetDatabaseRuntime.AssetExistsOverride = prevExistsOverride;
+                }
                 string overwrittenMat = File.ReadAllText(Path.Combine(m_TempRoot, existingDstPath));
                 Assert.DoesNotContain("# old marker", overwrittenMat);
                 Assert.Contains("Material:", overwrittenMat);
