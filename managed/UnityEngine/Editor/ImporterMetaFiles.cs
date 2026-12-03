@@ -93,6 +93,7 @@ namespace Unbound.Runtime
             {
                 bool wasDirty = EditorUtility.IsDirty(importer) || importer.m_SettingsChanged;
                 SetCommonScalars(section, common);
+                MatchExternalObjects(section, importer.m_Settings);
                 // An importer written for any change writes its own settings whole.
                 if (wasDirty || forceCustomWrite || UnityYamlText.WriteTopLevel(root) != text.Replace("\r\n", "\n"))
                     importer.WriteCustomMeta(section);
@@ -551,18 +552,20 @@ namespace Unbound.Runtime
         static void MatchExternalObjects(YText section, YNode settings)
         {
             var wanted = settings?.Get("externalObjects");
+            if (wanted == null) return;
             var existing = section.Get("externalObjects");
-            if (wanted == null || existing == null) return;
-            if (SameNode(existing, wanted)) return;
+            if (existing != null && SameNode(existing, wanted)) return;
             if (wanted.Kind == YKind.Map && wanted.Keys.Length == 0)
             {
-                section.Set("externalObjects", YText.Map(flow: true));
+                if (existing != null)
+                    section.Set("externalObjects", YText.Map(flow: true));
                 return;
             }
             if (wanted.Kind != YKind.Seq) return;
             if (wanted.Items.Length == 0)
             {
-                section.Set("externalObjects", YText.Map(flow: true));
+                if (existing != null)
+                    section.Set("externalObjects", YText.Map(flow: true));
                 return;
             }
             var seq = YText.Seq();

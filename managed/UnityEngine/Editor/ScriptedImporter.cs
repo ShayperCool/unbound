@@ -151,6 +151,7 @@ namespace UnityEditor
         /// importer does not load every asset its remaps name.</summary>
         readonly Dictionary<SourceAssetIdentifier, Object> m_ExternalObjects = new Dictionary<SourceAssetIdentifier, Object>();
         readonly Dictionary<SourceAssetIdentifier, (string Guid, long FileId)> m_UnloadedRemaps = new Dictionary<SourceAssetIdentifier, (string, long)>();
+        readonly List<YNode> m_PreservedExternalObjects = new List<YNode>();
 
         public Dictionary<SourceAssetIdentifier, Object> GetExternalObjectMap()
         {
@@ -185,17 +186,22 @@ namespace UnityEditor
         void SyncExternalObjectsToSettings()
         {
             if (m_Settings == null) return;
-            var entries = new List<(SourceAssetIdentifier Id, YNode Second)>();
+            var entries = new List<(string TypeStr, string AssemblyStr, string Name, YNode Second)>();
             foreach (var pair in m_UnloadedRemaps)
-                entries.Add((pair.Key, ExternalRefNode(pair.Value.Guid, pair.Value.FileId)));
+            {
+                if (pair.Key.type == null) continue;
+                entries.Add((ExternalTypeString(pair.Key.type), pair.Key.type.Assembly.GetName().Name ?? "", pair.Key.name ?? "",
+                    ExternalRefNode(pair.Value.Guid, pair.Value.FileId)));
+            }
             foreach (var pair in m_ExternalObjects)
             {
-                if (pair.Value != null && AssetDatabaseRuntime.TryGetLocation(pair.Value, out var guid, out var fileId))
-                    entries.Add((pair.Key, ExternalRefNode(guid, fileId)));
-                else
-                    entries.Add((pair.Key, ExternalNullRefNode()));
+                if (pair.Key.type == null) continue;
+                YNode second = pair.Value != null && AssetDatabaseRuntime.TryGetLocation(pair.Value, out var guid, out var fileId)
+                    ? ExternalRefNode(guid, fileId)
+                    : ExternalNullRefNode();
+                entries.Add((ExternalTypeString(pair.Key.type), pair.Key.type.Assembly.GetName().Name ?? "", pair.Key.name ?? "", second));
             }
-            if (entries.Count == 0)
+            if (entries.Count == 0 && m_PreservedExternalObjects.Count == 0)
             {
                 MetaSettings.SetDirectNode(m_Settings, "externalObjects", new YNode
                 {
@@ -205,24 +211,22 @@ namespace UnityEditor
                 });
                 return;
             }
+            // Unity 6000.0.71f1 orders externalObjects by (type, assembly, name).
             entries.Sort((a, b) =>
             {
-                int c = string.Compare(a.Id.name, b.Id.name, StringComparison.Ordinal);
-                return c != 0 ? c : string.Compare(a.Id.type?.FullName, b.Id.type?.FullName, StringComparison.Ordinal);
+                int c = string.Compare(a.TypeStr, b.TypeStr, StringComparison.Ordinal);
+                if (c != 0) return c;
+                c = string.Compare(a.AssemblyStr, b.AssemblyStr, StringComparison.Ordinal);
+                return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.Ordinal);
             });
-            var items = new YNode[entries.Count];
+            var items = new YNode[entries.Count + m_PreservedExternalObjects.Count];
             for (int i = 0; i < entries.Count; i++)
             {
-                var id = entries[i].Id;
-                string typeStr = string.IsNullOrEmpty(id.type.Namespace)
-                    ? id.type.Name
-                    : id.type.Namespace + ":" + id.type.Name;
-                string assemblyStr = id.type.Assembly.GetName().Name ?? "";
                 var first = new YNode
                 {
                     Kind = YKind.Map,
                     Keys = new[] { "type", "assembly", "name" },
-                    Values = new[] { ScalarNode(typeStr), ScalarNode(assemblyStr), ScalarNode(id.name ?? "") },
+                    Values = new[] { ScalarNode(entries[i].TypeStr), ScalarNode(entries[i].AssemblyStr), ScalarNode(entries[i].Name) },
                 };
                 items[i] = new YNode
                 {
@@ -231,8 +235,13 @@ namespace UnityEditor
                     Values = new[] { first, entries[i].Second },
                 };
             }
+            for (int i = 0; i < m_PreservedExternalObjects.Count; i++)
+                items[entries.Count + i] = m_PreservedExternalObjects[i];
             MetaSettings.SetDirectNode(m_Settings, "externalObjects", new YNode { Kind = YKind.Seq, Items = items });
         }
+
+        static string ExternalTypeString(Type type) =>
+            string.IsNullOrEmpty(type.Namespace) ? type.Name : type.Namespace + ":" + type.Name;
 
         static YNode ScalarNode(string s) => new YNode { Kind = YKind.Scalar, Scalar = s ?? "" };
 
@@ -267,6 +276,7 @@ namespace UnityEditor
         /// know is skipped. Every importer's .meta lists its remaps this way.</summary>
         internal void ReadExternalObjects(YNode settings)
         {
+            m_PreservedExternalObjects.Clear();
             var entries = settings?.Get("externalObjects");
             if (entries == null || entries.Kind != YKind.Seq) return;
             foreach (var entry in entries.Items)
@@ -274,7 +284,11 @@ namespace UnityEditor
                 var first = entry.Get("first");
                 var type = ExternalType(first?.Get("type")?.AsString());
                 var name = first?.Get("name")?.AsString();
-                if (type == null || string.IsNullOrEmpty(name)) continue;
+                if (type == null || string.IsNullOrEmpty(name))
+                {
+                    m_PreservedExternalObjects.Add(entry);
+                    continue;
+                }
                 var id = new SourceAssetIdentifier(type, name);
                 var target = entry.Ref("second");
                 if (target.IsNull)

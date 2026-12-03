@@ -32,6 +32,10 @@ namespace UnityEngine.Tests
         const string ModelPath = "Assets/Pkg/Model.fbx";
         const string ExtractedDirGuid = "10000000000000000000000000000008";
         const string ExtractedDirPath = "Assets/Extracted";
+        const string RayShaderGuid = "10000000000000000000000000000009";
+        const string RayShaderPath = "Assets/Pkg/Trace.raytrace";
+        const string ScriptedModelGuid = "1000000000000000000000000000000a";
+        const string ScriptedModelPath = "Assets/Pkg/Overridden.fbx";
 
         readonly string m_TempRoot;
         readonly string m_PrevProjectPath;
@@ -54,8 +58,12 @@ namespace UnityEngine.Tests
             WriteDiskAsset(IncPath, "float4 HelperFn() { return 1; }\n", IncGuid, "DefaultImporter:\n  externalObjects: {}\n  userData: \n");
             WriteDiskAsset(ShaderPath, "Shader \"Pkg/Test\" { SubShader { Pass { CGPROGRAM\n#include \"Helper.cginc\"\nENDCG } } }\n",
                 ShaderGuid, "ShaderImporter:\n  externalObjects: {}\n  userData: \n");
+            WriteDiskAsset(RayShaderPath, "#include \"Helper.cginc\"\n",
+                RayShaderGuid, "RayTracingShaderImporter:\n  externalObjects: {}\n  userData: \n");
             WriteDiskAsset(ModelPath, "; fbx placeholder\n", ModelGuid,
                 "ModelImporter:\n  serializedVersion: 22200\n  internalIDToNameTable: []\n  externalObjects: {}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+            WriteDiskAsset(ScriptedModelPath, "; overridden fbx placeholder\n", ScriptedModelGuid,
+                "ScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 0}\n");
 
             m_PrevProjectPath = ProjectInfo.ProjectPath;
             ProjectInfo.ProjectPath = m_TempRoot;
@@ -69,7 +77,9 @@ namespace UnityEngine.Tests
                 "{\"path\":\"" + SubTextPath + "\",\"guid\":\"" + SubTextGuid + "\",\"kind\":\"text\",\"importer\":\"TextScriptImporter\"}," +
                 "{\"path\":\"" + IncPath + "\",\"guid\":\"" + IncGuid + "\",\"kind\":\"text\",\"importer\":\"DefaultImporter\"}," +
                 "{\"path\":\"" + ShaderPath + "\",\"guid\":\"" + ShaderGuid + "\",\"kind\":\"shader\",\"importer\":\"ShaderImporter\"}," +
-                "{\"path\":\"" + ModelPath + "\",\"guid\":\"" + ModelGuid + "\",\"kind\":\"model\",\"importer\":\"ModelImporter\"}" +
+                "{\"path\":\"" + RayShaderPath + "\",\"guid\":\"" + RayShaderGuid + "\",\"kind\":\"shader\",\"importer\":\"RayTracingShaderImporter\"}," +
+                "{\"path\":\"" + ModelPath + "\",\"guid\":\"" + ModelGuid + "\",\"kind\":\"model\",\"importer\":\"ModelImporter\"}," +
+                "{\"path\":\"" + ScriptedModelPath + "\",\"guid\":\"" + ScriptedModelGuid + "\",\"kind\":\"model\",\"importer\":\"ScriptedImporter\"}" +
                 "]");
         }
 
@@ -139,12 +149,27 @@ namespace UnityEngine.Tests
                 var itemsRel = PackageImports.Unpack(relFull);
                 Assert.Equal(2, itemsRel.Count);
 
-                // IncludeDependencies picks up shader #include (.cginc)
+                // IncludeDependencies picks up shader and raytrace #include (.cginc)
                 string outDeps = Path.Combine(m_TempRoot, "shader_deps.unitypackage");
                 AssetDatabase.ExportPackage(ShaderPath, outDeps, ExportPackageOptions.IncludeDependencies);
                 var itemsDeps = PackageImports.Unpack(outDeps);
                 Assert.Contains(itemsDeps, i => i.Path == ShaderPath);
                 Assert.Contains(itemsDeps, i => i.Path == IncPath);
+
+                string outRayDeps = Path.Combine(m_TempRoot, "ray_deps.unitypackage");
+                AssetDatabase.ExportPackage(RayShaderPath, outRayDeps, ExportPackageOptions.IncludeDependencies);
+                var itemsRayDeps = PackageImports.Unpack(outRayDeps);
+                Assert.Contains(itemsRayDeps, i => i.Path == RayShaderPath);
+                Assert.Contains(itemsRayDeps, i => i.Path == IncPath);
+
+                // Differently-cased input path resolves canonical project path for pathname and disk reads
+                string outCase = Path.Combine(m_TempRoot, "case_canonical.unitypackage");
+                AssetDatabase.ExportPackage("assets/pkg/hello.txt", outCase);
+                var itemsCase = PackageImports.Unpack(outCase);
+                Assert.Single(itemsCase);
+                Assert.Equal(TextPath, itemsCase[0].Path);
+                Assert.NotNull(itemsCase[0].Asset);
+                Assert.NotNull(itemsCase[0].Meta);
 
                 // Interactive and IncludeLibraryAssets emit loud Stubs.Ignored notices
                 Stubs.Forget("AssetDatabase.ExportPackage's interactive dialog");
@@ -266,6 +291,85 @@ namespace UnityEngine.Tests
                     ("", "", ""), "", new List<string>());
                 Assert.NotNull(cleared);
                 Assert.Contains("  externalObjects: {}\n", cleared);
+
+                // ModelImporter guard excludes .fbx overridden by a ScriptedImporter (Finding 1)
+                Assert.True(AssetDatabase.IsModelImporterAsset(ModelPath));
+                Assert.False(AssetDatabase.IsModelImporterAsset(ScriptedModelPath));
+
+                // UsesDirtyFlagForWrite importer (ShaderImporter / ScriptedImporter) persists externalObjects on Write (Finding 2)
+                string shaderMetaOrig = File.ReadAllText(Path.Combine(m_TempRoot, ShaderPath + ".meta"));
+                var shaderImp = AssetImporter.FromMeta(ShaderPath, ShaderGuid, "ShaderImporter",
+                    UnityYamlText.ParseTopLevel(shaderMetaOrig).Get("ShaderImporter").ToNode());
+                m_Objects.Add(shaderImp);
+                Assert.True(shaderImp.UsesDirtyFlagForWrite);
+                shaderImp.AddRemap(id, standaloneMat);
+                Assert.True(EditorUtility.IsDirty(shaderImp));
+                Assert.True(ImporterMeta.Write(shaderImp));
+                Assert.False(EditorUtility.IsDirty(shaderImp));
+                string shaderMetaOnDisk = File.ReadAllText(Path.Combine(m_TempRoot, ShaderPath + ".meta"));
+                Assert.Contains("name: M_Probe", shaderMetaOnDisk);
+                Assert.Contains(standaloneGuid, shaderMetaOnDisk);
+
+                // AddRemap(default, ...) does not throw; unknown-type entries are preserved; multi-entry sorts by (type, assembly, name) (Finding 6)
+                string unknownMeta =
+                    "fileFormatVersion: 2\n" +
+                    "guid: " + ModelGuid + "\n" +
+                    "ModelImporter:\n" +
+                    "  serializedVersion: 22200\n" +
+                    "  externalObjects:\n" +
+                    "  - first:\n" +
+                    "      type: Missing.Namespace:NoSuchClass\n" +
+                    "      assembly: Missing.Assembly\n" +
+                    "      name: KeepMe\n" +
+                    "    second: {fileID: 11400000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 2}\n" +
+                    "  userData: \n";
+                var unknownImp = AssetImporter.FromMeta(ModelPath, ModelGuid, "ModelImporter",
+                    UnityYamlText.ParseTopLevel(unknownMeta).Get("ModelImporter").ToNode());
+                m_Objects.Add(unknownImp);
+                unknownImp.AddRemap(default, standaloneMat);
+                unknownImp.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), "Z_Mat"), standaloneMat);
+                unknownImp.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), "A_Mat"), standaloneMat);
+                unknownImp.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Texture2D), "B_Tex"), standaloneMat);
+                string multiWritten = ImporterMeta.Rewritten(unknownMeta, "ModelImporter", unknownImp.m_Settings, unknownImp.m_Settings,
+                    ("", "", ""), "", new List<string>());
+                Assert.NotNull(multiWritten);
+                Assert.Contains("type: Missing.Namespace:NoSuchClass", multiWritten);
+                Assert.Contains("name: KeepMe", multiWritten);
+                int idxA = multiWritten.IndexOf("name: A_Mat", StringComparison.Ordinal);
+                int idxZ = multiWritten.IndexOf("name: Z_Mat", StringComparison.Ordinal);
+                int idxB = multiWritten.IndexOf("name: B_Tex", StringComparison.Ordinal);
+                Assert.True(idxA > 0 && idxZ > idxA && idxB > idxZ);
+
+                // Minimal .meta lacking externalObjects key receives externalObjects when a remap is added (Finding 8)
+                string minimalMeta =
+                    "fileFormatVersion: 2\n" +
+                    "guid: " + ModelGuid + "\n" +
+                    "ModelImporter:\n" +
+                    "  serializedVersion: 22200\n" +
+                    "  userData: \n";
+                var minimalImp = AssetImporter.FromMeta(ModelPath, ModelGuid, "ModelImporter",
+                    UnityYamlText.ParseTopLevel(minimalMeta).Get("ModelImporter").ToNode());
+                m_Objects.Add(minimalImp);
+                Assert.Null(ImporterMeta.Rewritten(minimalMeta, "ModelImporter", minimalImp.m_Settings, minimalImp.m_Settings,
+                    ("", "", ""), "", new List<string>()));
+                minimalImp.AddRemap(id, standaloneMat);
+                string minimalWritten = ImporterMeta.Rewritten(minimalMeta, "ModelImporter", minimalImp.m_Settings, minimalImp.m_Settings,
+                    ("", "", ""), "", new List<string>());
+                Assert.NotNull(minimalWritten);
+                Assert.Contains("externalObjects:", minimalWritten);
+                Assert.Contains("name: M_Probe", minimalWritten);
+
+                // ExtractAsset onto an existing destination preserves the existing GUID and overwrites content
+                const string existingDstGuid = "10000000000000000000000000000088";
+                const string existingDstPath = "Assets/Extracted/Existing.mat";
+                WriteDiskAsset(existingDstPath, "%YAML 1.1\n# old marker\n", existingDstGuid, "NativeFormatImporter:\n  externalObjects: {}\n");
+                AssetDatabase.ApplyRefresh("{\"assets\":[{\"path\":\"" + existingDstPath + "\",\"guid\":\"" + existingDstGuid + "\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"}]}");
+                m_LoadedGuids.Add(existingDstGuid);
+                Assert.Equal("", AssetDatabase.ExtractAsset(embeddedMat, existingDstPath));
+                Assert.Equal(existingDstGuid, AssetDatabase.AssetPathToGUID(existingDstPath, AssetPathToGUIDOptions.OnlyExistingAssets));
+                string overwrittenMat = File.ReadAllText(Path.Combine(m_TempRoot, existingDstPath));
+                Assert.DoesNotContain("# old marker", overwrittenMat);
+                Assert.Contains("Material:", overwrittenMat);
             }
             finally
             {
@@ -392,6 +496,62 @@ namespace UnityEngine.Tests
                 EditorUtility.CompressTexture(tDxt5, TextureFormat.RGB24, TextureCompressionQuality.Normal);
                 Assert.Equal(TextureFormat.DXT5, tDxt5.format);
                 Assert.Empty(errors);
+
+                // R8 -> RGBA32 expands single-channel source consistently with Read/Pixel32 (128, 255, 255, 255) (Finding 4)
+                var tR8Src = new Texture2D(4, 4, TextureFormat.R8, mipChain: false);
+                m_Objects.Add(tR8Src);
+                tR8Src.SetPixel(0, 0, new Color(128f / 255f, 0.2f, 0.3f, 0.4f));
+                tR8Src.Apply(false, false);
+                EditorUtility.CompressTexture(tR8Src, TextureFormat.RGBA32, TextureCompressionQuality.Normal);
+                Assert.Equal(TextureFormat.RGBA32, tR8Src.format);
+                Assert.Equal(new Color32(128, 255, 255, 255), (Color32)tR8Src.GetPixel(0, 0));
+
+                // Norm16 EncodeFloatCell clamps out-of-range float channels instead of wrapping (Finding 4)
+                Span<byte> norm16Hi = stackalloc byte[2];
+                Span<byte> norm16Lo = stackalloc byte[2];
+                Texture2DTexels.EncodeFloatCell(TextureFormat.R16, new Color(1.5f, 0f, 0f, 1f), norm16Hi);
+                Texture2DTexels.EncodeFloatCell(TextureFormat.R16, new Color(-0.1f, 0f, 0f, 1f), norm16Lo);
+                Assert.Equal(65535, norm16Hi[0] | (norm16Hi[1] << 8));
+                Assert.Equal(0, norm16Lo[0] | (norm16Lo[1] << 8));
+
+                // Unsupported block formats (PVRTC_RGB4 on 6x6, BC6H on 12x12+mips) and unmeasured uncompressed formats
+                // (R16, RGBAFloat) report Stubs.NotImplemented before size/POT errors (Findings 4 & 7)
+                var stubKeys = new[]
+                {
+                    "UnityEditor.EditorUtility.CompressTexture (PVRTC_RGB4)",
+                    "UnityEditor.EditorUtility.CompressTexture (BC6H)",
+                    "UnityEditor.EditorUtility.CompressTexture (R16)",
+                    "UnityEditor.EditorUtility.CompressTexture (RGBAFloat)",
+                };
+                foreach (var k in stubKeys) Stubs.Forget(k);
+                var prevHandler = Debug.unityLogger.logHandler;
+                var stubCapture = new TestLogCapture();
+                Debug.unityLogger.logHandler = stubCapture;
+                try
+                {
+                    var tPvrtc = MakePattern(6, 6, mipChain: false);
+                    var tBc6h = MakePattern(12, 12, mipChain: true);
+                    var tR16 = MakePattern(4, 4, mipChain: false);
+                    var tFloat = MakePattern(4, 4, mipChain: false);
+                    m_Objects.AddRange(new Object[] { tPvrtc, tBc6h, tR16, tFloat });
+                    errors.Clear();
+                    EditorUtility.CompressTexture(tPvrtc, TextureFormat.PVRTC_RGB4, TextureCompressionQuality.Normal);
+                    EditorUtility.CompressTexture(tBc6h, TextureFormat.BC6H, TextureCompressionQuality.Normal);
+                    EditorUtility.CompressTexture(tR16, TextureFormat.R16, TextureCompressionQuality.Normal);
+                    EditorUtility.CompressTexture(tFloat, TextureFormat.RGBAFloat, TextureCompressionQuality.Normal);
+                    Assert.Empty(errors);
+                    Assert.Equal(TextureFormat.RGBA32, tPvrtc.format);
+                    Assert.Equal(TextureFormat.RGBA32, tBc6h.format);
+                    Assert.Equal(TextureFormat.RGBA32, tR16.format);
+                    Assert.Equal(TextureFormat.RGBA32, tFloat.format);
+                    foreach (var k in stubKeys)
+                        Assert.Contains(stubCapture.Messages, m => m.Contains(k, StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Debug.unityLogger.logHandler = prevHandler;
+                    foreach (var k in stubKeys) Stubs.Forget(k);
+                }
             }
             finally
             {

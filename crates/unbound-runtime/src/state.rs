@@ -1660,6 +1660,11 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 /// With the import's encoder (pixels a texture's postprocessor changed).
                 #[serde(default)]
                 import: bool,
+                /// Clamped 0..=100 editor compression quality (`EditorUtility.CompressTexture`).
+                #[serde(default)]
+                quality: Option<i32>,
+                #[serde(default)]
+                srgb: bool,
             }
             let r: Request = serde_json::from_str(request)?;
             let format = unbound_assets::texture::BlockFormat::from_unity_format(r.format)
@@ -1682,7 +1687,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .project
                 .encoders
                 .measured_runtime_encoder;
-            let blocks = if measured && !r.import {
+            let blocks = if let Some(quality) = r.quality {
+                unbound_assets::texture::compress_editor_level(
+                    format,
+                    &rgba,
+                    r.width,
+                    r.height,
+                    quality,
+                    r.srgb,
+                    measured,
+                )
+            } else if measured && !r.import {
                 unbound_assets::texture::compress_runtime_level(
                     format,
                     &rgba,
