@@ -58,7 +58,8 @@ namespace Unbound.Runtime
         /// passes the effective per-layer shadow cull distance (measured on Unity 6000.0.71f1,
         /// tests/projects/lightlayershadowcull): spherical culling tests <c>bounds.center</c> against
         /// <c>d * d</c>, while planar culling tests the AABB extent against the camera forward plane
-        /// at distance <c>d</c>.</summary>
+        /// at distance <c>d</c>. Uses negated greater-than so an effective <c>NaN</c> distance does
+        /// not cull casters (measured: <c>nanLightDist</c> vs <c>nanCamDist</c>).</summary>
         internal static bool WithinLayerDistance(float[] cameraDistances, bool spherical, Light light, int layer, in Bounds bounds, Vector3 camPos, Vector3 camForward)
         {
             float d = EffectiveLayerDistance(cameraDistances, light, layer);
@@ -66,14 +67,14 @@ namespace Unbound.Runtime
             if (spherical)
             {
                 var diff = bounds.center - camPos;
-                return diff.sqrMagnitude <= d * d;
+                return !(diff.sqrMagnitude > d * d);
             }
             var e = bounds.extents;
             float radius = Mathf.Abs(camForward.x) * e.x + Mathf.Abs(camForward.y) * e.y + Mathf.Abs(camForward.z) * e.z;
-            return Vector3.Dot(bounds.center - camPos, camForward) - radius <= d;
+            return !(Vector3.Dot(bounds.center - camPos, camForward) - radius > d);
         }
 
-        static Vector3 CameraForward(CullingData data)
+        internal static Vector3 CameraForward(CullingData data)
         {
             if (data.Parameters.cullingPlaneCount >= 6)
             {
@@ -92,10 +93,28 @@ namespace Unbound.Runtime
             if (checkLayerDistance && (uint)layer < 32u && (uint)light < (uint)data.Lights.Length)
             {
                 var l = data.Lights[light].light;
-                var cam = data.Camera;
-                if (!WithinLayerDistance(cam?.layerCullDistances, cam != null && cam.layerCullSpherical, l, layer, bounds, data.Parameters.origin, CameraForward(data)))
+                if (!WithinLayerDistance(data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical, l, layer, bounds, data.Parameters.origin, CameraForward(data)))
                     return false;
             }
+            return SeesSplitGeometry(data, light, split, bounds, fallback);
+        }
+
+        /// <summary>Hot-path variant of <see cref="SeesSplit"/> with per-list layer-distance state
+        /// hoisted outside the per-renderer loop.</summary>
+        internal static bool SeesSplit(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback,
+            Light shadowLight, float[] cameraDistances, bool spherical, Vector3 camPos, Vector3 camForward, int layer, bool checkLayerDistance)
+        {
+            if (!Compat.RenderingMeasured) return true;
+            if (checkLayerDistance && (uint)layer < 32u)
+            {
+                if (!WithinLayerDistance(cameraDistances, spherical, shadowLight, layer, bounds, camPos, camForward))
+                    return false;
+            }
+            return SeesSplitGeometry(data, light, split, bounds, fallback);
+        }
+
+        static bool SeesSplitGeometry(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback)
+        {
             if ((uint)light < (uint)data.ShadowLights.Count)
             {
                 var info = data.ShadowLights[light];
@@ -310,8 +329,8 @@ namespace Unbound.Runtime
             bool any = false;
             int mask = light.cullingMask;
             bool checkLayer = Compat.RenderingMeasured;
-            var camDistances = checkLayer ? data.Camera.layerCullDistances : null;
-            bool spherical = checkLayer && data.Camera.layerCullSpherical;
+            var camDistances = checkLayer ? data.LayerCullDistancesSnapshot : null;
+            bool spherical = checkLayer && data.CameraLayerCullSpherical;
             var camPos = data.Parameters.origin;
             var camForward = checkLayer ? CameraForward(data) : Vector3.forward;
             foreach (var renderer in data.Renderers)

@@ -435,6 +435,23 @@ namespace Unbound.Runtime
             {
                 int layer = renderer.m_GameObject.m_Layer;
                 float limit = m_Distances != null && layer < m_Distances.Length ? m_Distances[layer] : 0f;
+                if (Compat.RenderingMeasured)
+                {
+                    if (limit == 0f) return true;
+                    if (m_Spherical)
+                    {
+                        // Measured on Unity 6000.0.71f1 (tests/projects/lightlayershadowcull builtin.vis.*):
+                        // spherical camera culling tests bounds.center against limit^2 when limit > 0
+                        // and leaves casters/renderers unculled when limit <= 0 or NaN.
+                        if (!(limit > 0f)) return true;
+                        var diff = bounds.center - m_Position;
+                        return !(diff.sqrMagnitude > limit * limit);
+                    }
+                    var e2 = bounds.extents;
+                    var f2 = m_Forward;
+                    float r2 = Mathf.Abs(f2.x) * e2.x + Mathf.Abs(f2.y) * e2.y + Mathf.Abs(f2.z) * e2.z;
+                    return !(Vector3.Dot(bounds.center - m_Position, f2) - r2 > limit);
+                }
                 if (!(limit > 0f)) return true;
                 var e = bounds.extents;
                 if (m_Spherical) return (bounds.center - m_Position).magnitude - e.magnitude <= limit;
@@ -1028,6 +1045,10 @@ namespace Unbound.Runtime
             context.CanvasCopies = data.CanvasCopies;
             var stripLight = shadows.HasValue && shadowLight >= 0 && shadowLight < data.Lights.Length
                 ? data.Lights[shadowLight].light : null;
+            float[] shadowCamDistances = shadows.HasValue ? data.LayerCullDistancesSnapshot : null;
+            bool shadowSpherical = shadows.HasValue && data.CameraLayerCullSpherical;
+            Vector3 shadowCamPos = shadows.HasValue ? data.Parameters.origin : default;
+            Vector3 shadowCamForward = shadows.HasValue ? ShadowCasterCulling.CameraForward(data) : Vector3.forward;
             using var stripShadows = new StripShadowScope(context, shadows.HasValue, stripLight, srp: true);
             SpriteMasking.Begin(data.Camera, context);
             var sorting = drawing.sortingSettings;
@@ -1072,7 +1093,9 @@ namespace Unbound.Runtime
                         // while keeping measured strip face selection and trusted mesh bounds.
                         bool trusted = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
                         var bounds = trusted ? renderer.CullingBounds : default;
-                        if (!ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit, bounds, shadowCulling, renderer.m_GameObject.m_Layer, trusted)) continue;
+                        if (!ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit, bounds, shadowCulling,
+                            stripLight, shadowCamDistances, shadowSpherical, shadowCamPos, shadowCamForward,
+                            renderer.m_GameObject.m_Layer, trusted)) continue;
                         renderer.MarkRendered();
                     }
                     try { renderer.CollectDraws(context, s_Items); }
@@ -1090,7 +1113,9 @@ namespace Unbound.Runtime
                 if (shadows.HasValue ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
                 if ((filtering.layerMask & (1 << q.Layer)) == 0) continue;
                 if (shadows.HasValue && !ShadowCasterCulling.SeesSplit(data, shadowLight, shadowSplit,
-                    q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix), shadowCulling, q.Layer, true)) continue;
+                    q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix), shadowCulling,
+                    stripLight, shadowCamDistances, shadowSpherical, shadowCamPos, shadowCamForward,
+                    q.Layer, true)) continue;
                 if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
                 if (!defaultSortingLayer) continue;
                 if (ProceduralMeshes.IsIndirectQuads(q))

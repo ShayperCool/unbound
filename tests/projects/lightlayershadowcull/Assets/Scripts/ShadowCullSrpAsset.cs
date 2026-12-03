@@ -6,6 +6,8 @@ using UnityEngine.Rendering;
 /// and <c>ScriptableRenderContext.DrawShadows</c> under <c>Light.layerShadowCullDistances</c>.</summary>
 public sealed class ShadowCullSrpAsset : RenderPipelineAsset
 {
+    public delegate void ParamsCallback(ref ScriptableCullingParameters parameters);
+    public static ParamsCallback OnParams;
     public static Action<ScriptableRenderContext, Camera, CullingResults> OnCull;
     public static float ShadowDistance = 50f;
 
@@ -20,6 +22,7 @@ public sealed class ShadowCullSrpAsset : RenderPipelineAsset
                 var callback = OnCull;
                 if (callback == null || !camera.TryGetCullingParameters(out var parameters)) continue;
                 parameters.shadowDistance = ShadowDistance;
+                OnParams?.Invoke(ref parameters);
                 var results = context.Cull(ref parameters);
                 callback(context, camera, results);
             }

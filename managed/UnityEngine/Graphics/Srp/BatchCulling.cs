@@ -218,6 +218,8 @@ namespace Unbound.Runtime
                 if ((info.splitExclusionMask & 0xffu) == all) continue;
                 var light = data.Lights[index].light;
                 if (light == null) continue;
+                if (Compat.RenderingMeasured && light.type == LightType.Directional && light.m_LayerShadowCullDistances != null)
+                    Stubs.Ignored("Light.layerShadowCullDistances (BatchRendererGroup)", "per-layer shadow cull distances for BatchRendererGroup shadow culling are unmeasured");
                 int planes = 0;
                 for (int s = 0; s < splits; s++) planes += infos.splitBuffer[info.splitRange.start + s].cullingPlaneCount;
                 Reserve(planes + ReceiverPlanes, splits);
