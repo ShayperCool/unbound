@@ -7,6 +7,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public sealed class RenderParamsTests : IDisposable
     {
         readonly List<Object> m_Objects = new List<Object>();
@@ -276,12 +277,38 @@ namespace UnityEngine.Tests
                     initializationMaterial = startupMat,
                 };
                 m_Objects.Add(crt);
+                CustomRenderTextureManager.BeginPlayMode();
                 int crtStart = GfxStream.RecordedLength;
                 crt.Initialize();
                 CustomRenderTextureManager.UpdateAll();
                 var crtStream = GfxStream.CopyForTests(crtStart);
                 Assert.True(crtStream.Length >= 5 && crtStream[0] == 41 && crtStream[1] == 0
                     && crtStream[2] == 0 && crtStream[3] == 0 && crtStream[4] == 0);
+
+                // Exercise CustomRenderTexture.DrawBatch sync (color-only init + material update).
+                var crtBatchMat = new Material(Shader.Find("Hidden/BlitCopy"));
+                m_Objects.Add(crtBatchMat);
+                var crtUpdate = new CustomRenderTexture(4, 4)
+                {
+                    initializationSource = CustomRenderTextureInitializationSource.TextureAndColor,
+                    initializationMode = CustomRenderTextureUpdateMode.OnDemand,
+                    updateMode = CustomRenderTextureUpdateMode.OnDemand,
+                    material = crtBatchMat,
+                };
+                m_Objects.Add(crtUpdate);
+                CustomRenderTextureManager.BeginPlayMode();
+                CustomRenderTextureManager.UpdateAll(); // finish initial Load() before capturing DrawBatch
+                Assert.True(crtUpdate.m_Loaded);
+                Assert.NotNull(crtBatchMat.shader);
+                Assert.True(crtBatchMat.passCount >= 1); // warm pass info before capturing GfxStream
+                GfxStream.Flush();
+                GfxStream.ResetDefaultRenderingLayerForTests();
+                CustomRenderTextureManager.BeginPlayMode();
+                int crtBatchStart = GfxStream.RecordedLength;
+                crtUpdate.Update();
+                CustomRenderTextureManager.UpdateAll();
+                var crtBatchStream = GfxStream.CopyForTests(crtBatchStart);
+                Assert.Equal(new byte[] { 41, 0, 0, 0, 0 }, crtBatchStream.Length >= 5 ? crtBatchStream[..5] : crtBatchStream);
 
                 GfxStream.ResetDefaultRenderingLayerForTests();
                 var camGo = new GameObject("SwitchCam");
@@ -363,6 +390,7 @@ namespace UnityEngine.Tests
                 QualitySettings.Internal_SetInitialQualityLevel(prevQuality);
                 if (prevLevel0 != null) QualitySettings.renderPipeline = prevLevel0;
                 RenderPipelineManager.CleanupRenderPipeline();
+                CustomRenderTextureManager.BeginPlayMode();
                 GfxStream.ResetDefaultRenderingLayerForTests();
                 GfxStream.Flush();
             }
