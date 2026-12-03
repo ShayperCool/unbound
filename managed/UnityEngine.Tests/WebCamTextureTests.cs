@@ -18,12 +18,13 @@ namespace UnityEngine.Tests
         public void DefaultsLifecycleAndReadbacksMatchMeasured6000_0()
         {
             using var pin = TestRelease.Pin(TestRelease.Measured);
-
+            var previousSpace = QualitySettings.activeColorSpace;
             var w = new WebCamTexture();
             try
             {
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
                 Assert.Equal("no camera available.", w.deviceName);
-                Assert.Equal((GraphicsFormat)88, w.graphicsFormat);
+                Assert.Equal(GraphicsFormatUtility.Texture2DARGB32UNorm, w.graphicsFormat);
                 Assert.True(w.isReadable);
                 Assert.True(w.isDataSRGB);
                 Assert.Equal(typeof(Texture), typeof(WebCamTexture).GetProperty(nameof(Texture.isReadable))!.DeclaringType);
@@ -32,6 +33,13 @@ namespace UnityEngine.Tests
                 Assert.False(w.isPlaying);
                 Assert.Null(w.autoFocusPoint);
                 Assert.Equal(new Vector2(-1f, -1f), w.internalAutoFocusPoint);
+
+                // Linear color space selects ARGB32 sRGB (87) while isDataSRGB stays true.
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                Assert.Equal(GraphicsFormatUtility.Texture2DARGB32SRGB, w.graphicsFormat);
+                Assert.True(w.isDataSRGB);
+
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
 
                 // deviceName setter transitions
                 w.deviceName = "custom";
@@ -68,28 +76,56 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                QualitySettings.s_ColorSpace = previousSpace;
                 Object.DestroyImmediate(w);
             }
 
             Assert.Throws<MissingReferenceException>(() => _ = w.deviceName);
+            Assert.Throws<MissingReferenceException>(() => w.deviceName = "x");
             Assert.Throws<MissingReferenceException>(() => _ = w.graphicsFormat);
             Assert.Throws<MissingReferenceException>(() => _ = w.isReadable);
+            Assert.Throws<MissingReferenceException>(() => _ = w.isDataSRGB);
+            Assert.Throws<MissingReferenceException>(() => w.Play());
+            Assert.Throws<MissingReferenceException>(() => w.Pause());
+            Assert.Throws<MissingReferenceException>(() => w.Stop());
+            Assert.Throws<MissingReferenceException>(() => _ = w.isPlaying);
+            Assert.Throws<MissingReferenceException>(() => _ = w.requestedFPS);
+            Assert.Throws<MissingReferenceException>(() => w.requestedFPS = 30f);
+            Assert.Throws<MissingReferenceException>(() => _ = w.requestedWidth);
+            Assert.Throws<MissingReferenceException>(() => w.requestedWidth = 640);
+            Assert.Throws<MissingReferenceException>(() => _ = w.requestedHeight);
+            Assert.Throws<MissingReferenceException>(() => w.requestedHeight = 480);
+            Assert.Throws<MissingReferenceException>(() => _ = w.videoRotationAngle);
+            Assert.Throws<MissingReferenceException>(() => _ = w.videoVerticallyMirrored);
+            Assert.Throws<MissingReferenceException>(() => _ = w.didUpdateThisFrame);
+            Assert.Throws<MissingReferenceException>(() => _ = w.autoFocusPoint);
+            Assert.Throws<MissingReferenceException>(() => w.autoFocusPoint = new Vector2(0.5f, 0.5f));
+            Assert.Throws<MissingReferenceException>(() => _ = w.internalAutoFocusPoint);
+            Assert.Throws<MissingReferenceException>(() => w.internalAutoFocusPoint = Vector2.zero);
+            Assert.Throws<MissingReferenceException>(() => _ = w.isDepth);
             Assert.Throws<MissingReferenceException>(() => _ = w.GetPixel(0, 0));
             Assert.Throws<MissingReferenceException>(() => _ = w.GetPixels());
             Assert.Throws<MissingReferenceException>(() => _ = w.GetPixels32());
+            Assert.Throws<MissingReferenceException>(() => _ = w.GetPixels32(new Color32[4]));
 
             var named = new WebCamTexture("cam", 320, 240, 15);
             try
             {
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
                 Assert.Equal("cam", named.deviceName);
                 Assert.Equal(320, named.requestedWidth);
                 Assert.Equal(240, named.requestedHeight);
                 Assert.Equal(15f, named.requestedFPS);
-                Assert.Equal((GraphicsFormat)88, named.graphicsFormat);
+                Assert.Equal(GraphicsFormatUtility.Texture2DARGB32UNorm, named.graphicsFormat);
                 Assert.True(named.isReadable);
+                Assert.True(named.isDataSRGB);
+
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                Assert.Equal(GraphicsFormatUtility.Texture2DARGB32SRGB, named.graphicsFormat);
             }
             finally
             {
+                QualitySettings.s_ColorSpace = previousSpace;
                 Object.DestroyImmediate(named);
             }
         }
@@ -110,6 +146,7 @@ namespace UnityEngine.Tests
                 Assert.Equal("", w.deviceName);
                 Assert.Equal(GraphicsFormat.R8G8B8A8_SRGB, w.graphicsFormat);
                 Assert.False(w.isReadable);
+                Assert.True(w.isDataSRGB);
 
                 w.autoFocusPoint = new Vector2(0.5f, 0.25f);
                 Assert.Equal(new Vector2(0.5f, 0.25f), w.autoFocusPoint);
@@ -126,6 +163,10 @@ namespace UnityEngine.Tests
             {
                 Object.DestroyImmediate(w);
             }
+
+            Assert.Throws<MissingReferenceException>(() => _ = w.autoFocusPoint);
+            Assert.Throws<MissingReferenceException>(() => w.autoFocusPoint = new Vector2(0.5f, 0.5f));
+            Assert.Throws<MissingReferenceException>(() => _ = w.isDataSRGB);
 
             Assert.True(StubHits("UnityEngine.WebCamTexture.GetPixel") > gpBefore);
             Assert.True(StubHits("UnityEngine.WebCamTexture.GetPixels") >= gpsBefore + 2);
