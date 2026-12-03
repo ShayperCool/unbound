@@ -424,7 +424,33 @@ namespace UnityEngine.Tests
             Assert.True(m.ExtractTextures("Assets/Extracted"));
 
             File.WriteAllText(Path.Combine(m_TempRoot, FbxPath),
-                "; ASCII FBX with embedded texture Content inside Video node\n" +
+                "; ASCII FBX with multi-line embedded texture Content inside Video node\n" +
+                "Objects: {\n" +
+                "  Video: 1, \"Video::Tex\", \"Clip\" {\n" +
+                "    Type: \"Clip\"\n" +
+                "    Content: ,\n" +
+                "    \"AAAA\"\n" +
+                "  }\n" +
+                "}\n");
+            {
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+                try
+                {
+                    Assert.False(m.ExtractTextures("Assets/Extracted"));
+                    Assert.Contains(cap.Messages, msg => msg.Contains("ModelImporter.ExtractTextures", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
+
+            File.WriteAllText(Path.Combine(m_TempRoot, FbxPath),
+                "; ASCII FBX with single-line embedded texture Content inside Video node\n" +
                 "Objects: {\n" +
                 "  Video: 1, \"Video::Tex\", \"Clip\" {\n" +
                 "    Type: \"Clip\"\n" +
@@ -477,7 +503,10 @@ namespace UnityEngine.Tests
                 }
             }
 
-            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500NegativePropLenFbx());
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500Fbx(endOffset: 100L, propListLen: -32L));
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500Fbx(endOffset: 30L, propListLen: -32L));
             Assert.True(m.ExtractTextures("Assets/Extracted"));
         }
 
@@ -551,7 +580,7 @@ namespace UnityEngine.Tests
             return outMs.ToArray();
         }
 
-        static byte[] BuildMalformedV7500NegativePropLenFbx()
+        static byte[] BuildMalformedV7500Fbx(long endOffset, long propListLen)
         {
             using var ms = new MemoryStream();
             using var bw = new BinaryWriter(ms);
@@ -559,9 +588,9 @@ namespace UnityEngine.Tests
             bw.Write((byte)0x1A);
             bw.Write((byte)0x00);
             bw.Write(7500u);
-            bw.Write(100L); // endOffset
-            bw.Write(0L);   // numProps
-            bw.Write(-32L); // negative propListLen -> childrenStart would equal pos=27 if treated as signed
+            bw.Write(endOffset);
+            bw.Write(0L);
+            bw.Write(propListLen);
             bw.Write((byte)7);
             bw.Write(System.Text.Encoding.ASCII.GetBytes("Objects"));
             bw.Write(new byte[64]);
