@@ -23,7 +23,7 @@ namespace UnityEditor
             if (oldContext == null) return;
             var remove = new List<string>();
             foreach (var pair in s_ConfigObjects)
-                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+                if (pair.Value is not null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
             foreach (var key in remove) s_ConfigObjects.Remove(key);
         }
         static bool s_Read;

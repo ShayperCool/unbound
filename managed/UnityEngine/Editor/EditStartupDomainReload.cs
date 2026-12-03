@@ -130,6 +130,9 @@ namespace UnityEditor
             typeof(UnityEngine.UnityConsent.EndUserConsent),
             typeof(UnityEditor.Toolbars.PlayModeButtons),
             typeof(IMGUITextHandle),
+            typeof(AssemblyLoadContext),
+            typeof(AppContext),
+            typeof(System.ComponentModel.TypeDescriptor),
         };
 
         /// <summary>Performs the Edit-startup-to-Play domain reload in process. Returns true when
@@ -137,8 +140,9 @@ namespace UnityEditor
         internal static bool Reload()
         {
             if (!GameDomain.CanReloadCollectible) return true;
-            var captured = CaptureAndEvict(out var weak);
+            var captured = CaptureAndEvict(out var weak, out int oldGeneration);
             bool collected = WaitForUnload(weak);
+            Unbound.MonoGCHandle.FinishDomainUnload(oldGeneration, freeHandles: collected);
             if (!collected)
                 Debug.LogWarning("Unbound: the Edit-mode startup game domain stayed referenced after reload; Play mode continues with a fresh domain.");
             GameDomain.ReloadAfterUnload(collectible: false);
@@ -151,14 +155,16 @@ namespace UnityEditor
         /// <summary>Runs in a non-inlined frame so no local variable holding <c>oldContext</c> or
         /// old-domain objects survives on the caller's stack when <see cref="WaitForUnload"/> runs GC.</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static List<CapturedAsset> CaptureAndEvict(out WeakReference weak)
+        static List<CapturedAsset> CaptureAndEvict(out WeakReference weak, out int oldGeneration)
         {
             var oldContext = GameDomain.CurrentContext;
+            oldGeneration = GameDomain.CurrentCollectibleGeneration;
             Undo.FlushDirtiness();
             var captured = CaptureAndEvictDomainAssets(oldContext);
             StripAllDomainDelegates(oldContext);
             ClearDomainState(oldContext);
             NativeInput.ResetForDomainReload();
+            Unbound.MonoGCHandle.ClearDomainTargets(oldGeneration);
             weak = GameDomain.UnloadCurrent();
             return captured;
         }
@@ -258,10 +264,10 @@ namespace UnityEditor
 
         static bool ContainsDomainObjects(LoadedFile file, AssemblyLoadContext oldContext)
         {
-            if (file.MainObject != null && HoldsDomainReference(file.MainObject, oldContext))
+            if (file.MainObject is not null && HoldsDomainReference(file.MainObject, oldContext))
                 return true;
             foreach (var obj in file.Objects.Values)
-                if (obj != null && HoldsDomainReference(obj, oldContext)) return true;
+                if (obj is not null && HoldsDomainReference(obj, oldContext)) return true;
             return false;
         }
 
@@ -295,6 +301,8 @@ namespace UnityEditor
             L10n.ClearDomainCaches();
             EditorGUIUtility.CleanupDomainReloadResources();
             GUIUtility.ResetEditorScreenPointOffset();
+            SceneRegistry.EvictDomainComponents(oldContext);
+            Lifecycle.RemoveDomainBehaviours(oldContext);
             ObjectRegistry.UnregisterDomainObjects(oldContext);
             FrameBuilder.ClearDomainState();
 
@@ -341,6 +349,91 @@ namespace UnityEditor
             UnityEngine.TerrainTools.TerrainPaintUtility.ClearDomainState();
             UnityEditor.TerrainTools.TerrainPaintUtilityEditor.ClearDomainState();
             UnityEditor.TerrainTools.PaintTreesDetailsContext.ClearDomainState();
+            Unity.CodeEditor.CodeEditor.ClearDomainState(oldContext);
+            UnityEditor.Remote.GenericRemote.ClearDomainState(oldContext);
+            UnityEditor.PackageManager.UI.PackageManagerExtensions.ClearDomainState(oldContext);
+            Unbound.Runtime.Jobs.JobSystem.ClearDomainState(oldContext);
+            UnityEngine.UIElements.ConverterGroups.ClearDomainCaches(oldContext);
+            Unity.Properties.TypeConversion.ClearDomainCaches(oldContext);
+            UnityEngine.UIElements.UxmlDescriptionCache.ClearDomainCaches(oldContext);
+            UnityEngine.UIElements.VisualElement.ClearDomainCaches(oldContext);
+            UnityEngine.UIElements.UaDataBindingSystem.ClearDomainCaches(oldContext);
+            EditorIcons.ClearDomainCaches();
+            UnityEditorInternal.InternalEditorUtility.ClearExpandedDomainTypes(oldContext);
+            ClearTypeDescriptorCaches(oldContext);
+        }
+
+        /// <summary>Evicts collectible-domain <see cref="Type"/> keys from .NET's
+        /// <see cref="System.ComponentModel.TypeDescriptor"/> and
+        /// <c>ReflectTypeDescriptionProvider</c> caches, which retain strong <see cref="Type"/>
+        /// keys even after <see cref="System.ComponentModel.TypeDescriptor.Refresh(Assembly)"/>.</summary>
+        static void ClearTypeDescriptorCaches(AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            foreach (var asm in oldContext.Assemblies)
+                System.ComponentModel.TypeDescriptor.Refresh(asm);
+
+            const BindingFlags k_Static = BindingFlags.Static | BindingFlags.NonPublic;
+            var td = typeof(System.ComponentModel.TypeDescriptor);
+            EvictDomainKeysFromDictionary(td.GetField("s_providerTypeTable", k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: false);
+            EvictDomainKeysFromDictionary(td.GetField("s_defaultProviderInitialized", k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: false);
+
+            var reflectProvider = td.Assembly.GetType("System.ComponentModel.ReflectTypeDescriptionProvider");
+            if (reflectProvider != null)
+            {
+                foreach (var name in s_ReflectProviderCacheFields)
+                    EvictDomainKeysFromDictionary(reflectProvider.GetField(name, k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: true);
+                var typeDataField = reflectProvider.GetField("_typeData", BindingFlags.Instance | BindingFlags.NonPublic);
+                var providerTable = td.GetField("s_providerTable", k_Static)?.GetValue(null) as System.Collections.IDictionary;
+                if (typeDataField != null && providerTable != null)
+                {
+                    List<object> nodes = null;
+                    lock (providerTable.SyncRoot)
+                    {
+                        foreach (System.Collections.DictionaryEntry entry in providerTable)
+                            if (entry.Value != null) (nodes ??= new List<object>()).Add(entry.Value);
+                    }
+                    if (nodes != null)
+                    {
+                        foreach (var head in nodes)
+                        {
+                            for (var node = head; node != null; )
+                            {
+                                var nt = node.GetType();
+                                var provider = nt.GetField("Provider", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(node);
+                                if (provider != null && reflectProvider.IsInstanceOfType(provider))
+                                    EvictDomainKeysFromDictionary(typeDataField.GetValue(provider) as System.Collections.IDictionary, oldContext, lockSyncRoot: true);
+                                node = nt.GetField("Next", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(node);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        static readonly string[] s_ReflectProviderCacheFields =
+        {
+            "s_editorTables",
+            "s_propertyCache",
+            "s_eventCache",
+            "s_attributeCache",
+            "s_extendedPropertyCache",
+        };
+
+        static void EvictDomainKeysFromDictionary(System.Collections.IDictionary dict, AssemblyLoadContext oldContext, bool lockSyncRoot)
+        {
+            if (dict == null || dict.Count == 0) return;
+            void Evict()
+            {
+                List<object> stale = null;
+                foreach (var key in dict.Keys)
+                    if (key is Type t && GameDomain.BelongsTo(t, oldContext))
+                        (stale ??= new List<object>()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) dict.Remove(key);
+            }
+            if (lockSyncRoot && dict is System.Collections.Hashtable) lock (dict.SyncRoot) Evict();
+            else Evict();
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
@@ -363,7 +456,40 @@ namespace UnityEditor
             StageNavigationManager.RemoveDomainDelegates(oldContext);
             UnityEngine.TextCore.Text.TextEventManager.RemoveDomainDelegates(oldContext);
             UnityEngine.TerrainTools.PaintContext.RemoveDomainDelegates(oldContext);
+            StripInstanceDelegates(CloudProjectSettingsEventManager.instance, oldContext);
+            StripInstanceDelegates(AppDomain.CurrentDomain, oldContext);
+            StripInstanceDelegates(AssemblyLoadContext.Default, oldContext);
             DragAndDrop.ClearDropHandlers();
+        }
+
+        static void StripInstanceDelegates(object target, AssemblyLoadContext oldContext)
+        {
+            if (target == null) return;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (var type = target.GetType(); type != null && type != typeof(object); type = type.BaseType)
+            {
+                foreach (var field in type.GetFields(flags))
+                {
+                    if (field.IsInitOnly || !typeof(Delegate).IsAssignableFrom(field.FieldType)) continue;
+                    if (field.GetValue(target) is not Delegate current) continue;
+                    var ev = type.GetEvent(field.Name, flags);
+                    if (ev != null && ev.RemoveMethod != null)
+                    {
+                        foreach (var item in current.GetInvocationList())
+                            if (GameDomain.BelongsTo(item, oldContext))
+                                ev.RemoveEventHandler(target, item);
+                        continue;
+                    }
+                    Delegate kept = null;
+                    bool changed = false;
+                    foreach (var item in current.GetInvocationList())
+                    {
+                        if (GameDomain.BelongsTo(item, oldContext)) { changed = true; continue; }
+                        kept = Delegate.Combine(kept, item);
+                    }
+                    if (changed) field.SetValue(target, kept);
+                }
+            }
         }
 
         static void StripStaticDelegates(Type owner, AssemblyLoadContext oldContext)

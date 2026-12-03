@@ -912,5 +912,11 @@ namespace UnityEditor.PackageManager.UI
         {
             if (extension != null) s_Extensions.Add(extension);
         }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_Extensions.RemoveAll(e => e is not null && Unbound.Runtime.GameDomain.BelongsTo(e.GetType(), oldContext));
+        }
     }
 }

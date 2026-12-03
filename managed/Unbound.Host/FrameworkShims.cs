@@ -50,6 +50,7 @@ static class FrameworkShims
         // The file a game assembly names as its own (tests/projects/compilesetup location.*).
         [("System.Reflection.Assembly", "get_Location")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_Location))!,
         [("System.Reflection.Assembly", "get_CodeBase")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_CodeBase))!,
+        [("System.Runtime.InteropServices.GCHandle", "Free")] = typeof(Unbound.MonoGCHandle).GetMethod(nameof(Unbound.MonoGCHandle.Free))!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -67,6 +68,8 @@ static class FrameworkShims
     {
         [("System.Runtime.InteropServices.Marshal", "GetFunctionPointerForDelegate")] =
             typeof(Unbound.MonoMarshal).GetMethods().Where(m => m.Name == nameof(Unbound.MonoMarshal.GetFunctionPointerForDelegate)).ToArray(),
+        [("System.Runtime.InteropServices.GCHandle", "Alloc")] =
+            typeof(Unbound.MonoGCHandle).GetMethods().Where(m => m.Name == nameof(Unbound.MonoGCHandle.Alloc)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -99,7 +102,8 @@ static class FrameworkShims
                     }
                     if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference pointed
                         && pointed.Parameters.Count == 0 && !s_VirtualOnly.Contains((pointed.DeclaringType.FullName, pointed.Name))
-                        && s_Replaced.TryGetValue((pointed.DeclaringType.FullName, pointed.Name), out var pointedReplacement))
+                        && s_Replaced.TryGetValue((pointed.DeclaringType.FullName, pointed.Name), out var pointedReplacement)
+                        && !pointedReplacement.GetParameters().Any(p => p.ParameterType.IsByRef))
                     {
                         // A delegate made of the member (`Func<string[]> f = Environment.GetCommandLineArgs`).
                         instruction.Operand = module.ImportReference(pointedReplacement);

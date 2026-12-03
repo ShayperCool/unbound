@@ -86,6 +86,21 @@ namespace Unity.Properties
 
         public bool Equals(ConversionRegistry x, ConversionRegistry y) => x.m_Converters == y.m_Converters;
 
+        internal void RemoveDomainConverters(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || m_Converters == null || m_Converters.Count == 0) return;
+            List<(Type, Type)> stale = null;
+            foreach (var pair in m_Converters)
+            {
+                if (Unbound.Runtime.GameDomain.BelongsTo(pair.Key.Item1, oldContext)
+                    || Unbound.Runtime.GameDomain.BelongsTo(pair.Key.Item2, oldContext)
+                    || Unbound.Runtime.GameDomain.BelongsTo(pair.Value, oldContext))
+                    (stale ??= new List<(Type, Type)>()).Add(pair.Key);
+            }
+            if (stale != null)
+                foreach (var key in stale) m_Converters.Remove(key);
+        }
+
         public int GetHashCode(ConversionRegistry obj) => obj.m_Converters?.GetHashCode() ?? 0;
     }
 
@@ -100,6 +115,9 @@ namespace Unity.Properties
         static readonly ConversionRegistry s_Converters = ConversionRegistry.Create();
 
         static TypeConversion() => s_Converters.Register(typeof(string), typeof(Guid), (TypeConverter<string, Guid>)((ref string g) => new Guid(g)));
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            s_Converters.RemoveDomainConverters(oldContext);
 
         public static void Register<TSource, TDestination>(TypeConverter<TSource, TDestination> converter) =>
             s_Converters.Register(typeof(TSource), typeof(TDestination), converter);
@@ -373,6 +391,8 @@ namespace Unity.Properties
         {
             bool CanBeInstantiated { get; }
             object InstantiateObject();
+            bool HoldsDomainReference(System.Runtime.Loader.AssemblyLoadContext oldContext);
+            void ClearCache();
         }
 
         sealed class ConstructorOf<T> : IConstructorOf
@@ -394,6 +414,12 @@ namespace Unity.Properties
             }
 
             internal void SetExplicit(Func<T> constructor) => m_Explicit = constructor;
+
+            public bool HoldsDomainReference(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+                Unbound.Runtime.GameDomain.BelongsTo(m_Explicit, oldContext)
+                || (m_Bag != null && Unbound.Runtime.GameDomain.BelongsTo(m_Bag.GetType(), oldContext));
+
+            public void ClearCache() => Cache<T>.Constructor = null;
 
             public bool CanBeInstantiated
             {
@@ -429,6 +455,8 @@ namespace Unity.Properties
         {
             public bool CanBeInstantiated => false;
             public object InstantiateObject() => throw new InvalidOperationException("The type is not instantiatable.");
+            public bool HoldsDomainReference(System.Runtime.Loader.AssemblyLoadContext oldContext) => false;
+            public void ClearCache() { }
         }
 
         static class Cache<T>
@@ -443,9 +471,15 @@ namespace Unity.Properties
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
-            foreach (var key in s_Constructors.Keys)
-                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
-                    s_Constructors.TryRemove(key, out _);
+            foreach (var pair in s_Constructors)
+            {
+                bool keyDomain = Unbound.Runtime.GameDomain.BelongsTo(pair.Key, oldContext);
+                if (keyDomain || pair.Value.HoldsDomainReference(oldContext))
+                {
+                    if (s_Constructors.TryRemove(pair.Key, out var removed) && !keyDomain)
+                        removed.ClearCache();
+                }
+            }
             foreach (var key in s_DisplayNames.Keys)
                 if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
                     s_DisplayNames.TryRemove(key, out _);

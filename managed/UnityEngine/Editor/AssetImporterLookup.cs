@@ -87,11 +87,19 @@ namespace UnityEditor
             if (oldContext == null) return;
             var remove = new List<string>();
             foreach (var pair in s_ByPath)
-                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+            {
+                if (pair.Value is null) continue;
+                if (GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+                else if (pair.Value is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
+            }
             foreach (var key in remove) s_ByPath.Remove(key);
             remove.Clear();
             foreach (var pair in s_Importing)
-                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+            {
+                if (pair.Value is null) continue;
+                if (GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+                else if (pair.Value is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
+            }
             foreach (var key in remove) s_Importing.Remove(key);
         }
 

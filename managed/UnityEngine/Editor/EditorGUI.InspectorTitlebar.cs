@@ -554,8 +554,11 @@ namespace UnityEditor
 
         internal static void ClearTypeThumbnailCache()
         {
+            s_HasIconAttribute.Clear();
             s_TypeThumbnails[0].Clear();
             s_TypeThumbnails[1].Clear();
+            s_ScriptIcons[0].Clear();
+            s_ScriptIcons[1].Clear();
         }
 
         /// <summary>A class's small icon (measured on Unity 6000.0.71f1,

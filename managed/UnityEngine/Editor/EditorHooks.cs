@@ -30,6 +30,19 @@ namespace UnityEditor
         /// <summary>Decides whether the plugin goes into a build instead of the importer's settings.</summary>
         public void SetIncludeInBuildDelegate(IncludeInBuildDelegate includeInBuildDelegate) => m_IncludeInBuildDelegate = includeInBuildDelegate;
 
+        internal void ClearDomainIncludeInBuildDelegate(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || m_IncludeInBuildDelegate == null) return;
+            Delegate kept = null;
+            bool changed = false;
+            foreach (var item in m_IncludeInBuildDelegate.GetInvocationList())
+            {
+                if (Unbound.Runtime.GameDomain.BelongsTo(item, oldContext)) { changed = true; continue; }
+                kept = Delegate.Combine(kept, item);
+            }
+            if (changed) m_IncludeInBuildDelegate = (IncludeInBuildDelegate)kept;
+        }
+
         public unsafe delegate bool IncludeInBuildDelegate(string path);
     }
 

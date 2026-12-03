@@ -20,6 +20,12 @@ namespace UnityEditor.Remote
 
         public static void RemoveMessageHandler(Func<IntPtr, bool> handler) => s_Handlers.Remove(handler);
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_Handlers.RemoveAll(h => Unbound.Runtime.GameDomain.BelongsTo(h, oldContext));
+        }
+
         internal static bool CallMessageHandlers(IntPtr messageData)
         {
             foreach (var handler in s_Handlers)

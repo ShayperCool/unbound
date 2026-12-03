@@ -2692,6 +2692,8 @@ namespace Unbound.Runtime
                 {
                     if (obj is null) continue;
                     UnityEditor.EditorUtility.ClearDirty(obj);
+                    ObjectDispatch.Destroyed(obj);
+                    if (obj is Component comp) comp.OnEngineDestroy();
                     ObjectRegistry.Unregister(obj);
                 }
             }

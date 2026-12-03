@@ -89,6 +89,23 @@ namespace Unity.Burst.LowLevel
             }
         }
 
+        /// <summary>Zeroes any pointer-sized <c>SharedStatic</c> slot currently holding one of
+        /// <paramref name="pointers"/> so domain reload does not leave freed job reflection handles
+        /// cached across domains.</summary>
+        internal static void ZeroSharedPointers(HashSet<IntPtr> pointers)
+        {
+            if (pointers == null || pointers.Count == 0) return;
+            lock (s_SharedLock)
+            {
+                foreach (var entry in s_Shared.Values)
+                {
+                    if (entry.Size != (uint)IntPtr.Size || entry.Memory == IntPtr.Zero) continue;
+                    IntPtr* slot = (IntPtr*)entry.Memory;
+                    if (pointers.Contains(*slot)) *slot = IntPtr.Zero;
+                }
+            }
+        }
+
         static uint s_ExecutionMode;
 
         public static void SetCurrentExecutionMode(uint environment) => s_ExecutionMode = environment;

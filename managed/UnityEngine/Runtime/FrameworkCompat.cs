@@ -158,6 +158,115 @@ namespace Unbound
     }
 
     /// <summary>
+    /// Tracks <see cref="System.Runtime.InteropServices.GCHandle"/> allocations made by game
+    /// assemblies while a collectible Edit-startup <see cref="Unbound.Runtime.GameDomain"/> is
+    /// active so <see cref="UnityEditor.EditStartupDomainReload"/> can release handles that game
+    /// or package code relies on Mono's <c>AppDomain.Unload</c> to tear down (for example,
+    /// <c>Unity.Burst.BurstCompiler</c>'s static constructor allocates five unfreed callback
+    /// handles). Game assemblies' <c>GCHandle.Alloc</c> and <c>GCHandle.Free</c> calls are
+    /// redirected here when they load (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoGCHandle
+    {
+        static readonly object s_Lock = new object();
+        static readonly System.Collections.Generic.Dictionary<IntPtr, int> s_Collectible = new();
+        static int s_TrackedCount;
+
+        internal static int TrackedCount => System.Threading.Volatile.Read(ref s_TrackedCount);
+
+        public static System.Runtime.InteropServices.GCHandle Alloc(object value)
+        {
+            var handle = System.Runtime.InteropServices.GCHandle.Alloc(value);
+            Track(handle);
+            return handle;
+        }
+
+        public static System.Runtime.InteropServices.GCHandle Alloc(object value, System.Runtime.InteropServices.GCHandleType type)
+        {
+            var handle = System.Runtime.InteropServices.GCHandle.Alloc(value, type);
+            Track(handle);
+            return handle;
+        }
+
+        public static void Free(ref System.Runtime.InteropServices.GCHandle handle)
+        {
+            if (handle.IsAllocated && System.Threading.Volatile.Read(ref s_TrackedCount) > 0)
+                Untrack(System.Runtime.InteropServices.GCHandle.ToIntPtr(handle));
+            handle.Free();
+        }
+
+        internal static void Untrack(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
+            lock (s_Lock)
+            {
+                if (s_Collectible.Remove(ptr))
+                    System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+            }
+        }
+
+        static void Track(System.Runtime.InteropServices.GCHandle handle)
+        {
+            int gen = Unbound.Runtime.GameDomain.CurrentCollectibleGeneration;
+            if (gen == 0) return;
+            var ptr = System.Runtime.InteropServices.GCHandle.ToIntPtr(handle);
+            lock (s_Lock)
+            {
+                s_Collectible[ptr] = gen;
+                System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+            }
+        }
+
+        /// <summary>Clears targets of handles allocated by <paramref name="generation"/> before
+        /// GC and finalizers run, dropping strong references to the unloading context while
+        /// keeping handle slots valid so domain finalizers calling <c>GCHandle.Free</c> cannot
+        /// double-free a recycled slot.</summary>
+        internal static void ClearDomainTargets(int generation)
+        {
+            if (generation == 0 || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
+            System.Collections.Generic.List<IntPtr> matching = null;
+            lock (s_Lock)
+            {
+                foreach (var kv in s_Collectible)
+                    if (kv.Value == generation)
+                        (matching ??= new System.Collections.Generic.List<IntPtr>()).Add(kv.Key);
+            }
+            if (matching == null) return;
+            foreach (var ptr in matching)
+            {
+                var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr);
+                if (handle.IsAllocated) handle.Target = null;
+            }
+        }
+
+        /// <summary>Completes teardown for <paramref name="generation"/> after GC/finalizers finish.
+        /// Any remaining tracked handles are freed only when <paramref name="freeHandles"/> is true
+        /// (the collectible context is verified collected, so no domain finalizer can still free them).</summary>
+        internal static void FinishDomainUnload(int generation, bool freeHandles)
+        {
+            if (generation == 0 || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
+            System.Collections.Generic.List<IntPtr> remaining = null;
+            lock (s_Lock)
+            {
+                foreach (var kv in s_Collectible)
+                    if (kv.Value == generation)
+                        (remaining ??= new System.Collections.Generic.List<IntPtr>()).Add(kv.Key);
+                if (remaining != null)
+                {
+                    foreach (var ptr in remaining) s_Collectible.Remove(ptr);
+                    System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+                }
+            }
+            if (!freeHandles || remaining == null) return;
+            foreach (var ptr in remaining)
+            {
+                var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr);
+                if (handle.IsAllocated) handle.Free();
+            }
+        }
+    }
+
+    /// <summary>
     /// <c>Assembly.Location</c> and <c>Assembly.CodeBase</c> as the Editor answers them for the
     /// game's assemblies: a precompiled plugin's own file in the project, which Editor code walks
     /// from to find its package's other files, and a script assembly's

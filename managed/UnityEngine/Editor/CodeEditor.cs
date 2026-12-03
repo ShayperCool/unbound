@@ -119,6 +119,12 @@ namespace Unity.CodeEditor
 
         public static void Unregister(IExternalCodeEditor externalCodeEditor) => s_Registered.Remove(externalCodeEditor);
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_Registered.RemoveAll(e => e is not null && Unbound.Runtime.GameDomain.BelongsTo(e.GetType(), oldContext));
+        }
+
         // Opening files is the Editor's business, not the game's.
         public static bool OSOpenFile(string appPath, string arguments)
         {
