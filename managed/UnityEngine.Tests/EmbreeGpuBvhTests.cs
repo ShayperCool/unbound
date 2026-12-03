@@ -238,16 +238,62 @@ namespace UnityEngine.Tests
             Assert.Equal(20u, wCoincRev[55]);
             Assert.Equal(30u, wCoincRev[59]);
 
-            // Tiny subnormal centroid extent (scale overflow to +Infinity) degrades cleanly to fallback split without crashing.
+            // Low breaks equal Morton codes by input index (not primID), both in tree leaves and single-leaf roots.
+            var lowOpts = opts; lowOpts.quality = GpuBvhBuildQuality.Low;
+            uint[] wCoincRevLow = GpuBvh.Build(lowOpts, coincRev);
+            Assert.Equal(60, wCoincRevLow.Length);
+            Assert.Equal(2147483648u, wCoincRevLow[16]);
+            Assert.Equal(1u, wCoincRevLow[17]);
+            Assert.Equal(30u, wCoincRevLow[51]);
+            Assert.Equal(20u, wCoincRevLow[55]);
+            Assert.Equal(10u, wCoincRevLow[59]);
+
+            var concentric = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(2f, 2f, 2f), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0.5f, 0.5f, 0.5f), upperBound = new Vector3(1.5f, 1.5f, 1.5f), primID = 10u },
+            };
+            uint[] wConcLow = GpuBvh.Build(lowLeaf24, concentric);
+            Assert.Equal(16, wConcLow.Length);
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wConcLow[4]));
+            Assert.Equal(2f, BitConverter.UInt32BitsToSingle(wConcLow[7]));
+
+            var dupId = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2f, 0f, 0f), upperBound = new Vector3(3f, 1f, 1f), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(1f, 1f, 1f), primID = 10u },
+            };
+            uint[] wDupId = GpuBvh.Build(leaf24, dupId);
+            Assert.Equal(16, wDupId.Length);
+            Assert.Equal(2f, BitConverter.UInt32BitsToSingle(wDupId[4]));
+            Assert.Equal(3f, BitConverter.UInt32BitsToSingle(wDupId[7]));
+
+            // Subnormal centroid extent where both SAH scale (3.96f / 2e-39f = +Inf) and Morton scale (1013.76f / 2e-39f = +Inf)
+            // overflow to +Infinity: guards skip the overflowing axis and fall back cleanly to start + count / 2.
             var subnormal = new[]
             {
                 new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(0f, 0f, 0f), primID = 1u },
-                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1e-38f, 0f, 0f), upperBound = new Vector3(1e-38f, 0f, 0f), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1e-39f, 0f, 0f), upperBound = new Vector3(1e-39f, 0f, 0f), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4e-40f, 0f, 0f), upperBound = new Vector3(4e-40f, 0f, 0f), primID = 3u },
             };
-            uint[] wSub = GpuBvh.Build(opts, subnormal);
-            Assert.Equal(40, wSub.Length);
-            Assert.Equal(1u, wSub[0]);
-            Assert.Equal(2u, wSub[1]);
+            uint[] wSubMed = GpuBvh.Build(opts, subnormal);
+            Assert.Equal(60, wSubMed.Length);
+            Assert.Equal(2u, wSubMed[0]);
+            Assert.Equal(3u, wSubMed[1]);
+            Assert.Equal(4e-40f, BitConverter.UInt32BitsToSingle(wSubMed[20]));
+            Assert.Equal(1e-39f, BitConverter.UInt32BitsToSingle(wSubMed[23]));
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wSubMed[26]));
+            Assert.Equal(1u, wSubMed[51]);
+            Assert.Equal(2u, wSubMed[55]);
+            Assert.Equal(3u, wSubMed[59]);
+
+            uint[] wSubLow = GpuBvh.Build(lowOpts, subnormal);
+            Assert.Equal(60, wSubLow.Length);
+            Assert.Equal(2u, wSubLow[0]);
+            Assert.Equal(3u, wSubLow[1]);
+            Assert.Equal(1u, wSubLow[51]);
+            Assert.Equal(2u, wSubLow[55]);
+            Assert.Equal(3u, wSubLow[59]);
 
             // Early-leaf SAH stop threshold: dx=1.4 stays single leaf, dx=1.6 splits.
             var med14 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 1, maxLeafSize = 4 };

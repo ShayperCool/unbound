@@ -415,6 +415,19 @@ public static class EmbreeGpuBvhRunner
             Emit("tlas.leaf2.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(tlasLeaf2Opts, fourRevIds))));
             Emit("blas.six.leaf3.mixPrimId", TryEval(() => FmtWords(GpuBvh.Build(leaf3Opts, sixMixIds))));
             Emit("coinc.three.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, coincRev))));
+            Emit("coinc.three.revPrimId.low", TryEval(() => FmtWords(GpuBvh.Build(lowOpts, coincRev))));
+            var concentric = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(2f, 2f, 2f), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0.5f, 0.5f, 0.5f), upperBound = new Vector3(1.5f, 1.5f, 1.5f), primID = 10u },
+            };
+            Emit("singleLeaf.concentric.low", TryEval(() => FmtWords(GpuBvh.Build(lowLeaf4, concentric))));
+            var dupId = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2f, 0f, 0f), upperBound = new Vector3(3f, 1f, 1f), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0f, 0f), upperBound = new Vector3(1f, 1f, 1f), primID = 10u },
+            };
+            Emit("singleLeaf.two.dupId", TryEval(() => FmtWords(GpuBvh.Build(leaf4Opts, dupId))));
             Emit("low.four.min2.revPrimId", TryEval(() => FmtWords(GpuBvh.Build(lowMin2, fourRevIds))));
             Emit("singleLeaf.two.idSwap.low", TryEval(() => FmtWords(GpuBvh.Build(lowLeaf4, twoIdSwap))));
 
