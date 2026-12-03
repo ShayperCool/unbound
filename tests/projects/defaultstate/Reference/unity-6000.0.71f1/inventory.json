@@ -2791,6 +2791,12 @@
       "type": "UnityEditor.ScriptableSingleton`1"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.ScriptableWizard"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.QuickSearchModule",
       "status": "candidate",
@@ -3127,6 +3133,30 @@
       "type": "UnityEditor.Sprites.SpriteUtility"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainDetailMeshWizard"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainDetailTextureWizard"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainInspector"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainLayerInspector"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.TerrainModule",
       "status": "static",
@@ -3197,6 +3227,18 @@
       "module": "UnityEditor.TerrainModule",
       "status": "static",
       "type": "UnityEditor.TerrainTools.TerrainPaintUtilityEditor"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.TerrainTools.TerrainToolShortcutContext"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainWizard"
     },
     {
       "category": "class",
