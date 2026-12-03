@@ -1171,3 +1171,16 @@ is queued in `debt.json`, the four subsequent `EditorWindow` `rootVisualElement`
 entries shift their Unbound-side container index by `+1`, and the two queued
 `TextCore.Text` `instanceID` entries record the expected `-52` shift (`26`
 `ScriptableObject` property rows on `UnityEditor.ProfilerWindow`).
+
+The profiler frame-data views slice (`slot/q820-profiling-framedata`) adds 12
+inventory entries (`UnityEditor.Profiling.FrameDataView` `abstract`,
+`RawFrameDataView` and `HierarchyFrameDataView`
+`no-public-parameterless-constructor`, `UnityEditorInternal.ProfilerDriver`
+`static`, plus 8 `struct` candidates: `ProfilerCategoryInfo`,
+`RawFrameDataView+FlowEvent`, `FrameDataView+GfxResourceInfo`, `MarkerInfo`,
+`MarkerMetadataInfo`, `MethodInfo`, `UnityObjectInfo`, and
+`UnityObjectNativeTypeInfo`) and 38 byte-identical rows from two agreeing Unity
+6000.0.71f1 Linux GPU Editor captures (`q820-pfd-a` and `q820-pfd-b`). All 38
+new rows match Unbound directly with zero new queued differences; none of the
+12 types allocates a `UnityEngine.Object`, so all existing reference rows and
+queued `instanceID` values remain unchanged.
