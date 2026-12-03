@@ -922,9 +922,10 @@ namespace UnityEngine
             // While the count is above zero each such lane also fires the system's Death
             // sub-emitters (6000.0.71f1, tests/projects/particlemeshshape texture/clip/deathsub:
             // six discarded lanes of a ten-particle burst emit six Death bursts).
-            StartLights(aligned, count, lanes);
+            StartLightsRandom(aligned, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             int prefix = SettleBatch(start, aligned, ref count, deathSubs);
+            StartLightsNonRandom(start, count);
             for (int i = start; i < m_Count; i++)
             {
                 int origin = i < aligned ? count - prefix + i - start : i - aligned;
@@ -2684,9 +2685,10 @@ namespace UnityEngine
                 if (subEmitted > 0) StartLights(start, subEmitted, (subEmitted + 3) & ~3);
                 return;
             }
-            StartLights(aligned, used, lanes);
+            StartLightsRandom(aligned, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             SettleBatch(start, aligned, ref used, deathSubs);
+            StartLightsNonRandom(start, used);
             m_MarkedFrom = outerMarkedFrom;
             m_MarkedSlots = outerMarkedSlots;
             // The batch's particles are caught up once it is settled, whichever lanes stayed; one

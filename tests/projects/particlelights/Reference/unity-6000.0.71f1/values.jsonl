@@ -14,8 +14,11 @@
 {"k":"size.1dMiss","v":[0.000,0.000,0.000]}
 {"k":"size.1dHit","v":[1.000,1.000,1.000]}
 {"k":"size.3dBillboard","v":[0.000,0.000,0.000]}
+{"k":"size.3dBillboardHit","v":[0.835,0.835,0.835]}
+{"k":"size.3dEmitParamsOnly","v":[0.945,0.945,0.945]}
 {"k":"size.3dMesh","v":[0.945,0.945,0.945]}
-{"k":"scale.nonUniform","v":[1.000,1.000,1.000]}
+{"k":"scale.nonUniform","v":[0.271,0.271,0.271]}
+{"k":"scale.zeroLargeRange","v":[0.816,0.816,0.816]}
 {"k":"spot.velForward","v":[1.000,1.000,1.000]}
 {"k":"spot.velRight","v":[0.000,0.000,0.000]}
 {"k":"spot.velZero","v":[0.000,0.000,0.000]}
@@ -33,4 +36,7 @@
 {"k":"life.afterStopClear","v":[0.000,0.000,0.000]}
 {"k":"life.findLightsDelta","v":0}
 {"k":"life.simulateImmediate","v":[1.000,1.000,1.000]}
+{"k":"template.tinyIntensityScaledUp","v":[0.000,0.000,0.000]}
+{"k":"dist.setParticlesNewSlot","v":[0.000,0.000,0.000]}
+{"k":"dist.emitLegacyParticle","v":[0.000,0.000,0.000]}
 {"k":"complete","v":true}

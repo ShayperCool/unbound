@@ -274,6 +274,161 @@ namespace UnityEngine.Tests
                     psState.UpdateModuleLights();
                     Assert.Single(ActiveModuleLights(psState));
                 }
+
+                // 8. 3D sizeAffectsRange when main.startSize3D == false (EmitParams.startSize3D and sizeOverLifetime.separateAxes).
+                {
+                    var (psEp, _, cEp) = Make(range: 1f);
+                    allCleanup.AddRange(cEp);
+                    var m = psEp.main;
+                    m.startSize3D = false;
+                    var lm = psEp.lights;
+                    lm.sizeAffectsRange = true;
+                    var r = psEp.GetComponent<ParticleSystemRenderer>();
+                    r.renderMode = ParticleSystemRenderMode.Mesh;
+                    psEp.Play();
+                    psEp.Emit(new ParticleSystem.EmitParams { startSize3D = new Vector3(0.2f, 2.0f, 4.0f), startLifetime = 10f, applyShapeToPosition = false }, 1);
+                    psEp.UpdateModuleLights();
+                    Assert.Equal(MathF.Cbrt(1.6f), Assert.Single(ActiveModuleLights(psEp)).range, 3);
+
+                    r.renderMode = ParticleSystemRenderMode.Billboard;
+                    psEp.UpdateModuleLights();
+                    Assert.Equal(Mathf.Sqrt(0.4f), Assert.Single(ActiveModuleLights(psEp)).range, 3);
+                }
+                {
+                    var (psSol, _, cSol) = Make(range: 1f);
+                    allCleanup.AddRange(cSol);
+                    var m = psSol.main;
+                    m.startSize3D = false;
+                    m.startSize = 1f;
+                    var sol = psSol.sizeOverLifetime;
+                    sol.enabled = true;
+                    sol.separateAxes = true;
+                    sol.x = new ParticleSystem.MinMaxCurve(0.2f);
+                    sol.y = new ParticleSystem.MinMaxCurve(2.0f);
+                    sol.z = new ParticleSystem.MinMaxCurve(4.0f);
+                    var lm = psSol.lights;
+                    lm.sizeAffectsRange = true;
+                    var r = psSol.GetComponent<ParticleSystemRenderer>();
+                    r.renderMode = ParticleSystemRenderMode.Mesh;
+                    psSol.Play();
+                    psSol.Emit(1);
+                    psSol.UpdateModuleLights();
+                    Assert.Equal(MathF.Cbrt(1.6f), Assert.Single(ActiveModuleLights(psSol)).range, 3);
+                }
+
+                // 9. Out-of-range and NaN ratio clamping (non-random accumulator not poisoned; random negative ratio does not advance RNG).
+                {
+                    var (psRatio, _, cRatio) = Make();
+                    allCleanup.AddRange(cRatio);
+                    var lm = psRatio.lights;
+                    lm.useRandomDistribution = false;
+                    psRatio.Play();
+                    lm.ratio = float.NaN;
+                    psRatio.Emit(1);
+                    lm.ratio = -2f;
+                    psRatio.Emit(3);
+                    lm.ratio = 2f;
+                    psRatio.Emit(2);
+                    lm.ratio = 0f;
+                    psRatio.Emit(1);
+                    psRatio.UpdateModuleLights();
+                    // Only the 2 emits while ratio == 2 (clamped to 1) are lit; NaN/-2 didn't poison, 2 didn't carry surplus to ratio == 0.
+                    Assert.Equal(2, ActiveModuleLights(psRatio).Count);
+                }
+                {
+                    var (psRngNeg, _, cRngNeg) = Make();
+                    var (psRngZero, _, cRngZero) = Make();
+                    allCleanup.AddRange(cRngNeg);
+                    allCleanup.AddRange(cRngZero);
+                    psRngNeg.randomSeed = psRngZero.randomSeed = 12345u;
+                    var lmNeg = psRngNeg.lights;
+                    var lmZero = psRngZero.lights;
+                    lmNeg.useRandomDistribution = lmZero.useRandomDistribution = true;
+                    psRngNeg.Play();
+                    psRngZero.Play();
+                    lmNeg.ratio = -1f;
+                    lmZero.ratio = 0f;
+                    psRngNeg.Emit(1);
+                    psRngZero.Emit(1);
+                    lmNeg.ratio = lmZero.ratio = 0.5f;
+                    for (int i = 0; i < 6; i++)
+                    {
+                        psRngNeg.Emit(new ParticleSystem.EmitParams { position = new Vector3(i, 0f, 0f), startLifetime = 10f, applyShapeToPosition = false }, 1);
+                        psRngZero.Emit(new ParticleSystem.EmitParams { position = new Vector3(i, 0f, 0f), startLifetime = 10f, applyShapeToPosition = false }, 1);
+                    }
+                    psRngNeg.UpdateModuleLights();
+                    psRngZero.UpdateModuleLights();
+                    var xsNeg = ActiveModuleLights(psRngNeg).Select(l => Mathf.RoundToInt(l.transform.position.x)).ToArray();
+                    var xsZero = ActiveModuleLights(psRngZero).Select(l => Mathf.RoundToInt(l.transform.position.x)).ToArray();
+                    Assert.Equal(xsZero, xsNeg);
+                }
+
+                // 10. Measured controls: SetParticles new slot, Emit(Particle), tiny template.intensity, zero transform scale.
+                {
+                    var (psSet, _, cSet) = Make();
+                    allCleanup.AddRange(cSet);
+                    psSet.Play();
+                    psSet.SetParticles(new[] { new ParticleSystem.Particle { startSize = 1f, remainingLifetime = 10f, startLifetime = 10f, startColor = Color.white } }, 1);
+                    psSet.UpdateModuleLights();
+                    Assert.Empty(ActiveModuleLights(psSet));
+
+#pragma warning disable 618
+                    psSet.Emit(new ParticleSystem.Particle { startSize = 1f, remainingLifetime = 10f, startLifetime = 10f, startColor = Color.white });
+#pragma warning restore 618
+                    psSet.UpdateModuleLights();
+                    Assert.Empty(ActiveModuleLights(psSet));
+                }
+                {
+                    var (psTiny, _, cTiny) = Make(intensity: 0.0005f);
+                    allCleanup.AddRange(cTiny);
+                    var lm = psTiny.lights;
+                    lm.intensity = 2000f;
+                    psTiny.Play();
+                    psTiny.Emit(1);
+                    psTiny.UpdateModuleLights();
+                    Assert.Empty(ActiveModuleLights(psTiny));
+                }
+                {
+                    var (psZero, _, cZero) = Make(range: 100000f);
+                    allCleanup.AddRange(cZero);
+                    var m = psZero.main;
+                    m.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                    psZero.transform.localScale = Vector3.zero;
+                    psZero.Play();
+                    psZero.Emit(1);
+                    psZero.UpdateModuleLights();
+                    Assert.Equal(1f, Assert.Single(ActiveModuleLights(psZero)).range, 3);
+                }
+
+                // 11. Batched emission where a live lane dies and SettleBatch promotes a padding lane: all survivors stay lit at ratio = 1 (random & non-random).
+                foreach (bool useRand in new[] { true, false })
+                {
+                    var (psBatch, _, cBatch) = Make();
+                    allCleanup.AddRange(cBatch);
+                    var m = psBatch.main;
+                    m.startLifetime = new ParticleSystem.MinMaxCurve(0.01f, 0.1f);
+                    var em = psBatch.emission;
+                    em.enabled = true;
+                    em.rateOverTime = 0f;
+                    em.SetBursts(new[] { new ParticleSystem.Burst(0f, 2) });
+                    var lm = psBatch.lights;
+                    lm.useRandomDistribution = useRand;
+                    lm.ratio = 1f;
+                    // Find a seed where one of the 2 burst births expires during Simulate(0.05f) and a surviving padding lane is promoted.
+                    int verified = 0;
+                    for (uint seed = 1; seed <= 30 && verified == 0; seed++)
+                    {
+                        psBatch.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        psBatch.randomSeed = seed;
+                        psBatch.Simulate(0.05f, false, true);
+                        if (psBatch.particleCount == 1)
+                        {
+                            Assert.Single(ActiveModuleLights(psBatch));
+                            verified++;
+                        }
+                    }
+                    Assert.Equal(1, verified);
+                }
             }
             finally
             {
