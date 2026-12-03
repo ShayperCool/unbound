@@ -1894,6 +1894,18 @@ namespace Unbound.Runtime
         internal const string ProfilerViewFamily = "6000.0";
         internal static bool ProfilerViewMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>MonoInstallationFinder</c>, <c>NetStandardFinder</c>, <c>CommandLineFormatter</c>,
+        /// <c>ManagedProgram</c>, <c>MonoLibraryHelpers.GetSystemReferenceDirectories</c>,
+        /// <c>CompilationPipeline.GetSystemAssemblyDirectories</c>/<c>GetScriptAssemblies</c>/
+        /// <c>ToAssemblies</c>, <c>CustomScriptAssembly</c>/<c>CustomScriptAssemblyData</c>/
+        /// <c>DefineConstraintsHelper</c>/<c>UnityCodeGenHelpers</c>/<c>AssetPath</c>,
+        /// <c>EditorCompilation.FindCustomScriptAssemblyFromScriptPath</c>, and
+        /// <c>EditorCompilationInterface.Get/SetCompileScriptsOutputDirectory</c> measured on
+        /// Unity 6000.0.71f1 (<c>tests/projects/scriptcompilation</c>). Other release families
+        /// report <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string ScriptCompilationFamily = "6000.0";
+        internal static bool ScriptCompilationMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

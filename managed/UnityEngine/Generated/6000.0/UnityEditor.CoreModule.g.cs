@@ -24543,10 +24543,6 @@ namespace UnityEditor.Compilation
         [global::Unbound.Stub] internal static void DisableScriptDebugInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.DisableScriptDebugInfo"); }
         [global::Unbound.Stub] internal static void EnableScriptDebugInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.EnableScriptDebugInfo"); }
         [global::Unbound.Stub] internal static void SubscribeToEvents(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.SubscribeToEvents"); }
-        [global::Unbound.Stub] public static string[] GetSystemAssemblyDirectories(global::UnityEditor.ApiCompatibilityLevel apiCompatibilityLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetSystemAssemblyDirectories"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] internal static global::UnityEditor.Compilation.Assembly[] GetAssemblies(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, global::UnityEditor.Compilation.AssembliesType assembliesType, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblies"); return global::System.Array.Empty<global::UnityEditor.Compilation.Assembly>(); }
-        [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(global::UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation, global::UnityEditor.Compilation.AssembliesType assembliesType, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>(); }
-        [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(global::UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation, global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>(); }
         [global::Unbound.Stub] public static global::UnityEditor.Compilation.AssemblyDefinitionPlatform[] GetAssemblyDefinitionPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionPlatforms"); return global::System.Array.Empty<global::UnityEditor.Compilation.AssemblyDefinitionPlatform>(); }
         [global::Unbound.Stub] internal static string[] GetDefinesFromAssemblyName(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetDefinesFromAssemblyName"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string[] GetResponseFileDefinesFromAssemblyName(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetResponseFileDefinesFromAssemblyName"); return global::System.Array.Empty<string>(); }
@@ -24555,7 +24551,6 @@ namespace UnityEditor.Compilation
         [global::Unbound.Stub] internal static string[] GetPrecompiledAssemblyPaths(global::UnityEditor.Compilation.CompilationPipeline.PrecompiledAssemblySources precompiledAssemblySources, global::UnityEditor.Scripting.ScriptCompilation.PrecompiledAssemblyProviderBase precompiledAssemblyProvider) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetPrecompiledAssemblyPaths"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string[] GetPrecompiledAssemblyPaths(global::UnityEditor.Compilation.CompilationPipeline.PrecompiledAssemblySources precompiledAssemblySources, global::UnityEditor.Scripting.ScriptCompilation.PrecompiledAssemblyProviderBase precompiledAssemblyProvider, global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetPrecompiledAssemblyPaths"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string GetPrecompiledAssemblyPathFromAssemblyName(string assemblyName, global::UnityEditor.Scripting.ScriptCompilation.PrecompiledAssemblyProviderBase precompiledAssemblyProvider, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetPrecompiledAssemblyPathFromAssemblyName"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.Compilation.Assembly[] ToAssemblies(global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] scriptAssemblies) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.ToAssemblies"); return global::System.Array.Empty<global::UnityEditor.Compilation.Assembly>(); }
         [global::Unbound.Stub] internal static string GetAssemblyNameFromScriptPath(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string sourceFilePath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyNameFromScriptPath"); return default; }
         [global::Unbound.Stub] internal static string GetAssemblyDefinitionFilePathFromAssemblyName(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName"); return default; }
         [global::Unbound.Stub] internal static string GetAssemblyDefinitionFilePathFromAssemblyReference(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string reference) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference"); return default; }
@@ -36150,12 +36145,6 @@ namespace UnityEditor.Scripting
         public static event global::System.Action<bool> debuggerAttached { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ManagedDebugger.debuggerAttached"); } [global::Unbound.Stub] remove { } }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class ManagedProgram : global::UnityEditor.Utils.Program
-    {
-        [global::Unbound.Stub] public ManagedProgram(string monodistribution, string profile, string executable, string arguments, global::System.Action<global::System.Diagnostics.ProcessStartInfo> setupStartInfo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ManagedProgram.ctor"); }
-        [global::Unbound.Stub] public ManagedProgram(string monodistribution, string profile, string executable, string arguments, bool setMonoEnvironmentVariables, global::System.Action<global::System.Diagnostics.ProcessStartInfo> setupStartInfo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ManagedProgram.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class NetCoreProgram : global::UnityEditor.Utils.Program
     {
         [global::Unbound.Stub] public static readonly global::NiceIO.NPath DotNetRuntimePath;
@@ -36182,14 +36171,6 @@ namespace UnityEditor.Scripting
 }
 namespace UnityEditor.Scripting.Compilers
 {
-    [global::Unbound.Stub]
-    internal unsafe static partial class CommandLineFormatter
-    {
-        [global::Unbound.Stub] public static string EscapeCharsQuote(string input) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.Compilers.CommandLineFormatter.EscapeCharsQuote"); return default; }
-        [global::Unbound.Stub] public static string PrepareFileName(string input) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.Compilers.CommandLineFormatter.PrepareFileName"); return default; }
-        [global::Unbound.Stub] public static string EscapeCharsWindows(string input) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.Compilers.CommandLineFormatter.EscapeCharsWindows"); return default; }
-        [global::Unbound.Stub] internal static string GenerateResponseFile(global::System.Collections.Generic.IEnumerable<string> arguments) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.Compilers.CommandLineFormatter.GenerateResponseFile"); return default; }
-    }
     [global::Unbound.Stub]
     internal unsafe abstract partial class CompilerBase : global::System.IDisposable
     {
@@ -36311,22 +36292,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.IAssemblyGraphBuilder GetOrCreate(string projectPath, global::System.Collections.Generic.IReadOnlyCollection<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly> assemblies, global::System.Collections.Generic.IReadOnlyCollection<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReference> customScriptAssemblyReferences) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssemblyGraphBuilderFactory.GetOrCreate"); return default; }
     }
     [global::Unbound.Stub]
-    internal unsafe static partial class AssetPath
-    {
-        [global::Unbound.Stub] public static readonly char Separator;
-        [global::Unbound.Stub] public static bool ComparePaths(string left, string right) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.ComparePaths"); return default; }
-        [global::Unbound.Stub] public static string GetFullPath(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetFullPath"); return default; }
-        [global::Unbound.Stub] public static string Combine(params string[] paths) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.Combine"); return default; }
-        [global::Unbound.Stub] public static string Combine(string path1, string path2) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.Combine"); return default; }
-        [global::Unbound.Stub] public static bool IsPathRooted(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.IsPathRooted"); return default; }
-        [global::Unbound.Stub] public static string GetFileName(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetFileName"); return default; }
-        [global::Unbound.Stub] public static string GetExtension(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetExtension"); return default; }
-        [global::Unbound.Stub] public static string GetDirectoryName(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetDirectoryName"); return default; }
-        [global::Unbound.Stub] public static string ReplaceSeparators(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.ReplaceSeparators"); return default; }
-        [global::Unbound.Stub] public static bool Exists(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.Exists"); return default; }
-        [global::Unbound.Stub] public static string GetAssemblyNameWithoutExtension(string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.AssetPath.GetAssemblyNameWithoutExtension"); return default; }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class AssetPathMetaData
     {
         [global::Unbound.Stub] public string DirectoryPath;
@@ -36392,77 +36357,10 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] internal static void ClearCompilationAssetWarningsNative() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CompilationSetupWarningTracker.ClearCompilationAssetWarningsNative"); }
         [global::Unbound.Stub] public CompilationSetupWarningTracker() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CompilationSetupWarningTracker.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class CustomScriptAssembly
+    unsafe partial class CustomScriptAssembly
     {
-        [global::Unbound.Stub] public bool IsCompatibleWithEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IsCompatibleWithEditor"); return default; }
         [global::Unbound.Stub] public bool IsCompatibleWith(global::UnityEditor.BuildTarget buildTarget, int subTarget, global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options, string[] defines) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IsCompatibleWith"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly Create(string name, string directory) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Create"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly FromCustomScriptAssemblyData(string path, string guid, global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData customScriptAssemblyData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.FromCustomScriptAssemblyData"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform[] GetPlatformsFromNames(string[] names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GetPlatformsFromNames"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform>(); }
-        [global::Unbound.Stub] public static bool IsDeprecatedPlatformName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IsDeprecatedPlatformName"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform GetPlatformFromName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GetPlatformFromName"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform GetPlatformFromBuildTarget(global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GetPlatformFromBuildTarget"); return default; }
-        [global::Unbound.Stub] public override bool Equals(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Equals"); return default; }
-        [global::Unbound.Stub] public bool Equals(global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly other) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Equals"); return default; }
-        [global::Unbound.Stub] public override int GetHashCode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GetHashCode"); return default; }
-        [global::Unbound.Stub] public CustomScriptAssembly() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.ctor"); }
-        public string FilePath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.FilePath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.FilePath"); } }
-        public string PathPrefix { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.PathPrefix"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.PathPrefix"); } }
-        public string Name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Name"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Name"); } }
-        public string RootNamespace { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.RootNamespace"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.RootNamespace"); } }
-        public string GUID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GUID"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.GUID"); } }
-        public string[] References { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.References"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.References"); } }
-        public string[] AdditionalPrefixes { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AdditionalPrefixes"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AdditionalPrefixes"); } }
-        public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform[] IncludePlatforms { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IncludePlatforms"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IncludePlatforms"); } }
-        public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform[] ExcludePlatforms { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.ExcludePlatforms"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.ExcludePlatforms"); } }
         public global::UnityEditor.Scripting.ScriptCompilation.AssetPathMetaData AssetPathMetaData { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AssetPathMetaData"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AssetPathMetaData"); } }
-        public global::UnityEditor.Compilation.ScriptCompilerOptions CompilerOptions { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.CompilerOptions"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.CompilerOptions"); } }
-        public bool OverrideReferences { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.OverrideReferences"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.OverrideReferences"); } }
-        public string[] PrecompiledReferences { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.PrecompiledReferences"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.PrecompiledReferences"); } }
-        public bool AutoReferenced { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AutoReferenced"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AutoReferenced"); } }
-        public string[] DefineConstraints { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.DefineConstraints"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.DefineConstraints"); } }
-        public global::UnityEditor.Scripting.ScriptCompilation.VersionDefine[] VersionDefines { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.VersionDefines"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.VersionDefine>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.VersionDefines"); } }
-        public string[] ResponseFileDefines { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.ResponseFileDefines"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.ResponseFileDefines"); } }
-        public bool NoEngineReferences { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.NoEngineReferences"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.NoEngineReferences"); } }
-        public bool IsPredefined { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IsPredefined"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.IsPredefined"); } }
-        public global::UnityEditor.Scripting.ScriptCompilation.AssemblyFlags AssemblyFlags { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.AssemblyFlags"); return default; } }
-        public static global::System.Collections.Generic.List<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform> Platforms { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.Platforms"); return new global::System.Collections.Generic.List<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform>(); } }
-        public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform[] DeprecatedPlatforms { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.DeprecatedPlatforms"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform>(); } }
-        public static string[] RenamedPlatforms { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly.RenamedPlatforms"); return global::System.Array.Empty<string>(); } }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class CustomScriptAssemblyData
-    {
-        [global::Unbound.Stub] public string name;
-        [global::Unbound.Stub] public string rootNamespace;
-        [global::Unbound.Stub] public string[] references;
-        [global::Unbound.Stub] public string[] includePlatforms;
-        [global::Unbound.Stub] public string[] excludePlatforms;
-        [global::Unbound.Stub] public bool allowUnsafeCode;
-        [global::Unbound.Stub] public bool overrideReferences;
-        [global::Unbound.Stub] public string[] precompiledReferences;
-        [global::Unbound.Stub] public bool autoReferenced;
-        [global::Unbound.Stub] public string[] defineConstraints;
-        [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.VersionDefine[] versionDefines;
-        [global::Unbound.Stub] public bool noEngineReferences;
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData FromJson(string json) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData.FromJson"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData FromJsonNoFieldValidation(string json) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData.FromJsonNoFieldValidation"); return default; }
-        [global::Unbound.Stub] public void ValidateFields() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData.ValidateFields"); }
-        [global::Unbound.Stub] public static string ToJson(global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData.ToJson"); return default; }
-        [global::Unbound.Stub] public CustomScriptAssemblyData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyData.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial struct CustomScriptAssemblyPlatform
-    {
-        [global::Unbound.Stub] public CustomScriptAssemblyPlatform(string name, string displayName, global::UnityEditor.BuildTarget buildTarget, bool hasSubTarget = false, int subTarget = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.ctor"); }
-        [global::Unbound.Stub] public CustomScriptAssemblyPlatform(string name, global::UnityEditor.BuildTarget buildTarget, bool hasSubTarget = false, int subTarget = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.ctor"); }
-        public string Name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.Name"); return default; } }
-        public string DisplayName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.DisplayName"); return default; } }
-        public global::UnityEditor.BuildTarget BuildTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.BuildTarget"); return default; } }
-        public bool HasSubTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.HasSubTarget"); return default; } }
-        public int SubTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyPlatform.SubTarget"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class CustomScriptAssemblyReference
@@ -36486,23 +36384,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReferenceData FromJson(string json) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReferenceData.FromJson"); return default; }
         [global::Unbound.Stub] public static string ToJson(global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReferenceData data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReferenceData.ToJson"); return default; }
         [global::Unbound.Stub] public CustomScriptAssemblyReferenceData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReferenceData.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class DefineConstraintsHelper
-    {
-        public const string Not = "!";
-        public const string Or = "||";
-        [global::Unbound.Stub] public static readonly char[] k_ValidWhitespaces;
-        [global::Unbound.Stub] public static bool IsDefineConstraintsCompatible(string[] defines, string[] defineConstraints) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.IsDefineConstraintsCompatible"); return default; }
-        [global::Unbound.Stub] public static bool IsDefineConstraintsCompatible_Enumerable(global::System.Collections.Generic.IEnumerable<string> defines, global::System.Collections.Generic.IEnumerable<string> defineConstraints) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.IsDefineConstraintsCompatible_Enumerable"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.DefineConstraintStatus GetDefineConstraintCompatibility(global::System.Collections.Generic.IEnumerable<string> defines, string defineConstraints) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.GetDefineConstraintCompatibility"); return default; }
-        [global::Unbound.Stub] internal static bool IsDefineConstraintValid(string define) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.DefineConstraintsHelper.IsDefineConstraintValid"); return default; }
-        public enum DefineConstraintStatus
-        {
-            Compatible = 0,
-            Incompatible = 1,
-            Invalid = 2,
-        }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class EditorBuildRules
@@ -36570,8 +36451,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public void RequestScriptCompilation(string reason = null, global::UnityEditor.Compilation.RequestScriptCompilationOptions options = (global::UnityEditor.Compilation.RequestScriptCompilationOptions)0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.RequestScriptCompilation"); }
         [global::Unbound.Stub] internal static void ClearBeeBuildArtifacts() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.ClearBeeBuildArtifacts"); }
         [global::Unbound.Stub] public void SetAllUnityAssemblies(global::UnityEditor.Scripting.ScriptCompilation.PrecompiledAssembly[] unityAssemblies) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.SetAllUnityAssemblies"); }
-        [global::Unbound.Stub] public void SetCompileScriptsOutputDirectory(string directory) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.SetCompileScriptsOutputDirectory"); }
-        [global::Unbound.Stub] public string GetCompileScriptsOutputDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.GetCompileScriptsOutputDirectory"); return default; }
         [global::Unbound.Stub] public void GetAssemblyDefinitionReferencesWithMissingAssemblies(out global::System.Collections.Generic.List<global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssemblyReference> referencesWithMissingAssemblies) { referencesWithMissingAssemblies = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.GetAssemblyDefinitionReferencesWithMissingAssemblies"); }
         [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.TargetAssembly GetCustomTargetAssemblyFromName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.GetCustomTargetAssemblyFromName"); return default; }
         [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo[] GetAllCompiledAndResolvedTargetAssemblies(global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options, global::UnityEditor.BuildTarget buildTarget, out global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.CustomScriptAssemblyAndReference[] assembliesWithMissingReference) { assembliesWithMissingReference = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.GetAllCompiledAndResolvedTargetAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo>(); }
@@ -36584,13 +36463,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public void ClearCustomScriptAssemblies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.ClearCustomScriptAssemblies"); }
         [global::Unbound.Stub] public bool IsPathInPackageDirectory(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.IsPathInPackageDirectory"); return default; }
         [global::Unbound.Stub] public void DeleteScriptAssemblies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.DeleteScriptAssemblies"); }
-        [global::Unbound.Stub] public bool TryFindCustomScriptAssemblyFromAssemblyName(string assemblyName, out global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly customScriptAssembly) { customScriptAssembly = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TryFindCustomScriptAssemblyFromAssemblyName"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly FindCustomScriptAssemblyFromAssemblyName(string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.FindCustomScriptAssemblyFromAssemblyName"); return default; }
-        [global::Unbound.Stub] public bool TryFindCustomScriptAssemblyFromScriptPath(string scriptPath, out global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly customScriptAssembly) { customScriptAssembly = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TryFindCustomScriptAssemblyFromScriptPath"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly FindCustomScriptAssemblyFromScriptPath(string scriptPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.FindCustomScriptAssemblyFromScriptPath"); return default; }
         [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly FindCustomTargetAssemblyFromTargetAssembly(global::UnityEditor.Scripting.ScriptCompilation.TargetAssembly assembly) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.FindCustomTargetAssemblyFromTargetAssembly"); return default; }
-        [global::Unbound.Stub] public bool TryFindCustomScriptAssemblyFromAssemblyReference(string reference, out global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly customScriptAssembly) { customScriptAssembly = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TryFindCustomScriptAssemblyFromAssemblyReference"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.CustomScriptAssembly FindCustomScriptAssemblyFromAssemblyReference(string reference) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.FindCustomScriptAssemblyFromAssemblyReference"); return default; }
         [global::Unbound.Stub] public global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.CompileStatus CompileScripts(global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions editorScriptCompilationOptions, global::UnityEditor.BuildTarget platform, int subtarget, string[] extraScriptingDefines) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.CompileScripts"); return default; }
         [global::Unbound.Stub] public void DeleteUnusedAssemblies(global::UnityEditor.Scripting.ScriptCompilation.ScriptAssemblySettings settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.DeleteUnusedAssemblies"); }
         [global::Unbound.Stub] public global::System.Collections.Generic.IEnumerable<string> GetScriptsThatDoNotBelongToAnyAssembly() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilation.GetScriptsThatDoNotBelongToAnyAssembly"); return global::System.Array.Empty<string>(); }
@@ -36678,8 +36551,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static void ClearCustomScriptAssemblies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.ClearCustomScriptAssemblies"); }
         [global::Unbound.Stub] public static void DeleteScriptAssemblies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.DeleteScriptAssemblies"); }
         [global::Unbound.Stub] public static void SetAllUnityAssemblies(global::UnityEditor.Scripting.ScriptCompilation.PrecompiledAssembly[] unityAssemblies) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.SetAllUnityAssemblies"); }
-        [global::Unbound.Stub] public static void SetCompileScriptsOutputDirectory(string directory) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.SetCompileScriptsOutputDirectory"); }
-        [global::Unbound.Stub] public static string GetCompileScriptsOutputDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetCompileScriptsOutputDirectory"); return default; }
         [global::Unbound.Stub] public static void SetAllCustomScriptAssemblyReferenceJsons(string[] allAssemblyReferenceJsons, string[] allAssemblyReferenceJsonContents) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.SetAllCustomScriptAssemblyReferenceJsons"); }
         [global::Unbound.Stub] public static void SetAllCustomScriptAssemblyJsonContents(string[] allAssemblyJsonPaths, string[] allAssemblyJsonContents, string[] guids) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.SetAllCustomScriptAssemblyJsonContents"); }
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo[] GetAllCompiledAndResolvedTargetAssemblies(global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options, global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetAllCompiledAndResolvedTargetAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo>(); }
@@ -36690,7 +36561,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo[] GetTargetAssemblyInfos() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetTargetAssemblyInfos"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo>(); }
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo[] GetCompatibleTargetAssemblyInfos(global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions definesOptions, global::UnityEditor.BuildTarget platform, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetCompatibleTargetAssemblyInfos"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo>(); }
         [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation.TargetAssemblyInfo GetTargetAssembly(string scriptPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetTargetAssembly"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions GetAdditionalEditorScriptCompilationOptions(global::UnityEditor.Compilation.AssembliesType assembliesType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.GetAdditionalEditorScriptCompilationOptions"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ExpressionNotValidException : global::System.Exception
@@ -36806,12 +36676,10 @@ namespace UnityEditor.Scripting.ScriptCompilation
     {
         [global::Unbound.Stub] public ManagedEditorCodeRebuilder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ManagedEditorCodeRebuilder.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class MonoLibraryHelpers
+    unsafe static partial class MonoLibraryHelpers
     {
         [global::Unbound.Stub] public static string[] GetSystemLibraryReferences(global::UnityEditor.ApiCompatibilityLevel apiCompatibilityLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.MonoLibraryHelpers.GetSystemLibraryReferences"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] public static global::System.Collections.Generic.IEnumerable<string> GetEditorExtensionsReferences(global::UnityEditor.ApiCompatibilityLevel apiCompatibilityLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.MonoLibraryHelpers.GetEditorExtensionsReferences"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static string[] GetSystemReferenceDirectories(global::UnityEditor.ApiCompatibilityLevel apiCompatibilityLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.MonoLibraryHelpers.GetSystemReferenceDirectories"); return global::System.Array.Empty<string>(); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class PathMultidimensionalDivisionTree<T>
@@ -36886,14 +36754,7 @@ namespace UnityEditor.Scripting.ScriptCompilation
     }
     unsafe partial class ScriptAssembly
     {
-        [global::Unbound.Stub] public string[] GetAllReferences() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.GetAllReferences"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public global::System.Collections.Generic.IEnumerable<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly> AllRecursiveScripAssemblyReferencesIncludingSelf() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.AllRecursiveScripAssemblyReferencesIncludingSelf"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>(); }
-        [global::Unbound.Stub] public string[] GetResponseFiles() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.GetResponseFiles"); return global::System.Array.Empty<string>(); }
-        public global::UnityEditor.BuildTarget BuildTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.BuildTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.BuildTarget"); } }
-        public global::UnityEditor.Compilation.ScriptCompilerOptions CompilerOptions { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.CompilerOptions"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.CompilerOptions"); } }
-        public string GeneratedResponseFile { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.GeneratedResponseFile"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.GeneratedResponseFile"); } }
         internal global::UnityEditor.Scripting.ScriptCompilation.TargetAssemblyType TargetAssemblyType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.TargetAssemblyType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.TargetAssemblyType"); } }
-        public bool SkipCodeGen { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.SkipCodeGen"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.ScriptAssembly.SkipCodeGen"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ScriptAssemblySettings
@@ -36955,12 +36816,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public bool IsAllowedLastCharacter(char c, bool strict = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.SemVersionTypeTraits.IsAllowedLastCharacter"); return default; }
         [global::Unbound.Stub] public bool IsAllowedCharacter(char c) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.SemVersionTypeTraits.IsAllowedCharacter"); return default; }
         [global::Unbound.Stub] public SemVersionTypeTraits() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.SemVersionTypeTraits.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class SymbolNameRestrictions
-    {
-        [global::Unbound.Stub] public static bool IsValid(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.SymbolNameRestrictions.IsValid"); return default; }
-        [global::Unbound.Stub] public SymbolNameRestrictions() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.SymbolNameRestrictions.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TargetAssembly
@@ -37041,12 +36896,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static void AddTaskToWaitForBeforeFinishing(global::System.Threading.Tasks.Task t) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.UnityBeeDriverProfilerSession.AddTaskToWaitForBeforeFinishing"); }
         [global::Unbound.Stub] public static global::NiceIO.NPath GetTraceEventsOutputForPlayerBuild() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.UnityBeeDriverProfilerSession.GetTraceEventsOutputForPlayerBuild"); return default; }
         public static bool PerformingPlayerBuild { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.UnityBeeDriverProfilerSession.PerformingPlayerBuild"); return default; } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class UnityCodeGenHelpers
-    {
-        [global::Unbound.Stub] public static bool IsCodeGen(string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.UnityCodeGenHelpers.IsCodeGen"); return default; }
-        [global::Unbound.Stub] public static bool IsCodeGenTest(string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.UnityCodeGenHelpers.IsCodeGenTest"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class UnitySpecificCompilerMessages
@@ -37142,15 +36991,6 @@ namespace UnityEditor.Scripting.ScriptCompilation
         [global::Unbound.Stub] public static string FileNameWithoutExtension(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.Utility.FileNameWithoutExtension"); return default; }
         [global::Unbound.Stub] public static bool IsPathsEqual(global::System.ReadOnlySpan<char> left, global::System.ReadOnlySpan<char> right) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.Utility.IsPathsEqual"); return default; }
         [global::Unbound.Stub] public static bool IsPathSeparator(char character) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.Utility.IsPathSeparator"); return default; }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class VersionDefine
-    {
-        [global::Unbound.Stub] public string name;
-        [global::Unbound.Stub] public string expression;
-        [global::Unbound.Stub] public string define;
-        [global::Unbound.Stub] public VersionDefine() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Scripting.ScriptCompilation.VersionDefine.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct VersionDefineExpression<TVersion> where TVersion : struct, global::UnityEditor.Scripting.ScriptCompilation.IVersion<TVersion>
@@ -40718,34 +40558,6 @@ namespace UnityEditor.Utils
         UseAlpha = 4,
         UseIndexed = 8,
         ClearAlpha = 16,
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class MonoInstallationFinder
-    {
-        public const string MonoInstallation = "Mono";
-        public const string MonoBleedingEdgeInstallation = "MonoBleedingEdge";
-        [global::Unbound.Stub] public static string GetFrameWorksFolder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetFrameWorksFolder"); return default; }
-        [global::Unbound.Stub] public static string GetProfileDirectory(string profile) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetProfileDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetProfileDirectory(string profile, string monoInstallation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetProfileDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetProfilesDirectory(string monoInstallation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetProfilesDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetEtcDirectory(string monoInstallation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetEtcDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetMonoInstallation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetMonoInstallation"); return default; }
-        [global::Unbound.Stub] public static string GetMonoBleedingEdgeInstallation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetMonoBleedingEdgeInstallation"); return default; }
-        [global::Unbound.Stub] public static string GetMonoInstallation(string monoName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.GetMonoInstallation"); return default; }
-        [global::Unbound.Stub] public MonoInstallationFinder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.MonoInstallationFinder.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class NetStandardFinder
-    {
-        public const string NetStandardInstallation = "NetStandard";
-        [global::Unbound.Stub] public static string GetReferenceDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetReferenceDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetCompatShimsDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetCompatShimsDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetNetStandardCompatShimsDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetNetStandardCompatShimsDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetNetStandardExtensionsDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetNetStandardExtensionsDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetNetStandardEditorExtensionsDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetNetStandardEditorExtensionsDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetDotNetFrameworkCompatShimsDirectory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetDotNetFrameworkCompatShimsDirectory"); return default; }
-        [global::Unbound.Stub] public static string GetNetStandardInstallation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.GetNetStandardInstallation"); return default; }
-        [global::Unbound.Stub] public NetStandardFinder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Utils.NetStandardFinder.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class PerformanceChecks
