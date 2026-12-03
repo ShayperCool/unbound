@@ -1921,6 +1921,16 @@ namespace Unbound.Runtime
         internal const string EmbreeGpuBvhFamily = "6000.0";
         internal static bool EmbreeGpuBvhMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.WebCamTexture"/> default linear buffer
+        /// <c>graphicsFormat</c>, <c>isReadable</c>, no-camera <c>deviceName</c>,
+        /// <c>autoFocusPoint</c>/<c>internalAutoFocusPoint</c>, and non-running
+        /// <c>GetPixel</c>/<c>GetPixels</c>/<c>GetPixels32</c> behaviour measured on Unity
+        /// 6000.0.71f1 (<c>tests/projects/webcamdefaults</c>). Other release families keep the
+        /// unmeasured defaults and report <c>Stubs.NotImplemented</c> on pixel readbacks and
+        /// <c>internalAutoFocusPoint</c>.</summary>
+        internal const string WebCamTextureDefaultsFamily = "6000.0";
+        internal static bool WebCamTextureDefaultsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

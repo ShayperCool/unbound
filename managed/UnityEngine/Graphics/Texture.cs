@@ -84,8 +84,9 @@ namespace UnityEngine
             if (changed && Compat.AssetEditsMeasured && IsNativeAsset) MarkAssetEdited();
         }
         public Vector2 texelSize => new Vector2(m_Width > 0 ? 1f / m_Width : 0f, m_Height > 0 ? 1f / m_Height : 0f);
-        [Unbound.EditorFaithful("the base answer, as Unity's: render and webcam textures are not CPU-readable; the readable texture classes override it")]
-        public virtual bool isReadable => false;
+        [Unbound.EditorFaithful("the base answer, as Unity's: render textures are not CPU-readable; readable texture classes (including Texture2D and WebCamTexture) override it")]
+        public virtual bool isReadable => IsReadableOf();
+        internal virtual bool IsReadableOf() => false;
         public virtual GraphicsFormat graphicsFormat => GraphicsFormatOf();
         internal virtual GraphicsFormat GraphicsFormatOf() => GraphicsFormat.R8G8B8A8_SRGB;
         public GraphicsTexture graphicsTexture => GraphicsTexture.Wrap(this);

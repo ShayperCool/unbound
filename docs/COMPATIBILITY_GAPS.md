@@ -455,7 +455,10 @@ Each of these turns a class of silent gaps into a list that keeps itself up to d
       Particle missing-owner reads and removed accessors select the measured release; constructor
       values reuse the initialization mechanism. Other releases retain their prior paths.
       Inactive particle gradient color storage and inherited Renderer state remain queued,
-      alongside WebCamTexture device/resource state and remaining UnityEditor inspector,
+      alongside live WebCamTexture camera capture (no-camera defaults, `graphicsFormat`,
+      `isReadable`, `isDataSRGB`, `deviceName`, `autoFocusPoint`, and non-running pixel
+      readbacks are measured on 6000.0 in `tests/projects/webcamdefaults`, retiring the
+      3 `WebCamTexture` `defaultstate` rows) and remaining UnityEditor inspector,
       view, stage and window UI contexts. Importer backing, constructor errors and null
       strings match the measured release; removed window/texture settings share a
       measured mechanism. Other releases keep their previous wrapper and setting paths.

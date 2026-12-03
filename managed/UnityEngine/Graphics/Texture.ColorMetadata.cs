@@ -14,6 +14,7 @@ namespace UnityEngine
             Texture2DArray array => !array.m_Linear,
             CubemapArray cubeArray => !cubeArray.m_Linear,
             Texture3D volume => !volume.m_Linear,
+            WebCamTexture webcam when Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured => webcam.IsDataSrgb(),
             _ => GraphicsFormatUtility.IsSRGBFormat(GraphicsFormatOf()),
         };
     }

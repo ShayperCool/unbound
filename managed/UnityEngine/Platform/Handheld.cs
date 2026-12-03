@@ -45,9 +45,13 @@ namespace UnityEngine
         public Resolution[] availableResolutions => m_Resolutions;
     }
 
-    [Unbound.EditorFaithful("measured: tests/projects/platform on a machine without a camera; Play and devices warn where one exists")]
+    [Unbound.EditorFaithful("measured: tests/projects/platform and tests/projects/webcamdefaults on a machine without a camera; Play and devices warn where one exists")]
     public sealed partial class WebCamTexture : Texture
     {
+        const string NoCameraDeviceName = "no camera available.";
+        // Linear buffer format of Unity 6000.0.71f1's WebCamTexture backing buffer (TextureFormat.ARGB32 linear).
+        const Experimental.Rendering.GraphicsFormat DefaultBufferGraphicsFormat = (Experimental.Rendering.GraphicsFormat)88;
+
         string m_DeviceName;
         int m_RequestedWidth;
         int m_RequestedHeight;
@@ -56,7 +60,7 @@ namespace UnityEngine
 
         public WebCamTexture(string deviceName, int requestedWidth, int requestedHeight, int requestedFPS)
         {
-            m_DeviceName = deviceName;
+            m_DeviceName = deviceName ?? "";
             m_RequestedWidth = requestedWidth;
             m_RequestedHeight = requestedHeight;
             m_RequestedFPS = requestedFPS;
@@ -73,11 +77,12 @@ namespace UnityEngine
         /// has a camera the Editor would stream from it, which Unbound does not do yet.</summary>
         public void Play()
         {
+            ThrowIfDestroyed();
             if (HasVideoDevices()) Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.Play (camera capture)");
         }
 
-        public void Pause() { }
-        public void Stop() { }
+        public void Pause() => ThrowIfDestroyed();
+        public void Stop() => ThrowIfDestroyed();
 
         static bool HasVideoDevices()
         {
@@ -93,16 +98,147 @@ namespace UnityEngine
                 return Array.Empty<WebCamDevice>();
             }
         }
-        public bool isPlaying => false;
-        public string deviceName { get => m_DeviceName; set => m_DeviceName = value; }
-        public float requestedFPS { get => m_RequestedFPS; set => m_RequestedFPS = value; }
-        public int requestedWidth { get => m_RequestedWidth; set => m_RequestedWidth = value; }
-        public int requestedHeight { get => m_RequestedHeight; set => m_RequestedHeight = value; }
-        public int videoRotationAngle => 0;
-        public bool videoVerticallyMirrored => false;
-        public bool didUpdateThisFrame => false;
-        public Vector2? autoFocusPoint { get => m_AutoFocusPoint; set => m_AutoFocusPoint = value; }
-        public bool isDepth => false;
+
+        internal override bool IsReadableOf()
+        {
+            ThrowIfDestroyed();
+            return Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured ? true : base.IsReadableOf();
+        }
+
+        internal bool IsDataSrgb()
+        {
+            ThrowIfDestroyed();
+            return true;
+        }
+
+        internal override Experimental.Rendering.GraphicsFormat GraphicsFormatOf()
+        {
+            ThrowIfNullArgument(this, "texture");
+            return Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured ? DefaultBufferGraphicsFormat : base.GraphicsFormatOf();
+        }
+
+        public bool isPlaying
+        {
+            get
+            {
+                ThrowIfDestroyed();
+                return false;
+            }
+        }
+
+        public string deviceName
+        {
+            get
+            {
+                ThrowIfDestroyed();
+                if (!string.IsNullOrEmpty(m_DeviceName)) return m_DeviceName;
+                if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured) return m_DeviceName ?? "";
+                var list = devices;
+                return list.Length > 0 ? list[0].name : NoCameraDeviceName;
+            }
+            set
+            {
+                ThrowIfDestroyed();
+                m_DeviceName = value ?? "";
+            }
+        }
+
+        public float requestedFPS { get { ThrowIfDestroyed(); return m_RequestedFPS; } set { ThrowIfDestroyed(); m_RequestedFPS = value; } }
+        public int requestedWidth { get { ThrowIfDestroyed(); return m_RequestedWidth; } set { ThrowIfDestroyed(); m_RequestedWidth = value; } }
+        public int requestedHeight { get { ThrowIfDestroyed(); return m_RequestedHeight; } set { ThrowIfDestroyed(); m_RequestedHeight = value; } }
+        public int videoRotationAngle { get { ThrowIfDestroyed(); return 0; } }
+        public bool videoVerticallyMirrored { get { ThrowIfDestroyed(); return false; } }
+        public bool didUpdateThisFrame { get { ThrowIfDestroyed(); return false; } }
+
+        internal Vector2 internalAutoFocusPoint
+        {
+            [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+            get
+            {
+                ThrowIfDestroyed();
+                if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.internalAutoFocusPoint");
+                    return default;
+                }
+                return new Vector2(-1f, -1f);
+            }
+            [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+            set
+            {
+                ThrowIfDestroyed();
+                if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.internalAutoFocusPoint");
+                }
+            }
+        }
+
+        public Vector2? autoFocusPoint
+        {
+            get
+            {
+                if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured) return m_AutoFocusPoint;
+                Vector2 p = internalAutoFocusPoint;
+                return p.x < 0f ? null : p;
+            }
+            set
+            {
+                if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+                {
+                    m_AutoFocusPoint = value;
+                    return;
+                }
+                internalAutoFocusPoint = !value.HasValue ? new Vector2(-1f, -1f) : value.Value;
+            }
+        }
+
+        public bool isDepth { get { ThrowIfDestroyed(); return false; } }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+        public Color GetPixel(int x, int y)
+        {
+            ThrowIfDestroyed();
+            if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixel");
+                return default;
+            }
+            return Color.black;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+        public Color[] GetPixels() => GetPixels(0, 0, width, height);
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+        public Color[] GetPixels(int x, int y, int blockWidth, int blockHeight)
+        {
+            ThrowIfDestroyed();
+            if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels");
+                return Array.Empty<Color>();
+            }
+            throw new ArgumentException($"WebCamTexture.GetPixels: webcam is not running. (Texture '{name}')");
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+        public Color32[] GetPixels32() => GetPixels32(null);
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.WebCamTextureDefaultsFamily)]
+        public Color32[] GetPixels32(Color32[] colors)
+        {
+            ThrowIfDestroyed();
+            if (!Unbound.Runtime.Compat.WebCamTextureDefaultsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WebCamTexture.GetPixels32");
+                return Array.Empty<Color32>();
+            }
+            int required = m_Width * m_Height;
+            if (colors != null && colors.Length < required)
+                throw new ArgumentException($"WebCamTexture.GetPixels32: the size of data to be written is outside the target buffer bounds. (Texture '{name}')");
+            throw new ArgumentException($"WebCamTexture.GetPixels32: webcam is not running. (Texture '{name}')");
+        }
     }
 }
 
