@@ -1,0 +1,26 @@
+{
+  "commands": [
+    "python3 tests/projects/terrainwizardslayers/run.py gate"
+  ],
+  "summary": "terrainwizardslayers: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/Editors.cs",
+    "managed/UnityEngine/Editor/EditorWindow.cs",
+    "managed/UnityEngine/Editor/PreviewGUI.cs",
+    "managed/UnityEngine/Editor/ScriptableWizard.cs",
+    "managed/UnityEngine/Editor/SerializedPropertyTree.cs",
+    "managed/UnityEngine/Editor/TerrainLayerInspector.cs",
+    "managed/UnityEngine/Editor/TerrainLayerUtility.cs",
+    "managed/UnityEngine/Editor/TerrainToolShortcutContext.cs",
+    "managed/UnityEngine/Editor/TerrainWizards.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Terrain/TerrainData.cs",
+    "managed/UnityEngine/Terrain/TerrainLayer.cs",
+    "managed/UnityEngine/Terrain/TerrainTypes.cs",
+    "tests/projects/terrainwizardslayers/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
