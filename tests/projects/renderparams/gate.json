@@ -9,7 +9,6 @@
     "managed/UnityEngine/Graphics/FrameBuilder.cs",
     "managed/UnityEngine/Graphics/FrameBuilder.CameraTextures.cs",
     "managed/UnityEngine/Graphics/CommandBuffer.cs",
-    "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
     "managed/UnityEngine/Graphics/CommandStream.cs",
     "tests/projects/rendersettingssun/Assets/Scenes/",
     "tests/projects/rendersettingssun/Assets/Scenes.meta",

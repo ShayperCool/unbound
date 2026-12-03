@@ -242,6 +242,31 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void LeftOutExcludesMotionVectorObjectsOnlyWhenPassEnabled()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var enabledMat = MakeMaterial();
+            var disabledMat = MakeMaterial();
+            disabledMat.SetShaderPassEnabled("MotionVectors", false);
+
+            var drawing = default(DrawingSettings);
+            var range = RenderQueueRange.all;
+
+            var camItem = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Camera };
+            var objEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
+            var forceEnabled = new FrameBuilder.DrawItem { Material = enabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+            var objDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.Object };
+            var forceDisabled = new FrameBuilder.DrawItem { Material = disabledMat, Queue = 2000, MotionVectorMode = MotionVectorGenerationMode.ForceNoMotion };
+
+            Assert.False(FrameBuilder.LeftOut(camItem, range, drawing, motion: false, excludeMotion: true));
+            Assert.True(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: true));
+            Assert.True(FrameBuilder.LeftOut(forceEnabled, range, drawing, motion: false, excludeMotion: true));
+            Assert.False(FrameBuilder.LeftOut(objDisabled, range, drawing, motion: false, excludeMotion: true));
+            Assert.False(FrameBuilder.LeftOut(forceDisabled, range, drawing, motion: false, excludeMotion: true));
+            Assert.False(FrameBuilder.LeftOut(objEnabled, range, drawing, motion: false, excludeMotion: false));
+        }
+
+        [Fact]
         public void UnmeasuredReleaseRetainsWarnUnhonouredAndSkipsMeasuredQueuedMotionAndPriority()
         {
             var logs = new List<string>();
