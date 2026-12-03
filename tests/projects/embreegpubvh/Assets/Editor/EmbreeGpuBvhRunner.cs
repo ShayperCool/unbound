@@ -210,6 +210,23 @@ public static class EmbreeGpuBvhRunner
             lowOpts.quality = GpuBvhBuildQuality.Low;
             Emit("build.four.low", TryEval(() => FmtWords(GpuBvh.Build(lowOpts, four))));
 
+            var max8Opts = new GpuBvhBuildOptions
+            {
+                quality = GpuBvhBuildQuality.Medium,
+                minLeafSize = 1,
+                maxLeafSize = 8,
+                allowPrimitiveSplits = false,
+                isTopLevel = false,
+            };
+            Emit("build.eight.max8", TryEval(() => FmtWords(GpuBvh.Build(max8Opts, eight))));
+            var coincident = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 3u },
+            };
+            Emit("build.coincident.three", TryEval(() => FmtWords(GpuBvh.Build(baseOpts, coincident))));
+
             s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
             File.WriteAllText(Path.Combine(dir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
         }

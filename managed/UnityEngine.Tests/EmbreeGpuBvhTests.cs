@@ -73,7 +73,7 @@ namespace UnityEngine.Tests
             Assert.Equal(2147483658u, wTwoTlas[16]);
             Assert.Equal(2147483668u, wTwoTlas[17]);
 
-            // Degenerate coincident/zero-area primitives do not loop or throw.
+            // Degenerate coincident/zero-area primitives do not loop or throw and match Unity's BFS order.
             var coincident = new[]
             {
                 new GpuBvhPrimitiveDescriptor { lowerBound = Vector3.zero, upperBound = Vector3.zero, primID = 1u },
@@ -82,6 +82,17 @@ namespace UnityEngine.Tests
             };
             uint[] wDeg = GpuBvh.Build(opts, coincident);
             Assert.Equal(16 + 2 * 16 + 3 * 4, wDeg.Length);
+            Assert.Equal(1u, wDeg[16]);
+            Assert.Equal(2147483648u, wDeg[17]);
+            Assert.Equal(2147483649u, wDeg[32]);
+            Assert.Equal(2147483650u, wDeg[33]);
+            Assert.Equal(1u, wDeg[51]);
+            Assert.Equal(2u, wDeg[55]);
+            Assert.Equal(3u, wDeg[59]);
+
+            // Zero leaf sizes are clamped to 1 rather than crashing.
+            uint[] wZero = GpuBvh.Build(default(GpuBvhBuildOptions), two);
+            Assert.Equal(wTwoBlas, wZero);
         }
 
         [Fact]
