@@ -922,6 +922,7 @@ namespace UnityEngine
             // While the count is above zero each such lane also fires the system's Death
             // sub-emitters (6000.0.71f1, tests/projects/particlemeshshape texture/clip/deathsub:
             // six discarded lanes of a ten-particle burst emit six Death bursts).
+            StartLights(aligned, count, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             int prefix = SettleBatch(start, aligned, ref count, deathSubs);
             for (int i = start; i < m_Count; i++)
@@ -1279,6 +1280,8 @@ namespace UnityEngine
                     RemoveNewborn(index, ref firstDiscarded);
                 else StartTrail(ref m_Particles[index], simulate ? trailBirthPosition : null);
             }
+            int emitted = m_Count - ringStart;
+            if (emitted > 0) StartLights(ringStart, emitted, (emitted + 3) & ~3);
             // Particles the shape texture discarded leave after the whole call, in ascending
             // slot order, each taking the last particle in (6000.0.71f1,
             // tests/projects/particlemeshshape texture/clip/emit).
@@ -2675,7 +2678,13 @@ namespace UnityEngine
                 else if (alive && CatchUp(ref p, birthCatchup >= 0f ? birthCatchup : eventCatchup, prewarm, ref context)) StartTrail(ref p);
                 else RemoveAt(index);
             }
-            if (!batched) return;
+            if (!batched)
+            {
+                int subEmitted = m_Count - start;
+                if (subEmitted > 0) StartLights(start, subEmitted, (subEmitted + 3) & ~3);
+                return;
+            }
+            StartLights(aligned, used, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             SettleBatch(start, aligned, ref used, deathSubs);
             m_MarkedFrom = outerMarkedFrom;

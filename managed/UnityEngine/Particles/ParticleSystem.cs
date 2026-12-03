@@ -526,6 +526,8 @@ namespace UnityEngine
                 ParticleSystemManager.SendJobMessage(ps);
             }
             foreach (var ps in systems) ps.CompleteManagedJobs();
+            if (Compat.RenderingMeasured)
+                foreach (var ps in systems) ps.UpdateModuleLights();
         }
 
         // Measured Simulate histories: Birth children advance their existing particles
@@ -743,6 +745,7 @@ namespace UnityEngine
             m_Count = 0;
             m_RingIndex = 0;
             ClearTrails();
+            DisableModuleLights();
         }
 
         SlotMark[] SlotMarks(int count)
@@ -864,6 +867,7 @@ namespace UnityEngine
             var noiseSum = m_Particles[index].m_NoiseSum;
             var noiseImpulse = m_Particles[index].m_NoiseImpulse;
             int trail = live ? m_Particles[index].m_TrailId : 0;
+            uint lightFlag = live ? (m_Particles[index].m_Flags & Particle.FlagHasLight) : 0u;
             uint slotSeed = m_Particles[index].m_RandomSeed;
             m_Particles[index] = particle;
             m_Particles[index].m_NoiseSum = noiseSum;
@@ -871,7 +875,7 @@ namespace UnityEngine
             m_Particles[index].m_TrailId = trail;
             // What was written is a particle, not a carrier: one written dead leaves at once (with
             // its slot's trail), one written alive makes the slot's fading trail live again.
-            m_Particles[index].m_Flags &= ~Particle.FlagOrphanTrail;
+            m_Particles[index].m_Flags = (m_Particles[index].m_Flags & ~(Particle.FlagOrphanTrail | Particle.FlagHasLight)) | lightFlag;
             var held = trail > 0 && trail <= m_TrailList.Count ? m_TrailList[trail - 1] : null;
             if (held != null)
             {
@@ -1052,6 +1056,8 @@ namespace UnityEngine
             m_ShapeRandom3 = m_ShapeRandom[3],
             m_ShapeRandomReady = m_ShapeRandomReady,
             m_MeshVertexCursor = m_MeshVertexCursor,
+            m_LightsRandom = m_LightsRandom,
+            m_LightAccumulator = m_LightAccumulator,
         };
 
         public void SetPlaybackState(PlaybackState playbackState)
@@ -1084,6 +1090,8 @@ namespace UnityEngine
             m_ShapeRandom[3] = playbackState.m_ShapeRandom3;
             m_ShapeRandomReady = playbackState.m_ShapeRandomReady;
             m_MeshVertexCursor = playbackState.m_MeshVertexCursor;
+            m_LightsRandom = playbackState.m_LightsRandom;
+            m_LightAccumulator = playbackState.m_LightAccumulator;
         }
 
         public Trails GetTrails()
