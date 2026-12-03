@@ -1,0 +1,11 @@
+{
+  "commands": [
+    "python3 tests/projects/profilerview/run.py gate"
+  ],
+  "summary": "profilerview: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/ProfilerModuleTypes.cs",
+    "managed/UnityEngine/Profiling/MemoryProfiler.cs",
+    "tests/projects/profilerview/"
+  ]
+}
