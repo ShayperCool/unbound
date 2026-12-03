@@ -1,0 +1,16 @@
+{
+  "name": "ProbeRuntimeAsm",
+  "rootNamespace": "Probe.Rt",
+  "references": [],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "!PROBE_EXCLUDED"
+  ],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

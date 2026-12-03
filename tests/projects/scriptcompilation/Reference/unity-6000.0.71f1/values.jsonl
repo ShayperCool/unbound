@@ -1,0 +1,108 @@
+{"k":"mif.const.mono","v":"Mono"}
+{"k":"mif.const.be","v":"MonoBleedingEdge"}
+{"k":"mif.frameworksEqContents","v":"True"}
+{"k":"mif.mono","v":"Mono"}
+{"k":"mif.be","v":"MonoBleedingEdge"}
+{"k":"mif.custom","v":"CustomMono"}
+{"k":"mif.profile1","v":"Mono/lib/mono/4.5"}
+{"k":"mif.profile2","v":"MonoBleedingEdge/lib/mono/4.5"}
+{"k":"mif.profiles","v":"MonoBleedingEdge/lib/mono"}
+{"k":"mif.etc","v":"MonoBleedingEdge/etc/mono"}
+{"k":"nsf.const","v":"NetStandard"}
+{"k":"nsf.install","v":"NetStandard"}
+{"k":"nsf.ref","v":"NetStandard/ref/2.1.0"}
+{"k":"nsf.compat","v":"compat/2.1.0/shims"}
+{"k":"nsf.nsCompat","v":"NetStandard/compat/2.1.0/shims/netstandard"}
+{"k":"nsf.nsExt","v":"NetStandard/Extensions/2.0.0"}
+{"k":"nsf.nsEdExt","v":"NetStandard/EditorExtensions"}
+{"k":"nsf.netfxCompat","v":"NetStandard/compat/2.1.0/shims/netfx"}
+{"k":"sysdir.netstandard","v":"NetStandard/ref/2.1.0|NetStandard/compat/2.1.0/shims/netstandard|NetStandard/Extensions/2.0.0|NetStandard/EditorExtensions|NetStandard/compat/2.1.0/shims/netfx"}
+{"k":"sysdir.net48","v":"UnityReferenceAssemblies/unity-4.8-api|UnityReferenceAssemblies/unity-4.8-api/Facades"}
+{"k":"clf.quote.plain","v":"\"abc\""}
+{"k":"clf.quote.dquote","v":"'a\"b'"}
+{"k":"clf.quote.both","v":"<null>"}
+{"k":"clf.win.empty","v":"\"\""}
+{"k":"clf.win.plain","v":"plain123"}
+{"k":"clf.win.underscore","v":"\"a_b\""}
+{"k":"clf.win.space","v":"\"a b\""}
+{"k":"clf.win.dquote","v":"\"a\"\"b\""}
+{"k":"clf.win.ctrl","v":"\"a\u001b\""}
+{"k":"clf.win.ctrl01","v":"\"\""}
+{"k":"clf.prep","v":"\"Assets/Scripts/ScriptCompilationProbe.cs\""}
+{"k":"mp.c5.setup","v":"True"}
+{"k":"mp.c5.file","v":"/fake/mono/bin/mono"}
+{"k":"mp.c5.args","v":"\"/fake/tool.exe\" --arg 1"}
+{"k":"mp.c5.wdEqProj","v":"True"}
+{"k":"mp.c5.flags","v":"True|False|True|True"}
+{"k":"mp.c5.monoPath","v":"/fake/mono/lib/mono/4.5"}
+{"k":"mp.c5.monoCfg","v":"/fake/mono/etc"}
+{"k":"mp.c5.tag","v":"yes"}
+{"k":"mp.c6.noEnv","v":"True|True"}
+{"k":"eci.out.orig","v":"Library/ScriptAssemblies"}
+{"k":"eci.out.custom","v":"Temp/ProbeScriptOut"}
+{"k":"eci.out.emptyEcThrows","v":"EX:Exception:Must set an output directory through SetCompileScriptsOutputDirectory before compiling"}
+{"k":"eci.out.emptyEci","v":""}
+{"k":"eci.opts.Editor","v":"True|True"}
+{"k":"eci.opts.Player","v":"False|True"}
+{"k":"eci.opts.PlayerWithoutTestAssemblies","v":"False|False"}
+{"k":"csa.fromData.name","v":"SampleAsm|Sample.NS|0123456789abcdef0123456789abcdef"}
+{"k":"csa.fromData.paths","v":"Assets/Sample/SampleAsm.asmdef|Assets/Sample/"}
+{"k":"csa.fromData.refs","v":"Unity.RenderPipelines.Lightweight.Runtime,Unity.RenderPipelines.Universal.Runtime"}
+{"k":"csa.fromData.precomp","v":"Alpha.dll,Beta.dll"}
+{"k":"csa.fromData.flags","v":"EditorOnly, UserAssembly, ExplicitlyReferenced, ExplicitReferences, NoEngineReferences"}
+{"k":"csa.fromData.compatEd","v":"True"}
+{"k":"csa.fromData.unsafe","v":"True"}
+{"k":"csa.fromData.null","v":"True"}
+{"k":"csa.legacy","v":"UnityEngine.TestRunner,UnityEditor.TestRunner|nunit.framework.dll|UNITY_INCLUDE_TESTS|False|True"}
+{"k":"csa.err.noName","v":"EX:Exception:Required property 'name' not set"}
+{"k":"csa.err.bothPlat","v":"EX:Exception:Both 'excludePlatforms' and 'includePlatforms' are set."}
+{"k":"csa.err.codegen","v":"EX:Exception:Assembly 'Unity.Foo.CodeGen' is a CodeGen assembly and cannot be Auto Referenced"}
+{"k":"csa.create","v":"CreatedAsm|CreatedAsm|Assets/CreatedDir/|Assets/CreatedDir/|True|UserAssembly"}
+{"k":"csa.dep","v":"True|True|False"}
+{"k":"csa.plat.NoTarget","v":"Editor|Editor|False|0"}
+{"k":"csa.plat.StandaloneWindows","v":"WindowsStandalone32|Windows 32-bit|False|0"}
+{"k":"csa.plat.StandaloneWindows64","v":"WindowsStandalone64|Windows 64-bit|False|0"}
+{"k":"csa.plat.StandaloneOSX","v":"macOSStandalone|macOS|False|0"}
+{"k":"csa.plat.StandaloneLinux64","v":"LinuxStandalone64|Linux|False|0"}
+{"k":"csa.plat.Android","v":"Android|Android™|False|0"}
+{"k":"csa.plat.iOS","v":"iOS|iOS|False|0"}
+{"k":"csa.plat.WebGL","v":"WebGL|WebGL|False|0"}
+{"k":"csa.plat.WSAPlayer","v":"WSA|Universal Windows Platform|False|0"}
+{"k":"csa.plat.tvOS","v":"tvOS|tvOS|False|0"}
+{"k":"dch.compat","v":"True|False|True"}
+{"k":"dch.valid","v":"True|True|True|False|False"}
+{"k":"dch.status","v":"Compatible|Incompatible|Invalid"}
+{"k":"cg.vals","v":"True|True|False|True|True"}
+{"k":"ap.cmp","v":"True|My.Asm|My.Asm"}
+{"k":"ec.find.editor","v":"ProbeEditorAsm|Probe.Ed|Assets/EditorAsm/ProbeEditorAsm.asmdef|Assets/EditorAsm/|EditorOnly, UserAssembly, ExplicitlyReferenced, ExplicitReferences, NoEngineReferences|True|False|True|False|0||True|True"}
+{"k":"ec.find.runtime","v":"ProbeRuntimeAsm|Probe.Rt|Assets/RuntimeAsm/ProbeRuntimeAsm.asmdef|Assets/RuntimeAsm/|UserAssembly|False|True|False|False|0||False|True"}
+{"k":"ec.find.consumer","v":"ProbeConsumerAsm||Assets/ConsumerAsm/ProbeConsumerAsm.asmdef|Assets/ConsumerAsm/|UserAssembly|False|True|False|False|0|ProbeRuntimeAsm|False|True"}
+{"k":"ec.find.predef","v":"Assembly-CSharp|True|UserAssembly, ExplicitlyReferenced"}
+{"k":"ec.find.abs","v":"<null>"}
+{"k":"ec.find.missing","v":"Assembly-CSharp|True"}
+{"k":"ec.find.edPredef","v":"Assembly-CSharp-Editor|True"}
+{"k":"ec.find.fpPredef","v":"Assembly-CSharp-firstpass|True"}
+{"k":"ec.find.fpEdPredef","v":"Assembly-CSharp-Editor-firstpass|True"}
+{"k":"ec.find.unkPkg","v":"<null>"}
+{"k":"ec.tryPath.editor","v":"True|ProbeEditorAsm"}
+{"k":"ec.tryPath.runtime","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryPath.predef","v":"False|<null>"}
+{"k":"ec.tryPath.missing","v":"False|<null>"}
+{"k":"ec.tryName.name","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryName.dll","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryName.missing","v":"False|<null>"}
+{"k":"ec.tryRef.name","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryRef.guid","v":"True|ProbeRuntimeAsm"}
+{"k":"ec.tryRef.badGuid","v":"False|<null>"}
+{"k":"cp.sa.ed.ProbeEditorAsm.dll","v":"Library/ScriptAssemblies/ProbeEditorAsm.dll|Assets/EditorAsm/|Assets/EditorAsm/ProbeEditorAsm.asmdef|Probe.Ed|True|True|"}
+{"k":"cp.sa.ed.ProbeRuntimeAsm.dll","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Assets/RuntimeAsm/|Assets/RuntimeAsm/ProbeRuntimeAsm.asmdef|Probe.Rt|False|False|"}
+{"k":"cp.sa.ed.ProbeConsumerAsm.dll","v":"Library/ScriptAssemblies/ProbeConsumerAsm.dll|Assets/ConsumerAsm/|Assets/ConsumerAsm/ProbeConsumerAsm.asmdef||False|False|ProbeRuntimeAsm.dll"}
+{"k":"cp.sa.cons.hasRtRef","v":"True"}
+{"k":"cp.sa.cons.recursive","v":"ProbeConsumerAsm.dll,ProbeRuntimeAsm.dll"}
+{"k":"cp.sa.opts.ed","v":"True|True|True"}
+{"k":"cp.sa.opts.pl","v":"False|True|True"}
+{"k":"cp.sa.player","v":"False|True|True"}
+{"k":"cp.toAsm.ProbeEditorAsm","v":"Library/ScriptAssemblies/ProbeEditorAsm.dll|Probe.Ed|EditorAssembly|True||Assets/EditorAsm/EditorAsmMarker.cs"}
+{"k":"cp.toAsm.ProbeRuntimeAsm","v":"Library/ScriptAssemblies/ProbeRuntimeAsm.dll|Probe.Rt|None|False||Assets/RuntimeAsm/RuntimeAsmMarker.cs"}
+{"k":"cp.toAsm.ProbeConsumerAsm","v":"Library/ScriptAssemblies/ProbeConsumerAsm.dll||None|False|ProbeRuntimeAsm|Assets/ConsumerAsm/ConsumerAsmMarker.cs"}
+{"k":"complete","v":true}
