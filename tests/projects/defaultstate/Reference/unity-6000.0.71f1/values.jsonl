@@ -18568,4 +18568,6 @@
 {"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/lowerBound","status":"value","value":"UnityEngine.Vector3{x=0;y=0;z=0}"}
 {"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/primID","status":"value","value":"0"}
 {"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/upperBound","status":"value","value":"UnityEngine.Vector3{x=0;y=0;z=0}"}
+{"key":"UnityEngine.Experimental.Audio.AudioSampleProvider/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEngine.Experimental.Video.VideoPlayerExtensions/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

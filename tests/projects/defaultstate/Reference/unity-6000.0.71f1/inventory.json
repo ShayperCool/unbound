@@ -5647,6 +5647,12 @@
       "type": "UnityEngine.Experimental.Animations.AnimationPlayableOutputExtensions"
     },
     {
+      "category": "class",
+      "module": "UnityEngine.AudioModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEngine.Experimental.Audio.AudioSampleProvider"
+    },
+    {
       "category": "struct",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
@@ -5753,6 +5759,12 @@
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
       "type": "UnityEngine.Experimental.Rendering.GraphicsFormatUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.VideoModule",
+      "status": "static",
+      "type": "UnityEngine.Experimental.Video.VideoPlayerExtensions"
     },
     {
       "category": "struct",
