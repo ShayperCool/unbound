@@ -1737,11 +1737,15 @@ namespace Unbound.Runtime
         /// <c>TerrainUtility.ValidTerrainsExist</c>/<c>ClearConnectivity</c>/<c>CollectTerrains</c>,
         /// <c>ITerrainPaintToolWithOverlays</c>, <c>TerrainPaintTool&lt;T&gt;</c>,
         /// <c>TerrainPaintToolWithOverlaysBase</c>/<c>TerrainPaintToolWithOverlays&lt;T&gt;</c>,
-        /// <c>BrushesOverlay</c>, <c>PaintDetailsToolUtility</c>, <c>TerrainInspectorUtility</c>,
+        /// <c>BrushesOverlay</c>, <c>PaintDetailsToolUtility</c> (including
+        /// <c>ClampedDetailPatchesGUI</c>/<c>DrawClampedDetailPatchGUI</c>),
+        /// <c>TerrainData.GetClampedDetailPatches</c>, <c>AnnotationWindow.ShowTerrainDebugWarnings</c>,
+        /// <c>TerrainInspectorUtility</c>,
         /// <c>TerrainEditorUtility</c>, <c>PaintTreesUtils</c>, <c>TerrainInspectorUtil</c>,
         /// <c>GraphicsSettings.GetDefaultMaterial</c>/<c>GetDefaultShader</c>,
         /// <c>ShaderUtil.HasTangentChannel</c>, and <c>EditorGUILayout.PowerSlider</c>) measured on
-        /// Unity 6000.0.71f1 (<c>tests/projects/terraintoolsstatic</c>). Other release families report
+        /// Unity 6000.0.71f1 (<c>tests/projects/terraintoolsstatic</c>,
+        /// <c>tests/projects/terraindetailclamped</c>). Other release families report
         /// <c>Stubs.NotImplemented</c> on the new members.</summary>
         internal const string EditorTerrainToolsStaticFamily = "6000.0";
         internal static bool EditorTerrainToolsStaticMeasured => Family == ReleaseFamily.Unity6000_0;

@@ -7,6 +7,42 @@ using UnityEngine.Rendering;
 
 namespace UnityEditor
 {
+    /// <summary>Annotation window terrain debug warning preference (matches Unity 6000.0.71f1,
+    /// <c>tests/projects/terraindetailclamped</c>).</summary>
+    internal partial class AnnotationWindow : EditorWindow
+    {
+        static SavedBool s_ShowTerrainDebugWarnings;
+
+        static SavedBool ShowTerrainDebugWarningsPref =>
+            s_ShowTerrainDebugWarnings ??= new SavedBool("Terrain.ShowDebugWarnings", true);
+
+        public static bool ShowTerrainDebugWarnings
+        {
+            [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
+            get
+            {
+                if (!Compat.EditorTerrainToolsStaticMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings");
+                    return default;
+                }
+                return ShowTerrainDebugWarningsPref.value;
+            }
+            [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
+            set
+            {
+                if (!Compat.EditorTerrainToolsStaticMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings");
+                    return;
+                }
+                ShowTerrainDebugWarningsPref.value = value;
+            }
+        }
+
+        internal static void ClearDomainState() => s_ShowTerrainDebugWarnings = null;
+    }
+
     /// <summary>Internal Terrain Editor helpers (matches Unity 6000.0.71f1,
     /// <c>tests/projects/terraintoolsstatic</c>).</summary>
     internal partial class TerrainEditorUtility
@@ -824,11 +860,21 @@ namespace UnityEditor.TerrainTools
     }
 
     /// <summary>Terrain detail prototype helpers (matches Unity 6000.0.71f1,
-    /// <c>tests/projects/terraintoolsstatic</c>).</summary>
+    /// <c>tests/projects/terraintoolsstatic</c> and <c>tests/projects/terraindetailclamped</c>).</summary>
     public static partial class PaintDetailsToolUtility
     {
         const int k_InvalidDetail = -1;
+        const float k_IconSize = 24f;
+        static int s_LastTerrainDataDirtyCount = -1;
+        static float s_LastTerrainDetailDensity;
+        static Vector2Int[] s_CachedClampedPatches;
         internal static bool s_ShowTooManyDetailText;
+        static readonly Dictionary<Vector2Int, Vector2> s_CachedPatchHeightMinMax = new Dictionary<Vector2Int, Vector2>();
+        static GUIContent s_TooManyDetails;
+
+        static GUIContent TooManyDetails => s_TooManyDetails ??= EditorGUIUtility.TrTextContent(
+            "This area contains too many detail objects.\nDecrease the detail object density or remove some by pressing Ctrl while you paint.",
+            EditorGUIUtility.GetHelpIcon(MessageType.Warning));
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
         public static int FindDetailPrototype(Terrain terrain, Terrain sourceTerrain, int sourceDetail)
@@ -923,6 +969,80 @@ namespace UnityEditor.TerrainTools
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
+        public static int ClampedDetailPatchesGUI(Terrain terrain, out Vector2 detailMinMaxHeight, out List<Vector4> clampedDetailPatchIconScreenPositions)
+        {
+            detailMinMaxHeight = Vector2.zero;
+            clampedDetailPatchIconScreenPositions = null;
+            if (!Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI");
+                return default;
+            }
+            if (!AnnotationWindow.ShowTerrainDebugWarnings || !SceneView.currentDrawingSceneView.drawGizmos || terrain == null || terrain.terrainData == null)
+                return -1;
+
+            var terrainData = terrain.terrainData;
+            var detailPrototypes = terrainData.detailPrototypes;
+            if (detailPrototypes.Length == 0)
+                return -1;
+
+            if (s_LastTerrainDataDirtyCount != EditorUtility.GetDirtyCount(terrainData)
+                || s_LastTerrainDetailDensity != terrain.detailObjectDensity)
+            {
+                s_LastTerrainDataDirtyCount = EditorUtility.GetDirtyCount(terrainData);
+                s_LastTerrainDetailDensity = terrain.detailObjectDensity;
+                s_CachedClampedPatches = null;
+                s_ShowTooManyDetailText = false;
+            }
+
+            if (s_CachedClampedPatches == null)
+                s_CachedClampedPatches = terrainData.GetClampedDetailPatches(terrain.detailObjectDensity);
+
+            float maxHeight = 0.0f;
+            float minHeight = 0.0f;
+            foreach (var prototype in detailPrototypes)
+            {
+                float meshTop = 1.0f;
+                float meshBottom = 0.0f;
+                if (prototype.renderMode != DetailRenderMode.GrassBillboard
+                    && prototype.prototype != null
+                    && prototype.prototype.TryGetComponent<MeshFilter>(out var meshFilter)
+                    && meshFilter.sharedMesh != null)
+                {
+                    meshTop = meshFilter.sharedMesh.bounds.max.y;
+                    meshBottom = Mathf.Min(meshFilter.sharedMesh.bounds.min.y, 0f);
+                }
+                maxHeight = Mathf.Max(maxHeight, meshTop * prototype.maxHeight);
+                minHeight = Mathf.Min(minHeight, meshBottom * prototype.maxHeight);
+            }
+            detailMinMaxHeight = new Vector2(minHeight, maxHeight);
+
+            _ = SceneView.currentDrawingSceneView.cameraViewport;
+            clampedDetailPatchIconScreenPositions = CalculateClampedDetailPatchIconScreenPositions(detailMinMaxHeight, terrain.GetPosition(), terrainData);
+
+            if (GUIUtility.hotControl == 0)
+            {
+                for (int i = clampedDetailPatchIconScreenPositions.Count - 1; i >= 0; --i)
+                {
+                    var p = clampedDetailPatchIconScreenPositions[i];
+                    var rect = new Rect(p.x - k_IconSize / 2f, p.y - k_IconSize / 2f, k_IconSize, k_IconSize);
+                    if (rect.Contains(Event.current.mousePosition))
+                    {
+                        int patchIndex = (int)p.w;
+                        if (Event.current.type == EventType.MouseUp)
+                            s_ShowTooManyDetailText = !s_ShowTooManyDetailText;
+                        if (Event.current.type == EventType.MouseDown || Event.current.type == EventType.MouseUp)
+                            Event.current.Use();
+                        HandleUtility.Repaint();
+                        return patchIndex;
+                    }
+                }
+            }
+
+            return -1;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
         public static void DrawClampedDetailPatchGUI(int mouseOnPatchIndex, List<Vector4> clampedDetailPatchIconScreenPositions, Vector2 detailMinMaxHeight, Terrain terrain, IOnSceneGUI editContext)
         {
             if (!Compat.EditorTerrainToolsStaticMeasured)
@@ -934,12 +1054,182 @@ namespace UnityEditor.TerrainTools
                 s_ShowTooManyDetailText = false;
             if (clampedDetailPatchIconScreenPositions == null || Event.current.type != EventType.Repaint)
                 return;
-            Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.DrawClampedDetailPatchGUI");
+
+            var terrainData = terrain.terrainData;
+            float patchUVSize = 1.0f / terrainData.detailPatchCount;
+            int heightmapRes = terrainData.heightmapResolution;
+
+            HandleUtility.ApplyWireMaterial(CompareFunction.LessEqual);
+            GL.PushMatrix();
+            GL.MultMatrix(Matrix4x4.TRS(terrain.GetPosition(), Quaternion.identity, terrainData.size));
+            GL.Begin(GL.LINES);
+
+            float centerOffset = (detailMinMaxHeight.y + detailMinMaxHeight.x) / terrainData.size.y * 0.5f;
+            float halfSizeOffset = (detailMinMaxHeight.y - detailMinMaxHeight.x) / terrainData.size.y * 0.5f + 0.001f;
+
+            if (GUIUtility.hotControl != 0 && editContext.hitValidTerrain)
+            {
+                for (int i = 0; i < s_CachedClampedPatches.Length; ++i)
+                {
+                    if (s_CachedClampedPatches[i].x * patchUVSize <= editContext.raycastHit.textureCoord.x
+                        && s_CachedClampedPatches[i].y * patchUVSize <= editContext.raycastHit.textureCoord.y
+                        && (s_CachedClampedPatches[i].x + 1) * patchUVSize > editContext.raycastHit.textureCoord.x
+                        && (s_CachedClampedPatches[i].y + 1) * patchUVSize > editContext.raycastHit.textureCoord.y)
+                    {
+                        mouseOnPatchIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            for (int i = 0; i < s_CachedClampedPatches.Length; ++i)
+            {
+                var patch = s_CachedClampedPatches[i];
+                var heightMinMax = CalculatePatchHeightMinMaxCached(patch, patchUVSize, heightmapRes, terrainData);
+                var center = new Vector3((patch.x + 0.5f) * patchUVSize, (heightMinMax.y + heightMinMax.x) * 0.5f, (patch.y + 0.5f) * patchUVSize);
+                var halfSize = new Vector3(patchUVSize, heightMinMax.y - heightMinMax.x, patchUVSize) * 0.5f;
+                center.y += centerOffset;
+                halfSize.y += halfSizeOffset;
+
+                GL.Color(i == mouseOnPatchIndex ? new Color(1f, 0.2f, 0.2f, 1f) : new Color(0.75f, 0f, 0f, 0.33f));
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, -halfSize.z));
+
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, -halfSize.z));
+
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, -halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(halfSize.x, halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, -halfSize.y, halfSize.z));
+                GL.Vertex(center + new Vector3(-halfSize.x, halfSize.y, halfSize.z));
+            }
+
+            GL.End();
+            GL.PopMatrix();
+
+            Handles.BeginGUI();
+
+            var tooMany = TooManyDetails;
+            var showTooManyDetailTextPos = Vector4.zero;
+            for (int i = 0; i < clampedDetailPatchIconScreenPositions.Count; ++i)
+            {
+                var p = clampedDetailPatchIconScreenPositions[i];
+                var rect = new Rect(p.x - k_IconSize / 2f, p.y - k_IconSize / 2f, k_IconSize, k_IconSize);
+                GUI.DrawTexture(rect, tooMany.image, ScaleMode.StretchToFill, true, 1.0f, Color.white * ((int)p.w == mouseOnPatchIndex ? 1f : 0.75f), 0f, 0f);
+                if ((int)p.w == mouseOnPatchIndex && s_ShowTooManyDetailText)
+                    showTooManyDetailTextPos = p;
+            }
+
+            if (mouseOnPatchIndex >= 0 && s_ShowTooManyDetailText)
+            {
+                var sceneViewRect = SceneView.lastActiveSceneView.cameraViewport;
+                sceneViewRect.y = 0f;
+
+                var textSize = EditorStyles.tooltip.CalcSize(tooMany);
+                var textRect = new Rect(showTooManyDetailTextPos.x + k_IconSize / 2f + 4f, showTooManyDetailTextPos.y - k_IconSize / 2f, textSize.x, textSize.y);
+                if (textRect.xMax > sceneViewRect.xMax)
+                {
+                    float newX = showTooManyDetailTextPos.x - k_IconSize / 2f - 4f - textSize.x;
+                    if (newX >= 0f)
+                        textRect.x = newX;
+                }
+                if (textRect.yMax > sceneViewRect.yMax)
+                {
+                    float newY = showTooManyDetailTextPos.y + k_IconSize / 2f - textSize.y;
+                    if (newY >= 0f)
+                        textRect.y = newY;
+                }
+
+                EditorStyles.tooltip.Draw(textRect, tooMany, false, false, false, false);
+            }
+
+            Handles.EndGUI();
+        }
+
+        static List<Vector4> CalculateClampedDetailPatchIconScreenPositions(Vector2 detailMinMaxHeight, Vector3 terrainPosition, TerrainData terrainData)
+        {
+            float patchUVSize = 1.0f / terrainData.detailPatchCount;
+            int heightmapRes = terrainData.heightmapResolution;
+            var sceneViewRect = SceneView.lastActiveSceneView.cameraViewport;
+            sceneViewRect.y = 0f;
+
+            var projectedPointsWithDepth = new List<Vector4>(s_CachedClampedPatches.Length);
+            for (int i = 0; i < s_CachedClampedPatches.Length; ++i)
+            {
+                var patch = s_CachedClampedPatches[i];
+                var heightMinMax = CalculatePatchHeightMinMaxCached(patch, patchUVSize, heightmapRes, terrainData);
+
+                var p = new Vector3(
+                    (patch.x + 0.5f) * patchUVSize * terrainData.size.x,
+                    heightMinMax.y * terrainData.size.y + detailMinMaxHeight.y,
+                    (patch.y + 0.5f) * patchUVSize * terrainData.size.z);
+                var sp = HandleUtility.WorldToGUIPointWithDepth(p + terrainPosition);
+                if (sp.z > 0.0f
+                    && sp.x >= sceneViewRect.xMin - k_IconSize / 2f
+                    && sp.y >= sceneViewRect.yMin - k_IconSize / 2f
+                    && sp.x <= sceneViewRect.xMax + k_IconSize / 2f
+                    && sp.y <= sceneViewRect.yMax + k_IconSize / 2f)
+                {
+                    projectedPointsWithDepth.Add(new Vector4(sp.x, sp.y, sp.z, i));
+                }
+            }
+
+            projectedPointsWithDepth.Sort((lhs, rhs) => rhs.z.CompareTo(lhs.z));
+            return projectedPointsWithDepth;
+        }
+
+        static Vector2 CalculatePatchHeightMinMaxCached(Vector2Int patch, float patchUVSize, int heightmapRes, TerrainData terrainData)
+        {
+            if (s_CachedPatchHeightMinMax.TryGetValue(patch, out var heightMinMax))
+                return heightMinMax;
+
+            int patchHmXMin = Mathf.FloorToInt(patch.x * patchUVSize * heightmapRes);
+            int patchHmYMin = Mathf.FloorToInt(patch.y * patchUVSize * heightmapRes);
+            int patchHmXMax = Mathf.CeilToInt((patch.x + 1) * patchUVSize * heightmapRes);
+            int patchHmYMax = Mathf.CeilToInt((patch.y + 1) * patchUVSize * heightmapRes);
+            var heights = terrainData.GetHeights(
+                patchHmXMin,
+                patchHmYMin,
+                Mathf.Min(patchHmXMax + 1, heightmapRes) - patchHmXMin,
+                Mathf.Min(patchHmYMax + 1, heightmapRes) - patchHmYMin);
+
+            float heightMin = heights[0, 0];
+            float heightMax = heights[0, 0];
+            foreach (var height in heights)
+            {
+                heightMin = Mathf.Min(heightMin, height);
+                heightMax = Mathf.Max(heightMax, height);
+            }
+
+            heightMinMax = new Vector2(heightMin, heightMax);
+            s_CachedPatchHeightMinMax.Add(patch, heightMinMax);
+            return heightMinMax;
         }
 
         internal static void ClearDomainState()
         {
+            s_CachedClampedPatches = null;
             s_ShowTooManyDetailText = false;
+            s_LastTerrainDataDirtyCount = -1;
+            s_LastTerrainDetailDensity = 0.0f;
+            s_CachedPatchHeightMinMax.Clear();
+            s_TooManyDetails = null;
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
@@ -950,7 +1240,11 @@ namespace UnityEditor.TerrainTools
                 Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData");
                 return;
             }
-            ClearDomainState();
+            s_CachedClampedPatches = null;
+            s_ShowTooManyDetailText = false;
+            s_LastTerrainDataDirtyCount = -1;
+            s_LastTerrainDetailDensity = 0.0f;
+            s_CachedPatchHeightMinMax.Clear();
         }
     }
 

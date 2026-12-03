@@ -345,6 +345,7 @@ namespace UnityEditor
             UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ClearDomainState(oldContext);
             UnityEngine.UIElements.UIElementsUtility.ClearContainerStack();
             UnityEditorInternal.SpriteMaskUtility.ClearDomainState();
+            AnnotationWindow.ClearDomainState();
             UnityEditor.TerrainTools.PaintDetailsToolUtility.ClearDomainState();
             UnityEngine.TerrainTools.PaintContext.ClearDomainState();
             UnityEngine.TerrainTools.TerrainPaintUtility.ClearDomainState();
