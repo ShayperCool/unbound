@@ -2127,9 +2127,9 @@ namespace UnityEditor
                 }
                 if ((endOffset | numProps | propListLen | (ulong)nameLen) == 0)
                     break; // null sentinel record
-                if (endOffset <= pos || endOffset > end)
-                    break;
                 ulong nameStart = pos + hdr;
+                if (endOffset < nameStart || endOffset > end)
+                    break;
                 if (endOffset - nameStart < (ulong)nameLen)
                     break;
                 ulong propsStart = nameStart + (ulong)nameLen;
@@ -2219,6 +2219,7 @@ namespace UnityEditor
         {
             if (string.IsNullOrEmpty(text)) return false;
             bool pendingVideo = false;
+            bool pendingContent = false;
             int videoDepth = -1;
             int depth = 0;
             using var reader = new System.IO.StringReader(text);
@@ -2229,6 +2230,19 @@ namespace UnityEditor
                 if (trimmed.Length == 0 || trimmed.StartsWith(";", StringComparison.Ordinal)) continue;
                 if (pendingVideo && !trimmed.StartsWith("{", StringComparison.Ordinal))
                     pendingVideo = false;
+                if (videoDepth >= 0 && pendingContent)
+                {
+                    if (trimmed[0] == '"' || trimmed[0] == ',')
+                    {
+                        var cont = trimmed.TrimStart(',').Trim();
+                        if (cont.Length > 0 && cont != "\"\"")
+                            return true;
+                    }
+                    else
+                    {
+                        pendingContent = false;
+                    }
+                }
                 if (videoDepth < 0 && trimmed.StartsWith("Video:", StringComparison.Ordinal))
                     pendingVideo = true;
                 if (videoDepth >= 0 && trimmed.StartsWith("Content:", StringComparison.Ordinal))
@@ -2236,6 +2250,7 @@ namespace UnityEditor
                     var payload = trimmed.Substring("Content:".Length).Trim().TrimStart(',').Trim();
                     if (payload.Length > 0 && payload != "\"\"")
                         return true;
+                    pendingContent = true;
                 }
                 bool inQuotes = false;
                 for (int i = 0; i < trimmed.Length; i++)
@@ -2256,7 +2271,11 @@ namespace UnityEditor
                         else if (c == '}')
                         {
                             depth--;
-                            if (videoDepth >= 0 && depth <= videoDepth) videoDepth = -1;
+                            if (videoDepth >= 0 && depth <= videoDepth)
+                            {
+                                videoDepth = -1;
+                                pendingContent = false;
+                            }
                         }
                     }
                 }
@@ -2481,6 +2500,9 @@ namespace UnityEditor
                 case BuildTargetGroup.Unknown:
                     return defaults;
                 default:
+                    // Unmeasured platforms assume PCM/Vorbis/ADPCM passthrough (matching
+                    // IsSupportedSampleSettings; 10 of 11 measured platforms leave them unchanged)
+                    // and log loudly for non-base codecs.
                     if (defaults.compressionFormat != AudioCompressionFormat.PCM
                         && defaults.compressionFormat != AudioCompressionFormat.Vorbis
                         && defaults.compressionFormat != AudioCompressionFormat.ADPCM)
