@@ -154,14 +154,51 @@ public static class ProfilerViewRunner
         public NoDefaultCtorModule(int x) : base(null) { }
     }
 
+    [ProfilerModuleMetadata("Private Ctor Module")]
+    sealed class PrivateCtorModule : ProfilerModule
+    {
+        PrivateCtorModule() : base(new[] { new ProfilerCounterDescriptor("P", "Scripts") }) { }
+    }
+
+    [ProfilerModuleMetadata("Not A Module")]
+    sealed class AttributedNonModule
+    {
+    }
+
+    [ProfilerModuleMetadata("Custom Lifecycle Module", IconPath = "Icons/Custom.png")]
+    sealed class LifecycleProbeModule : ProfilerModule
+    {
+        public readonly List<string> Events = new List<string>();
+        public bool ReturnNullController;
+        public TestViewController LastController;
+
+        public LifecycleProbeModule()
+            : base(new[] { new ProfilerCounterDescriptor("A", ProfilerCategory.Scripts) })
+        {
+        }
+
+        public override ProfilerModuleViewController CreateDetailsViewController()
+        {
+            Events.Add("CreateController");
+            if (ReturnNullController)
+                return null;
+            LastController = new TestViewController(ProfilerWindow, Events);
+            return LastController;
+        }
+    }
+
     sealed class TestViewController : ProfilerModuleViewController
     {
         public int CreateViewCalls;
         public int DisposeCalls;
         public bool LastDisposing;
         public VisualElement CreatedElement;
+        readonly List<string> m_Log;
 
-        public TestViewController(ProfilerWindow window) : base(window) { }
+        public TestViewController(ProfilerWindow window, List<string> log = null) : base(window)
+        {
+            m_Log = log;
+        }
 
         public ProfilerWindow ExposedWindow => ProfilerWindow;
 
@@ -170,6 +207,7 @@ public static class ProfilerViewRunner
         protected override VisualElement CreateView()
         {
             CreateViewCalls++;
+            m_Log?.Add("CreateView");
             CreatedElement = new Label("ProbeView");
             return CreatedElement;
         }
@@ -178,6 +216,7 @@ public static class ProfilerViewRunner
         {
             DisposeCalls++;
             LastDisposing = disposing;
+            m_Log?.Add($"Dispose({disposing})");
             base.Dispose(disposing);
         }
     }
@@ -237,11 +276,26 @@ public static class ProfilerViewRunner
             $"order={pOrder.GetValue(mod)}|defOrder={pDefOrder.GetValue(mod)}|warn={pWarn.GetValue(mod) ?? "null"}|" +
             $"counters={counters?.Length ?? -1}|autoCats={autoCats?.Length ?? -1}|minH={TryEval(() => mMinH.Invoke(mod, null))}");
 
-        // Null counters ctor
+        // Null counters ctor & derived autoEnabledCategoryNames from chartCounters (Finding 1)
         var modNull = new ValidProbeModule(null, ProfilerModuleChartType.Line, null);
         var nullCounters = (ProfilerCounterDescriptor[])pCounters.GetValue(modNull);
         var nullAuto = (string[])pAutoCats.GetValue(modNull);
         Emit("mod.nullArgs", $"counters={(nullCounters == null ? "null" : nullCounters.Length.ToString())}|auto={(nullAuto == null ? "null" : nullAuto.Length.ToString())}");
+
+        var dupCounters = new[]
+        {
+            new ProfilerCounterDescriptor("A", ProfilerCategory.Scripts),
+            new ProfilerCounterDescriptor("B", "CustomCat"),
+            new ProfilerCounterDescriptor("C", ProfilerCategory.Scripts),
+        };
+        var modDerivedNull = new ValidProbeModule(dupCounters, ProfilerModuleChartType.Line, null);
+        var modDerivedEmpty = new ValidProbeModule(dupCounters, ProfilerModuleChartType.Line, Array.Empty<string>());
+        Emit("mod.derivedAutoCats",
+            $"null={string.Join(",", (string[])pAutoCats.GetValue(modDerivedNull))}|" +
+            $"empty={string.Join(",", (string[])pAutoCats.GetValue(modDerivedEmpty))}");
+
+        // Setting active=true with null ProfilerWindow throws NullReferenceException (Finding 3)
+        Emit("mod.activeNullWin", TryEval(() => { pActive.SetValue(mod, true); return "ok"; }));
 
         // AssertIsValid before vs after Initialize
         var mAssertValid = modType.GetMethod("AssertIsValid", AnyInstance);
@@ -273,14 +327,17 @@ public static class ProfilerViewRunner
         Emit("mod.setName", TryEval(() => { mSetName.Invoke(mod, new object[] { "Renamed Module" }); return "ok"; }));
         Emit("mod.afterSetName", $"display={mod.DisplayName ?? "null"}|id={pId.GetValue(mod) ?? "null"}");
 
-        // InternalSetChartCounters / InternalSetAutoEnabledCategoryNames
+        // InternalSetChartCounters / InternalSetAutoEnabledCategoryNames (including null)
         var mSetCounters = modType.GetMethod("InternalSetChartCounters", AnyInstance);
         var mSetAuto = modType.GetMethod("InternalSetAutoEnabledCategoryNames", AnyInstance);
         Emit("mod.mutators", TryEval(() =>
         {
             mSetCounters.Invoke(mod, new object[] { new[] { new ProfilerCounterDescriptor("One", "Render") } });
             mSetAuto.Invoke(mod, new object[] { new[] { "Render" } });
-            return $"counters={((ProfilerCounterDescriptor[])pCounters.GetValue(mod)).Length}|auto={string.Join(",", (string[])pAutoCats.GetValue(mod))}";
+            string first = $"counters={((ProfilerCounterDescriptor[])pCounters.GetValue(mod)).Length}|auto={string.Join(",", (string[])pAutoCats.GetValue(mod))}";
+            mSetAuto.Invoke(mod, new object[] { null });
+            var afterNull = (string[])pAutoCats.GetValue(mod);
+            return $"{first}|afterNull={(afterNull == null ? "null" : afterNull.Length.ToString())}";
         }));
 
         // LocalizationResource
@@ -290,15 +347,23 @@ public static class ProfilerViewRunner
         var mLoc = iResType.GetMethod("GetLocalizedString");
         Emit("mod.locResource", TryEval(() => mLoc.Invoke(locRes, new object[] { "Audio" })));
 
-        // Default CreateDetailsViewController (with null ProfilerWindow)
+        // Default CreateDetailsViewController (with null ProfilerWindow) & StandardDetailsViewController controls (Finding 8)
+        var pVcView = typeof(ProfilerModuleViewController).GetProperty("View", AnyInstance);
+        var mVcDisposeBool = typeof(ProfilerModuleViewController).GetMethod("Dispose", AnyInstance, null, new[] { typeof(bool) }, null);
         Emit("mod.createDetailsNullWin", TryEval(() =>
         {
             var vc = mod.CreateDetailsViewController();
-            return vc == null ? "null" : vc.GetType().FullName;
+            string typeName = vc == null ? "null" : vc.GetType().FullName;
+            string nullWinView = TryEval(() => pVcView.GetValue(vc));
+            mVcDisposeBool.Invoke(vc, new object[] { false });
+            bool disposedAfterFalse = vc.Disposed;
+            string disposeNullWin = TryEval(() => { vc.Dispose(); return "ok"; });
+            return $"{typeName}|nullWinView={nullWinView}|dFalse={disposedAfterFalse}|dNullWin={disposeNullWin}|dAfter={vc.Disposed}";
         }));
 
-        // ProfilerModuleTypeValidator
+        // ProfilerModuleTypeValidator (Finding 7: DynamicProfilerModule + AttributedNonModule)
         var valType = modType.Assembly.GetType("Unity.Profiling.Editor.ProfilerModuleTypeValidator");
+        var dynModType = modType.Assembly.GetType("UnityEditor.Profiling.DynamicProfilerModule");
         var mVal = valType.GetMethod("IsValidModuleTypeDefinition", AnyStatic);
         string EvalVal(Type t)
         {
@@ -320,6 +385,8 @@ public static class ProfilerViewRunner
         Emit("validator.genericClosed", EvalVal(typeof(GenericProbeModule<int>)));
         Emit("validator.noDefaultCtor", EvalVal(typeof(NoDefaultCtorModule)));
         Emit("validator.notModule", EvalVal(typeof(object)));
+        Emit("validator.attrNonModule", EvalVal(typeof(AttributedNonModule)));
+        Emit("validator.dynamicModule", EvalVal(dynModType));
         Emit("validator.null", EvalVal(null));
     }
 
@@ -337,14 +404,25 @@ public static class ProfilerViewRunner
             var v1 = pView.GetValue(vc) as VisualElement;
             var v2 = pView.GetValue(vc) as VisualElement;
             Emit("vc.viewLazy", $"v1NotNull={v1 != null}|same={ReferenceEquals(v1, v2)}|createCalls={vc.CreateViewCalls}");
+
+            // Finding 4: Dispose(true) detaches view from parent hierarchy
+            var hostParent = new VisualElement();
+            hostParent.Add(v1);
+            int beforeDetach = hostParent.childCount;
             vc.Dispose();
-            Emit("vc.afterDispose", $"disposed={vc.Disposed}|disposeCalls={vc.DisposeCalls}|lastDisposing={vc.LastDisposing}|viewAfter={TryEval(() => pView.GetValue(vc) != null)}");
+            Emit("vc.afterDispose", $"disposed={vc.Disposed}|disposeCalls={vc.DisposeCalls}|lastDisposing={vc.LastDisposing}|viewAfter={TryEval(() => pView.GetValue(vc) != null)}|beforeDetach={beforeDetach}|afterDetach={hostParent.childCount}|parentNull={v1.parent == null}");
             vc.Dispose();
             Emit("vc.afterSecondDispose", $"disposed={vc.Disposed}|disposeCalls={vc.DisposeCalls}");
 
+            // Finding 4: Dispose(false) marks Disposed=true without detaching; subsequent Dispose(true) short-circuits
             var vcFalse = new TestViewController(win);
+            var vf = pView.GetValue(vcFalse) as VisualElement;
+            var hostFalse = new VisualElement();
+            hostFalse.Add(vf);
             vcFalse.CallBaseDispose(false);
-            Emit("vc.disposeFalse", $"disposed={vcFalse.Disposed}");
+            int afterFalse = hostFalse.childCount;
+            vcFalse.Dispose();
+            Emit("vc.disposeFalse", $"disposed={vcFalse.Disposed}|afterFalse={afterFalse}|afterTrue={hostFalse.childCount}");
 
             // StandardDetailsViewController via ProfilerModule.CreateDetailsViewController with real ProfilerWindow
             var mod = new ValidProbeModule();
@@ -355,54 +433,96 @@ public static class ProfilerViewRunner
             Emit("mod.initRealWin", TryEval(() => { mInit.Invoke(mod, new object[] { initArgs }); return "ok"; }));
             Emit("mod.assertRealWin", TryEval(() => { mAssertValid.Invoke(mod, null); return "ok"; }));
 
-            // Initialize with blank identifier / blank display name + real window
+            // Finding 2: AssertIsValid rejects blank id, blank name, blank icon, null counters, empty counters, >10 counters
             var modBadId = new ValidProbeModule();
             var badIdArgs = Activator.CreateInstance(initArgsType, new object[] { "", "Good Name", "Icons/Init.png", win });
             Emit("mod.initBlankId", TryEval(() => { mInit.Invoke(modBadId, new object[] { badIdArgs }); return "ok"; }));
             var modBadName = new ValidProbeModule();
             var badNameArgs = Activator.CreateInstance(initArgsType, new object[] { "good.id", "   ", "Icons/Init.png", win });
             Emit("mod.initBlankName", TryEval(() => { mInit.Invoke(modBadName, new object[] { badNameArgs }); return "ok"; }));
+            var modBadIcon = new ValidProbeModule();
+            var badIconArgs = Activator.CreateInstance(initArgsType, new object[] { "good.id", "Good Name", "", win });
+            Emit("mod.initBlankIcon", TryEval(() => { mInit.Invoke(modBadIcon, new object[] { badIconArgs }); return "ok"; }));
+            var modNoCounters = new ValidProbeModule(null, ProfilerModuleChartType.Line, null);
+            var noCountersArgs = Activator.CreateInstance(initArgsType, new object[] { "good.id", "Good Name", "Icons/Init.png", win });
+            Emit("mod.initNullCounters", TryEval(() => { mInit.Invoke(modNoCounters, new object[] { noCountersArgs }); return "ok"; }));
+            var modEmptyCounters = new ValidProbeModule(Array.Empty<ProfilerCounterDescriptor>(), ProfilerModuleChartType.Line, null);
+            Emit("mod.initEmptyCounters", TryEval(() => { mInit.Invoke(modEmptyCounters, new object[] { noCountersArgs }); return "ok"; }));
+            var elevenCounters = new ProfilerCounterDescriptor[11];
+            for (int i = 0; i < elevenCounters.Length; i++)
+                elevenCounters[i] = new ProfilerCounterDescriptor("C" + i, "Scripts");
+            var modTooMany = new ValidProbeModule(elevenCounters, ProfilerModuleChartType.Line, null);
+            Emit("mod.initTooManyCounters", TryEval(() => { mInit.Invoke(modTooMany, new object[] { noCountersArgs }); return "ok"; }));
 
-            // active / orderIndex / ToggleActive / ResetToDefaultPreferences / DeleteAllPreferences
+            // Finding 3: active / orderIndex EditorPrefs persistence, ToggleActive, DeleteAllPreferences
             var pActive = typeof(ProfilerModule).GetProperty("active", AnyInstance);
             var pOrder = typeof(ProfilerModule).GetProperty("orderIndex", AnyInstance);
             var mToggle = typeof(ProfilerModule).GetMethod("ToggleActive", AnyInstance);
             var mResetPrefs = typeof(ProfilerModule).GetMethod("ResetToDefaultPreferences", AnyInstance);
             var mDelPrefs = typeof(ProfilerModule).GetMethod("DeleteAllPreferences", AnyInstance);
-            string del1 = TryEval(() => { mDelPrefs.Invoke(mod, null); return "ok"; });
+            var mReadActive = typeof(ProfilerModule).GetMethod("ReadActiveState", AnyInstance);
+            EditorPrefs.DeleteKey("ProfilerModule.probe.realwin.Active");
+            EditorPrefs.DeleteKey("ProfilerModule.probe.realwin.OrderIndex");
+            bool readDef = (bool)mReadActive.Invoke(mod, null);
             string setA = TryEval(() => { pActive.SetValue(mod, true); return pActive.GetValue(mod); });
+            bool prefA1 = EditorPrefs.GetBool("ProfilerModule.probe.realwin.Active", false);
+            bool readAfterTrue = (bool)mReadActive.Invoke(mod, null);
             string setO = TryEval(() => { pOrder.SetValue(mod, 7); return pOrder.GetValue(mod); });
+            int prefO1 = EditorPrefs.GetInt("ProfilerModule.probe.realwin.OrderIndex", -1);
             string tog = TryEval(() => { mToggle.Invoke(mod, null); return pActive.GetValue(mod); });
+            bool prefA2 = EditorPrefs.GetBool("ProfilerModule.probe.realwin.Active", true);
+            string del1 = TryEval(() => { mDelPrefs.Invoke(mod, null); return "ok"; });
+            bool hasA = EditorPrefs.HasKey("ProfilerModule.probe.realwin.Active");
+            bool hasO = EditorPrefs.HasKey("ProfilerModule.probe.realwin.OrderIndex");
             string rst = TryEval(() => { mResetPrefs.Invoke(mod, null); return $"{pActive.GetValue(mod)},{pOrder.GetValue(mod)}"; });
-            Emit("mod.stateOps", $"del={del1}|setA={setA}|setO={setO}|tog={tog}|rst={rst}");
+            Emit("mod.stateOps", $"readDef={readDef}|setA={setA}|prefA1={prefA1}|readT={readAfterTrue}|setO={setO}|prefO1={prefO1}|tog={tog}|prefA2={prefA2}|del={del1}|hasA={hasA}|hasO={hasO}|rst={rst}");
 
             var stdVc = mod.CreateDetailsViewController();
-            Emit("mod.stdDetailsVc", $"type={(stdVc != null ? stdVc.GetType().FullName : "null")}|disposed={stdVc?.Disposed}");
-            stdVc?.Dispose();
+            var mStdDisposeBool = typeof(ProfilerModuleViewController).GetMethod("Dispose", AnyInstance, null, new[] { typeof(bool) }, null);
+            mStdDisposeBool.Invoke(stdVc, new object[] { false });
+            bool stdAfterFalse = stdVc.Disposed;
+            stdVc.Dispose();
+            Emit("mod.stdDetailsVc", $"type={(stdVc != null ? stdVc.GetType().FullName : "null")}|dFalse={stdAfterFalse}|dTrue={stdVc.Disposed}");
 
-            // CreateDetailsView / CloseDetailsView lifecycle on ProfilerModule
+            // Finding 2: LegacyModuleInitialize, CreateDetailsView / CloseDetailsView lifecycle, double-open, null controller, OnSelected/OnDeselected
+            var lcMod = new LifecycleProbeModule();
+            var lcArgs = Activator.CreateInstance(initArgsType, new object[] { "probe.lifecycle", "Probe Lifecycle", "Icons/Custom.png", win });
+            mInit.Invoke(lcMod, new object[] { lcArgs });
             var mCreateDetails = typeof(ProfilerModule).GetMethod("CreateDetailsView", AnyInstance);
             var mCloseDetails = typeof(ProfilerModule).GetMethod("CloseDetailsView", AnyInstance);
-            Emit("mod.createDetailsView", TryEval(() =>
-            {
-                var ve = mCreateDetails.Invoke(mod, null) as VisualElement;
-                mCloseDetails.Invoke(mod, null);
-                mCloseDetails.Invoke(mod, null); // idempotent second close
-                return $"veNotNull={ve != null}";
-            }));
+            var lcVe = mCreateDetails.Invoke(lcMod, null) as VisualElement;
+            string secondOpen = TryEval(() => mCreateDetails.Invoke(lcMod, null));
+            mCloseDetails.Invoke(lcMod, null);
+            mCloseDetails.Invoke(lcMod, null); // idempotent second close
+            lcMod.ReturnNullController = true;
+            string nullCtrlOpen = TryEval(() => mCreateDetails.Invoke(lcMod, null));
+            Emit("mod.createDetailsView", $"veNotNull={lcVe != null}|secondOpen={secondOpen}|nullCtrl={nullCtrlOpen}|events={string.Join(",", lcMod.Events)}");
 
-            // ProfilerEditorUtility internal IProfilerWindowController helpers on real ProfilerWindow and null
+            // Finding 5: ProfilerWindow range validation and GetProfilerModuleByType exceptions
             var utilType = typeof(ProfilerEditorUtility);
             var mGetFrame = utilType.GetMethod("GetActiveVisibleFrameIndex", AnyStatic);
             var mSetFrame = utilType.GetMethod("SetActiveVisibleFrameIndex", AnyStatic);
             var mGetMod = utilType.GetMethod("GetProfilerModuleByType", AnyStatic).MakeGenericMethod(typeof(ValidProbeModule));
+            var mWinSetActive = typeof(ProfilerWindow).GetMethod("SetActiveVisibleFrameIndex", AnyInstance);
+            var mWinGetMod = typeof(ProfilerWindow).GetMethod("GetProfilerModuleByType", AnyInstance);
             Emit("util.winHelpers.null",
                 $"get={TryEval(() => mGetFrame.Invoke(null, new object[] { null }))}|" +
                 $"set={TryEval(() => { mSetFrame.Invoke(null, new object[] { null, 5 }); return "ok"; })}|" +
                 $"mod={TryEval(() => mGetMod.Invoke(null, new object[] { null }))}");
             Emit("util.winHelpers.real",
                 $"get={TryEval(() => mGetFrame.Invoke(null, new object[] { win }))}|" +
-                $"mod={TryEval(() => mGetMod.Invoke(null, new object[] { win }))}");
+                $"mod={TryEval(() => mGetMod.Invoke(null, new object[] { win }))}|" +
+                $"setSelNeg1={TryEval(() => { win.selectedFrameIndex = -1; return "ok"; })}|" +
+                $"setSel0={TryEval(() => { win.selectedFrameIndex = 0; return "ok"; })}|" +
+                $"setSel15={TryEval(() => { win.selectedFrameIndex = 15; return "ok"; })}|" +
+                $"setActNeg1={TryEval(() => { mWinSetActive.Invoke(win, new object[] { -1 }); return "ok"; })}|" +
+                $"setActNeg2={TryEval(() => { mWinSetActive.Invoke(win, new object[] { -2 }); return "ok"; })}|" +
+                $"setAct0={TryEval(() => { mWinSetActive.Invoke(win, new object[] { 0 }); return "ok"; })}|" +
+                $"setAct15={TryEval(() => { mWinSetActive.Invoke(win, new object[] { 15 }); return "ok"; })}|" +
+                $"modNull={TryEval(() => mWinGetMod.Invoke(win, new object[] { null }))}|" +
+                $"modAbs={TryEval(() => mWinGetMod.Invoke(win, new object[] { typeof(ProfilerModule) }))}|" +
+                $"modObj={TryEval(() => mWinGetMod.Invoke(win, new object[] { typeof(object) }))}|" +
+                $"modPriv={TryEval(() => mWinGetMod.Invoke(win, new object[] { typeof(PrivateCtorModule) }))}");
         }
         finally
         {
@@ -451,17 +571,29 @@ public static class ProfilerViewRunner
         var setData = pData.GetValue(meta) as byte[];
         Emit("mem.metadata", $"descNull={meta.Description == null}|initDataNull={initData == null}|setLen={setData?.Length ?? -1}");
 
-        string nullCb = "none";
-        Emit("mem.takeSnapshotNullPath", TryEval(() =>
+        var logs = new List<string>();
+        void OnLog(string condition, string stackTrace, LogType type) => logs.Add($"{type}:{condition}");
+        Application.logMessageReceived += OnLog;
+        try
         {
-            MemoryProfiler.TakeSnapshot(null, (p, ok) => nullCb = $"{p ?? "null"}|{ok}");
-            return $"ok|cb={nullCb}";
-        }));
-        string emptyCb = "none";
-        Emit("mem.takeSnapshotEmptyPath", TryEval(() =>
+            string nullCb = "none";
+            Emit("mem.takeSnapshotNullPath", TryEval(() =>
+            {
+                logs.Clear();
+                MemoryProfiler.TakeSnapshot(null, (p, ok) => nullCb = $"{p ?? "null"}|{ok}");
+                return $"ok|cb={nullCb}|log={string.Join(";", logs)}";
+            }));
+            string emptyCb = "none";
+            Emit("mem.takeSnapshotEmptyPath", TryEval(() =>
+            {
+                logs.Clear();
+                MemoryProfiler.TakeSnapshot("", (p, ok) => emptyCb = $"{(p == "" ? "empty" : p ?? "null")}|{ok}");
+                return $"ok|cb={emptyCb}|log={string.Join(";", logs)}";
+            }));
+        }
+        finally
         {
-            MemoryProfiler.TakeSnapshot("", (p, ok) => emptyCb = $"{(p == "" ? "empty" : p ?? "null")}|{ok}");
-            return $"ok|cb={emptyCb}";
-        }));
+            Application.logMessageReceived -= OnLog;
+        }
     }
 }

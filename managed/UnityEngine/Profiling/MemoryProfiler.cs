@@ -18,9 +18,33 @@ namespace Unity.Profiling.Memory
 
     public partial class MemorySnapshotMetadata
     {
+        byte[] m_Data;
+
         public string Description { get; set; }
 
-        internal byte[] Data { get; set; }
+        internal byte[] Data
+        {
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            get
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Data");
+                    return default;
+                }
+                return m_Data;
+            }
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            set
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Data");
+                    return;
+                }
+                m_Data = value;
+            }
+        }
     }
 
     public static partial class MemoryProfiler
@@ -32,6 +56,7 @@ namespace Unity.Profiling.Memory
             CreatingMetadata = null;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static void TakeSnapshot(
             string path,
             Action<string, bool> finishCallback,
@@ -40,6 +65,7 @@ namespace Unity.Profiling.Memory
             TakeSnapshot(path, finishCallback, null, captureFlags);
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static void TakeSnapshot(
             string path,
             Action<string, bool> finishCallback,
@@ -53,14 +79,14 @@ namespace Unity.Profiling.Memory
             }
             if (string.IsNullOrEmpty(path))
             {
-                Debug.LogError("Snapshot path cannot be empty.");
+                Debug.LogError("Provided MemorySnapshot file path is empty, aborting snapshot operation.");
                 finishCallback?.Invoke(path ?? string.Empty, false);
                 return;
             }
             Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot");
-            finishCallback?.Invoke(path, false);
         }
 
+        [Unbound.Stub]
         public static void TakeTempSnapshot(
             Action<string, bool> finishCallback,
             CaptureFlags captureFlags = CaptureFlags.ManagedObjects | CaptureFlags.NativeObjects)
@@ -70,11 +96,13 @@ namespace Unity.Profiling.Memory
                 Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeTempSnapshot");
                 return;
             }
-            string path = Path.Combine(Application.temporaryCachePath ?? string.Empty, "temp.snap");
-            Stubs.NotImplemented("Unity.Profiling.Memory.MemoryProfiler.TakeTempSnapshot");
-            finishCallback?.Invoke(path, false);
+            string[] parts = (Application.dataPath ?? string.Empty).Split('/');
+            string projectName = parts.Length >= 2 ? parts[parts.Length - 2] : "temp";
+            string path = Application.temporaryCachePath + "/" + projectName + ".snap";
+            TakeSnapshot(path, finishCallback, captureFlags);
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static int WriteIntToByteArray(byte[] array, int offset, int value)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -89,6 +117,7 @@ namespace Unity.Profiling.Memory
             return offset + 4;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static int WriteStringToByteArray(byte[] array, int offset, string value)
         {
             if (!Compat.ProfilerViewMeasured)

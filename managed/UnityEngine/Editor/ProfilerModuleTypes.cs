@@ -80,6 +80,8 @@ namespace Unity.Profiling.Editor
     public abstract partial class ProfilerModule
     {
         internal const int k_UndefinedOrderIndex = int.MaxValue;
+        // Mirrors ProfilerChart.k_MaximumSeriesCount (10) in Unity 6000.0 without depending on stub types.
+        const int k_MaximumChartCounters = 10;
 
         ProfilerCounterDescriptor[] m_ChartCounters;
         ProfilerModuleChartType m_DefaultChartType;
@@ -87,7 +89,6 @@ namespace Unity.Profiling.Editor
         ProfilerModuleViewController m_DetailsViewController;
         [SerializeField] string m_Identifier;
         [NonSerialized] bool m_Active;
-        int m_OrderIndex;
 
         protected ProfilerModule(
             ProfilerCounterDescriptor[] chartCounters,
@@ -101,8 +102,24 @@ namespace Unity.Profiling.Editor
             }
             m_ChartCounters = chartCounters;
             m_DefaultChartType = defaultChartType;
-            m_AutoEnabledCategoryNames = autoEnabledCategoryNames ?? Array.Empty<string>();
-            m_OrderIndex = defaultOrderIndex;
+            if (autoEnabledCategoryNames == null || autoEnabledCategoryNames.Length == 0)
+                autoEnabledCategoryNames = UniqueCategoryNamesInCounters(chartCounters);
+            m_AutoEnabledCategoryNames = autoEnabledCategoryNames;
+        }
+
+        static string[] UniqueCategoryNamesInCounters(ProfilerCounterDescriptor[] counters)
+        {
+            if (counters == null || counters.Length == 0)
+                return Array.Empty<string>();
+            var seen = new HashSet<string>();
+            var unique = new List<string>(counters.Length);
+            for (int i = 0; i < counters.Length; i++)
+            {
+                string category = counters[i].CategoryName;
+                if (seen.Add(category))
+                    unique.Add(category);
+            }
+            return unique.ToArray();
         }
 
         public string DisplayName { get; private set; }
@@ -119,13 +136,44 @@ namespace Unity.Profiling.Editor
         internal bool active
         {
             get => m_Active;
-            set => m_Active = value;
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            set
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.active");
+                    return;
+                }
+                if (value == active)
+                    return;
+                m_Active = value;
+                ApplyActiveState();
+                SaveActiveState();
+            }
         }
 
         internal int orderIndex
         {
-            get => m_OrderIndex;
-            set => m_OrderIndex = value;
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            get
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.orderIndex");
+                    return default;
+                }
+                return EditorPrefs.GetInt(orderIndexPreferenceKey, defaultOrderIndex);
+            }
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            set
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.orderIndex");
+                    return;
+                }
+                EditorPrefs.SetInt(orderIndexPreferenceKey, value);
+            }
         }
 
         internal string WarningMsg { get; private protected set; }
@@ -133,8 +181,9 @@ namespace Unity.Profiling.Editor
         private protected string orderIndexPreferenceKey => $"ProfilerModule.{Identifier}.OrderIndex";
         private protected virtual string legacyPreferenceKey => null;
         private protected virtual int defaultOrderIndex => k_UndefinedOrderIndex;
-        private protected string[] GetAutoEnabledCategoryNames => m_AutoEnabledCategoryNames ?? Array.Empty<string>();
+        private protected string[] GetAutoEnabledCategoryNames => m_AutoEnabledCategoryNames;
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public virtual ProfilerModuleViewController CreateDetailsViewController()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -145,6 +194,7 @@ namespace Unity.Profiling.Editor
             return new StandardDetailsViewController(ProfilerWindow, ChartCounters);
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static bool IsValidDisplayName(string displayName)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -155,6 +205,17 @@ namespace Unity.Profiling.Editor
             return !string.IsNullOrWhiteSpace(displayName);
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        internal virtual void LegacyModuleInitialize()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.LegacyModuleInitialize");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void Initialize(InitializationArgs args)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -166,9 +227,11 @@ namespace Unity.Profiling.Editor
             DisplayName = args.DisplayName;
             IconPath = args.IconPath;
             ProfilerWindow = args.ProfilerWindow;
+            LegacyModuleInitialize();
             AssertIsValid();
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void AssertIsValid()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -180,10 +243,37 @@ namespace Unity.Profiling.Editor
                 throw new InvalidOperationException("ProfilerModule requires a non-empty Identifier.");
             if (!IsValidDisplayName(DisplayName))
                 throw new InvalidOperationException("ProfilerModule requires a valid DisplayName.");
+            if (string.IsNullOrEmpty(IconPath))
+                throw new InvalidOperationException("ProfilerModule requires a non-empty IconPath.");
             if (ProfilerWindow == null)
                 throw new InvalidOperationException("ProfilerModule requires a non-null ProfilerWindow.");
+            if (ChartCounters == null || ChartCounters.Length == 0)
+                throw new InvalidOperationException("ProfilerModule cannot have no chart counters.");
+            if (ChartCounters.Length > k_MaximumChartCounters)
+                throw new InvalidOperationException($"ProfilerModule cannot have more than {k_MaximumChartCounters} chart counters.");
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual void OnSelected()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnSelected");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual void OnDeselected()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnDeselected");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal VisualElement CreateDetailsView()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -191,11 +281,16 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.CreateDetailsView");
                 return null;
             }
-            CloseDetailsView();
+            if (m_DetailsViewController != null)
+                throw new InvalidOperationException("Cannot create details view when one is already open.");
             m_DetailsViewController = CreateDetailsViewController();
-            return m_DetailsViewController?.View;
+            if (m_DetailsViewController == null)
+                throw new InvalidOperationException("CreateDetailsViewController returned null.");
+            OnSelected();
+            return m_DetailsViewController.View;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void CloseDetailsView()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -205,11 +300,58 @@ namespace Unity.Profiling.Editor
             }
             if (m_DetailsViewController != null)
             {
+                OnDeselected();
                 m_DetailsViewController.Dispose();
                 m_DetailsViewController = null;
             }
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual void ApplyActiveState()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.ApplyActiveState");
+                return;
+            }
+            if (GetAutoEnabledCategoryNames != null && ProfilerWindow == null)
+                throw new NullReferenceException("ProfilerWindow is null.");
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual bool ReadActiveState()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.ReadActiveState");
+                return default;
+            }
+            return EditorPrefs.GetBool(activeStatePreferenceKey, true);
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual void SaveActiveState()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.SaveActiveState");
+                return;
+            }
+            EditorPrefs.SetBool(activeStatePreferenceKey, active);
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        private protected virtual void DeleteActiveState()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.DeleteActiveState");
+                return;
+            }
+            EditorPrefs.DeleteKey(activeStatePreferenceKey);
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal float GetMinimumChartHeight()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -220,6 +362,7 @@ namespace Unity.Profiling.Editor
             throw new NullReferenceException("ProfilerModule chart has not been initialized.");
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void ToggleActive()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -230,6 +373,7 @@ namespace Unity.Profiling.Editor
             active = !active;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void ResetToDefaultPreferences()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -240,6 +384,7 @@ namespace Unity.Profiling.Editor
             DeleteAllPreferences();
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void DeleteAllPreferences()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -247,9 +392,12 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.DeleteAllPreferences");
                 return;
             }
+            DeleteActiveState();
+            EditorPrefs.DeleteKey(orderIndexPreferenceKey);
             throw new NullReferenceException("ProfilerModule chart has not been initialized.");
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void InternalSetChartCounters(ProfilerCounterDescriptor[] chartCounters)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -260,6 +408,7 @@ namespace Unity.Profiling.Editor
             m_ChartCounters = chartCounters;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal void InternalSetAutoEnabledCategoryNames(string[] autoEnabledCategoryNames)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -267,9 +416,10 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.InternalSetAutoEnabledCategoryNames");
                 return;
             }
-            m_AutoEnabledCategoryNames = autoEnabledCategoryNames ?? Array.Empty<string>();
+            m_AutoEnabledCategoryNames = autoEnabledCategoryNames;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         private protected void SetName(string name)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -284,6 +434,15 @@ namespace Unity.Profiling.Editor
         {
             public InitializationArgs(string identifier, string name, string iconPath, ProfilerWindow profilerWindow)
             {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.InitializationArgs.ctor");
+                    Identifier = default;
+                    DisplayName = default;
+                    IconPath = default;
+                    ProfilerWindow = default;
+                    return;
+                }
                 Identifier = identifier;
                 DisplayName = name;
                 IconPath = iconPath;
@@ -298,12 +457,15 @@ namespace Unity.Profiling.Editor
 
         internal partial class LocalizationResource : ProfilerModuleMetadataAttribute.IResource
         {
-            string ProfilerModuleMetadataAttribute.IResource.GetLocalizedString(string key) => key;
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            string ProfilerModuleMetadataAttribute.IResource.GetLocalizedString(string key) =>
+                LocalizationDatabase.GetLocalizedString(key);
         }
     }
 
     internal static partial class ProfilerModuleTypeValidator
     {
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool IsValidModuleTypeDefinition(
             Type moduleType,
             out ProfilerModuleMetadataAttribute moduleMetadata,
@@ -318,11 +480,8 @@ namespace Unity.Profiling.Editor
             }
             if (moduleType == null || moduleType.IsAbstract)
                 return false;
-            if (!typeof(ProfilerModule).IsAssignableFrom(moduleType))
-            {
-                errorDescription = $"Type {moduleType.Name} does not inherit from {nameof(ProfilerModule)}.";
+            if (moduleType.FullName == "UnityEditor.Profiling.DynamicProfilerModule" && moduleType.Assembly == typeof(ProfilerModule).Assembly)
                 return false;
-            }
             moduleMetadata = moduleType.GetCustomAttribute<ProfilerModuleMetadataAttribute>(false);
             if (moduleMetadata == null)
             {
@@ -356,6 +515,7 @@ namespace Unity.Profiling.Editor
 
         internal VisualElement View
         {
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
             get
             {
                 if (!Compat.ProfilerViewMeasured)
@@ -369,6 +529,7 @@ namespace Unity.Profiling.Editor
 
         protected ProfilerWindow ProfilerWindow { get; }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public void Dispose()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -382,6 +543,7 @@ namespace Unity.Profiling.Editor
 
         protected abstract VisualElement CreateView();
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         protected virtual void Dispose(bool disposing)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -389,6 +551,10 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleViewController.Dispose");
                 return;
             }
+            if (Disposed)
+                return;
+            if (disposing)
+                m_View?.RemoveFromHierarchy();
             Disposed = true;
         }
     }
@@ -403,6 +569,7 @@ namespace Unity.Profiling.Editor
             m_Counters = counters;
         }
 
+        [Unbound.Stub]
         protected override VisualElement CreateView()
         {
             if (!Compat.ProfilerViewMeasured)
@@ -410,17 +577,24 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.StandardDetailsViewController.CreateView");
                 return null;
             }
-            var root = new VisualElement();
-            if (m_Counters != null)
-            {
-                for (int i = 0; i < m_Counters.Length; i++)
-                    root.Add(new Label(m_Counters[i].Name));
-            }
-            return root;
+            if (ProfilerWindow == null)
+                throw new NullReferenceException("ProfilerWindow is null.");
+            Stubs.NotImplemented("Unity.Profiling.Editor.StandardDetailsViewController.CreateView");
+            return null;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         protected override void Dispose(bool disposing)
         {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("Unity.Profiling.Editor.StandardDetailsViewController.Dispose");
+                return;
+            }
+            if (!disposing)
+                return;
+            if (ProfilerWindow == null)
+                throw new NullReferenceException("ProfilerWindow is null.");
             base.Dispose(disposing);
         }
     }
@@ -445,6 +619,8 @@ namespace UnityEditor
 
         internal ProfilerWindow()
         {
+            if (!Compat.ProfilerViewMeasured)
+                Stubs.NotImplemented("UnityEditor.ProfilerWindow.ctor");
         }
 
         void OnEnable()
@@ -458,12 +634,33 @@ namespace UnityEditor
 
         public long selectedFrameIndex
         {
-            get => m_SelectedFrameIndex;
-            set => m_SelectedFrameIndex = value;
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            get
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ProfilerWindow.selectedFrameIndex");
+                    return default;
+                }
+                return m_SelectedFrameIndex;
+            }
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            set
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ProfilerWindow.selectedFrameIndex");
+                    return;
+                }
+                if (value < 0 || value < firstAvailableFrameIndex || value > lastAvailableFrameIndex)
+                    throw new ArgumentOutOfRangeException(nameof(value), "Selected frame index is out of range.");
+                m_SelectedFrameIndex = value;
+            }
         }
 
         public long firstAvailableFrameIndex
         {
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
             get
             {
                 if (!Compat.ProfilerViewMeasured)
@@ -477,6 +674,7 @@ namespace UnityEditor
 
         public long lastAvailableFrameIndex
         {
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
             get
             {
                 if (!Compat.ProfilerViewMeasured)
@@ -494,10 +692,31 @@ namespace UnityEditor
             set => selectedFrameIndex = value;
         }
 
-        internal int GetActiveVisibleFrameIndex() => (int)m_SelectedFrameIndex;
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        internal int GetActiveVisibleFrameIndex()
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ProfilerWindow.GetActiveVisibleFrameIndex");
+                return default;
+            }
+            return (int)m_SelectedFrameIndex;
+        }
 
-        internal void SetActiveVisibleFrameIndex(int frame) => m_SelectedFrameIndex = frame;
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        internal void SetActiveVisibleFrameIndex(int frame)
+        {
+            if (!Compat.ProfilerViewMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ProfilerWindow.SetActiveVisibleFrameIndex");
+                return;
+            }
+            if (frame != -1 && (frame < firstAvailableFrameIndex || frame > lastAvailableFrameIndex))
+                throw new ArgumentOutOfRangeException(nameof(frame), "Frame index is out of range.");
+            m_SelectedFrameIndex = frame;
+        }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal ProfilerModule GetProfilerModuleByType(Type type)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -505,15 +724,15 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ProfilerWindow.GetProfilerModuleByType");
                 return null;
             }
-            if (type == null)
-                return null;
+            if (type.IsAbstract)
+                throw new ArgumentException($"Unable to find ProfilerModule of abstract type {type}.");
             EnsureModulesInitialized();
             for (int i = 0; i < m_Modules.Count; i++)
             {
                 if (m_Modules[i].GetType() == type)
                     return m_Modules[i];
             }
-            return null;
+            throw new ArgumentException($"Unable to find ProfilerModule of type {type}.");
         }
 
         ProfilerModule IProfilerWindowController.GetProfilerModuleByType(Type T) => GetProfilerModuleByType(T);
@@ -531,18 +750,17 @@ namespace UnityEditor
                     continue;
                 if (!ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(t, out var metadata, out _))
                     continue;
-                var ctor = t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-                if (ctor == null)
+                if (t.GetConstructor(Type.EmptyTypes) == null)
                     continue;
                 try
                 {
-                    var module = (ProfilerModule)ctor.Invoke(null);
+                    var module = (ProfilerModule)Activator.CreateInstance(t);
                     module.Initialize(new ProfilerModule.InitializationArgs(t.AssemblyQualifiedName, metadata.DisplayName, metadata.IconPath, this));
                     m_Modules.Add(module);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Skip modules whose constructor throws during discovery.
+                    Debug.LogError($"Failed to initialize ProfilerModule {t.FullName}: {ex.Message}");
                 }
             }
         }
@@ -571,6 +789,11 @@ namespace UnityEditor.Profiling
 
     public static partial class ProfilerEditorUtility
     {
+        // Mirrors FrameDataView.invalidMarkerId and FrameDataView.invalidOrCurrentFrameIndex (-1).
+        const int k_InvalidMarkerId = -1;
+        const int k_InvalidOrCurrentFrameIndex = -1;
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static int GetActiveVisibleFrameIndex(this IProfilerWindowController controller)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -581,6 +804,7 @@ namespace UnityEditor.Profiling
             return (int)controller.selectedFrameIndex;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static void SetActiveVisibleFrameIndex(this IProfilerWindowController controller, int frame)
         {
             if (!Compat.ProfilerViewMeasured)
@@ -591,6 +815,7 @@ namespace UnityEditor.Profiling
             controller.selectedFrameIndex = frame;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         internal static T GetProfilerModuleByType<T>(this IProfilerWindowController controller) where T : ProfilerModule
         {
             if (!Compat.ProfilerViewMeasured)
@@ -598,9 +823,28 @@ namespace UnityEditor.Profiling
                 Stubs.NotImplemented("UnityEditor.Profiling.ProfilerEditorUtility.GetProfilerModuleByType");
                 return null;
             }
-            return (T)controller.GetProfilerModuleByType(typeof(T));
+            return controller.GetProfilerModuleByType(typeof(T)) as T;
         }
 
+        static bool TryValidateFrameAndThreadSelection(
+            long frameIndex,
+            string threadGroupName,
+            string threadName,
+            ulong threadId,
+            out int threadIndex)
+        {
+            if (frameIndex < 0)
+                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
+            if (string.IsNullOrEmpty(threadName))
+                throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
+            // ProfilerDriver frame range and thread-index resolution live in the FrameDataView slice;
+            // fail loudly when invoked on a valid internal controller until that slice lands.
+            Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex");
+            threadIndex = -1;
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -617,21 +861,21 @@ namespace UnityEditor.Profiling
             }
             if (controller is not IProfilerFrameTimeViewSampleSelectionControllerInternal internalController)
                 throw new ArgumentNullException(nameof(controller));
-            if (frameIndex < 0)
-                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
-            if (string.IsNullOrEmpty(threadName))
-                throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
             if (string.IsNullOrEmpty(sampleName))
                 throw new ArgumentException("Sample name cannot be null or empty.", nameof(sampleName));
+            if (!TryValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, threadId, out int threadIndex))
+                return false;
             int rawSampleIndex = internalController.FindMarkerPathAndRawSampleIndexToFirstMatchingSampleInCurrentView(
-                (int)frameIndex, 0, sampleName, out var markerIdPath, markerNamePath);
+                (int)frameIndex, threadIndex, sampleName, out var markerIdPath, markerNamePath);
             if (rawSampleIndex < 0)
                 return false;
             var sel = new ProfilerTimeSampleSelection(frameIndex, threadGroupName, threadName, threadId, rawSampleIndex, sampleName);
+            sel.frameIndexIsSafe = true;
             internalController.SetSelectionWithoutIntegrityChecks(sel, markerIdPath);
             return true;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -648,21 +892,23 @@ namespace UnityEditor.Profiling
             }
             if (controller is not IProfilerFrameTimeViewSampleSelectionControllerInternal internalController)
                 throw new ArgumentNullException(nameof(controller));
-            if (frameIndex < 0)
-                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
-            if (string.IsNullOrEmpty(threadName))
-                throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
+            if (sampleMarkerId == k_InvalidMarkerId)
+                throw new ArgumentException("Sample marker ID cannot be invalid.", nameof(sampleMarkerId));
+            if (!TryValidateFrameAndThreadSelection(frameIndex, threadGroupName, threadName, threadId, out int threadIndex))
+                return false;
             string sampleName = null;
             var path = markerIdPath;
             int rawSampleIndex = internalController.FindMarkerPathAndRawSampleIndexToFirstMatchingSampleInCurrentView(
-                (int)frameIndex, 0, ref sampleName, ref path, sampleMarkerId);
+                (int)frameIndex, threadIndex, ref sampleName, ref path, sampleMarkerId);
             if (rawSampleIndex < 0)
                 return false;
             var sel = new ProfilerTimeSampleSelection(frameIndex, threadGroupName, threadName, threadId, rawSampleIndex, sampleName);
+            sel.frameIndexIsSafe = true;
             internalController.SetSelectionWithoutIntegrityChecks(sel, path);
             return true;
         }
 
+        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             string markerNameOrMarkerNamePath,
@@ -680,7 +926,7 @@ namespace UnityEditor.Profiling
                 throw new ArgumentNullException(nameof(controller));
             if (string.IsNullOrEmpty(markerNameOrMarkerNamePath))
                 throw new ArgumentException("Marker name or path cannot be null or empty.", nameof(markerNameOrMarkerNamePath));
-            long targetFrame = frameIndex < 0
+            long targetFrame = frameIndex == k_InvalidOrCurrentFrameIndex
                 ? internalController.GetActiveVisibleFrameIndexOrLatestFrameForSettingTheSelection()
                 : frameIndex;
             int slash = markerNameOrMarkerNamePath.LastIndexOf('/');

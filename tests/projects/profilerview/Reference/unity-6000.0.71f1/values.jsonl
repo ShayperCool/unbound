@@ -1,6 +1,8 @@
 {"k":"mod.validDisplayName","v":"False|False|False|True"}
 {"k":"mod.initial","v":"display=null|id=null|icon=null|winNull=True|area=-1|active=False|order=2147483647|defOrder=2147483647|warn=null|counters=2|autoCats=2|minH=ERR:NullReferenceException"}
 {"k":"mod.nullArgs","v":"counters=null|auto=0"}
+{"k":"mod.derivedAutoCats","v":"null=Scripts,CustomCat|empty=Scripts,CustomCat"}
+{"k":"mod.activeNullWin","v":"ERR:NullReferenceException"}
 {"k":"mod.assertBeforeInit","v":"ERR:InvalidOperationException"}
 {"k":"mod.initArgs","v":"id=probe.id|name=Probe Display|icon=Icons/Init.png|winNull=True"}
 {"k":"mod.initialize","v":"ERR:InvalidOperationException"}
@@ -9,9 +11,9 @@
 {"k":"mod.prefKeys","v":"active=ProfilerModule.probe.id.Active|order=ProfilerModule.probe.id.OrderIndex|legacy=null"}
 {"k":"mod.setName","v":"ok"}
 {"k":"mod.afterSetName","v":"display=Renamed Module|id=probe.id"}
-{"k":"mod.mutators","v":"counters=1|auto=Render"}
+{"k":"mod.mutators","v":"counters=1|auto=Render|afterNull=null"}
 {"k":"mod.locResource","v":"Audio"}
-{"k":"mod.createDetailsNullWin","v":"Unity.Profiling.Editor.StandardDetailsViewController"}
+{"k":"mod.createDetailsNullWin","v":"Unity.Profiling.Editor.StandardDetailsViewController|nullWinView=ERR:NullReferenceException|dFalse=False|dNullWin=ERR:NullReferenceException|dAfter=False"}
 {"k":"validator.valid","v":"True|attr=Probe Valid Module|hasErr=False"}
 {"k":"validator.noAttr","v":"False|attr=null|hasErr=True"}
 {"k":"validator.blankName","v":"False|attr=   |hasErr=True"}
@@ -20,22 +22,28 @@
 {"k":"validator.genericClosed","v":"True|attr=Generic Module|hasErr=False"}
 {"k":"validator.noDefaultCtor","v":"True|attr=No Default Ctor|hasErr=False"}
 {"k":"validator.notModule","v":"False|attr=null|hasErr=True"}
+{"k":"validator.attrNonModule","v":"True|attr=Not A Module|hasErr=False"}
+{"k":"validator.dynamicModule","v":"False|attr=null|hasErr=False"}
 {"k":"validator.null","v":"False|attr=null|hasErr=False"}
 {"k":"vc.nullWindowCtor","v":"ProfilerViewRunner+TestViewController"}
 {"k":"vc.initial","v":"disposed=False|winSame=True|createCalls=0"}
 {"k":"vc.viewLazy","v":"v1NotNull=True|same=True|createCalls=1"}
-{"k":"vc.afterDispose","v":"disposed=True|disposeCalls=1|lastDisposing=True|viewAfter=True"}
+{"k":"vc.afterDispose","v":"disposed=True|disposeCalls=1|lastDisposing=True|viewAfter=True|beforeDetach=1|afterDetach=0|parentNull=True"}
 {"k":"vc.afterSecondDispose","v":"disposed=True|disposeCalls=2"}
-{"k":"vc.disposeFalse","v":"disposed=True"}
+{"k":"vc.disposeFalse","v":"disposed=True|afterFalse=1|afterTrue=1"}
 {"k":"mod.initRealWin","v":"ok"}
 {"k":"mod.assertRealWin","v":"ok"}
 {"k":"mod.initBlankId","v":"ERR:InvalidOperationException"}
 {"k":"mod.initBlankName","v":"ERR:InvalidOperationException"}
-{"k":"mod.stateOps","v":"del=ERR:NullReferenceException|setA=True|setO=7|tog=False|rst=ERR:NullReferenceException"}
-{"k":"mod.stdDetailsVc","v":"type=Unity.Profiling.Editor.StandardDetailsViewController|disposed=False"}
-{"k":"mod.createDetailsView","v":"veNotNull=True"}
+{"k":"mod.initBlankIcon","v":"ERR:InvalidOperationException"}
+{"k":"mod.initNullCounters","v":"ERR:InvalidOperationException"}
+{"k":"mod.initEmptyCounters","v":"ERR:InvalidOperationException"}
+{"k":"mod.initTooManyCounters","v":"ERR:InvalidOperationException"}
+{"k":"mod.stateOps","v":"readDef=True|setA=True|prefA1=True|readT=True|setO=7|prefO1=7|tog=False|prefA2=False|del=ERR:NullReferenceException|hasA=False|hasO=False|rst=ERR:NullReferenceException"}
+{"k":"mod.stdDetailsVc","v":"type=Unity.Profiling.Editor.StandardDetailsViewController|dFalse=False|dTrue=True"}
+{"k":"mod.createDetailsView","v":"veNotNull=True|secondOpen=ERR:InvalidOperationException|nullCtrl=ERR:InvalidOperationException|events=CreateController,CreateView,Dispose(True),CreateController"}
 {"k":"util.winHelpers.null","v":"get=ERR:NullReferenceException|set=ERR:NullReferenceException|mod=ERR:NullReferenceException"}
-{"k":"util.winHelpers.real","v":"get=-1|mod=ProfilerViewRunner+ValidProbeModule"}
+{"k":"util.winHelpers.real","v":"get=-1|mod=ProfilerViewRunner+ValidProbeModule|setSelNeg1=ERR:ArgumentOutOfRangeException|setSel0=ERR:ArgumentOutOfRangeException|setSel15=ERR:ArgumentOutOfRangeException|setActNeg1=ok|setActNeg2=ERR:ArgumentOutOfRangeException|setAct0=ERR:ArgumentOutOfRangeException|setAct15=ERR:ArgumentOutOfRangeException|modNull=ERR:NullReferenceException|modAbs=ERR:ArgumentException|modObj=ERR:ArgumentException|modPriv=ERR:ArgumentException"}
 {"k":"util.setSel.null1","v":"ERR:ArgumentNullException"}
 {"k":"util.setSel.null2","v":"ERR:ArgumentNullException"}
 {"k":"util.setSel.null3","v":"ERR:ArgumentNullException"}
@@ -48,6 +56,6 @@
 {"k":"mem.writeIntNeg","v":"4|FF-FF-FF-FF"}
 {"k":"mem.writeIntOob","v":"ERR:IndexOutOfRangeException"}
 {"k":"mem.metadata","v":"descNull=True|initDataNull=True|setLen=3"}
-{"k":"mem.takeSnapshotNullPath","v":"ok|cb=|False"}
-{"k":"mem.takeSnapshotEmptyPath","v":"ok|cb=empty|False"}
+{"k":"mem.takeSnapshotNullPath","v":"ok|cb=|False|log=Error:Provided MemorySnapshot file path is empty, aborting snapshot operation."}
+{"k":"mem.takeSnapshotEmptyPath","v":"ok|cb=empty|False|log=Error:Provided MemorySnapshot file path is empty, aborting snapshot operation."}
 {"k":"complete","v":true}

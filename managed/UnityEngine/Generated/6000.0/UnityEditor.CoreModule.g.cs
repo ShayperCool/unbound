@@ -640,7 +640,6 @@ namespace Unity.Profiling.Editor
     unsafe partial class ProfilerModule
     {
         [global::Unbound.Stub] private protected global::UnityEditorInternal.ProfilerChart m_Chart;
-        [global::Unbound.Stub] internal virtual void LegacyModuleInitialize() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.LegacyModuleInitialize"); }
         [global::Unbound.Stub] internal virtual void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnEnable"); }
         [global::Unbound.Stub] internal virtual void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnDisable"); }
         [global::Unbound.Stub] internal int DrawChartView(global::UnityEngine.Rect chartRect, int currentFrame, bool isSelected, int lastVisibleFrameIndex) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.DrawChartView"); return default; }
@@ -650,12 +649,6 @@ namespace Unity.Profiling.Editor
         [global::Unbound.Stub] internal virtual void Clear() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.Clear"); }
         [global::Unbound.Stub] internal virtual void OnNativePlatformSupportModuleChanged() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnNativePlatformSupportModuleChanged"); }
         [global::Unbound.Stub] internal virtual void SaveViewSettings() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.SaveViewSettings"); }
-        [global::Unbound.Stub] private protected virtual void OnSelected() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnSelected"); }
-        [global::Unbound.Stub] private protected virtual void OnDeselected() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.OnDeselected"); }
-        [global::Unbound.Stub] private protected virtual void ApplyActiveState() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.ApplyActiveState"); }
-        [global::Unbound.Stub] private protected virtual bool ReadActiveState() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.ReadActiveState"); return default; }
-        [global::Unbound.Stub] private protected virtual void SaveActiveState() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.SaveActiveState"); }
-        [global::Unbound.Stub] private protected virtual void DeleteActiveState() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.DeleteActiveState"); }
         [global::Unbound.Stub] private protected virtual global::UnityEditorInternal.ProfilerChart InstantiateChart(float defaultChartScale, float chartMaximumScaleInterpolationValue) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.InstantiateChart"); return default; }
         [global::Unbound.Stub] private protected virtual void UpdateChartOverlay(int firstEmptyFrame, int firstFrame, int frameCount) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.UpdateChartOverlay"); }
         [global::Unbound.Stub] private protected virtual void DrawChartOverlay(global::UnityEngine.Rect chartRect) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.DrawChartOverlay"); }

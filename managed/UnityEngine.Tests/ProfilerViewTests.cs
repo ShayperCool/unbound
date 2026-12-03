@@ -59,6 +59,33 @@ namespace UnityEngine.Tests
             protected AbstractProfilerModule() : base(null) { }
         }
 
+        [ProfilerModuleMetadata("Not A Module")]
+        sealed class AttributedNonModule
+        {
+        }
+
+        [ProfilerModuleMetadata("Lifecycle Unit Module", IconPath = "Icons/Lc.png")]
+        sealed class LifecycleTestModule : ProfilerModule
+        {
+            public readonly List<string> Events = new List<string>();
+            public bool ReturnNullController;
+
+            public LifecycleTestModule()
+                : base(new[] { new ProfilerCounterDescriptor("A", ProfilerCategory.Scripts) })
+            {
+            }
+
+            internal override void LegacyModuleInitialize() => Events.Add("LegacyInit");
+            private protected override void OnSelected() => Events.Add("OnSelected");
+            private protected override void OnDeselected() => Events.Add("OnDeselected");
+
+            public override ProfilerModuleViewController CreateDetailsViewController()
+            {
+                Events.Add("CreateController");
+                return ReturnNullController ? null : new TestViewController(ProfilerWindow);
+            }
+        }
+
         sealed class TestViewController : ProfilerModuleViewController
         {
             public int CreateViewCalls;
@@ -174,6 +201,14 @@ namespace UnityEngine.Tests
             Assert.False(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(typeof(object), out _, out var objErr));
             Assert.False(string.IsNullOrEmpty(objErr));
 
+            Assert.True(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(typeof(AttributedNonModule), out var nonModAttr, out var nonModErr));
+            Assert.Equal("Not A Module", nonModAttr.DisplayName);
+            Assert.Null(nonModErr);
+
+            Assert.False(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(typeof(DynamicProfilerModule), out var dynAttr, out var dynErr));
+            Assert.Null(dynAttr);
+            Assert.Null(dynErr);
+
             Assert.False(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(null, out _, out var nullErr));
             Assert.Null(nullErr);
 
@@ -185,6 +220,21 @@ namespace UnityEngine.Tests
             Assert.Throws<InvalidOperationException>(() => modNull.AssertIsValid());
             Assert.Throws<NullReferenceException>(() => modNull.GetMinimumChartHeight());
 
+            // Finding 1: unique category names derived from chartCounters when autoEnabledCategoryNames is null or empty
+            var dupCounters = new[]
+            {
+                new ProfilerCounterDescriptor("A", ProfilerCategory.Scripts),
+                new ProfilerCounterDescriptor("B", "CustomCat"),
+                new ProfilerCounterDescriptor("C", ProfilerCategory.Scripts),
+            };
+            var modDerivedNull = new TestProfilerModule(dupCounters, ProfilerModuleChartType.Line, null);
+            Assert.Equal(new[] { "Scripts", "CustomCat" }, modDerivedNull.ExposedAutoCats);
+            var modDerivedEmpty = new TestProfilerModule(dupCounters, ProfilerModuleChartType.Line, Array.Empty<string>());
+            Assert.Equal(new[] { "Scripts", "CustomCat" }, modDerivedEmpty.ExposedAutoCats);
+
+            // Finding 3: active=true with null ProfilerWindow throws NullReferenceException
+            Assert.Throws<NullReferenceException>(() => modDerivedNull.active = true);
+
             var win = ScriptableObject.CreateInstance<ProfilerWindow>();
             try
             {
@@ -195,6 +245,19 @@ namespace UnityEngine.Tests
                 Assert.Equal("Display", mod.DisplayName);
                 Assert.Equal("Icons/A.png", mod.ExposedIconPath);
 
+                // Finding 2: empty icon, null/empty/>10 counters fail AssertIsValid
+                Assert.Throws<InvalidOperationException>(() =>
+                    mod.Initialize(new ProfilerModule.InitializationArgs("id.1", "Display", "", win)));
+                Assert.Throws<InvalidOperationException>(() =>
+                    modNull.Initialize(new ProfilerModule.InitializationArgs("id.n", "Display", "Icons/A.png", win)));
+                var eleven = new ProfilerCounterDescriptor[11];
+                for (int i = 0; i < 11; i++) eleven[i] = new ProfilerCounterDescriptor("C" + i, "Scripts");
+                var mod11 = new TestProfilerModule(eleven, ProfilerModuleChartType.Line, null);
+                Assert.Throws<InvalidOperationException>(() =>
+                    mod11.Initialize(new ProfilerModule.InitializationArgs("id.11", "Display", "Icons/A.png", win)));
+
+                EditorPrefs.DeleteKey("ProfilerModule.id.2.Active");
+                EditorPrefs.DeleteKey("ProfilerModule.id.2.OrderIndex");
                 mod.Initialize(new ProfilerModule.InitializationArgs("id.2", "Display 2", "Icons/B.png", win));
                 mod.AssertIsValid();
                 Assert.Same(win, mod.ExposedWindow);
@@ -207,22 +270,42 @@ namespace UnityEngine.Tests
                 Assert.Equal("id.2", mod.Identifier);
 
                 mod.active = true;
+                Assert.True(EditorPrefs.GetBool("ProfilerModule.id.2.Active", false));
+                mod.orderIndex = 7;
+                Assert.Equal(7, EditorPrefs.GetInt("ProfilerModule.id.2.OrderIndex", -1));
                 mod.ToggleActive();
                 Assert.False(mod.active);
+                Assert.False(EditorPrefs.GetBool("ProfilerModule.id.2.Active", true));
+                Assert.Throws<NullReferenceException>(() => mod.DeleteAllPreferences());
+                Assert.False(EditorPrefs.HasKey("ProfilerModule.id.2.Active"));
+                Assert.False(EditorPrefs.HasKey("ProfilerModule.id.2.OrderIndex"));
 
-                var ve = mod.CreateDetailsView();
+                // Finding 2: Lifecycle module CreateDetailsView / CloseDetailsView / double open / null controller
+                var lc = new LifecycleTestModule();
+                lc.Initialize(new ProfilerModule.InitializationArgs("id.lc", "LC", "Icons/Lc.png", win));
+                var ve = lc.CreateDetailsView();
                 Assert.NotNull(ve);
-                mod.CloseDetailsView();
-                mod.CloseDetailsView();
+                Assert.Throws<InvalidOperationException>(() => lc.CreateDetailsView());
+                lc.CloseDetailsView();
+                lc.CloseDetailsView();
+                lc.ReturnNullController = true;
+                Assert.Throws<InvalidOperationException>(() => lc.CreateDetailsView());
+                Assert.Equal(new[] { "LegacyInit", "CreateController", "OnSelected", "OnDeselected", "CreateController" }, lc.Events);
 
+                // Finding 4: Dispose(true) detaches view from hierarchy; Dispose(false) short-circuits subsequent Dispose(true)
                 var vc = new TestViewController(win);
                 Assert.False(vc.Disposed);
                 var v1 = vc.View;
                 var v2 = vc.View;
                 Assert.Same(v1, v2);
                 Assert.Equal(1, vc.CreateViewCalls);
+                var host = new VisualElement();
+                host.Add(v1);
+                Assert.Equal(1, host.childCount);
                 vc.Dispose();
                 Assert.True(vc.Disposed);
+                Assert.Equal(0, host.childCount);
+                Assert.Null(v1.parent);
                 Assert.Equal(1, vc.DisposeCalls);
                 Assert.True(vc.LastDisposing);
                 Assert.Same(v1, vc.View);
@@ -230,8 +313,26 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, vc.DisposeCalls);
 
                 var vcFalse = new TestViewController(null);
+                var vf = vcFalse.View;
+                var hostFalse = new VisualElement();
+                hostFalse.Add(vf);
                 vcFalse.CallBaseDispose(false);
                 Assert.True(vcFalse.Disposed);
+                Assert.Equal(1, hostFalse.childCount);
+                vcFalse.Dispose();
+                Assert.Equal(1, hostFalse.childCount);
+
+                // Finding 8: StandardDetailsViewController Dispose(false) does not dispose; null window throws NRE on View & Dispose(true)
+                var stdNull = new StandardDetailsViewController(null, dupCounters);
+                Assert.Throws<NullReferenceException>(() => _ = stdNull.View);
+                Assert.Throws<NullReferenceException>(() => stdNull.Dispose());
+                Assert.False(stdNull.Disposed);
+                var stdVc = new StandardDetailsViewController(win, dupCounters);
+                typeof(ProfilerModuleViewController).GetMethod("Dispose", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null, new[] { typeof(bool) }, null)
+                    .Invoke(stdVc, new object[] { false });
+                Assert.False(stdVc.Disposed);
+                stdVc.Dispose();
+                Assert.True(stdVc.Disposed);
             }
             finally
             {
@@ -249,9 +350,15 @@ namespace UnityEngine.Tests
             {
                 IProfilerWindowController wc = win;
                 Assert.Equal(-1, wc.GetActiveVisibleFrameIndex());
-                wc.SetActiveVisibleFrameIndex(15);
-                Assert.Equal(15, wc.GetActiveVisibleFrameIndex());
-                Assert.Null(wc.GetProfilerModuleByType<TestProfilerModule>());
+                Assert.Throws<ArgumentOutOfRangeException>(() => win.selectedFrameIndex = -1);
+                Assert.Throws<ArgumentOutOfRangeException>(() => win.selectedFrameIndex = 15);
+                Assert.Throws<ArgumentOutOfRangeException>(() => wc.SetActiveVisibleFrameIndex(15));
+                Assert.Throws<ArgumentOutOfRangeException>(() => win.SetActiveVisibleFrameIndex(-2));
+                win.SetActiveVisibleFrameIndex(-1);
+                Assert.Equal(-1, win.GetActiveVisibleFrameIndex());
+                Assert.Throws<NullReferenceException>(() => win.GetProfilerModuleByType(null));
+                Assert.Throws<ArgumentException>(() => win.GetProfilerModuleByType(typeof(ProfilerModule)));
+                Assert.Throws<ArgumentException>(() => wc.GetProfilerModuleByType<TestProfilerModule>());
 
                 IProfilerWindowController nullWc = null;
                 Assert.Throws<NullReferenceException>(() => nullWc.GetActiveVisibleFrameIndex());
@@ -269,16 +376,15 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, 0, "", "Main Thread", 1));
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, "Sample"));
 
+            // Finding 6: validation order, invalidMarkerId rejection, frameIndex == -2 rejected (not treated as current)
             var internalCtrl = new InternalSelectionController();
-            Assert.True(internalCtrl.SetSelection("Root/Child/Leaf"));
-            Assert.Equal("Leaf", internalCtrl.LastSampleName);
-            Assert.Equal("Root/Child/Leaf", internalCtrl.LastMarkerNamePath);
-            Assert.Equal(12, internalCtrl.LastSelection.frameIndex);
-            Assert.Equal(7, internalCtrl.LastSelection.rawSampleIndex);
-
-            Assert.True(internalCtrl.SetSelection(5, "", "Main Thread", 99));
-            Assert.Equal(99, internalCtrl.LastMarkerId);
-            Assert.Equal("Marker_99", internalCtrl.LastSelection.sampleDisplayName);
+            Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(-1, "", "Main Thread", ""));
+            Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(0, "", "Main Thread", FrameDataView.invalidMarkerId));
+            Assert.Throws<ArgumentOutOfRangeException>(() => internalCtrl.SetSelection("Root/Leaf", frameIndex: -2));
+            Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(""));
+            int threadHitsBefore = StubHits("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex");
+            Assert.False(internalCtrl.SetSelection("Root/Child/Leaf"));
+            Assert.True(StubHits("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex") > threadHitsBefore);
 
             var buf = new byte[16];
             int o1 = MemoryProfiler.WriteIntToByteArray(buf, 0, 305419896);
@@ -321,7 +427,12 @@ namespace UnityEngine.Tests
                 "Unity.Profiling.Editor.ProfilerModuleTypeValidator.IsValidModuleTypeDefinition",
                 "Unity.Profiling.Editor.ProfilerModuleViewController.ctor",
                 "Unity.Profiling.Editor.ProfilerModuleViewController.Dispose",
+                "UnityEditor.ProfilerWindow.ctor",
+                "UnityEditor.ProfilerWindow.selectedFrameIndex",
+                "UnityEditor.ProfilerWindow.GetActiveVisibleFrameIndex",
+                "UnityEditor.ProfilerWindow.SetActiveVisibleFrameIndex",
                 "UnityEditor.Profiling.ProfilerEditorUtility.SetSelection",
+                "Unity.Profiling.Memory.MemorySnapshotMetadata.Data",
                 "Unity.Profiling.Memory.MemoryProfiler.WriteIntToByteArray",
                 "Unity.Profiling.Memory.MemoryProfiler.WriteStringToByteArray",
                 "Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot",
@@ -335,7 +446,13 @@ namespace UnityEngine.Tests
             Assert.False(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(typeof(TestProfilerModule), out _, out _));
             var vc = new TestViewController(null);
             vc.Dispose();
+            var win = new ProfilerWindow();
+            _ = win.selectedFrameIndex;
+            _ = win.GetActiveVisibleFrameIndex();
+            win.SetActiveVisibleFrameIndex(0);
             Assert.False(ProfilerEditorUtility.SetSelection(null, "Sample"));
+            var meta = new MemorySnapshotMetadata();
+            _ = meta.Data;
             Assert.Equal(0, MemoryProfiler.WriteIntToByteArray(new byte[4], 0, 1));
             Assert.Equal(0, MemoryProfiler.WriteStringToByteArray(new byte[4], 0, "A"));
             MemoryProfiler.TakeSnapshot("", null);
