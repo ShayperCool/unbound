@@ -160,6 +160,18 @@ namespace UnityEngine.Tests
             var childCol = childGo.AddComponent<CircleCollider2D>();
             childCol.radius = 0.5f;
 
+            var (groundBody, gcBody) = MakeGround("gBody", LayerG, new Vector2(40f, 0f));
+            groundBody.contactCaptureLayers = ~(1 << LayerA);
+            var parentGo2 = new GameObject("parent2") { layer = LayerA };
+            parentGo2.transform.position = new Vector2(40f, 1.2f);
+            m_Made.Add(parentGo2);
+            parentGo2.AddComponent<Rigidbody2D>();
+            var parentCounter2 = parentGo2.AddComponent<Counter>();
+            var childGo2 = new GameObject("child2") { layer = LayerB };
+            childGo2.transform.SetParent(parentGo2.transform, false);
+            var childCol2 = childGo2.AddComponent<CircleCollider2D>();
+            childCol2.radius = 0.5f;
+
             Step(20);
 
             // Trigger excluded -> no trigger callbacks, not touching, 0 contacts.
@@ -173,6 +185,11 @@ namespace UnityEngine.Tests
             Assert.Equal(0, parentCounter.cEnter);
             Assert.Equal(0, gcChild.cEnter);
             Assert.False(childCol.IsTouching(groundChild));
+
+            // Positive control: ground excludes body's layer (LayerA), NOT child collider's layer (LayerB) -> still captured.
+            Assert.Equal(1, parentCounter2.cEnter);
+            Assert.Equal(1, gcBody.cEnter);
+            Assert.True(childCol2.IsTouching(groundBody));
         }
 
         [Fact]
@@ -258,10 +275,9 @@ namespace UnityEngine.Tests
             Physics2DWorld.Reset();
             var (ground, gc) = MakeGround("gLayer", LayerG, new Vector2(0f, 0f));
             ground.contactCaptureLayers = 1 << LayerA;
-            var (_, circle, cc) = MakeCircle("cLayer", LayerA, new Vector2(0f, 1.2f));
+            var (rb, circle, cc) = MakeCircle("cLayer", LayerA, new Vector2(0f, 1.2f));
             Step(15);
             Assert.True(circle.IsTouching(ground));
-            int stayAt15 = cc.cStay;
 
             circle.gameObject.layer = LayerB;
             Assert.True(circle.IsTouching(ground));
@@ -269,8 +285,161 @@ namespace UnityEngine.Tests
             Assert.True(circle.IsTouching(ground));
             Assert.Equal(1, cc.cEnter);
             Assert.Equal(0, cc.cExit);
-            Assert.True(cc.cStay > stayAt15 + 10);
+            // Unwoken circle sleeps at cStay == 23; waking at step 15 extends stay callbacks to 28
+            // (matches contactcapturelayers2d layerChange/moveOutOfCapture.40).
+            Assert.Equal(28, cc.cStay);
             Assert.Equal(cc.cStay, gc.cStay);
+
+            // Direct sleep->wake control: let the resting body fall asleep, then change layer.
+            Step(40);
+            Assert.True(rb.IsSleeping());
+            circle.gameObject.layer = LayerA;
+            Step(1);
+            Assert.True(rb.IsAwake());
+        }
+
+        [Fact]
+        public void AllEffector2DTypesSuppressedWhenContactNotCaptured()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Physics2DWorld.Reset();
+
+            // SurfaceEffector2D (solid): accelerates along ground when captured, zero velocity when excluded.
+            var (sAllG, _) = MakeGround("sAll", LayerG, new Vector2(0f, 0f));
+            sAllG.usedByEffector = true;
+            var seAll = sAllG.gameObject.AddComponent<SurfaceEffector2D>();
+            seAll.speed = 5f;
+            seAll.useColliderMask = false;
+            var (rbSurfAll, _, _) = MakeCircle("cSurfAll", LayerA, new Vector2(0f, 1.1f));
+
+            var (sNoG, _) = MakeGround("sNo", LayerG, new Vector2(20f, 0f));
+            sNoG.usedByEffector = true;
+            var seNo = sNoG.gameObject.AddComponent<SurfaceEffector2D>();
+            seNo.speed = 5f;
+            seNo.useColliderMask = false;
+            var (rbSurfNo, cSurfNo, _) = MakeCircle("cSurfNo", LayerA, new Vector2(20f, 1.1f));
+            cSurfNo.contactCaptureLayers = ~(1 << LayerG);
+
+            // AreaEffector2D (trigger): pushes right when captured, motionless when excluded.
+            var (aAllG, _) = MakeGround("aAll", LayerG, new Vector2(40f, 0f), trigger: true);
+            aAllG.usedByEffector = true;
+            var aeAll = aAllG.gameObject.AddComponent<AreaEffector2D>();
+            aeAll.forceAngle = 0f;
+            aeAll.forceMagnitude = 20f;
+            aeAll.useColliderMask = false;
+            var (rbAreaAll, _, _) = MakeCircle("cAreaAll", LayerA, new Vector2(40f, 0f), gravity: 0f);
+
+            var (aNoG, _) = MakeGround("aNo", LayerG, new Vector2(60f, 0f), trigger: true);
+            aNoG.usedByEffector = true;
+            var aeNo = aNoG.gameObject.AddComponent<AreaEffector2D>();
+            aeNo.forceAngle = 0f;
+            aeNo.forceMagnitude = 20f;
+            aeNo.useColliderMask = false;
+            var (rbAreaNo, cAreaNo, _) = MakeCircle("cAreaNo", LayerA, new Vector2(60f, 0f), gravity: 0f);
+            cAreaNo.contactCaptureLayers = ~(1 << LayerG);
+
+            // PointEffector2D (trigger): repels from center when captured, motionless when excluded.
+            var (pAllG, _) = MakeGround("pAll", LayerG, new Vector2(80f, 0f), trigger: true);
+            pAllG.usedByEffector = true;
+            var peAll = pAllG.gameObject.AddComponent<PointEffector2D>();
+            peAll.forceMagnitude = 20f;
+            peAll.useColliderMask = false;
+            var (rbPointAll, _, _) = MakeCircle("cPointAll", LayerA, new Vector2(80.5f, 0f), gravity: 0f);
+
+            var (pNoG, _) = MakeGround("pNo", LayerG, new Vector2(100f, 0f), trigger: true);
+            pNoG.usedByEffector = true;
+            var peNo = pNoG.gameObject.AddComponent<PointEffector2D>();
+            peNo.forceMagnitude = 20f;
+            peNo.useColliderMask = false;
+            var (rbPointNo, cPointNo, _) = MakeCircle("cPointNo", LayerA, new Vector2(100.5f, 0f), gravity: 0f);
+            cPointNo.contactCaptureLayers = ~(1 << LayerG);
+
+            // BuoyancyEffector2D (trigger): lifts body when captured, falls under gravity when excluded.
+            var (bAllG, _) = MakeGround("bAll", LayerG, new Vector2(120f, 0f), trigger: true);
+            bAllG.usedByEffector = true;
+            var beAll = bAllG.gameObject.AddComponent<BuoyancyEffector2D>();
+            beAll.density = 4f;
+            beAll.surfaceLevel = 0.5f;
+            beAll.useColliderMask = false;
+            var (rbBuoyAll, _, _) = MakeCircle("cBuoyAll", LayerA, new Vector2(120f, 0f), gravity: 1f);
+
+            var (bNoG, _) = MakeGround("bNo", LayerG, new Vector2(140f, 0f), trigger: true);
+            bNoG.usedByEffector = true;
+            var beNo = bNoG.gameObject.AddComponent<BuoyancyEffector2D>();
+            beNo.density = 4f;
+            beNo.surfaceLevel = 0.5f;
+            beNo.useColliderMask = false;
+            var (rbBuoyNo, cBuoyNo, _) = MakeCircle("cBuoyNo", LayerA, new Vector2(140f, 0f), gravity: 1f);
+            cBuoyNo.contactCaptureLayers = ~(1 << LayerG);
+
+            Step(40);
+            Assert.True(rbSurfAll.position.x > 1f);
+            Assert.Equal(20f, rbSurfNo.position.x, 4);
+            Assert.True(rbAreaAll.position.x > 41f);
+            Assert.Equal(60f, rbAreaNo.position.x, 4);
+            Assert.True(rbPointAll.position.x > 81f);
+            Assert.Equal(100.5f, rbPointNo.position.x, 4);
+            Assert.True(rbBuoyAll.position.y > 0.5f);
+            Assert.True(rbBuoyNo.position.y < -2f);
+        }
+
+        [Fact]
+        public void SlidingLayerChangeOutOfCaptureFreezesObservationAndIntoCaptureStaysUncaptured()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Physics2DWorld.Reset();
+
+            var mat = new PhysicsMaterial2D { friction = 0f, bounciness = 0f };
+            // Sliding out of capture: body keeps moving, contact stays touching, recorded ContactPoint2D freezes.
+            var (gOut, _) = MakeGround("gSlideOut", LayerG, new Vector2(0f, 0f));
+            gOut.size = new Vector2(12f, 1f);
+            gOut.sharedMaterial = mat;
+            gOut.contactCaptureLayers = 1 << LayerA;
+            var (rbOut, cOut, ccOut) = MakeCircle("cSlideOut", LayerA, new Vector2(-4f, 1.0f));
+            cOut.sharedMaterial = mat;
+            rbOut.linearVelocity = new Vector2(3f, 0f);
+
+            // Sliding into capture: contact began uncaptured, stays uncaptured after layer changes to LayerA,
+            // and never triggers SurfaceEffector2D pre-solve on the uncaptured contact.
+            var (gIn, _) = MakeGround("gSlideIn", LayerG, new Vector2(40f, 0f));
+            gIn.size = new Vector2(12f, 1f);
+            gIn.sharedMaterial = mat;
+            gIn.contactCaptureLayers = 1 << LayerA;
+            gIn.usedByEffector = true;
+            var seIn = gIn.gameObject.AddComponent<SurfaceEffector2D>();
+            seIn.speed = 10f;
+            seIn.useColliderMask = false;
+            var (rbIn, cIn, ccIn) = MakeCircle("cSlideIn", LayerB, new Vector2(36f, 1.0f));
+            cIn.sharedMaterial = mat;
+            rbIn.linearVelocity = new Vector2(3f, 0f);
+
+            Step(15);
+            var ptsBefore = new ContactPoint2D[4];
+            Assert.Equal(1, cOut.GetContacts(ptsBefore));
+            float frozenX = ptsBefore[0].point.x;
+            float frozenImpulse = ptsBefore[0].normalImpulse;
+            Assert.True(frozenImpulse > 0f);
+            Assert.False(cIn.IsTouching(gIn));
+
+            cOut.gameObject.layer = LayerB;
+            cIn.gameObject.layer = LayerA;
+            Step(25);
+
+            // Body slid ~1.5 units further right, yet ContactPoint2D stayed frozen at step-15 observation.
+            Assert.True(rbOut.position.x > frozenX + 1f);
+            Assert.True(cOut.IsTouching(gOut));
+            var ptsAfter = new ContactPoint2D[4];
+            Assert.Equal(1, cOut.GetContacts(ptsAfter));
+            Assert.Equal(frozenX, ptsAfter[0].point.x, 4);
+            Assert.Equal(frozenImpulse, ptsAfter[0].normalImpulse, 4);
+            Assert.Equal(1, ccOut.cEnter);
+            Assert.Equal(0, ccOut.cExit);
+
+            // Sliding-in body remained uncaptured and unaffected by SurfaceEffector2D (kept vx == 3, not 10).
+            Assert.False(cIn.IsTouching(gIn));
+            Assert.Equal(0, cIn.GetContacts(ptsAfter));
+            Assert.Equal(0, ccIn.cEnter);
+            Assert.Equal(3f, rbIn.linearVelocity.x, 3);
         }
 
         [Fact]

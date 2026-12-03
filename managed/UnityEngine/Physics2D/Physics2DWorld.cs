@@ -1465,6 +1465,7 @@ namespace Unbound.Runtime
             internal readonly float[] Separations = new float[2];
             internal Unbound.Box2D.Common.FixedArray2<float> NormalImpulses, TangentImpulses;
             internal ulong ImpulseStep;
+            internal int PointCount;
         }
 
         internal static IEnumerable<Pair> PublicContactPairs(Object view)
@@ -1611,12 +1612,18 @@ namespace Unbound.Runtime
                 var b = contact.FixtureB.UserData as Collider2D;
                 if (a == null || b == null) return;
                 ApplyForceLayers(contact, a, b);
-                if (!CapturesContact(a, b)) return;
+                // Match Unity 6000.0.71f1 (tests/projects/contactcapturelayers2d layerChange/slideOutOfCapture
+                // and slideIntoCapture): only contacts captured at BeginContact that still pass the current
+                // capture masks run PreSolve effectors or refresh ContactObservation; an already-captured
+                // contact whose layer moves out of capture freezes its last recorded observation.
+                if (!contact.Captured || !CapturesContact(a, b)) return;
                 Physics2DEffectors.PreSolve(contact, a, b);
                 if (!s_ContactObservations.TryGetValue(contact, out var observation))
                     s_ContactObservations[contact] = observation = new ContactObservation();
                 contact.GetWorldManifold(out var observedWorld);
-                for (int i = 0; i < contact.Manifold.PointCount; i++)
+                int pointCount = contact.Manifold.PointCount;
+                observation.PointCount = pointCount;
+                for (int i = 0; i < pointCount; i++)
                 {
                     var point = observedWorld.Points[i];
                     observation.Points[i] = ToUnity(point);
@@ -1624,7 +1631,7 @@ namespace Unbound.Runtime
                     observation.Velocities[i] = ToUnity(contact.FixtureB.Body.GetLinearVelocityFromWorldPoint(point)
                         - contact.FixtureA.Body.GetLinearVelocityFromWorldPoint(point));
                 }
-                if (!s_MeasuredSimulation && contact.Manifold.PointCount > 0 &&
+                if (!s_MeasuredSimulation && pointCount > 0 &&
                     s_Pairs.TryGetValue(new PairKey(a, b), out var pair) && pair.EnterPending && !pair.VelocityCaptured)
                 {
                     pair.EnterRelativeVelocity = pair.A == (object)a ? observation.Velocities[0] : -observation.Velocities[0];
@@ -1642,7 +1649,7 @@ namespace Unbound.Runtime
                 using var scope = Enter(m_Owner);
                 var a = contact.FixtureA.UserData as Collider2D;
                 var b = contact.FixtureB.UserData as Collider2D;
-                if (a == null || b == null || !CapturesContact(a, b)) return;
+                if (!contact.Captured || a == null || b == null || !CapturesContact(a, b)) return;
                 // Accumulate every solve in this step, including time-of-impact solves.
                 // The manifold impulses remain the discrete solver's warm-start cache.
                 if (s_MeasuredSimulation && s_ContactObservations.TryGetValue(contact, out var observation))
@@ -1908,12 +1915,13 @@ namespace Unbound.Runtime
                     {
                         var p = world.Points[i];
                         var mp = contact.Manifold.Points[i];
-                        var rel = observation != null ? (selfIsA ? observation.Velocities[i] : -observation.Velocities[i])
+                        bool hasObs = observation != null && i < observation.PointCount;
+                        var rel = hasObs ? (selfIsA ? observation.Velocities[i] : -observation.Velocities[i])
                             : ToUnity(otherBody.GetLinearVelocityFromWorldPoint(p) - selfBody.GetLinearVelocityFromWorldPoint(p));
-                        into.Add(new ContactPoint2D(observation != null ? observation.Points[i] : ToUnity(p), normal, rel, contact.Friction, contact.Restitution,
-                            observation != null ? observation.Separations[i] : world.Separations[i],
-                            s_MeasuredSimulation && observation != null ? observation.NormalImpulses[i] : mp.NormalImpulse,
-                            s_MeasuredSimulation && observation != null ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, contact.IsEnabled));
+                        into.Add(new ContactPoint2D(hasObs ? observation.Points[i] : ToUnity(p), normal, rel, contact.Friction, contact.Restitution,
+                            hasObs ? observation.Separations[i] : world.Separations[i],
+                            s_MeasuredSimulation && hasObs ? observation.NormalImpulses[i] : mp.NormalImpulse,
+                            s_MeasuredSimulation && hasObs ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, contact.IsEnabled));
                     }
                 }
             }
