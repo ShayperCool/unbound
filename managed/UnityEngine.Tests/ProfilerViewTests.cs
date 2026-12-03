@@ -280,7 +280,15 @@ namespace UnityEngine.Tests
                 Assert.False(EditorPrefs.HasKey("ProfilerModule.id.2.Active"));
                 Assert.False(EditorPrefs.HasKey("ProfilerModule.id.2.OrderIndex"));
 
-                // Finding 2: Lifecycle module CreateDetailsView / CloseDetailsView / double open / null controller
+                // Finding 2 (R2): toggling active after InternalSetAutoEnabledCategoryNames(null) throws NRE and does not save EditorPrefs
+                var modNullCats = new TestProfilerModule();
+                EditorPrefs.DeleteKey("ProfilerModule.id.nullcats.Active");
+                modNullCats.Initialize(new ProfilerModule.InitializationArgs("id.nullcats", "NullCats", "Icons/B.png", win));
+                modNullCats.InternalSetAutoEnabledCategoryNames(null);
+                Assert.Throws<NullReferenceException>(() => modNullCats.active = true);
+                Assert.False(EditorPrefs.HasKey("ProfilerModule.id.nullcats.Active"));
+
+                // Finding 2 (R1) + Finding 1 (R2): Lifecycle module CreateDetailsView / CloseDetailsView / OnSelected / OnDeselected order
                 var lc = new LifecycleTestModule();
                 lc.Initialize(new ProfilerModule.InitializationArgs("id.lc", "LC", "Icons/Lc.png", win));
                 var ve = lc.CreateDetailsView();
@@ -290,7 +298,7 @@ namespace UnityEngine.Tests
                 lc.CloseDetailsView();
                 lc.ReturnNullController = true;
                 Assert.Throws<InvalidOperationException>(() => lc.CreateDetailsView());
-                Assert.Equal(new[] { "LegacyInit", "CreateController", "OnSelected", "OnDeselected", "CreateController" }, lc.Events);
+                Assert.Equal(new[] { "LegacyInit", "OnSelected", "CreateController", "OnSelected", "OnDeselected", "OnDeselected", "OnSelected", "CreateController" }, lc.Events);
 
                 // Finding 4: Dispose(true) detaches view from hierarchy; Dispose(false) short-circuits subsequent Dispose(true)
                 var vc = new TestViewController(win);
@@ -376,15 +384,16 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, 0, "", "Main Thread", 1));
             Assert.Throws<ArgumentNullException>(() => ProfilerEditorUtility.SetSelection(ext, "Sample"));
 
-            // Finding 6: validation order, invalidMarkerId rejection, frameIndex == -2 rejected (not treated as current)
+            // Finding 6 (R1) + Finding 3 (R2): validation order (sampleName/sampleMarkerId, then threadName, then ProfilerDriver frame-data check)
             var internalCtrl = new InternalSelectionController();
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(-1, "", "Main Thread", ""));
+            Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(-1, "", "", "Sample"));
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(0, "", "Main Thread", FrameDataView.invalidMarkerId));
-            Assert.Throws<ArgumentOutOfRangeException>(() => internalCtrl.SetSelection("Root/Leaf", frameIndex: -2));
             Assert.Throws<ArgumentException>(() => internalCtrl.SetSelection(""));
-            int threadHitsBefore = StubHits("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex");
+            int driverHitsBefore = StubHits("UnityEditorInternal.ProfilerDriver.firstFrameIndex");
             Assert.False(internalCtrl.SetSelection("Root/Child/Leaf"));
-            Assert.True(StubHits("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex") > threadHitsBefore);
+            Assert.False(internalCtrl.SetSelection("Root/Leaf", frameIndex: -2));
+            Assert.True(StubHits("UnityEditorInternal.ProfilerDriver.firstFrameIndex") >= driverHitsBefore + 2);
 
             var buf = new byte[16];
             int o1 = MemoryProfiler.WriteIntToByteArray(buf, 0, 305419896);
@@ -423,6 +432,7 @@ namespace UnityEngine.Tests
             string[] members =
             {
                 "Unity.Profiling.Editor.ProfilerModule.ctor",
+                "Unity.Profiling.Editor.ProfilerModule.active",
                 "Unity.Profiling.Editor.ProfilerModule.IsValidDisplayName",
                 "Unity.Profiling.Editor.ProfilerModuleTypeValidator.IsValidModuleTypeDefinition",
                 "Unity.Profiling.Editor.ProfilerModuleViewController.ctor",
@@ -432,6 +442,7 @@ namespace UnityEngine.Tests
                 "UnityEditor.ProfilerWindow.GetActiveVisibleFrameIndex",
                 "UnityEditor.ProfilerWindow.SetActiveVisibleFrameIndex",
                 "UnityEditor.Profiling.ProfilerEditorUtility.SetSelection",
+                "Unity.Profiling.Memory.MemorySnapshotMetadata.Description",
                 "Unity.Profiling.Memory.MemorySnapshotMetadata.Data",
                 "Unity.Profiling.Memory.MemoryProfiler.WriteIntToByteArray",
                 "Unity.Profiling.Memory.MemoryProfiler.WriteStringToByteArray",
@@ -441,7 +452,8 @@ namespace UnityEngine.Tests
             for (int i = 0; i < members.Length; i++)
                 before[i] = StubHits(members[i]);
 
-            _ = new TestProfilerModule();
+            var m = new TestProfilerModule();
+            _ = m.active;
             Assert.False(ProfilerModule.IsValidDisplayName("Valid"));
             Assert.False(ProfilerModuleTypeValidator.IsValidModuleTypeDefinition(typeof(TestProfilerModule), out _, out _));
             var vc = new TestViewController(null);
@@ -452,6 +464,7 @@ namespace UnityEngine.Tests
             win.SetActiveVisibleFrameIndex(0);
             Assert.False(ProfilerEditorUtility.SetSelection(null, "Sample"));
             var meta = new MemorySnapshotMetadata();
+            _ = meta.Description;
             _ = meta.Data;
             Assert.Equal(0, MemoryProfiler.WriteIntToByteArray(new byte[4], 0, 1));
             Assert.Equal(0, MemoryProfiler.WriteStringToByteArray(new byte[4], 0, "A"));

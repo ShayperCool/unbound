@@ -18,9 +18,32 @@ namespace Unity.Profiling.Memory
 
     public partial class MemorySnapshotMetadata
     {
+        string m_Description;
         byte[] m_Data;
 
-        public string Description { get; set; }
+        public string Description
+        {
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            get
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Description");
+                    return default;
+                }
+                return m_Description;
+            }
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            set
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Memory.MemorySnapshotMetadata.Description");
+                    return;
+                }
+                m_Description = value;
+            }
+        }
 
         internal byte[] Data
         {
@@ -56,7 +79,7 @@ namespace Unity.Profiling.Memory
             CreatingMetadata = null;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static void TakeSnapshot(
             string path,
             Action<string, bool> finishCallback,
@@ -65,7 +88,7 @@ namespace Unity.Profiling.Memory
             TakeSnapshot(path, finishCallback, null, captureFlags);
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static void TakeSnapshot(
             string path,
             Action<string, bool> finishCallback,

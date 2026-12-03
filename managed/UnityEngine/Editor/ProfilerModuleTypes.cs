@@ -135,7 +135,16 @@ namespace Unity.Profiling.Editor
 
         internal bool active
         {
-            get => m_Active;
+            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            get
+            {
+                if (!Compat.ProfilerViewMeasured)
+                {
+                    Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.active");
+                    return default;
+                }
+                return m_Active;
+            }
             [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
             set
             {
@@ -281,12 +290,12 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.CreateDetailsView");
                 return null;
             }
+            OnSelected();
             if (m_DetailsViewController != null)
                 throw new InvalidOperationException("Cannot create details view when one is already open.");
             m_DetailsViewController = CreateDetailsViewController();
             if (m_DetailsViewController == null)
                 throw new InvalidOperationException("CreateDetailsViewController returned null.");
-            OnSelected();
             return m_DetailsViewController.View;
         }
 
@@ -298,9 +307,9 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.CloseDetailsView");
                 return;
             }
+            OnDeselected();
             if (m_DetailsViewController != null)
             {
-                OnDeselected();
                 m_DetailsViewController.Dispose();
                 m_DetailsViewController = null;
             }
@@ -314,8 +323,10 @@ namespace Unity.Profiling.Editor
                 Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.ApplyActiveState");
                 return;
             }
-            if (GetAutoEnabledCategoryNames != null && ProfilerWindow == null)
+            if (ProfilerWindow == null)
                 throw new NullReferenceException("ProfilerWindow is null.");
+            if (GetAutoEnabledCategoryNames == null)
+                throw new NullReferenceException("AutoEnabledCategoryNames is null.");
         }
 
         [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
@@ -833,18 +844,16 @@ namespace UnityEditor.Profiling
             ulong threadId,
             out int threadIndex)
         {
-            if (frameIndex < 0)
-                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
             if (string.IsNullOrEmpty(threadName))
                 throw new ArgumentException("Thread name cannot be null or empty.", nameof(threadName));
             // ProfilerDriver frame range and thread-index resolution live in the FrameDataView slice;
-            // fail loudly when invoked on a valid internal controller until that slice lands.
-            Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex");
+            // fail loudly before checking frame range until that slice lands.
+            Stubs.NotImplemented("UnityEditorInternal.ProfilerDriver.firstFrameIndex");
             threadIndex = -1;
             return false;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -875,7 +884,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             long frameIndex,
@@ -908,7 +917,7 @@ namespace UnityEditor.Profiling
             return true;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public static bool SetSelection(
             this IProfilerFrameTimeViewSampleSelectionController controller,
             string markerNameOrMarkerNamePath,
