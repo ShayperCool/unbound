@@ -351,6 +351,9 @@ namespace UnityEditor
             UnityEngine.TerrainTools.TerrainPaintUtility.ClearDomainState();
             UnityEditor.TerrainTools.TerrainPaintUtilityEditor.ClearDomainState();
             UnityEditor.TerrainTools.PaintTreesDetailsContext.ClearDomainState();
+            UnityEditor.DetailWizardSharedStyles.ClearDomainState();
+            UnityEditor.TerrainLayerInspector.ClearDomainState();
+            global::PreviewGUI.ClearDomainState();
             UnityEditor.TextCore.Text.TextCorePropertyDrawerUtilities.ClearDomainState();
             Unity.CodeEditor.CodeEditor.ClearDomainState(oldContext);
             UnityEditor.Remote.GenericRemote.ClearDomainState(oldContext);

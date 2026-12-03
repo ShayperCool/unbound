@@ -1876,6 +1876,15 @@ namespace Unbound.Runtime
         internal const string AssetDbTextureRestFamily = "6000.0";
         internal static bool AssetDbTextureRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>ScriptableWizard</c>, <c>TerrainWizard</c>, <c>TerrainDetailMeshWizard</c>,
+        /// <c>TerrainDetailTextureWizard</c>, <c>TerrainLayerInspector</c>,
+        /// <c>TerrainLayerUtility.ShowTerrainLayerGUI</c>, <c>PreviewGUI</c>, and
+        /// <c>TerrainToolShortcutContext</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/terrainwizardslayers</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string TerrainWizardsAndLayersFamily = "6000.0";
+        internal static bool TerrainWizardsAndLayersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

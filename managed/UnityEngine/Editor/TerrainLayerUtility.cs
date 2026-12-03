@@ -1,13 +1,17 @@
+using Unbound.Runtime;
 using UnityEngine;
 
 namespace UnityEditor
 {
+    public partial interface ITerrainLayerCustomUI
+    {
+        bool OnTerrainLayerGUI(TerrainLayer terrainLayer, Terrain terrain);
+    }
+
     /// <summary>
-    /// The terrain layer checks and tiling fields render pipelines' terrain shader GUIs draw, as
-    /// Unity's own C# writes them: a missing diffuse texture, a texture that does not repeat or has
-    /// no mip maps, and a normal map not imported as one each draw a warning box; the tiling
-    /// settings are the layer's size and offset fields. The layer selection grid and the layer's
-    /// inspector need the terrain inspectors, which Unbound does not have (still stubs).
+    /// The terrain layer checks, tiling fields, and foldout inspector helper render pipelines'
+    /// terrain shader GUIs draw, matching Unity 6000.0.71f1
+    /// (<c>tests/projects/terrainwizardslayers</c>).
     /// </summary>
     public static partial class TerrainLayerUtility
     {
@@ -77,6 +81,26 @@ namespace UnityEditor
             GUILayout.Label(styles.tilingSettings, EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(tileSize, styles.tilingSize);
             EditorGUILayout.PropertyField(tileOffset, styles.tilingOffset);
+        }
+
+        [Unbound.ImplementedIn(Compat.TerrainWizardsAndLayersFamily)]
+        public static void ShowTerrainLayerGUI(Terrain terrain, TerrainLayer terrainLayer, ref Editor terrainLayerEditor, ITerrainLayerCustomUI customGUI)
+        {
+            if (!Compat.TerrainWizardsAndLayersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.TerrainLayerUtility.ShowTerrainLayerGUI");
+                return;
+            }
+            Editor.DrawFoldoutInspector(terrainLayer, ref terrainLayerEditor);
+
+            if (terrainLayerEditor != null)
+            {
+                var terrainLayerInspector = terrainLayerEditor as TerrainLayerInspector;
+                if (customGUI != null)
+                    terrainLayerInspector.ApplyCustomUI(customGUI, terrain);
+                else
+                    terrainLayerInspector.ApplyCustomUI(null, null);
+            }
         }
     }
 }

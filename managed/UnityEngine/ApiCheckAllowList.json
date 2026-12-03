@@ -85,6 +85,13 @@
   },
   {
     "Release": "6000.0.71f1",
+    "Category": "attributes",
+    "Type": "UnityEditor.TerrainInspector",
+    "Message": "type attributes is [], Unity's is [UnityEditor.CustomEditor:M:.ctor`0(System.Type):System.Void(System.Type:UnityEngine.Terrain){}]",
+    "Reason": "Q814-built-in-inspector-registration: TerrainInspector supplies only the stub declaration referenced by TerrainToolShortcutContext; its inspector lifecycle remains unsupported. Adding CustomEditor(typeof(Terrain)) would register an incomplete inspector for Terrain."
+  },
+  {
+    "Release": "6000.0.71f1",
     "Category": "interfaces",
     "Type": "UnityEditor.ConsoleWindow",
     "Message": "type interfaces is , Unity's is UnityEditor.IHasCustomMenu",

@@ -33,14 +33,12 @@ namespace UnityEngine
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
-            Texture2D Texture(string key)
-            {
-                var r = body.Ref(key);
-                return r.IsNull ? null : resolver.Resolve(r, typeof(Texture2D)) as Texture2D;
-            }
-            m_DiffuseTexture = Texture("m_DiffuseTexture");
-            m_NormalMapTexture = Texture("m_NormalMapTexture");
-            m_MaskMapTexture = Texture("m_MaskMapTexture");
+            var diffuse = body.Ref("m_DiffuseTexture");
+            m_DiffuseTexture = diffuse.IsNull ? null : resolver.Resolve(diffuse, typeof(Texture2D)) as Texture2D;
+            var normal = body.Ref("m_NormalMapTexture");
+            m_NormalMapTexture = normal.IsNull ? null : resolver.Resolve(normal, typeof(Texture2D)) as Texture2D;
+            var mask = body.Ref("m_MaskMapTexture");
+            m_MaskMapTexture = mask.IsNull ? null : resolver.Resolve(mask, typeof(Texture2D)) as Texture2D;
             m_TileSize = body.Vector2("m_TileSize");
             m_TileOffset = body.Vector2("m_TileOffset");
             m_Specular = body.Color("m_Specular", new Color(0f, 0f, 0f, 0f));
