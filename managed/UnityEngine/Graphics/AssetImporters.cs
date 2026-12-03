@@ -132,6 +132,7 @@ namespace Unbound.Runtime
             UnityEditor.MonoScript script;
             using (ObjectRegistry.AsAssets())
                 script = new UnityEditor.MonoScript(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), new System.IO.FileInfo(info.File).Length, info.Guid) { IsPersistentAsset = true };
+            script.LoadMetaIconRef(info.Guid);
             var file = new LoadedFile { MainObject = script };
             file.Objects[MonoScriptFileId] = script;
             return file;

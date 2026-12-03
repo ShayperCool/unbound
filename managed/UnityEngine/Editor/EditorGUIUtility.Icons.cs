@@ -32,15 +32,32 @@ namespace UnityEditor
 
     public sealed partial class EditorGUIUtility
     {
-        static readonly Dictionary<int, Texture2D> s_ObjectIcons = new Dictionary<int, Texture2D>();
+        /// <summary>Transient custom icons for built-in concrete engine ScriptableObject /
+        /// MonoBehaviour subclasses (such as GUISkin), which in Unity have built-in MonoScripts
+        /// that Unbound does not materialize as AssetDatabase assets.</summary>
+        static readonly Dictionary<System.Type, Texture2D> s_BuiltinScriptIcons = new Dictionary<System.Type, Texture2D>();
+
+        internal static void ClearDomainState() => s_BuiltinScriptIcons.Clear();
+
+        static bool IsBuiltinScriptType(System.Type type) =>
+            type != null
+            && type != typeof(ScriptableObject)
+            && type != typeof(MonoBehaviour)
+            && !type.IsAbstract
+            && !type.ContainsGenericParameters
+            && type.Assembly == typeof(Object).Assembly
+            && (typeof(ScriptableObject).IsAssignableFrom(type) || typeof(MonoBehaviour).IsAssignableFrom(type));
 
         /// <summary>
-        /// An object's custom icon as the Unity 6000.0.71f1 Editor keeps it in Play mode
-        /// (tests/projects/editorwindowgui icons.*): a GameObject's and a ScriptableObject's are
-        /// kept, a Transform's is not (setting one leaves it without an icon), a null icon clears
-        /// it; a null object throws ArgumentNullException and a destroyed one
-        /// MissingReferenceException, as a [NotNull] binding argument does. Other object kinds
-        /// (assets, MonoScripts) are unmeasured and report themselves ignored.
+        /// Custom icon associated with a <see cref="GameObject"/> or <see cref="MonoScript"/>
+        /// (measured on Unity 6000.0.71f1: tests/projects/objecticons, tests/projects/editorwindowgui):
+        /// GameObject icons are stored per-instance in <see cref="GameObject.m_Icon"/>; MonoScript
+        /// icons are stored on the MonoScript (shared by all MonoBehaviour and ScriptableObject
+        /// instances of that script, initialized from <see cref="MonoImporter"/> <c>.meta</c> and
+        /// reset on reimport); built-in concrete engine ScriptableObject/MonoBehaviour types share
+        /// a per-type icon; other Components, assets, bare ScriptableObject, and secondary classes
+        /// without a MonoScript are silently ignored on set and return null on get. A null object
+        /// throws ArgumentNullException and a destroyed object throws MissingReferenceException.
         /// </summary>
         public static void SetIconForObject(Object obj, Texture2D icon)
         {
@@ -50,18 +67,37 @@ namespace UnityEditor
                 return;
             }
             if (!obj) throw ObjectErrors.Argument(obj, "obj");
-            if (obj is Transform) return;
-            if (obj is not GameObject && obj is not ScriptableObject)
+            Texture2D liveIcon = icon ? icon : null;
+            if (obj is GameObject go)
             {
-                Stubs.Ignored("EditorGUIUtility.SetIconForObject", "keeps icons of GameObjects and ScriptableObjects only (other objects, scripts' components among them, are unmeasured)");
+                go.m_Icon = liveIcon;
                 return;
             }
-            if (icon == null) s_ObjectIcons.Remove(obj.GetInstanceID());
-            else s_ObjectIcons[obj.GetInstanceID()] = icon;
+            if (obj is MonoScript directScript)
+            {
+                directScript.SetCustomIcon(liveIcon);
+                return;
+            }
+            if (obj is MonoBehaviour || obj is ScriptableObject)
+            {
+                var type = obj.GetType();
+                var script = MonoScript.FromType(type);
+                if (script != null)
+                {
+                    script.SetCustomIcon(liveIcon);
+                    return;
+                }
+                if (IsBuiltinScriptType(type))
+                {
+                    if (liveIcon == null) s_BuiltinScriptIcons.Remove(type);
+                    else s_BuiltinScriptIcons[type] = liveIcon;
+                }
+            }
         }
 
-        /// <summary>The icon <see cref="SetIconForObject"/> gave the object (a destroyed icon reads as
-        /// null), else none.</summary>
+        /// <summary>The custom icon associated with <paramref name="obj"/> (via
+        /// <see cref="SetIconForObject"/>, <see cref="GameObject.m_Icon"/>, or the script's
+        /// <see cref="MonoImporter"/> icon; a destroyed icon reads as null), else null.</summary>
         public static Texture2D GetIconForObject(Object obj)
         {
             if (!Compat.EditorWindowGuiMeasured)
@@ -70,9 +106,31 @@ namespace UnityEditor
                 return null;
             }
             if (!obj) throw ObjectErrors.Argument(obj, "obj");
-            if (!s_ObjectIcons.TryGetValue(obj.GetInstanceID(), out var icon)) return null;
-            if (icon) return icon;
-            s_ObjectIcons.Remove(obj.GetInstanceID());
+            if (obj is GameObject go)
+            {
+                if (go.m_Icon) return go.m_Icon;
+                go.m_Icon = null;
+                return null;
+            }
+            if (obj is MonoScript directScript)
+                return directScript.GetCustomIcon();
+            if (obj is MonoBehaviour || obj is ScriptableObject)
+                return GetCustomIconForScriptType(obj.GetType());
+            return null;
+        }
+
+        internal static Texture2D GetCustomIconForScriptType(System.Type type)
+        {
+            if (!Compat.EditorWindowGuiMeasured || type == null) return null;
+            if (!typeof(MonoBehaviour).IsAssignableFrom(type) && !typeof(ScriptableObject).IsAssignableFrom(type))
+                return null;
+            var script = MonoScript.FromType(type);
+            if (script != null) return script.GetCustomIcon();
+            if (IsBuiltinScriptType(type) && s_BuiltinScriptIcons.TryGetValue(type, out var icon))
+            {
+                if (icon) return icon;
+                s_BuiltinScriptIcons.Remove(type);
+            }
             return null;
         }
 

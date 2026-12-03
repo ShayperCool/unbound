@@ -334,6 +334,7 @@ namespace UnityEditor
             DrawerDispatch.ClearDomainCaches();
             ObjectNames.ClearCache();
             AssetPreview.ClearTypeThumbnailCache();
+            EditorGUIUtility.ClearDomainState();
             ObjectChangeEvents.ClearPendingForDomainReload();
             Unbound.UIElements.UxmlTypeIndex.ClearDomainCaches();
             UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);

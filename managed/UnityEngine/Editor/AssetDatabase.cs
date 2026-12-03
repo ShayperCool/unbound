@@ -1125,10 +1125,21 @@ namespace UnityEditor
                     return;
                 }
                 if (!Editing) InvalidateDependencyHash(guid, existing);
+                // Reimporting an unchanged .cs script reloads its MonoImporter .meta settings
+                // and resets any transient EditorGUIUtility.SetIconForObject override
+                // (tests/projects/objecticons pre.overrideAndReimport, importer.roundTrip).
+                bool isScript = Compat.EditorWindowGuiMeasured && Kind(existing) == "script";
+                if (force && isScript)
+                {
+                    if (AssetDatabaseRuntime.TryGetLoadedMain(guid) is MonoScript loadedScript)
+                        loadedScript.ResetCustomIconFromMeta();
+                    if (AssetImporter.TryGetCached(existing) is MonoImporter cachedMono)
+                        cachedMono.Reimported();
+                }
                 // Reported imported whether or not it changed (tests/projects/scenesave
                 // session-imports plain-import, force-import).
                 SessionImports.Imported(existing);
-                if (force && !IsValidFolder(existing))
+                if (force && !IsValidFolder(existing) && !isScript)
                     Stubs.Ignored("AssetDatabase.ImportAsset", "a forced import of an unchanged native-format asset or script does not import it again");
                 return;
             }
@@ -1257,9 +1268,64 @@ namespace UnityEditor
         /// <summary>A plugin DLL's script: the class it stands for, which GetClass answers.</summary>
         Type m_PluginClass;
         internal bool m_FromPlugin;
+        Texture2D m_Icon;
+        bool m_HasIconOverride;
+        ObjectRef m_MetaIconRef;
+        Texture2D m_MetaIconCached;
+        bool m_MetaIconResolved;
 
         internal bool HoldsDomainType(System.Runtime.Loader.AssemblyLoadContext context) =>
             m_PluginClass != null && GameDomain.BelongsTo(m_PluginClass, context);
+
+        internal void LoadMetaIconRef(string guid)
+        {
+            m_MetaIconRef = ReadMetaIconRef(guid);
+            m_MetaIconCached = null;
+            m_MetaIconResolved = false;
+        }
+
+        internal static ObjectRef ReadMetaIconRef(string guid)
+        {
+            if (string.IsNullOrEmpty(guid) || !Native.IsReady) return default;
+            List<YDocument> docs;
+            try { docs = Native.LoadDocuments("meta:" + guid); }
+            catch (InvalidOperationException) { return default; }
+            if (docs.Count == 0 || docs[0].TypeName != "MonoImporter") return default;
+            return docs[0].Body.Ref("icon");
+        }
+
+        internal Texture2D GetCustomIcon()
+        {
+            if (m_HasIconOverride)
+            {
+                if (m_Icon) return m_Icon;
+                m_Icon = null;
+                return null;
+            }
+            if (m_MetaIconRef.IsNull) return null;
+            if (!m_MetaIconResolved)
+            {
+                m_MetaIconCached = ImporterMetaRefs.ResolveStored(m_MetaIconRef, typeof(Texture2D)) as Texture2D;
+                m_MetaIconResolved = true;
+            }
+            return m_MetaIconCached ? m_MetaIconCached : null;
+        }
+
+        internal void SetCustomIcon(Texture2D icon)
+        {
+            m_HasIconOverride = true;
+            m_Icon = icon ? icon : null;
+        }
+
+        internal void ResetCustomIconFromMeta()
+        {
+            m_HasIconOverride = false;
+            m_Icon = null;
+            m_MetaIconCached = null;
+            m_MetaIconResolved = false;
+            if (!m_FromPlugin && !string.IsNullOrEmpty(m_Guid))
+                m_MetaIconRef = ReadMetaIconRef(m_Guid);
+        }
 
         internal const long ScriptFileId = 11500000;
 
