@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Record and verify TextureImporter.spritesheet/textureFormat, AssetDatabase.GetAssetDependencyHash/GetAllLabels, EditorUtility.SaveBuildPanel/OpenWithDefaultApp, and AssetImporterEditor.DrawPreview."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -35,6 +36,21 @@ ENTRY_CS = (
 )
 
 
+def _merge_target_hash(capture, android_capture):
+    main_rows = value_probe.read_values(capture / value_probe.VALUES)
+    android_rows = value_probe.read_values(android_capture / value_probe.VALUES)
+    plain_std = main_rows.pop('depHash/initialPlain')
+    text_std = main_rows.pop('depHash/initialText')
+    plain_and = android_rows['plainHash']
+    text_and = android_rows['textHash']
+    main_rows['assetdb/depHash/targetPlatform'] = (
+        f'texChangesOnTarget={plain_and != plain_std};textChangesOnTarget={text_and != text_std}'
+    )
+    lines = [json.dumps({'k': k, 'v': v}, ensure_ascii=False) for k, v in main_rows.items()]
+    lines.append(json.dumps({'k': 'complete', 'v': True}))
+    (capture / value_probe.VALUES).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
 def record(label):
     out = run_root(PROBE, label)
     project = value_probe.assemble(PROBE, out, BASE)
@@ -48,6 +64,24 @@ def record(label):
     problem = editor_runner.result_problem(out, gpu=False) or editor_runner.jsonl_complete()(capture)
     if problem:
         raise SystemExit(f'{out}: {problem}')
+
+    android_out = out / 'android'
+    android_project = value_probe.assemble(PROBE, android_out, BASE)
+    android_capture = android_out / 'capture'
+    android_capture.mkdir(parents=True)
+    android_job = editor_runner.EditorJob(
+        android_project, android_out / 'editor.log', android_out,
+        ['-buildTarget', 'Android', '-executeMethod', 'AssetDbTextureRestProbe.RecordAndExit'],
+        batch=True, graphics=False,
+        env={OUT_VAR: str(android_capture), 'ASSETDB_TEXTURE_REST_TARGET_ONLY': '1'},
+        timeout=600, label=f'assetdbtexturerest-{label}-android',
+    )
+    print(editor_runner.summary(editor_runner.run(android_job)))
+    android_problem = editor_runner.result_problem(android_out, gpu=False) or editor_runner.jsonl_complete()(android_capture)
+    if android_problem:
+        raise SystemExit(f'{android_out}: {android_problem}')
+
+    _merge_target_hash(capture, android_capture)
     print('captured', capture)
     return 0
 
@@ -66,24 +100,36 @@ def publish(labels):
                                  names, write, complete=[editor_runner.jsonl_complete()], gpu=False)
 
 
+def _run_engine(project, capture, out_dir, target, extra_env=None):
+    capture.mkdir(parents=True)
+    (project / 'Assets/Editor/AssetDbTextureRestEntry.cs').write_text(ENTRY_CS)
+    cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--target', target, '--platform', 'EditMode',
+           '--results', str(out_dir / 'results.xml')]
+    env = {**os.environ, OUT_VAR: str(capture), **(extra_env or {})}
+    if value_probe.LAUNCHER.exists():
+        cmd = [str(value_probe.LAUNCHER), '--kind', 'engine-cpu', 'timeout', '300', *cmd]
+    with (out_dir / 'engine.log').open('w') as log:
+        return subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+
+
 def gate(label):
     out = run_root(PROBE, label)
     project = value_probe.assemble(PROBE, out, BASE)
     capture = out / 'engine'
-    capture.mkdir(parents=True)
-    (project / 'Assets/Editor/AssetDbTextureRestEntry.cs').write_text(ENTRY_CS)
-    cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
-           '--results', str(out / 'results.xml')]
-    env = {**os.environ, OUT_VAR: str(capture)}
-    if value_probe.LAUNCHER.exists():
-        cmd = [str(value_probe.LAUNCHER), '--kind', 'engine-cpu', 'timeout', '300', *cmd]
-    with (out / 'engine.log').open('w') as log:
-        code = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+    code = _run_engine(project, capture, out, 'Standalone')
+
+    android_out = out / 'android'
+    android_project = value_probe.assemble(PROBE, android_out, BASE)
+    android_capture = android_out / 'engine'
+    android_code = _run_engine(android_project, android_capture, android_out, 'Android',
+                               extra_env={'ASSETDB_TEXTURE_REST_TARGET_ONLY': '1'})
+
     expected = value_probe.read_values(value_probe.reference_dir(PROBE) / value_probe.VALUES)
     try:
+        _merge_target_hash(capture, android_capture)
         actual = value_probe.read_values(capture / value_probe.VALUES)
-    except (OSError, ValueError) as error:
-        print(f'assetdbtexturerest: no complete engine capture ({error}); engine exit {code}; log {out}/engine.log')
+    except (OSError, ValueError, KeyError) as error:
+        print(f'assetdbtexturerest: no complete engine capture ({error}); engine exit {(code, android_code)}; log {out}/engine.log')
         return 1
     failures = 0
     for key in sorted(expected.keys() | actual.keys()):
@@ -92,8 +138,8 @@ def gate(label):
         print(f'DIFF {key}\n  expected: {expected.get(key)!r}\n  actual:   {actual.get(key)!r}')
         failures += 1
     matched = sum(1 for k in expected if expected[k] == actual.get(k))
-    print(f'assetdbtexturerest: {matched}/{len(expected)} values match, {failures} failures; engine exit {code}; logs {out}')
-    return 1 if failures or code else 0
+    print(f'assetdbtexturerest: {matched}/{len(expected)} values match, {failures} failures; engine exit {(code, android_code)}; logs {out}')
+    return 1 if failures or code or android_code else 0
 
 
 def main():
