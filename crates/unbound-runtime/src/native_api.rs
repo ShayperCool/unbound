@@ -120,7 +120,8 @@ use std::ffi::c_void;
 /// 102: the `SetShadowSamplingMode` render command (`CommandBuffer.SetShadowSamplingMode`,
 /// `RenderTexture.SetShadowSamplingMode`).
 /// 103: `unwrap_per_triangle_uv` (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
-pub const NATIVE_API_VERSION: u32 = 103;
+/// 104: the `DefaultRenderingLayer` render command (pipeline-level default `unity_RenderingLayer`).
+pub const NATIVE_API_VERSION: u32 = 104;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

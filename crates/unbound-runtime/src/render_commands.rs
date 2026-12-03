@@ -374,6 +374,9 @@ pub enum Command {
         compare: bool,
         filter: Option<i32>,
     },
+    /// Pipeline-level default `unity_RenderingLayer.x` bitmask (0 for Built-in RP on measured
+    /// releases, 1 for SRP / unmeasured releases), updated only on pipeline mode changes.
+    DefaultRenderingLayer(u32),
     Draw(Box<Draw>),
     /// A buffer (GraphicsBuffer, ComputeBuffer) of `size` bytes, zeroed; [`buffer`] usage flags.
     MeshBuffers(Box<MeshBuffers>),
@@ -528,6 +531,8 @@ mod op {
     pub const MIPMAP_LIMIT: u8 = 39;
     // NativeApi 102.
     pub const SHADOW_SAMPLING_MODE: u8 = 40;
+    // NativeApi 104.
+    pub const DEFAULT_RENDERING_LAYER: u8 = 41;
     pub const MESH_BUFFERS: u8 = 31;
 }
 
@@ -868,6 +873,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                     filter,
                 }
             }
+            op::DEFAULT_RENDERING_LAYER => Command::DefaultRenderingLayer(r.u32()?),
             op::DEPTH_BIAS => Command::DepthBias {
                 bias: r.f32()?,
                 slope: r.f32()?,
@@ -1367,6 +1373,10 @@ impl Writer {
                 };
                 self.bytes.push(filter_byte as u8);
             }
+            Command::DefaultRenderingLayer(bits) => {
+                self.bytes.push(op::DEFAULT_RENDERING_LAYER);
+                self.u32(*bits);
+            }
             Command::StateOverride(None) => self.bytes.extend_from_slice(&[op::STATE_OVERRIDE, 0]),
             Command::StateOverride(Some(s)) => {
                 self.bytes.extend_from_slice(&[op::STATE_OVERRIDE, 1]);
@@ -1786,6 +1796,8 @@ mod tests {
                 compare: true,
                 filter: None,
             },
+            Command::DefaultRenderingLayer(0),
+            Command::DefaultRenderingLayer(1),
             Command::Draw(Box::new(Draw {
                 mesh: 7,
                 submesh: 1,
@@ -2183,7 +2195,7 @@ mod tests {
     /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 103);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 104);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();

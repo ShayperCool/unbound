@@ -42,7 +42,9 @@ namespace Unbound.Runtime
             // NativeApi 97.
             MipmapLimitOp = 39,
             // NativeApi 102.
-            ShadowSamplingModeOp = 40;
+            ShadowSamplingModeOp = 40,
+            // NativeApi 104.
+            DefaultRenderingLayerOp = 41;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -809,8 +811,22 @@ namespace Unbound.Runtime
         static readonly byte[] s_HasLastPositionDataFramed = Shader.FramedUtf8("_HasLastPositionData");
         static readonly byte[] s_ForceNoMotionFramed = Shader.FramedUtf8("_ForceNoMotion");
         static readonly byte[] s_MotionVectorDepthBiasFramed = Shader.FramedUtf8("_MotionVectorDepthBias");
-        static readonly byte[] s_RenderingLayerFramed = Shader.FramedUtf8("unity_RenderingLayer");
-        static readonly int s_RenderingLayerId = Shader.PropertyToID("unity_RenderingLayer");
+
+        static uint s_DefaultRenderingLayer = 1u;
+
+        /// <summary>Updates the renderer's default <c>unity_RenderingLayer</c> (0 for Built-in RP
+        /// on measured 6000.0, 1 for SRP / unmeasured releases) only when the active pipeline mode
+        /// changes, keeping Built-in draws free of per-draw properties.</summary>
+        internal static void SyncDefaultRenderingLayer()
+        {
+            uint desired = Compat.RenderingMeasured && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null ? 0u : 1u;
+            if (desired == s_DefaultRenderingLayer) return;
+            s_DefaultRenderingLayer = desired;
+            U8(DefaultRenderingLayerOp);
+            U32(desired);
+        }
+
+        internal static void ResetDefaultRenderingLayerForTests() => s_DefaultRenderingLayer = 1u;
 
         static readonly List<PropertyValue> s_Properties = new List<PropertyValue>();
 
@@ -837,18 +853,12 @@ namespace Unbound.Runtime
                 s_Properties.Add(new PropertyValue { FramedName = s_ForceNoMotionFramed, Kind = FloatKind, Vector = s_MotionParams });
                 s_Properties.Add(new PropertyValue { FramedName = s_MotionVectorDepthBiasFramed, Kind = FloatKind });
             }
-            // In Built-in RP (measured on Unity 6000.0.71f1, tests/projects/renderparams builtin.rlm.*),
-            // unity_RenderingLayer defaults to 0 across all draw paths (scene renderers, RenderMesh,
-            // CommandBuffer.DrawRenderer, CommandBuffer.DrawMesh, etc.), whereas SRP defaults to 1.
-            bool builtinZeroRlm = Compat.RenderingMeasured && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null;
-            bool hasRlm = false;
             if (properties != null)
             {
                 foreach (var p in properties)
                 {
                     if (command >= 0 && p.Key == s_BaseCommandId) continue;
                     if (IsMotionValue(motion, p.Key)) continue;
-                    if (p.Key == s_RenderingLayerId) hasRlm = true;
                     var framedName = Shader.IdToFramedUtf8(p.Key);
                     if (framedName == null) continue;
                     var value = new PropertyValue { FramedName = framedName };
@@ -872,8 +882,6 @@ namespace Unbound.Runtime
                     s_Properties.Add(value);
                 }
             }
-            if (builtinZeroRlm && !hasRlm)
-                s_Properties.Add(new PropertyValue { FramedName = s_RenderingLayerFramed, Kind = VectorKind, Vector = default });
         }
 
         /// <summary>A mesh's submesh with a material: <paramref name="pass"/> <see cref="ForwardPasses"/>

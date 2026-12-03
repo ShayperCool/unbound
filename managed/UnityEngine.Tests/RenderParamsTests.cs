@@ -219,6 +219,7 @@ namespace UnityEngine.Tests
             m_Objects.Add(srp);
             try
             {
+                GfxStream.ResetDefaultRenderingLayerForTests();
                 var camGo = new GameObject("SwitchCam");
                 m_Objects.Add(camGo);
                 var cam = camGo.AddComponent<Camera>();
@@ -226,9 +227,17 @@ namespace UnityEngine.Tests
                 cam.Render();
                 Assert.NotNull(RenderPipelineManager.currentPipeline);
 
+                int switchStart = GfxStream.RecordedLength;
                 GraphicsSettings.defaultRenderPipeline = null;
                 Assert.Null(GraphicsSettings.currentRenderPipeline);
                 Assert.NotNull(RenderPipelineManager.currentPipeline);
+                var switchStream = GfxStream.CopyForTests(switchStart);
+                Assert.Equal(new byte[] { 41, 0, 0, 0, 0 }, switchStream);
+
+                // Calling SyncDefaultRenderingLayer again without changing pipeline emits nothing.
+                int noopStart = GfxStream.RecordedLength;
+                GfxStream.SyncDefaultRenderingLayer();
+                Assert.Empty(GfxStream.CopyForTests(noopStart));
 
                 var go = new GameObject("SwitchQuad");
                 m_Objects.Add(go);
@@ -245,17 +254,20 @@ namespace UnityEngine.Tests
                 int start = GfxStream.RecordedLength;
                 cb.Execute(new CommandBuffer.Context());
                 var stream = GfxStream.CopyForTests(start);
-                int drawCount = 0;
-                foreach (var entry in InspectDrawRenderingLayers(stream))
-                {
-                    drawCount++;
-                    Assert.Equal(0u, entry);
-                }
-                Assert.Equal(2, drawCount);
+                // Built-in draws must not inject per-draw unity_RenderingLayer properties (the
+                // pipeline-level DefaultRenderingLayer(0) state supplies the default zero-alloc).
+                Assert.Empty(InspectDrawRenderingLayers(stream));
+
+                // Switching back to SRP emits DefaultRenderingLayer(1) once.
+                int srpStart = GfxStream.RecordedLength;
+                GraphicsSettings.defaultRenderPipeline = srp;
+                Assert.Equal(new byte[] { 41, 1, 0, 0, 0 }, GfxStream.CopyForTests(srpStart));
             }
             finally
             {
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
+                GfxStream.ResetDefaultRenderingLayerForTests();
                 GfxStream.Flush();
             }
 
