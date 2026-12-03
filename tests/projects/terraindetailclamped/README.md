@@ -16,9 +16,10 @@ Covered cases:
    render modes, non-instanced vs instanced meshes, invalid prototypes, 2x2 patch ordering,
    `CoverageMode` (`value = 255` and `value = 1` across the density threshold, plus adjacent-patch
    and half-patch holes), and terrain holes + `holeEdgePadding` (tight grass boundary, non-instanced
-   cylinder mesh vertex XZ radius vs AABB diagonal, R2 sequence indexing, `positionJitter`,
-   `QualitySettings.useLegacyDetailDistribution`, and `minWidth != maxWidth` PerlinNoise width
-   scaling at hole edges).
+   cylinder mesh vertex XZ radius vs AABB diagonal, R2 sequence indexing, multi-layer `r2LayerOffset`,
+   `GrassBillboard` vs `Grass`/`VertexLit` RNG draws, `positionJitter`,
+   `QualitySettings.useLegacyDetailDistribution`, `minWidth != maxWidth` PerlinNoise width scaling,
+   2x2 adjacent-patch inverted-width expansion, and negative density with holes).
 3. `AnnotationWindow.ShowTerrainDebugWarnings` default value (`true`), setter toggle, and
    `EditorPrefs` key `"Terrain.ShowDebugWarnings"`.
 4. `PaintDetailsToolUtility.ClampedDetailPatchesGUI`, `DrawClampedDetailPatchGUI`, and

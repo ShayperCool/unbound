@@ -389,8 +389,9 @@ namespace UnityEngine
                     float padded = Math.Max(prototype.m_HoleEdgePadding, 0f) * shape.extents.x;
                     holeRadiusU = terrainSize.x != 0f ? padded / terrainSize.x : 0f;
                     holeRadiusV = terrainSize.z != 0f ? padded / terrainSize.z : 0f;
-                    expandU = holeRadiusU * prototype.m_MaxWidth;
-                    expandV = holeRadiusV * prototype.m_MaxWidth;
+                    float expandWidth = Math.Max(0f, Math.Max(prototype.m_MinWidth, prototype.m_MaxWidth));
+                    expandU = holeRadiusU * expandWidth;
+                    expandV = holeRadiusV * expandWidth;
                 }
                 float scale = prototype.m_UseDensityScaling != 0 ? density : 1f;
                 cache[i] = new ClampedLayerCache(
