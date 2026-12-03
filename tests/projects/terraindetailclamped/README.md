@@ -1,0 +1,25 @@
+# terraindetailclamped
+
+Records and compares `UnityEngine.TerrainData.GetClampedDetailPatches`,
+`UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings`, and
+`UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI` /
+`DrawClampedDetailPatchGUI` / `ResetDetailsUtilityData` against the Unity 6000.0.71f1 Editor.
+
+Covered cases:
+1. `TerrainData` dirty-count increments on `SetDetailResolution`, `SetDetailScatterMode`,
+   `detailPrototypes`, `SetDetailLayer`, and `SetHoles`.
+2. `TerrainData.GetClampedDetailPatches(float density)` across empty terrains, `InstanceCountMode`
+   exact 65,536-vertex threshold (`16384` vs `16385` grass quads), density scaling (`0`, `-1`,
+   `0.5`, `2`, `useDensityScaling = false`), multi-layer accumulation within the same
+   `DetailRenderMode` vs isolation across render modes, non-instanced vs instanced meshes,
+   invalid prototypes, 2x2 patch ordering, `CoverageMode` (`value = 255` and `value = 1` across
+   the density threshold), and terrain holes + `holeEdgePadding`.
+3. `AnnotationWindow.ShowTerrainDebugWarnings` default value (`true`), setter toggle, and
+   `EditorPrefs` key `"Terrain.ShowDebugWarnings"`.
+4. `PaintDetailsToolUtility.ClampedDetailPatchesGUI`, `DrawClampedDetailPatchGUI`, and
+   `ResetDetailsUtilityData`: guard returns (`ShowTerrainDebugWarnings = false`,
+   `currentDrawingSceneView == null`, `drawGizmos = false`, null terrain/data, empty prototypes),
+   `detailMinMaxHeight` computation (mesh bounds vs `GrassBillboard`), projected icon positions
+   sorted back-to-front by depth, hover (`MouseMove`), click (`MouseDown` / `MouseUp` consuming
+   events and toggling tooltip state), `Repaint` drawing (including `hotControl != 0` with
+   `hitValidTerrain`), dirty-count and density cache invalidation, and `ResetDetailsUtilityData`.

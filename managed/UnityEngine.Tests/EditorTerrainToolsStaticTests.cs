@@ -241,13 +241,24 @@ namespace UnityEngine.Tests
             Assert.Equal("Missing", icons[1].text);
             Assert.Null(icons[1].image);
 
-            // PaintDetailsToolUtility.DrawClampedDetailPatchGUI + ClampedDetailPatchesGUI stub
+            // PaintDetailsToolUtility.DrawClampedDetailPatchGUI + ClampedDetailPatchesGUI guards
             PaintDetailsToolUtility.DrawClampedDetailPatchGUI(-1, null, Vector2.zero, t1, null);
             Assert.Throws<NullReferenceException>(() =>
                 PaintDetailsToolUtility.DrawClampedDetailPatchGUI(0, new List<Vector4>(), Vector2.zero, t1, null));
-            Stubs.Forget("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI");
-            _ = PaintDetailsToolUtility.ClampedDetailPatchesGUI(t1, out _, out _);
-            Assert.Contains(Stubs.HitReport(), kv => kv.Key == "UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI" && kv.Value > 0);
+            bool prevWarnings = AnnotationWindow.ShowTerrainDebugWarnings;
+            try
+            {
+                AnnotationWindow.ShowTerrainDebugWarnings = false;
+                Assert.Equal(-1, PaintDetailsToolUtility.ClampedDetailPatchesGUI(t1, out var mmOff, out var posOff));
+                Assert.Equal(Vector2.zero, mmOff);
+                Assert.Null(posOff);
+                AnnotationWindow.ShowTerrainDebugWarnings = true;
+                Assert.Throws<NullReferenceException>(() => PaintDetailsToolUtility.ClampedDetailPatchesGUI(t1, out _, out _));
+            }
+            finally
+            {
+                AnnotationWindow.ShowTerrainDebugWarnings = prevWarnings;
+            }
 
             // TerrainEditorUtility + PaintTreesUtils + TerrainInspectorUtil
             var mat = Track(new Material(Shader.Find("Hidden/InternalErrorShader")));
@@ -538,6 +549,127 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void GetClampedDetailPatches_And_ClampedDetailPatchesGUI_MatchUnity6000()
+        {
+            if (!Compat.EditorTerrainToolsStaticMeasured) return;
+
+            var tex = Track(new Texture2D(4, 4));
+            var mat = Track(new Material(Shader.Find("Hidden/InternalErrorShader")));
+            var mesh1000 = Track(new Mesh { name = "M1000" });
+            var verts = new Vector3[1000];
+            var uvs = new Vector2[1000];
+            for (int i = 0; i < 1000; i++)
+                verts[i] = new Vector3((i % 2) * 0.5f - 0.25f, i == 0 ? -0.5f : (i == 1 ? 2.5f : 0.5f), 0f);
+            mesh1000.vertices = verts;
+            mesh1000.uv = uvs;
+            mesh1000.triangles = new[] { 0, 1, 2 };
+            mesh1000.RecalculateBounds();
+            var prefab1000 = Track(new GameObject("P1000"));
+            prefab1000.AddComponent<MeshFilter>().sharedMesh = mesh1000;
+            prefab1000.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            static void Fill(TerrainData td, int layer, int px, int py, int perPatch, int total)
+            {
+                var map = td.GetDetailLayer(0, 0, td.detailWidth, td.detailHeight, layer);
+                int rem = total;
+                for (int ly = 0; ly < perPatch; ly++)
+                    for (int lx = 0; lx < perPatch; lx++)
+                    {
+                        int c = Math.Min(16, rem);
+                        map[py * perPatch + ly, px * perPatch + lx] = c;
+                        rem -= c;
+                    }
+                td.SetDetailLayer(0, 0, layer, map);
+            }
+
+            // InstanceCountMode exact 65536 vs 65540, renderMode separation, mesh vs instanced, ordering
+            var td = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) });
+            int d0 = EditorUtility.GetDirtyCount(td);
+            td.SetDetailResolution(128, 64);
+            int d1 = EditorUtility.GetDirtyCount(td);
+            td.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+            int d2 = EditorUtility.GetDirtyCount(td);
+            td.detailPrototypes = new[]
+            {
+                new DetailPrototype { prototypeTexture = tex, renderMode = DetailRenderMode.Grass, useDensityScaling = true },
+                new DetailPrototype { prototypeTexture = tex, renderMode = DetailRenderMode.GrassBillboard, useDensityScaling = true },
+                new DetailPrototype { prototype = prefab1000, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, useDensityScaling = true },
+                new DetailPrototype { prototype = prefab1000, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = true, useDensityScaling = true },
+            };
+            int d3 = EditorUtility.GetDirtyCount(td);
+            Fill(td, 0, 0, 0, 64, 16384);
+            int d4 = EditorUtility.GetDirtyCount(td);
+            Assert.True(d1 > d0 && d2 > d1 && d3 > d2 && d4 > d3);
+            Assert.Empty(td.GetClampedDetailPatches(1f));
+
+            Fill(td, 0, 0, 0, 64, 16385);
+            Assert.Equal(new[] { new Vector2Int(0, 0) }, td.GetClampedDetailPatches(1f));
+            Assert.Empty(td.GetClampedDetailPatches(0f));
+            Assert.Empty(td.GetClampedDetailPatches(-1f));
+
+            // Grass 16384 + GrassBillboard 16384 stay separate; GrassBillboard 16385 clamps
+            Fill(td, 0, 0, 0, 64, 16384);
+            Fill(td, 1, 0, 0, 64, 16384);
+            Assert.Empty(td.GetClampedDetailPatches(1f));
+            Fill(td, 1, 0, 0, 64, 16385);
+            Assert.Equal(new[] { new Vector2Int(0, 0) }, td.GetClampedDetailPatches(1f));
+
+            // Non-instanced 1000-vert mesh (65 vs 66) vs instanced mesh (1000)
+            Fill(td, 0, 0, 0, 64, 0);
+            Fill(td, 1, 0, 0, 64, 0);
+            Fill(td, 2, 1, 0, 64, 65);
+            Assert.Empty(td.GetClampedDetailPatches(1f));
+            Fill(td, 2, 1, 0, 64, 66);
+            Fill(td, 3, 0, 1, 64, 1000);
+            Fill(td, 0, 1, 1, 64, 16385);
+            Assert.Equal(new[] { new Vector2Int(1, 0), new Vector2Int(1, 1) }, td.GetClampedDetailPatches(1f));
+
+            // CoverageMode checks value != 0 without keep filtering
+            var covTd = Track(new TerrainData { size = new Vector3(1000, 10, 1000) });
+            covTd.SetDetailResolution(16, 16);
+            covTd.SetDetailScatterMode(DetailScatterMode.CoverageMode);
+            covTd.detailPrototypes = new[]
+            {
+                new DetailPrototype { prototypeTexture = tex, renderMode = DetailRenderMode.Grass, useDensityScaling = true, minWidth = 1f, maxWidth = 1f, density = 1f },
+            };
+            var map1 = new int[16, 16];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++)
+                    map1[y, x] = 1;
+            covTd.SetDetailLayer(0, 0, 0, map1);
+            Assert.Empty(covTd.GetClampedDetailPatches(0.1280394f));
+            Assert.Equal(new[] { new Vector2Int(0, 0) }, covTd.GetClampedDetailPatches(0.1280396f));
+
+            // Holes reduce count below threshold
+            var holeTd = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) });
+            holeTd.SetDetailResolution(64, 64);
+            holeTd.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+            holeTd.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 0f, minWidth = 1f, maxWidth = 1f } };
+            Fill(holeTd, 0, 0, 0, 64, 16400);
+            Assert.Equal(new[] { new Vector2Int(0, 0) }, holeTd.GetClampedDetailPatches(1f));
+            int dh0 = EditorUtility.GetDirtyCount(holeTd);
+            holeTd.SetHoles(0, 0, new bool[16, 32]);
+            Assert.True(EditorUtility.GetDirtyCount(holeTd) > dh0);
+            Assert.Empty(holeTd.GetClampedDetailPatches(1f));
+
+            // AnnotationWindow.ShowTerrainDebugWarnings persists via SavedBool("Terrain.ShowDebugWarnings", true)
+            bool prevWarn = AnnotationWindow.ShowTerrainDebugWarnings;
+            try
+            {
+                AnnotationWindow.ShowTerrainDebugWarnings = false;
+                Assert.False(AnnotationWindow.ShowTerrainDebugWarnings);
+                Assert.False(EditorPrefs.GetBool("Terrain.ShowDebugWarnings", true));
+                AnnotationWindow.ShowTerrainDebugWarnings = true;
+                Assert.True(AnnotationWindow.ShowTerrainDebugWarnings);
+                Assert.True(EditorPrefs.GetBool("Terrain.ShowDebugWarnings", false));
+            }
+            finally
+            {
+                AnnotationWindow.ShowTerrainDebugWarnings = prevWarn;
+            }
+        }
+
+        [Fact]
         public void UnmeasuredRelease_ReportsNotImplemented_And_DomainReloadClearIsQuiet()
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);
@@ -558,6 +690,10 @@ namespace UnityEngine.Tests
                 "UnityEditor.ShaderUtil.HasTangentChannel",
                 "UnityEditor.TerrainTools.BrushesOverlay.IsSelectedObjectTerrain",
                 "UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData",
+                "UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI",
+                "UnityEditor.TerrainTools.PaintDetailsToolUtility.DrawClampedDetailPatchGUI",
+                "UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings",
+                "UnityEngine.TerrainData.GetClampedDetailPatches",
                 "UnityEditor.TerrainTools.TerrainInspectorUtility.TerrainShaderValidationGUI",
                 "UnityEditor.TerrainEditorUtility.IsLODTreePrototype",
             };
@@ -566,14 +702,20 @@ namespace UnityEngine.Tests
             GameDomain.Load(Array.Empty<GameAssembly>(), facadeDir: null, collectible: true);
             Assert.True(EditStartupDomainReload.Reload());
             Assert.Equal(0, HitsOf("UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData"));
+            Assert.Equal(0, HitsOf("UnityEditor.AnnotationWindow.ShowTerrainDebugWarnings"));
             Assert.Equal(0, HitsOf("UnityEditorInternal.SpriteMaskUtility.EnableDebugMode"));
 
+            var td = Track(new TerrainData());
             UnityEditorInternal.SpriteMaskUtility.EnableDebugMode(true);
             _ = TerrainUtility.ValidTerrainsExist();
             _ = GraphicsSettings.GetDefaultMaterial(DefaultMaterialType.Terrain);
             _ = ShaderUtil.HasTangentChannel(null);
             _ = BrushesOverlay.IsSelectedObjectTerrain();
             PaintDetailsToolUtility.ResetDetailsUtilityData();
+            _ = PaintDetailsToolUtility.ClampedDetailPatchesGUI(null, out _, out _);
+            PaintDetailsToolUtility.DrawClampedDetailPatchGUI(-1, null, Vector2.zero, null, null);
+            _ = AnnotationWindow.ShowTerrainDebugWarnings;
+            _ = td.GetClampedDetailPatches(1f);
             TerrainInspectorUtility.TerrainShaderValidationGUI(null);
             _ = TerrainEditorUtility.IsLODTreePrototype(null);
 
