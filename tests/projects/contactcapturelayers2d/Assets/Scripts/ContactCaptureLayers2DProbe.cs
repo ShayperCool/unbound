@@ -100,12 +100,16 @@ public class ContactCaptureLayers2DProbe : MonoBehaviour
         int tMO = s.mine.IsTouching(s.other) ? 1 : 0;
         int tOM = s.other.IsTouching(s.mine) ? 1 : 0;
         int tLayer = s.mine.IsTouchingLayers(1 << s.other.gameObject.layer) ? 1 : 0;
+        float px = nPts > 0 ? pts[0].point.x : 0f;
+        float py = nPts > 0 ? pts[0].point.y : 0f;
+        float ni = nPts > 0 ? pts[0].normalImpulse : 0f;
         string v = "["
             + F(s.body.position.x) + "," + F(s.body.position.y) + ","
             + F(s.body.linearVelocity.x) + "," + F(s.body.linearVelocity.y) + ","
             + Counts(s.bodyCounter) + "," + Counts(s.otherCounter) + ","
             + tMO + "," + tOM + "," + tLayer + ","
-            + nPts + "," + nMineCols + "," + nOtherCols + "," + nRbCols
+            + nPts + "," + nMineCols + "," + nOtherCols + "," + nRbCols + ","
+            + F(px) + "," + F(py) + "," + F(ni)
             + "]";
         Row(key, v);
     }
@@ -220,7 +224,7 @@ public class ContactCaptureLayers2DProbe : MonoBehaviour
             x += 20f;
         }
 
-        // 7. Interaction with one-way PlatformEffector2D.
+        // 7. Interaction with all Effector2D types (Platform, Surface, Area, Point, Buoyancy).
         foreach (var variant in new[] { "oneWayAll", "oneWayNoCapture" })
         {
             var (box, gc) = MakeGround("platform " + variant, LayerG, new Vector2(x, 0f), oneWay: true);
@@ -229,8 +233,58 @@ public class ContactCaptureLayers2DProbe : MonoBehaviour
             scenarios.Add(new Scenario { name = "effector/" + variant, body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc });
             x += 20f;
         }
+        foreach (var variant in new[] { "surfaceAll", "surfaceNoCapture" })
+        {
+            var (box, gc) = MakeGround("surface " + variant, LayerG, new Vector2(x, 0f));
+            box.usedByEffector = true;
+            var se = box.gameObject.AddComponent<SurfaceEffector2D>();
+            se.speed = 5f;
+            se.useColliderMask = false;
+            var (rb, col, cc) = MakeCircle("surfBall " + variant, LayerA, new Vector2(x, 1.1f), 1f);
+            if (variant == "surfaceNoCapture") col.contactCaptureLayers = ~(1 << LayerG);
+            scenarios.Add(new Scenario { name = "effector/" + variant, body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc });
+            x += 20f;
+        }
+        foreach (var variant in new[] { "areaAll", "areaNoCapture" })
+        {
+            var (box, gc) = MakeGround("area " + variant, LayerG, new Vector2(x, 0f), trigger: true);
+            box.usedByEffector = true;
+            var ae = box.gameObject.AddComponent<AreaEffector2D>();
+            ae.forceAngle = 0f;
+            ae.forceMagnitude = 20f;
+            ae.useColliderMask = false;
+            var (rb, col, cc) = MakeCircle("areaBall " + variant, LayerA, new Vector2(x, 0f), 0f);
+            if (variant == "areaNoCapture") col.contactCaptureLayers = ~(1 << LayerG);
+            scenarios.Add(new Scenario { name = "effector/" + variant, body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc });
+            x += 20f;
+        }
+        foreach (var variant in new[] { "pointAll", "pointNoCapture" })
+        {
+            var (box, gc) = MakeGround("point " + variant, LayerG, new Vector2(x, 0f), trigger: true);
+            box.usedByEffector = true;
+            var pe = box.gameObject.AddComponent<PointEffector2D>();
+            pe.forceMagnitude = 20f;
+            pe.useColliderMask = false;
+            var (rb, col, cc) = MakeCircle("pointBall " + variant, LayerA, new Vector2(x + 0.5f, 0f), 0f);
+            if (variant == "pointNoCapture") col.contactCaptureLayers = ~(1 << LayerG);
+            scenarios.Add(new Scenario { name = "effector/" + variant, body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc });
+            x += 20f;
+        }
+        foreach (var variant in new[] { "buoyancyAll", "buoyancyNoCapture" })
+        {
+            var (box, gc) = MakeGround("buoy " + variant, LayerG, new Vector2(x, 0f), trigger: true);
+            box.usedByEffector = true;
+            var be = box.gameObject.AddComponent<BuoyancyEffector2D>();
+            be.density = 4f;
+            be.surfaceLevel = 0.5f;
+            be.useColliderMask = false;
+            var (rb, col, cc) = MakeCircle("buoyBall " + variant, LayerA, new Vector2(x, 0f), 1f);
+            if (variant == "buoyancyNoCapture") col.contactCaptureLayers = ~(1 << LayerG);
+            scenarios.Add(new Scenario { name = "effector/" + variant, body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc });
+            x += 20f;
+        }
 
-        // 8. Layer change while touching into a layer excluded by ground.contactCaptureLayers.
+        // 8. Layer changes while touching (resting & sliding out of capture, and sliding into capture).
         {
             var (box, gc) = MakeGround("ground layerChange", LayerG, new Vector2(x, 0f));
             var (rb, col, cc) = MakeCircle("layerChange", LayerA, new Vector2(x, 1.2f), 1f);
@@ -241,6 +295,44 @@ public class ContactCaptureLayers2DProbe : MonoBehaviour
                 if (step != 15) return;
                 col.gameObject.layer = LayerB;
                 EmitState("layerChange/moveOutOfCapture.afterSet", s);
+            };
+            scenarios.Add(s);
+            x += 20f;
+        }
+        {
+            var (box, gc) = MakeGround("ground slideOut", LayerG, new Vector2(x, 0f));
+            box.size = new Vector2(12f, 1f);
+            var mat = new PhysicsMaterial2D { friction = 0f, bounciness = 0f };
+            box.sharedMaterial = mat;
+            box.contactCaptureLayers = 1 << LayerA;
+            var (rb, col, cc) = MakeCircle("slideOut", LayerA, new Vector2(x - 4f, 1.0f), 1f);
+            col.sharedMaterial = mat;
+            rb.linearVelocity = new Vector2(3f, 0f);
+            var s = new Scenario { name = "layerChange/slideOutOfCapture", body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc };
+            s.onStep = step =>
+            {
+                if (step != 15) return;
+                col.gameObject.layer = LayerB;
+                EmitState("layerChange/slideOutOfCapture.afterSet", s);
+            };
+            scenarios.Add(s);
+            x += 20f;
+        }
+        {
+            var (box, gc) = MakeGround("ground slideIn", LayerG, new Vector2(x, 0f));
+            box.size = new Vector2(12f, 1f);
+            var mat = new PhysicsMaterial2D { friction = 0f, bounciness = 0f };
+            box.sharedMaterial = mat;
+            box.contactCaptureLayers = 1 << LayerA;
+            var (rb, col, cc) = MakeCircle("slideIn", LayerB, new Vector2(x - 4f, 1.0f), 1f);
+            col.sharedMaterial = mat;
+            rb.linearVelocity = new Vector2(3f, 0f);
+            var s = new Scenario { name = "layerChange/slideIntoCapture", body = rb, mine = col, other = box, bodyCounter = cc, otherCounter = gc };
+            s.onStep = step =>
+            {
+                if (step != 15) return;
+                col.gameObject.layer = LayerA;
+                EmitState("layerChange/slideIntoCapture.afterSet", s);
             };
             scenarios.Add(s);
             x += 20f;
