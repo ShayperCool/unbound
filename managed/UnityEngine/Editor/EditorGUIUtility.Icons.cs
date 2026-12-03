@@ -37,7 +37,11 @@ namespace UnityEditor
         /// that Unbound does not materialize as AssetDatabase assets.</summary>
         static readonly Dictionary<System.Type, Texture2D> s_BuiltinScriptIcons = new Dictionary<System.Type, Texture2D>();
 
-        internal static void ClearDomainState() => s_BuiltinScriptIcons.Clear();
+        internal static void ClearDomainState()
+        {
+            s_BuiltinScriptIcons.Clear();
+            MonoScript.ClearAllIconCaches();
+        }
 
         static bool IsBuiltinScriptType(System.Type type) =>
             type != null
@@ -107,11 +111,7 @@ namespace UnityEditor
             }
             if (!obj) throw ObjectErrors.Argument(obj, "obj");
             if (obj is GameObject go)
-            {
-                if (go.m_Icon) return go.m_Icon;
-                go.m_Icon = null;
-                return null;
-            }
+                return go.m_Icon ? go.m_Icon : null;
             if (obj is MonoScript directScript)
                 return directScript.GetCustomIcon();
             if (obj is MonoBehaviour || obj is ScriptableObject)

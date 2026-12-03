@@ -18,6 +18,7 @@
 {"k":"script.plainNonBehaviourMonoScript","v":"result=get=True|thumb=Texture2D:Tex|content=Texture2D:Tex|cleared=True|logs=<none>"}
 {"k":"so.userScriptSharedWithMonoScript","v":"result=miniTypeBefore=Texture2D:d_cs Script Icon|so1=True|so2=True|asset=True|script=True|thumbSo1=Texture2D:Tex|thumbScript=Texture2D:Tex|miniTypeSo=Texture2D:Tex|contentSo1=Texture2D:Tex|contentNullType=Texture2D:Tex|fromScript=True|cleared=True|logs=<none>"}
 {"k":"so.builtinAndSecondaryScript","v":"result=skin1Icon=Texture2D:Tex|skin2Icon=Texture2D:Tex|skinThumb=Texture2D:Tex|skinMiniType=Texture2D:Tex|bareIcon=<null>|secIcon=<null>|secScriptNull=True|logs=<none>"}
+{"k":"miniType.scripts","v":"result=abstractMb=Texture2D:d_cs Script Icon|abstractSo=Texture2D:d_cs Script Icon|nsImage=Texture2D:d_Image Icon|nsSignal=Texture2D:d_SignalAsset Icon|derivedSignal=Texture2D:d_cs Script Icon|secondarySo=Texture2D:d_DefaultAsset Icon|logs=<none>"}
 {"k":"importer.roundTrip","v":"result=beforeSave=<null>,<null>|afterSave=Texture2D:Tex,Texture2D:Tex,thumb=Texture2D:Tex|afterTransient=Texture2D:Tex2,imp=Texture2D:Tex|afterReimport=Texture2D:Tex,Texture2D:Tex|afterClear=<null>,<null>|logs=<none>"}
 {"k":"nonIconable.transform","v":"result=<null>|logs=<none>"}
 {"k":"nonIconable.camera","v":"result=<null>|logs=<none>"}

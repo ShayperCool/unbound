@@ -352,6 +352,10 @@ namespace UnityEditor
                         }
                     }
                 }
+                else if (Compat.EditorWindowGuiMeasured && Kind(path) == "script")
+                {
+                    ReimportScriptMetadata(path, guid);
+                }
                 ProjectImports.Wrote(path);
                 SessionImports.Imported(path);
             }
@@ -457,6 +461,13 @@ namespace UnityEditor
                 var again = s_PendingImportsAgain.Distinct(StringComparer.Ordinal).ToList();
                 s_PendingImportsAgain.Clear();
                 foreach (var path in again) ImportAgain(path);
+                var scriptReimports = s_PendingScriptReimports.Distinct(StringComparer.Ordinal).ToList();
+                s_PendingScriptReimports.Clear();
+                foreach (var path in scriptReimports)
+                {
+                    var guid = AssetPathToGUID(path);
+                    if (!string.IsNullOrEmpty(guid)) ReimportScriptMetadata(path, guid);
+                }
                 VisualEffectImports.ReimportPending();
                 if (s_PendingRefresh)
                 {

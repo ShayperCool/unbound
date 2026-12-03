@@ -763,7 +763,7 @@ namespace UnityEditor
                 if (type != typeof(ScriptableObject) && type != typeof(MonoBehaviour)
                     && !type.IsAbstract && !type.ContainsGenericParameters && type.Assembly == engineAssembly)
                     icon = EditorIcons.OwnClassIcon(type);
-                else if (MonoScript.FromType(type) != null)
+                else if (!type.ContainsGenericParameters && MonoScript.FromType(type) != null)
                     icon = EditorIcons.OwnClassIcon(type) ?? EditorIcons.Find("cs Script Icon");
             }
             else
@@ -776,8 +776,7 @@ namespace UnityEditor
                 }
             }
             icon ??= EditorIcons.OwnClassIcon(typeof(DefaultAsset));
-            if (!ReferencesCollectibleAssembly(type))
-                cache[type] = icon;
+            cache[type] = icon;
             return icon;
         }
 
@@ -786,7 +785,7 @@ namespace UnityEditor
             if (obj == null) return null;
             if (obj is Texture2D texture) return texture;
             if (Compat.EditorWindowGuiMeasured && EditorGUIUtility.GetIconForObject(obj) is Texture2D custom) return custom;
-            return MiniTypeThumbnail(obj.GetType());
+            return MiniTypeThumbnail(obj.GetType(), checkCustomIcon: false);
         }
 
         static readonly Dictionary<Type, Texture2D>[] s_ScriptIcons = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
@@ -798,10 +797,10 @@ namespace UnityEditor
         /// ScriptableObject "ScriptableObject Icon"). Measured: tests/projects/editortitlebar
         /// thumbnails, thumbnails/scripts. An [Icon] class's icon is not used, which is said.
         /// Unmeasured: a class with no icon in its chain (none here).</summary>
-        internal static Texture2D MiniTypeThumbnail(Type type)
+        internal static Texture2D MiniTypeThumbnail(Type type, bool checkCustomIcon = true)
         {
             if (type == null) return null;
-            if (EditorGUIUtility.GetCustomIconForScriptType(type) is Texture2D custom) return custom;
+            if (checkCustomIcon && EditorGUIUtility.GetCustomIconForScriptType(type) is Texture2D custom) return custom;
             if (!s_HasIconAttribute.TryGetValue(type, out bool attributed))
                 s_HasIconAttribute[type] = attributed = Attribute.IsDefined(type, typeof(IconAttribute), true);
             if (attributed)
