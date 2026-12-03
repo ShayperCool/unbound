@@ -72,6 +72,60 @@ namespace UnityEditor
             Track(ImportOne(path, mainId), created);
         }
 
+        /// <summary>Extracts an embedded material from a model asset into a standalone <c>.mat</c>
+        /// asset at <paramref name="newPath"/> and adds an <c>externalObjects</c> remap on the
+        /// model's importer (marking it dirty without writing its <c>.meta</c> until
+        /// <see cref="WriteImportSettingsIfDirty"/> is called), matching Unity 6000.0.71f1
+        /// (<c>tests/projects/packageextractcompress</c>).</summary>
+        [Unbound.ImplementedIn(Compat.PackageExtractCompressFamily)]
+        public static string ExtractAsset(Object asset, string newPath)
+        {
+            if (!Compat.PackageExtractCompressMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.ExtractAsset");
+                return default;
+            }
+            if (asset == null) throw new ArgumentNullException(nameof(asset));
+            if (string.IsNullOrEmpty(newPath)) throw new ArgumentException("newPath cannot be null or empty.", nameof(newPath));
+
+            if (!asset.IsPersistentAsset)
+                return $"Asset '{asset.name}' is not a persistent asset.";
+            string srcPath = GetAssetPath(asset);
+            if (string.IsNullOrEmpty(srcPath) || IsMainAsset(asset))
+                return $"Asset '{asset.name}' is not an embedded sub-asset.";
+            if (asset is not Material sourceMaterial || Kind(srcPath) != "model")
+                return $"Cannot extract {asset.GetType().Name} '{asset.name}' from '{srcPath}': only materials embedded in model assets can be extracted.";
+            if (string.IsNullOrEmpty(sourceMaterial.name))
+                return $"Cannot extract unnamed material from '{srcPath}'.";
+
+            string normalized = Normalize(newPath);
+            if (string.IsNullOrEmpty(normalized) || !Editable(normalized))
+            {
+                Debug.LogError("Couldn't create asset file!");
+                return $"Couldn't create asset file at '{newPath}'.";
+            }
+            string folder = Path.GetDirectoryName(normalized)?.Replace('\\', '/');
+            if (string.IsNullOrEmpty(folder) || ProjectFolder(folder) == null)
+            {
+                Debug.LogError($"Parent directory must exist before creating asset at {normalized}.");
+                return $"Parent directory must exist before creating asset at {normalized}.";
+            }
+            if (string.IsNullOrEmpty(Path.GetExtension(normalized)))
+            {
+                Debug.LogError($"Couldn't create asset file at '{normalized}': it has no extension.");
+                return $"Couldn't create asset file at '{normalized}': it has no extension.";
+            }
+
+            var id = new AssetImporter.SourceAssetIdentifier(typeof(Material), sourceMaterial.name);
+            var copy = new Material(sourceMaterial);
+            CreateAsset(copy, normalized);
+            var extracted = LoadAssetAtPath<Material>(normalized) ?? copy;
+            var importer = AssetImporter.GetAtPath(srcPath);
+            if (importer != null)
+                importer.AddRemap(id, extracted);
+            return "";
+        }
+
         /// <summary>A written asset under its GUID: its main object is the file's from here on,
         /// and the saves keep the file in step with its objects.</summary>
         static void Track(string guid, CreatedAsset created)

@@ -167,10 +167,100 @@ namespace UnityEditor
         {
             m_UnloadedRemaps.Remove(identifier);
             m_ExternalObjects[identifier] = externalObject;
+            SyncExternalObjectsToSettings();
+            EditorUtility.SetDirty(this);
         }
 
-        public bool RemoveRemap(SourceAssetIdentifier identifier) =>
-            m_UnloadedRemaps.Remove(identifier) | m_ExternalObjects.Remove(identifier);
+        public bool RemoveRemap(SourceAssetIdentifier identifier)
+        {
+            bool removed = m_UnloadedRemaps.Remove(identifier) | m_ExternalObjects.Remove(identifier);
+            if (removed)
+            {
+                SyncExternalObjectsToSettings();
+                EditorUtility.SetDirty(this);
+            }
+            return removed;
+        }
+
+        void SyncExternalObjectsToSettings()
+        {
+            if (m_Settings == null) return;
+            var entries = new List<(SourceAssetIdentifier Id, YNode Second)>();
+            foreach (var pair in m_UnloadedRemaps)
+                entries.Add((pair.Key, ExternalRefNode(pair.Value.Guid, pair.Value.FileId)));
+            foreach (var pair in m_ExternalObjects)
+            {
+                if (pair.Value != null && AssetDatabaseRuntime.TryGetLocation(pair.Value, out var guid, out var fileId))
+                    entries.Add((pair.Key, ExternalRefNode(guid, fileId)));
+                else
+                    entries.Add((pair.Key, ExternalNullRefNode()));
+            }
+            if (entries.Count == 0)
+            {
+                MetaSettings.SetDirectNode(m_Settings, "externalObjects", new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = Array.Empty<string>(),
+                    Values = Array.Empty<YNode>(),
+                });
+                return;
+            }
+            entries.Sort((a, b) =>
+            {
+                int c = string.Compare(a.Id.name, b.Id.name, StringComparison.Ordinal);
+                return c != 0 ? c : string.Compare(a.Id.type?.FullName, b.Id.type?.FullName, StringComparison.Ordinal);
+            });
+            var items = new YNode[entries.Count];
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var id = entries[i].Id;
+                string typeStr = string.IsNullOrEmpty(id.type.Namespace)
+                    ? id.type.Name
+                    : id.type.Namespace + ":" + id.type.Name;
+                string assemblyStr = id.type.Assembly.GetName().Name ?? "";
+                var first = new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "type", "assembly", "name" },
+                    Values = new[] { ScalarNode(typeStr), ScalarNode(assemblyStr), ScalarNode(id.name ?? "") },
+                };
+                items[i] = new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "first", "second" },
+                    Values = new[] { first, entries[i].Second },
+                };
+            }
+            MetaSettings.SetDirectNode(m_Settings, "externalObjects", new YNode { Kind = YKind.Seq, Items = items });
+        }
+
+        static YNode ScalarNode(string s) => new YNode { Kind = YKind.Scalar, Scalar = s ?? "" };
+
+        static YNode ExternalNullRefNode() => new YNode
+        {
+            Kind = YKind.Map,
+            Keys = new[] { "fileID" },
+            Values = new[] { ScalarNode("0") },
+        };
+
+        static YNode ExternalRefNode(string guid, long fileId)
+        {
+            if (string.IsNullOrEmpty(guid) || fileId == 0) return ExternalNullRefNode();
+            string path = AssetDatabaseRuntime.PathOf(guid) ?? (Native.IsReady ? AssetDatabase.GUIDToAssetPath(guid) : null);
+            string kind = !string.IsNullOrEmpty(path) && Native.IsReady ? AssetDatabase.Kind(path) : null;
+            string refType = kind is "yaml" or "prefab" or "scene" or null ? "2" : "3";
+            return new YNode
+            {
+                Kind = YKind.Map,
+                Keys = new[] { "fileID", "guid", "type" },
+                Values = new[]
+                {
+                    ScalarNode(fileId.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    ScalarNode(guid),
+                    ScalarNode(refType),
+                },
+            };
+        }
 
         /// <summary>Reads the .meta's <c>externalObjects</c> entries (<c>first: {type: "Namespace:Class",
         /// assembly, name}</c>, <c>second: {fileID, guid}</c>); an entry naming a class Unbound does not

@@ -371,6 +371,163 @@ namespace UnityEngine
             m_ResizeMemoryPendingApply = false;
         }
 
+        /// <summary>EditorUtility.CompressTexture: converts or compresses a non-compressed texture
+        /// in-place to <paramref name="targetFormat"/> across all mip levels (preserving
+        /// <c>isReadable</c>), matching Unity 6000.0.71f1
+        /// (<c>tests/projects/packageextractcompress</c>).</summary>
+        internal void EditorCompress(TextureFormat targetFormat, int quality)
+        {
+            // Already-compressed textures are left unchanged without logging (measured on Unity 6000.0.71f1).
+            if (SourceBlocks || m_SourceFormat != null) return;
+            if (targetFormat == m_Format) return;
+            if (BlockFormats.IsSignedEac(targetFormat))
+            {
+                Debug.LogError($"Cannot compress texture '{name}' to '{targetFormat}' format: signed EAC compression is not supported.");
+                return;
+            }
+
+            if (Texture2DTexels.Coded(targetFormat))
+            {
+                if (!EnsureRetainedPixels())
+                {
+                    Debug.LogError($"Cannot compress texture '{name}': pixel data is unavailable.");
+                    return;
+                }
+                int total = 0;
+                for (int mip = 0; mip < m_MipCount; mip++)
+                    total += Texture2DTexels.Size(targetFormat, MipWidth(mip), MipHeight(mip));
+                var encoded = new byte[total];
+                int texelBytes = Texture2DTexels.TexelBytes(targetFormat);
+                bool floatTarget = Texture2DTexels.FloatStored(targetFormat) || Texture2DTexels.Norm16(targetFormat);
+                int at = 0;
+                for (int mip = 0; mip < m_MipCount; mip++)
+                {
+                    int count = MipWidth(mip) * MipHeight(mip);
+                    for (int i = 0; i < count; i++)
+                    {
+                        var dst = encoded.AsSpan(at, texelBytes);
+                        if (floatTarget)
+                        {
+                            Texture2DTexels.EncodeFloatCell(targetFormat, Read(mip, i), dst);
+                        }
+                        else
+                        {
+                            Color32 c = m_Hdr != null ? (Color32)Read(mip, i) : Cell(mip, i);
+                            if (targetFormat == TextureFormat.RGBA4444)
+                            {
+                                int v = ((c.r >> 4) << 12) | ((c.g >> 4) << 8) | ((c.b >> 4) << 4) | (c.a >> 4);
+                                dst[0] = (byte)v;
+                                dst[1] = (byte)(v >> 8);
+                            }
+                            else if (targetFormat == TextureFormat.ARGB4444)
+                            {
+                                int v = ((c.a >> 4) << 12) | ((c.r >> 4) << 8) | ((c.g >> 4) << 4) | (c.b >> 4);
+                                dst[0] = (byte)v;
+                                dst[1] = (byte)(v >> 8);
+                            }
+                            else
+                            {
+                                Texture2DTexels.EncodeCell(targetFormat, c, dst);
+                            }
+                        }
+                        at += texelBytes;
+                    }
+                }
+                RetireStore();
+                m_Format = targetFormat;
+                m_Pixels = null;
+                m_Hdr = null;
+                m_MipPixels = null;
+                m_MipHdr = null;
+                m_Raw = encoded;
+                m_UnreadableRaw = null;
+                m_PixelsDirty = true;
+                Upload();
+                m_ResizeMemoryPendingApply = false;
+                return;
+            }
+
+            if (BlockFormats.BlockBytes(targetFormat) > 0 || BlockFormats.IsCrunch(targetFormat) || BlockFormats.IsPvrtc(targetFormat))
+            {
+                bool isPot = m_Width > 0 && (m_Width & (m_Width - 1)) == 0 && m_Height > 0 && (m_Height & (m_Height - 1)) == 0;
+                bool isAstc = BlockFormats.IsAstc(targetFormat);
+                bool npotMipAllowed = isAstc
+                    || targetFormat is TextureFormat.BC4 or TextureFormat.BC5
+                    || BlockFormats.IsCrunch(targetFormat);
+                if (m_MipCount > 1 && !isPot && !npotMipAllowed)
+                {
+                    Debug.LogError($"Cannot compress texture '{name}' to '{targetFormat}' format. Only POT textures can be compressed to this format if the texture has a mipmap.");
+                    return;
+                }
+                if (!isAstc && (m_Width % 4 != 0 || m_Height % 4 != 0))
+                {
+                    Debug.LogError($"Compressed GraphicsFormat {targetFormat} requires a texture size that is a multiple of 4");
+                    return;
+                }
+                if (!BlockFormats.IsEditorCompressible8Bit(targetFormat))
+                {
+                    Stubs.NotImplemented($"UnityEditor.EditorUtility.CompressTexture ({targetFormat})");
+                    return;
+                }
+                if (!EnsureRetainedPixels())
+                {
+                    Debug.LogError($"Cannot compress texture '{name}': pixel data is unavailable.");
+                    return;
+                }
+                LeaveStore();
+                int total = 0;
+                for (int mip = 0; mip < m_MipCount; mip++)
+                    total += BlockFormats.LevelSize(targetFormat, MipWidth(mip), MipHeight(mip));
+                var blocks = new byte[total];
+                bool highQuality = Mathf.Clamp(quality, 0, 100) >= 100;
+                int at = 0;
+                for (int mip = 0; mip < m_MipCount; mip++)
+                {
+                    int w = MipWidth(mip), h = MipHeight(mip);
+                    var rgba = new byte[w * h * 4];
+                    for (int i = 0; i < w * h; i++)
+                    {
+                        Color32 cell = m_Hdr != null ? (Color32)Read(mip, i) : Cell(mip, i);
+                        rgba[i * 4] = cell.r;
+                        rgba[i * 4 + 1] = cell.g;
+                        rgba[i * 4 + 2] = cell.b;
+                        rgba[i * 4 + 3] = cell.a;
+                    }
+                    var json = Native.Call("texture-compress-blocks", JsonSerializer.Serialize(new
+                    {
+                        format = (int)targetFormat,
+                        width = w,
+                        height = h,
+                        highQuality,
+                        import = true,
+                        data = Convert.ToBase64String(rgba),
+                    }));
+                    using var doc = JsonDocument.Parse(json);
+                    var level = Convert.FromBase64String(doc.RootElement.GetProperty("blocks").GetString());
+                    level.CopyTo(blocks, at);
+                    at += level.Length;
+                }
+                m_SourceFormat = targetFormat;
+                m_SourceMips = m_MipCount;
+                m_SourceRaw = blocks;
+                m_Format = TextureFormat.RGBA32;
+                m_Raw = null;
+                m_UnreadableRaw = null;
+                m_Pixels = null;
+                m_Hdr = null;
+                m_MipPixels = null;
+                m_MipHdr = null;
+                m_BlockCellHashes = null;
+                if (m_IsReadable) DecodeAllBlocks();
+                m_PixelsDirty = true;
+                Upload();
+                m_ResizeMemoryPendingApply = false;
+                return;
+            }
+
+            Stubs.NotImplemented($"UnityEditor.EditorUtility.CompressTexture ({targetFormat})");
+        }
+
         /// <summary>Graphics.CopyTexture where either texture is block-compressed (tests/projects/
         /// texturecompression copy.*): the formats must have the same block footprint and byte size (DXT5 and BC7 do,
         /// DXT1 and DXT5 or a compressed and an uncompressed one do not: nothing is copied). A whole
@@ -571,6 +728,17 @@ namespace Unbound.Runtime
 
         internal static bool IsAstcHdr(UnityEngine.TextureFormat format) =>
             (int)format >= (int)UnityEngine.TextureFormat.ASTC_HDR_4x4 && (int)format <= (int)UnityEngine.TextureFormat.ASTC_HDR_12x12;
+
+        internal static bool IsEditorCompressible8Bit(UnityEngine.TextureFormat format) => format switch
+        {
+            UnityEngine.TextureFormat.DXT1 or UnityEngine.TextureFormat.DXT5
+                or UnityEngine.TextureFormat.BC4 or UnityEngine.TextureFormat.BC5
+                or UnityEngine.TextureFormat.BC7
+                or UnityEngine.TextureFormat.ETC_RGB4 or UnityEngine.TextureFormat.ETC2_RGB
+                or UnityEngine.TextureFormat.ETC2_RGBA1 or UnityEngine.TextureFormat.ETC2_RGBA8
+                or UnityEngine.TextureFormat.EAC_R or UnityEngine.TextureFormat.EAC_RG => true,
+            _ => IsAstc(format) && !IsAstcHdr(format),
+        };
 
         internal static int Footprint(UnityEngine.TextureFormat format) => format switch
         {
