@@ -1941,6 +1941,14 @@ namespace Unbound.Runtime
         /// families keep reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
         internal static bool VideoAudioApiOnlyMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.TextureMipmapLimitGroups"/>,
+        /// <see cref="UnityEngine.QualitySettings.GetTextureMipmapLimitSettings"/>/
+        /// <see cref="UnityEngine.QualitySettings.SetTextureMipmapLimitSettings"/>, and per-texture
+        /// <c>mipmapLimitGroup</c> / <see cref="UnityEngine.MipmapLimitDescriptor"/> measured on
+        /// Unity 6000.0.71f1 (<c>tests/projects/mipmaplimitgroups</c>). Other release families keep
+        /// reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
+        internal static bool MipmapLimitGroupsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

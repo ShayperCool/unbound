@@ -647,6 +647,16 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
         .into_iter()
         .map(|(k, _, shader)| (k, shader))
         .collect();
+    let mipmap_limit_groups: Vec<String> = quality
+        .as_ref()
+        .and_then(|q| q.get("m_TextureMipmapLimitGroupNames"))
+        .and_then(Value::as_seq)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
         "default": asset_ref(graphics.as_ref().and_then(|g| g.get("m_CustomRenderPipeline"))),
         "shaderModes": shader_modes,
@@ -660,15 +670,34 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
         "allQualityLevels": all_levels,
         "currentQuality": current,
         "globalSettings": global_settings,
+        "textureMipmapLimitGroupNames": mipmap_limit_groups,
     })
 }
 
 /// A quality level's numeric settings (`pixelLightCount`, `shadowDistance`, ...) by name; a
-/// vector (`shadowCascade4Split`) as `[x, y, z]`.
+/// vector (`shadowCascade4Split`) as `[x, y, z]`; `textureMipmapLimitSettings` as an array of
+/// `{ limitBiasMode, limitBias }` objects.
 fn level_settings(level: &Value) -> Json {
     let number = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
     let mut out = serde_json::Map::new();
     for (key, value) in level.as_map().map(|m| m.iter()).into_iter().flatten() {
+        if key == "textureMipmapLimitSettings" {
+            if let Some(seq) = value.as_seq() {
+                let items: Vec<Json> = seq
+                    .iter()
+                    .map(|entry| {
+                        let mode = entry
+                            .get("limitBiasMode")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let bias = entry.get("limitBias").and_then(Value::as_i64).unwrap_or(0);
+                        json!({ "limitBiasMode": mode, "limitBias": bias })
+                    })
+                    .collect();
+                out.insert(key.to_string(), Json::Array(items));
+            }
+            continue;
+        }
         if let Some(n) = number(value) {
             out.insert(key.to_string(), json!(n));
         } else if let Some(m) = value.as_map() {

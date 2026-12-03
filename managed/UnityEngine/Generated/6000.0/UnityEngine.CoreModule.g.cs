@@ -1135,13 +1135,6 @@ namespace UnityEngine
     {
         public const short AggressiveInlining = 256;
     }
-    [global::Unbound.Stub]
-    public unsafe partial struct MipmapLimitDescriptor
-    {
-        [global::Unbound.Stub] public MipmapLimitDescriptor(bool useMipmapLimit, string groupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.MipmapLimitDescriptor.ctor"); }
-        public bool useMipmapLimit { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.MipmapLimitDescriptor.useMipmapLimit"); return default; } }
-        public string groupName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.MipmapLimitDescriptor.groupName"); return default; } }
-    }
     unsafe partial class MissingComponentException
     {
         [global::Unbound.Stub] protected MissingComponentException(global::System.Runtime.Serialization.SerializationInfo info, global::System.Runtime.Serialization.StreamingContext context) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.MissingComponentException.ctor"); }
@@ -1248,8 +1241,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public static void ForEach(global::System.Action callback) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.ForEach"); }
         [global::Unbound.Stub] public static void ForEach(global::System.Action<int, string> callback) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.ForEach"); }
         [global::Unbound.Stub] public static void SetLODSettings(float lodBias, int maximumLODLevel, bool setDirty = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.SetLODSettings"); }
-        [global::Unbound.Stub] public static void SetTextureMipmapLimitSettings(string groupName, global::UnityEngine.TextureMipmapLimitSettings textureMipmapLimitSettings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.SetTextureMipmapLimitSettings"); }
-        [global::Unbound.Stub] public static global::UnityEngine.TextureMipmapLimitSettings GetTextureMipmapLimitSettings(string groupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.GetTextureMipmapLimitSettings"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.ScriptableObject InternalGetRenderPipelineAssetAt(int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.InternalGetRenderPipelineAssetAt"); return default; }
         [global::Unbound.Stub] internal static int GetStrippedMaximumLODLevel() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.GetStrippedMaximumLODLevel"); return default; }
         [global::Unbound.Stub] internal static void SetStrippedMaximumLODLevel(int maximumLODLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.QualitySettings.SetStrippedMaximumLODLevel"); }
@@ -1804,34 +1795,21 @@ namespace UnityEngine
         [global::Unbound.Stub] internal bool ValidateFormat(global::UnityEngine.TextureFormat format, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ValidateFormat"); return default; }
         [global::Unbound.Stub] internal bool ValidateFormat(global::UnityEngine.Experimental.Rendering.GraphicsFormat format, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ValidateFormat"); return default; }
         [global::Unbound.Stub] internal Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags, int mipCount, global::System.IntPtr nativeTex, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.DefaultFormat format, int mipCount, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument")] [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.DefaultFormat format, int mipCount, string mipmapLimitGroupName, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.DefaultFormat format, int mipCount, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument")] [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, int mipCount, string mipmapLimitGroupName, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, int mipCount, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
         [global::Unbound.Stub] internal Texture2D(int width, int height, global::UnityEngine.TextureFormat textureFormat, int mipCount, bool linear, global::System.IntPtr nativeTex, bool createUninitialized, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
-        [global::System.Obsolete("Please provide mipmap limit information using a MipmapLimitDescriptor argument")] [global::Unbound.Stub] public Texture2D(int width, int height, global::UnityEngine.TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, bool ignoreMipmapLimit, string mipmapLimitGroupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.ctor"); }
         [global::System.Obsolete("Texture2D.Resize(int, int, GraphicsFormat, bool) has been deprecated because it actually reinitializes the texture. Use Texture2D.Reinitialize(int, int, GraphicsFormat, bool) instead (UnityUpgradable) -> Reinitialize([*] System.Int32, [*] System.Int32, UnityEngine.Experimental.Rendering.GraphicsFormat, [*] System.Boolean)")] [global::Unbound.Stub] public bool Resize(int width, int height, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, bool hasMipMap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.Resize"); return default; }
         [global::Unbound.Stub] public static bool GenerateAtlas(global::UnityEngine.Vector2[] sizes, int padding, int atlasSize, global::System.Collections.Generic.List<global::UnityEngine.Rect> results) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.GenerateAtlas"); return default; }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int dstMip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight, int dstMip, int dstX, int dstY) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
-        public string mipmapLimitGroup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.mipmapLimitGroup"); return default; } }
         internal bool loadAllMips { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.loadAllMips"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.loadAllMips"); } }
     }
     unsafe partial class Texture2DArray
     {
         [global::Unbound.Stub] internal bool ValidateFormat(global::UnityEngine.TextureFormat format, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.ValidateFormat"); return default; }
         [global::Unbound.Stub] internal bool ValidateFormat(global::UnityEngine.Experimental.Rendering.GraphicsFormat format, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.ValidateFormat"); return default; }
-        [global::Unbound.Stub] public Texture2DArray(int width, int height, int depth, global::UnityEngine.Experimental.Rendering.DefaultFormat format, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags, int mipCount, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.ctor"); }
-        [global::Unbound.Stub] public Texture2DArray(int width, int height, int depth, global::UnityEngine.Experimental.Rendering.GraphicsFormat format, global::UnityEngine.Experimental.Rendering.TextureCreationFlags flags, int mipCount, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.ctor"); }
-        [global::Unbound.Stub] public Texture2DArray(int width, int height, int depth, global::UnityEngine.TextureFormat textureFormat, int mipCount, bool linear, bool createUninitialized, global::UnityEngine.MipmapLimitDescriptor mipmapLimitDescriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.ctor"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int dstElement, int dstMip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight, int dstElement, int dstMip, int dstX, int dstY) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.CopyPixels"); }
-        public string mipmapLimitGroup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2DArray.mipmapLimitGroup"); return default; } }
     }
     unsafe partial class Texture3D
     {
@@ -1848,25 +1826,6 @@ namespace UnityEngine
     {
         Linear = 0,
         sRGB = 1,
-    }
-    public enum TextureMipmapLimitBiasMode
-    {
-        OffsetGlobalLimit = 0,
-        OverrideGlobalLimit = 1,
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class TextureMipmapLimitGroups
-    {
-        [global::Unbound.Stub] public static void CreateGroup(string groupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitGroups.CreateGroup"); }
-        [global::Unbound.Stub] public static void RemoveGroup(string groupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitGroups.RemoveGroup"); }
-        [global::Unbound.Stub] public static string[] GetGroups() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitGroups.GetGroups"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static bool HasGroup(string groupName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitGroups.HasGroup"); return default; }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct TextureMipmapLimitSettings
-    {
-        public global::UnityEngine.TextureMipmapLimitBiasMode limitBiasMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitSettings.limitBiasMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitSettings.limitBiasMode"); } }
-        public int limitBias { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitSettings.limitBias"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextureMipmapLimitSettings.limitBias"); } }
     }
     unsafe partial class Time
     {

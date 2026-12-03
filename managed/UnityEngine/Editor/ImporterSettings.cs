@@ -384,6 +384,18 @@ namespace UnityEditor
             set { CheckImporterState("set_streamingMipmapsPriority"); SetI("streamingMipmapsPriority", value); }
         }
 
+        public string mipmapLimitGroupName
+        {
+            get { CheckImporterState("get_mipmapLimitGroupName"); return MetaSettings.Find(m_Settings, "mipmapLimitGroupName")?.AsString() ?? ""; }
+            set
+            {
+                CheckImporterState("set_mipmapLimitGroupName");
+                if (m_Settings == null) return;
+                MetaSettings.Set(m_Settings, "mipmapLimitGroupName", value ?? "");
+                Changed();
+            }
+        }
+
         public int anisoLevel
         {
             get { CheckImporterState("get_anisoLevel"); return Read(m_Settings, "textureSettings.aniso"); }
