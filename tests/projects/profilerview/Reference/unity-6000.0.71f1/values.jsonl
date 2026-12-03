@@ -40,6 +40,7 @@
 {"k":"mod.initEmptyCounters","v":"ERR:InvalidOperationException"}
 {"k":"mod.initTooManyCounters","v":"ERR:InvalidOperationException"}
 {"k":"mod.stateOps","v":"readDef=True|setA=True|prefA1=True|readT=True|setO=7|prefO1=7|tog=False|prefA2=False|del=ERR:NullReferenceException|hasA=False|hasO=False|rst=ERR:NullReferenceException"}
+{"k":"mod.activeNullCats","v":"res=ERR:NullReferenceException|hasPref=False"}
 {"k":"mod.stdDetailsVc","v":"type=Unity.Profiling.Editor.StandardDetailsViewController|dFalse=False|dTrue=True"}
 {"k":"mod.createDetailsView","v":"veNotNull=True|secondOpen=ERR:InvalidOperationException|nullCtrl=ERR:InvalidOperationException|events=CreateController,CreateView,Dispose(True),CreateController"}
 {"k":"util.winHelpers.null","v":"get=ERR:NullReferenceException|set=ERR:NullReferenceException|mod=ERR:NullReferenceException"}

@@ -477,6 +477,17 @@ public static class ProfilerViewRunner
             string rst = TryEval(() => { mResetPrefs.Invoke(mod, null); return $"{pActive.GetValue(mod)},{pOrder.GetValue(mod)}"; });
             Emit("mod.stateOps", $"readDef={readDef}|setA={setA}|prefA1={prefA1}|readT={readAfterTrue}|setO={setO}|prefO1={prefO1}|tog={tog}|prefA2={prefA2}|del={del1}|hasA={hasA}|hasO={hasO}|rst={rst}");
 
+            // Finding 2 (R2): active=true after InternalSetAutoEnabledCategoryNames(null) throws NRE even with real window and does not persist EditorPrefs
+            var modNullCats = new ValidProbeModule();
+            var nullCatsArgs = Activator.CreateInstance(initArgsType, new object[] { "probe.nullcats", "Probe NullCats", "Icons/Init.png", win });
+            mInit.Invoke(modNullCats, new object[] { nullCatsArgs });
+            EditorPrefs.DeleteKey("ProfilerModule.probe.nullcats.Active");
+            var mSetAuto2 = typeof(ProfilerModule).GetMethod("InternalSetAutoEnabledCategoryNames", AnyInstance);
+            mSetAuto2.Invoke(modNullCats, new object[] { null });
+            string activeNullCats = TryEval(() => { pActive.SetValue(modNullCats, true); return "ok"; });
+            bool prefNullCats = EditorPrefs.HasKey("ProfilerModule.probe.nullcats.Active");
+            Emit("mod.activeNullCats", $"res={activeNullCats}|hasPref={prefNullCats}");
+
             var stdVc = mod.CreateDetailsViewController();
             var mStdDisposeBool = typeof(ProfilerModuleViewController).GetMethod("Dispose", AnyInstance, null, new[] { typeof(bool) }, null);
             mStdDisposeBool.Invoke(stdVc, new object[] { false });
