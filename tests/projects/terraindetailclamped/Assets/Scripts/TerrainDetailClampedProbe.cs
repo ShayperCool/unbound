@@ -240,11 +240,20 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             int d4 = EditorUtility.GetDirtyCount(td);
             td.SetHoles(0, 0, new bool[2, 2]);
             int d5 = EditorUtility.GetDirtyCount(td);
+            td.RemoveDetailPrototype(0);
+            int d6 = EditorUtility.GetDirtyCount(td);
+            td.size = new Vector3(200, 20, 200);
+            int d7 = EditorUtility.GetDirtyCount(td);
+            td.heightmapResolution = 65;
+            int d8 = EditorUtility.GetDirtyCount(td);
             Row("dirty.res.inc", d1 > d0);
             Row("dirty.mode.inc", d2 > d1);
             Row("dirty.protos.inc", d3 > d2);
             Row("dirty.layer.inc", d4 > d3);
             Row("dirty.holes.inc", d5 > d4);
+            Row("dirty.rem.inc", d6 > d5);
+            Row("dirty.size.inc", d7 > d6);
+            Row("dirty.hmRes.inc", d8 > d7);
             DestroyImmediate(td);
         }
 
@@ -337,6 +346,33 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             };
             FillPatch(td, 0, 0, 0, 64, 16385);
             Row("ic.noDensityScale.d0", Fmt(td.GetClampedDetailPatches(0f)));
+
+            // Negative density multi-layer order and extreme negative density 32-bit wraparound
+            td.SetDetailResolution(64, 64);
+            td.detailPrototypes = new[]
+            {
+                new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, usePrototypeMesh = false, useDensityScaling = true },
+                new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, usePrototypeMesh = false, useDensityScaling = false },
+            };
+            FillPatch(td, 0, 0, 0, 64, 16384);
+            FillPatch(td, 1, 0, 0, 64, 16385);
+            Row("ic.neg.L0scaled_L1unscaled", Fmt(td.GetClampedDetailPatches(-1f)));
+            td.SetDetailResolution(64, 64);
+            FillPatch(td, 1, 0, 0, 64, 16385);
+            FillPatch(td, 0, 0, 0, 64, 16384);
+            Row("ic.neg.L1unscaled_L0scaled", Fmt(td.GetClampedDetailPatches(-1f)));
+
+            var m3 = MakeMesh("M3", 3, 0f, 1f);
+            var p3 = MakePrefab("P3", m3, m_Mat);
+            td.SetDetailResolution(64, 64);
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = p3, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, useDensityScaling = true } };
+            var map3 = new int[64, 64];
+            map3[0, 0] = 16;
+            map3[0, 1] = 1;
+            td.SetDetailLayer(0, 0, 0, map3);
+            Row("ic.neg.extremeM3", Fmt(td.GetClampedDetailPatches(-67108864f)));
+            DestroyImmediate(p3);
+            DestroyImmediate(m3);
             DestroyImmediate(td);
         }
 
@@ -391,7 +427,45 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             DestroyImmediate(td);
         }
 
-        // 6. Holes + holeEdgePadding
+        // 5b. CoverageMode + HasHoles (adjacent-patch hole RNG path + half-hole with value=1)
+        {
+            var td = new TerrainData { heightmapResolution = 33, size = new Vector3(2000, 10, 2000) };
+            td.SetDetailResolution(32, 16);
+            td.SetDetailScatterMode(DetailScatterMode.CoverageMode);
+            td.detailPrototypes = new[]
+            {
+                new DetailPrototype
+                {
+                    prototypeTexture = m_Tex,
+                    renderMode = DetailRenderMode.Grass,
+                    useDensityScaling = true,
+                    minWidth = 1f,
+                    maxWidth = 1f,
+                    density = 1f,
+                    holeEdgePadding = 10f,
+                },
+            };
+            var map = new int[32, 32];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++)
+                    map[y, x] = 255;
+            td.SetDetailLayer(0, 0, 0, map);
+            td.SetHoles(16, 0, new bool[16, 1]);
+            Row("cov.adjhole.0.1280394", Fmt(td.GetClampedDetailPatches(0.1280394f)));
+            Row("cov.adjhole.0.1280396", Fmt(td.GetClampedDetailPatches(0.1280396f)));
+            Row("cov.adjhole.0.130", Fmt(td.GetClampedDetailPatches(0.130f)));
+            var map1 = new int[32, 32];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++)
+                    map1[y, x] = 1;
+            td.SetDetailLayer(0, 0, 0, map1);
+            td.SetHoles(0, 0, new bool[8, 16]);
+            Row("cov.val1.halfhole.d0.15", Fmt(td.GetClampedDetailPatches(0.15f)));
+            Row("cov.val1.halfhole.d0.20", Fmt(td.GetClampedDetailPatches(0.20f)));
+            DestroyImmediate(td);
+        }
+
+        // 6. Holes + holeEdgePadding (grass tight boundary, cylinder mesh XZ radius vs AABB diagonal, positionJitter, legacy distribution)
         {
             var td = new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) };
             td.SetDetailResolution(64, 64);
@@ -405,7 +479,7 @@ public class TerrainDetailClampedProbe : MonoBehaviour
         }
         {
             // Occupied rows ly=0..16 (y in [0, 26.5625] of 100), hole strip at y in [28.125, 31.25] (hole row 9):
-            // zero padding keeps all 16386 instances -> clamped; large padding reaches into row 9 -> not clamped.
+            // grass radius = 0.5, so pad=3.0 (1.5 units) keeps instances -> clamped; pad=3.5 (1.75 units) reaches into row 9 -> not clamped.
             var td = new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) };
             td.SetDetailResolution(64, 64);
             td.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
@@ -413,9 +487,79 @@ public class TerrainDetailClampedProbe : MonoBehaviour
             FillPatch(td, 0, 0, 0, 64, 16386);
             td.SetHoles(0, 9, new bool[1, 32]);
             Row("holes.pad0", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 3.0f, minWidth = 1f, maxWidth = 1f } };
+            Row("holes.pad3.0", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 3.5f, minWidth = 1f, maxWidth = 1f } };
+            Row("holes.pad3.5", Fmt(td.GetClampedDetailPatches(1f)));
             td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 10f, minWidth = 1f, maxWidth = 1f } };
             Row("holes.pad10", Fmt(td.GetClampedDetailPatches(1f)));
             DestroyImmediate(td);
+        }
+        {
+            // Non-instanced unit-radius cylinder mesh (vertex XZ radius = 1.0, AABB diagonal = sqrt(2) = 1.4142):
+            // distinguishes exact vertex XZ radius (pad 1.6 clamped, 1.8 not clamped) from AABB diagonal.
+            var cyl = new Mesh { name = "Cyl1000" };
+            var v = new Vector3[1000];
+            var uv = new Vector2[1000];
+            for (int i = 0; i < 1000; i++)
+            {
+                float a = (i % 16) * (Mathf.PI * 2f / 16f);
+                v[i] = new Vector3(Mathf.Cos(a), i % 2, Mathf.Sin(a));
+                uv[i] = Vector2.zero;
+            }
+            cyl.vertices = v;
+            cyl.uv = uv;
+            cyl.triangles = new[] { 0, 1, 2 };
+            cyl.RecalculateBounds();
+            var pcyl = MakePrefab("PCyl1000", cyl, m_Mat);
+
+            var td = new TerrainData { heightmapResolution = 129, size = new Vector3(100, 10, 100) };
+            td.SetDetailResolution(64, 64);
+            td.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+            td.SetHoles(0, 4, new bool[1, 128]);
+            var map = new int[64, 64];
+            map[0, 10] = 16; map[0, 11] = 16; map[0, 12] = 16; map[0, 13] = 16; map[0, 14] = 2;
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.6f } };
+            td.SetDetailLayer(0, 0, 0, map);
+            Row("holes.cyl.pad1.6", Fmt(td.GetClampedDetailPatches(1f)));
+            td.detailPrototypes = new[] { new DetailPrototype { prototype = pcyl, usePrototypeMesh = true, renderMode = DetailRenderMode.VertexLit, useInstancing = false, minWidth = 1f, maxWidth = 1f, holeEdgePadding = 1.8f } };
+            Row("holes.cyl.pad1.8", Fmt(td.GetClampedDetailPatches(1f)));
+            DestroyImmediate(pcyl);
+            DestroyImmediate(cyl);
+            DestroyImmediate(td);
+        }
+        {
+            // positionJitter != 0 and QualitySettings.useLegacyDetailDistribution with holes
+            bool prevLeg = QualitySettings.useLegacyDetailDistribution;
+            var solidHalf = new bool[16, 32];
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 32; x++)
+                    solidHalf[y, x] = true;
+            try
+            {
+                var td = new TerrainData { heightmapResolution = 33, size = new Vector3(100, 10, 100) };
+                td.SetDetailResolution(64, 64);
+                td.SetDetailScatterMode(DetailScatterMode.InstanceCountMode);
+                td.detailPrototypes = new[] { new DetailPrototype { prototypeTexture = m_Tex, renderMode = DetailRenderMode.Grass, holeEdgePadding = 0f, minWidth = 1f, maxWidth = 1f, positionJitter = 1f } };
+                FillPatch(td, 0, 0, 0, 64, 16400);
+                td.SetHoles(0, 0, new bool[16, 32]);
+                Row("holes.jitter1.half", Fmt(td.GetClampedDetailPatches(1f)));
+                td.SetHoles(0, 0, solidHalf);
+                td.SetHoles(0, 31, new bool[1, 32]);
+                Row("holes.jitter1.far", Fmt(td.GetClampedDetailPatches(1f)));
+
+                QualitySettings.useLegacyDetailDistribution = true;
+                td.SetHoles(0, 0, new bool[16, 32]);
+                Row("holes.legacy.half", Fmt(td.GetClampedDetailPatches(1f)));
+                td.SetHoles(0, 0, solidHalf);
+                td.SetHoles(0, 31, new bool[1, 32]);
+                Row("holes.legacy.far", Fmt(td.GetClampedDetailPatches(1f)));
+                DestroyImmediate(td);
+            }
+            finally
+            {
+                QualitySettings.useLegacyDetailDistribution = prevLeg;
+            }
         }
 
         // 7. AnnotationWindow.ShowTerrainDebugWarnings

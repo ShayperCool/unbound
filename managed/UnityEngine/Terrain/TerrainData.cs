@@ -159,6 +159,7 @@ namespace UnityEngine
             {
                 m_Scale = new Vector3(value.x / (m_Resolution - 1), value.y, value.z / (m_Resolution - 1));
                 HeightsChanged();
+                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 

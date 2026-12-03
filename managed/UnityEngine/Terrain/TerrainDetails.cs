@@ -305,6 +305,46 @@ namespace UnityEngine
             return result;
         }
 
+        readonly struct ClampedLayerCache
+        {
+            internal readonly bool Valid;
+            internal readonly DetailPrototype Prototype;
+            internal readonly DetailRenderMode RenderMode;
+            internal readonly int VerticesPerInstance;
+            internal readonly byte[] Values;
+            internal readonly float PerUnit;
+            internal readonly float HoleRadiusU;
+            internal readonly float HoleRadiusV;
+            internal readonly float ExpandU;
+            internal readonly float ExpandV;
+            internal readonly float Scale;
+
+            internal ClampedLayerCache(
+                DetailPrototype prototype,
+                DetailRenderMode renderMode,
+                int verticesPerInstance,
+                byte[] values,
+                float perUnit,
+                float holeRadiusU,
+                float holeRadiusV,
+                float expandU,
+                float expandV,
+                float scale)
+            {
+                Valid = true;
+                Prototype = prototype;
+                RenderMode = renderMode;
+                VerticesPerInstance = verticesPerInstance;
+                Values = values;
+                PerUnit = perUnit;
+                HoleRadiusU = holeRadiusU;
+                HoleRadiusV = holeRadiusV;
+                ExpandU = expandU;
+                ExpandV = expandV;
+                Scale = scale;
+            }
+        }
+
         /// <summary>Returns the coordinates of every detail patch whose non-instanced patch mesh
         /// for any <see cref="DetailRenderMode"/> would exceed the 65,536-vertex limit at the given
         /// <paramref name="density"/> (measured on Unity 6000.0.71f1,
@@ -318,14 +358,63 @@ namespace UnityEngine
                 return Array.Empty<Vector2Int>();
             }
             int patches = detailPatchCount, perPatch = m_DetailResolutionPerPatch;
-            if (patches <= 0 || perPatch <= 0) return Array.Empty<Vector2Int>();
+            if (patches <= 0 || perPatch <= 0 || m_DetailPrototypes.Length == 0) return Array.Empty<Vector2Int>();
+
+            // Precompute per-prototype state and HasHoles once for the whole call instead of per patch.
+            var terrainSize = this.size;
+            bool hasAnyHoles = HasHoles;
+            bool coverage = m_DetailScatterMode == DetailScatterMode.CoverageMode;
+            bool legacy = QualitySettings.useLegacyDetailDistribution;
+            int expectedSamples = m_DetailResolution * m_DetailResolution;
+            var cache = new ClampedLayerCache[m_DetailPrototypes.Length];
+            bool anyCandidateLayer = false;
+            for (int i = 0; i < m_DetailPrototypes.Length; i++)
+            {
+                var prototype = m_DetailPrototypes[i];
+                if (prototype == null || prototype.useInstancing || !prototype.Validate()) continue;
+                int verticesPerInstance = PrototypeVertexCount(prototype);
+                if (verticesPerInstance <= 0) continue;
+                var values = DetailLayer(i, false);
+                if (values != null && values.Length != expectedSamples) values = null;
+                var shape = PrototypeShape(prototype);
+                float perUnit = 0f;
+                if (coverage)
+                {
+                    float footprint = Footprint(prototype, shape);
+                    perUnit = footprint > 0f ? prototype.m_Density / footprint : 0f;
+                }
+                float holeRadiusU = 0f, holeRadiusV = 0f, expandU = 0f, expandV = 0f;
+                if (hasAnyHoles)
+                {
+                    float padded = Math.Max(prototype.m_HoleEdgePadding, 0f) * shape.extents.x;
+                    holeRadiusU = terrainSize.x != 0f ? padded / terrainSize.x : 0f;
+                    holeRadiusV = terrainSize.z != 0f ? padded / terrainSize.z : 0f;
+                    expandU = holeRadiusU * prototype.m_MaxWidth;
+                    expandV = holeRadiusV * prototype.m_MaxWidth;
+                }
+                float scale = prototype.m_UseDensityScaling != 0 ? density : 1f;
+                cache[i] = new ClampedLayerCache(
+                    prototype,
+                    prototype.renderMode,
+                    verticesPerInstance,
+                    values,
+                    perUnit,
+                    holeRadiusU,
+                    holeRadiusV,
+                    expandU,
+                    expandV,
+                    scale);
+                anyCandidateLayer = true;
+            }
+            if (!anyCandidateLayer) return Array.Empty<Vector2Int>();
+
             var result = new List<Vector2Int>();
             for (int py = 0; py < patches; py++)
                 for (int px = 0; px < patches; px++)
                 {
-                    if (IsPatchClamped(px, py, DetailRenderMode.GrassBillboard, density)
-                        || IsPatchClamped(px, py, DetailRenderMode.VertexLit, density)
-                        || IsPatchClamped(px, py, DetailRenderMode.Grass, density))
+                    if (IsPatchClamped(px, py, DetailRenderMode.GrassBillboard, cache, patches, perPatch, terrainSize, hasAnyHoles, coverage, legacy)
+                        || IsPatchClamped(px, py, DetailRenderMode.VertexLit, cache, patches, perPatch, terrainSize, hasAnyHoles, coverage, legacy)
+                        || IsPatchClamped(px, py, DetailRenderMode.Grass, cache, patches, perPatch, terrainSize, hasAnyHoles, coverage, legacy))
                     {
                         result.Add(new Vector2Int(px, py));
                     }
@@ -340,17 +429,6 @@ namespace UnityEngine
             if (mesh == null) return 0;
             mesh.EnsureModelLoaded();
             return mesh.vertexCount;
-        }
-
-        static float PrototypeHoleRadius(DetailPrototype p, in Bounds shape)
-        {
-            if (!p.usePrototypeMesh || p.m_Prototype == null) return shape.extents.x;
-            var mesh = p.m_Prototype.GetComponent<MeshFilter>() is MeshFilter filter ? filter.sharedMesh : null;
-            if (mesh == null) return 0f;
-            var b = mesh.bounds;
-            float maxX = Math.Max(Math.Abs(b.min.x), Math.Abs(b.max.x));
-            float maxZ = Math.Max(Math.Abs(b.min.z), Math.Abs(b.max.z));
-            return (float)Math.Sqrt(maxX * maxX + maxZ * maxZ);
         }
 
         bool HasHoleInUvRect(float minU, float minV, float maxU, float maxV)
@@ -376,22 +454,26 @@ namespace UnityEngine
             return HasHoleInUvRect(u - ru, v - rv, u + ru, v + rv);
         }
 
-        bool IsPatchClamped(int patchX, int patchY, DetailRenderMode mode, float density)
+        bool IsPatchClamped(
+            int patchX,
+            int patchY,
+            DetailRenderMode mode,
+            ClampedLayerCache[] cache,
+            int patches,
+            int perPatch,
+            in Vector3 terrainSize,
+            bool hasAnyHoles,
+            bool coverage,
+            bool legacy)
         {
             var order = PatchLayers(patchX, patchY);
             if (order == null || order.Count == 0) return false;
-            int patches = detailPatchCount, perPatch = m_DetailResolutionPerPatch;
-            if (patches <= 0 || perPatch <= 0) return false;
 
             var random = new Rand(0);
             int usedVertices = 0;
             int r2LayerOffset = 0;
-            var terrainSize = this.size;
             float sampleUv = 1f / perPatch / patches;
             float cellX = sampleUv * terrainSize.x, cellZ = sampleUv * terrainSize.z;
-            bool legacy = QualitySettings.useLegacyDetailDistribution;
-            bool hasAnyHoles = HasHoles;
-            bool coverage = m_DetailScatterMode == DetailScatterMode.CoverageMode;
             int patchTerm = 1013 * (patchX * patches + patchY);
             float patchU0 = (float)patchX / patches, patchV0 = (float)patchY / patches;
             float patchU1 = (float)(patchX + 1) / patches, patchV1 = (float)(patchY + 1) / patches;
@@ -400,41 +482,25 @@ namespace UnityEngine
             for (int slot = 0; slot < order.Count; slot++)
             {
                 int layerIndex = order[slot];
-                if (layerIndex < 0 || layerIndex >= m_DetailPrototypes.Length) continue;
-                var prototype = m_DetailPrototypes[layerIndex];
-                if (prototype == null || prototype.renderMode != mode || prototype.useInstancing) continue;
-                if (!prototype.Validate()) continue;
-                int verticesPerInstance = PrototypeVertexCount(prototype);
-                if (verticesPerInstance <= 0) continue;
+                if (layerIndex < 0 || layerIndex >= cache.Length) continue;
+                ref readonly var entry = ref cache[layerIndex];
+                if (!entry.Valid || entry.RenderMode != mode) continue;
 
-                var values = DetailLayer(layerIndex, false);
-                if (values == null || values.Length != m_DetailResolution * m_DetailResolution)
+                var values = entry.Values;
+                if (values == null)
                 {
                     if (!legacy) r2LayerOffset++;
                     continue;
                 }
 
-                var shape = PrototypeShape(prototype);
-                float perUnit = 0f;
-                if (coverage)
-                {
-                    float footprint = Footprint(prototype, shape);
-                    perUnit = footprint > 0f ? prototype.m_Density / footprint : 0f;
-                }
-
-                bool testHoles = false;
-                float holeRadiusU = 0f, holeRadiusV = 0f;
-                if (hasAnyHoles)
-                {
-                    float padded = Math.Max(prototype.m_HoleEdgePadding, 0f) * PrototypeHoleRadius(prototype, shape);
-                    holeRadiusU = terrainSize.x != 0f ? padded / terrainSize.x : 0f;
-                    holeRadiusV = terrainSize.z != 0f ? padded / terrainSize.z : 0f;
-                    float expandU = holeRadiusU * prototype.m_MaxWidth;
-                    float expandV = holeRadiusV * prototype.m_MaxWidth;
-                    testHoles = HasHoleInUvRect(patchU0 - expandU, patchV0 - expandV, patchU1 + expandU, patchV1 + expandV);
-                }
-
-                float scale = prototype.m_UseDensityScaling != 0 ? density : 1f;
+                var prototype = entry.Prototype;
+                int verticesPerInstance = entry.VerticesPerInstance;
+                float perUnit = entry.PerUnit;
+                float scale = entry.Scale;
+                float holeRadiusU = entry.HoleRadiusU;
+                float holeRadiusV = entry.HoleRadiusV;
+                bool testHoles = hasAnyHoles
+                    && HasHoleInUvRect(patchU0 - entry.ExpandU, patchV0 - entry.ExpandV, patchU1 + entry.ExpandU, patchV1 + entry.ExpandV);
                 int seedBase = prototype.m_NoiseSeed != 0 ? prototype.m_NoiseSeed : perPatch * perPatch * slot;
 
                 for (int ly = 0; ly < perPatch; ly++)
@@ -460,9 +526,9 @@ namespace UnityEngine
 
                         if (!testHoles)
                         {
-                            long next = (long)usedVertices + (long)count * verticesPerInstance;
-                            if (next > MaxPatchMeshVertices) return true;
-                            usedVertices = (int)next;
+                            // Matches Unity 6000.0.71f1 32-bit accumulation (tests/projects/terraindetailclamped ic.neg.*).
+                            usedVertices = unchecked(usedVertices + count * verticesPerInstance);
+                            if (usedVertices > MaxPatchMeshVertices) return true;
                         }
                         else
                         {

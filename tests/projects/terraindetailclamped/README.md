@@ -7,13 +7,17 @@ Records and compares `UnityEngine.TerrainData.GetClampedDetailPatches`,
 
 Covered cases:
 1. `TerrainData` dirty-count increments on `SetDetailResolution`, `SetDetailScatterMode`,
-   `detailPrototypes`, `SetDetailLayer`, and `SetHoles`.
+   `detailPrototypes`, `SetDetailLayer`, `SetHoles`, `RemoveDetailPrototype`, `size`, and
+   `heightmapResolution`.
 2. `TerrainData.GetClampedDetailPatches(float density)` across empty terrains, `InstanceCountMode`
    exact 65,536-vertex threshold (`16384` vs `16385` grass quads), density scaling (`0`, `-1`,
-   `0.5`, `2`, `useDensityScaling = false`), multi-layer accumulation within the same
-   `DetailRenderMode` vs isolation across render modes, non-instanced vs instanced meshes,
-   invalid prototypes, 2x2 patch ordering, `CoverageMode` (`value = 255` and `value = 1` across
-   the density threshold), and terrain holes + `holeEdgePadding`.
+   `0.5`, `2`, `useDensityScaling = false`, multi-layer negative density ordering and 32-bit
+   accumulation), multi-layer accumulation within the same `DetailRenderMode` vs isolation across
+   render modes, non-instanced vs instanced meshes, invalid prototypes, 2x2 patch ordering,
+   `CoverageMode` (`value = 255` and `value = 1` across the density threshold, plus adjacent-patch
+   and half-patch holes), and terrain holes + `holeEdgePadding` (tight grass boundary, non-instanced
+   cylinder mesh vertex XZ radius vs AABB diagonal, `positionJitter`, and
+   `QualitySettings.useLegacyDetailDistribution`).
 3. `AnnotationWindow.ShowTerrainDebugWarnings` default value (`true`), setter toggle, and
    `EditorPrefs` key `"Terrain.ShowDebugWarnings"`.
 4. `PaintDetailsToolUtility.ClampedDetailPatchesGUI`, `DrawClampedDetailPatchGUI`, and
