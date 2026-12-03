@@ -134,6 +134,7 @@ namespace UnityEditor
                         if ((entry.inspectorType == typeof(SpriteInspector)
                             || entry.inspectorType == typeof(TileBaseEditor)
                             || entry.inspectorType == typeof(TileEditor)) && !Compat.EditorSpriteUtilsMeasured) continue;
+                        if (entry.inspectorType == typeof(TerrainLayerInspector) && !Compat.TerrainWizardsAndLayersMeasured) continue;
                         if ((inspected == type || entry.editorForChildClasses) && entry.isFallback == (pass == 1)) candidates.Add(entry);
                     }
                     if (candidates.Count == 0) continue;

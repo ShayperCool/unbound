@@ -7,6 +7,7 @@ using UnityEditor;
 using UnityEditor.ShortcutManagement;
 using UnityEditor.TerrainTools;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Xunit;
 using Object = UnityEngine.Object;
 
@@ -37,6 +38,40 @@ namespace UnityEngine.Tests
             public readonly List<string> Events = new();
             void OnEnable() => Events.Add("OnEnable");
             void OnWizardUpdate() => Events.Add("OnWizardUpdate");
+        }
+
+        sealed class ClickableWizard : ScriptableWizard
+        {
+            public readonly List<string> Events = new();
+            void OnWizardCreate() => Events.Add("OnWizardCreate");
+            void OnWizardOtherButton() => Events.Add("OnWizardOtherButton");
+            protected override bool DrawWizardGUI() => false;
+        }
+
+        sealed class MissingHandlersWizard : ScriptableWizard
+        {
+            protected override bool DrawWizardGUI() => false;
+        }
+
+        sealed class NullBillboardShaderPipelineAsset : RenderPipelineAsset
+        {
+            protected override RenderPipeline CreatePipeline() => null;
+        }
+
+        static void GuiPass(Event ev, Action body, int instanceId = 741)
+        {
+            var prev = Event.current;
+            Event.current = ev;
+            GUIUtility.BeginGUI(0, instanceId, 1);
+            try
+            {
+                body();
+            }
+            finally
+            {
+                GUIUtility.EndGUI(1);
+                Event.current = prev;
+            }
         }
 
         sealed class TestTerrainWizard : TerrainWizard
@@ -320,6 +355,227 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void TerrainLayer_SerializedProperty_RoundTripsAll14Fields()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+
+            var diffuseA = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var normalA = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var maskA = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var diffuseB = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var normalB = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var maskB = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+
+            var layer = Track(new TerrainLayer());
+            var so = new SerializedObject(layer);
+
+            so.FindProperty("m_DiffuseTexture").objectReferenceValue = diffuseA;
+            so.FindProperty("m_NormalMapTexture").objectReferenceValue = normalA;
+            so.FindProperty("m_MaskMapTexture").objectReferenceValue = maskA;
+            so.FindProperty("m_TileSize").vector2Value = new Vector2(3.25f, 4.5f);
+            so.FindProperty("m_TileOffset").vector2Value = new Vector2(-1.5f, 2.75f);
+            so.FindProperty("m_Specular").colorValue = new Color(0.1f, 0.2f, 0.3f, 0.4f);
+            so.FindProperty("m_Metallic").floatValue = 0.625f;
+            so.FindProperty("m_Smoothness").floatValue = 0.875f;
+            so.FindProperty("m_NormalScale").floatValue = 1.75f;
+            so.FindProperty("m_DiffuseRemapMin").vector4Value = new Vector4(0.05f, 0.15f, 0.25f, 0.35f);
+            so.FindProperty("m_DiffuseRemapMax").vector4Value = new Vector4(0.45f, 0.55f, 0.65f, 0.75f);
+            so.FindProperty("m_MaskMapRemapMin.x").floatValue = 0.11f;
+            so.FindProperty("m_MaskMapRemapMin.y").floatValue = 0.22f;
+            so.FindProperty("m_MaskMapRemapMin.z").floatValue = 0.33f;
+            so.FindProperty("m_MaskMapRemapMin.w").floatValue = 0.44f;
+            so.FindProperty("m_MaskMapRemapMax.x").floatValue = 0.55f;
+            so.FindProperty("m_MaskMapRemapMax.y").floatValue = 0.66f;
+            so.FindProperty("m_MaskMapRemapMax.z").floatValue = 0.77f;
+            so.FindProperty("m_MaskMapRemapMax.w").floatValue = 0.88f;
+            so.FindProperty("m_SmoothnessSource").intValue = (int)TerrainLayerSmoothnessSource.DiffuseAlphaChannel;
+            Assert.True(so.ApplyModifiedProperties());
+
+            Assert.Same(diffuseA, layer.diffuseTexture);
+            Assert.Same(normalA, layer.normalMapTexture);
+            Assert.Same(maskA, layer.maskMapTexture);
+            Assert.Equal(new Vector2(3.25f, 4.5f), layer.tileSize);
+            Assert.Equal(new Vector2(-1.5f, 2.75f), layer.tileOffset);
+            Assert.Equal(new Color(0.1f, 0.2f, 0.3f, 0.4f), layer.specular);
+            Assert.Equal(0.625f, layer.metallic, 4);
+            Assert.Equal(0.875f, layer.smoothness, 4);
+            Assert.Equal(1.75f, layer.normalScale, 4);
+            Assert.Equal(new Vector4(0.05f, 0.15f, 0.25f, 0.35f), layer.diffuseRemapMin);
+            Assert.Equal(new Vector4(0.45f, 0.55f, 0.65f, 0.75f), layer.diffuseRemapMax);
+            Assert.Equal(new Vector4(0.11f, 0.22f, 0.33f, 0.44f), layer.maskMapRemapMin);
+            Assert.Equal(new Vector4(0.55f, 0.66f, 0.77f, 0.88f), layer.maskMapRemapMax);
+            Assert.Equal(TerrainLayerSmoothnessSource.DiffuseAlphaChannel, layer.smoothnessSource);
+
+            layer.diffuseTexture = diffuseB;
+            layer.normalMapTexture = normalB;
+            layer.maskMapTexture = maskB;
+            layer.tileSize = new Vector2(9f, 11f);
+            layer.tileOffset = new Vector2(0.5f, -0.25f);
+            layer.specular = new Color(0.9f, 0.8f, 0.7f, 0.6f);
+            layer.metallic = 0.125f;
+            layer.smoothness = 0.375f;
+            layer.normalScale = 2.5f;
+            layer.diffuseRemapMin = new Vector4(0.01f, 0.02f, 0.03f, 0.04f);
+            layer.diffuseRemapMax = new Vector4(0.91f, 0.92f, 0.93f, 0.94f);
+            layer.maskMapRemapMin = new Vector4(0.12f, 0.23f, 0.34f, 0.45f);
+            layer.maskMapRemapMax = new Vector4(0.56f, 0.67f, 0.78f, 0.89f);
+            layer.smoothnessSource = TerrainLayerSmoothnessSource.Constant;
+            so.Update();
+
+            Assert.Same(diffuseB, so.FindProperty("m_DiffuseTexture").objectReferenceValue);
+            Assert.Same(normalB, so.FindProperty("m_NormalMapTexture").objectReferenceValue);
+            Assert.Same(maskB, so.FindProperty("m_MaskMapTexture").objectReferenceValue);
+            Assert.Equal(new Vector2(9f, 11f), so.FindProperty("m_TileSize").vector2Value);
+            Assert.Equal(new Vector2(0.5f, -0.25f), so.FindProperty("m_TileOffset").vector2Value);
+            Assert.Equal(new Color(0.9f, 0.8f, 0.7f, 0.6f), so.FindProperty("m_Specular").colorValue);
+            Assert.Equal(0.125f, so.FindProperty("m_Metallic").floatValue, 4);
+            Assert.Equal(0.375f, so.FindProperty("m_Smoothness").floatValue, 4);
+            Assert.Equal(2.5f, so.FindProperty("m_NormalScale").floatValue, 4);
+            Assert.Equal(new Vector4(0.01f, 0.02f, 0.03f, 0.04f), so.FindProperty("m_DiffuseRemapMin").vector4Value);
+            Assert.Equal(new Vector4(0.91f, 0.92f, 0.93f, 0.94f), so.FindProperty("m_DiffuseRemapMax").vector4Value);
+            Assert.Equal(new Vector4(0.12f, 0.23f, 0.34f, 0.45f), so.FindProperty("m_MaskMapRemapMin").vector4Value);
+            Assert.Equal(new Vector4(0.56f, 0.67f, 0.78f, 0.89f), so.FindProperty("m_MaskMapRemapMax").vector4Value);
+            Assert.Equal((int)TerrainLayerSmoothnessSource.Constant, so.FindProperty("m_SmoothnessSource").intValue);
+        }
+
+        [Fact]
+        public void TerrainDetailTextureWizard_SrpNullBillboardShader_DefaultsToGrass()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+
+            var go = Track(new GameObject("SrpTexTerrain"));
+            var terrain = go.AddComponent<Terrain>();
+            var td = Track(new TerrainData());
+            terrain.terrainData = td;
+            var tex = Track(new Texture2D(8, 8, TextureFormat.RGBA32, false));
+
+            var prevDefault = GraphicsSettings.defaultRenderPipeline;
+            var prevOverride = QualitySettings.renderPipeline;
+            var rp = Track(ScriptableObject.CreateInstance<NullBillboardShaderPipelineAsset>());
+            var tw = TerrainWizard.DisplayTerrainWizard<TerrainDetailTextureWizard>("SrpTex", "Add");
+            try
+            {
+                GraphicsSettings.defaultRenderPipeline = null;
+                QualitySettings.renderPipeline = null;
+                tw.ResetDefaults(terrain, -1);
+                Assert.True((bool)GetPrivateField(tw, "m_Billboard"));
+
+                GraphicsSettings.defaultRenderPipeline = rp;
+                tw.ResetDefaults(terrain, -1);
+                Assert.False((bool)GetPrivateField(tw, "m_Billboard"));
+
+                SetPrivateField(tw, "m_DetailTexture", tex);
+                tw.OnWizardUpdate();
+                InvokePrivate(tw, "OnWizardCreate");
+                Assert.Single(td.detailPrototypes);
+                Assert.Equal(DetailRenderMode.Grass, td.detailPrototypes[0].renderMode);
+            }
+            finally
+            {
+                GraphicsSettings.defaultRenderPipeline = prevDefault;
+                QualitySettings.renderPipeline = prevOverride;
+                tw.Close();
+            }
+        }
+
+        [Fact]
+        public void ScriptableWizard_OnGUI_ButtonDispatch_And_MissingHandlerErrors()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.False(Menu.MenuItemExists("Assets/Create/Terrain/Terrain Layer"));
+
+            var area = new Rect(0, 0, 400, 260);
+            void RunOnGui(ScriptableWizard w, Event ev, int id)
+            {
+                GuiPass(ev, () =>
+                {
+                    float prevBtnH = GUI.skin.button.fixedHeight;
+                    float prevLblH = GUI.skin.label.fixedHeight;
+                    GUI.skin.button.fixedHeight = 20f;
+                    GUI.skin.label.fixedHeight = 18f;
+                    try
+                    {
+                        GUILayout.BeginArea(area);
+                        try { InvokePrivate(w, "OnGUI"); }
+                        catch (TargetInvocationException tie) when (tie.InnerException != null)
+                        {
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
+                        }
+                        GUILayout.EndArea();
+                    }
+                    finally
+                    {
+                        GUI.skin.button.fixedHeight = prevBtnH;
+                        GUI.skin.label.fixedHeight = prevLblH;
+                    }
+                }, instanceId: id);
+            }
+
+            // Layout + click coordinates: right-aligned 100px Create button and 100px Other button
+            // sit just above GUILayout.Space(8) at the bottom of the 400x260 area.
+            var otherPt = new Vector2(245f, 238f);
+            var createPt = new Vector2(350f, 238f);
+
+            var wiz = ScriptableWizard.DisplayWizard<ClickableWizard>("Click", "Go", "Alt");
+            try
+            {
+                // Disabled when isValid == false: clicking neither button fires handlers or closes.
+                wiz.isValid = false;
+                RunOnGui(wiz, new Event { type = EventType.Layout }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseDown, mousePosition = otherPt, button = 0, clickCount = 1 }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseUp, mousePosition = otherPt, button = 0, clickCount = 1 }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseDown, mousePosition = createPt, button = 0, clickCount = 1 }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseUp, mousePosition = createPt, button = 0, clickCount = 1 }, 741);
+                Assert.Empty(wiz.Events);
+                Assert.True(wiz != null);
+
+                // Enabled Other button invokes OnWizardOtherButton + ExitGUIException and leaves wizard open.
+                wiz.isValid = true;
+                RunOnGui(wiz, new Event { type = EventType.Layout }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseDown, mousePosition = otherPt, button = 0, clickCount = 1 }, 741);
+                Assert.Throws<ExitGUIException>(() =>
+                    RunOnGui(wiz, new Event { type = EventType.MouseUp, mousePosition = otherPt, button = 0, clickCount = 1 }, 741));
+                Assert.Equal(new[] { "OnWizardOtherButton" }, wiz.Events);
+                Assert.True(wiz != null);
+
+                // Enabled Create button invokes OnWizardCreate, closes wizard, and throws ExitGUIException.
+                RunOnGui(wiz, new Event { type = EventType.Layout }, 741);
+                RunOnGui(wiz, new Event { type = EventType.MouseDown, mousePosition = createPt, button = 0, clickCount = 1 }, 741);
+                Assert.Throws<ExitGUIException>(() =>
+                    RunOnGui(wiz, new Event { type = EventType.MouseUp, mousePosition = createPt, button = 0, clickCount = 1 }, 741));
+                Assert.Equal(new[] { "OnWizardOtherButton", "OnWizardCreate" }, wiz.Events);
+                Assert.True(wiz == null);
+            }
+            finally
+            {
+                if (wiz != null) wiz.Close();
+            }
+
+            // Missing handlers log errors; Other does NOT ExitGUI or close, Create DOES close + ExitGUI.
+            var missing = ScriptableWizard.DisplayWizard<MissingHandlersWizard>("Missing", "Go", "Alt");
+            try
+            {
+                using var logs = new RecordedLogs();
+                RunOnGui(missing, new Event { type = EventType.Layout }, 742);
+                RunOnGui(missing, new Event { type = EventType.MouseDown, mousePosition = otherPt, button = 0, clickCount = 1 }, 742);
+                RunOnGui(missing, new Event { type = EventType.MouseUp, mousePosition = otherPt, button = 0, clickCount = 1 }, 742);
+                Assert.Contains("Error: OnWizardOtherButton has not been implemented in script", logs.Logged);
+                Assert.True(missing != null);
+
+                RunOnGui(missing, new Event { type = EventType.Layout }, 742);
+                RunOnGui(missing, new Event { type = EventType.MouseDown, mousePosition = createPt, button = 0, clickCount = 1 }, 742);
+                Assert.Throws<ExitGUIException>(() =>
+                    RunOnGui(missing, new Event { type = EventType.MouseUp, mousePosition = createPt, button = 0, clickCount = 1 }, 742));
+                Assert.Contains("Error: OnWizardCreate has not been implemented in script", logs.Logged);
+                Assert.True(missing == null);
+            }
+            finally
+            {
+                if (missing != null) missing.Close();
+            }
+        }
+
+        [Fact]
         public void UnmeasuredRelease_ReportsNotImplemented_And_DomainReloadClearIsQuiet()
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
@@ -327,6 +583,7 @@ namespace UnityEngine.Tests
             var keys = new[]
             {
                 "UnityEditor.ScriptableWizard.ctor",
+                "UnityEditor.ScriptableWizard.DrawWizardGUI",
                 "UnityEditor.ScriptableWizard.DisplayWizard",
                 "UnityEditor.ScriptableWizard.helpString",
                 "UnityEditor.ScriptableWizard.errorString",
@@ -340,14 +597,18 @@ namespace UnityEngine.Tests
                 "UnityEditor.TerrainWizard.TerrainDataIsPersistent",
                 "UnityEditor.TerrainWizard.OnWizardUpdate",
                 "UnityEditor.TerrainWizard.FlushHeightmapModification",
+                "UnityEditor.DetailWizardSharedStyles.ctor",
+                "UnityEditor.DetailWizardSharedStyles.Instance",
                 "UnityEditor.TerrainDetailMeshWizard.ctor",
                 "UnityEditor.TerrainDetailMeshWizard.OnEnable",
                 "UnityEditor.TerrainDetailMeshWizard.ResetDefaults",
                 "UnityEditor.TerrainDetailMeshWizard.OnWizardUpdate",
+                "UnityEditor.TerrainDetailMeshWizard.DrawWizardGUI",
                 "UnityEditor.TerrainDetailTextureWizard.ctor",
                 "UnityEditor.TerrainDetailTextureWizard.OnEnable",
                 "UnityEditor.TerrainDetailTextureWizard.ResetDefaults",
                 "UnityEditor.TerrainDetailTextureWizard.OnWizardUpdate",
+                "UnityEditor.TerrainDetailTextureWizard.DrawWizardGUI",
                 "UnityEditor.TerrainLayerInspector.ctor",
                 "UnityEditor.TerrainLayerInspector.ApplyCustomUI",
                 "UnityEditor.TerrainLayerInspector.OnInspectorGUI",
@@ -373,8 +634,10 @@ namespace UnityEngine.Tests
             GameDomain.Load(Array.Empty<GameAssembly>(), facadeDir: null, collectible: true);
             Assert.True(EditStartupDomainReload.Reload());
             foreach (var k in keys) Assert.Equal(0, HitsOf(k));
+            Assert.False(Menu.MenuItemExists("Assets/Create/Terrain/Terrain Layer"));
 
             var sw = Track(ScriptableObject.CreateInstance<ScriptableWizard>());
+            _ = InvokePrivate(sw, "DrawWizardGUI");
             _ = ScriptableWizard.DisplayWizard<TestWizard>("T");
             _ = sw.helpString;
             _ = sw.errorString;
@@ -394,6 +657,9 @@ namespace UnityEngine.Tests
             var unmeasuredLayer = Track(new TerrainLayer());
             var unmeasuredSo = new SerializedObject(unmeasuredLayer);
             Assert.Null(unmeasuredSo.FindProperty("m_DiffuseTexture"));
+            var unmeasuredEd = Track(Editor.CreateEditor(unmeasuredLayer));
+            Assert.IsNotType<TerrainLayerInspector>(unmeasuredEd);
+            Assert.Equal(0, HitsOf("UnityEditor.TerrainLayerInspector.ctor"));
 
             var tw = Track(ScriptableObject.CreateInstance<TerrainWizard>());
             _ = TerrainWizard.DisplayTerrainWizard<TestTerrainWizard>("T", "B");
@@ -403,15 +669,20 @@ namespace UnityEngine.Tests
             tw.OnWizardUpdate();
             tw.FlushHeightmapModification();
 
+            _ = new DetailWizardSharedStyles();
+            Assert.Null(DetailWizardSharedStyles.Instance);
+
             var mw = Track(ScriptableObject.CreateInstance<TerrainDetailMeshWizard>());
             mw.OnEnable();
             mw.ResetDefaults(null, -1);
             mw.OnWizardUpdate();
+            _ = InvokePrivate(mw, "DrawWizardGUI");
 
             var dtw = Track(ScriptableObject.CreateInstance<TerrainDetailTextureWizard>());
             dtw.OnEnable();
             dtw.ResetDefaults(null, -1);
             dtw.OnWizardUpdate();
+            _ = InvokePrivate(dtw, "DrawWizardGUI");
 
             var tli = Track(ScriptableObject.CreateInstance<TerrainLayerInspector>());
             tli.ApplyCustomUI(null, null);

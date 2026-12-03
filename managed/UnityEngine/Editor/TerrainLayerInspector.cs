@@ -11,13 +11,6 @@ namespace UnityEditor
     [CanEditMultipleObjects]
     public sealed partial class TerrainLayerInspector : Editor
     {
-        [MenuItem("Assets/Create/Terrain/Terrain Layer")]
-        static void CreateDefaultTerrainLayer()
-        {
-            TerrainLayer terrainLayer = new TerrainLayer();
-            ProjectWindowUtil.CreateAsset(terrainLayer, "New Terrain Layer.terrainlayer");
-        }
-
         sealed class Styles
         {
             public readonly GUIContent diffuseTexture = EditorGUIUtility.TrTextContent("Diffuse", "Depending on your terrain material type, the Alpha channel can be:\n\n  Built-in diffuse: Unused\n  Built-in specular: Gloss\n  Built-in standard or HDRP TerrainLit: Smoothness");
@@ -78,7 +71,18 @@ namespace UnityEditor
         public TerrainLayerInspector()
         {
             if (!Compat.TerrainWizardsAndLayersMeasured)
+            {
                 Stubs.NotImplemented("UnityEditor.TerrainLayerInspector.ctor");
+                return;
+            }
+            var st = styles;
+            m_MaskMapText = st.maskMapTexture;
+            m_DiffuseMapText = st.diffuseTexture;
+            m_DiffuseMapMaskMapEnabledText = st.diffuseTextureMaskMapEnabled;
+            m_MaskRemapRText = st.red;
+            m_MaskRemapGText = st.green;
+            m_MaskRemapBText = st.blue;
+            m_MaskRemapAText = st.alpha;
         }
 
         void OnEnable()
@@ -184,13 +188,6 @@ namespace UnityEditor
                 return;
 
             var st = styles;
-            var maskMapText = m_MaskMapText ?? st.maskMapTexture;
-            var diffuseMapText = m_DiffuseMapText ?? st.diffuseTexture;
-            var diffuseMapMaskMapEnabledText = m_DiffuseMapMaskMapEnabledText ?? st.diffuseTextureMaskMapEnabled;
-            var maskRemapRText = m_MaskRemapRText ?? st.red;
-            var maskRemapGText = m_MaskRemapGText ?? st.green;
-            var maskRemapBText = m_MaskRemapBText ?? st.blue;
-            var maskRemapAText = m_MaskRemapAText ?? st.alpha;
 
             serializedObject.Update();
 
@@ -198,7 +195,7 @@ namespace UnityEditor
             bool maskMapUsed = m_MaskMapUsed || curMaskMap != null;
 
             var r = EditorGUILayout.GetControlRect(true, EditorGUI.kObjectFieldThumbnailHeight);
-            var diffuseLabel = m_ShowMaskMap ? (maskMapUsed ? diffuseMapMaskMapEnabledText : diffuseMapText) : st.diffuseTexture;
+            var diffuseLabel = m_ShowMaskMap ? (maskMapUsed ? m_DiffuseMapMaskMapEnabledText : m_DiffuseMapText) : st.diffuseTexture;
             EditorGUI.BeginProperty(r, diffuseLabel, m_DiffuseTexture);
             EditorGUI.BeginChangeCheck();
             var diffuseTexture = EditorGUI.ObjectField(r, diffuseLabel, m_DiffuseTexture.objectReferenceValue as Texture2D, typeof(Texture2D), false) as Texture2D;
@@ -232,9 +229,9 @@ namespace UnityEditor
             if (m_ShowMaskMap)
             {
                 r = EditorGUILayout.GetControlRect(true, EditorGUI.kObjectFieldThumbnailHeight);
-                EditorGUI.BeginProperty(r, maskMapText, m_MaskMapTexture);
+                EditorGUI.BeginProperty(r, m_MaskMapText, m_MaskMapTexture);
                 EditorGUI.BeginChangeCheck();
-                var maskMapTexture = EditorGUI.ObjectField(r, maskMapText, curMaskMap, typeof(Texture2D), false) as Texture2D;
+                var maskMapTexture = EditorGUI.ObjectField(r, m_MaskMapText, curMaskMap, typeof(Texture2D), false) as Texture2D;
                 if (EditorGUI.EndChangeCheck())
                     m_MaskMapTexture.objectReferenceValue = maskMapTexture;
                 EditorGUI.EndProperty();
@@ -248,10 +245,10 @@ namespace UnityEditor
                     if (m_ShowMaskRemap)
                     {
                         DoMinMaxLabels(st.min, st.max, EditorStyles.miniLabel);
-                        DoMinMaxFloatFields(maskRemapRText, EditorStyles.miniLabel, m_MaskRemapMinR, m_MaskRemapMaxR, EditorStyles.miniTextField);
-                        DoMinMaxFloatFields(maskRemapGText, EditorStyles.miniLabel, m_MaskRemapMinG, m_MaskRemapMaxG, EditorStyles.miniTextField);
-                        DoMinMaxFloatFields(maskRemapBText, EditorStyles.miniLabel, m_MaskRemapMinB, m_MaskRemapMaxB, EditorStyles.miniTextField);
-                        DoMinMaxFloatFields(maskRemapAText, EditorStyles.miniLabel, m_MaskRemapMinA, m_MaskRemapMaxA, EditorStyles.miniTextField);
+                        DoMinMaxFloatFields(m_MaskRemapRText, EditorStyles.miniLabel, m_MaskRemapMinR, m_MaskRemapMaxR, EditorStyles.miniTextField);
+                        DoMinMaxFloatFields(m_MaskRemapGText, EditorStyles.miniLabel, m_MaskRemapMinG, m_MaskRemapMaxG, EditorStyles.miniTextField);
+                        DoMinMaxFloatFields(m_MaskRemapBText, EditorStyles.miniLabel, m_MaskRemapMinB, m_MaskRemapMaxB, EditorStyles.miniTextField);
+                        DoMinMaxFloatFields(m_MaskRemapAText, EditorStyles.miniLabel, m_MaskRemapMinA, m_MaskRemapMaxA, EditorStyles.miniTextField);
                     }
                     --EditorGUI.indentLevel;
                 }

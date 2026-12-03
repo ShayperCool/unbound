@@ -120,16 +120,28 @@ namespace UnityEditor
     internal partial class DetailWizardSharedStyles
     {
         public readonly GUIStyle helpBoxBig;
-        public readonly GUIContent noiseSeed = EditorGUIUtility.TrTextContent("Noise Seed", "Specifies the random seed value for detail object placement.");
-        public readonly GUIContent noiseSpread = EditorGUIUtility.TrTextContent("Noise Spread", "Controls the spatial frequency of the noise pattern used to vary the scale and color of the detail objects.");
-        public readonly GUIContent detailDensity = EditorGUIUtility.TrTextContent("Detail density", "Controls detail density for this detail prototype, relative to it's size. Only enabled in \"Coverage\" detail scatter mode.");
-        public readonly GUIContent holeEdgePadding = EditorGUIUtility.TrTextContent("Hole Edge Padding (%)", "Controls how far away detail objects are from the edge of the hole area.\n\nSpecify this value as a percentage of the detail width, which determines the radius of the circular area around the detail object used for hole testing.");
-        public readonly GUIContent useDensityScaling = EditorGUIUtility.TrTextContent("Affected by Density Scale", "Toggles whether or not this detail prototype should be affected by the global density scaling setting in the Terrain settings.");
-        public readonly GUIContent alignToGround = EditorGUIUtility.TrTextContent("Align To Ground (%)", "Rotate detail axis to ground normal direction.");
-        public readonly GUIContent positionJitter = EditorGUIUtility.TrTextContent("Position Jitter (%)", "Controls the randomness of the detail distribution, from ordered to random. Only available when legacy distribution in Quality Settings is turned off.");
+        public readonly GUIContent noiseSeed;
+        public readonly GUIContent noiseSpread;
+        public readonly GUIContent detailDensity;
+        public readonly GUIContent holeEdgePadding;
+        public readonly GUIContent useDensityScaling;
+        public readonly GUIContent alignToGround;
+        public readonly GUIContent positionJitter;
 
         public DetailWizardSharedStyles()
         {
+            if (!Compat.TerrainWizardsAndLayersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DetailWizardSharedStyles.ctor");
+                return;
+            }
+            noiseSeed = EditorGUIUtility.TrTextContent("Noise Seed", "Specifies the random seed value for detail object placement.");
+            noiseSpread = EditorGUIUtility.TrTextContent("Noise Spread", "Controls the spatial frequency of the noise pattern used to vary the scale and color of the detail objects.");
+            detailDensity = EditorGUIUtility.TrTextContent("Detail density", "Controls detail density for this detail prototype, relative to it's size. Only enabled in \"Coverage\" detail scatter mode.");
+            holeEdgePadding = EditorGUIUtility.TrTextContent("Hole Edge Padding (%)", "Controls how far away detail objects are from the edge of the hole area.\n\nSpecify this value as a percentage of the detail width, which determines the radius of the circular area around the detail object used for hole testing.");
+            useDensityScaling = EditorGUIUtility.TrTextContent("Affected by Density Scale", "Toggles whether or not this detail prototype should be affected by the global density scaling setting in the Terrain settings.");
+            alignToGround = EditorGUIUtility.TrTextContent("Align To Ground (%)", "Rotate detail axis to ground normal direction.");
+            positionJitter = EditorGUIUtility.TrTextContent("Position Jitter (%)", "Controls the randomness of the detail distribution, from ordered to random. Only available when legacy distribution in Quality Settings is turned off.");
             helpBoxBig = new GUIStyle("HelpBox")
             {
                 fontSize = EditorStyles.label.fontSize
@@ -138,7 +150,19 @@ namespace UnityEditor
 
         static DetailWizardSharedStyles s_Styles;
 
-        public static DetailWizardSharedStyles Instance => s_Styles ??= new DetailWizardSharedStyles();
+        public static DetailWizardSharedStyles Instance
+        {
+            [Unbound.ImplementedIn(Compat.TerrainWizardsAndLayersFamily)]
+            get
+            {
+                if (!Compat.TerrainWizardsAndLayersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.DetailWizardSharedStyles.Instance");
+                    return default;
+                }
+                return s_Styles ??= new DetailWizardSharedStyles();
+            }
+        }
 
         internal static void ClearDomainState() => s_Styles = null;
     }
