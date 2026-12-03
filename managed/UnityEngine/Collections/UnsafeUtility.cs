@@ -270,7 +270,9 @@ namespace Unity.Collections.LowLevel.Unsafe
         {
             if (target == null) throw new ArgumentNullException(nameof(target));
             var handle = new PinnedGCHandle<object>(target);
-            gcHandle = (ulong)(long)PinnedGCHandle<object>.ToIntPtr(handle);
+            var ptr = PinnedGCHandle<object>.ToIntPtr(handle);
+            Unbound.MonoGCHandle.Track(ptr);
+            gcHandle = (ulong)(long)ptr;
             // The object reference itself (its header included), which GetFieldOffset counts from.
             return (byte*)handle.GetAddressOfObjectData() - IntPtr.Size;
         }
@@ -279,15 +281,16 @@ namespace Unity.Collections.LowLevel.Unsafe
         {
             if (target == null) throw new ArgumentNullException(nameof(target));
             var handle = new PinnedGCHandle<object>(target);
-            gcHandle = (ulong)(long)PinnedGCHandle<object>.ToIntPtr(handle);
+            var ptr = PinnedGCHandle<object>.ToIntPtr(handle);
+            Unbound.MonoGCHandle.Track(ptr);
+            gcHandle = (ulong)(long)ptr;
             return SysUnsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(target));
         }
 
         public static void ReleaseGCObject(ulong gcHandle)
         {
             var ptr = (IntPtr)(long)gcHandle;
-            Unbound.MonoGCHandle.Untrack(ptr);
-            GCHandle.FromIntPtr(ptr).Free();
+            Unbound.MonoGCHandle.FreePtr(ptr);
         }
 
         public static void CopyObjectAddressToPtr(object target, void* dstPtr) => *(IntPtr*)dstPtr = SysUnsafe.As<object, IntPtr>(ref target);

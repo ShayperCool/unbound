@@ -643,8 +643,12 @@ namespace Unity.Properties.Internal
                 }
             }
             if (removed != null)
+            {
                 lock (s_Types)
                     s_Types.RemoveAll(t => removed.Contains(t));
+                if (removed.Contains(typeof(Version)))
+                    PropertyBag.Register(new SystemVersionPropertyBag());
+            }
         }
         static ReflectedPropertyBagProvider s_Provider;
         static int s_Initialized;

@@ -302,6 +302,7 @@ namespace UnityEditor
             EditorGUIUtility.CleanupDomainReloadResources();
             GUIUtility.ResetEditorScreenPointOffset();
             SceneRegistry.EvictDomainComponents(oldContext);
+            Destruction.EvictDomainObjects(oldContext);
             Lifecycle.RemoveDomainBehaviours(oldContext);
             ObjectRegistry.UnregisterDomainObjects(oldContext);
             FrameBuilder.ClearDomainState();

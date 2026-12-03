@@ -166,6 +166,7 @@ namespace Unbound.Runtime.Jobs
         {
             if (oldContext == null) return;
             HashSet<IntPtr> freed = null;
+            List<GCHandle> toFree = null;
             lock (s_ReflectionLock)
             {
                 for (int i = s_ReflectionHandles.Count - 1; i >= 0; i--)
@@ -178,13 +179,16 @@ namespace Unbound.Runtime.Jobs
                             || GameDomain.BelongsTo(r.Execute, oldContext)))
                     {
                         (freed ??= new HashSet<IntPtr>()).Add(GCHandle.ToIntPtr(handle));
-                        handle.Free();
+                        (toFree ??= new List<GCHandle>()).Add(handle);
                         s_ReflectionHandles.RemoveAt(i);
                     }
                 }
             }
             if (freed != null)
                 Unity.Burst.LowLevel.BurstCompilerService.ZeroSharedPointers(freed);
+            if (toFree != null)
+                for (int i = 0; i < toFree.Count; i++)
+                    if (toFree[i].IsAllocated) toFree[i].Free();
             foreach (var key in s_Invokers.Keys)
                 if (GameDomain.BelongsTo(key, oldContext))
                     s_Invokers.TryRemove(key, out _);

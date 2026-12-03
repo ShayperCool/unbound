@@ -177,39 +177,40 @@ namespace Unbound
         public static System.Runtime.InteropServices.GCHandle Alloc(object value)
         {
             var handle = System.Runtime.InteropServices.GCHandle.Alloc(value);
-            Track(handle);
+            Track(System.Runtime.InteropServices.GCHandle.ToIntPtr(handle));
             return handle;
         }
 
         public static System.Runtime.InteropServices.GCHandle Alloc(object value, System.Runtime.InteropServices.GCHandleType type)
         {
             var handle = System.Runtime.InteropServices.GCHandle.Alloc(value, type);
-            Track(handle);
+            Track(System.Runtime.InteropServices.GCHandle.ToIntPtr(handle));
             return handle;
         }
 
         public static void Free(ref System.Runtime.InteropServices.GCHandle handle)
         {
             if (handle.IsAllocated && System.Threading.Volatile.Read(ref s_TrackedCount) > 0)
-                Untrack(System.Runtime.InteropServices.GCHandle.ToIntPtr(handle));
+            {
+                var ptr = System.Runtime.InteropServices.GCHandle.ToIntPtr(handle);
+                lock (s_Lock)
+                {
+                    if (s_Collectible.Remove(ptr))
+                    {
+                        System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+                        handle.Free();
+                        return;
+                    }
+                }
+            }
             handle.Free();
         }
 
-        internal static void Untrack(IntPtr ptr)
+        internal static void Track(IntPtr ptr)
         {
-            if (ptr == IntPtr.Zero || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
-            lock (s_Lock)
-            {
-                if (s_Collectible.Remove(ptr))
-                    System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
-            }
-        }
-
-        static void Track(System.Runtime.InteropServices.GCHandle handle)
-        {
+            if (ptr == IntPtr.Zero) return;
             int gen = Unbound.Runtime.GameDomain.CurrentCollectibleGeneration;
             if (gen == 0) return;
-            var ptr = System.Runtime.InteropServices.GCHandle.ToIntPtr(handle);
             lock (s_Lock)
             {
                 s_Collectible[ptr] = gen;
@@ -217,25 +218,40 @@ namespace Unbound
             }
         }
 
+        internal static void FreePtr(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero) return;
+            if (System.Threading.Volatile.Read(ref s_TrackedCount) > 0)
+            {
+                lock (s_Lock)
+                {
+                    if (s_Collectible.Remove(ptr))
+                    {
+                        System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+                        System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr).Free();
+                        return;
+                    }
+                }
+            }
+            System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr).Free();
+        }
+
         /// <summary>Clears targets of handles allocated by <paramref name="generation"/> before
         /// GC and finalizers run, dropping strong references to the unloading context while
         /// keeping handle slots valid so domain finalizers calling <c>GCHandle.Free</c> cannot
-        /// double-free a recycled slot.</summary>
+        /// double-free a recycled slot. Runs under <see cref="s_Lock"/> so concurrent
+        /// finalizer/worker <see cref="Free"/> calls cannot race with clearing targets.</summary>
         internal static void ClearDomainTargets(int generation)
         {
             if (generation == 0 || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
-            System.Collections.Generic.List<IntPtr> matching = null;
             lock (s_Lock)
             {
                 foreach (var kv in s_Collectible)
-                    if (kv.Value == generation)
-                        (matching ??= new System.Collections.Generic.List<IntPtr>()).Add(kv.Key);
-            }
-            if (matching == null) return;
-            foreach (var ptr in matching)
-            {
-                var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr);
-                if (handle.IsAllocated) handle.Target = null;
+                {
+                    if (kv.Value != generation) continue;
+                    var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(kv.Key);
+                    if (handle.IsAllocated) handle.Target = null;
+                }
             }
         }
 
@@ -245,23 +261,23 @@ namespace Unbound
         internal static void FinishDomainUnload(int generation, bool freeHandles)
         {
             if (generation == 0 || System.Threading.Volatile.Read(ref s_TrackedCount) == 0) return;
-            System.Collections.Generic.List<IntPtr> remaining = null;
             lock (s_Lock)
             {
+                System.Collections.Generic.List<IntPtr> remaining = null;
                 foreach (var kv in s_Collectible)
                     if (kv.Value == generation)
                         (remaining ??= new System.Collections.Generic.List<IntPtr>()).Add(kv.Key);
-                if (remaining != null)
+                if (remaining == null) return;
+                foreach (var ptr in remaining)
                 {
-                    foreach (var ptr in remaining) s_Collectible.Remove(ptr);
-                    System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
+                    s_Collectible.Remove(ptr);
+                    if (freeHandles)
+                    {
+                        var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr);
+                        if (handle.IsAllocated) handle.Free();
+                    }
                 }
-            }
-            if (!freeHandles || remaining == null) return;
-            foreach (var ptr in remaining)
-            {
-                var handle = System.Runtime.InteropServices.GCHandle.FromIntPtr(ptr);
-                if (handle.IsAllocated) handle.Free();
+                System.Threading.Volatile.Write(ref s_TrackedCount, s_Collectible.Count);
             }
         }
     }
