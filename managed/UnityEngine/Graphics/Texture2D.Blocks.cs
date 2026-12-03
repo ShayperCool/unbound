@@ -376,6 +376,11 @@ namespace UnityEngine
             or TextureFormat.RGB565 or TextureFormat.RGBA4444
             or TextureFormat.R8 or TextureFormat.RG16;
 
+        Color32 EditorSourcePixel(int mip, int index) =>
+            m_Hdr != null
+                ? Texture2DTexels.Pixel32(m_Format, FloatCell(mip, index))
+                : Texture2DTexels.Pixel32(m_Format, Cell(mip, index));
+
         /// <summary>EditorUtility.CompressTexture: converts or compresses a non-compressed texture
         /// in-place to <paramref name="targetFormat"/> across all mip levels (preserving
         /// <c>isReadable</c>), matching Unity 6000.0.71f1
@@ -410,7 +415,7 @@ namespace UnityEngine
                     for (int i = 0; i < count; i++)
                     {
                         var dst = encoded.AsSpan(at, texelBytes);
-                        Color32 c = m_Hdr != null ? (Color32)Read(mip, i) : Texture2DTexels.Pixel32(m_Format, Cell(mip, i));
+                        Color32 c = EditorSourcePixel(mip, i);
                         if (targetFormat == TextureFormat.RGBA4444)
                         {
                             int v = ((c.r >> 4) << 12) | ((c.g >> 4) << 8) | ((c.b >> 4) << 4) | (c.a >> 4);
@@ -471,7 +476,7 @@ namespace UnityEngine
                     var rgba = new byte[w * h * 4];
                     for (int i = 0; i < w * h; i++)
                     {
-                        Color32 cell = m_Hdr != null ? (Color32)Read(mip, i) : Texture2DTexels.Pixel32(m_Format, Cell(mip, i));
+                        Color32 cell = EditorSourcePixel(mip, i);
                         rgba[i * 4] = cell.r;
                         rgba[i * 4 + 1] = cell.g;
                         rgba[i * 4 + 2] = cell.b;

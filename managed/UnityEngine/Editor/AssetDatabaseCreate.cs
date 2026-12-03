@@ -122,8 +122,9 @@ namespace UnityEditor
             Material extracted;
             if (!string.IsNullOrEmpty(existingGuid) && Exists(normalized) && !IsValidFolder(normalized))
             {
-                // Extracting over an existing asset overwrites its file while preserving its .meta
-                // GUID (measured on Unity 6000.0.71f1).
+                // Extracting over an existing asset overwrites its file, preserves its .meta GUID,
+                // replaces the loaded asset object, and leaves it clean (measured on Unity 6000.0.71f1,
+                // tests/projects/packageextractcompress extract/existingDestDetails).
                 string canonicalDst = GUIDToAssetPath(existingGuid);
                 if (string.IsNullOrEmpty(canonicalDst)) canonicalDst = normalized;
                 using var write = SessionImports.Write();
@@ -138,24 +139,11 @@ namespace UnityEditor
                 {
                     ImportOne(canonicalDst, mainId);
                     InvalidateDependencyHash(existingGuid, canonicalDst);
-                    if (AssetDatabaseRuntime.IsLoaded(existingGuid))
-                    {
-                        AssetDatabaseRuntime.ReimportInPlace(existingGuid);
-                        Object.DestroyImmediate(copy, true);
-                        extracted = LoadAssetAtPath<Material>(canonicalDst);
-                    }
-                    else
-                    {
-                        Track(existingGuid, created);
-                        extracted = copy;
-                    }
                 }
-                else
-                {
-                    AssetDatabaseRuntime.Invalidate(existingGuid);
-                    Track(existingGuid, created);
-                    extracted = copy;
-                }
+                AssetDatabaseRuntime.Invalidate(existingGuid);
+                Track(existingGuid, created);
+                EditorUtility.ClearDirty(copy);
+                extracted = copy;
             }
             else
             {

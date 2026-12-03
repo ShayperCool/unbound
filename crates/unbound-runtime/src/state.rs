@@ -1680,13 +1680,13 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 r.width,
                 r.height
             );
-            let measured = s
-                .texture_importer
-                .read()
-                .unwrap()
-                .project
-                .encoders
-                .measured_runtime_encoder;
+            let (measured, bc7_compressor) = {
+                let imp = s.texture_importer.read().unwrap();
+                (
+                    imp.project.encoders.measured_runtime_encoder,
+                    imp.project.bc7_compressor,
+                )
+            };
             let blocks = if let Some(quality) = r.quality {
                 unbound_assets::texture::compress_editor_level(
                     format,
@@ -1695,6 +1695,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                     r.height,
                     quality,
                     r.srgb,
+                    bc7_compressor,
                     measured,
                 )
             } else if measured && !r.import {

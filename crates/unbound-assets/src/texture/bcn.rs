@@ -551,7 +551,8 @@ pub(super) fn compress_import_level(
 }
 
 /// Compresses one RGBA8 level for `EditorUtility.CompressTexture`, honoring the clamped
-/// `quality` (0..=100) for ASTC, BC7, and (under the measured runtime encoder) DXT1/DXT5.
+/// `quality` (0..=100) for ASTC, BC7, and (under the measured runtime encoder) DXT1/DXT5
+/// (where `Fast` and `Normal` currently share the non-dithered path and `Best` enables dithering).
 /// ETC/EAC formats use Unbound's single encoder.
 pub fn compress_editor_level(
     format: BlockFormat,
@@ -560,6 +561,7 @@ pub fn compress_editor_level(
     height: u32,
     quality: i32,
     srgb: bool,
+    bc7_compressor: i32,
     measured_runtime: bool,
 ) -> Vec<u8> {
     let quality = quality.clamp(0, 100);
@@ -573,7 +575,7 @@ pub fn compress_editor_level(
             super::astc::Encoder::new(format, quality, 0).compress(rgba, width, height)
         }
         BlockFormat::Bc4 | BlockFormat::Bc5 | BlockFormat::Bc7 => {
-            compress_import_level(format, rgba, width, height, quality, srgb, 0)
+            compress_import_level(format, rgba, width, height, quality, srgb, bc7_compressor)
         }
         BlockFormat::Bc1 | BlockFormat::Bc3 if measured_runtime => {
             compress_runtime_level(format, rgba, width, height, quality >= 100)
@@ -1639,18 +1641,19 @@ fn editor_compress_level_honors_quality_setting() {
             gradient.extend_from_slice(&[x * 31 + 10, y * 29 + 15, (x ^ y) * 33, 200 - y * 15]);
         }
     }
-    let dxt_fast = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 0, true, true);
-    let dxt_best = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 100, true, true);
+    let dxt_fast = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 0, true, 0, true);
+    let dxt_best = compress_editor_level(BlockFormat::Bc3, &gradient, 8, 8, 100, true, 0, true);
     assert_eq!(dxt_fast.len(), BlockFormat::Bc3.level_size(8, 8));
     assert_ne!(dxt_fast, dxt_best);
 
-    let bc7_fast = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 0, true, true);
-    let bc7_best = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 100, true, true);
+    let bc7_fast = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 0, true, 0, true);
+    let bc7_best = compress_editor_level(BlockFormat::Bc7, &gradient, 8, 8, 100, true, 0, true);
     assert_eq!(bc7_fast.len(), BlockFormat::Bc7.level_size(8, 8));
     assert_ne!(bc7_fast, bc7_best);
 
-    let astc_fast = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 0, true, true);
-    let astc_best = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 100, true, true);
+    let astc_fast = compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 0, true, 0, true);
+    let astc_best =
+        compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 100, true, 0, true);
     assert_eq!(astc_fast.len(), BlockFormat::Astc4x4.level_size(8, 8));
     assert_ne!(astc_fast, astc_best);
 }

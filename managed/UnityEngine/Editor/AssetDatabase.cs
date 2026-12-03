@@ -1154,6 +1154,8 @@ namespace UnityEditor
         {
             var guid = AssetPathToGUID(path);
             if (string.IsNullOrEmpty(guid)) return;
+            string canonical = GUIDToAssetPath(guid);
+            if (!string.IsNullOrEmpty(canonical)) path = canonical;
             InvalidateDependencyHash(guid, path);
             // Asked for by the asset's own import (its importer or postprocessors): not measured.
             if (AssetDatabaseRuntime.Importing(guid))
@@ -1168,8 +1170,8 @@ namespace UnityEditor
             else if (AssetDatabaseRuntime.LoadedRefusal(guid) is string why)
                 Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
             else AssetDatabaseRuntime.ReimportInPlace(guid, changed: false);
-            ProjectImports.Wrote(GUIDToAssetPath(guid));
-            SessionImports.Imported(GUIDToAssetPath(guid));
+            ProjectImports.Wrote(path);
+            SessionImports.Imported(path);
         }
 
         /// <summary>Whether <paramref name="path"/> is a model asset imported by <see cref="ModelImporter"/>
@@ -1177,6 +1179,12 @@ namespace UnityEditor
         internal static bool IsModelImporterAsset(string path)
         {
             if (Kind(path) != "model") return false;
+            string guid = AssetPathToGUID(path);
+            if (!string.IsNullOrEmpty(guid))
+            {
+                string canonical = GUIDToAssetPath(guid);
+                if (!string.IsNullOrEmpty(canonical)) path = canonical;
+            }
             if (Native.IsReady) return AssetImporter.GetAtPath(path) is ModelImporter;
             if (AssetImporter.TryGetCached(path) is AssetImporter cached) return cached is ModelImporter;
             return ImporterOf(path) == "ModelImporter";
@@ -1188,6 +1196,8 @@ namespace UnityEditor
         /// remaps) take effect without leaking unsaved in-memory importer mutations.</summary>
         internal static void ReimportModelFromDiskMeta(string guid, string path)
         {
+            string canonical = GUIDToAssetPath(guid);
+            if (!string.IsNullOrEmpty(canonical)) path = canonical;
             string disk = FileOf(path);
             string metaFile = string.IsNullOrEmpty(disk) ? null : disk + ".meta";
             if (!string.IsNullOrEmpty(metaFile) && System.IO.File.Exists(metaFile) && Native.IsReady)

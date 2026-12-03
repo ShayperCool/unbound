@@ -20,6 +20,8 @@
 {"k":"extract/validImmediate","v":"err=<empty>|disk=True|meta=True|loaded=True|name=M_Probe|shader=Standard|extMap=1|impDirty=True|metaWritten=False"}
 {"k":"extract/afterReimport","v":"metaHasGuid=True|extMap=1|boundPath=Assets/Extracted/M_Probe.mat|sameObj=True"}
 {"k":"extract/existingDest","v":"ret=<empty>|logs=0|extMap2=1"}
+{"k":"extract/existingDestDetails","v":"guidSame=True|hasMarker=False|dirtyAfter=False|sameLoaded=False"}
+{"k":"extract/multiRemapOrder","v":"UnityEngine:Material/A_Mat,UnityEngine:Material/M_Probe,UnityEngine:Material/Z_Mat,UnityEngine:Texture2D/B_Tex"}
 {"k":"compress/nullTex","v":"exc=ArgumentNullException|logs=0"}
 {"k":"compress/uncomp/RGB24/m0","v":"fmt=RGB24|size=8x8|mips=1|read=True|raw=192|(220,40,20,255)|(40,200,60,255)|(30,80,230,255)|(200,160,40,255)|logs=0"}
 {"k":"compress/uncomp/RGB24/m1","v":"fmt=RGB24|size=8x8|mips=4|read=True|raw=255|(220,40,20,255)|(40,200,60,255)|(30,80,230,255)|(200,160,40,255)|logs=0"}
@@ -93,4 +95,14 @@
 {"k":"compress/npot12x12/ASTC_4x4/m1","v":"fmt=ASTC_4x4|mips=4|raw=240|logs=0"}
 {"k":"compress/unsupported/EAC_R_SIGNED","v":"fmt=RGBA32|logs=1"}
 {"k":"compress/unsupported/EAC_RG_SIGNED","v":"fmt=RGBA32|logs=1"}
+{"k":"compress/src/R8/to_RGBA32","v":"fmt=RGBA32|raw=64|px=128,255,255,255|logs=0"}
+{"k":"compress/src/R8/to_DXT5","v":"fmt=DXT5|raw=16|b=mid,max,max,max|logs=0"}
+{"k":"compress/src/RG16/to_RGBA32","v":"fmt=RGBA32|raw=64|px=128,64,255,255|logs=0"}
+{"k":"compress/src/RG16/to_DXT5","v":"fmt=DXT5|raw=16|b=mid,mid,max,max|logs=0"}
+{"k":"compress/src/Alpha8/to_RGBA32","v":"fmt=RGBA32|raw=64|px=0,0,0,160|logs=0"}
+{"k":"compress/src/Alpha8/to_DXT5","v":"fmt=DXT5|raw=16|b=zero,zero,zero,mid|logs=0"}
+{"k":"compress/src/R16/to_RGBA32","v":"fmt=RGBA32|raw=64|px=128,128,128,255|logs=0"}
+{"k":"compress/src/R16/to_DXT5","v":"fmt=DXT5|raw=16|b=mid,mid,mid,max|logs=0"}
+{"k":"compress/src/RGBAFloat/to_RGBA32","v":"fmt=RGBA32|raw=64|px=128,64,192,160|logs=0"}
+{"k":"compress/src/RGBAFloat/to_DXT5","v":"fmt=DXT5|raw=16|b=mid,mid,mid,mid|logs=0"}
 {"k":"complete","v":true}
