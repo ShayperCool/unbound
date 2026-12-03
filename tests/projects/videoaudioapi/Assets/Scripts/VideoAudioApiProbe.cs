@@ -368,19 +368,19 @@ public sealed class VideoAudioApiProbe : MonoBehaviour
         var eventBuf = new NativeArray<float>(2048 * provider.channelCount, Allocator.Persistent);
         vp.Play();
         yield return new WaitForSecondsRealtime(0.1f);
-        // Drain one chunk so freeSampleFrameCount rises above threshold, then let the decoder refill across it.
+        // Drain two chunks so the decoder can push new frames while 0 < freeSampleFrameCount <= threshold.
         provider.ConsumeSampleFrames(eventBuf);
         provider.ConsumeSampleFrames(eventBuf);
-        // Configure threshold and enable events BEFORE subscribing so only decoder pushes can fire onAvail,
-        // and verify no synchronous firing as well as re-arming after draining above the threshold.
+        // Subscribe BEFORE configuring threshold/enable so !syncFired proves neither setter fires synchronously,
+        // then verify decoder-push firing and re-arming after draining above the threshold.
         AudioSampleProvider.SampleFramesHandler onAvail = (p, count) =>
         {
             availEvents++;
             consumedInEvent += p.ConsumeSampleFrames(eventBuf);
         };
+        provider.sampleFramesAvailable += onAvail;
         provider.freeSampleFrameCountLowThreshold = provider.maxSampleFrameCount - 1024;
         provider.enableSampleFramesAvailableEvents = true;
-        provider.sampleFramesAvailable += onAvail;
         bool syncFired = availEvents > 0;
         yield return new WaitForSecondsRealtime(0.45f);
         int eventsAfterFirst = availEvents;
