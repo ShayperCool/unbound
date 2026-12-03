@@ -35,9 +35,9 @@ namespace UnityEditor.Profiling
     public partial struct ProfilerCategoryInfo
     {
         ushort m_Id;
-        ushort m_Flags;
         Color32 m_Color;
-        IntPtr m_Name;
+        string m_Name;
+        ProfilerCategoryFlags m_Flags;
 
         public ushort id
         {
@@ -77,7 +77,7 @@ namespace UnityEditor.Profiling
                     Stubs.NotImplemented("UnityEditor.Profiling.ProfilerCategoryInfo.name");
                     return default;
                 }
-                return m_Name == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(m_Name);
+                return m_Name;
             }
         }
 
@@ -91,7 +91,7 @@ namespace UnityEditor.Profiling
                     Stubs.NotImplemented("UnityEditor.Profiling.ProfilerCategoryInfo.flags");
                     return default;
                 }
-                return (ProfilerCategoryFlags)m_Flags;
+                return m_Flags;
             }
         }
     }
@@ -156,7 +156,7 @@ namespace UnityEditor.Profiling
 
         public int frameIndex
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameIndex"); return default; }
@@ -168,7 +168,7 @@ namespace UnityEditor.Profiling
 
         public int threadIndex
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.threadIndex"); return default; }
@@ -180,7 +180,7 @@ namespace UnityEditor.Profiling
 
         public string threadGroupName
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.threadGroupName"); return default; }
@@ -192,7 +192,7 @@ namespace UnityEditor.Profiling
 
         public string threadName
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.threadName"); return default; }
@@ -204,7 +204,7 @@ namespace UnityEditor.Profiling
 
         public ulong threadId
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.threadId"); return default; }
@@ -216,7 +216,7 @@ namespace UnityEditor.Profiling
 
         public double frameStartTimeMs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameStartTimeMs"); return default; }
@@ -228,7 +228,7 @@ namespace UnityEditor.Profiling
 
         public ulong frameStartTimeNs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameStartTimeNs"); return default; }
@@ -240,7 +240,7 @@ namespace UnityEditor.Profiling
 
         public float frameTimeMs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameTimeMs"); return default; }
@@ -252,7 +252,7 @@ namespace UnityEditor.Profiling
 
         public ulong frameTimeNs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameTimeNs"); return default; }
@@ -264,7 +264,7 @@ namespace UnityEditor.Profiling
 
         public float frameGpuTimeMs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameGpuTimeMs"); return default; }
@@ -276,7 +276,7 @@ namespace UnityEditor.Profiling
 
         public ulong frameGpuTimeNs
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameGpuTimeNs"); return default; }
@@ -288,7 +288,7 @@ namespace UnityEditor.Profiling
 
         public float frameFps
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.frameFps"); return default; }
@@ -300,7 +300,7 @@ namespace UnityEditor.Profiling
 
         public int sampleCount
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.sampleCount"); return default; }
@@ -312,7 +312,7 @@ namespace UnityEditor.Profiling
 
         public int maxDepth
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.maxDepth"); return default; }
@@ -324,7 +324,7 @@ namespace UnityEditor.Profiling
 
         internal uint runtimeSessionId
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.runtimeSessionId"); return default; }
@@ -334,7 +334,7 @@ namespace UnityEditor.Profiling
             }
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ushort GetMarkerCategoryIndex(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerCategoryIndex"); return default; }
@@ -343,7 +343,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public MarkerFlags GetMarkerFlags(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerFlags"); return default; }
@@ -352,7 +352,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetMarkerName(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerName"); return default; }
@@ -361,7 +361,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public MarkerMetadataInfo[] GetMarkerMetadataInfo(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerMetadataInfo"); return Array.Empty<MarkerMetadataInfo>(); }
@@ -370,7 +370,7 @@ namespace UnityEditor.Profiling
             return Array.Empty<MarkerMetadataInfo>();
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetMarkerId(string markerName)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerId"); return default; }
@@ -379,7 +379,7 @@ namespace UnityEditor.Profiling
             return invalidMarkerId;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetMarkers(List<MarkerInfo> markerInfoList)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkers"); return; }
@@ -387,7 +387,7 @@ namespace UnityEditor.Profiling
             Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkers");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ProfilerCategoryInfo GetCategoryInfo(ushort id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCategoryInfo"); return default; }
@@ -396,7 +396,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetAllCategories(List<ProfilerCategoryInfo> categoryInfoList)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetAllCategories"); return; }
@@ -412,16 +412,16 @@ namespace UnityEditor.Profiling
                 Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetMarkerCategoryColor");
                 return default;
             }
-            var cat = ProfilerCore.CategoryOf(category);
+            var cat = ProfilerCore.BuiltinCategoryOf(category);
             if (cat == null)
                 throw new IndexOutOfRangeException($"Category index {category} is out of range.");
             return cat.Color;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public NativeArray<T> GetFrameMetaData<T>(Guid id, int tag) where T : struct => GetFrameMetaData<T>(id, tag, 0);
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public NativeArray<T> GetFrameMetaData<T>(Guid id, int tag, int index) where T : struct
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetFrameMetaData"); return default; }
@@ -430,7 +430,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetFrameMetaDataCount(Guid id, int tag)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetFrameMetaDataCount"); return default; }
@@ -439,10 +439,10 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public NativeArray<T> GetSessionMetaData<T>(Guid id, int tag) where T : struct => GetSessionMetaData<T>(id, tag, 0);
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public NativeArray<T> GetSessionMetaData<T>(Guid id, int tag, int index) where T : struct
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetSessionMetaData"); return default; }
@@ -451,7 +451,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSessionMetaDataCount(Guid id, int tag)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetSessionMetaDataCount"); return default; }
@@ -460,7 +460,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal T GetProfilingSessionMetaData<T>(ProfilingSessionMetaDataEntry entry) where T : unmanaged
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetProfilingSessionMetaData"); return default; }
@@ -469,7 +469,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal string GetProfilingSessionMetaDataString(ProfilingSessionMetaDataEntry entry)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetProfilingSessionMetaDataString"); return default; }
@@ -478,7 +478,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public MethodInfo ResolveMethodInfo(ulong addr)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.ResolveMethodInfo"); return default; }
@@ -487,7 +487,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void* GetCounterValuePtr(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCounterValuePtr"); return default; }
@@ -496,7 +496,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool HasCounterValue(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.HasCounterValue"); return default; }
@@ -505,7 +505,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetCounterValueAsInt(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCounterValueAsInt"); return default; }
@@ -514,7 +514,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public long GetCounterValueAsLong(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCounterValueAsLong"); return default; }
@@ -523,7 +523,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public float GetCounterValueAsFloat(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCounterValueAsFloat"); return default; }
@@ -532,7 +532,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public double GetCounterValueAsDouble(int markerId)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetCounterValueAsDouble"); return default; }
@@ -541,7 +541,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool GetUnityObjectInfo(int instanceId, out UnityObjectInfo info)
         {
             info = default;
@@ -551,7 +551,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool GetUnityObjectNativeTypeInfo(int nativeTypeIndex, out UnityObjectNativeTypeInfo info)
         {
             info = default;
@@ -561,7 +561,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetUnityObjectNativeTypeInfoCount()
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.FrameDataView.GetUnityObjectNativeTypeInfoCount"); return default; }
@@ -570,7 +570,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool GetGfxResourceInfo(ulong gfxResourceId, out GfxResourceInfo info)
         {
             info = default;
@@ -613,8 +613,8 @@ namespace UnityEditor.Profiling
         public partial struct UnityObjectInfo
         {
             string m_Name;
-            int m_NativeTypeIndex;
             int m_RelatedGameObjectInstanceId;
+            int m_NativeTypeIndex;
             ulong m_AllocationRootId;
 
             public string name
@@ -725,7 +725,7 @@ namespace UnityEditor.Profiling
             m_Ptr = IntPtr.Zero;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public double GetSampleStartTimeMs(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleStartTimeMs"); return default; }
@@ -734,7 +734,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ulong GetSampleStartTimeNs(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleStartTimeNs"); return default; }
@@ -743,7 +743,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public float GetSampleTimeMs(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleTimeMs"); return default; }
@@ -752,7 +752,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ulong GetSampleTimeNs(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleTimeNs"); return default; }
@@ -761,7 +761,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSampleMarkerId(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMarkerId"); return default; }
@@ -770,7 +770,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public MarkerFlags GetSampleFlags(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleFlags"); return default; }
@@ -779,7 +779,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ushort GetSampleCategoryIndex(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleCategoryIndex"); return default; }
@@ -788,7 +788,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetSampleName(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleName"); return default; }
@@ -797,7 +797,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSampleChildrenCount(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleChildrenCount"); return default; }
@@ -806,7 +806,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSampleChildrenCountRecursive(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleChildrenCountRecursive"); return default; }
@@ -815,7 +815,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSampleMetadataCount(int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataCount"); return default; }
@@ -824,7 +824,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal ProfilerMarkerDataType GetSampleMetadataType(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataType"); return default; }
@@ -833,7 +833,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetSampleMetadataAsString(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsString"); return default; }
@@ -842,7 +842,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetSampleMetadataAsInt(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsInt"); return default; }
@@ -851,7 +851,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public long GetSampleMetadataAsLong(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsLong"); return default; }
@@ -860,7 +860,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public float GetSampleMetadataAsFloat(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsFloat"); return default; }
@@ -869,7 +869,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public double GetSampleMetadataAsDouble(int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsDouble"); return default; }
@@ -878,7 +878,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public Span<T> GetSampleMetadataAsSpan<T>(int sampleIndex, int metadataIndex) where T : unmanaged
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleMetadataAsSpan"); return default; }
@@ -887,42 +887,47 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetSampleCallstack(int sampleIndex, List<ulong> outCallstack)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleCallstack"); return; }
+            if (outCallstack == null) throw new ArgumentNullException(nameof(outCallstack));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleCallstack");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetSampleFlowEvents(int sampleIndex, List<FlowEvent> outFlowEvents)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleFlowEvents"); return; }
+            if (outFlowEvents == null) throw new ArgumentNullException(nameof(outFlowEvents));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSampleFlowEvents");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetFlowEvents(List<FlowEvent> outFlowEvents)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetFlowEvents"); return; }
+            if (outFlowEvents == null) throw new ArgumentNullException(nameof(outFlowEvents));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetFlowEvents");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal void GetSamplesStartedInPreviousFrame(List<int> outSampleIndexList)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSamplesStartedInPreviousFrame"); return; }
+            if (outSampleIndexList == null) throw new ArgumentNullException(nameof(outSampleIndexList));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSamplesStartedInPreviousFrame");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal void GetSamplesContinuedInNextFrame(List<int> outSampleIndexList)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSamplesContinuedInNextFrame"); return; }
+            if (outSampleIndexList == null) throw new ArgumentNullException(nameof(outSampleIndexList));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetSamplesContinuedInNextFrame");
         }
@@ -948,7 +953,7 @@ namespace UnityEditor.Profiling
                 Stubs.NotImplemented("UnityEditor.Profiling.RawFrameDataView.GetHashCode");
                 return default;
             }
-            return m_Ptr.GetHashCode();
+            return frameIndex.GetHashCode() ^ (threadIndex.GetHashCode() << 8);
         }
 
         public partial struct FlowEvent
@@ -998,7 +1003,7 @@ namespace UnityEditor.Profiling
 
         public ViewModes viewMode
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.viewMode"); return default; }
@@ -1010,7 +1015,7 @@ namespace UnityEditor.Profiling
 
         public int sortColumn
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.sortColumn"); return default; }
@@ -1022,7 +1027,7 @@ namespace UnityEditor.Profiling
 
         public bool sortColumnAscending
         {
-            [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+            [Unbound.Stub]
             get
             {
                 if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.sortColumnAscending"); return default; }
@@ -1032,7 +1037,7 @@ namespace UnityEditor.Profiling
             }
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetRootItemID()
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetRootItemID"); return default; }
@@ -1041,7 +1046,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemMarkerID(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMarkerID"); return default; }
@@ -1050,7 +1055,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public MarkerFlags GetItemMarkerFlags(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMarkerFlags"); return default; }
@@ -1059,7 +1064,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public ushort GetItemCategoryIndex(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemCategoryIndex"); return default; }
@@ -1068,7 +1073,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemDepth(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemDepth"); return default; }
@@ -1077,7 +1082,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool HasItemChildren(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.HasItemChildren"); return default; }
@@ -1086,7 +1091,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal int GetItemChildrenCount(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemChildrenCount"); return default; }
@@ -1095,31 +1100,34 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemChildren(int id, List<int> outChildren)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemChildren"); return; }
+            if (outChildren == null) throw new ArgumentNullException(nameof(outChildren));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemChildren");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemAncestors(int id, List<int> outAncestors)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemAncestors"); return; }
+            if (outAncestors == null) throw new ArgumentNullException(nameof(outAncestors));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemAncestors");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemDescendantsThatHaveChildren(int id, List<int> outChildren)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemDescendantsThatHaveChildren"); return; }
+            if (outChildren == null) throw new ArgumentNullException(nameof(outChildren));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemDescendantsThatHaveChildren");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetItemName(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemName"); return default; }
@@ -1128,7 +1136,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemInstanceID(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemInstanceID"); return default; }
@@ -1137,7 +1145,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetItemColumnData(int id, int column)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnData"); return default; }
@@ -1146,19 +1154,19 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
-        public float GetItemColumnDataAsSingle(int id, int column)
+        [Unbound.Stub]
+        public float GetItemColumnDataAsSingle(int id, int column) => GetItemColumnDataAsFloat(id, column);
+
+        [Unbound.Stub]
+        public float GetItemColumnDataAsFloat(int id, int column)
         {
-            if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnDataAsSingle"); return default; }
+            if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnDataAsFloat"); return default; }
             ThrowIfInvalid();
-            Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnDataAsSingle");
+            Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnDataAsFloat");
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
-        public float GetItemColumnDataAsFloat(int id, int column) => GetItemColumnDataAsSingle(id, column);
-
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public double GetItemColumnDataAsDouble(int id, int column)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemColumnDataAsDouble"); return default; }
@@ -1167,7 +1175,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemMetadataCount(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMetadataCount"); return default; }
@@ -1176,7 +1184,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetItemMetadata(int id, int index)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMetadata"); return default; }
@@ -1185,7 +1193,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public float GetItemMetadataAsFloat(int id, int index)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMetadataAsFloat"); return default; }
@@ -1194,7 +1202,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public long GetItemMetadataAsLong(int id, int index)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMetadataAsLong"); return default; }
@@ -1203,7 +1211,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemMergedSamplesMetadataCount(int id, int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesMetadataCount"); return default; }
@@ -1212,7 +1220,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetItemMergedSamplesMetadata(int id, int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesMetadata"); return default; }
@@ -1221,7 +1229,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public float GetItemMergedSamplesMetadataAsFloat(int id, int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesMetadataAsFloat"); return default; }
@@ -1230,7 +1238,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public long GetItemMergedSamplesMetadataAsLong(int id, int sampleIndex, int metadataIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesMetadataAsLong"); return default; }
@@ -1239,7 +1247,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         internal string GetItemTooltip(int id, int column)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemTooltip"); return default; }
@@ -1248,7 +1256,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string ResolveItemCallstack(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.ResolveItemCallstack"); return default; }
@@ -1257,15 +1265,16 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemCallstack(int id, List<ulong> outCallstack)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemCallstack"); return; }
+            if (outCallstack == null) throw new ArgumentNullException(nameof(outCallstack));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemCallstack");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public int GetItemMergedSamplesCount(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesCount"); return default; }
@@ -1274,15 +1283,16 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemRawFrameDataViewIndices(int id, List<int> outSampleIndices)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemRawFrameDataViewIndices"); return; }
+            if (outSampleIndices == null) throw new ArgumentNullException(nameof(outSampleIndices));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemRawFrameDataViewIndices");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public bool ItemContainsRawFrameDataViewIndex(int id, int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.ItemContainsRawFrameDataViewIndex"); return default; }
@@ -1291,47 +1301,52 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMergedSamplesColumnData(int id, int column, List<string> outStrings)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnData"); return; }
+            if (outStrings == null) throw new ArgumentNullException(nameof(outStrings));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnData");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMergedSamplesColumnDataAsFloats(int id, int column, List<float> outValues)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnDataAsFloats"); return; }
+            if (outValues == null) throw new ArgumentNullException(nameof(outValues));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnDataAsFloats");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMergedSamplesColumnDataAsDoubles(int id, int column, List<double> outValues)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnDataAsDoubles"); return; }
+            if (outValues == null) throw new ArgumentNullException(nameof(outValues));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesColumnDataAsDoubles");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMergedSamplesInstanceID(int id, List<int> outInstanceIds)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesInstanceID"); return; }
+            if (outInstanceIds == null) throw new ArgumentNullException(nameof(outInstanceIds));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSamplesInstanceID");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMergedSampleCallstack(int id, int sampleIndex, List<ulong> outCallstack)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSampleCallstack"); return; }
+            if (outCallstack == null) throw new ArgumentNullException(nameof(outCallstack));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMergedSampleCallstack");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string ResolveItemMergedSampleCallstack(int id, int sampleIndex)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.ResolveItemMergedSampleCallstack"); return default; }
@@ -1340,15 +1355,16 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void GetItemMarkerIDPath(int id, List<int> outFullIdPath)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMarkerIDPath"); return; }
+            if (outFullIdPath == null) throw new ArgumentNullException(nameof(outFullIdPath));
             ThrowIfInvalid();
             Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemMarkerIDPath");
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public string GetItemPath(int id)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetItemPath"); return default; }
@@ -1357,7 +1373,7 @@ namespace UnityEditor.Profiling
             return default;
         }
 
-        [Unbound.ImplementedIn(Compat.ProfilerViewFamily)]
+        [Unbound.Stub]
         public void Sort(int sortColumn, bool sortAscending)
         {
             if (!Compat.ProfilerViewMeasured) { Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.Sort"); return; }
@@ -1386,7 +1402,7 @@ namespace UnityEditor.Profiling
                 Stubs.NotImplemented("UnityEditor.Profiling.HierarchyFrameDataView.GetHashCode");
                 return default;
             }
-            return m_Ptr.GetHashCode();
+            return frameIndex.GetHashCode() ^ (threadIndex.GetHashCode() << 8) ^ (viewMode.GetHashCode() << 24);
         }
     }
 

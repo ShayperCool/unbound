@@ -6,6 +6,7 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/FrameDataViews.cs",
     "managed/UnityEngine/Editor/ProfilerModuleTypes.cs",
+    "managed/UnityEngine/Profiling/ProfilerCore.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/profilerframedata/"
   ]

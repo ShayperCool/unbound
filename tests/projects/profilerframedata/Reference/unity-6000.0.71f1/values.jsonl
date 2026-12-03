@@ -16,7 +16,8 @@
 {"k":"raw.invalid.objects","v":"uoi=ERR:NullReferenceException|nti=ERR:NullReferenceException|ntiCnt=ERR:NullReferenceException|gfx=ERR:NullReferenceException|meth=ERR:NullReferenceException"}
 {"k":"raw.invalid.samples","v":"name=ERR:NullReferenceException|mid=ERR:NullReferenceException|flags=ERR:NullReferenceException|cat=ERR:NullReferenceException|stMs=ERR:NullReferenceException|stNs=ERR:NullReferenceException|tMs=ERR:NullReferenceException|tNs=ERR:NullReferenceException|ch=ERR:NullReferenceException|chr=ERR:NullReferenceException|mc=ERR:NullReferenceException|ms=ERR:NullReferenceException|mi=ERR:NullReferenceException|ml=ERR:NullReferenceException|mf=ERR:NullReferenceException|md=ERR:NullReferenceException"}
 {"k":"raw.invalid.lists","v":"cs=ERR:NullReferenceException|sfe=ERR:NullReferenceException|fe=ERR:NullReferenceException"}
-{"k":"raw.invalid.eq","v":"sameEq=True|otherEq=True|nullEq=False"}
+{"k":"raw.invalid.nullLists","v":"markers=ERR:NullReferenceException|cats=ERR:NullReferenceException|cs=ERR:ArgumentNullException|sfe=ERR:ArgumentNullException|fe=ERR:ArgumentNullException"}
+{"k":"raw.invalid.eq","v":"sameEq=True|otherEq=True|nullEq=False|hash=ERR:NullReferenceException"}
 {"k":"raw.afterDoubleDispose","v":"valid=False"}
 {"k":"hier.negFrame.null","v":"false"}
 {"k":"hier.invalid.props","v":"valid=False|vm=ERR:NullReferenceException|sc=ERR:NullReferenceException|asc=ERR:NullReferenceException"}
@@ -24,9 +25,11 @@
 {"k":"hier.invalid.cols","v":"str=ERR:NullReferenceException|sng=ERR:NullReferenceException|flt=ERR:NullReferenceException|dbl=ERR:NullReferenceException"}
 {"k":"hier.invalid.meta","v":"cnt=ERR:NullReferenceException|str=ERR:NullReferenceException|flt=ERR:NullReferenceException|lng=ERR:NullReferenceException|mcnt=ERR:NullReferenceException|mlng=ERR:NullReferenceException"}
 {"k":"hier.invalid.lists","v":"ch=ERR:NullReferenceException|anc=ERR:NullReferenceException|desc=ERR:NullReferenceException|rawIdx=ERR:NullReferenceException|contains=ERR:NullReferenceException|cs=ERR:NullReferenceException|mcs=ERR:NullReferenceException|rcs=ERR:NullReferenceException|idPath=ERR:NullReferenceException|sort=ERR:NullReferenceException"}
-{"k":"hier.invalid.eq","v":"sameEq=True|otherEq=True|rawEq=False|nullEq=False"}
+{"k":"hier.invalid.nullLists","v":"ch=ERR:ArgumentNullException|anc=ERR:ArgumentNullException|desc=ERR:ArgumentNullException|rawIdx=ERR:ArgumentNullException|cs=ERR:ArgumentNullException|mcs=ERR:ArgumentNullException|idPath=ERR:ArgumentNullException|mcStr=ERR:ArgumentNullException|mcFlt=ERR:ArgumentNullException|mcDbl=ERR:ArgumentNullException|mcInst=ERR:ArgumentNullException"}
+{"k":"hier.invalid.eq","v":"sameEq=True|otherEq=True|rawEq=False|nullEq=False|hash=ERR:NullReferenceException"}
 {"k":"hier.afterDoubleDispose","v":"valid=False"}
 {"k":"driver.frameRange","v":"first=-1|last=-1"}
-{"k":"static.catColors","v":"c0=123,158,5,255|c1=52,136,167,255|c5=204,112,0,255|cMax=ERR:IndexOutOfRangeException"}
+{"k":"static.catColors","v":"c0=123,158,5,255|c1=52,136,167,255|c5=204,112,0,255|c38=97,73,133,255|c39=ERR:IndexOutOfRangeException|custom=ERR:IndexOutOfRangeException|cMax=ERR:IndexOutOfRangeException"}
+{"k":"struct.catRef","v":"true"}
 {"k":"static.threadIdx","v":"neg=-1|zero=-1|nulls=-1"}
 {"k":"complete","v":true}

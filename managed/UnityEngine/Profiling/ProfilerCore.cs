@@ -104,6 +104,16 @@ namespace Unbound.Runtime.Profiling
                 return s_CategoriesByName.TryGetValue(name, out var category) ? category.Id : ushort.MaxValue;
         }
 
+        internal static int BuiltinCategoryCount => s_Builtin.Length;
+
+        internal static Category BuiltinCategoryOf(ushort id)
+        {
+            if (id >= s_Builtin.Length)
+                return null;
+            lock (s_Lock)
+                return id < s_Categories.Count ? s_Categories[id] : null;
+        }
+
         internal static Category CategoryOf(ushort id)
         {
             lock (s_Lock)
