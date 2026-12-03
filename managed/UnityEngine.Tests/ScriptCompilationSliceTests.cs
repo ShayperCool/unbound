@@ -339,10 +339,116 @@ namespace UnityEngine.Tests
                 if (Directory.Exists(rspProj)) Directory.Delete(rspProj, true);
             }
 
-            // Public GetAssemblies agrees with internal GetAssemblies on output dir & development build
-            Assert.Equal(
-                CompilationPipeline.GetAssemblies(AssembliesType.Editor).Select(a => a.outputPath).ToArray(),
-                CompilationPipeline.GetAssemblies(ec, AssembliesType.Editor).Select(a => a.outputPath).ToArray());
+            // Disk discovery: custom Assets/Editor/*.asmdef overrides predefined Assembly-CSharp-Editor,
+            // while hidden folders (Samples~/, .hidden/, CVS/) are skipped.
+            string scanProj = Path.Combine(Path.GetTempPath(), "unbound-sa-scan-" + Guid.NewGuid().ToString("N"));
+            string prevScanProj = UnityEngine.ProjectInfo.ProjectPath;
+            string prevScanOut = EditorCompilationInterface.GetCompileScriptsOutputDirectory();
+            bool prevScanDet = PlayerSettings.UseDeterministicCompilation;
+            bool prevScanUnsafe = PlayerSettings.allowUnsafeCode;
+            bool prevScanDev = EditorUserBuildSettings.development;
+            var prevDescs = GameDomain.Descriptions.ToArray();
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(scanProj, "Assets", "Editor"));
+                Directory.CreateDirectory(Path.Combine(scanProj, "Assets", "Samples~", "Demo"));
+                Directory.CreateDirectory(Path.Combine(scanProj, "Assets", ".hidden"));
+                Directory.CreateDirectory(Path.Combine(scanProj, "Assets", "CVS"));
+                File.WriteAllText(Path.Combine(scanProj, "Assets", "Editor", "MyEditor.asmdef"),
+                    "{\"name\":\"MyEditor\",\"includePlatforms\":[\"Editor\"]}");
+                File.WriteAllText(Path.Combine(scanProj, "Assets", "Samples~", "Demo", "HiddenSample.asmdef"),
+                    "{\"name\":\"HiddenSample\"}");
+                File.WriteAllText(Path.Combine(scanProj, "Assets", ".hidden", "HiddenDot.asmdef"),
+                    "{\"name\":\"HiddenDot\"}");
+                File.WriteAllText(Path.Combine(scanProj, "Assets", "CVS", "HiddenCvs.asmdef"),
+                    "{\"name\":\"HiddenCvs\"}");
+
+                UnityEngine.ProjectInfo.ProjectPath = scanProj;
+                var unitDescs = new[]
+                {
+                    new GameAssembly
+                    {
+                        Name = "Assembly-CSharp",
+                        Sources = new[] { "Assets/Main.cs" },
+                        Defines = new[] { "UNITY_EDITOR" },
+                        Asmdef = "",
+                        AllowUnsafe = false,
+                    },
+                    new GameAssembly
+                    {
+                        Name = "MyEditor",
+                        Editor = true,
+                        Sources = new[] { "Assets/Editor/Tool.cs" },
+                        Defines = new[] { "UNITY_EDITOR" },
+                        Asmdef = "Assets/Editor/MyEditor.asmdef",
+                        AllowUnsafe = false,
+                    },
+                };
+                GameDomain.Load(unitDescs, facadeDir: null, collectible: true);
+                EditorCompilationInterface.ClearDomainState();
+
+                // Custom Assets/Editor/MyEditor.asmdef beats predefined Assembly-CSharp-Editor
+                var edFound = ec.FindCustomScriptAssemblyFromScriptPath("Assets/Editor/Tool.cs");
+                Assert.NotNull(edFound);
+                Assert.Equal("MyEditor", edFound.Name);
+                Assert.False(edFound.IsPredefined);
+                Assert.True(ec.TryFindCustomScriptAssemblyFromScriptPath("Assets/Editor/Tool.cs", out var edTry));
+                Assert.Equal("MyEditor", edTry.Name);
+
+                // Hidden directories are excluded
+                Assert.False(ec.TryFindCustomScriptAssemblyFromAssemblyName("HiddenSample", out _));
+                Assert.False(ec.TryFindCustomScriptAssemblyFromAssemblyName("HiddenDot", out _));
+                Assert.False(ec.TryFindCustomScriptAssemblyFromAssemblyName("HiddenCvs", out _));
+
+                // Deterministic compilation & predefined allowUnsafeCode flow into ScriptAssembly.CompilerOptions
+                PlayerSettings.UseDeterministicCompilation = false;
+                PlayerSettings.allowUnsafeCode = true;
+                var sasDetOff = CompilationPipeline.GetScriptAssemblies(ec, AssembliesType.Editor);
+                var predefSa = Assert.Single(sasDetOff, a => a.Filename == "Assembly-CSharp.dll");
+                var customEdSa = Assert.Single(sasDetOff, a => a.Filename == "MyEditor.dll");
+                Assert.False(predefSa.CompilerOptions.UseDeterministicCompilation);
+                Assert.False(customEdSa.CompilerOptions.UseDeterministicCompilation);
+                Assert.True(predefSa.CompilerOptions.AllowUnsafeCode);
+                Assert.False(customEdSa.CompilerOptions.AllowUnsafeCode);
+
+                PlayerSettings.UseDeterministicCompilation = true;
+                PlayerSettings.allowUnsafeCode = false;
+                var sasDetOn = CompilationPipeline.GetScriptAssemblies(ec, AssembliesType.Editor);
+                var predefSaOn = Assert.Single(sasDetOn, a => a.Filename == "Assembly-CSharp.dll");
+                Assert.True(predefSaOn.CompilerOptions.UseDeterministicCompilation);
+                Assert.False(predefSaOn.CompilerOptions.AllowUnsafeCode);
+
+                // Public GetAssemblies agrees with internal GetAssemblies on custom output dir & development build
+                EditorCompilationInterface.SetCompileScriptsOutputDirectory("Temp/UnitOut");
+                EditorUserBuildSettings.development = true;
+                var pubEd = CompilationPipeline.GetAssemblies(AssembliesType.Editor);
+                var intEd = CompilationPipeline.GetAssemblies(ec, AssembliesType.Editor);
+                Assert.Equal(2, pubEd.Length);
+                Assert.Equal(pubEd.Select(a => a.outputPath), intEd.Select(a => a.outputPath));
+                Assert.Contains("Temp/UnitOut/Assembly-CSharp.dll", pubEd.Select(a => a.outputPath));
+
+                var pubPl = CompilationPipeline.GetAssemblies(AssembliesType.Player);
+                var intPl = CompilationPipeline.GetAssemblies(ec, AssembliesType.Player);
+                Assert.Single(pubPl);
+                Assert.Equal(CodeOptimization.Debug, pubPl[0].compilerOptions.CodeOptimization);
+                Assert.Equal(pubPl[0].compilerOptions.CodeOptimization, intPl[0].compilerOptions.CodeOptimization);
+                Assert.Equal("Temp/UnitOut/Assembly-CSharp.dll", pubPl[0].outputPath);
+
+                // Empty output directory throws in BuildScriptAssemblies / GetAllEditorScriptAssemblies
+                EditorCompilationInterface.SetCompileScriptsOutputDirectory("");
+                Assert.Throws<Exception>(() => ec.GetAllEditorScriptAssemblies(EditorScriptCompilationOptions.BuildingEmpty));
+            }
+            finally
+            {
+                EditorCompilationInterface.SetCompileScriptsOutputDirectory(prevScanOut);
+                PlayerSettings.UseDeterministicCompilation = prevScanDet;
+                PlayerSettings.allowUnsafeCode = prevScanUnsafe;
+                EditorUserBuildSettings.development = prevScanDev;
+                UnityEngine.ProjectInfo.ProjectPath = prevScanProj;
+                GameDomain.Load(prevDescs, facadeDir: null, collectible: true);
+                EditorCompilationInterface.ClearDomainState();
+                if (Directory.Exists(scanProj)) Directory.Delete(scanProj, true);
+            }
 
             var rtSa = new ScriptAssembly
             {

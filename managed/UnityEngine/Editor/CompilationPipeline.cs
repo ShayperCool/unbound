@@ -334,6 +334,27 @@ namespace UnityEditor.Compilation
             return UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.BuildScriptAssemblies(options, null);
         }
 
+        static string ToViewPhysicalPath(string path)
+        {
+            string physical = FileUtil.GetPhysicalPath(path);
+            string root = UnityEngine.ProjectInfo.ProjectRootPath;
+            string view = UnityEngine.ProjectInfo.ProjectPath;
+            if (!string.IsNullOrEmpty(physical) && !string.IsNullOrEmpty(root) && !string.IsNullOrEmpty(view))
+            {
+                string normPhys = physical.Replace('\\', '/');
+                string normRoot = root.Replace('\\', '/').TrimEnd('/') + "/";
+                string normView = view.Replace('\\', '/').TrimEnd('/') + "/";
+                if (!string.Equals(normRoot, normView, StringComparison.Ordinal)
+                    && normPhys.StartsWith(normRoot, StringComparison.Ordinal))
+                {
+                    string candidate = normView + normPhys.Substring(normRoot.Length);
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+            }
+            return physical;
+        }
+
         [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
         internal static Assembly[] ToAssemblies(UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] scriptAssemblies)
         {
@@ -353,7 +374,7 @@ namespace UnityEditor.Compilation
                 var outputPath = scriptAssembly.FullPath;
                 var sourceFiles = scriptAssembly.Files;
                 var defines = scriptAssembly.Defines;
-                var compiledAssemblyReferences = (scriptAssembly.References ?? Array.Empty<string>()).Select(FileUtil.GetPhysicalPath).ToArray();
+                var compiledAssemblyReferences = (scriptAssembly.References ?? Array.Empty<string>()).Select(ToViewPhysicalPath).ToArray();
 
                 var flags = AssemblyFlags.None;
                 if ((scriptAssembly.Flags & UnityEditor.Scripting.ScriptCompilation.AssemblyFlags.EditorOnly) == UnityEditor.Scripting.ScriptCompilation.AssemblyFlags.EditorOnly)
