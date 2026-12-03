@@ -6,6 +6,8 @@
   "engine_paths": [
     "managed/UnityEngine/Core/GameObject.cs",
     "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
     "managed/UnityEngine/Editor/EditorGUI.InspectorTitlebar.cs",
     "managed/UnityEngine/Editor/EditorGUIState.cs",
     "managed/UnityEngine/Editor/EditorGUIUtility.Icons.cs",

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine.UIElements;
@@ -245,6 +246,33 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(textAsset);
                 Object.DestroyImmediate(clip);
                 Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void ForcedImportOfUnloadedScriptClearsHeldMonoScriptTransientIcon()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string guid = "e1f20000000000000000000000001234";
+            const string path = "Assets/HeldScript.cs";
+            var script = new MonoScript("", "HeldScript", 0, guid) { IsPersistentAsset = true };
+            var icon = new Texture2D(2, 2);
+            try
+            {
+                AssetDatabase.List("[{\"guid\":\"" + guid + "\",\"path\":\"" + path + "\",\"kind\":\"script\"}]");
+                Assert.False(AssetDatabaseRuntime.IsLoaded(guid));
+                EditorGUIUtility.SetIconForObject(script, icon);
+                Assert.Same(icon, EditorGUIUtility.GetIconForObject(script));
+
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+                Assert.Null(EditorGUIUtility.GetIconForObject(script));
+            }
+            finally
+            {
+                MonoScript.ClearAllIconCaches();
+                AssetDatabase.Invalidate();
+                Object.DestroyImmediate(script);
+                Object.DestroyImmediate(icon);
             }
         }
 

@@ -1245,10 +1245,13 @@ namespace UnityEditor
         /// import's messages logged now, and reported imported.</summary>
         static void ImportNow(string guid)
         {
-            InvalidateDependencyHash(guid, GUIDToAssetPath(guid));
+            string path = GUIDToAssetPath(guid);
+            InvalidateDependencyHash(guid, path);
+            if (Compat.EditorWindowGuiMeasured && Kind(path) == "script")
+                ReimportScriptMetadata(path, guid);
             ImportUnloadedNow(guid);
-            ProjectImports.Wrote(GUIDToAssetPath(guid));
-            SessionImports.Imported(GUIDToAssetPath(guid));
+            ProjectImports.Wrote(path);
+            SessionImports.Imported(path);
         }
 
         /// <summary>An asset not loaded imported now: its preprocessors run again and Unbound's import
