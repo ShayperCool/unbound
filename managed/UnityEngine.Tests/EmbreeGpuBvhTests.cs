@@ -27,6 +27,34 @@ namespace UnityEngine.Tests
             Assert.False(defOpts.allowPrimitiveSplits);
             Assert.False(defOpts.isTopLevel);
 
+            var roundTripOpts = new GpuBvhBuildOptions
+            {
+                quality = GpuBvhBuildQuality.High,
+                minLeafSize = 2,
+                maxLeafSize = 4,
+                allowPrimitiveSplits = true,
+                isTopLevel = true,
+            };
+            Assert.Equal(GpuBvhBuildQuality.High, roundTripOpts.quality);
+            Assert.Equal(2u, roundTripOpts.minLeafSize);
+            Assert.Equal(4u, roundTripOpts.maxLeafSize);
+            Assert.True(roundTripOpts.allowPrimitiveSplits);
+            Assert.True(roundTripOpts.isTopLevel);
+
+            var defPrim = default(GpuBvhPrimitiveDescriptor);
+            Assert.Equal(Vector3.zero, defPrim.lowerBound);
+            Assert.Equal(Vector3.zero, defPrim.upperBound);
+            Assert.Equal(0u, defPrim.primID);
+            var roundTripPrim = new GpuBvhPrimitiveDescriptor
+            {
+                lowerBound = new Vector3(-1f, 2f, -3f),
+                upperBound = new Vector3(4f, 5f, 6f),
+                primID = 42u,
+            };
+            Assert.Equal(new Vector3(-1f, 2f, -3f), roundTripPrim.lowerBound);
+            Assert.Equal(new Vector3(4f, 5f, 6f), roundTripPrim.upperBound);
+            Assert.Equal(42u, roundTripPrim.primID);
+
             var opts = new GpuBvhBuildOptions
             {
                 quality = GpuBvhBuildQuality.Medium,
@@ -51,6 +79,18 @@ namespace UnityEngine.Tests
             Assert.Equal(-2f, BitConverter.UInt32BitsToSingle(wOne[4]));
             Assert.Equal(7f, BitConverter.UInt32BitsToSingle(wOne[9]));
 
+            // Single-leaf root header AABB uses the lowest primID's bounds.
+            var twoRev = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
+            };
+            var leaf24 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 2, maxLeafSize = 4 };
+            uint[] wRev = GpuBvh.Build(leaf24, twoRev);
+            Assert.Equal(16, wRev.Length);
+            Assert.Equal(0f, BitConverter.UInt32BitsToSingle(wRev[4]));
+            Assert.Equal(1f, BitConverter.UInt32BitsToSingle(wRev[7]));
+
             var two = new[]
             {
                 new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
@@ -70,8 +110,86 @@ namespace UnityEngine.Tests
             topOpts.isTopLevel = true;
             uint[] wTwoTlas = GpuBvh.Build(topOpts, two);
             Assert.Equal(32, wTwoTlas.Length);
+            Assert.Equal(2u, wTwoTlas[1]);
             Assert.Equal(2147483658u, wTwoTlas[16]);
             Assert.Equal(2147483668u, wTwoTlas[17]);
+
+            // TLAS multi-prim leaves emit leaf count in words[1] and preserve high primID bits without count bits.
+            var four = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = 20u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(4, 0, 0), upperBound = new Vector3(5, 1, 1), primID = 30u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(6, 0, 0), upperBound = new Vector3(7, 1, 1), primID = 40u },
+            };
+            var tlasLeaf2 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 2, maxLeafSize = 2, isTopLevel = true };
+            uint[] wTlas2 = GpuBvh.Build(tlasLeaf2, four);
+            Assert.Equal(32, wTlas2.Length);
+            Assert.Equal(2u, wTlas2[1]);
+            Assert.Equal((1u << 31) | 10u, wTlas2[16]);
+            Assert.Equal((1u << 31) | 30u, wTlas2[17]);
+
+            var bigIds = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(1, 1, 1), primID = (1u << 29) + 5u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(2, 0, 0), upperBound = new Vector3(3, 1, 1), primID = (2u << 29) + 7u },
+            };
+            uint[] wBig = GpuBvh.Build(topOpts, bigIds);
+            Assert.Equal((1u << 31) | ((1u << 29) + 5u), wBig[16]);
+            Assert.Equal((1u << 31) | ((2u << 29) + 7u), wBig[17]);
+
+            // Collinear zero-area scrambled points split spatially along X rather than by array half.
+            var collinear = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0, 0, 0), upperBound = new Vector3(0, 0, 0), primID = 1u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(100, 0, 0), upperBound = new Vector3(100, 0, 0), primID = 2u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1, 0, 0), upperBound = new Vector3(1, 0, 0), primID = 3u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(101, 0, 0), upperBound = new Vector3(101, 0, 0), primID = 4u },
+            };
+            uint[] wCol = GpuBvh.Build(opts, collinear);
+            Assert.Equal(80, wCol.Length);
+            Assert.Equal(1f, BitConverter.UInt32BitsToSingle(wCol[23]));
+            Assert.Equal(100f, BitConverter.UInt32BitsToSingle(wCol[26]));
+
+            // Early-leaf SAH stop threshold: dx=1.4 stays single leaf, dx=1.6 splits.
+            var med14 = new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 1, maxLeafSize = 4 };
+            var ov14 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0, 0), upperBound = new Vector3(1f, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1.4f, 0, 0), upperBound = new Vector3(2.4f, 1, 1), primID = 20u },
+            };
+            var ov16 = new[]
+            {
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(0f, 0, 0), upperBound = new Vector3(1f, 1, 1), primID = 10u },
+                new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(1.6f, 0, 0), upperBound = new Vector3(2.6f, 1, 1), primID = 20u },
+            };
+            Assert.Equal(16, GpuBvh.Build(med14, ov14).Length);
+            Assert.Equal(40, GpuBvh.Build(med14, ov16).Length);
+
+            // Low (Morton) vs Medium (SAH) produce distinct trees on overlapping diagonal boxes.
+            var diag = new GpuBvhPrimitiveDescriptor[24];
+            for (uint i = 0; i < 12; i++)
+                diag[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i, i, i), upperBound = new Vector3(i + 10, i + 10, i + 10), primID = i + 1 };
+            for (uint i = 0; i < 12; i++)
+                diag[12 + i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i * 1.5f, i * 1.5f, i * 1.5f), upperBound = new Vector3(i * 1.5f + 0.5f, i * 1.5f + 0.5f, i * 1.5f + 0.5f), primID = 100u + i };
+            var low14 = med14; low14.quality = GpuBvhBuildQuality.Low;
+            Assert.Equal(23u, GpuBvh.Build(low14, diag)[0]);
+            Assert.Equal(10u, GpuBvh.Build(med14, diag)[0]);
+
+            // Unmeasured allowPrimitiveSplits=true and oversize leaves (>4) report Stubs.Ignored loudly.
+            var splitKey = "UnityEditor.Embree.GpuBvh.Build: allowPrimitiveSplits is not implemented; building without primitive splits";
+            int splitBefore = StubHits(splitKey);
+            var splitOpts = med14; splitOpts.allowPrimitiveSplits = true;
+            _ = GpuBvh.Build(splitOpts, diag);
+            Assert.True(StubHits(splitKey) > splitBefore);
+
+            var oversizeKey = "UnityEditor.Embree.GpuBvh.Build: leaf sizes above 4 are clamped to 4 (2-bit leaf count limit)";
+            int oversizeBefore = StubHits(oversizeKey);
+            var ov6 = new GpuBvhPrimitiveDescriptor[6];
+            for (uint i = 0; i < 6; i++)
+                ov6[i] = new GpuBvhPrimitiveDescriptor { lowerBound = new Vector3(i * 0.1f, 0, 0), upperBound = new Vector3(1f + i * 0.1f, 1, 1), primID = i + 1 };
+            _ = GpuBvh.Build(new GpuBvhBuildOptions { quality = GpuBvhBuildQuality.Medium, minLeafSize = 1, maxLeafSize = 8 }, ov6);
+            Assert.True(StubHits(oversizeKey) > oversizeBefore);
 
             // Degenerate coincident/zero-area primitives do not loop or throw and match Unity's BFS order.
             var coincident = new[]
@@ -100,7 +218,7 @@ namespace UnityEngine.Tests
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);
 
-            string[] members =
+            string[] props =
             {
                 "UnityEditor.Embree.GpuBvhBuildOptions.quality",
                 "UnityEditor.Embree.GpuBvhBuildOptions.minLeafSize",
@@ -110,26 +228,37 @@ namespace UnityEngine.Tests
                 "UnityEditor.Embree.GpuBvhPrimitiveDescriptor.lowerBound",
                 "UnityEditor.Embree.GpuBvhPrimitiveDescriptor.upperBound",
                 "UnityEditor.Embree.GpuBvhPrimitiveDescriptor.primID",
-                "UnityEditor.Embree.GpuBvh.Build",
             };
-            var before = new int[members.Length];
-            for (int i = 0; i < members.Length; i++)
-                before[i] = StubHits(members[i]);
+            var before = new int[props.Length];
+            for (int i = 0; i < props.Length; i++)
+                before[i] = StubHits(props[i]);
+            int buildBefore = StubHits("UnityEditor.Embree.GpuBvh.Build");
 
             var o = default(GpuBvhBuildOptions);
+            o.quality = GpuBvhBuildQuality.High;
+            o.minLeafSize = 2u;
+            o.maxLeafSize = 4u;
+            o.allowPrimitiveSplits = true;
+            o.isTopLevel = true;
             _ = o.quality;
             _ = o.minLeafSize;
             _ = o.maxLeafSize;
             _ = o.allowPrimitiveSplits;
             _ = o.isTopLevel;
+
             var p = default(GpuBvhPrimitiveDescriptor);
+            p.lowerBound = Vector3.zero;
+            p.upperBound = Vector3.one;
+            p.primID = 7u;
             _ = p.lowerBound;
             _ = p.upperBound;
             _ = p.primID;
+
             Assert.Empty(GpuBvh.Build(o, new[] { p }));
 
-            for (int i = 0; i < members.Length; i++)
-                Assert.True(StubHits(members[i]) > before[i], $"Expected stub hit for {members[i]}");
+            for (int i = 0; i < props.Length; i++)
+                Assert.True(StubHits(props[i]) >= before[i] + 2, $"Expected getter and setter stub hits for {props[i]}");
+            Assert.True(StubHits("UnityEditor.Embree.GpuBvh.Build") >= buildBefore + 1);
         }
     }
 }

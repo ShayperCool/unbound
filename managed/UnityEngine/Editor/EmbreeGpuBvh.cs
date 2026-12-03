@@ -160,7 +160,8 @@ namespace UnityEditor.Embree
     }
 
     /// <summary>Builds Unity 6000.0's BVH2 GPU word buffer (16-word header, 16-word internal nodes,
-    /// and 4-word bottom-level leaf primitive entries) using binned SAH splitting.</summary>
+    /// and 4-word bottom-level leaf primitive entries) using Embree's 30-bit Morton builder (<see cref="GpuBvhBuildQuality.Low"/>)
+    /// or binned SAH builder (<see cref="GpuBvhBuildQuality.Medium"/> / <see cref="GpuBvhBuildQuality.High"/>).</summary>
     public static partial class GpuBvh
     {
         const int HeaderWords = 16;
@@ -171,8 +172,11 @@ namespace UnityEditor.Embree
         const int LeafCountShift = 29;
         const uint LeafPayloadMask = (1u << 29) - 1u;
         const uint RootParentSentinel = int.MaxValue;
-        const uint MaxSupportedLeafSize = 4u;
-        const int SahBinCount = 16;
+        const int MaxSupportedLeafSize = 4;
+        const int MaxSahBinCount = 32;
+        const float BinScaleFactor = 0.99f;
+        const float MortonGridScale = 1024.0f * 0.99f;
+        const int MortonGridMax = 1023;
         const float TraversalCost = 1.0f;
 
         struct Aabb
@@ -230,8 +234,13 @@ namespace UnityEditor.Embree
             if (prims.Length == 0)
                 throw new ArgumentException("GpuBvh.Build requires at least one primitive.", nameof(prims));
 
-            int maxLeaf = (int)Math.Clamp(options.maxLeafSize == 0u ? 1u : options.maxLeafSize, 1u, MaxSupportedLeafSize);
-            int minLeaf = (int)Math.Clamp(options.minLeafSize == 0u ? 1u : options.minLeafSize, 1u, (uint)maxLeaf);
+            if (options.allowPrimitiveSplits)
+                Stubs.Ignored("UnityEditor.Embree.GpuBvh.Build: allowPrimitiveSplits is not implemented; building without primitive splits");
+
+            int rawMaxLeaf = options.maxLeafSize == 0u ? 1 : (int)Math.Min(options.maxLeafSize, (uint)int.MaxValue);
+            int rawMinLeaf = options.minLeafSize == 0u ? 1 : (int)Math.Min(options.minLeafSize, (uint)rawMaxLeaf);
+            int maxLeaf = Math.Min(rawMaxLeaf, MaxSupportedLeafSize);
+            int minLeaf = Math.Min(rawMinLeaf, maxLeaf);
 
             int n = prims.Length;
             var order = new int[n];
@@ -240,17 +249,36 @@ namespace UnityEditor.Embree
                 order[i] = i;
 
             var nodes = new List<BuildNode>(Math.Max(1, 2 * n - 1));
-            int rootIdx = BuildRecursive(prims, order, scratch, 0, n, minLeaf, maxLeaf, nodes);
+            bool clampedOversizeLeaf = false;
+            int rootIdx = options.quality == GpuBvhBuildQuality.Low
+                ? BuildMorton(prims, order, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf)
+                : BuildSahRecursive(prims, order, scratch, 0, n, minLeaf, maxLeaf, rawMinLeaf, rawMaxLeaf, nodes, ref clampedOversizeLeaf);
+
+            if (clampedOversizeLeaf)
+                Stubs.Ignored("UnityEditor.Embree.GpuBvh.Build: leaf sizes above 4 are clamped to 4 (2-bit leaf count limit)");
 
             if (nodes[rootIdx].IsLeaf)
             {
-                // Single-leaf root: emit only the 16-word header with prims[0]'s bounds, matching Unity 6000.0.
+                // Single-leaf root: emit only the 16-word header using the bounds of the primitive with the
+                // lowest primID, matching Unity 6000.0.71f1.
+                int bestIdx = order[0];
+                uint bestPrimId = prims[bestIdx].primID;
+                for (int i = 1; i < n; i++)
+                {
+                    int idx = order[i];
+                    uint pid = prims[idx].primID;
+                    if (pid < bestPrimId)
+                    {
+                        bestPrimId = pid;
+                        bestIdx = idx;
+                    }
+                }
                 var single = new uint[HeaderWords];
                 single[0] = 0u;
                 single[1] = 0u;
-                single[2] = EncodeLeafRef(nodes[rootIdx].PrimCount, 0u);
+                single[2] = EncodeBlasLeafRef(nodes[rootIdx].PrimCount, 0u);
                 single[3] = FormatVersion;
-                WriteAabb(single, 4, prims[order[0]].lowerBound, prims[order[0]].upperBound);
+                WriteAabb(single, 4, prims[bestIdx].lowerBound, prims[bestIdx].upperBound);
                 return single;
             }
 
@@ -266,7 +294,6 @@ namespace UnityEditor.Embree
             var words = new uint[totalWords];
 
             words[0] = (uint)internalCount;
-            words[1] = (uint)n;
             words[2] = 0u;
             words[3] = FormatVersion;
             WriteAabb(words, 4, nodes[rootIdx].Bounds.Min, nodes[rootIdx].Bounds.Max);
@@ -274,6 +301,7 @@ namespace UnityEditor.Embree
             int leafBaseWord = HeaderWords + internalCount * InternalNodeWords;
             int nextInternal = 1;
             int nextLeafPrim = 0;
+            int emittedTlasLeaves = 0;
             var queue = new Queue<(int NodeIdx, int OutIdx, uint ParentOut)>(internalCount);
             queue.Enqueue((rootIdx, 0, RootParentSentinel));
 
@@ -282,8 +310,8 @@ namespace UnityEditor.Embree
                 var (curIdx, curOut, parentOut) = queue.Dequeue();
                 var node = nodes[curIdx];
 
-                uint leftRef = EmitChildRef(node.Left, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim);
-                uint rightRef = EmitChildRef(node.Right, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim);
+                uint leftRef = EmitChildRef(node.Left, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim, ref emittedTlasLeaves);
+                uint rightRef = EmitChildRef(node.Right, (uint)curOut, prims, order, nodes, isTopLevel, words, leafBaseWord, queue, ref nextInternal, ref nextLeafPrim, ref emittedTlasLeaves);
 
                 int baseWord = HeaderWords + curOut * InternalNodeWords;
                 words[baseWord + 0] = leftRef;
@@ -294,10 +322,11 @@ namespace UnityEditor.Embree
                 WriteAabb(words, baseWord + 10, nodes[node.Right].Bounds.Min, nodes[node.Right].Bounds.Max);
             }
 
+            words[1] = isTopLevel ? (uint)emittedTlasLeaves : (uint)n;
             return words;
         }
 
-        static uint EncodeLeafRef(int primCount, uint payload)
+        static uint EncodeBlasLeafRef(int primCount, uint payload)
         {
             uint countBits = (uint)Math.Clamp(primCount - 1, 0, 3);
             return LeafFlagBit | (countBits << LeafCountShift) | (payload & LeafPayloadMask);
@@ -314,13 +343,17 @@ namespace UnityEditor.Embree
             int leafBaseWord,
             Queue<(int NodeIdx, int OutIdx, uint ParentOut)> queue,
             ref int nextInternal,
-            ref int nextLeafPrim)
+            ref int nextLeafPrim,
+            ref int emittedTlasLeaves)
         {
             var child = nodes[childIdx];
             if (child.IsLeaf)
             {
                 if (isTopLevel)
-                    return EncodeLeafRef(child.PrimCount, prims[order[child.PrimStart]].primID);
+                {
+                    emittedTlasLeaves++;
+                    return LeafFlagBit | prims[order[child.PrimStart]].primID;
+                }
 
                 uint startOffset = (uint)nextLeafPrim;
                 for (int i = 0; i < child.PrimCount; i++)
@@ -329,7 +362,7 @@ namespace UnityEditor.Embree
                     words[w + 3] = prims[order[child.PrimStart + i]].primID;
                     nextLeafPrim++;
                 }
-                return EncodeLeafRef(child.PrimCount, startOffset);
+                return EncodeBlasLeafRef(child.PrimCount, startOffset);
             }
 
             int childOut = nextInternal++;
@@ -337,7 +370,145 @@ namespace UnityEditor.Embree
             return (uint)childOut;
         }
 
-        static int BuildRecursive(
+        static int BuildMorton(
+            Span<GpuBvhPrimitiveDescriptor> prims,
+            int[] order,
+            int minLeaf,
+            int rawMinLeaf,
+            List<BuildNode> nodes,
+            ref bool clampedOversizeLeaf)
+        {
+            int n = prims.Length;
+            var cMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            var cMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly var p = ref prims[i];
+                var c = p.lowerBound + p.upperBound;
+                if (c.x < cMin.x) cMin.x = c.x;
+                if (c.y < cMin.y) cMin.y = c.y;
+                if (c.z < cMin.z) cMin.z = c.z;
+                if (c.x > cMax.x) cMax.x = c.x;
+                if (c.y > cMax.y) cMax.y = c.y;
+                if (c.z > cMax.z) cMax.z = c.z;
+            }
+
+            float extX = cMax.x - cMin.x;
+            float extY = cMax.y - cMin.y;
+            float extZ = cMax.z - cMin.z;
+            float scaleX = extX > 0f && float.IsFinite(extX) ? MortonGridScale / extX : 0f;
+            float scaleY = extY > 0f && float.IsFinite(extY) ? MortonGridScale / extY : 0f;
+            float scaleZ = extZ > 0f && float.IsFinite(extZ) ? MortonGridScale / extZ : 0f;
+
+            var codes = new uint[n];
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly var p = ref prims[i];
+                var c = p.lowerBound + p.upperBound;
+                uint qx = QuantizeMortonCoord((c.x - cMin.x) * scaleX);
+                uint qy = QuantizeMortonCoord((c.y - cMin.y) * scaleY);
+                uint qz = QuantizeMortonCoord((c.z - cMin.z) * scaleZ);
+                codes[i] = ExpandBits10(qx) | (ExpandBits10(qy) << 1) | (ExpandBits10(qz) << 2);
+            }
+
+            Array.Sort(order, (a, b) =>
+            {
+                int cmp = codes[a].CompareTo(codes[b]);
+                return cmp != 0 ? cmp : a.CompareTo(b);
+            });
+            var sortedCodes = new uint[n];
+            for (int i = 0; i < n; i++)
+                sortedCodes[i] = codes[order[i]];
+
+            return BuildMortonRecursive(prims, order, sortedCodes, 0, n, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf);
+        }
+
+        static uint QuantizeMortonCoord(float value)
+        {
+            if (!float.IsFinite(value) || value <= 0f)
+                return 0u;
+            int q = (int)MathF.Round(value, MidpointRounding.ToEven);
+            if (q < 0) return 0u;
+            if (q > MortonGridMax) return (uint)MortonGridMax;
+            return (uint)q;
+        }
+
+        static uint ExpandBits10(uint v)
+        {
+            v = (v | (v << 16)) & 50331903u;
+            v = (v | (v << 8)) & 50393103u;
+            v = (v | (v << 4)) & 51130563u;
+            v = (v | (v << 2)) & 153391689u;
+            return v;
+        }
+
+        static int BuildMortonRecursive(
+            Span<GpuBvhPrimitiveDescriptor> prims,
+            int[] order,
+            uint[] sortedCodes,
+            int start,
+            int count,
+            int minLeaf,
+            int rawMinLeaf,
+            List<BuildNode> nodes,
+            ref bool clampedOversizeLeaf)
+        {
+            var bounds = Aabb.Empty;
+            for (int i = start; i < start + count; i++)
+            {
+                ref readonly var p = ref prims[order[i]];
+                bounds.Expand(p.lowerBound, p.upperBound);
+            }
+
+            if (count <= minLeaf)
+                return AddLeaf(nodes, start, count, bounds);
+
+            if (count <= rawMinLeaf)
+                clampedOversizeLeaf = true;
+
+            uint firstCode = sortedCodes[start];
+            uint lastCode = sortedCodes[start + count - 1];
+            int split;
+            if (firstCode == lastCode)
+            {
+                split = start + count / 2;
+            }
+            else
+            {
+                uint diff = firstCode ^ lastCode;
+                uint highestBit = 1u << (31 - System.Numerics.BitOperations.LeadingZeroCount(diff));
+                int lo = start;
+                int hi = start + count;
+                while (lo < hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if ((sortedCodes[mid] & highestBit) == 0u)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                split = lo;
+                if (split <= start || split >= start + count)
+                    split = start + count / 2;
+            }
+
+            int leftCount = split - start;
+            int rightCount = count - leftCount;
+            int leftIdx = BuildMortonRecursive(prims, order, sortedCodes, start, leftCount, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf);
+            int rightIdx = BuildMortonRecursive(prims, order, sortedCodes, split, rightCount, minLeaf, rawMinLeaf, nodes, ref clampedOversizeLeaf);
+
+            int idx = nodes.Count;
+            nodes.Add(new BuildNode
+            {
+                IsLeaf = false,
+                Left = leftIdx,
+                Right = rightIdx,
+                Bounds = bounds,
+            });
+            return idx;
+        }
+
+        static int BuildSahRecursive(
             Span<GpuBvhPrimitiveDescriptor> prims,
             int[] order,
             int[] scratch,
@@ -345,7 +516,10 @@ namespace UnityEditor.Embree
             int count,
             int minLeaf,
             int maxLeaf,
-            List<BuildNode> nodes)
+            int rawMinLeaf,
+            int rawMaxLeaf,
+            List<BuildNode> nodes,
+            ref bool clampedOversizeLeaf)
         {
             var bounds = Aabb.Empty;
             var centroidMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
@@ -354,7 +528,7 @@ namespace UnityEditor.Embree
             {
                 ref readonly var p = ref prims[order[i]];
                 bounds.Expand(p.lowerBound, p.upperBound);
-                var c = (p.lowerBound + p.upperBound) * 0.5f;
+                var c = p.lowerBound + p.upperBound;
                 if (c.x < centroidMin.x) centroidMin.x = c.x;
                 if (c.y < centroidMin.y) centroidMin.y = c.y;
                 if (c.z < centroidMin.z) centroidMin.z = c.z;
@@ -366,17 +540,30 @@ namespace UnityEditor.Embree
             if (count <= minLeaf)
                 return AddLeaf(nodes, start, count, bounds);
 
-            int split = FindSahSplit(prims, order, scratch, start, count, bounds, centroidMin, centroidMax, out float bestCost);
-            if (count <= maxLeaf && bestCost >= count)
+            float parentArea = bounds.HalfSurfaceArea();
+            bool foundSahSplit = EvaluateSahSplit(
+                prims, order, start, count, parentArea, centroidMin, centroidMax,
+                out float bestSplitAreaCost, out int bestAxis, out int bestBin, out float bestScale, out float bestMin, out int numBins);
+            bool sahPrefersLeaf = !foundSahSplit || TraversalCost * parentArea + bestSplitAreaCost >= parentArea * count;
+            if (count <= maxLeaf && sahPrefersLeaf)
                 return AddLeaf(nodes, start, count, bounds);
+
+            if (count <= rawMinLeaf || (count <= rawMaxLeaf && sahPrefersLeaf))
+                clampedOversizeLeaf = true;
+
+            int split = foundSahSplit
+                ? PartitionByBin(prims, order, scratch, start, count, bestAxis, bestBin, bestScale, bestMin, numBins)
+                : (parentArea <= 0f
+                    ? PartitionZeroAreaSpatially(prims, order, scratch, start, count, centroidMin, centroidMax)
+                    : start + count / 2);
 
             if (split <= start || split >= start + count)
                 split = start + count / 2;
 
             int leftCount = split - start;
             int rightCount = count - leftCount;
-            int leftIdx = BuildRecursive(prims, order, scratch, start, leftCount, minLeaf, maxLeaf, nodes);
-            int rightIdx = BuildRecursive(prims, order, scratch, split, rightCount, minLeaf, maxLeaf, nodes);
+            int leftIdx = BuildSahRecursive(prims, order, scratch, start, leftCount, minLeaf, maxLeaf, rawMinLeaf, rawMaxLeaf, nodes, ref clampedOversizeLeaf);
+            int rightIdx = BuildSahRecursive(prims, order, scratch, split, rightCount, minLeaf, maxLeaf, rawMinLeaf, rawMaxLeaf, nodes, ref clampedOversizeLeaf);
             if (rightCount > leftCount)
             {
                 (leftIdx, rightIdx) = (rightIdx, leftIdx);
@@ -406,31 +593,36 @@ namespace UnityEditor.Embree
             return idx;
         }
 
-        static int FindSahSplit(
+        static bool EvaluateSahSplit(
             Span<GpuBvhPrimitiveDescriptor> prims,
             int[] order,
-            int[] scratch,
             int start,
             int count,
-            in Aabb parentBounds,
+            float parentArea,
             Vector3 centroidMin,
             Vector3 centroidMax,
-            out float bestCost)
+            out float bestSplitAreaCost,
+            out int bestAxis,
+            out int bestBin,
+            out float bestScale,
+            out float bestMin,
+            out int numBins)
         {
-            bestCost = float.PositiveInfinity;
-            float parentArea = parentBounds.HalfSurfaceArea();
+            bestSplitAreaCost = float.PositiveInfinity;
+            bestAxis = -1;
+            bestBin = -1;
+            bestScale = 0f;
+            bestMin = 0f;
+            numBins = Math.Min(MaxSahBinCount, (int)(4.0f + 0.05f * count));
             if (parentArea <= 0f)
-                return start + count / 2;
+                return false;
 
-            int bestAxis = -1;
-            int bestBin = -1;
-            float bestExtent = 0f;
-            float bestMin = 0f;
-
-            Span<Aabb> binBounds = stackalloc Aabb[SahBinCount];
-            Span<int> binCounts = stackalloc int[SahBinCount];
-            Span<Aabb> leftBounds = stackalloc Aabb[SahBinCount - 1];
-            Span<int> leftCounts = stackalloc int[SahBinCount - 1];
+            Span<Aabb> binBounds = stackalloc Aabb[MaxSahBinCount];
+            Span<int> binCounts = stackalloc int[MaxSahBinCount];
+            Span<Aabb> leftBounds = stackalloc Aabb[MaxSahBinCount - 1];
+            Span<int> leftCounts = stackalloc int[MaxSahBinCount - 1];
+            Span<Aabb> rightBounds = stackalloc Aabb[MaxSahBinCount - 1];
+            Span<int> rightCounts = stackalloc int[MaxSahBinCount - 1];
 
             for (int axis = 0; axis < 3; axis++)
             {
@@ -440,27 +632,27 @@ namespace UnityEditor.Embree
                 if (!(extent > 0f) || !float.IsFinite(extent))
                     continue;
 
-                for (int b = 0; b < SahBinCount; b++)
+                for (int b = 0; b < numBins; b++)
                 {
                     binBounds[b] = Aabb.Empty;
                     binCounts[b] = 0;
                 }
 
-                float scale = SahBinCount / extent;
+                float scale = (numBins * BinScaleFactor) / extent;
                 for (int i = start; i < start + count; i++)
                 {
                     ref readonly var p = ref prims[order[i]];
-                    float c = 0.5f * (GetAxis(p.lowerBound, axis) + GetAxis(p.upperBound, axis));
+                    float c = GetAxis(p.lowerBound, axis) + GetAxis(p.upperBound, axis);
                     int b = (int)((c - cMin) * scale);
                     if (b < 0) b = 0;
-                    else if (b >= SahBinCount) b = SahBinCount - 1;
+                    else if (b >= numBins) b = numBins - 1;
                     binCounts[b]++;
                     binBounds[b].Expand(p.lowerBound, p.upperBound);
                 }
 
                 var acc = Aabb.Empty;
                 int accCount = 0;
-                for (int b = 0; b < SahBinCount - 1; b++)
+                for (int b = 0; b < numBins - 1; b++)
                 {
                     if (binCounts[b] > 0)
                     {
@@ -473,44 +665,103 @@ namespace UnityEditor.Embree
 
                 acc = Aabb.Empty;
                 accCount = 0;
-                for (int b = SahBinCount - 1; b >= 1; b--)
+                for (int b = numBins - 1; b >= 1; b--)
                 {
                     if (binCounts[b] > 0)
                     {
                         acc.Expand(binBounds[b]);
                         accCount += binCounts[b];
                     }
+                    rightBounds[b - 1] = acc;
+                    rightCounts[b - 1] = accCount;
+                }
+
+                for (int b = 1; b < numBins; b++)
+                {
                     int lc = leftCounts[b - 1];
-                    if (lc == 0 || accCount == 0)
+                    int rc = rightCounts[b - 1];
+                    if (lc == 0 || rc == 0)
                         continue;
-                    float cost = TraversalCost + (leftBounds[b - 1].HalfSurfaceArea() * lc + acc.HalfSurfaceArea() * accCount) / parentArea;
-                    if (cost < bestCost)
+                    float cost = leftBounds[b - 1].HalfSurfaceArea() * lc + rightBounds[b - 1].HalfSurfaceArea() * rc;
+                    if (cost < bestSplitAreaCost)
                     {
-                        bestCost = cost;
+                        bestSplitAreaCost = cost;
                         bestAxis = axis;
                         bestBin = b;
-                        bestExtent = extent;
+                        bestScale = scale;
                         bestMin = cMin;
                     }
                 }
             }
 
-            if (bestAxis < 0)
-                return start + count / 2;
+            return bestAxis >= 0;
+        }
 
-            // Stable partition of order[start .. start+count) using the shared scratch buffer.
-            float splitScale = SahBinCount / bestExtent;
+        static int PartitionByBin(
+            Span<GpuBvhPrimitiveDescriptor> prims,
+            int[] order,
+            int[] scratch,
+            int start,
+            int count,
+            int bestAxis,
+            int bestBin,
+            float bestScale,
+            float bestMin,
+            int numBins)
+        {
             int leftEnd = start;
             int rightCount = 0;
             for (int i = start; i < start + count; i++)
             {
                 int idx = order[i];
                 ref readonly var p = ref prims[idx];
-                float c = 0.5f * (GetAxis(p.lowerBound, bestAxis) + GetAxis(p.upperBound, bestAxis));
-                int b = (int)((c - bestMin) * splitScale);
+                float c = GetAxis(p.lowerBound, bestAxis) + GetAxis(p.upperBound, bestAxis);
+                int b = (int)((c - bestMin) * bestScale);
                 if (b < 0) b = 0;
-                else if (b >= SahBinCount) b = SahBinCount - 1;
+                else if (b >= numBins) b = numBins - 1;
                 if (b < bestBin) order[leftEnd++] = idx;
+                else scratch[rightCount++] = idx;
+            }
+            for (int i = 0; i < rightCount; i++)
+                order[leftEnd + i] = scratch[i];
+            return leftEnd;
+        }
+
+        static int PartitionZeroAreaSpatially(
+            Span<GpuBvhPrimitiveDescriptor> prims,
+            int[] order,
+            int[] scratch,
+            int start,
+            int count,
+            Vector3 centroidMin,
+            Vector3 centroidMax)
+        {
+            int bestAxis = -1;
+            float bestExtent = 0f;
+            float bestMid = 0f;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                float cMin = GetAxis(centroidMin, axis);
+                float cMax = GetAxis(centroidMax, axis);
+                float extent = cMax - cMin;
+                if (extent > bestExtent && float.IsFinite(extent))
+                {
+                    bestExtent = extent;
+                    bestAxis = axis;
+                    bestMid = 0.5f * (cMin + cMax);
+                }
+            }
+            if (bestAxis < 0)
+                return start + count / 2;
+
+            int leftEnd = start;
+            int rightCount = 0;
+            for (int i = start; i < start + count; i++)
+            {
+                int idx = order[i];
+                ref readonly var p = ref prims[idx];
+                float c = GetAxis(p.lowerBound, bestAxis) + GetAxis(p.upperBound, bestAxis);
+                if (c < bestMid) order[leftEnd++] = idx;
                 else scratch[rightCount++] = idx;
             }
             for (int i = 0; i < rightCount; i++)
