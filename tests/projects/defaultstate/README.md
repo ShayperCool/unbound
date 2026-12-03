@@ -1158,3 +1158,16 @@ with zero new queued differences, and implementing `Texture.graphicsTexture` ret
 the queued `UnityEngine.WebCamTexture/Property/UnityEngine.Texture/graphicsTexture`
 debt entry; neither added type allocates a `UnityEngine.Object`, so all existing
 reference rows and queued `instanceID` values remain unchanged.
+
+The profiler module and view-controller slice (`slot/q820-profiling-editor-drain`)
+adds four inventory entries (`Unity.Profiling.Editor.ProfilerModule` `abstract`,
+`Unity.Profiling.Editor.ProfilerModuleViewController` `abstract`,
+`UnityEditor.Profiling.ProfilerEditorUtility` `static`, and
+`UnityEditor.ProfilerWindow` `scriptable` candidate) and 30 byte-identical rows
+from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`q820-pv-a` and
+`q820-pv-b`). Twenty-nine of the 30 new rows match Unbound directly;
+`UnityEditor.ProfilerWindow/Property/UnityEditor.EditorWindow/rootVisualElement`
+is queued in `debt.json`, the four subsequent `EditorWindow` `rootVisualElement`
+entries shift their Unbound-side container index by `+1`, and the two queued
+`TextCore.Text` `instanceID` entries record the expected `-52` shift (`26`
+`ScriptableObject` property rows on `UnityEditor.ProfilerWindow`).
