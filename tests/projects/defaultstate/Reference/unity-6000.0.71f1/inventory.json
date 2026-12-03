@@ -1844,6 +1844,24 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.EmbreeModule",
+      "status": "static",
+      "type": "UnityEditor.Embree.GpuBvh"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.EmbreeModule",
+      "status": "candidate",
+      "type": "UnityEditor.Embree.GpuBvhBuildOptions"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.EmbreeModule",
+      "status": "candidate",
+      "type": "UnityEditor.Embree.GpuBvhPrimitiveDescriptor"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "static",
       "type": "UnityEditor.Events.UnityEventTools"

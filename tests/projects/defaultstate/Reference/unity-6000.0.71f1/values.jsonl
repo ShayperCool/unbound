@@ -18557,4 +18557,15 @@
 {"key":"UnityEditor.Profiling.RawFrameDataView+FlowEvent/Field/UnityEditor.Profiling.RawFrameDataView+FlowEvent/FlowId","status":"value","value":"0"}
 {"key":"UnityEditor.Profiling.RawFrameDataView+FlowEvent/Field/UnityEditor.Profiling.RawFrameDataView+FlowEvent/ParentSampleIndex","status":"value","value":"0"}
 {"key":"UnityEditorInternal.ProfilerDriver/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.Embree.GpuBvh/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/@factory","status":"value","value":"struct"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/Property/UnityEditor.Embree.GpuBvhBuildOptions/allowPrimitiveSplits","status":"value","value":"false"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/Property/UnityEditor.Embree.GpuBvhBuildOptions/isTopLevel","status":"value","value":"false"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/Property/UnityEditor.Embree.GpuBvhBuildOptions/maxLeafSize","status":"value","value":"0"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/Property/UnityEditor.Embree.GpuBvhBuildOptions/minLeafSize","status":"value","value":"0"}
+{"key":"UnityEditor.Embree.GpuBvhBuildOptions/Property/UnityEditor.Embree.GpuBvhBuildOptions/quality","status":"value","value":"enum:0"}
+{"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/@factory","status":"value","value":"struct"}
+{"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/lowerBound","status":"value","value":"UnityEngine.Vector3{x=0;y=0;z=0}"}
+{"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/primID","status":"value","value":"0"}
+{"key":"UnityEditor.Embree.GpuBvhPrimitiveDescriptor/Property/UnityEditor.Embree.GpuBvhPrimitiveDescriptor/upperBound","status":"value","value":"UnityEngine.Vector3{x=0;y=0;z=0}"}
 {"key":"complete","status":"value","value":"1"}
