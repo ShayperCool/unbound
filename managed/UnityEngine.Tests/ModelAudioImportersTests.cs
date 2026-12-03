@@ -414,10 +414,11 @@ namespace UnityEngine.Tests
             Assert.True(m.ExtractTextures("Assets/Extracted"));
 
             File.WriteAllText(Path.Combine(m_TempRoot, FbxPath),
-                "; ASCII FBX with external texture path containing 'Content'\n" +
+                "; ASCII FBX with external texture path containing 'Content' and empty Content placeholder\n" +
                 "Objects: {\n" +
                 "  Video: 1, \"Video::Tex\", \"Clip\" {\n" +
                 "    FileName: \"Assets/Content/Textures/albedo.png\"\n" +
+                "    Content: \n" +
                 "  }\n" +
                 "}\n");
             Assert.True(m.ExtractTextures("Assets/Extracted"));
@@ -444,6 +445,127 @@ namespace UnityEngine.Tests
                 Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
                 Debug.unityLogger.logHandler = prevHandler;
             }
+
+            // Binary FBX (v7400 32-bit and v7500 64-bit): external Filename with "Content" -> true,
+            // empty Video/Content -> true, non-empty Video/Content -> false + Stubs.Ignored,
+            // malformed negative signed propListLen -> returns true without crashing.
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath),
+                BuildBinaryFbx(7400, "Filename", BuildFbxStringProp("Assets/Content/tex.png")));
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath),
+                BuildBinaryFbx(7400, "Content", BuildFbxRawProp(Array.Empty<byte>())));
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+
+            foreach (uint ver in new[] { 7400u, 7500u })
+            {
+                File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath),
+                    BuildBinaryFbx(ver, "Content", BuildFbxRawProp(new byte[] { 1, 2, 3, 4 })));
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+                try
+                {
+                    Assert.False(m.ExtractTextures("Assets/Extracted"));
+                    Assert.Contains(cap.Messages, msg => msg.Contains("ModelImporter.ExtractTextures", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
+
+            File.WriteAllBytes(Path.Combine(m_TempRoot, FbxPath), BuildMalformedV7500NegativePropLenFbx());
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+        }
+
+        static byte[] BuildFbxStringProp(string s)
+        {
+            var utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write((byte)'S');
+            bw.Write((uint)utf8.Length);
+            bw.Write(utf8);
+            return ms.ToArray();
+        }
+
+        static byte[] BuildFbxRawProp(byte[] payload)
+        {
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write((byte)'R');
+            bw.Write((uint)payload.Length);
+            bw.Write(payload);
+            return ms.ToArray();
+        }
+
+        static byte[] BuildBinaryFbx(uint version, string childName, byte[] childProp)
+        {
+            bool wide = version >= 7500;
+            int hdr = wide ? 25 : 13;
+            int sentinel = hdr;
+            byte[] WriteNode(long startOffset, string name, long numProps, byte[] props, byte[] children)
+            {
+                var nameBytes = System.Text.Encoding.ASCII.GetBytes(name);
+                long endOffset = startOffset + hdr + nameBytes.Length + props.Length + children.Length + (children.Length > 0 ? sentinel : 0);
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms);
+                if (wide)
+                {
+                    bw.Write(endOffset);
+                    bw.Write(numProps);
+                    bw.Write((long)props.Length);
+                }
+                else
+                {
+                    bw.Write((uint)endOffset);
+                    bw.Write((uint)numProps);
+                    bw.Write((uint)props.Length);
+                }
+                bw.Write((byte)nameBytes.Length);
+                bw.Write(nameBytes);
+                bw.Write(props);
+                bw.Write(children);
+                if (children.Length > 0) bw.Write(new byte[sentinel]);
+                return ms.ToArray();
+            }
+
+            long objectsStart = 27;
+            long videoStart = objectsStart + hdr + "Objects".Length;
+            long childStart = videoStart + hdr + "Video".Length;
+            var childBytes = WriteNode(childStart, childName, 1, childProp, Array.Empty<byte>());
+            var videoBytes = WriteNode(videoStart, "Video", 0, Array.Empty<byte>(), childBytes);
+            var objectsBytes = WriteNode(objectsStart, "Objects", 0, Array.Empty<byte>(), videoBytes);
+
+            using var outMs = new MemoryStream();
+            using var outBw = new BinaryWriter(outMs);
+            outBw.Write(System.Text.Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0"));
+            outBw.Write((byte)0x1A);
+            outBw.Write((byte)0x00);
+            outBw.Write(version);
+            outBw.Write(objectsBytes);
+            outBw.Write(new byte[sentinel]);
+            return outMs.ToArray();
+        }
+
+        static byte[] BuildMalformedV7500NegativePropLenFbx()
+        {
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write(System.Text.Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0"));
+            bw.Write((byte)0x1A);
+            bw.Write((byte)0x00);
+            bw.Write(7500u);
+            bw.Write(100L); // endOffset
+            bw.Write(0L);   // numProps
+            bw.Write(-32L); // negative propListLen -> childrenStart would equal pos=27 if treated as signed
+            bw.Write((byte)7);
+            bw.Write(System.Text.Encoding.ASCII.GetBytes("Objects"));
+            bw.Write(new byte[64]);
+            return ms.ToArray();
         }
 
         [Fact]
@@ -458,31 +580,57 @@ namespace UnityEngine.Tests
             Assert.False(a.ContainsSampleSettingsOverride("Default"));
             Assert.False(a.ContainsSampleSettingsOverride((string)null));
 
-            // WebGL default translation preserves loadType and overrides sampleRateSetting + compressionFormat;
-            // XboxOne XMA overrides sampleRateSetting + 48000 (measured in Unity 6000.0.71f1).
+            // WebGL default translation preserves loadType/quality/preload and sets OverrideSampleRate/44100/AAC;
+            // XboxOne XMA unconditionally sets OverrideSampleRate/48000 (measured in Unity 6000.0.71f1).
             var origDef = a.defaultSampleSettings;
             var webglDef = a.GetOverrideSampleSettings("WebGL");
             Assert.Equal(AudioClipLoadType.DecompressOnLoad, webglDef.loadType);
             Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglDef.sampleRateSetting);
+            Assert.Equal(44100u, webglDef.sampleRateOverride);
             Assert.Equal(AudioCompressionFormat.AAC, webglDef.compressionFormat);
 
             var streamDef = origDef;
             streamDef.loadType = AudioClipLoadType.Streaming;
-            streamDef.sampleRateSetting = AudioSampleRateSetting.OptimizeSampleRate;
+            streamDef.sampleRateSetting = AudioSampleRateSetting.PreserveSampleRate;
+            streamDef.sampleRateOverride = 22050;
             streamDef.compressionFormat = AudioCompressionFormat.PCM;
+            streamDef.quality = 0.35f;
+            streamDef.preloadAudioData = true;
             a.defaultSampleSettings = streamDef;
             var webglStream = a.GetOverrideSampleSettings(BuildTargetGroup.WebGL);
             Assert.Equal(AudioClipLoadType.Streaming, webglStream.loadType);
             Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglStream.sampleRateSetting);
+            Assert.Equal(44100u, webglStream.sampleRateOverride);
             Assert.Equal(AudioCompressionFormat.AAC, webglStream.compressionFormat);
+            Assert.Equal(0.35f, webglStream.quality);
+            Assert.True(webglStream.preloadAudioData);
 
             var xmaDef = origDef;
+            xmaDef.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
+            xmaDef.sampleRateOverride = 22050;
             xmaDef.compressionFormat = AudioCompressionFormat.XMA;
             a.defaultSampleSettings = xmaDef;
             var xboxXma = a.GetOverrideSampleSettings(BuildTargetGroup.XboxOne);
             Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, xboxXma.sampleRateSetting);
             Assert.Equal(48000u, xboxXma.sampleRateOverride);
             Assert.Equal(AudioCompressionFormat.XMA, xboxXma.compressionFormat);
+            {
+                var prev = Debug.unityLogger.logHandler;
+                var cap = new TestLogCapture();
+                Debug.unityLogger.logHandler = cap;
+                const string keyGet = "UnityEditor.AudioImporter.GetOverrideSampleSettings.UnmeasuredPlatform.GameCoreXboxSeries";
+                Stubs.Forget(keyGet);
+                try
+                {
+                    a.GetOverrideSampleSettings(BuildTargetGroup.GameCoreXboxSeries);
+                    Assert.Contains(cap.Messages, msg => msg.Contains("GameCoreXboxSeries", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Stubs.Forget(keyGet);
+                    Debug.unityLogger.logHandler = prev;
+                }
+            }
             a.defaultSampleSettings = origDef;
 
             // Set Android (case-insensitive check), iPhone (check iOS alias), Switch (Nintendo Switch), Standalone
@@ -530,7 +678,10 @@ namespace UnityEngine.Tests
             Assert.False(a.SetOverrideSampleSettings("Android", badAndroid));
             Assert.False(a.SetOverrideSampleSettings("WebGL", androidS)); // ADPCM unsupported on WebGL
             var webglMp3 = androidS; webglMp3.compressionFormat = AudioCompressionFormat.MP3;
-            Assert.True(a.SetOverrideSampleSettings("WebGL", webglMp3)); // MP3 supported on WebGL (all loadTypes)
+            Assert.False(a.SetOverrideSampleSettings("WebGL", webglMp3)); // WebGL requires OverrideSampleRate + 44100
+            webglMp3.sampleRateOverride = 44100;
+            Assert.True(a.SetOverrideSampleSettings("WebGL", webglMp3)); // MP3 supported on WebGL (all loadTypes, 44100)
+            Assert.Equal(AudioCompressionFormat.MP3, a.GetOverrideSampleSettings("WebGL").compressionFormat);
             Assert.True(a.ClearSampleSettingOverride("WebGL"));
 
             var prevHandler = Debug.unityLogger.logHandler;
