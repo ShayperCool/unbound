@@ -39,10 +39,13 @@ namespace Unbound.Runtime
         }
 
         internal static string UnquoteKey(string key) =>
-            key.Length >= 2 && key[0] == '\'' && key[key.Length - 1] == '\'' ? UnityYamlText.Unquote(key) : key;
+            key.Length >= 2 && ((key[0] == '\'' && key[key.Length - 1] == '\'')
+                || (key[0] == '"' && key[key.Length - 1] == '"'))
+            ? UnityYamlText.Unquote(key)
+            : key;
 
         /// <summary>The raw key stored in this map matching <paramref name="key"/> (exact first,
-        /// else a single-quoted key whose unquoted text equals <paramref name="key"/>), or null.</summary>
+        /// else a quoted key whose unquoted text equals <paramref name="key"/>), or null.</summary>
         internal string FindRawKey(string key, out YText value)
         {
             for (int i = 0; i < Keys.Count; i++)
@@ -50,7 +53,9 @@ namespace Unbound.Runtime
             for (int i = 0; i < Keys.Count; i++)
             {
                 var k = Keys[i];
-                if (k.Length >= 2 && k[0] == '\'' && k[k.Length - 1] == '\'' && UnityYamlText.Unquote(k) == key)
+                if (k.Length >= 2 && ((k[0] == '\'' && k[k.Length - 1] == '\'')
+                        || (k[0] == '"' && k[k.Length - 1] == '"'))
+                    && UnityYamlText.Unquote(k) == key)
                 {
                     value = Values[i];
                     return k;
@@ -1170,7 +1175,7 @@ namespace Unbound.Runtime
         /// -1 when the text is no entry.</summary>
         static int KeyEnd(string text, bool tagManager = false)
         {
-            if (text.Length == 0 || text[0] is '{' or '[' || (!tagManager && text[0] == '"')) return -1;
+            if (text.Length == 0 || text[0] is '{' or '[') return -1;
             if (tagManager && text[0] is '\'' or '"')
             {
                 int closing = ClosingQuote(text, 1, text[0]);
@@ -1179,22 +1184,14 @@ namespace Unbound.Runtime
                 while (colon < text.Length && text[colon] is ' ' or '\t') colon++;
                 return colon < text.Length && text[colon] == ':' ? colon : -1;
             }
-            if (text[0] == '\'')
+            if (text[0] is '\'' or '"')
             {
-                int i = 1;
-                while (i < text.Length)
-                {
-                    if (text[i] == '\'')
-                    {
-                        if (i + 1 < text.Length && text[i + 1] == '\'') { i += 2; continue; }
-                        int colon = i + 1;
-                        return colon < text.Length && text[colon] == ':'
-                            && (colon + 1 == text.Length || text[colon + 1] == ' ')
-                            ? colon : -1;
-                    }
-                    i++;
-                }
-                return -1;
+                int closing = ClosingQuote(text, 1, text[0]);
+                if (closing < 0) return -1;
+                int colon = closing + 1;
+                return colon < text.Length && text[colon] == ':'
+                    && (colon + 1 == text.Length || text[colon + 1] == ' ')
+                    ? colon : -1;
             }
             return PlainKeyEnd(text, tagManager);
         }

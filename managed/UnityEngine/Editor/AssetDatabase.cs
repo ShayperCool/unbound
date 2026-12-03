@@ -1056,7 +1056,6 @@ namespace UnityEditor
             // What an import imports is the session's import, not the next start's.
             if (!changed && VisualEffectImports.Reimport(existing))
             {
-                InvalidateDependencyHash(guid, existing);
                 ProjectImports.Wrote(existing);
                 SessionImports.Imported(existing);
                 return;
