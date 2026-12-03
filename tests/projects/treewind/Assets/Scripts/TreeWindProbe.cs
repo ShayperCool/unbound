@@ -333,11 +333,14 @@ public sealed class TreeWindProbe : MonoBehaviour
             DestroyImmediate(terDiag.terrainData);
             DestroyImmediate(terDiag.gameObject);
 
-            // 6d. Cross-fade squash (camera at distance 55 across XZ with start = 50, fade = 10 -> t = 0.5 -> s = 0.5).
+            // 6d. Cross-fade squash (start = 50, fade = 10): midpoint (d = 55 -> t = 0.5) and off-midpoint (d = 57.5 -> t = 0.25, smoothstep 0.15625 vs linear 0.25).
             var terFade = MakeTerrain("T_Fade", LayerTerrain, Vector3.zero, new Vector3(100f, 10f, 100f), m_Prefab, 1.0f, new Vector3(0.5f, 0f, 0.5f), 1f, 1f, billboardDist: 50f, crossFade: 10f);
             var pxFade = Capture(new Vector3(50f, 2f, -5f), new Vector3(50f, 0f, 50f), LayerTerrain);
             RecVec4("terrain.crossFade.wind", pxFade[0]);
             RecMat4("terrain.crossFade.bend", pxFade[1], pxFade[2], pxFade[3], pxFade[4]);
+            var pxFadeQ = Capture(new Vector3(50f, 2f, -7.5f), new Vector3(50f, 0f, 50f), LayerTerrain);
+            RecVec4("terrain.crossFadeQuarter.wind", pxFadeQ[0]);
+            RecMat4("terrain.crossFadeQuarter.bend", pxFadeQ[1], pxFadeQ[2], pxFadeQ[3], pxFadeQ[4]);
             DestroyImmediate(terFade.terrainData);
             DestroyImmediate(terFade.gameObject);
 

@@ -184,9 +184,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(Vector4.zero, snapZero.GetVector("_UserColor"));
                 Assert.Equal(Vector4.zero, snapZero.GetVector("_Wind"));
 
-                // 5. FadeAt smoothstep control: 1 before start, 0.5 at midpoint, 0 past end.
+                // 5. FadeAt smoothstep control: 1 before start, 0.84375 at t=0.75, 0.5 at midpoint, 0.15625 at t=0.25, 0 past end.
                 AssertClose(1f, TerrainRenderer.FadeAt(40f, 50f, 10f), 1e-4f);
+                AssertClose(0.84375f, TerrainRenderer.FadeAt(52.5f, 50f, 10f), 1e-4f);
                 AssertClose(0.5f, TerrainRenderer.FadeAt(55f, 50f, 10f), 1e-4f);
+                AssertClose(0.15625f, TerrainRenderer.FadeAt(57.5f, 50f, 10f), 1e-4f);
                 AssertClose(0f, TerrainRenderer.FadeAt(60f, 50f, 10f), 1e-4f);
             }
             finally

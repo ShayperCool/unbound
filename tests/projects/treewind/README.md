@@ -12,8 +12,8 @@ in `Reference/unity-6000.0.71f1/`). Tolerance `1e-3`.
   `MaterialPropertyBlock` replacement (`HasPropertyBlock`, `GetPropertyBlock` for `_Wind` and
   `_UserColor` with and without wind zones).
 * `terrain.*`: Terrain legacy tree `_Wind` and `_TerrainEngineBendTree` with no wind,
-  `bendFactor = 0` vs `1`, diagonal directional wind, billboard cross-fade squash attenuation,
-  pulsing wind on an offset terrain, post-`SceneManager.LoadScene` clock check, spherical wind on
+  `bendFactor = 0` vs `1`, diagonal directional wind, billboard cross-fade smoothstep attenuation
+  (midpoint `t = 0.5` and off-midpoint `t = 0.25`), pulsing wind on an offset terrain, post-`SceneManager.LoadScene` clock check, spherical wind on
   a scaled prototype/instance, and offset `mesh.bounds.center` control (`WindTreeOffset.prefab`).
 
     python3 tests/projects/treewind/run.py --label L record   # twice, then publish

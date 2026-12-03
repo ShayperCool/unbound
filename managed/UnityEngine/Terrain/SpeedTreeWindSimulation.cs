@@ -934,7 +934,7 @@ namespace UnityEngine
             if (!s_Trees.TryGetValue(renderer.m_GameObject, out var tree) || tree.hasSpeedTreeWind) return;
             if (!Compat.RenderingMeasured)
             {
-                if (WindZone.All.Count > 0)
+                if (WindZone.All.Count > 0 || renderer.HasPropertyBlock())
                     Stubs.Ignored("UnityEngine.Tree._Wind", "standalone Tree simple wind (_Wind) is unmeasured for this Unity release family");
                 return;
             }
