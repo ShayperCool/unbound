@@ -1778,10 +1778,11 @@ public static class DomainCacheSeeder
         public void DomainReloadRetainsEngineShaderMainAssetWhileEvictingEditorMetadataSubAsset()
         {
             const string guid = "f1a50000000000000000000000009911";
+            const string upperGuid = "F1A50000000000000000000000009911";
             const string shaderName = "Tests/ShaderGraphRetainedAcrossReload";
             var shader = Shader.Create(shaderName, 2450);
             Shader.Register(shader);
-            var weakAlc = AttachDomainMetadataSubAssetAndReload(guid, shader);
+            var weakAlc = AttachDomainMetadataSubAssetAndReload(guid, upperGuid, shader);
             try
             {
                 for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
@@ -1798,6 +1799,14 @@ public static class DomainCacheSeeder
                 Assert.Same(shader, loaded.MainObject);
                 Assert.Single(loaded.Objects);
                 Assert.Same(shader, loaded.Objects[4800000]);
+                Assert.Single(loaded.SourceObjects);
+                Assert.Contains(shader, loaded.SourceObjects);
+                Assert.Same(shader, AssetDatabaseRuntime.Load(guid, 4800000, typeof(Shader)));
+
+                var sObjectsField = typeof(AssetDatabaseRuntime).GetField("s_Objects", BindingFlags.Static | BindingFlags.NonPublic);
+                var sObjects = (Dictionary<(string, long), Object>)sObjectsField.GetValue(null);
+                Assert.False(sObjects.ContainsKey((guid, 11400001)));
+                Assert.False(sObjects.ContainsKey((upperGuid, 11400001)));
             }
             finally
             {
@@ -1808,7 +1817,7 @@ public static class DomainCacheSeeder
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static WeakReference AttachDomainMetadataSubAssetAndReload(string guid, Shader shader)
+        static WeakReference AttachDomainMetadataSubAssetAndReload(string guid, string upperGuid, Shader shader)
         {
             var alc = new System.Runtime.Loader.AssemblyLoadContext("ShaderGraphMetaReloadAlc", isCollectible: true);
             var weak = new WeakReference(alc, trackResurrection: true);
@@ -1825,17 +1834,200 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             var metaType = asm.GetType("FakeShaderGraphMetadata");
             var meta = ScriptableObject.CreateInstance(metaType);
 
-            var file = new LoadedFile { Guid = guid, Path = "Assets/Fake.shadergraph", MainObject = shader };
+            var file = new LoadedFile
+            {
+                Guid = guid,
+                Path = "Assets/Fake.shadergraph",
+                MainObject = shader,
+                SourceObjects = new HashSet<Object> { shader, meta },
+            };
             file.Objects[4800000] = shader;
             file.Objects[11400001] = meta;
-            var sFilesField = typeof(AssetDatabaseRuntime).GetField("s_Files", BindingFlags.Static | BindingFlags.NonPublic);
-            var sFiles = (Dictionary<string, LoadedFile>)sFilesField.GetValue(null);
-            sFiles[guid] = file;
+            AssetDatabaseRuntime.AddLoaded(file);
+            // Also verify case-insensitive GUID eviction in s_Objects.
+            var sObjectsField = typeof(AssetDatabaseRuntime).GetField("s_Objects", BindingFlags.Static | BindingFlags.NonPublic);
+            var sObjects = (Dictionary<(string, long), Object>)sObjectsField.GetValue(null);
+            sObjects[(upperGuid, 11400001)] = meta;
 
-            var captureAndEvict = typeof(EditStartupDomainReload).GetMethod(
-                "CaptureAndEvictDomainAssets", BindingFlags.Static | BindingFlags.NonPublic);
-            captureAndEvict.Invoke(null, new object[] { alc });
-            EditStartupDomainReload.ClearDomainState(alc);
+            GameDomain.SetEditorAssemblyForTests(asm, true);
+            try
+            {
+                var captureAndEvict = typeof(EditStartupDomainReload).GetMethod(
+                    "CaptureAndEvictDomainAssets", BindingFlags.Static | BindingFlags.NonPublic);
+                captureAndEvict.Invoke(null, new object[] { alc });
+                EditStartupDomainReload.ClearDomainState(alc);
+            }
+            finally
+            {
+                GameDomain.SetEditorAssemblyForTests(asm, false);
+            }
+            alc.Unload();
+            return weak;
+        }
+
+        [Fact]
+        public void EvictForDomainReloadUnregistersEvictedShaderAndAllowsReplacement()
+        {
+            const string guid = "f1a50000000000000000000000009912";
+            const string shaderName = "Tests/ShaderEvictedOnDomainReload";
+            var first = Shader.Create(shaderName, 2450);
+            Shader.Register(first);
+            Shader replacement = null;
+            try
+            {
+                var file = new LoadedFile { Guid = guid, Path = "Assets/Evicted.shadergraph", MainObject = first };
+                file.Objects[4800000] = first;
+                AssetDatabaseRuntime.AddLoaded(file);
+                Assert.Same(first, Shader.Find(shaderName));
+
+                AssetDatabaseRuntime.EvictForDomainReload(guid);
+
+                Assert.False((bool)first);
+                Assert.Null(Shader.Find(shaderName));
+
+                replacement = Shader.Create(shaderName, 2450);
+                Shader.Register(replacement);
+                Assert.Same(replacement, Shader.Find(shaderName));
+            }
+            finally
+            {
+                if (replacement is not null)
+                {
+                    Shader.Unregister(replacement);
+                    Object.DestroyImmediate(replacement);
+                }
+                Shader.Unregister(first);
+                AssetDatabaseRuntime.EvictForDomainReload(guid);
+                if (first) Object.DestroyImmediate(first);
+            }
+        }
+
+        [Fact]
+        public void DomainReloadFullEvictsRuntimeSubAssetsYamlFilesDirtyFilesAndNonLeafSubObjects()
+        {
+            const string runtimeGuid = "f1a50000000000000000000000009921";
+            const string yamlGuid = "f1a50000000000000000000000009922";
+            const string dirtyGuid = "f1a50000000000000000000000009923";
+            const string nonLeafGuid = "f1a50000000000000000000000009924";
+
+            var runtimeShader = Shader.Create("Tests/RuntimeSubAssetShader", 2450);
+            var yamlMat = new Material(Shader.Find("Standard") ?? Shader.Create("Tests/YamlMatFallback", 2000)) { m_InNativeFile = true };
+            var dirtyShader = Shader.Create("Tests/DirtySubAssetShader", 2450);
+            var nonLeafShader = Shader.Create("Tests/NonLeafSubAssetShader", 2450);
+            var nonLeafGo = new GameObject("NonLeafSubObject");
+            Shader.Register(runtimeShader);
+            Shader.Register(dirtyShader);
+            Shader.Register(nonLeafShader);
+
+            var weakAlc = RunNegativeRetentionControls(
+                runtimeGuid, runtimeShader,
+                yamlGuid, yamlMat,
+                dirtyGuid, dirtyShader,
+                nonLeafGuid, nonLeafShader, nonLeafGo);
+            try
+            {
+                for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.False(weakAlc.IsAlive);
+
+                // Every negative control must take full eviction rather than silently dropping sub-assets.
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(runtimeGuid));
+                Assert.False((bool)runtimeShader);
+                Assert.Null(Shader.Find("Tests/RuntimeSubAssetShader"));
+
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(yamlGuid));
+                Assert.False((bool)yamlMat);
+
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(dirtyGuid));
+                Assert.False((bool)dirtyShader);
+                Assert.Null(Shader.Find("Tests/DirtySubAssetShader"));
+
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(nonLeafGuid));
+                Assert.False((bool)nonLeafShader);
+                Assert.False((bool)nonLeafGo);
+                Assert.Null(Shader.Find("Tests/NonLeafSubAssetShader"));
+            }
+            finally
+            {
+                foreach (var g in new[] { runtimeGuid, yamlGuid, dirtyGuid, nonLeafGuid })
+                    AssetDatabaseRuntime.EvictForDomainReload(g);
+                Shader.Unregister(runtimeShader);
+                Shader.Unregister(dirtyShader);
+                Shader.Unregister(nonLeafShader);
+                if (runtimeShader) Object.DestroyImmediate(runtimeShader);
+                if (yamlMat) Object.DestroyImmediate(yamlMat);
+                if (dirtyShader) Object.DestroyImmediate(dirtyShader);
+                if (nonLeafShader) Object.DestroyImmediate(nonLeafShader);
+                if (nonLeafGo) Object.DestroyImmediate(nonLeafGo);
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference RunNegativeRetentionControls(
+            string runtimeGuid, Shader runtimeShader,
+            string yamlGuid, Material yamlMat,
+            string dirtyGuid, Shader dirtyShader,
+            string nonLeafGuid, Shader nonLeafShader, GameObject nonLeafGo)
+        {
+            var alc = new System.Runtime.Loader.AssemblyLoadContext("NegativeRetentionControlsAlc", isCollectible: true);
+            var weak = new WeakReference(alc, trackResurrection: true);
+            const string runtimeSource = @"
+using UnityEngine;
+public sealed class RuntimeSubAssetData : ScriptableObject { public int value = 7; }
+";
+            const string editorSource = @"
+using UnityEngine;
+public sealed class EditorOnlyMetaData : ScriptableObject { public string tag = ""meta""; }
+";
+            using var runtimeMs = new MemoryStream(CompileCollectibleAssembly("NegativeRuntimeAsm", runtimeSource));
+            using var editorMs = new MemoryStream(CompileCollectibleAssembly("NegativeEditorAsm", editorSource));
+            var runtimeAsm = alc.LoadFromStream(runtimeMs);
+            var editorAsm = alc.LoadFromStream(editorMs);
+
+            var runtimeSub = ScriptableObject.CreateInstance(runtimeAsm.GetType("RuntimeSubAssetData"));
+            var yamlMeta = ScriptableObject.CreateInstance(editorAsm.GetType("EditorOnlyMetaData"));
+            var dirtyMeta = ScriptableObject.CreateInstance(editorAsm.GetType("EditorOnlyMetaData"));
+            EditorUtility.SetDirty(dirtyMeta);
+            var nonLeafMeta = ScriptableObject.CreateInstance(editorAsm.GetType("EditorOnlyMetaData"));
+
+            var runtimeFile = new LoadedFile { Guid = runtimeGuid, Path = "Assets/RuntimeSub.custom", MainObject = runtimeShader };
+            runtimeFile.Objects[4800000] = runtimeShader;
+            runtimeFile.Objects[11400001] = runtimeSub;
+            AssetDatabaseRuntime.AddLoaded(runtimeFile);
+
+            var yamlFile = new LoadedFile { Guid = yamlGuid, Path = "Assets/Graph.mat", MainObject = yamlMat };
+            yamlFile.Objects[2100000] = yamlMat;
+            yamlFile.Objects[11400001] = yamlMeta;
+            AssetDatabaseRuntime.AddLoaded(yamlFile);
+
+            var dirtyFile = new LoadedFile { Guid = dirtyGuid, Path = "Assets/Dirty.shadergraph", MainObject = dirtyShader };
+            dirtyFile.Objects[4800000] = dirtyShader;
+            dirtyFile.Objects[11400001] = dirtyMeta;
+            AssetDatabaseRuntime.AddLoaded(dirtyFile);
+
+            var nonLeafFile = new LoadedFile { Guid = nonLeafGuid, Path = "Assets/NonLeaf.custom", MainObject = nonLeafShader };
+            nonLeafFile.Objects[4800000] = nonLeafShader;
+            nonLeafFile.Objects[100000] = nonLeafGo;
+            nonLeafFile.Objects[11400001] = nonLeafMeta;
+            AssetDatabaseRuntime.AddLoaded(nonLeafFile);
+
+            // Only editorAsm is an Editor assembly; runtimeAsm is a runtime assembly.
+            GameDomain.SetEditorAssemblyForTests(editorAsm, true);
+            try
+            {
+                var captureAndEvict = typeof(EditStartupDomainReload).GetMethod(
+                    "CaptureAndEvictDomainAssets", BindingFlags.Static | BindingFlags.NonPublic);
+                captureAndEvict.Invoke(null, new object[] { alc });
+                EditStartupDomainReload.ClearDomainState(alc);
+            }
+            finally
+            {
+                GameDomain.SetEditorAssemblyForTests(editorAsm, false);
+            }
             alc.Unload();
             return weak;
         }

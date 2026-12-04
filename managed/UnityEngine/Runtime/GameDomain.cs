@@ -153,6 +153,7 @@ namespace Unbound.Runtime
         static Dictionary<string, int> s_ExecutionOrders;
         static bool s_DefaultResolvingHooked;
         static readonly List<Assembly> s_Assemblies = new List<Assembly>();
+        static readonly HashSet<Assembly> s_EditorAssemblies = new HashSet<Assembly>();
         static readonly Dictionary<string, Type> s_ScriptsByGuid = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string Guid, long FileId), Type> s_PluginScripts = new Dictionary<(string, long), Type>();
         static readonly Dictionary<Type, string> s_GuidByScript = new Dictionary<Type, string>();
@@ -162,6 +163,18 @@ namespace Unbound.Runtime
         static int s_Generation;
 
         internal static IReadOnlyList<Assembly> Assemblies() => s_Assemblies;
+
+        /// <summary>Whether <paramref name="assembly"/> is one of the current domain's Editor-only
+        /// script assemblies (not shipped in runtime builds).</summary>
+        internal static bool IsEditorAssembly(Assembly assembly) =>
+            assembly != null && s_EditorAssemblies.Contains(assembly);
+
+        internal static void SetEditorAssemblyForTests(Assembly assembly, bool isEditor)
+        {
+            if (assembly == null) return;
+            if (isEditor) s_EditorAssemblies.Add(assembly);
+            else s_EditorAssemblies.Remove(assembly);
+        }
 
         internal static AssemblyLoadContext CurrentContext => s_Context;
 
@@ -290,6 +303,7 @@ namespace Unbound.Runtime
                 AssemblyLoadContext.Default.Resolving += ResolveFromDefault;
             }
             s_Assemblies.Clear();
+            s_EditorAssemblies.Clear();
             s_Descriptions = assemblies;
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
@@ -319,6 +333,7 @@ namespace Unbound.Runtime
                 if (s_Context.Binds(a))
                 {
                     s_Assemblies.Add(assembly);
+                    if (a.Editor) s_EditorAssemblies.Add(assembly);
                     s_SourcePaths[assembly] = a.SourcePath ?? a.Dll;
                 }
                 IndexScripts(assembly, a);
@@ -334,6 +349,7 @@ namespace Unbound.Runtime
         {
             foreach (var asm in s_Assemblies) s_ShownFiles.Remove(asm);
             s_Assemblies.Clear();
+            s_EditorAssemblies.Clear();
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
             s_PluginScripts.Clear();

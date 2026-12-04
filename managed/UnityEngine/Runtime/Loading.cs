@@ -2749,16 +2749,24 @@ namespace Unbound.Runtime
                 UnityEditor.EditorUtility.ClearDirty(obj);
                 obj.m_Destroyed = true;
             }
+            var removedFileIds = new HashSet<long>();
             for (int i = 0; i < removed.Count; i++)
             {
                 var (fileId, obj) = removed[i];
+                if (obj is Shader evictedShader) Shader.Unregister(evictedShader);
                 if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
                 ObjectDispatch.Destroyed(obj);
                 if (obj is Component comp) comp.OnEngineDestroy();
                 ObjectRegistry.Unregister(obj);
                 file.Objects.Remove(fileId);
-                s_Objects.Remove((guid, fileId));
+                file.SourceObjects?.Remove(obj);
+                removedFileIds.Add(fileId);
             }
+            var objectKeys = new List<(string, long)>();
+            foreach (var key in s_Objects.Keys)
+                if (removedFileIds.Contains(key.Item2) && string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase))
+                    objectKeys.Add(key);
+            foreach (var key in objectKeys) s_Objects.Remove(key);
         }
 
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
