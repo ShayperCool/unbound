@@ -460,7 +460,8 @@ namespace Unbound.Runtime
                 Bool("m_IsReadable", t.isReadable);
                 Bool("m_IsPreProcessed", false);
                 Bool("m_IgnoreMipmapLimit", t.ignoreMipmapLimit);
-                Line(1, "m_MipmapLimitGroupName", t.m_MipmapLimitGroupName ?? "");
+                t.EnsureImportedMipmapLimitGroup();
+                String("m_MipmapLimitGroupName", t.m_MipmapLimitGroupName ?? "");
                 Bool("m_StreamingMipmaps", false);
                 Int("m_StreamingMipmapsPriority", 0);
                 Bool("m_VTOnly", false);

@@ -3015,8 +3015,6 @@ namespace UnityEngine
             {
                 Unbound.Runtime.Stubs.Ignored("QualitySettings texture mipmap limit groups", "are not modelled: a texture of a group follows the global texture mipmap limit");
             }
-            if (Unbound.Runtime.Compat.MipmapLimitGroupsMeasured && HasAnyMipmapLimitGroups)
-                Texture.ResyncGroupedTextures(null);
             anisotropicFiltering = (AnisotropicFiltering)I("anisotropicTextures", (int)anisotropicFiltering);
             antiAliasing = I("antiAliasing", antiAliasing);
             softParticles = B("softParticles", softParticles);

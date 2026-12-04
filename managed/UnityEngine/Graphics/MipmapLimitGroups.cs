@@ -139,8 +139,10 @@ namespace UnityEngine
 
         internal static void Internal_CreateTextureMipmapLimitGroup(string groupName)
         {
-            if (string.IsNullOrEmpty(groupName))
-                throw new ArgumentException("Mipmap limit group name cannot be null or empty.", nameof(groupName));
+            if (groupName == null)
+                throw new ArgumentNullException(nameof(groupName));
+            if (groupName.Length == 0)
+                throw new ArgumentException("Mipmap limit group name cannot be empty.", nameof(groupName));
             if (s_MipmapLimitGroupNames.Contains(groupName))
                 throw new ArgumentException($"A mipmap limit group with name '{groupName}' already exists.", nameof(groupName));
             s_MipmapLimitGroupNames.Add(groupName);
@@ -151,7 +153,9 @@ namespace UnityEngine
 
         internal static void Internal_RemoveTextureMipmapLimitGroup(string groupName)
         {
-            int idx = string.IsNullOrEmpty(groupName) ? -1 : s_MipmapLimitGroupNames.IndexOf(groupName);
+            if (groupName == null)
+                throw new ArgumentNullException(nameof(groupName));
+            int idx = groupName.Length == 0 ? -1 : s_MipmapLimitGroupNames.IndexOf(groupName);
             if (idx < 0)
                 throw new ArgumentException($"Mipmap limit group '{groupName}' does not exist.", nameof(groupName));
             s_MipmapLimitGroupNames.RemoveAt(idx);
@@ -166,8 +170,12 @@ namespace UnityEngine
         internal static string[] Internal_GetTextureMipmapLimitGroups() =>
             s_MipmapLimitGroupNames.Count == 0 ? Array.Empty<string>() : s_MipmapLimitGroupNames.ToArray();
 
-        internal static bool Internal_HasTextureMipmapLimitGroup(string groupName) =>
-            !string.IsNullOrEmpty(groupName) && s_MipmapLimitGroupNames.Contains(groupName);
+        internal static bool Internal_HasTextureMipmapLimitGroup(string groupName)
+        {
+            if (groupName == null)
+                throw new ArgumentNullException(nameof(groupName));
+            return groupName.Length > 0 && s_MipmapLimitGroupNames.Contains(groupName);
+        }
 
         public static TextureMipmapLimitSettings GetTextureMipmapLimitSettings(string groupName)
         {
