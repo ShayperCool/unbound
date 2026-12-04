@@ -100,7 +100,10 @@ namespace UnityEngine
 
         public Texture2D(int width, int height, GraphicsFormat format, int mipCount, TextureCreationFlags flags, MipmapLimitDescriptor mipmapLimitDescriptor)
         {
-            ApplyMipmapLimitDescriptor(mipmapLimitDescriptor);
+            bool useMipmapLimit = mipmapLimitDescriptor.useMipmapLimit;
+            if ((flags & TextureCreationFlags.IgnoreMipmapLimit) != 0)
+                useMipmapLimit = false;
+            ApplyMipmapLimitDescriptor(new MipmapLimitDescriptor(useMipmapLimit, mipmapLimitDescriptor.groupName));
             // A format the device cannot sample is refused: the texture is left destroyed (== null),
             // as the Editor's (measured for A2B10G10R10_UNormPack32 and integer formats on its
             // OpenGLCore device, tests/projects/textureformats .new).
@@ -1123,6 +1126,7 @@ namespace UnityEngine
             anisoLevel = info.AnisoLevel;
             ReadSamplerMetadata();
             m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
+            m_MipmapLimitGroupName = null;
             m_MipmapLimitGroupLoaded = false;
             RegisterImportedMipmapLimitCandidate();
             SyncMipmapLimit();
@@ -1189,8 +1193,19 @@ namespace UnityEngine
             if (fresh.m_NativeHandle != 0 && fresh.m_NativeHandle == m_NativeHandle)
             {
                 uint count = updateCount;
+                bool wasGrouped = m_RegisteredGrouped;
+                bool wasCandidate = m_RegisteredImportedCandidate;
                 Unbound.Runtime.AssetDatabaseRuntime.SwapContent(fresh, this);
+                m_RegisteredGrouped = wasGrouped;
+                m_RegisteredImportedCandidate = wasCandidate;
+                fresh.m_RegisteredGrouped = false;
+                fresh.m_RegisteredImportedCandidate = false;
                 fresh.m_NativeHandle = 0;
+                if (m_MipmapLimitGroupName != null)
+                    RegisterGroupedTexture(this);
+                else if (!m_MipmapLimitGroupLoaded)
+                    RegisterImportedMipmapLimitCandidate();
+                SyncMipmapLimit();
                 // The caller's count, and what the new import's postprocessors applied since it.
                 uint applied = updateCount - m_ImportUpdateCount;
                 m_ImportUpdateCount = count;

@@ -178,8 +178,8 @@ namespace UnityEngine
 
         internal string m_MipmapLimitGroupName;
         internal bool m_MipmapLimitGroupLoaded;
-        bool m_RegisteredGrouped;
-        bool m_RegisteredImportedCandidate;
+        internal bool m_RegisteredGrouped;
+        internal bool m_RegisteredImportedCandidate;
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_GroupedTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_ImportedMipmapTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
 
@@ -247,11 +247,7 @@ namespace UnityEngine
             try
             {
                 var docs = Unbound.Runtime.Native.LoadDocuments("meta:" + guid);
-                if (docs.Count > 0)
-                {
-                    var group = docs[0].Body.Str("mipmapLimitGroupName");
-                    if (!string.IsNullOrEmpty(group)) SetMipmapLimitGroupInternal(group);
-                }
+                SetMipmapLimitGroupInternal(docs.Count > 0 ? docs[0].Body.Str("mipmapLimitGroupName") : null);
             }
             catch (Exception) { }
         }
