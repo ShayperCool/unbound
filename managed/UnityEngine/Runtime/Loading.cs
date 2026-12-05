@@ -2001,10 +2001,11 @@ namespace Unbound.Runtime
                 return seen;
             }
 
-            /// <summary>Whether any object in <paramref name="file"/> directly references any
-            /// object in <paramref name="targets"/> (walking through non-<see cref="Object"/>
-            /// containers such as arrays, lists, dictionaries, and helper structs, and stopping at
-            /// references to other <see cref="Object"/> instances).</summary>
+            /// <summary>Whether any object in <paramref name="file"/> references any object in
+            /// <paramref name="targets"/> (walking through non-<see cref="Object"/> containers such
+            /// as arrays, lists, dictionaries, and helper structs, as well as unpersisted
+            /// <see cref="Object"/> intermediates, and stopping at other persistent
+            /// <see cref="Object"/> boundaries).</summary>
             internal static bool FileReferencesAny(LoadedFile file, HashSet<Object> targets)
             {
                 if (file == null || targets == null || targets.Count == 0) return false;
@@ -2022,7 +2023,11 @@ namespace Unbound.Runtime
                     if (value is null || value is string || value is System.Reflection.MemberInfo || value is System.Reflection.Assembly || value is System.Reflection.Module || value is System.Reflection.Pointer)
                         return false;
                     if (value is Object refObj)
-                        return targets.Contains(refObj);
+                    {
+                        if (targets.Contains(refObj)) return true;
+                        if (!refObj.IsPersistentAsset && seen.Add(refObj)) pending.Push(refObj);
+                        return false;
+                    }
                     if (seen.Add(value)) pending.Push(value);
                     return false;
                 }
