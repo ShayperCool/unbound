@@ -21,8 +21,12 @@ namespace UnityEngine
         internal Bounds m_LocalBounds;
         internal SpeedTreeWindSystem.TerrainTreeWind m_SpeedTreeWind;
         internal bool m_IsBillboard;
+        internal BillboardAsset m_BillboardAsset;
 
         internal override Bounds GetLocalBounds() => m_LocalBounds;
+
+        internal override Material DrawnMaterial(int i, Material material) =>
+            base.DrawnMaterial(i, material ?? m_BillboardAsset?.material);
     }
 
     internal sealed partial class TerrainRenderer : Renderer
@@ -179,6 +183,7 @@ namespace UnityEngine
                 part.Renderer.renderingLayerMask = renderingLayerMask;
                 if (part.Billboard is { } bb)
                 {
+                    if (bb.Asset == null || part.Mesh == null) continue;
                     int from = into.Count;
                     FrameBuilder.AddMeshDraws(part.Renderer, part.Mesh, part.Model, Color.white, camera, into,
                         fallbackSingleMaterial: bb.Asset.material != null);
@@ -205,6 +210,13 @@ namespace UnityEngine
             m_Trees.Clear();
         }
 
+        struct PrototypeTreeCache
+        {
+            internal List<(Renderer Renderer, int Levels)> Parts;
+            internal SpeedTreeWindAsset WindAsset;
+            internal Bounds ProtoBounds;
+        }
+
         internal void BuildTrees(Terrain terrain, TerrainData data, Vector3 origin)
         {
             ClearTreeParts();
@@ -215,9 +227,24 @@ namespace UnityEngine
             var prototypes = data.treePrototypes;
             var size = data.size;
             m_Legacy = new LegacyPrototype[prototypes.Length];
+            var protoCache = new PrototypeTreeCache[prototypes.Length];
             bool anyLegacy = false;
             for (int i = 0; i < prototypes.Length; i++)
-                anyLegacy |= (m_Legacy[i] = TerrainData.IsPersistentPrefab(prototypes[i]?.prefab) ? LegacyOf(prototypes[i]) : null) != null;
+            {
+                var prefab = prototypes[i]?.prefab;
+                if (!TerrainData.IsPersistentPrefab(prefab)) continue;
+                var legacy = LegacyOf(prototypes[i]);
+                m_Legacy[i] = legacy;
+                if (legacy != null) { anyLegacy = true; continue; }
+                var parts = PartsOf(prefab);
+                var windAsset = FindSpeedTreeWindAsset(prefab, parts);
+                protoCache[i] = new PrototypeTreeCache
+                {
+                    Parts = parts,
+                    WindAsset = windAsset,
+                    ProtoBounds = windAsset != null ? PrototypeBounds(prefab, parts) : default,
+                };
+            }
             if (anyLegacy) LayOutAtlas();
             if (anyLegacy && !Compat.RenderingMeasured && Object.FindAnyObjectByType<WindZone>() != null)
                 Warn("terrain trees drawn with the Soft Occlusion or Tree Creator shaders are not bent by wind zones in Unbound.");
@@ -233,22 +260,23 @@ namespace UnityEngine
                     m_Trees.Add(LegacyPart(terrain, legacy, prefab, tree, world, origin));
                     continue;
                 }
+                var cached = protoCache[tree.prototypeIndex];
+                var parts = cached.Parts;
+                if (parts == null || parts.Count == 0) continue;
                 var placement = Matrix4x4.TRS(world, QuaternionMath.AngleAxis(tree.rotation * Mathf.Rad2Deg, Vector3.up), new Vector3(tree.widthScale, tree.heightScale, tree.widthScale))
                     * Matrix4x4.TRS(Vector3.zero, root.rotation, root.localScale);
                 var group = prefab.GetComponent<LODGroup>();
                 var reference = group != null ? placement.MultiplyPoint3x4(group.localReferencePoint) : world;
                 float groupSize = group != null ? group.size * Mathf.Max(Mathf.Abs(root.localScale.x * tree.widthScale), Mathf.Abs(root.localScale.y * tree.heightScale)) : 0f;
-                var parts = PartsOf(prefab);
-                var windAsset = FindSpeedTreeWindAsset(prefab, parts);
                 SpeedTreeWindSystem.TerrainTreeWind treeWind = null;
-                if (windAsset != null)
+                if (cached.WindAsset != null)
                 {
-                    var protoBounds = PrototypeBounds(prefab, parts);
+                    var protoBounds = cached.ProtoBounds;
                     var instanceScale = new Vector3(tree.widthScale, tree.heightScale, tree.widthScale);
                     var worldBounds = new Bounds(
                         world + Vector3.Scale(protoBounds.center, instanceScale),
                         Vector3.Scale(protoBounds.size, new Vector3(Mathf.Abs(instanceScale.x), Mathf.Abs(instanceScale.y), Mathf.Abs(instanceScale.z))));
-                    treeWind = new SpeedTreeWindSystem.TerrainTreeWind(windAsset, worldBounds);
+                    treeWind = new SpeedTreeWindSystem.TerrainTreeWind(cached.WindAsset, worldBounds);
                     m_TerrainWinds.Add(treeWind);
                 }
                 foreach (var (source, levels) in parts)
@@ -259,9 +287,11 @@ namespace UnityEngine
                         if (bbAsset == null || bbAsset.vertexCount == 0 || bbAsset.indexCount == 0) continue;
                         float widthScale = tree.widthScale * root.localScale.x;
                         float heightScale = tree.heightScale * root.localScale.y;
+                        float absWidth = Mathf.Abs(bbAsset.width * widthScale);
+                        float absHeight = Mathf.Abs(bbAsset.height * heightScale);
                         var localBounds = new Bounds(
                             new Vector3(0f, (bbAsset.bottom + bbAsset.height * 0.5f) * heightScale, 0f),
-                            new Vector3(bbAsset.width * widthScale, bbAsset.height * heightScale, bbAsset.width * widthScale));
+                            new Vector3(absWidth, absHeight, absWidth));
                         Mesh bbMesh;
                         using (ObjectRegistry.AsAssets())
                             bbMesh = new Mesh { name = "TerrainBillboard", hideFlags = HideFlags.HideAndDontSave };
@@ -272,6 +302,7 @@ namespace UnityEngine
                         renderer.m_Materials = sourceMats.Length > 0 && sourceMats[0] != null
                             ? sourceMats
                             : (bbAsset.material != null ? new[] { bbAsset.material } : Array.Empty<Material>());
+                        renderer.m_BillboardAsset = bbAsset;
                         renderer.shadowCastingMode = br.shadowCastingMode;
                         renderer.receiveShadows = br.receiveShadows;
                         renderer.motionVectorGenerationMode = br.motionVectorGenerationMode;
@@ -399,9 +430,12 @@ namespace UnityEngine
                 var levels = new Dictionary<Renderer, int>();
                 var lods = group.GetLODs();
                 for (int i = 0; i < lods.Length && i < 31; i++)
+                {
+                    if (lods[i].renderers == null) continue;
                     foreach (var r in lods[i].renderers)
                         if ((r is MeshRenderer || r is BillboardRenderer) && r)
                             levels[r] = (levels.TryGetValue(r, out var bits) ? bits : 0) | (1 << i);
+                }
                 foreach (var pair in levels) result.Add((pair.Key, pair.Value));
                 return result;
             }
@@ -637,6 +671,12 @@ namespace UnityEngine
         static void Warn(string message)
         {
             if (s_Warned.Add(message)) Debug.LogWarning("Unbound: " + message);
+        }
+
+        internal override void OnEngineDisable()
+        {
+            base.OnEngineDisable();
+            foreach (var wind in m_TerrainWinds) SpeedTreeWindSystem.DetachTerrain(wind);
         }
 
         internal override void OnEngineDestroy()

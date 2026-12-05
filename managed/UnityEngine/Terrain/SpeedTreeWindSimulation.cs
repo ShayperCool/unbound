@@ -960,6 +960,9 @@ namespace UnityEngine
         /// <summary>Whether the session has reported a SpeedTree 8 tree's drawer parameters (tests
         /// clear it).</summary>
         internal static bool s_SpeedTree8DrawerReported;
+        /// <summary>Whether the session has reported unmeasured SpeedTree 9 wind on Terrain (tests
+        /// clear it).</summary>
+        internal static bool s_SpeedTree9TerrainReported;
 
         /// <summary>Zeros an instance's parameters from <paramref name="first"/> on.</summary>
         static unsafe void ClearParams(uint* data, in SpeedTreeWindParamsBufferIterator buffer, int at, int first = 0)
@@ -999,10 +1002,10 @@ namespace UnityEngine
         }
 
         /// <summary>Whether a Terrain SpeedTree material disables wind: SpeedTree 7/8 checks
-        /// <c>_WindQuality == 0</c> (or missing), SpeedTree 9 checks all four wind-part flags
-        /// (<c>_WIND_SHARED</c>, <c>_WIND_BRANCH1</c>, <c>_WIND_BRANCH2</c>, <c>_WIND_RIPPLE</c>)
-        /// being zero or missing (Unity 6000.0.71f1, <c>tests/projects/speedtree7wind</c>
-        /// <c>TerrainNoWind</c>).</summary>
+        /// <c>_WindQuality == 0</c> or missing (measured in Unity 6000.0.71f1,
+        /// <c>tests/projects/speedtree7wind</c> <c>TerrainNoWind</c>); SpeedTree 9 checks all four
+        /// wind-part flags (<c>_WIND_SHARED</c>, <c>_WIND_BRANCH1</c>, <c>_WIND_BRANCH2</c>,
+        /// <c>_WIND_RIPPLE</c>) being zero or missing (unmeasured on Terrain).</summary>
         internal static bool ShouldDisableTerrainWind(Material material, SpeedTreeWindAsset asset)
         {
             if (material == null || asset == null) return true;
@@ -1029,6 +1032,11 @@ namespace UnityEngine
             }
             if (isBillboard) return properties;
             var asset = instance.Asset;
+            if (!asset.IsSpeedTree8 && !s_SpeedTree9TerrainReported)
+            {
+                s_SpeedTree9TerrainReported = true;
+                Stubs.Ignored("SpeedTree 9 wind on Terrain", "Terrain SpeedTree 9 wind binding is unmeasured in Unbound");
+            }
             if (ShouldDisableTerrainWind(material, asset)) return properties;
 
             SpeedTreeWindMotion wind;

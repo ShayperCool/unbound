@@ -241,5 +241,167 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(shader);
             }
         }
+
+        [Fact]
+        public void TerrainBillboardHandlesNegativeScaleLateMaterialAndDestroyedAsset()
+        {
+            var shader = Shader.Create("Tests/TerrainBbEdge", 2000);
+            var lateMat = new Material(shader);
+            var bbAsset = new BillboardAsset { width = 4f, height = 8f, bottom = 0f, material = null };
+            bbAsset.SetVertices(new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f) });
+            bbAsset.SetIndices(new ushort[] { 0, 2, 1, 0, 3, 2 });
+            bbAsset.SetImageTexCoords(new[] { new Vector4(0f, 0f, 1f, 1f) });
+
+            var prefab = new GameObject("BbPrefab") { IsPersistentAsset = true };
+            var lodGroup = prefab.AddComponent<LODGroup>();
+            var bbChild = new GameObject("BbChild") { IsPersistentAsset = true };
+            bbChild.transform.SetParent(prefab.transform, false);
+            var br = bbChild.AddComponent<BillboardRenderer>();
+            br.billboard = bbAsset;
+            // Include a LOD with a null renderers array alongside the billboard LOD.
+            lodGroup.m_LODs = new[]
+            {
+                new LOD(0.5f, null),
+                new LOD(0.01f, new Renderer[] { br }),
+            };
+
+            var data = new TerrainData();
+            data.heightmapResolution = 33;
+            data.size = new Vector3(100f, 10f, 100f);
+            data.treePrototypes = new[] { new TreePrototype { prefab = prefab } };
+            data.treeInstances = new[]
+            {
+                new TreeInstance
+                {
+                    position = new Vector3(0.5f, 0f, 0.5f),
+                    widthScale = -2f,
+                    heightScale = -1.5f,
+                    rotation = 0.5f,
+                    color = Color.white,
+                    lightmapColor = Color.white,
+                    prototypeIndex = 0,
+                }
+            };
+            var terrainGo = Terrain.CreateTerrainGameObject(data);
+            var terrain = terrainGo.GetComponent<Terrain>();
+            var camGo = new GameObject("Cam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.orthographic = true;
+            cam.orthographicSize = 50f;
+            camGo.transform.position = new Vector3(50f, 5f, 40f);
+            try
+            {
+                var tr = terrain.Renderer;
+                tr.BuildTrees(terrain, data, terrain.GetPosition());
+
+                // Assign BillboardAsset.material after BuildTrees: DrawnMaterial falls back to it.
+                bbAsset.material = lateMat;
+                var draws = new List<FrameBuilder.DrawItem>();
+                var ctx = new FrameBuilder.CameraContext { Camera = cam, Position = cam.transform.position, Forward = cam.transform.forward };
+                tr.CollectTrees(terrain, data, ctx, draws);
+                Assert.Single(draws);
+                Assert.Same(lateMat, draws[0].Material);
+                // Negative scale must still yield non-negative AABB extents.
+                Assert.True(draws[0].Renderer.localBounds.extents.x >= 0f);
+                Assert.True(draws[0].Renderer.localBounds.extents.y >= 0f);
+                Assert.True(draws[0].Renderer.localBounds.extents.z >= 0f);
+
+                // Destroying the BillboardAsset suppresses subsequent draws safely.
+                Object.DestroyImmediate(bbAsset);
+                draws.Clear();
+                tr.CollectTrees(terrain, data, ctx, draws);
+                Assert.Empty(draws);
+            }
+            finally
+            {
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(terrainGo);
+                Object.DestroyImmediate(data);
+                Object.DestroyImmediate(prefab);
+                if (bbAsset) Object.DestroyImmediate(bbAsset);
+                Object.DestroyImmediate(lateMat);
+                Object.DestroyImmediate(shader);
+            }
+        }
+
+        [Fact]
+        public void DisablingTerrainDetachesActiveSpeedTreeLocalWinds()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var shader = Shader.Create("Tests/TerrainDisableWind", 2000);
+            var mat = new Material(shader);
+            mat.SetFloat("_WindQuality", 4f);
+            var mesh = new Mesh
+            {
+                vertices = new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 4f, 0f) },
+                triangles = new[] { 0, 1, 2 },
+            };
+            mesh.RecalculateBounds();
+            var asset = new SpeedTreeWindAsset(MakeConfig8());
+
+            var prefab = new GameObject("MeshTreePrefab") { IsPersistentAsset = true };
+            prefab.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mr = prefab.AddComponent<MeshRenderer>();
+            mr.sharedMaterials = new[] { mat };
+            prefab.AddComponent<Tree>().windAsset = asset;
+
+            var data = new TerrainData();
+            data.heightmapResolution = 33;
+            data.size = new Vector3(100f, 10f, 100f);
+            data.treePrototypes = new[] { new TreePrototype { prefab = prefab } };
+            data.treeInstances = new[]
+            {
+                new TreeInstance
+                {
+                    position = new Vector3(0.5f, 0f, 0.5f),
+                    widthScale = 1f,
+                    heightScale = 1f,
+                    rotation = 0f,
+                    color = Color.white,
+                    lightmapColor = Color.white,
+                    prototypeIndex = 0,
+                }
+            };
+            var terrainGo = Terrain.CreateTerrainGameObject(data);
+            var terrain = terrainGo.GetComponent<Terrain>();
+            var sphereGo = new GameObject("DisableSphere");
+            sphereGo.transform.position = new Vector3(50f, 1f, 50f);
+            var sphere = sphereGo.AddComponent<WindZone>();
+            sphere.mode = WindZoneMode.Spherical;
+            sphere.radius = 10f;
+            sphere.windMain = 1f;
+            var camGo = new GameObject("DisableCam");
+            var cam = camGo.AddComponent<Camera>();
+            camGo.transform.position = new Vector3(50f, 2f, 40f);
+            try
+            {
+                var tr = terrain.Renderer;
+                var draws = new List<FrameBuilder.DrawItem>();
+                var ctx = new FrameBuilder.CameraContext { Camera = cam, Position = cam.transform.position, Forward = cam.transform.forward };
+                tr.CollectTrees(terrain, data, ctx, draws);
+                Assert.Single(draws);
+                var treeRenderer = Assert.IsType<TreeRenderer>(draws[0].Renderer);
+                Assert.NotNull(treeRenderer.m_SpeedTreeWind);
+
+                using (DrawPropertyPool.Begin())
+                    SpeedTreeWindSystem.Apply(treeRenderer, mat, null);
+                Assert.NotNull(treeRenderer.m_SpeedTreeWind.Local);
+
+                terrain.enabled = false;
+                Assert.Null(treeRenderer.m_SpeedTreeWind.Local);
+            }
+            finally
+            {
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(sphereGo);
+                Object.DestroyImmediate(terrainGo);
+                Object.DestroyImmediate(data);
+                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(asset);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
+        }
     }
 }
