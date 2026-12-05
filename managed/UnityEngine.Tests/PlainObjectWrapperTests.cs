@@ -1,23 +1,53 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
+using Unbound.Runtime;
 using Xunit;
 
 namespace UnityEngine.Tests
 {
-    /// <summary>A class deriving from Object outside the engine (unmeasured: stays an object).</summary>
+    /// <summary>A class deriving directly from Object outside the engine (Unity 6000.0.71f1,
+    /// tests/projects/objectnew: uncreated wrapper when constructed with <c>new</c>).</summary>
     public class PlainObjectSubclass : Object
     {
     }
 
-    /// <summary>A plain Object made with <c>new</c> has no engine object behind it (Unity 6000.0.71f1,
-    /// tests/projects/defaultstate UnityEngine.Object rows).</summary>
+    public class DirectNewScriptableObject : ScriptableObject
+    {
+        public int FieldInit = 42;
+        public int CtorValue;
+        public int SeenFieldInAwake;
+        public int SeenCtorValueInAwake;
+        public bool AwakeCalled;
+        public bool OnEnableCalled;
+        public DirectNewScriptableObject() { CtorValue = 99; }
+        void Awake() { AwakeCalled = true; SeenFieldInAwake = FieldInit; SeenCtorValueInAwake = CtorValue; }
+        void OnEnable() => OnEnableCalled = true;
+    }
+
+    /// <summary>Objects and ScriptableObjects made with <c>new</c> (Unity 6000.0.71f1,
+    /// tests/projects/defaultstate and tests/projects/objectnew).</summary>
+    [Collection("Serial")]
     public class PlainObjectWrapperTests : IDisposable
     {
         readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
 
         public void Dispose() => m_Release.Dispose();
 
+        sealed class NestedScriptable : ScriptableObject { }
+
+        sealed class CaptureLogs : ILogHandler
+        {
+            internal readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogFormat(LogType type, Object context, string format, params object[] args) =>
+                Entries.Add((type, string.Format(format, args)));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception.Message));
+        }
+
         [Fact]
-        public void APlainObjectsNameAndHideFlagsThrow()
+        public void PlainAndUserDerivedObjectsMadeWithNewAreUncreated()
         {
             var o = new Object();
             Assert.Throws<NullReferenceException>(() => o.name);
@@ -25,19 +55,34 @@ namespace UnityEngine.Tests
             Assert.Throws<NullReferenceException>(() => o.name = "x");
             Assert.True(o == null);
             Assert.Equal(0, o.GetInstanceID());
-            // Only the measured plain Object: a class derived from it outside the engine is unmeasured
-            // and stays an object (docs/COMPATIBILITY_GAPS.md, `Object` made with `new`).
+            Assert.Equal("null", o.ToString());
+
+            // Non-engine classes deriving directly from UnityEngine.Object are also uncreated wrappers
+            // when made with `new` (tests/projects/objectnew).
             var subclass = new PlainObjectSubclass();
-            Assert.Equal("", subclass.name);
-            Assert.False(subclass == null);
+            Assert.Throws<NullReferenceException>(() => subclass.name);
+            Assert.Throws<NullReferenceException>(() => subclass.hideFlags);
+            Assert.True(subclass == null);
+            Assert.True(o == subclass);
+            Assert.Equal(0, subclass.GetInstanceID());
+            Assert.Equal("null", subclass.ToString());
             Object.DestroyImmediate(subclass);
+
+            // Unmeasured release families retain the legacy live wrapper behavior.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var unmeasured = new PlainObjectSubclass();
+                Assert.False(unmeasured == null);
+                Assert.Equal("", unmeasured.name);
+                Object.DestroyImmediate(unmeasured);
+            }
         }
 
         [Fact]
-        public void TheEnginesOwnPlainObjectsAreLive()
+        public void TheEnginesOwnPlainObjectsAreLiveAndObjectFactoryRejectsDirectObjectTypes()
         {
             // PrefabUtility.GetPrefabInstanceHandle's object (tests/projects/editorcallbacks: a live
-            // handle) and ObjectFactory's plain Object are made by the engine.
+            // handle) is made by the engine with backing.
             foreach (bool inAsset in new[] { false, true })
             {
                 var handle = new Unbound.Runtime.PrefabInstanceData { InAsset = inAsset }.Handle;
@@ -47,13 +92,94 @@ namespace UnityEngine.Tests
                 Assert.Equal("", handle.name);
                 Object.DestroyImmediate(handle, true);
             }
+            // ObjectFactory.CreateInstance refuses UnityEngine.Object and direct subclasses
+            // (tests/projects/objectnew factoryPlainObject / factoryUserDirectObject).
             foreach (var type in new[] { typeof(Object), typeof(PlainObjectSubclass) })
             {
-                var made = UnityEditor.ObjectFactory.CreateInstance(type);
-                Assert.False(made == null);
-                Assert.IsType(type, made);
-                Assert.Equal("", made.name);
-                Object.DestroyImmediate(made);
+                var ex = Assert.Throws<ArgumentException>(() => UnityEditor.ObjectFactory.CreateInstance(type));
+                Assert.Equal("Creating instances of types that inherit from UnityEngine.Object is not supported.", ex.Message);
+            }
+        }
+
+        [Fact]
+        public void DirectNewScriptableObjectWarnsRunsLifecycleInsideBaseCtorAndChecksMainThread()
+        {
+            var prevHandler = Debug.unityLogger.logHandler;
+            var logs = new CaptureLogs();
+            Debug.unityLogger.logHandler = logs;
+            try
+            {
+                var direct = new DirectNewScriptableObject();
+                try
+                {
+                    Assert.False(direct == null);
+                    Assert.NotEqual(0, direct.GetInstanceID());
+                    Assert.True(direct.AwakeCalled);
+                    Assert.True(direct.OnEnableCalled);
+                    Assert.Equal(42, direct.SeenFieldInAwake);
+                    Assert.Equal(0, direct.SeenCtorValueInAwake);
+                    Assert.Equal(99, direct.CtorValue);
+                    var warn = Assert.Single(logs.Entries);
+                    Assert.Equal(LogType.Warning, warn.Type);
+                    Assert.Equal(
+                        "UnityEngine.Tests.DirectNewScriptableObject must be instantiated using the ScriptableObject.CreateInstance method instead of new DirectNewScriptableObject.",
+                        warn.Message);
+                }
+                finally { Object.DestroyImmediate(direct); }
+
+                // Nested types report bare Type.Name in warning and ToString() (tests/projects/objectnew).
+                logs.Entries.Clear();
+                var nested = new NestedScriptable();
+                try
+                {
+                    nested.name = "N";
+                    Assert.Equal("N (NestedScriptable)", nested.ToString());
+                    var warn = Assert.Single(logs.Entries);
+                    Assert.Equal(LogType.Warning, warn.Type);
+                    Assert.Equal(
+                        "NestedScriptable must be instantiated using the ScriptableObject.CreateInstance method instead of new NestedScriptable.",
+                        warn.Message);
+                }
+                finally { Object.DestroyImmediate(nested); }
+
+                // CreateInstance emits no warning and runs Awake after the derived constructor body.
+                logs.Entries.Clear();
+                var created = ScriptableObject.CreateInstance<DirectNewScriptableObject>();
+                try
+                {
+                    Assert.Empty(logs.Entries);
+                    Assert.True(created.AwakeCalled);
+                    Assert.True(created.OnEnableCalled);
+                    Assert.Equal(42, created.SeenFieldInAwake);
+                    Assert.Equal(99, created.SeenCtorValueInAwake);
+                }
+                finally { Object.DestroyImmediate(created); }
+
+                // Main-thread check on direct `new ScriptableObject()`.
+                var mainThreadField = typeof(PlayerLoopDriver).GetField("s_MainThreadId", BindingFlags.Static | BindingFlags.NonPublic);
+                int prevMainThread = (int)mainThreadField.GetValue(null);
+                mainThreadField.SetValue(null, Environment.CurrentManagedThreadId);
+                try
+                {
+                    Exception workerEx = null;
+                    var worker = new Thread(() =>
+                    {
+                        try { _ = new DirectNewScriptableObject(); }
+                        catch (Exception ex) { workerEx = ex; }
+                    });
+                    worker.Start();
+                    worker.Join();
+                    Assert.IsType<UnityException>(workerEx);
+                    Assert.Contains("ScriptableObject.ctor can only be called from the main thread.", workerEx.Message);
+                }
+                finally
+                {
+                    mainThreadField.SetValue(null, prevMainThread);
+                }
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
             }
         }
 
