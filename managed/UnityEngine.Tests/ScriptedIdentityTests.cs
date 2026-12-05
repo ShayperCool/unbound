@@ -11,7 +11,7 @@ namespace UnityEngine.Tests
         readonly string m_Release = ProjectInfo.UnityVersion;
         public ScriptedIdentityTests() => ProjectInfo.UnityVersion = "6000.0.71f1";
         public void Dispose() => ProjectInfo.UnityVersion = m_Release;
-        sealed class LightmapParameters : Object { }
+        sealed class LightmapParameters : ScriptableObject { }
 
         static System.Collections.Generic.List<(int ClassId,long FileId,string Name)> Table(string fields) =>
             ScriptedImports.NameTable(TestYaml.DocumentBody("ScriptedImporter:\n"+fields));
@@ -64,7 +64,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void MatchingClassNamesFromGameAssembliesAreNotBuiltinClasses()
         {
-            var lighting=new LightmapParameters();
+            var lighting=ScriptableObject.CreateInstance<LightmapParameters>();
             try { Assert.Equal(ScriptedImports.FileId("Lighting",lighting),ScriptedImports.FileId("Lighting",lighting,Table(Modern(1113,1234567,"Lighting")))); }
             finally { Object.DestroyImmediate(lighting); }
         }

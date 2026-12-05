@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/objectnew/run.py gate"
+  ],
+  "summary": "objectnew: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/Object.cs",
+    "managed/UnityEngine/Core/Object.Creation.cs",
+    "managed/UnityEngine/Core/ScriptableObject.cs",
+    "managed/UnityEngine/Core/Component.cs",
+    "managed/UnityEngine/Core/MonoBehaviour.cs",
+    "managed/UnityEngine/Runtime/ObjectConstruction.cs"
+  ]
+}

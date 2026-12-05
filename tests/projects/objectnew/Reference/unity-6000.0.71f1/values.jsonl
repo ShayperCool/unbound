@@ -1,0 +1,293 @@
+{"k":"plainObject.ctorEx","v":"none"}
+{"k":"plainObject.ctorLogs","v":""}
+{"k":"plainObject.idZero","v":"True"}
+{"k":"plainObject.hashZero","v":"True"}
+{"k":"plainObject.bool","v":"False"}
+{"k":"plainObject.eqNull","v":"True"}
+{"k":"plainObject.eqSelf","v":"True"}
+{"k":"plainObject.equalsNull","v":"True"}
+{"k":"plainObject.equalsSelf","v":"True"}
+{"k":"plainObject.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"plainObject.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"plainObject.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"plainObject.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"plainObject.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"plainObject.toString","v":"ok:null"}
+{"k":"plainObject.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"plainObject.destroyEx","v":"none"}
+{"k":"plainObject.destroyLogs","v":""}
+{"k":"userDirectObject.ctorEx","v":"none"}
+{"k":"userDirectObject.ctorLogs","v":""}
+{"k":"userDirectObject.idZero","v":"True"}
+{"k":"userDirectObject.hashZero","v":"True"}
+{"k":"userDirectObject.bool","v":"False"}
+{"k":"userDirectObject.eqNull","v":"True"}
+{"k":"userDirectObject.eqSelf","v":"True"}
+{"k":"userDirectObject.equalsNull","v":"True"}
+{"k":"userDirectObject.equalsSelf","v":"True"}
+{"k":"userDirectObject.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDirectObject.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDirectObject.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDirectObject.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDirectObject.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDirectObject.toString","v":"ok:null"}
+{"k":"userDirectObject.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userDirectObject.destroyEx","v":"none"}
+{"k":"userDirectObject.destroyLogs","v":""}
+{"k":"userDerivedObject.ctorEx","v":"none"}
+{"k":"userDerivedObject.ctorLogs","v":""}
+{"k":"userDerivedObject.idZero","v":"True"}
+{"k":"userDerivedObject.hashZero","v":"True"}
+{"k":"userDerivedObject.bool","v":"False"}
+{"k":"userDerivedObject.eqNull","v":"True"}
+{"k":"userDerivedObject.eqSelf","v":"True"}
+{"k":"userDerivedObject.equalsNull","v":"True"}
+{"k":"userDerivedObject.equalsSelf","v":"True"}
+{"k":"userDerivedObject.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDerivedObject.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDerivedObject.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDerivedObject.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDerivedObject.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userDerivedObject.toString","v":"ok:null"}
+{"k":"userDerivedObject.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userDerivedObject.destroyEx","v":"none"}
+{"k":"userDerivedObject.destroyLogs","v":""}
+{"k":"userNamespacedObject.ctorEx","v":"none"}
+{"k":"userNamespacedObject.ctorLogs","v":""}
+{"k":"userNamespacedObject.idZero","v":"True"}
+{"k":"userNamespacedObject.hashZero","v":"True"}
+{"k":"userNamespacedObject.bool","v":"False"}
+{"k":"userNamespacedObject.eqNull","v":"True"}
+{"k":"userNamespacedObject.eqSelf","v":"True"}
+{"k":"userNamespacedObject.equalsNull","v":"True"}
+{"k":"userNamespacedObject.equalsSelf","v":"True"}
+{"k":"userNamespacedObject.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNamespacedObject.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNamespacedObject.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNamespacedObject.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNamespacedObject.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNamespacedObject.toString","v":"ok:null"}
+{"k":"userNamespacedObject.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userNamespacedObject.destroyEx","v":"none"}
+{"k":"userNamespacedObject.destroyLogs","v":""}
+{"k":"userNestedObject.ctorEx","v":"none"}
+{"k":"userNestedObject.ctorLogs","v":""}
+{"k":"userNestedObject.idZero","v":"True"}
+{"k":"userNestedObject.hashZero","v":"True"}
+{"k":"userNestedObject.bool","v":"False"}
+{"k":"userNestedObject.eqNull","v":"True"}
+{"k":"userNestedObject.eqSelf","v":"True"}
+{"k":"userNestedObject.equalsNull","v":"True"}
+{"k":"userNestedObject.equalsSelf","v":"True"}
+{"k":"userNestedObject.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNestedObject.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNestedObject.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNestedObject.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNestedObject.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userNestedObject.toString","v":"ok:null"}
+{"k":"userNestedObject.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userNestedObject.destroyEx","v":"none"}
+{"k":"userNestedObject.destroyLogs","v":""}
+{"k":"userComponent.ctorEx","v":"none"}
+{"k":"userComponent.ctorLogs","v":""}
+{"k":"userComponent.idZero","v":"True"}
+{"k":"userComponent.hashZero","v":"True"}
+{"k":"userComponent.bool","v":"False"}
+{"k":"userComponent.eqNull","v":"True"}
+{"k":"userComponent.eqSelf","v":"True"}
+{"k":"userComponent.equalsNull","v":"True"}
+{"k":"userComponent.equalsSelf","v":"True"}
+{"k":"userComponent.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userComponent.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userComponent.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userComponent.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userComponent.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userComponent.toString","v":"ok:null"}
+{"k":"userComponent.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userComponent.destroyEx","v":"none"}
+{"k":"userComponent.destroyLogs","v":""}
+{"k":"userBehaviour.ctorEx","v":"none"}
+{"k":"userBehaviour.ctorLogs","v":""}
+{"k":"userBehaviour.idZero","v":"True"}
+{"k":"userBehaviour.hashZero","v":"True"}
+{"k":"userBehaviour.bool","v":"False"}
+{"k":"userBehaviour.eqNull","v":"True"}
+{"k":"userBehaviour.eqSelf","v":"True"}
+{"k":"userBehaviour.equalsNull","v":"True"}
+{"k":"userBehaviour.equalsSelf","v":"True"}
+{"k":"userBehaviour.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userBehaviour.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userBehaviour.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userBehaviour.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userBehaviour.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userBehaviour.toString","v":"ok:null"}
+{"k":"userBehaviour.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userBehaviour.destroyEx","v":"none"}
+{"k":"userBehaviour.destroyLogs","v":""}
+{"k":"userMonoBehaviour.ctorEx","v":"none"}
+{"k":"userMonoBehaviour.ctorLogs","v":"Warning:You are trying to create a MonoBehaviour using the 'new' keyword.  This is not allowed.  MonoBehaviours can only be added using AddComponent(). Alternatively, your script can inherit from ScriptableObject or no base class at all"}
+{"k":"userMonoBehaviour.idZero","v":"True"}
+{"k":"userMonoBehaviour.hashZero","v":"True"}
+{"k":"userMonoBehaviour.bool","v":"False"}
+{"k":"userMonoBehaviour.eqNull","v":"True"}
+{"k":"userMonoBehaviour.eqSelf","v":"True"}
+{"k":"userMonoBehaviour.equalsNull","v":"True"}
+{"k":"userMonoBehaviour.equalsSelf","v":"True"}
+{"k":"userMonoBehaviour.nameGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userMonoBehaviour.nameSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userMonoBehaviour.nameAfterSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userMonoBehaviour.hideFlagsGet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userMonoBehaviour.hideFlagsSet","v":"ex:System.NullReferenceException:Object reference not set to an instance of an object."}
+{"k":"userMonoBehaviour.toString","v":"ok:null"}
+{"k":"userMonoBehaviour.instantiate","v":"ex:System.ArgumentNullException:Value cannot be null.\\nParameter name: data"}
+{"k":"userMonoBehaviour.destroyEx","v":"none"}
+{"k":"userMonoBehaviour.destroyLogs","v":""}
+{"k":"uncreatedEq.plain_userDirect","v":"True"}
+{"k":"uncreatedEq.userDirect_userDerived","v":"True"}
+{"k":"uncreatedEq.userDirect_userComp","v":"True"}
+{"k":"uncreatedEq.plain_equals_userDirect","v":"True"}
+{"k":"plainSO.ctorEx","v":"none"}
+{"k":"plainSO.ctorLogs","v":"Warning:UnityEngine.ScriptableObject must be instantiated using the ScriptableObject.CreateInstance method instead of new ScriptableObject."}
+{"k":"plainSO.idZero","v":"False"}
+{"k":"plainSO.hashZero","v":"False"}
+{"k":"plainSO.bool","v":"True"}
+{"k":"plainSO.eqNull","v":"False"}
+{"k":"plainSO.eqSelf","v":"True"}
+{"k":"plainSO.equalsNull","v":"False"}
+{"k":"plainSO.equalsSelf","v":"True"}
+{"k":"plainSO.nameGet","v":"ok:"}
+{"k":"plainSO.nameSet","v":"ok"}
+{"k":"plainSO.nameAfterSet","v":"ok:ProbeName"}
+{"k":"plainSO.hideFlagsGet","v":"ok:None"}
+{"k":"plainSO.hideFlagsSet","v":"ok"}
+{"k":"plainSO.toString","v":"ok:ProbeName (UnityEngine.ScriptableObject)"}
+{"k":"plainSO.instantiate","v":"ok:alive=True"}
+{"k":"plainSO.destroyEx","v":"none"}
+{"k":"plainSO.destroyLogs","v":""}
+{"k":"newGUISkin.ctorEx","v":"none"}
+{"k":"newGUISkin.ctorLogs","v":"Warning:UnityEngine.GUISkin must be instantiated using the ScriptableObject.CreateInstance method instead of new GUISkin. || Log:custom styles is null"}
+{"k":"newGUISkin.idZero","v":"False"}
+{"k":"newGUISkin.hashZero","v":"False"}
+{"k":"newGUISkin.bool","v":"True"}
+{"k":"newGUISkin.eqNull","v":"False"}
+{"k":"newGUISkin.eqSelf","v":"True"}
+{"k":"newGUISkin.equalsNull","v":"False"}
+{"k":"newGUISkin.equalsSelf","v":"True"}
+{"k":"newGUISkin.nameGet","v":"ok:"}
+{"k":"newGUISkin.nameSet","v":"ok"}
+{"k":"newGUISkin.nameAfterSet","v":"ok:ProbeName"}
+{"k":"newGUISkin.hideFlagsGet","v":"ok:None"}
+{"k":"newGUISkin.hideFlagsSet","v":"ok"}
+{"k":"newGUISkin.toString","v":"ok:ProbeName (UnityEngine.GUISkin)"}
+{"k":"newGUISkin.instantiate","v":"ok:alive=True"}
+{"k":"newGUISkin.destroyEx","v":"none"}
+{"k":"newGUISkin.destroyLogs","v":""}
+{"k":"newStyleSheet.ctorEx","v":"none"}
+{"k":"newStyleSheet.ctorLogs","v":"Warning:UnityEngine.UIElements.StyleSheet must be instantiated using the ScriptableObject.CreateInstance method instead of new StyleSheet."}
+{"k":"newStyleSheet.idZero","v":"False"}
+{"k":"newStyleSheet.hashZero","v":"False"}
+{"k":"newStyleSheet.bool","v":"True"}
+{"k":"newStyleSheet.eqNull","v":"False"}
+{"k":"newStyleSheet.eqSelf","v":"True"}
+{"k":"newStyleSheet.equalsNull","v":"False"}
+{"k":"newStyleSheet.equalsSelf","v":"True"}
+{"k":"newStyleSheet.nameGet","v":"ok:"}
+{"k":"newStyleSheet.nameSet","v":"ok"}
+{"k":"newStyleSheet.nameAfterSet","v":"ok:ProbeName"}
+{"k":"newStyleSheet.hideFlagsGet","v":"ok:None"}
+{"k":"newStyleSheet.hideFlagsSet","v":"ok"}
+{"k":"newStyleSheet.toString","v":"ok:ProbeName (UnityEngine.UIElements.StyleSheet)"}
+{"k":"newStyleSheet.instantiate","v":"ok:alive=True"}
+{"k":"newStyleSheet.destroyEx","v":"none"}
+{"k":"newStyleSheet.destroyLogs","v":""}
+{"k":"newUserSO.awake","v":"True"}
+{"k":"newUserSO.onEnable","v":"True"}
+{"k":"newUserSO.seenFieldInAwake","v":"42"}
+{"k":"newUserSO.seenCtorValueInAwake","v":"0"}
+{"k":"newUserSO.ctorEx","v":"none"}
+{"k":"newUserSO.ctorLogs","v":"Warning:UserScriptableObject must be instantiated using the ScriptableObject.CreateInstance method instead of new UserScriptableObject."}
+{"k":"newUserSO.idZero","v":"False"}
+{"k":"newUserSO.hashZero","v":"False"}
+{"k":"newUserSO.bool","v":"True"}
+{"k":"newUserSO.eqNull","v":"False"}
+{"k":"newUserSO.eqSelf","v":"True"}
+{"k":"newUserSO.equalsNull","v":"False"}
+{"k":"newUserSO.equalsSelf","v":"True"}
+{"k":"newUserSO.nameGet","v":"ok:"}
+{"k":"newUserSO.nameSet","v":"ok"}
+{"k":"newUserSO.nameAfterSet","v":"ok:ProbeName"}
+{"k":"newUserSO.hideFlagsGet","v":"ok:None"}
+{"k":"newUserSO.hideFlagsSet","v":"ok"}
+{"k":"newUserSO.toString","v":"ok:ProbeName (UserScriptableObject)"}
+{"k":"newUserSO.instantiate","v":"ok:alive=True"}
+{"k":"newUserSO.destroyEx","v":"none"}
+{"k":"newUserSO.destroyLogs","v":""}
+{"k":"newNamespacedSO.awake","v":"True"}
+{"k":"newNamespacedSO.onEnable","v":"True"}
+{"k":"newNamespacedSO.ctorEx","v":"none"}
+{"k":"newNamespacedSO.ctorLogs","v":"Warning:ProbeNs.UserNamespacedSO must be instantiated using the ScriptableObject.CreateInstance method instead of new UserNamespacedSO."}
+{"k":"newNamespacedSO.idZero","v":"False"}
+{"k":"newNamespacedSO.hashZero","v":"False"}
+{"k":"newNamespacedSO.bool","v":"True"}
+{"k":"newNamespacedSO.eqNull","v":"False"}
+{"k":"newNamespacedSO.eqSelf","v":"True"}
+{"k":"newNamespacedSO.equalsNull","v":"False"}
+{"k":"newNamespacedSO.equalsSelf","v":"True"}
+{"k":"newNamespacedSO.nameGet","v":"ok:"}
+{"k":"newNamespacedSO.nameSet","v":"ok"}
+{"k":"newNamespacedSO.nameAfterSet","v":"ok:ProbeName"}
+{"k":"newNamespacedSO.hideFlagsGet","v":"ok:None"}
+{"k":"newNamespacedSO.hideFlagsSet","v":"ok"}
+{"k":"newNamespacedSO.toString","v":"ok:ProbeName (ProbeNs.UserNamespacedSO)"}
+{"k":"newNamespacedSO.instantiate","v":"ok:alive=True"}
+{"k":"newNamespacedSO.destroyEx","v":"none"}
+{"k":"newNamespacedSO.destroyLogs","v":""}
+{"k":"newNestedSO.ctorEx","v":"none"}
+{"k":"newNestedSO.ctorLogs","v":"Warning:NestedSO must be instantiated using the ScriptableObject.CreateInstance method instead of new NestedSO."}
+{"k":"newNestedSO.idZero","v":"False"}
+{"k":"newNestedSO.hashZero","v":"False"}
+{"k":"newNestedSO.bool","v":"True"}
+{"k":"newNestedSO.eqNull","v":"False"}
+{"k":"newNestedSO.eqSelf","v":"True"}
+{"k":"newNestedSO.equalsNull","v":"False"}
+{"k":"newNestedSO.equalsSelf","v":"True"}
+{"k":"newNestedSO.nameGet","v":"ok:"}
+{"k":"newNestedSO.nameSet","v":"ok"}
+{"k":"newNestedSO.nameAfterSet","v":"ok:ProbeName"}
+{"k":"newNestedSO.hideFlagsGet","v":"ok:None"}
+{"k":"newNestedSO.hideFlagsSet","v":"ok"}
+{"k":"newNestedSO.toString","v":"ok:ProbeName (NestedSO)"}
+{"k":"newNestedSO.instantiate","v":"ok:alive=True"}
+{"k":"newNestedSO.destroyEx","v":"none"}
+{"k":"newNestedSO.destroyLogs","v":""}
+{"k":"createInstanceSO.awake","v":"True"}
+{"k":"createInstanceSO.onEnable","v":"True"}
+{"k":"createInstanceSO.seenFieldInAwake","v":"42"}
+{"k":"createInstanceSO.seenCtorValueInAwake","v":"99"}
+{"k":"createInstanceSO.ctorEx","v":"none"}
+{"k":"createInstanceSO.ctorLogs","v":""}
+{"k":"createInstanceSO.idZero","v":"False"}
+{"k":"createInstanceSO.hashZero","v":"False"}
+{"k":"createInstanceSO.bool","v":"True"}
+{"k":"createInstanceSO.eqNull","v":"False"}
+{"k":"createInstanceSO.eqSelf","v":"True"}
+{"k":"createInstanceSO.equalsNull","v":"False"}
+{"k":"createInstanceSO.equalsSelf","v":"True"}
+{"k":"createInstanceSO.nameGet","v":"ok:"}
+{"k":"createInstanceSO.nameSet","v":"ok"}
+{"k":"createInstanceSO.nameAfterSet","v":"ok:ProbeName"}
+{"k":"createInstanceSO.hideFlagsGet","v":"ok:None"}
+{"k":"createInstanceSO.hideFlagsSet","v":"ok"}
+{"k":"createInstanceSO.toString","v":"ok:ProbeName (UserScriptableObject)"}
+{"k":"createInstanceSO.instantiate","v":"ok:alive=True"}
+{"k":"createInstanceSO.destroyEx","v":"none"}
+{"k":"createInstanceSO.destroyLogs","v":""}
+{"k":"factoryPlainObject.ctorEx","v":"System.ArgumentException:Creating instances of types that inherit from UnityEngine.Object is not supported."}
+{"k":"factoryPlainObject.ctorLogs","v":""}
+{"k":"factoryUserDirectObject.ctorEx","v":"System.ArgumentException:Creating instances of types that inherit from UnityEngine.Object is not supported."}
+{"k":"factoryUserDirectObject.ctorLogs","v":""}
+{"k":"worker.newPlainObject","v":"ok"}
+{"k":"worker.newUserDirectObject","v":"ok"}
+{"k":"worker.newUserSO","v":"ex:UnityEngine.UnityException:ScriptableObject.ctor can only be called from the main thread.\\nConstructors and field initializers will be executed from the loading thread when loading a scene.\\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"worker.newUserMonoBehaviour","v":"ok"}
+{"k":"complete","v":true}
