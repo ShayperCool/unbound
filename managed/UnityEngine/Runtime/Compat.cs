@@ -1967,6 +1967,16 @@ namespace Unbound.Runtime
         /// reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
         internal static bool MipmapLimitGroupsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>In-place <see cref="UnityEditor.TextureImporter"/> and
+        /// <see cref="UnityEditor.ModelImporter"/> reimports (via <c>SaveAndReimport</c>,
+        /// <c>AssetDatabase.Refresh</c>, and <c>AssetDatabase.ImportAsset</c>, preserving object
+        /// identities and instance IDs while adding or destroying texture Sprite sub-assets) and
+        /// <see cref="UnityEditor.ShaderUtil"/> compiler message queries/clearing, measured on
+        /// Unity 6000.0.71f1 (<c>tests/projects/importerreimport</c>). Other release families keep
+        /// the previous unmeasured behaviour.</summary>
+        internal const string ImporterReimportFamily = "6000.0";
+        internal static bool ImporterReimportMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

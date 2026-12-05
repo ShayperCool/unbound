@@ -330,6 +330,11 @@ namespace UnityEditor
                     if (string.IsNullOrEmpty(canonical)) canonical = path;
                     if (!unloaded && Compat.PackageExtractCompressMeasured && Kind(canonical) == "model")
                         AssetImporter.Evict(canonical);
+                    if (Compat.ImporterReimportMeasured)
+                    {
+                        ImporterMeta.ClearNativeImportSettings(canonical);
+                        AssetImporter.Evict(canonical);
+                    }
                     if (!unloaded && Compat.PackageExtractCompressMeasured && IsModelImporterAsset(canonical))
                     {
                         try { ReimportModelFromDiskMeta(guid, canonical); }

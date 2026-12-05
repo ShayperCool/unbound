@@ -1158,6 +1158,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         "shader-declarations" => crate::shader_declarations::shader_request(request),
         "compute-declarations" => crate::shader_declarations::compute_request(request),
         "shader-list" => crate::shader_declarations::all_shaders_request(),
+        "shader-messages" => crate::shader_declarations::shader_messages_request(request),
+        "compute-messages" => crate::shader_declarations::compute_messages_request(request),
         "graphics-fence" => backend()
             .graphics_fence(request == "insert")
             .map(|sequence| sequence.to_string())
@@ -1892,6 +1894,22 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             s.imports.set_settings(&meta_path, meta)?;
             // A model imported or expanded before keeps no stale import.
+            s.models.write().unwrap().remove(&guid);
+            s.loader.invalidate(Some(guid));
+            Ok("{}".to_string())
+        }
+        "clear-import-settings" => {
+            #[derive(Deserialize)]
+            struct Request {
+                guid: String,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let guid = Guid::parse(&r.guid).context("bad guid")?;
+            let db = s.db();
+            if let Some(asset) = db.by_guid(guid) {
+                let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+                s.imports.clear_settings(&meta_path);
+            }
             s.models.write().unwrap().remove(&guid);
             s.loader.invalidate(Some(guid));
             Ok("{}".to_string())

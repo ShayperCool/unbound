@@ -1233,9 +1233,14 @@ namespace UnityEditor
                     Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
                 }
             }
-            AssetDatabaseRuntime.Invalidate(guid);
             AssetPostprocessing.ForgetPreprocessed(path);
             AssetImporter.Evict(path);
+            if (Compat.ImporterReimportMeasured && AssetDatabaseRuntime.IsLoaded(guid))
+            {
+                AssetDatabaseRuntime.ReimportModelInPlace(guid);
+                return;
+            }
+            AssetDatabaseRuntime.Invalidate(guid);
             if (Native.IsReady)
                 ImportUnloadedNow(guid);
         }

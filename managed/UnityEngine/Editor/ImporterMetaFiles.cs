@@ -101,7 +101,12 @@ namespace Unbound.Runtime
                 bool textChanged = customWritten != text.Replace("\r\n", "\n");
                 if (!textChanged && !wasDirty) return false;
                 bool bundleChanged = importer.m_BundleFieldsChanged;
-                if (textChanged) { File.WriteAllText(meta, customWritten); UnityEditor.ProjectImports.Wrote(meta); }
+                if (textChanged)
+                {
+                    File.WriteAllText(meta, customWritten);
+                    UnityEditor.ProjectImports.Wrote(meta);
+                    ClearNativeImportSettings(path);
+                }
                 importer.ClearModifiedState();
                 if (textChanged && bundleChanged && Native.IsReady)
                     AssetDatabase.BundleNameSet(path, importer.assetBundleName, importer.assetBundleVariant, true);
@@ -130,11 +135,24 @@ namespace Unbound.Runtime
             }
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
+            ClearNativeImportSettings(path);
             importer.SettingsWritten();
             EditorUtility.ClearDirty(importer);
             if (syncBundle && Native.IsReady)
                 AssetDatabase.BundleNameSet(path, importer.assetBundleName, importer.assetBundleVariant, true);
             return true;
+        }
+
+        internal static void ClearNativeImportSettings(string assetPath)
+        {
+            if (!Compat.ImporterReimportMeasured || !Native.IsReady || string.IsNullOrEmpty(assetPath)) return;
+            var guid = AssetDatabase.AssetPathToGUID(assetPath);
+            if (string.IsNullOrEmpty(guid)) return;
+            try
+            {
+                Native.Call("clear-import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + "}");
+            }
+            catch (Exception) { }
         }
 
         /// <summary>The <c>.meta</c> text with the importer's settings patched into its section
@@ -263,10 +281,20 @@ namespace Unbound.Runtime
             {
                 Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
             }
-            AssetDatabaseRuntime.Invalidate(guid);
             AssetDatabase.InvalidateDependencyHash(guid, path);
             AssetPostprocessing.ForgetPreprocessed(path);
             importer.Reimported();
+            if (Compat.ImporterReimportMeasured && importer is TextureImporter && AssetDatabaseRuntime.IsLoaded(guid))
+            {
+                AssetDatabaseRuntime.ReimportInPlace(guid, changed: true);
+                return;
+            }
+            if (Compat.ImporterReimportMeasured && importer is ModelImporter && AssetDatabaseRuntime.IsLoaded(guid))
+            {
+                AssetDatabaseRuntime.ReimportModelInPlace(guid);
+                return;
+            }
+            AssetDatabaseRuntime.Invalidate(guid);
         }
 
         static string[] s_TextureImportPlatforms;
