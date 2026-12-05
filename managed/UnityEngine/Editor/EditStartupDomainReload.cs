@@ -221,11 +221,6 @@ namespace UnityEditor
                 else if (file != null)
                 {
                     var info = Native.IsReady ? AssetDatabaseRuntime.Info(guid) : null;
-                    if (CanRetainEngineMainAsset(file, info?.Kind, oldContext))
-                    {
-                        AssetDatabaseRuntime.EvictDomainSubObjectsForDomainReload(guid, obj => HoldsDomainReference(obj, oldContext));
-                        continue;
-                    }
                     if (info != null && !string.IsNullOrEmpty(info.File) && !AssetDatabase.IsImmutablePackagePath(info.Path))
                     {
                         var entry = CaptureExistingDirtyAsset(guid, file, info.Kind, info.File, info.Path, info.MainFileId);
@@ -279,53 +274,6 @@ namespace UnityEditor
         static bool HoldsDomainReference(Object obj, AssemblyLoadContext oldContext) =>
             GameDomain.BelongsTo(obj.GetType(), oldContext)
             || (obj is MonoScript ms && ms.HoldsDomainType(oldContext));
-
-        /// <summary>Whether a clean, non-YAML imported asset (such as a ShaderGraph's Shader plus
-        /// Editor-assembly metadata ScriptableObjects) has a pure engine leaf main object and only
-        /// pure engine leaf or Editor-assembly ScriptableObject sub-objects, so the engine main asset
-        /// survives the Edit-to-Play domain reload while its Editor metadata sub-objects are evicted.
-        /// YAML assets, dirty files, and files containing runtime-domain sub-assets take the full
-        /// dirty-capture / eviction path so nothing is lost across the reload.</summary>
-        static bool CanRetainEngineMainAsset(LoadedFile file, string kind, AssemblyLoadContext oldContext)
-        {
-            if (file.MainObject is null || HoldsDomainReference(file.MainObject, oldContext))
-                return false;
-            if (!IsRetainableEngineLeaf(file.MainObject))
-                return false;
-            if (string.Equals(kind, "yaml", StringComparison.OrdinalIgnoreCase) || file.MainObject.m_InNativeFile)
-                return false;
-            if (EditorUtility.IsDirty(file.MainObject))
-                return false;
-            foreach (var obj in file.Objects.Values)
-            {
-                if (obj is null) continue;
-                if (EditorUtility.IsDirty(obj)) return false;
-                if (obj.m_InNativeFile) return false;
-                if (HoldsDomainReference(obj, oldContext))
-                {
-                    if (!IsEditorMetadataSubObject(obj, oldContext)) return false;
-                    continue;
-                }
-                if (!IsRetainableEngineLeaf(obj)) return false;
-            }
-            return true;
-        }
-
-        static bool IsEditorMetadataSubObject(Object obj, AssemblyLoadContext oldContext) =>
-            obj is ScriptableObject
-            && GameDomain.BelongsTo(obj.GetType(), oldContext)
-            && GameDomain.IsEditorAssembly(obj.GetType().Assembly);
-
-        static bool IsRetainableEngineLeaf(Object obj) =>
-            obj is Shader
-            || obj is ComputeShader
-            || obj is Material
-            || obj is Texture
-            || obj is Mesh
-            || obj is Sprite
-            || obj is Font
-            || obj is AudioClip
-            || (obj is TextAsset && obj is not MonoScript);
 
         internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {

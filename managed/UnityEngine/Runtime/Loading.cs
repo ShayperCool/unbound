@@ -2729,46 +2729,6 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Evicts only the domain-bearing sub-objects of a loaded file across a domain
-        /// reload, keeping the file's non-domain engine main asset (e.g. a ShaderGraph's Shader)
-        /// live and registered while dropping every reference into the unloading domain.</summary>
-        internal static void EvictDomainSubObjectsForDomainReload(string guid, Func<UnityEngine.Object, bool> shouldEvict)
-        {
-            if (string.IsNullOrEmpty(guid) || shouldEvict == null) return;
-            if (!s_Files.TryGetValue(guid, out var file) || file == null) return;
-            var removed = new List<(long FileId, UnityEngine.Object Obj)>();
-            foreach (var pair in file.Objects)
-            {
-                if (pair.Value is not null && shouldEvict(pair.Value))
-                    removed.Add((pair.Key, pair.Value));
-            }
-            if (removed.Count == 0) return;
-            for (int i = 0; i < removed.Count; i++)
-            {
-                var obj = removed[i].Obj;
-                UnityEditor.EditorUtility.ClearDirty(obj);
-                obj.m_Destroyed = true;
-            }
-            var removedFileIds = new HashSet<long>();
-            for (int i = 0; i < removed.Count; i++)
-            {
-                var (fileId, obj) = removed[i];
-                if (obj is Shader evictedShader) Shader.Unregister(evictedShader);
-                if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
-                ObjectDispatch.Destroyed(obj);
-                if (obj is Component comp) comp.OnEngineDestroy();
-                ObjectRegistry.Unregister(obj);
-                file.Objects.Remove(fileId);
-                file.SourceObjects?.Remove(obj);
-                removedFileIds.Add(fileId);
-            }
-            var objectKeys = new List<(string, long)>();
-            foreach (var key in s_Objects.Keys)
-                if (removedFileIds.Contains(key.Item2) && string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase))
-                    objectKeys.Add(key);
-            foreach (var key in objectKeys) s_Objects.Remove(key);
-        }
-
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
         /// that load is an import of this session.</summary>
         internal static void Invalidate(string guid)
