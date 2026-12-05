@@ -341,6 +341,16 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
         serde_json::to_string(&names.into_iter().collect::<Vec<_>>())
             .unwrap_or_else(|_| "[]".into())
     }
+
+    fn shader_messages(&self, file: &str) -> String {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shader_messages(&self.inputs, file).to_string()
+    }
+
+    fn compute_messages(&self, file: &str) -> String {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.compute_messages(&self.inputs, file).to_string()
+    }
 }
 
 pub use unbound_assets::shader_tags::canonical_tags;
@@ -356,6 +366,14 @@ fn tags_json(tags: &[(String, String)]) -> Value {
 
 fn keywords_json(keywords: &[Declared]) -> Value {
     serde_json::to_value(keywords).unwrap_or(Value::Array(Vec::new()))
+}
+
+fn active_shader_compiler_platform() -> i32 {
+    match unbound_runtime::graphics_device::get() {
+        unbound_compat::GraphicsDevice::Metal => 14,
+        unbound_compat::GraphicsDevice::OpenGLCore => 15,
+        unbound_compat::GraphicsDevice::Vulkan => 18,
+    }
 }
 
 /// A built-in shader's SubShaders as Unity serialized them, its `UsePass` passes resolved by the
@@ -640,6 +658,117 @@ impl State {
             self.compiler = Some(compiler);
         }
         Ok(self.compiler.as_ref().unwrap())
+    }
+
+    fn compiler_mut(
+        &mut self,
+        inputs: &Inputs,
+    ) -> Result<&mut unbound_shaders::ShaderCompiler, Unknown> {
+        let _ = self.compiler(inputs)?;
+        Ok(self.compiler.as_mut().unwrap())
+    }
+
+    /// Compiler messages for a `.shader` file: ShaderLab syntax errors (platform -1, empty file)
+    /// followed by per-pass preprocessor/HLSL warnings and errors on the active graphics device's
+    /// shader compiler platform.
+    fn shader_messages(&mut self, inputs: &Inputs, file: &str) -> Value {
+        let path = Path::new(file);
+        let Ok(source) = std::fs::read_to_string(path) else {
+            return Value::Array(Vec::new());
+        };
+        let syntax = ShaderLab::syntax_errors(&source);
+        if !syntax.is_empty() {
+            let msgs: Vec<Value> = syntax
+                .into_iter()
+                .map(|(line, message)| {
+                    json!({
+                        "message": message,
+                        "messageDetails": "",
+                        "file": "",
+                        "line": line as i32,
+                        "platform": -1,
+                        "severity": 0,
+                    })
+                })
+                .collect();
+            return Value::Array(msgs);
+        }
+        let Some(lab) = ShaderLab::parse_file(&source, path) else {
+            return Value::Array(Vec::new());
+        };
+        let Ok(compiler) = self.compiler_mut(inputs) else {
+            return Value::Array(Vec::new());
+        };
+        let platform = active_shader_compiler_platform();
+        let file_label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut msgs = Vec::new();
+        for sub in &lab.subshaders {
+            for pass in &sub.declared {
+                let Some(prog) = &pass.program else {
+                    continue;
+                };
+                if prog.surface {
+                    continue;
+                }
+                let program = unbound_shaders::Program {
+                    file: prog.file.clone(),
+                    source: prog.code.clone(),
+                    cg: prog.cg,
+                    light_mode: pass.states.tags.get("LightMode").cloned(),
+                };
+                for diag in compiler.check_program(&program, true) {
+                    let body_line = diag.line.saturating_sub(prog.include_lines).max(1);
+                    let file_line = prog.start_line.saturating_add(body_line.saturating_sub(1));
+                    msgs.push(json!({
+                        "message": diag.message,
+                        "messageDetails": diag.details,
+                        "file": file_label,
+                        "line": file_line as i32,
+                        "platform": platform,
+                        "severity": if diag.is_warning { 1 } else { 0 },
+                    }));
+                }
+            }
+        }
+        Value::Array(msgs)
+    }
+
+    /// Compiler messages for a `.compute` file on the active graphics device's compiler platform.
+    fn compute_messages(&mut self, inputs: &Inputs, file: &str) -> Value {
+        let path = Path::new(file);
+        let Ok(source) = std::fs::read_to_string(path) else {
+            return Value::Array(Vec::new());
+        };
+        let Ok(compiler) = self.compiler_mut(inputs) else {
+            return Value::Array(Vec::new());
+        };
+        let platform = active_shader_compiler_platform();
+        let file_label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let program = unbound_shaders::compute::ComputeProgram {
+            file: path.to_path_buf(),
+            source,
+        };
+        let msgs: Vec<Value> = compiler
+            .check_compute(&program)
+            .into_iter()
+            .map(|diag| {
+                json!({
+                    "message": diag.message,
+                    "messageDetails": diag.details,
+                    "file": file_label,
+                    "line": diag.line.max(1) as i32,
+                    "platform": platform,
+                    "severity": if diag.is_warning { 1 } else { 0 },
+                })
+            })
+            .collect();
+        Value::Array(msgs)
     }
 
     fn describe(&mut self, inputs: &Inputs, name: &str) -> Value {

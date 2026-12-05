@@ -66,6 +66,43 @@ namespace UnityEngine
         internal bool? m_SourceInstancing;
         /// <summary>Whether an in-memory shader created from source declares a vertex TANGENT channel (null: not created from source).</summary>
         internal bool? m_SourceTangentChannel;
+        /// <summary>Physical path of the imported <c>.shader</c> source file on disk (null for built-in or in-memory shaders).</summary>
+        internal string m_AssetFile;
+        /// <summary>Cached compiler messages for <see cref="UnityEditor.ShaderUtil"/> queries.</summary>
+        internal UnityEditor.ShaderMessage[] m_CachedMessages;
+        internal bool m_MessagesLoaded;
+        internal bool m_MessagesCleared;
+
+        internal void ResetCachedMessages()
+        {
+            m_CachedMessages = null;
+            m_MessagesLoaded = false;
+            m_MessagesCleared = false;
+        }
+
+        internal void TakeImport(Shader fresh)
+        {
+            m_Name = fresh.m_Name;
+            m_RenderQueue = fresh.m_RenderQueue;
+            m_SourceKey = fresh.m_SourceKey;
+            m_AssetFile = fresh.m_AssetFile;
+            m_Properties.Clear();
+            m_Properties.AddRange(fresh.m_Properties);
+            m_CustomEditor = fresh.m_CustomEditor;
+            m_PipelineEditors.Clear();
+            m_PipelineEditors.AddRange(fresh.m_PipelineEditors);
+            m_Fallback = fresh.m_Fallback;
+            m_FallbackParsed = fresh.m_FallbackParsed;
+            m_SourceInstancing = fresh.m_SourceInstancing;
+            m_SourceTangentChannel = fresh.m_SourceTangentChannel;
+            m_ImporterTextures = fresh.m_ImporterTextures;
+            m_DefaultTextures.Clear();
+            m_NonModifiableTextures.Clear();
+            ResetCachedMessages();
+            PropertiesChanged();
+            SourceKeysChanged();
+            Register(this);
+        }
 
         internal string customEditor
         {

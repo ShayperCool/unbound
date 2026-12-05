@@ -17,6 +17,23 @@ namespace UnityEngine
         /// <summary>The file, as the engine's working directory sees it.</summary>
         internal string m_File;
         internal string[] m_Kernels = Array.Empty<string>();
+        internal UnityEditor.ShaderMessage[] m_CachedMessages;
+        internal bool m_MessagesLoaded;
+
+        internal void ResetCachedMessages()
+        {
+            m_CachedMessages = null;
+            m_MessagesLoaded = false;
+        }
+
+        internal void TakeImport(ComputeShader fresh)
+        {
+            m_Name = fresh.m_Name;
+            m_File = fresh.m_File;
+            m_Kernels = fresh.m_Kernels;
+            m_Threads.Clear();
+            ResetCachedMessages();
+        }
         readonly Dictionary<int, object> m_Values = new Dictionary<int, object>();
         readonly Dictionary<(int Kernel, int Name), object> m_Bound = new Dictionary<(int, int), object>();
         readonly HashSet<string> m_Keywords = new HashSet<string>();
