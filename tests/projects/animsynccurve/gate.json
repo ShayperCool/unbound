@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/animsynccurve/run.py gate"
+  ],
+  "summary": "animsynccurve: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Animation/Animation.cs",
+    "managed/UnityEngine/Animation/Binding.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationOutputs.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationPlayableOutput.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationPlayables.cs",
+    "managed/UnityEngine/Animation/Playables/AnimatorControllerPlayable.cs",
+    "managed/UnityEngine/Playables/PlayableEngine.cs",
+    "tests/projects/animatorapi/Assets/Scenes/",
+    "tests/projects/animatorapi/Packages/",
+    "tests/projects/animatorapi/ProjectSettings/"
+  ]
+}
