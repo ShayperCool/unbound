@@ -35,7 +35,12 @@
 {"k":"ef.unmixed.text","v":"Alpha"}
 {"k":"ef.unmixed.hasLabelClass","v":false}
 {"k":"ef.unmixed.hasMixedClass","v":false}
-{"k":"ef.navSubmit.menuOpened","v":false}
+{"k":"ef.navSubmit.menuOpened","v":true}
+{"k":"ef.menu.items","v":"Alpha|Beta|Gamma Ray|Beta Alias|Camel Case Value"}
+{"k":"ef.menu.itemCount","v":5}
+{"k":"ef.menu.checked","v":"Beta"}
+{"k":"ef.mixed.menuOpened","v":true}
+{"k":"ef.mixed.menuCheckedCount","v":1}
 {"k":"ef.untypedNav.menuOpened","v":false}
 {"k":"ef.rightDown.menuOpenedNow","v":false}
 {"k":"ef.leftDown.menuOpenedSync","v":false}
@@ -51,6 +56,8 @@
 {"k":"mm.plain.lowIsMin","v":true}
 {"k":"mm.plain.highIsMax","v":true}
 {"k":"mm.plain.pickingMode","v":"Ignore"}
+{"k":"mm.ctor.invHi","v":"10,50"}
+{"k":"mm.ctor.invLo","v":"-5,6"}
 {"k":"mm.names","v":"unity-tracker|unity-dragger|unity-thumb-min|unity-thumb-max"}
 {"k":"mm.picks","v":"Position|Position|Position|Position"}
 {"k":"mm.lim.range","v":50}
@@ -70,9 +77,9 @@
 {"k":"mm.layout.draggerWidth","v":72}
 {"k":"mm.layout.minThumbLeft","v":-10}
 {"k":"mm.layout.maxThumbRight","v":-10}
-{"k":"mm.drag.minThumb","v":"30,60"}
-{"k":"mm.drag.maxThumb","v":"30,70"}
-{"k":"mm.drag.middle","v":"35,75"}
+{"k":"mm.drag.minThumb","v":"20,60"}
+{"k":"mm.drag.maxThumb","v":"20,70"}
+{"k":"mm.drag.middle","v":"25,75"}
 {"k":"mm.click.trackerLeft","v":"5,75"}
 {"k":"mm.click.trackerRight","v":"5,95"}
 {"k":"mm.nav.init","v":"000"}
@@ -147,5 +154,5 @@
 {"k":"cm.editor.matchRight.stopped","v":true}
 {"k":"cm.editor.matchKey.order","v":"child:0:KeyUpEvent:0,0;parent:0"}
 {"k":"cm.editor.matchKey.stopped","v":true}
-{"k":"ef.leftDown.menuOpenedAfterTick","v":false}
+{"k":"ef.leftDown.menuOpenedAfterTick","v":true}
 {"k":"complete","v":true}

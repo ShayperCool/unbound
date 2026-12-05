@@ -16,7 +16,13 @@ using System;
 //     the minimum, the maximum, or both; the element of the current state has the movable class;
 //   - USS class names from the page's USS class table.
 // Dragging uses the slider drag manipulator (ClampedDragger) on the input element.
-// Unbound's choices (unmeasured; the pages say nothing):
+// Measured for Unity 6000.0.71f1 (Compat.UitkRuntimeControlsMeasured, tests/projects/uitkruntimecontrols):
+// child names (unity-tracker, unity-dragger, unity-thumb-min, unity-thumb-max) with PickingMode.Position,
+// crossed-limit ArgumentException messages, double-clamped ClampValues through SetValueWithoutNotify,
+// showMixedValue keeping dragElement parented, pixel-rounded dragger/thumb layout, tracker click
+// jumping the nearer bound, FocusIn/Blur navigation state (all three elements marked --movable in
+// Middle), and RoundToMultipleOf(val + step * 0.5001f, absStep) stepping.
+// Unbound's choices on unmeasured release families:
 //   - both bounds are clamped to the limits (taken in increasing order) and the higher bound is
 //     kept at or above the lower one; setting minValue above maxValue moves maxValue along, and
 //     setting maxValue below minValue moves minValue along;
@@ -164,17 +170,17 @@ namespace UnityEngine.UIElements
                 m_HighLimit = float.MaxValue;
                 lowLimit = minLimit;
                 highLimit = maxLimit;
-                var clamped = ClampValues(new Vector2(minValue, maxValue));
-                this.minValue = clamped.x;
-                this.maxValue = clamped.y;
+            }
+            else
+            {
+                m_LowLimit = minLimit;
+                m_HighLimit = maxLimit;
             }
             AddToClassList(ussClassName);
             if (measured || Unbound.Runtime.Compat.DefaultConstructorStateMeasured) pickingMode = PickingMode.Ignore;
             labelElement.AddToClassList(labelUssClassName);
             visualInput.AddToClassList(inputUssClassName);
             visualInput.pickingMode = PickingMode.Position;
-            m_LowLimit = minLimit;
-            m_HighLimit = maxLimit;
 
             if (measured)
             {
@@ -193,6 +199,8 @@ namespace UnityEngine.UIElements
                 dragElement.Add(dragMaxThumb);
                 clampedDragger = new ClampedDragger<float>(null, SetSliderValueFromClick, SetSliderValueFromDrag);
                 visualInput.AddManipulator(clampedDragger);
+                // Matches Unity 6000.0.71f1 constructor single-pass clamping (tests/projects/uitkruntimecontrols
+                // mm.ctor.invHi = 10,50, mm.ctor.invLo = -5,6).
                 rawValue = ClampValues(new Vector2(minValue, maxValue));
                 UpdateDragElements();
                 RegisterCallback<FocusInEvent>(OnFocusIn);
@@ -332,7 +340,9 @@ namespace UnityEngine.UIElements
 
         float ComputeValueFromPosition(float positionToConvert)
         {
-            float t = (positionToConvert - 0f) / (visualInput.layout.width - 0f);
+            float width = visualInput.layout.width;
+            if (float.IsNaN(width) || width <= 0f) return m_LowLimit;
+            float t = positionToConvert / width;
             return Mathf.LerpUnclamped(m_LowLimit, m_HighLimit, t);
         }
 
@@ -341,17 +351,25 @@ namespace UnityEngine.UIElements
             if (dragElement == null || panel == null) return;
             if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
             {
-                float leftEdge = dragElement.resolvedStyle.borderLeftWidth + dragElement.resolvedStyle.marginLeft;
-                float rightEdge = dragElement.resolvedStyle.borderRightWidth + dragElement.resolvedStyle.marginRight;
-                float totalEdge = leftEdge + rightEdge;
-                float minThumbW = dragMinThumb.resolvedStyle.width;
-                float maxThumbW = dragMaxThumb.resolvedStyle.width;
                 float inputW = visualInput.layout.width;
                 float span = m_HighLimit - m_LowLimit;
+                if (float.IsNaN(inputW) || inputW <= 0f || float.IsNaN(span) || float.IsInfinity(span) || span <= 0f)
+                    return;
+                float leftEdge = dragElement.resolvedStyle.borderLeftWidth + dragElement.resolvedStyle.marginLeft;
+                float rightEdge = dragElement.resolvedStyle.borderRightWidth + dragElement.resolvedStyle.marginRight;
+                float minThumbW = dragMinThumb.resolvedStyle.width;
+                float maxThumbW = dragMaxThumb.resolvedStyle.width;
+                if (float.IsNaN(leftEdge) || float.IsNaN(rightEdge) || float.IsNaN(minThumbW) || float.IsNaN(maxThumbW))
+                    return;
+                float totalEdge = leftEdge + rightEdge;
                 float leftNorm = (minValue - m_LowLimit) / span;
                 float rightNorm = (maxValue - m_LowLimit) / span;
+                if (float.IsNaN(leftNorm) || float.IsNaN(rightNorm) || float.IsInfinity(leftNorm) || float.IsInfinity(rightNorm))
+                    return;
                 float leftPos = this.RoundToPanelPixelSize(Mathf.LerpUnclamped(minThumbW, inputW - maxThumbW - totalEdge, leftNorm));
                 float rightPos = this.RoundToPanelPixelSize(Mathf.LerpUnclamped(minThumbW + totalEdge, inputW - maxThumbW, rightNorm));
+                if (float.IsNaN(leftPos) || float.IsNaN(rightPos))
+                    return;
                 dragElement.style.width = rightPos - leftPos;
                 dragElement.style.left = leftPos;
                 dragMinThumb.style.left = -minThumbW - leftEdge;
@@ -368,6 +386,9 @@ namespace UnityEngine.UIElements
         void SetSliderValueFromClick()
         {
             if (clampedDragger.dragDirection == ClampedDragger<float>.DragDirection.Free) return;
+            float width = visualInput.layout.width;
+            float span = m_HighLimit - m_LowLimit;
+            if (float.IsNaN(width) || width <= 0f || float.IsNaN(span) || float.IsInfinity(span) || span <= 0f) return;
             var worldPt = visualInput.LocalToWorld(clampedDragger.startMousePosition);
             if (dragMinThumb.worldBound.Contains(worldPt))
                 m_DragPart = DragPart.MinThumb;
@@ -401,6 +422,9 @@ namespace UnityEngine.UIElements
         void SetSliderValueFromDrag()
         {
             if (clampedDragger.dragDirection != ClampedDragger<float>.DragDirection.Free) return;
+            float width = visualInput.layout.width;
+            float spanLimit = m_HighLimit - m_LowLimit;
+            if (float.IsNaN(width) || width <= 0f || float.IsNaN(spanLimit) || float.IsInfinity(spanLimit) || spanLimit <= 0f) return;
             float startX = m_DragElementStartPos.x;
             float endX = startX + clampedDragger.delta.x;
             float delta = ComputeValueFromPosition(endX) - ComputeValueFromPosition(startX);

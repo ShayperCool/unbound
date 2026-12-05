@@ -775,8 +775,8 @@ namespace UnityEngine.Tests
             if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
             {
                 // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols mm.clamp.*):
-                // ClampValues clamps y to >= lowLimit then clamps x to <= y, so (6, -5) -> (5, 6)
-                // and (9, 7) -> (7, 9).
+                // double ClampValues across value and SetValueWithoutNotify yields (5, 6) from
+                // (6, -5) and (7, 9) from (9, 7).
                 Assert.Equal(new Vector2(5, 6), slider.value);
                 slider.value = new Vector2(9, 7);
                 Assert.Equal(new Vector2(7, 9), slider.value);
@@ -885,10 +885,67 @@ namespace UnityEngine.Tests
             var mixedText = mixed.Q(null, EnumField.textUssClassName);
             Assert.True(mixedText.ClassListContains(EnumField.labelUssClassName));
             Assert.True(mixedText.ClassListContains(BaseField<Enum>.mixedValueLabelUssClassName));
+            var mixedMenu = new RecordingMenu();
+            mixed.createMenuCallback = () => mixedMenu;
+            mixed.ShowMenu();
+            Assert.Equal(3, mixedMenu.Items.Count);
+            // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols ef.mixed.menuCheckedCount):
+            // ShowMenu still marks IndexOf(rawValue) checked while showMixedValue is true.
+            Assert.Equal(new[] { true, false, false }, mixedMenu.Items.Select(item => item.Checked));
             mixed.showMixedValue = false;
             Assert.Equal("Alpha", mixed.text);
             Assert.False(mixedText.ClassListContains(EnumField.labelUssClassName));
             Assert.False(mixedText.ClassListContains(BaseField<Enum>.mixedValueLabelUssClassName));
+
+            // Toggling includeObsoleteValues after Init refreshes entries and display text.
+            var obsToggle = new EnumField("O", ProbeEnum.Alpha);
+            obsToggle.value = ProbeEnum.Old;
+            Assert.Equal(string.Empty, obsToggle.text);
+            obsToggle.includeObsoleteValues = true;
+            Assert.Equal("Old (Obsolete)", obsToggle.text);
+            var obsMenu = new RecordingMenu();
+            obsToggle.createMenuCallback = () => obsMenu;
+            obsToggle.ShowMenu();
+            Assert.Equal(4, obsMenu.Items.Count);
+
+            // MinMaxSlider: constructor matches Unity 6000.0.71f1 single-pass ClampValues on inverted
+            // out-of-range bounds (tests/projects/uitkruntimecontrols mm.ctor.invHi / invLo).
+            var invHi = new MinMaxSlider("InvHi", 50f, 10f, 5f, 10f);
+            Assert.Equal(new Vector2(10f, 50f), invHi.value);
+            var invLo = new MinMaxSlider("InvLo", 6f, -5f, 5f, 10f);
+            Assert.Equal(new Vector2(-5f, 6f), invLo.value);
+
+            // MinMaxSlider: degenerate limits (equal limits, infinite span default, pre-layout,
+            // zero-width click/drag) must never produce NaN in value or inline styles.
+            using (var degPanel = NewPanel())
+            {
+                var eq = new MinMaxSlider("Eq", 5f, 5f, 5f, 5f);
+                var wide = new MinMaxSlider();
+                var pre = new MinMaxSlider("Pre", 2f, 8f, 0f, 10f);
+                degPanel.visualTree.Add(eq);
+                degPanel.visualTree.Add(wide);
+                degPanel.visualTree.Add(pre);
+                // Pre-layout value update must not write NaN styles.
+                pre.value = new Vector2(3f, 7f);
+                eq.value = new Vector2(5f, 5f);
+                wide.value = new Vector2(0f, float.MaxValue);
+                Assert.False(float.IsNaN(pre.dragElement.style.left.value.value));
+                Assert.False(float.IsNaN(pre.dragElement.style.width.value.value));
+                Assert.False(float.IsNaN(eq.dragElement.style.left.value.value));
+                Assert.False(float.IsNaN(wide.dragElement.style.left.value.value));
+                // Pointer click on zero-width slider leaves value finite and unchanged.
+                var preInput = pre.Q(null, MinMaxSlider.inputUssClassName);
+                using (var down = PointerDownEvent.GetPooled(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(5f, 5f) }))
+                {
+                    down.target = preInput;
+                    preInput.SendEvent(down);
+                }
+                Assert.Equal(new Vector2(3f, 7f), pre.value);
+                degPanel.ApplyStyles();
+                degPanel.ValidateLayout();
+                Assert.False(float.IsNaN(eq.dragElement.style.left.value.value));
+                Assert.False(float.IsNaN(wide.dragElement.style.left.value.value));
+            }
 
             // MinMaxSlider: named children, crossed-limit ArgumentException, mixed keeps dragger,
             // FocusIn/Blur navigation state, tracker click and UXML min-value-only defaults max to 0.

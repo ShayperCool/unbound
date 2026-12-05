@@ -199,7 +199,11 @@ namespace Unbound.UIElements
                 var sheet = m_Stack[i];
                 if (!m_Seen.Add(sheet)) continue;
                 bool root = i > parentSheetIndex;
-                if (root) element.pseudoStatesNoNotify |= PseudoStates.Root;
+                if (root)
+                {
+                    element.pseudoStatesNoNotify |= PseudoStates.Root;
+                    if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) element.isRootVisualContainer = true;
+                }
                 else element.pseudoStatesNoNotify &= ~PseudoStates.Root;
                 isRootForSome |= root;
                 var tables = sheet.tables;

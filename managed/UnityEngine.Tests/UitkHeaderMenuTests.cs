@@ -427,6 +427,8 @@ namespace UnityEngine.Tests
                 Assert.Equal("EditorContextualMenuManager", panel.contextualMenuManager.GetType().Name);
 
                 var log = new List<string>();
+                int statusCalls = 0;
+                DropdownMenu capturedMenu = null;
                 var parent = new VisualElement();
                 var child = new VisualElement { focusable = true };
                 parent.Add(child);
@@ -434,7 +436,10 @@ namespace UnityEngine.Tests
                 parent.AddManipulator(new ContextualMenuManipulator(e =>
                 {
                     log.Add("parent:" + e.button);
-                    e.menu.AppendAction("P", null);
+                    e.menu.AppendAction("Sub/P", null, _ => { statusCalls++; return DropdownMenuAction.Status.Normal; });
+                    e.menu.AppendSeparator("Sub/");
+                    e.menu.AppendSeparator();
+                    capturedMenu = e.menu;
                 }));
                 child.AddManipulator(new ContextualMenuManipulator(e =>
                 {
@@ -443,16 +448,28 @@ namespace UnityEngine.Tests
                 }));
 
                 bool osx = ContextualMenuManipulator.isOSXContextualMenuPlatform;
+                using (var down = PointerDownEvent.GetPooled(new Event { type = EventType.MouseDown, button = 1, mousePosition = new Vector2(12, 18) }))
+                {
+                    down.target = child;
+                    child.SendEvent(down);
+                    Assert.Equal(osx, down.isPropagationStopped);
+                }
                 using (var up = PointerUpEvent.GetPooled(new Event { type = EventType.MouseUp, button = 1, mousePosition = new Vector2(12, 18) }))
                 {
                     up.target = child;
                     child.SendEvent(up);
                     Assert.Equal(!osx, up.isPropagationStopped);
                 }
-                if (!osx)
-                    Assert.Equal(new[] { "child:1:PointerUpEvent", "parent:1" }, log);
+                string expectedTrigger = osx ? "PointerDownEvent" : "PointerUpEvent";
+                Assert.Equal(new[] { "child:1:" + expectedTrigger, "parent:1" }, log);
+                // PrepareForDisplay runs once (not twice): status callback invoked once and only
+                // the final trailing separator is dropped, keeping the earlier Sub/ separator.
+                Assert.Equal(1, statusCalls);
+                Assert.NotNull(capturedMenu);
+                Assert.Equal("C:1 Sub/P:1 --Sub/", Items(capturedMenu));
 
                 log.Clear();
+                statusCalls = 0;
                 using (var menuKey = KeyUpEvent.GetPooled('\0', KeyCode.Menu, EventModifiers.None))
                 {
                     menuKey.target = child;
@@ -460,6 +477,7 @@ namespace UnityEngine.Tests
                     Assert.True(menuKey.isPropagationStopped);
                 }
                 Assert.Equal(new[] { "child:0:KeyUpEvent", "parent:0" }, log);
+                Assert.Equal(1, statusCalls);
 
                 log.Clear();
                 using (var keyA = KeyUpEvent.GetPooled('a', KeyCode.A, EventModifiers.None))
