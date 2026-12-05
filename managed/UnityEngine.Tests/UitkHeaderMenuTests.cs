@@ -405,5 +405,76 @@ namespace UnityEngine.Tests
             menu.PrepareForDisplay(null);
             Assert.Equal(DropdownMenuAction.Status.Disabled, ((DropdownMenuAction)menu.MenuItems()[2]).status);
         }
+
+        sealed class ProbeEditorWindow : UnityEditor.EditorWindow { }
+
+        [Fact]
+        public void EditorWindowPanelHasContextualMenuManagerOnMeasuredRelease()
+        {
+            var win = ScriptableObject.CreateInstance<ProbeEditorWindow>();
+            win.Show();
+            try
+            {
+                var panel = win.rootVisualElement.panel;
+                if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    Assert.Null(panel?.contextualMenuManager);
+                    return;
+                }
+                Assert.NotNull(panel);
+
+                Assert.NotNull(panel.contextualMenuManager);
+                Assert.Equal("EditorContextualMenuManager", panel.contextualMenuManager.GetType().Name);
+
+                var log = new List<string>();
+                var parent = new VisualElement();
+                var child = new VisualElement { focusable = true };
+                parent.Add(child);
+                win.rootVisualElement.Add(parent);
+                parent.AddManipulator(new ContextualMenuManipulator(e =>
+                {
+                    log.Add("parent:" + e.button);
+                    e.menu.AppendAction("P", null);
+                }));
+                child.AddManipulator(new ContextualMenuManipulator(e =>
+                {
+                    log.Add("child:" + e.button + ":" + e.triggerEvent?.GetType().Name);
+                    e.menu.AppendAction("C", null);
+                }));
+
+                bool osx = ContextualMenuManipulator.isOSXContextualMenuPlatform;
+                using (var up = PointerUpEvent.GetPooled(new Event { type = EventType.MouseUp, button = 1, mousePosition = new Vector2(12, 18) }))
+                {
+                    up.target = child;
+                    child.SendEvent(up);
+                    Assert.Equal(!osx, up.isPropagationStopped);
+                }
+                if (!osx)
+                    Assert.Equal(new[] { "child:1:PointerUpEvent", "parent:1" }, log);
+
+                log.Clear();
+                using (var menuKey = KeyUpEvent.GetPooled('\0', KeyCode.Menu, EventModifiers.None))
+                {
+                    menuKey.target = child;
+                    child.SendEvent(menuKey);
+                    Assert.True(menuKey.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "child:0:KeyUpEvent", "parent:0" }, log);
+
+                log.Clear();
+                using (var keyA = KeyUpEvent.GetPooled('a', KeyCode.A, EventModifiers.None))
+                {
+                    keyA.target = child;
+                    child.SendEvent(keyA);
+                    Assert.False(keyA.isPropagationStopped);
+                }
+                Assert.Empty(log);
+            }
+            finally
+            {
+                win.Close();
+                Object.DestroyImmediate(win);
+            }
+        }
     }
 }
