@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/uitkruntimecontrols/run.py gate"
+  ],
+  "summary": "uitkruntimecontrols: .*",
+  "engine_paths": [
+    "managed/UnityEngine/UIElements/Controls/EnumField.cs",
+    "managed/UnityEngine/UIElements/Controls/MinMaxSlider.cs",
+    "managed/UnityEngine/UIElements/Controls/ContextualMenu.cs",
+    "managed/UnityEngine/UIElements/Uxml/VisualTreeAsset.cs",
+    "managed/UnityEngine/Editor/EditorWindow.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/sliderdrag/Assets/Scenes/",
+    "tests/projects/sliderdrag/Packages/",
+    "tests/projects/sliderdrag/ProjectSettings/"
+  ]
+}
