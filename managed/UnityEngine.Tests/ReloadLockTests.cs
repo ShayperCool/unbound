@@ -185,16 +185,67 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, before);
                     Assert.Single(logs.Entries);
                     Assert.Equal(LogType.Warning, logs.Entries[0].Item1);
+                    EditorApplication.s_EditModeSession = false;
+
+                    // A quitting session clears the flag without firing beforeAssemblyReload or restarting.
+                    var quitField = typeof(Unbound.Runtime.PlayerLoopDriver).GetField("s_QuitRequested", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                    bool prevQuit = (bool)quitField.GetValue(null);
+                    quitField.SetValue(null, true);
+                    try
+                    {
+                        EditorUtility.RequestScriptReload();
+                        Assert.Equal("quitting", EditorApplication.ProcessScriptReload());
+                        Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                        Assert.Equal(1, before);
+                    }
+                    finally
+                    {
+                        quitField.SetValue(null, prevQuit);
+                    }
+
+                    // EditStartupDomainReload.ClearDomainState clears any startup reload request so
+                    // it cannot leak into the reloaded Play domain.
+                    EditorUtility.RequestScriptReload();
+                    Assert.True(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    EditStartupDomainReload.ClearDomainState(null);
+                    Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal("none", EditorApplication.ProcessScriptReload());
                 }
 
-                // Unmeasured release families keep the ignored stub and return false.
+                // Unmeasured release families keep the ignored stub and return false (even off main thread).
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     Unbound.Runtime.Stubs.Forget("EditorUtility.RequestScriptReload");
                     EditorUtility.RequestScriptReload();
                     Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
                     Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "EditorUtility.RequestScriptReload" && h.Value > 0);
-                    Unbound.Runtime.Stubs.Forget("EditorUtility.RequestScriptReload");
+
+                    var mainThreadField = typeof(Unbound.Runtime.PlayerLoopDriver).GetField("s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                    int prevMainThread = (int)mainThreadField.GetValue(null);
+                    mainThreadField.SetValue(null, Environment.CurrentManagedThreadId);
+                    try
+                    {
+                        Exception workerEx = null;
+                        bool workerQuery = true;
+                        var worker = new System.Threading.Thread(() =>
+                        {
+                            try
+                            {
+                                EditorUtility.RequestScriptReload();
+                                workerQuery = UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested();
+                            }
+                            catch (Exception ex) { workerEx = ex; }
+                        });
+                        worker.Start();
+                        worker.Join();
+                        Assert.Null(workerEx);
+                        Assert.False(workerQuery);
+                    }
+                    finally
+                    {
+                        mainThreadField.SetValue(null, prevMainThread);
+                        Unbound.Runtime.Stubs.Forget("EditorUtility.RequestScriptReload");
+                    }
                 }
             }
             finally

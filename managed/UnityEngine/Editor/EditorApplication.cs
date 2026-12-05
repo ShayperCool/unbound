@@ -928,20 +928,20 @@ namespace UnityEditor
         /// tests/projects/scriptreload).</summary>
         internal static void RequestScriptReload()
         {
-            MainThreadCheck.Check("RequestScriptReload");
             if (!Compat.ScriptCompilationMeasured)
             {
                 Stubs.Ignored("EditorUtility.RequestScriptReload", "does not reload the scripts (they reload when their sources change)");
                 return;
             }
+            MainThreadCheck.Check("RequestScriptReload");
             s_ScriptReloadRequested = true;
             if (Native.IsReady) Native.Call("request-script-reload", "{}");
         }
 
         internal static bool IsScriptReloadRequested()
         {
-            MainThreadCheck.Check("IsScriptReloadRequested");
             if (!Compat.ScriptCompilationMeasured) return false;
+            MainThreadCheck.Check("IsScriptReloadRequested");
             return s_ScriptReloadRequested;
         }
 

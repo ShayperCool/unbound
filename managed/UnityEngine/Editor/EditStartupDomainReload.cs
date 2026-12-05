@@ -351,6 +351,7 @@ namespace UnityEditor
             ModelMaterialImport.ClearDomainCache();
             ScriptedImports.ClearDomainCache();
             EditorInitialization.ClearDomainCaches();
+            EditorApplication.ClearScriptReloadRequest();
             TypeCache.Clear();
             Menu.Clear();
             CustomEditorAttributes.ClearForDomainReload();
