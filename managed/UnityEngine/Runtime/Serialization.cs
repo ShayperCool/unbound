@@ -57,7 +57,7 @@ namespace Unbound.Runtime
         /// <summary>The id a serialized reference gives: 0 for none, the object's id, else an id no
         /// object has (one per missing target), so the reference is set but broken.</summary>
         internal static int IdOf(ObjectRef reference, Object resolved) =>
-            reference.IsNull ? 0 : resolved != null ? resolved.GetInstanceID() : ObjectRegistry.MissingId(reference.Guid + ":" + reference.FileId);
+            reference.IsNull ? 0 : resolved != null ? resolved.GetInstanceID() : ObjectRegistry.MissingId(reference);
     }
 
     internal sealed class SerializedMember

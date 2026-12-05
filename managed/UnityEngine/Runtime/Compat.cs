@@ -989,8 +989,10 @@ namespace Unbound.Runtime
         internal static bool DestroyPhasesMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Scene objects read from files use positive instance IDs, independently of asset
-        /// persistence, measured by instanceids on 6000.0.71f1; in Play mode a scene's prefab
-        /// instances' objects are copies with negative IDs made after the file's own
+        /// persistence, measured by instanceids and lazyinstance on 6000.0.71f1; loaded AssetBundle
+        /// objects are persistent with positive IDs; YAML saves preserve loaded broken external
+        /// LazyLoadReference targets and write {fileID: 0} for unmapped nonzero IDs; in Play mode a
+        /// scene's prefab instances' objects are copies with negative IDs made after the file's own
         /// (activationcontrols). Other releases are unmeasured.</summary>
         internal static bool SceneFileInstanceIdsMeasured => Family == ReleaseFamily.Unity6000_0;
 

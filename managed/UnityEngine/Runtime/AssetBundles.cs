@@ -206,24 +206,30 @@ namespace UnityEngine
         {
             error = null;
             ulong id = info.GetProperty("id").GetUInt64();
-            var bundle = new AssetBundle { m_NativeId = id };
+            var files = new List<string>();
             foreach (var f in info.GetProperty("files").EnumerateArray())
-                if (f.GetProperty("serialized").GetBoolean()) bundle.m_Files.Add(f.GetProperty("path").GetString());
+                if (f.GetProperty("serialized").GetBoolean()) files.Add(f.GetProperty("path").GetString());
             // Another bundle of the same files is loaded: Unity refuses.
             foreach (var other in s_Loaded)
-                if (other.m_Files.Intersect(bundle.m_Files).Any())
+                if (other.m_Files.Intersect(files).Any())
                 {
                     Native.Call("bundle-close", JsonSerializer.Serialize(new { id }));
                     error = $"The AssetBundle '{description}' can't be loaded because another AssetBundle with the same files is already loaded.";
                     Debug.LogError(error);
                     return null;
                 }
+            AssetBundle bundle;
+            using (Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
+                bundle = new AssetBundle { m_NativeId = id, IsPersistentAsset = Compat.SceneFileInstanceIdsMeasured };
+            bundle.m_Files.AddRange(files);
             try
             {
                 bundle.ReadContents();
             }
             catch (Exception e)
             {
+                bundle.m_Destroyed = true;
+                ObjectRegistry.Unregister(bundle);
                 Native.Call("bundle-close", JsonSerializer.Serialize(new { id }));
                 error = $"Failed to read the AssetBundle '{description}': {e.Message}";
                 Debug.LogError(error);
@@ -487,7 +493,7 @@ namespace UnityEngine
             try { Native.Call("bundle-close", JsonSerializer.Serialize(new { id = m_NativeId })); }
             catch (Exception) { }
             m_NativeId = 0;
-            DestroyImmediate(this);
+            DestroyImmediate(this, allowDestroyingAssets: true);
         }
 
         public AssetBundleUnloadOperation UnloadAsync(bool unloadAllLoadedObjects)
