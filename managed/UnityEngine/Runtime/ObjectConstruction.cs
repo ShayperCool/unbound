@@ -64,6 +64,32 @@ namespace Unbound.Runtime
             return instance;
         }
 
+        /// <summary>Constructs a <see cref="UnityEngine.ScriptableObject"/> on behalf of the
+        /// engine (CreateInstance, deserialization, cloning) with backing already associated so the
+        /// base constructor does not log the direct-<c>new</c> warning or run callbacks before the
+        /// derived constructor body finishes (tests/projects/objectnew). Constructor exceptions
+        /// propagate to the caller as in <see cref="Create"/>.</summary>
+        internal static Object CreateScriptable(Type type)
+        {
+            if (!Compat.UncreatedObjectWrappersMeasured)
+                return Create(type);
+            var constructor = EngineConstructor(type)
+                ?? throw new MissingMethodException(type.FullName, ".ctor");
+            var instance = (Object)RuntimeHelpers.GetUninitializedObject(type);
+            var previous = t_Request;
+            t_Request = new Request(instance);
+            try
+            {
+                constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                return instance;
+            }
+            catch (TargetInvocationException error)
+            {
+                throw error.InnerException ?? error;
+            }
+            finally { t_Request = previous; }
+        }
+
         internal static Object CreateWithBacking(Type type, string gameObjectName = null)
         {
             if (!Compat.UncreatedObjectWrappersMeasured)
