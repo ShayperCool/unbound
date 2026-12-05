@@ -786,7 +786,7 @@ namespace Unbound.Runtime.Playables
         /// this playable bind it.</summary>
         internal AnimatorPlayer EnsurePlayer()
         {
-            if (Player != null || Controller == null || Node == null) return Player;
+            if (Player != null || Controller == null || Node == null || Node.Destroyed || Node.Graph == null || Node.Graph.Destroyed) return Player;
             bool measured = Compat.AnimSyncAndPlayableCurveMeasured;
             foreach (var o in Node.Graph.Outputs)
             {

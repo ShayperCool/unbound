@@ -356,18 +356,66 @@ namespace UnityEngine
             return false;
         }
 
+        static readonly Lazy<HashSet<uint>> s_HumanoidCurveHashes = new Lazy<HashSet<uint>>(() =>
+        {
+            var names = Unbound.Runtime.Humanoid.HumanClipImport.CurveNames;
+            var set = new HashSet<uint>(names.Length);
+            for (int i = 0; i < names.Length; i++) set.Add(HashedBindings.Crc32(names[i]));
+            return set;
+        });
+
+        int m_ParamCurvesVersion = -1;
+        HashSet<string> m_ParamCurveNames;
+        HashSet<uint> m_ParamCurveHashes;
+
         /// <summary>Whether the clip has a root-path Animator curve matching <paramref name="name"/>
-        /// (excluding humanoid muscle/body/goal curves; zero-allocation).</summary>
+        /// (excluding humanoid muscle/body/goal curves; O(1) cached per <see cref="m_Version"/>,
+        /// zero-allocation on lookups, supporting both named and compiled/hashed player curves).</summary>
         internal bool HasAnimatorParameterCurve(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
+            if (m_ParamCurvesVersion != m_Version) BuildAnimatorParameterCurveCache();
+            if (m_ParamCurveNames != null && m_ParamCurveNames.Contains(name)) return true;
+            if (m_ParamCurveHashes != null && m_ParamCurveHashes.Contains(HashedBindings.Crc32(name))) return true;
+            return false;
+        }
+
+        void BuildAnimatorParameterCurveCache()
+        {
+            m_ParamCurvesVersion = m_Version;
+            m_ParamCurveNames?.Clear();
+            m_ParamCurveHashes?.Clear();
+            bool anyName = false, anyHash = false;
             for (int i = 0; i < m_Curves.Count; i++)
             {
                 var b = m_Curves[i].Binding;
-                if (b.Path.Length == 0 && b.Attribute == name && b.ResolveType() == typeof(Animator))
-                    return true;
+                if (b.ResolveType() != typeof(Animator)) continue;
+                if (b.Hashed)
+                {
+                    if (b.PathHash != 0) continue;
+                    if (!string.IsNullOrEmpty(b.Attribute))
+                    {
+                        if (Unbound.Runtime.Humanoid.HumanClipImport.CurveIndex(b.Attribute) >= 0) continue;
+                        (m_ParamCurveNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(b.Attribute);
+                        anyName = true;
+                    }
+                    else
+                    {
+                        if (s_HumanoidCurveHashes.Value.Contains(b.AttributeHash)) continue;
+                        (m_ParamCurveHashes ??= new HashSet<uint>()).Add(b.AttributeHash);
+                        anyHash = true;
+                    }
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(b.Path) || string.IsNullOrEmpty(b.Attribute)) continue;
+                    if (Unbound.Runtime.Humanoid.HumanClipImport.CurveIndex(b.Attribute) >= 0) continue;
+                    (m_ParamCurveNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(b.Attribute);
+                    anyName = true;
+                }
             }
-            return false;
+            if (!anyName) m_ParamCurveNames = null;
+            if (!anyHash) m_ParamCurveHashes = null;
         }
 
         /// <summary>Whether the clip has a root node's MotionT/MotionQ curves (the model importer

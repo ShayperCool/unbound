@@ -207,7 +207,7 @@ namespace UnityEngine.Animations
         static bool ControlledByCurve(ControllerKind kind, AnimatorPlayer player, int index)
         {
             var p = player.Graph.Parameters[index];
-            var animator = player.Bindings.Root != null ? player.Bindings.Root.GetComponent<Animator>() : null;
+            var animator = player.Bindings.Owner ?? (player.Bindings.Root != null ? player.Bindings.Root.GetComponent<Animator>() : null);
             if (animator == null) return false;
             if (player.Attached) return p.Type == AnimatorControllerParameterType.Float && player.Bindings.AnimatesParameter(animator, p.Name);
             if (!kind.Bound) return false;
