@@ -7,6 +7,7 @@
     "managed/UnityEngine/UIElements/Controls/EnumField.cs",
     "managed/UnityEngine/UIElements/Controls/MinMaxSlider.cs",
     "managed/UnityEngine/UIElements/Controls/ContextualMenu.cs",
+    "managed/UnityEngine/UIElements/Style/StyleResolver.cs",
     "managed/UnityEngine/UIElements/Uxml/VisualTreeAsset.cs",
     "managed/UnityEngine/Editor/EditorWindow.cs",
     "managed/UnityEngine/Runtime/Compat.cs",

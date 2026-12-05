@@ -393,7 +393,6 @@ namespace UnityEditor.UIElements
         protected internal override void DoDisplayMenu(DropdownMenu menu, EventBase triggerEvent)
         {
             if (menu == null) return;
-            menu.PrepareForDisplay(triggerEvent);
             var gm = new GenericMenu { allowDuplicateNames = menu.allowDuplicateNames };
             foreach (var item in menu.MenuItems())
             {

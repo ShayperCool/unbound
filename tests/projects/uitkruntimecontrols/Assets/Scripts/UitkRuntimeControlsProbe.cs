@@ -136,6 +136,7 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         Application.logMessageReceived += OnLog;
 
         var settings = ScriptableObject.CreateInstance<PanelSettings>();
+        settings.themeStyleSheet = Resources.Load<ThemeStyleSheet>("ProbeTheme");
         if (Screen.dpi > 0) settings.scale = 96f / Screen.dpi;
         var docGo = new GameObject("Doc");
         var doc = docGo.AddComponent<UIDocument>();
@@ -309,8 +310,23 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
             Put("ef.menu.items", string.Join("|", labels.Select(l => l.text)));
             var items = dropdown.Query<VisualElement>(null, GenericDropdownMenu.itemUssClassName).ToList();
             Put("ef.menu.itemCount", items.Count);
+            var checkedItems = dropdown.Query<VisualElement>(null, GenericDropdownMenu.itemUssClassName).Checked().ToList();
+            Put("ef.menu.checked", string.Join("|", checkedItems.Select(it => it.Q<Label>(null, GenericDropdownMenu.labelUssClassName)?.text ?? "")));
             dropdown.RemoveFromHierarchy();
         }
+
+        // Mixed-value EnumField opens menu with no item checked.
+        interactive.showMixedValue = true;
+        Send(interactive, NavigationSubmitEvent.GetPooled());
+        var mixedDropdown = visualTree.Q(null, GenericDropdownMenu.ussClassName);
+        Put("ef.mixed.menuOpened", mixedDropdown != null);
+        if (mixedDropdown != null)
+        {
+            var checkedMixed = mixedDropdown.Query<VisualElement>(null, GenericDropdownMenu.itemUssClassName).Checked().ToList();
+            Put("ef.mixed.menuCheckedCount", checkedMixed.Count);
+            mixedDropdown.RemoveFromHierarchy();
+        }
+        interactive.showMixedValue = false;
 
         // Untyped EnumField NavigationSubmitEvent opens NO menu.
         var untypedInPanel = new EnumField();
@@ -321,7 +337,7 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         // PointerDownEvent button 0 on visualInput schedules ShowMenu (verified after yield return null).
         var interInput = interactive.Q(null, EnumField.inputUssClassName);
         var center = interInput.worldBound.center;
-        Send(interInput, PointerMoveEvent.GetPooled(Mouse(EventType.MouseMove, center, 0)));
+        Send(visualTree, PointerMoveEvent.GetPooled(Mouse(EventType.MouseMove, center, 0)));
         Send(interInput, PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, center, 1)));
         Put("ef.rightDown.menuOpenedNow", visualTree.Q(null, GenericDropdownMenu.ussClassName) != null);
         Send(interInput, PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, center, 0)));
@@ -352,6 +368,8 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         Put("mm.plain.lowIsMin", plain.lowLimit == float.MinValue);
         Put("mm.plain.highIsMax", plain.highLimit == float.MaxValue);
         Put("mm.plain.pickingMode", plain.pickingMode.ToString());
+        Put("mm.ctor.invHi", V2(new MinMaxSlider("InvHi", 50f, 10f, 5f, 10f).value));
+        Put("mm.ctor.invLo", V2(new MinMaxSlider("InvLo", 6f, -5f, 5f, 10f).value));
         var tracker = plain.Q(null, MinMaxSlider.trackerUssClassName);
         var pDragger = plain.Q(null, MinMaxSlider.draggerUssClassName);
         var pMinT = plain.Q(null, MinMaxSlider.minThumbUssClassName);

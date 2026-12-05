@@ -16,7 +16,14 @@ using System.Reflection;
 // The items are the enum data Unity's EnumField reads (UnityCsReference 6000.0 EnumField,
 // EnumDataUtility): the value's InspectorName when it has one, else its nicified name,
 // [InspectorOrder] applied; obsolete values only with includeObsoleteValues.
-// Unbound's choices (unmeasured; the pages say nothing):
+// Measured for Unity 6000.0.71f1 (Compat.UitkRuntimeControlsMeasured, tests/projects/uitkruntimecontrols):
+//   - plain TextElement (not EnumTextElement), visualInput.pickingMode = Ignore, pointer/mouse
+//     callbacks registered on the field with ContainsPointer;
+//   - SetValueWithoutNotify does not auto-set type or throw on mismatched enum type (shows "");
+//   - showMixedValue toggles both labelUssClassName and mixedValueLabelUssClassName (menu still
+//     marks IndexOf(rawValue) as checked, tests/projects/uitkruntimecontrols ef.mixed.menuCheckedCount);
+//     ShowMenu returns early when untyped.
+// Unbound's choices on unmeasured release families:
 //   - a value declared under several names shows, and checks in the menu, its first entry;
 //   - a value the entries leave out (an obsolete one without includeObsoleteValues, an undeclared
 //     or combined [Flags] value) shows an empty text; [Flags] enums get no other treatment
@@ -74,6 +81,7 @@ namespace UnityEngine.UIElements
             {
                 if (m_IncludeObsoleteValues == value) return;
                 m_IncludeObsoleteValues = value;
+                if (m_EnumType != null) SetType(m_EnumType);
                 UpdateText();
             }
         }
@@ -230,7 +238,7 @@ namespace UnityEngine.UIElements
         bool ContainsPointer(int pointerId)
         {
             var top = elementPanel?.GetTopElementUnderPointer(pointerId);
-            return top == null || top == this || top == visualInput;
+            return top == this || top == visualInput;
         }
 
         void ProcessPointerDown<T>(PointerEventBase<T> evt) where T : PointerEventBase<T>, new()
