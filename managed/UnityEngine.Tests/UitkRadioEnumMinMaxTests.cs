@@ -976,9 +976,56 @@ namespace UnityEngine.Tests
             slider.dragMinThumb.style.width = 10;
             slider.dragMaxThumb.style.position = Position.Absolute;
             slider.dragMaxThumb.style.width = 10;
+            slider.dragMinThumb.style.height = 20;
+            slider.dragMaxThumb.style.height = 20;
+            slider.dragElement.style.height = 20;
             panel.visualTree.Add(slider);
             panel.ApplyStyles();
             panel.ValidateLayout();
+            panel.ApplyStyles();
+            panel.ValidateLayout();
+
+            // Dragging minThumb, maxThumb, and middle dragger updates the corresponding bounds.
+            void SendPointer(EventType type, Vector2 pos, Vector2 delta = default)
+            {
+                EventBase evt = type switch
+                {
+                    EventType.MouseDown => PointerDownEvent.GetPooled(new Event { type = type, button = 0, mousePosition = pos, clickCount = 1 }),
+                    EventType.MouseUp => PointerUpEvent.GetPooled(new Event { type = type, button = 0, mousePosition = pos }),
+                    _ => PointerMoveEvent.GetPooled(new Event { type = type, button = 0, mousePosition = pos, delta = delta }),
+                };
+                using (evt)
+                {
+                    evt.target = mmInput;
+                    mmInput.SendEvent(evt);
+                }
+            }
+            var minCenter = slider.dragMinThumb.worldBound.center;
+            SendPointer(EventType.MouseMove, minCenter);
+            SendPointer(EventType.MouseDown, minCenter);
+            SendPointer(EventType.MouseDrag, minCenter + new Vector2(20f, 0f), new Vector2(20f, 0f));
+            SendPointer(EventType.MouseUp, minCenter + new Vector2(20f, 0f));
+            Assert.Equal(30f, slider.minValue, 3);
+            Assert.Equal(60f, slider.maxValue, 3);
+
+            var maxCenter = slider.dragMaxThumb.worldBound.center;
+            SendPointer(EventType.MouseMove, maxCenter);
+            SendPointer(EventType.MouseDown, maxCenter);
+            SendPointer(EventType.MouseDrag, maxCenter + new Vector2(20f, 0f), new Vector2(20f, 0f));
+            SendPointer(EventType.MouseUp, maxCenter + new Vector2(20f, 0f));
+            Assert.Equal(30f, slider.minValue, 3);
+            Assert.Equal(70f, slider.maxValue, 3);
+
+            var midCenter = slider.dragElement.worldBound.center;
+            SendPointer(EventType.MouseMove, midCenter);
+            SendPointer(EventType.MouseDown, midCenter);
+            SendPointer(EventType.MouseDrag, midCenter + new Vector2(10f, 0f), new Vector2(10f, 0f));
+            SendPointer(EventType.MouseUp, midCenter + new Vector2(10f, 0f));
+            Assert.Equal(35f, slider.minValue, 3);
+            Assert.Equal(75f, slider.maxValue, 3);
+
+            // Reset before tracker click controls.
+            slider.value = new Vector2(20f, 60f);
             panel.ApplyStyles();
             panel.ValidateLayout();
 

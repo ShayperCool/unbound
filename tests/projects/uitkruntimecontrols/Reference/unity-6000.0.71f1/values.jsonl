@@ -77,9 +77,9 @@
 {"k":"mm.layout.draggerWidth","v":72}
 {"k":"mm.layout.minThumbLeft","v":-10}
 {"k":"mm.layout.maxThumbRight","v":-10}
-{"k":"mm.drag.minThumb","v":"20,60"}
-{"k":"mm.drag.maxThumb","v":"20,70"}
-{"k":"mm.drag.middle","v":"25,75"}
+{"k":"mm.drag.minThumb","v":"30,60"}
+{"k":"mm.drag.maxThumb","v":"30,70"}
+{"k":"mm.drag.middle","v":"35,75"}
 {"k":"mm.click.trackerLeft","v":"5,75"}
 {"k":"mm.click.trackerRight","v":"5,95"}
 {"k":"mm.nav.init","v":"000"}
