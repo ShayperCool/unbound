@@ -644,11 +644,15 @@ namespace UnityEngine
                 i++;
             }
             if (m_CustomStyles != null)
+            {
                 foreach (var style in m_CustomStyles)
                     if (style != null && !string.IsNullOrEmpty(style.name))
                         m_Styles[style.name] = style;
+            }
             else if (Unbound.Runtime.Compat.UncreatedObjectWrappersMeasured)
+            {
                 Debug.Log("custom styles is null");
+            }
             // Unity's C#: the style a missing name gives stretches vertically, its text red (measured:
             // a layout rect of a missing style fills its area, tests/projects/editorcontrolsb2).
             error.stretchHeight = true;

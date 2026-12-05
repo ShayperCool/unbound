@@ -69,28 +69,13 @@ namespace Unbound.Runtime
         /// base constructor does not log the direct-<c>new</c> warning or run callbacks before the
         /// derived constructor body finishes (tests/projects/objectnew). Constructor exceptions
         /// propagate to the caller as in <see cref="Create"/>.</summary>
-        internal static Object CreateScriptable(Type type)
-        {
-            if (!Compat.UncreatedObjectWrappersMeasured)
-                return Create(type);
-            var constructor = EngineConstructor(type)
-                ?? throw new MissingMethodException(type.FullName, ".ctor");
-            var instance = (Object)RuntimeHelpers.GetUninitializedObject(type);
-            var previous = t_Request;
-            t_Request = new Request(instance);
-            try
-            {
-                constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
-                return instance;
-            }
-            catch (TargetInvocationException error)
-            {
-                throw error.InnerException ?? error;
-            }
-            finally { t_Request = previous; }
-        }
+        internal static Object CreateScriptable(Type type) =>
+            CreateBacked(type, catchConstructorException: false, gameObjectName: null);
 
-        internal static Object CreateWithBacking(Type type, string gameObjectName = null)
+        internal static Object CreateWithBacking(Type type, string gameObjectName = null) =>
+            CreateBacked(type, catchConstructorException: true, gameObjectName);
+
+        static Object CreateBacked(Type type, bool catchConstructorException, string gameObjectName)
         {
             if (!Compat.UncreatedObjectWrappersMeasured)
                 return Create(type);
@@ -103,14 +88,23 @@ namespace Unbound.Runtime
             t_Request = new Request(instance);
             try
             {
-                var context = typeof(UnityEngine.Component).IsAssignableFrom(type)
-                    && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type) ? null : type;
-                using var construction = MainThreadCheck.Construct(context, gameObjectName);
-                constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                if (catchConstructorException)
+                {
+                    var context = typeof(UnityEngine.Component).IsAssignableFrom(type)
+                        && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type) ? null : type;
+                    using var construction = MainThreadCheck.Construct(context, gameObjectName);
+                    constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                }
+                else
+                {
+                    constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                }
                 return instance;
             }
             catch (TargetInvocationException error)
             {
+                if (!catchConstructorException)
+                    throw error.InnerException ?? error;
                 // A constructor error is reported while the factory retains its object
                 // (defaultstate, 6000.0.71f1).
                 instance.PreserveCreationIdentity();

@@ -9,6 +9,8 @@
     "managed/UnityEngine/Core/ScriptableObject.cs",
     "managed/UnityEngine/Core/Component.cs",
     "managed/UnityEngine/Core/MonoBehaviour.cs",
-    "managed/UnityEngine/Runtime/ObjectConstruction.cs"
+    "managed/UnityEngine/Runtime/ObjectConstruction.cs",
+    "managed/UnityEngine/IMGUI/GUIStyle.cs",
+    "managed/UnityEngine/Editor/ObjectFactory.cs"
   ]
 }

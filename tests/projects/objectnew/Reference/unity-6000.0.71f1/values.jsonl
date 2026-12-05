@@ -182,6 +182,26 @@
 {"k":"newGUISkin.instantiate","v":"ok:alive=True"}
 {"k":"newGUISkin.destroyEx","v":"none"}
 {"k":"newGUISkin.destroyLogs","v":""}
+{"k":"createInstanceGUISkin.ctorEx","v":"none"}
+{"k":"createInstanceGUISkin.ctorLogs","v":""}
+{"k":"createInstanceGUISkin.idZero","v":"False"}
+{"k":"createInstanceGUISkin.hashZero","v":"False"}
+{"k":"createInstanceGUISkin.bool","v":"True"}
+{"k":"createInstanceGUISkin.eqNull","v":"False"}
+{"k":"createInstanceGUISkin.eqSelf","v":"True"}
+{"k":"createInstanceGUISkin.equalsNull","v":"False"}
+{"k":"createInstanceGUISkin.equalsSelf","v":"True"}
+{"k":"createInstanceGUISkin.nameGet","v":"ok:"}
+{"k":"createInstanceGUISkin.nameSet","v":"ok"}
+{"k":"createInstanceGUISkin.nameAfterSet","v":"ok:ProbeName"}
+{"k":"createInstanceGUISkin.hideFlagsGet","v":"ok:None"}
+{"k":"createInstanceGUISkin.hideFlagsSet","v":"ok"}
+{"k":"createInstanceGUISkin.toString","v":"ok:ProbeName (UnityEngine.GUISkin)"}
+{"k":"createInstanceGUISkin.instantiate","v":"ok:alive=True"}
+{"k":"createInstanceGUISkin.destroyEx","v":"none"}
+{"k":"createInstanceGUISkin.destroyLogs","v":""}
+{"k":"guiSkinSetCustomStylesNull.ex","v":"none"}
+{"k":"guiSkinSetCustomStylesNull.logs","v":"Log:custom styles is null"}
 {"k":"newStyleSheet.ctorEx","v":"none"}
 {"k":"newStyleSheet.ctorLogs","v":"Warning:UnityEngine.UIElements.StyleSheet must be instantiated using the ScriptableObject.CreateInstance method instead of new StyleSheet."}
 {"k":"newStyleSheet.idZero","v":"False"}

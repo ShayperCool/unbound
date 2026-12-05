@@ -2,7 +2,7 @@
 
 Unity 6000.0.71f1, Play mode (`Assets/Scripts/ObjectNewProbe.cs`). The canonical
 `Reference/unity-6000.0.71f1/values.jsonl` was published from two byte-identical Unity 6000.0.71f1
-Editor captures (`on-r3`, `on-r4`).
+Editor captures (`on-r5`, `on-r6`).
 
 ## Controls
 
@@ -20,7 +20,8 @@ Editor captures (`on-r3`, `on-r4`).
   instance, and runs `Awake()`/`OnEnable()` inside the base `ScriptableObject()` constructor
   (seeing field initializers but not the derived constructor body).
 * Control: `ScriptableObject.CreateInstance<UserScriptableObject>()` emits no warning and runs
-  `Awake()`/`OnEnable()` after the derived constructor body finishes.
+  `Awake()`/`OnEnable()` after the derived constructor body finishes; `ScriptableObject.CreateInstance<GUISkin>()`
+  emits zero logs, while setting `GUISkin.customStyles = null` logs `"custom styles is null"`.
 * `UnityEditor.ObjectFactory.CreateInstance(typeof(Object))` and
   `ObjectFactory.CreateInstance(typeof(UserDirectObject))` throw `ArgumentException`.
 * Worker-thread controls: `new Object()`, `new UserDirectObject()`, and `new UserMonoBehaviour()`

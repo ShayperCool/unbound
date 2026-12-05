@@ -89,8 +89,8 @@ namespace UnityEditor
             }
             Object made;
             if (type == typeof(Material)) made = new Material(Shader.Find("Hidden/InternalErrorShader"));
-            // A plain Object is the engine's own object here, as before; what the Editor makes for
-            // one is unmeasured.
+            // On unmeasured release families a plain Object stays the engine's own object here
+            // (measured families refuse Object and direct subclasses above; tests/projects/objectnew).
             else if (type == typeof(Object)) made = ObjectConstruction.CreateWithBacking(type);
             else if (!s_EngineDefaults.Contains(type.FullName) && type.GetConstructor(Type.EmptyTypes) != null) made = (Object)Activator.CreateInstance(type);
             else throw new NotSupportedException("Unbound: ObjectFactory.CreateInstance cannot make a default " + type.FullName + " as the Editor does yet");
