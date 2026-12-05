@@ -1,0 +1,8 @@
+{
+  "Unbound reloads scripts by restarting the session, which re-enters Play mode (ExitingEditMode, EnteredPlayMode); the Editor's reload keeps Play mode": [
+    "round1.playMode",
+    "round2.playMode",
+    "round3.playMode",
+    "round5.playMode"
+  ]
+}

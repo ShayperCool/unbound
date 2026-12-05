@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/scriptreload/run.py gate"
+  ],
+  "summary": "scriptreload: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditorState.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtilityState.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtilityHelpers.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/CompilationPipeline.cs",
+    "managed/Unbound.Host/HotReload.cs",
+    "crates/unbound-runtime/src/game.rs",
+    "crates/unbound-runtime/src/state.rs"
+  ]
+}

@@ -383,10 +383,12 @@ namespace UnityEngine.Tests
 #pragma warning disable 618
                 InternalEditorUtility.RequestScriptReload();
 #pragma warning restore 618
-                Assert.True(StubHits("EditorUtility.RequestScriptReload") > beforeReload);
+                Assert.True(InternalEditorUtility.IsScriptReloadRequested());
+                Assert.Equal(beforeReload, StubHits("EditorUtility.RequestScriptReload"));
             }
             finally
             {
+                EditorApplication.ClearScriptReloadRequest();
                 Stubs.Forget("EditorUtility.RequestScriptReload");
             }
 
