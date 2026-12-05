@@ -39,6 +39,8 @@ namespace UnityEditor
                 throw new ArgumentException("GameObject type must be created using ObjectFactory.CreateGameObject instead : " + type.FullName);
             if (type.IsSubclassOf(typeof(Component)))
                 throw new ArgumentException("Component type must be created using ObjectFactory.AddComponent instead : " + type.FullName);
+            if (Unbound.Runtime.Compat.UncreatedObjectWrappersMeasured && Object.IsUncreatedDirectObjectType(type))
+                throw new ArgumentException("Creating instances of types that inherit from UnityEngine.Object is not supported.");
             if (Unbound.Runtime.Compat.FactoryInvalidEngineType(type))
                 throw new ArgumentException("'type' parameter is not a valid UnityEngine.Object type : " + type.Name);
             // A type whose parameterless constructor the release hides is refused, an engine type

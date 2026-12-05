@@ -13,6 +13,17 @@ namespace UnityEngine
 
         public ScriptableObject()
         {
+            // Direct `new` on ScriptableObject or a subclass warns and runs Awake/OnEnable inside
+            // the base constructor after checking the main thread (Unity 6000.0.71f1,
+            // tests/projects/objectnew). Engine creation paths (CreateInstance, deserialization,
+            // cloning) pre-associate backing via ObjectConstruction so they skip this path.
+            if (Compat.UncreatedObjectWrappersMeasured && !ObjectConstruction.Loading && !ObjectConstruction.TakeBacking(this))
+            {
+                CheckMainThreadCreation("ScriptableObject.ctor");
+                var type = GetType();
+                Debug.LogWarning($"{UnityTypeName(type)} must be instantiated using the ScriptableObject.CreateInstance method instead of new {type.Name}.");
+                RunCreationCallbacks();
+            }
         }
 
         [Obsolete("Use EditorUtility.SetDirty instead")]
@@ -78,7 +89,7 @@ namespace UnityEngine
             try
             {
                 using var construction = MainThreadCheck.Construct(type);
-                return (ScriptableObject)Unbound.Runtime.ObjectConstruction.Create(type);
+                return (ScriptableObject)Unbound.Runtime.ObjectConstruction.CreateScriptable(type);
             }
             catch (TargetInvocationException e)
             {

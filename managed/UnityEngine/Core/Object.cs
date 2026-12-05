@@ -75,12 +75,33 @@ namespace UnityEngine
         {
             m_InstanceID = ObjectRegistry.Register(this);
             ObjectDispatch.Created(this);
-            // No engine class makes an engine object for a plain Object made with new: it is a
-            // wrapper with nothing behind it, whose name and hideFlags throw (matches the Unity
-            // 6000.0.71f1 Editor, tests/projects/defaultstate). A class derived from Object outside
-            // the engine is unmeasured and stays an object as before.
-            if (Compat.UncreatedObjectWrappersMeasured && GetType() == typeof(Object) && !ObjectConstruction.TakeBacking(this))
+            // Neither UnityEngine.Object nor a non-engine subclass deriving directly from it
+            // creates an engine object when constructed with `new`: both are uncreated wrappers
+            // whose name and hideFlags throw NullReferenceException (matches the Unity 6000.0.71f1
+            // Editor, tests/projects/defaultstate and tests/projects/objectnew).
+            if (Compat.UncreatedObjectWrappersMeasured && IsUncreatedDirectObjectType(GetType()) && !ObjectConstruction.TakeBacking(this))
                 MarkUncreated();
+        }
+
+        /// <summary>True for <see cref="Object"/> itself and any non-engine class whose nearest
+        /// engine ancestor is <see cref="Object"/> (not <see cref="Component"/>,
+        /// <see cref="ScriptableObject"/>, or another concrete engine object class).</summary>
+        internal static bool IsUncreatedDirectObjectType(Type type)
+        {
+            for (var t = type; t != null; t = t.BaseType)
+            {
+                if (t == typeof(Object)) return true;
+                if (t.Assembly == typeof(Object).Assembly) return false;
+            }
+            return false;
+        }
+
+        /// <summary>Unity's native class display name: <c>Namespace.Name</c> for top-level types
+        /// and bare <c>Name</c> for nested types (tests/projects/objectnew <c>newNestedSO</c>).</summary>
+        internal static string UnityTypeName(Type type)
+        {
+            if (type.IsNested) return type.Name;
+            return string.IsNullOrEmpty(type.Namespace) ? type.Name : type.Namespace + "." + type.Name;
         }
 
         public string name
@@ -173,7 +194,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("ToString");
             if (m_Destroyed) return "null";
-            return $"{GetName()} ({GetType().FullName})";
+            return $"{GetName()} ({(Compat.UncreatedObjectWrappersMeasured ? UnityTypeName(GetType()) : GetType().FullName)})";
         }
 
         /// <summary>True for a live object: neither a null reference nor destroyed.</summary>
