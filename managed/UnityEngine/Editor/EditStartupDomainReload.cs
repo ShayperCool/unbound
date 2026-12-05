@@ -186,15 +186,42 @@ namespace UnityEditor
         {
             var captured = new List<CapturedAsset>();
             var domainGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var loadedFiles = new List<LoadedFile>(AssetDatabaseRuntime.LoadedFiles());
+            var evictedObjects = new HashSet<Object>(ReferenceEqualityComparer.Instance);
 
-            foreach (var file in AssetDatabaseRuntime.LoadedFiles())
+            foreach (var file in loadedFiles)
             {
                 if (file == null || string.IsNullOrEmpty(file.Guid)) continue;
-                if (ContainsDomainObjects(file, oldContext)) domainGuids.Add(file.Guid);
+                if (ContainsDomainObjects(file, oldContext))
+                {
+                    domainGuids.Add(file.Guid);
+                    AddFileObjects(file, evictedObjects);
+                }
             }
             foreach (var guid in AssetDatabase.CreatedGuidsForDomain(oldContext))
-                domainGuids.Add(guid);
+            {
+                if (domainGuids.Add(guid))
+                    AddFileObjects(AssetDatabaseRuntime.LoadedOrNull(guid), evictedObjects);
+            }
 
+            // Expand to a fixed point so no retained pure-engine asset (e.g. a Material or prefab
+            // referencing an evicted .shadergraph Shader) stays cached with a destroyed reference.
+            bool expanded = evictedObjects.Count > 0;
+            while (expanded)
+            {
+                expanded = false;
+                foreach (var file in loadedFiles)
+                {
+                    if (file == null || string.IsNullOrEmpty(file.Guid) || domainGuids.Contains(file.Guid)) continue;
+                    if (!AssetDatabaseRuntime.Reachability.FileReferencesAny(file, evictedObjects)) continue;
+                    domainGuids.Add(file.Guid);
+                    AddFileObjects(file, evictedObjects);
+                    expanded = true;
+                }
+            }
+
+            // Pass 1: capture dirty/created assets while all referenced objects are still live so
+            // YAML serialization resolves their asset GUID/fileID locations.
             foreach (var guid in domainGuids)
             {
                 var file = AssetDatabaseRuntime.LoadedOrNull(guid);
@@ -227,11 +254,24 @@ namespace UnityEditor
                         if (entry != null) captured.Add(entry);
                     }
                 }
+            }
+
+            // Pass 2: evict every domain and dependent asset after capture completes.
+            foreach (var guid in domainGuids)
+            {
                 AssetDatabase.RemoveCreatedForDomainReload(guid);
                 AssetDatabaseRuntime.EvictForDomainReload(guid);
             }
 
             return captured;
+        }
+
+        static void AddFileObjects(LoadedFile file, HashSet<Object> into)
+        {
+            if (file == null) return;
+            if (file.MainObject is not null) into.Add(file.MainObject);
+            foreach (var obj in file.Objects.Values)
+                if (obj is not null) into.Add(obj);
         }
 
         internal static CapturedAsset CaptureExistingDirtyAsset(string guid, LoadedFile file, string kind, string filePath, string assetPath, long mainFileId)

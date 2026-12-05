@@ -1887,6 +1887,90 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             }
         }
 
+        [Fact]
+        public void DomainReloadEvictsRetainedAssetsTransitivelyReferencingEvictedShader()
+        {
+            const string shaderGuid = "f1a50000000000000000000000009921";
+            const string matGuid = "f1a50000000000000000000000009922";
+            const string prefabGuid = "f1a50000000000000000000000009923";
+            const string unrelatedShaderGuid = "f1a50000000000000000000000009924";
+            const string unrelatedMatGuid = "f1a50000000000000000000000009925";
+            const string shaderName = "Tests/ShaderGraphDependentEviction";
+            const string unrelatedShaderName = "Tests/UnrelatedPureEngineShader";
+
+            var shader = Shader.Create(shaderName, 2450);
+            Shader.Register(shader);
+            var mat = new Material(shader) { name = "DependentMat", IsPersistentAsset = true };
+            var prefabGo = new GameObject("DependentPrefab") { IsPersistentAsset = true };
+            var mr = prefabGo.AddComponent<MeshRenderer>();
+            mr.IsPersistentAsset = true;
+            mr.sharedMaterials = new[] { mat };
+
+            var unrelatedShader = Shader.Create(unrelatedShaderName, 2000);
+            Shader.Register(unrelatedShader);
+            var unrelatedMat = new Material(unrelatedShader) { name = "UnrelatedMat", IsPersistentAsset = true };
+
+            try
+            {
+                var matFile = new LoadedFile { Guid = matGuid, Path = "Assets/DependentMat.mat", MainObject = mat };
+                matFile.Objects[2100000] = mat;
+                AssetDatabaseRuntime.AddLoaded(matFile);
+
+                var prefabFile = new LoadedFile { Guid = prefabGuid, Path = "Assets/DependentPrefab.prefab", MainObject = prefabGo };
+                prefabFile.Objects[100000] = prefabGo;
+                prefabFile.Objects[400000] = prefabGo.transform;
+                prefabFile.Objects[2300000] = mr;
+                AssetDatabaseRuntime.AddLoaded(prefabFile);
+
+                var unrelatedShaderFile = new LoadedFile { Guid = unrelatedShaderGuid, Path = "Assets/Unrelated.shader", MainObject = unrelatedShader };
+                unrelatedShaderFile.Objects[4800000] = unrelatedShader;
+                AssetDatabaseRuntime.AddLoaded(unrelatedShaderFile);
+
+                var unrelatedMatFile = new LoadedFile { Guid = unrelatedMatGuid, Path = "Assets/UnrelatedMat.mat", MainObject = unrelatedMat };
+                unrelatedMatFile.Objects[2100000] = unrelatedMat;
+                AssetDatabaseRuntime.AddLoaded(unrelatedMatFile);
+
+                var weak = AttachDomainMetadataSubAssetAndReload(shaderGuid, shader);
+                for (int i = 0; i < 10 && weak.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+
+                Assert.False(weak.IsAlive);
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(shaderGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(matGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(prefabGuid));
+                Assert.False((bool)shader);
+                Assert.False((bool)mat);
+                Assert.False((bool)prefabGo);
+                Assert.Null(Shader.Find(shaderName));
+
+                // Pure-engine assets that do not depend on evicted objects remain cached and alive.
+                Assert.NotNull(AssetDatabaseRuntime.LoadedOrNull(unrelatedShaderGuid));
+                Assert.NotNull(AssetDatabaseRuntime.LoadedOrNull(unrelatedMatGuid));
+                Assert.True((bool)unrelatedShader);
+                Assert.True((bool)unrelatedMat);
+                Assert.Same(unrelatedShader, unrelatedMat.shader);
+            }
+            finally
+            {
+                Shader.Unregister(shader);
+                Shader.Unregister(unrelatedShader);
+                AssetDatabaseRuntime.EvictForDomainReload(prefabGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(matGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(shaderGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(unrelatedMatGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(unrelatedShaderGuid);
+                if (prefabGo) Object.DestroyImmediate(prefabGo);
+                if (mat) Object.DestroyImmediate(mat);
+                if (shader) Object.DestroyImmediate(shader);
+                if (unrelatedMat) Object.DestroyImmediate(unrelatedMat);
+                if (unrelatedShader) Object.DestroyImmediate(unrelatedShader);
+            }
+        }
+
         sealed class DomainStageCallbackHolder<T>
         {
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
