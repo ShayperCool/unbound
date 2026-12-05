@@ -353,7 +353,7 @@ namespace UnityEditor.UIElements
     /// <summary>Editor-panel contextual menu manager (matches Unity 6000.0.71f1 Editor,
     /// tests/projects/uitkruntimecontrols cm.editor.*): triggers on right mouse release (or press /
     /// Ctrl+left press on macOS) and Menu key release, and builds a GenericMenu when populated.</summary>
-    internal class EditorContextualMenuManager : ContextualMenuManager
+    internal partial class EditorContextualMenuManager : ContextualMenuManager
     {
         public override void DisplayMenuIfEventMatches(EventBase evt, IEventHandler eventHandler)
         {
