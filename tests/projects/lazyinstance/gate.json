@@ -1,0 +1,21 @@
+{
+  "commands": [
+    "python3 tests/projects/lazyinstance/run.py gate"
+  ],
+  "summary": "lazyinstance: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/LazyLoadReference.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/ObjectRegistry.cs",
+    "managed/UnityEngine/Runtime/Serialization.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/Runtime/AssetBundles.cs",
+    "managed/UnityEngine/Editor/SerializedFiles.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseCreate.cs",
+    "managed/UnityEngine/Editor/PrefabUtility.cs",
+    "tests/projects/instanceids/Assets/Scenes/",
+    "tests/projects/instanceids/Assets/Scripts/",
+    "tests/projects/assetbundles/Assets/Scripts/",
+    "tests/projects/assetbundles/Reference/bundles/lz4/"
+  ]
+}
