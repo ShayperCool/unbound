@@ -1,0 +1,12 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:EnumField name="efTypeVal" label="TV" type="UitkControlsProbeEnum, Assembly-CSharp" value="Gamma" />
+    <ui:EnumField name="efValType" value="Beta" type="UitkControlsProbeEnum, Assembly-CSharp" />
+    <ui:EnumField name="efTypeOnly" type="UitkControlsProbeEnum, Assembly-CSharp" />
+    <ui:EnumField name="efObsolete" type="UitkControlsProbeEnum, Assembly-CSharp" value="OldChoice" include-obsolete-values="true" />
+    <ui:EnumField name="efBadVal" type="UitkControlsProbeEnum, Assembly-CSharp" value="DoesNotExist" />
+    <ui:EnumField name="efLowerVal" type="UitkControlsProbeEnum, Assembly-CSharp" value="beta" />
+    <ui:EnumField name="efNoType" include-obsolete-values="false" />
+    <ui:MinMaxSlider name="mmFull" label="MM" min-value="2" max-value="8" low-limit="0" high-limit="20" />
+    <ui:MinMaxSlider name="mmDefault" />
+    <ui:MinMaxSlider name="mmMinOnly" min-value="3" low-limit="0" high-limit="10" />
+</ui:UXML>
