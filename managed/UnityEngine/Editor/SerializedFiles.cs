@@ -940,8 +940,10 @@ namespace Unbound.Runtime
                             return FormatGuidReference(guid, fileId);
                         if (id != 0 && Compat.SceneFileInstanceIdsMeasured)
                         {
-                            if (ObjectRegistry.TryGetMissingReference(id, out var missing) && !string.IsNullOrEmpty(missing.Guid))
-                                return $"{{fileID: {missing.FileId}, guid: {missing.Guid}, type: {missing.Type}}}";
+                            if (ObjectRegistry.TryGetMissingReference(id, out var missing)
+                                && !string.IsNullOrEmpty(missing.Guid)
+                                && !missing.Guid.StartsWith("bundle:", StringComparison.Ordinal))
+                                return FormattableString.Invariant($"{{fileID: {missing.FileId}, guid: {missing.Guid}, type: {missing.Type}}}");
                             return "{fileID: 0}";
                         }
                         if (id != 0)

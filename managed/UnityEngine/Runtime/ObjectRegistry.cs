@@ -57,13 +57,18 @@ namespace Unbound.Runtime
 
         internal readonly struct AssetIdScope : IDisposable
         {
+            readonly bool active;
             readonly bool previous;
             internal AssetIdScope(bool value)
             {
+                active = true;
                 previous = t_RegisterAsAsset;
                 t_RegisterAsAsset = value;
             }
-            public void Dispose() => t_RegisterAsAsset = previous;
+            public void Dispose()
+            {
+                if (active) t_RegisterAsAsset = previous;
+            }
         }
 
         static readonly Dictionary<(string Guid, long FileId, int Type), int> s_MissingByRef = new Dictionary<(string, long, int), int>();

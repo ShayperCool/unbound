@@ -119,6 +119,11 @@ MonoBehaviour:
                 Assert.Contains("none: {fileID: 0}", unmappedYaml);
                 Assert.Contains("other: {fileID: 0}", unmappedYaml);
 
+                // Unresolved AssetBundle pseudo-GUIDs serialize as {fileID: 0} rather than leaking "bundle:...".
+                int bundleMissingId = ObjectRegistry.MissingId(new ObjectRef(12345, "bundle:CAB-missing", 0));
+                sample.other = new LazyLoadReference<Material>(bundleMissingId);
+                Assert.Contains("other: {fileID: 0}", UnityYamlWriter.Write(new Object[] { sample }));
+
                 // Same missing target reuses the same positive instance ID; distinct types stay distinct.
                 int idA1 = ObjectRegistry.MissingId(new ObjectRef(2100000, "cc", 2));
                 int idA2 = ObjectRegistry.MissingId(new ObjectRef(2100000, "cc", 2));
