@@ -827,12 +827,13 @@ namespace Unbound.UIElements
 
         static void ApplyAttributes(VisualTreeAsset asset, VisualElement element, UxmlNode node)
         {
-            List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null;
+            List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null, minMaxAttributes = null;
             foreach (var a in Ordered(node))
             {
-                if (!Gather(element, a, ref enumAttributes, ref componentAttributes)) ApplyAttribute(element, a.Key, a.Value, asset: node.SourceOf(a.Key, asset), node: node);
+                if (!Gather(element, a, ref enumAttributes, ref componentAttributes, ref minMaxAttributes)) ApplyAttribute(element, a.Key, a.Value, asset: node.SourceOf(a.Key, asset), node: node);
             }
             ApplyEnumFieldAttributes(asset, node, element, enumAttributes);
+            ApplyMinMaxSliderAttributes(element, minMaxAttributes);
             ApplyComponentAttributes(element, componentAttributes);
         }
 
@@ -906,10 +907,58 @@ namespace Unbound.UIElements
             var value = (Enum)Enum.ToObject(enumType, 0);
             if (hasValue)
             {
-                if (TryEnumFieldValue(valueText.Trim(), enumType, out var parsed)) value = (Enum)parsed;
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    if (Enum.TryParse(enumType, valueText.Trim(), ignoreCase: false, out var parsed) && parsed is Enum parsedEnum)
+                    {
+                        field.Init(parsedEnum, includeObsolete);
+                        return;
+                    }
+                    field.includeObsoleteValues = includeObsolete;
+                    field.SetTypeWithoutValue(enumType);
+                    return;
+                }
+                if (TryEnumFieldValue(valueText.Trim(), enumType, out var parsedLegacy)) value = (Enum)parsedLegacy;
                 else Debug.LogError($"{Describe(asset, node)} attribute 'value': '{valueText}' is not a value of {enumType.FullName}; the field takes the type's zero value.");
             }
             field.Init(value, includeObsolete);
+        }
+
+        static readonly string[] s_MinMaxSliderAttributes = { "min-value", "max-value", "low-limit", "high-limit" };
+
+        static bool IsMinMaxSliderAttribute(VisualElement element, string name) =>
+            Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && element is MinMaxSlider
+            && Array.IndexOf(s_MinMaxSliderAttributes, name) >= 0;
+
+        static void ApplyMinMaxSliderAttributes(VisualElement element, List<KeyValuePair<string, string>> attributes)
+        {
+            if (!(element is MinMaxSlider slider) || attributes == null) return;
+            bool hasMinMax = false;
+            float minVal = 0f, maxVal = 0f;
+            float? lowLimit = null, highLimit = null;
+            foreach (var a in attributes)
+            {
+                if (a.Key == "min-value")
+                {
+                    hasMinMax = true;
+                    float.TryParse(a.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out minVal);
+                }
+                else if (a.Key == "max-value")
+                {
+                    hasMinMax = true;
+                    float.TryParse(a.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out maxVal);
+                }
+                else if (a.Key == "low-limit" && float.TryParse(a.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float lo))
+                    lowLimit = lo;
+                else if (a.Key == "high-limit" && float.TryParse(a.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float hi))
+                    highLimit = hi;
+            }
+            // Matches Unity 6000.0.71f1 MinMaxSlider UXML deserialization (tests/projects/uitkruntimecontrols
+            // uxml.mm*): min-value/max-value form a Vector2 (defaulting the omitted component to 0)
+            // applied before low-limit and high-limit.
+            if (hasMinMax) slider.value = new Vector2(minVal, maxVal);
+            if (lowLimit.HasValue) slider.lowLimit = lowLimit.Value;
+            if (highLimit.HasValue) slider.highLimit = highLimit.Value;
         }
 
         /// <summary>An EnumField `value` of <paramref name="enumType"/>: as the builder reads other enum
@@ -938,7 +987,7 @@ namespace Unbound.UIElements
         static void ApplyUxmlAttributes(VisualTreeAsset asset, VisualElement element, UxmlNode node, Type type)
         {
             var members = UxmlTypeIndex.MembersOf(type);
-            List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null;
+            List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null, minMaxAttributes = null;
             foreach (var a in Ordered(node))
             {
                 UxmlMember member = null;
@@ -949,7 +998,7 @@ namespace Unbound.UIElements
                 }
                 if (member == null)
                 {
-                    if (!Gather(element, a, ref enumAttributes, ref componentAttributes)) ApplyAttribute(element, a.Key, a.Value, engineDeclaredOnly: true, asset: node.SourceOf(a.Key, asset), node: node);
+                    if (!Gather(element, a, ref enumAttributes, ref componentAttributes, ref minMaxAttributes)) ApplyAttribute(element, a.Key, a.Value, engineDeclaredOnly: true, asset: node.SourceOf(a.Key, asset), node: node);
                     continue;
                 }
                 if (member.Problem != null) continue;
@@ -957,6 +1006,7 @@ namespace Unbound.UIElements
             }
             ApplyEnumFieldAttributes(asset, node, element, enumAttributes);
             ApplyComponentAttributes(element, componentAttributes);
+            ApplyMinMaxSliderAttributes(element, minMaxAttributes);
         }
 
         /// <summary>One [UxmlAttribute] member of a custom control or UXML object read from its
@@ -1407,9 +1457,10 @@ namespace Unbound.UIElements
         /// <summary>Attributes applied together once the element's others are applied: EnumField's
         /// initialization, and a composite field's per-component values.</summary>
         static bool Gather(VisualElement element, KeyValuePair<string, string> a, ref List<KeyValuePair<string, string>> enumAttributes,
-            ref List<KeyValuePair<string, string>> componentAttributes)
+            ref List<KeyValuePair<string, string>> componentAttributes, ref List<KeyValuePair<string, string>> minMaxAttributes)
         {
             if (IsEnumFieldAttribute(element, a.Key)) (enumAttributes ??= new List<KeyValuePair<string, string>>()).Add(a);
+            else if (IsMinMaxSliderAttribute(element, a.Key)) (minMaxAttributes ??= new List<KeyValuePair<string, string>>()).Add(a);
             else if (ComponentFieldOf(element.GetType()) is { } field && Array.IndexOf(field.names, a.Key) >= 0) (componentAttributes ??= new List<KeyValuePair<string, string>>()).Add(a);
             else return false;
             return true;

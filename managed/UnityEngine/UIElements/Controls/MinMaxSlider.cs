@@ -56,8 +56,9 @@ namespace UnityEngine.UIElements
         float m_LowLimit;
         float m_HighLimit;
         readonly VisualElement m_Tracker;
-        DragPart m_DragPart;
+        Vector2 m_DragElementStartPos;
         Vector2 m_DragStartValue;
+        DragPart m_DragPart;
         DragPart m_NavigationPart;
 
         internal VisualElement dragElement { get; private set; }
@@ -71,20 +72,36 @@ namespace UnityEngine.UIElements
         public float minValue
         {
             get => value.x;
-            set => this.value = new Vector2(ClampToLimits(value), Mathf.Max(this.value.y, ClampToLimits(value)));
+            set
+            {
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    base.value = ClampValues(new Vector2(value, rawValue.y));
+                    return;
+                }
+                this.value = new Vector2(ClampToLimits(value), Mathf.Max(this.value.y, ClampToLimits(value)));
+            }
         }
 
         [CreateProperty]
         public float maxValue
         {
             get => value.y;
-            set => this.value = new Vector2(Mathf.Min(this.value.x, ClampToLimits(value)), ClampToLimits(value));
+            set
+            {
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    base.value = ClampValues(new Vector2(rawValue.x, value));
+                    return;
+                }
+                this.value = new Vector2(Mathf.Min(this.value.x, ClampToLimits(value)), ClampToLimits(value));
+            }
         }
 
         public override Vector2 value
         {
             get => base.value;
-            set => base.value = ClampValue(value);
+            set => base.value = Unbound.Runtime.Compat.UitkRuntimeControlsMeasured ? ClampValues(value) : ClampValue(value);
         }
 
         [CreateProperty(ReadOnly = true)]
@@ -96,6 +113,15 @@ namespace UnityEngine.UIElements
             get => m_LowLimit;
             set
             {
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    if (Mathf.Approximately(m_LowLimit, value)) return;
+                    if (value > m_HighLimit) throw new ArgumentException("lowLimit is greater than highLimit");
+                    m_LowLimit = value;
+                    this.value = rawValue;
+                    UpdateDragElements();
+                    return;
+                }
                 if (m_LowLimit == value) return;
                 m_LowLimit = value;
                 this.value = rawValue;
@@ -109,6 +135,15 @@ namespace UnityEngine.UIElements
             get => m_HighLimit;
             set
             {
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                {
+                    if (Mathf.Approximately(m_HighLimit, value)) return;
+                    if (value < m_LowLimit) throw new ArgumentException("highLimit is smaller than lowLimit");
+                    m_HighLimit = value;
+                    this.value = rawValue;
+                    UpdateDragElements();
+                    return;
+                }
                 if (m_HighLimit == value) return;
                 m_HighLimit = value;
                 this.value = rawValue;
@@ -122,13 +157,50 @@ namespace UnityEngine.UIElements
 
         public MinMaxSlider(string label, float minValue = 0f, float maxValue = 10f, float minLimit = float.MinValue, float maxLimit = float.MaxValue) : base(label, null)
         {
+            bool measured = Unbound.Runtime.Compat.UitkRuntimeControlsMeasured;
+            if (measured)
+            {
+                m_LowLimit = float.MinValue;
+                m_HighLimit = float.MaxValue;
+                lowLimit = minLimit;
+                highLimit = maxLimit;
+                var clamped = ClampValues(new Vector2(minValue, maxValue));
+                this.minValue = clamped.x;
+                this.maxValue = clamped.y;
+            }
             AddToClassList(ussClassName);
-            if (Unbound.Runtime.Compat.DefaultConstructorStateMeasured) pickingMode = PickingMode.Ignore;
+            if (measured || Unbound.Runtime.Compat.DefaultConstructorStateMeasured) pickingMode = PickingMode.Ignore;
             labelElement.AddToClassList(labelUssClassName);
             visualInput.AddToClassList(inputUssClassName);
             visualInput.pickingMode = PickingMode.Position;
             m_LowLimit = minLimit;
             m_HighLimit = maxLimit;
+
+            if (measured)
+            {
+                m_Tracker = new VisualElement { name = "unity-tracker" };
+                m_Tracker.AddToClassList(trackerUssClassName);
+                visualInput.Add(m_Tracker);
+                dragElement = new VisualElement { name = "unity-dragger" };
+                dragElement.AddToClassList(draggerUssClassName);
+                dragElement.RegisterCallback<GeometryChangedEvent>(OnDraggerGeometryChanged);
+                visualInput.Add(dragElement);
+                dragMinThumb = new VisualElement { name = "unity-thumb-min" };
+                dragMaxThumb = new VisualElement { name = "unity-thumb-max" };
+                dragMinThumb.AddToClassList(minThumbUssClassName);
+                dragMaxThumb.AddToClassList(maxThumbUssClassName);
+                dragElement.Add(dragMinThumb);
+                dragElement.Add(dragMaxThumb);
+                clampedDragger = new ClampedDragger<float>(null, SetSliderValueFromClick, SetSliderValueFromDrag);
+                visualInput.AddManipulator(clampedDragger);
+                rawValue = ClampValues(new Vector2(minValue, maxValue));
+                UpdateDragElements();
+                RegisterCallback<FocusInEvent>(OnFocusIn);
+                RegisterCallback<BlurEvent>(OnBlur);
+                RegisterCallback<NavigationSubmitEvent>(OnNavigationSubmit);
+                RegisterCallback<NavigationMoveEvent>(OnNavigationMove);
+                return;
+            }
 
             m_Tracker = new VisualElement { pickingMode = PickingMode.Ignore };
             m_Tracker.AddToClassList(trackerUssClassName);
@@ -159,18 +231,23 @@ namespace UnityEngine.UIElements
 
         public override void SetValueWithoutNotify(Vector2 newValue)
         {
-            base.SetValueWithoutNotify(ClampValue(newValue));
+            base.SetValueWithoutNotify(Unbound.Runtime.Compat.UitkRuntimeControlsMeasured ? ClampValues(newValue) : ClampValue(newValue));
             UpdateDragElements();
         }
 
         [global::UnityEngine.UIElements.@EventInterestAttribute(new global::System.Type[] { typeof(global::UnityEngine.UIElements.GeometryChangedEvent) })] protected override void HandleEventBubbleUp(EventBase evt)
         {
             base.HandleEventBubbleUp(evt);
-            if (evt != null && evt.eventTypeId == GeometryChangedEvent.TypeId()) UpdateDragElements();
+            if (evt != null && evt.eventTypeId == GeometryChangedEvent.TypeId())
+            {
+                if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) OnDraggerGeometryChanged((GeometryChangedEvent)evt);
+                else UpdateDragElements();
+            }
         }
 
         protected override void UpdateMixedValueContent()
         {
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) return;
             if (showMixedValue)
             {
                 dragElement.RemoveFromHierarchy();
@@ -239,14 +316,119 @@ namespace UnityEngine.UIElements
             return float.IsNaN(width) || width <= 0f ? float.NaN : width;
         }
 
+        Vector2 ClampValues(Vector2 valueToClamp)
+        {
+            if (m_LowLimit > m_HighLimit) m_LowLimit = m_HighLimit;
+            if (valueToClamp.y > m_HighLimit) valueToClamp.y = m_HighLimit;
+            return new Vector2(
+                Mathf.Clamp(valueToClamp.x, m_LowLimit, valueToClamp.y),
+                Mathf.Clamp(valueToClamp.y, valueToClamp.x, m_HighLimit));
+        }
+
+        void OnDraggerGeometryChanged(GeometryChangedEvent evt)
+        {
+            if (evt.oldRect.size != evt.newRect.size) UpdateDragElements();
+        }
+
+        float ComputeValueFromPosition(float positionToConvert)
+        {
+            float t = (positionToConvert - 0f) / (visualInput.layout.width - 0f);
+            return Mathf.LerpUnclamped(m_LowLimit, m_HighLimit, t);
+        }
+
         void UpdateDragElements()
         {
             if (dragElement == null || panel == null) return;
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                float leftEdge = dragElement.resolvedStyle.borderLeftWidth + dragElement.resolvedStyle.marginLeft;
+                float rightEdge = dragElement.resolvedStyle.borderRightWidth + dragElement.resolvedStyle.marginRight;
+                float totalEdge = leftEdge + rightEdge;
+                float minThumbW = dragMinThumb.resolvedStyle.width;
+                float maxThumbW = dragMaxThumb.resolvedStyle.width;
+                float inputW = visualInput.layout.width;
+                float span = m_HighLimit - m_LowLimit;
+                float leftNorm = (minValue - m_LowLimit) / span;
+                float rightNorm = (maxValue - m_LowLimit) / span;
+                float leftPos = this.RoundToPanelPixelSize(Mathf.LerpUnclamped(minThumbW, inputW - maxThumbW - totalEdge, leftNorm));
+                float rightPos = this.RoundToPanelPixelSize(Mathf.LerpUnclamped(minThumbW + totalEdge, inputW - maxThumbW, rightNorm));
+                dragElement.style.width = rightPos - leftPos;
+                dragElement.style.left = leftPos;
+                dragMinThumb.style.left = -minThumbW - leftEdge;
+                dragMaxThumb.style.right = -maxThumbW - rightEdge;
+                return;
+            }
             float width = InputWidth();
             float low = Normalized(value.x), high = Normalized(value.y);
             if (float.IsNaN(width) || float.IsNaN(low) || float.IsNaN(high)) return;
             dragElement.style.left = low * width;
             dragElement.style.width = (high - low) * width;
+        }
+
+        void SetSliderValueFromClick()
+        {
+            if (clampedDragger.dragDirection == ClampedDragger<float>.DragDirection.Free) return;
+            var worldPt = visualInput.LocalToWorld(clampedDragger.startMousePosition);
+            if (dragMinThumb.worldBound.Contains(worldPt))
+                m_DragPart = DragPart.MinThumb;
+            else if (dragMaxThumb.worldBound.Contains(worldPt))
+                m_DragPart = DragPart.MaxThumb;
+            else if (clampedDragger.startMousePosition.x > dragElement.layout.xMin && clampedDragger.startMousePosition.x < dragElement.layout.xMax)
+                m_DragPart = DragPart.Middle;
+            else
+                m_DragPart = DragPart.None;
+
+            if (m_DragPart == DragPart.None)
+            {
+                float clicked = ComputeValueFromPosition(clampedDragger.startMousePosition.x);
+                if (clampedDragger.startMousePosition.x < dragElement.layout.x)
+                {
+                    m_DragPart = DragPart.MinThumb;
+                    value = new Vector2(clicked, value.y);
+                }
+                else
+                {
+                    m_DragPart = DragPart.MaxThumb;
+                    value = new Vector2(value.x, clicked);
+                }
+            }
+            SetNavigationPart(m_DragPart);
+            m_DragStartValue = value;
+            clampedDragger.dragDirection = ClampedDragger<float>.DragDirection.Free;
+            m_DragElementStartPos = clampedDragger.startMousePosition;
+        }
+
+        void SetSliderValueFromDrag()
+        {
+            if (clampedDragger.dragDirection != ClampedDragger<float>.DragDirection.Free) return;
+            float startX = m_DragElementStartPos.x;
+            float endX = startX + clampedDragger.delta.x;
+            float delta = ComputeValueFromPosition(endX) - ComputeValueFromPosition(startX);
+            SetNavigationPart(m_DragPart);
+            switch (m_DragPart)
+            {
+                case DragPart.Middle:
+                {
+                    var v = new Vector2(m_DragStartValue.x + delta, m_DragStartValue.y + delta);
+                    float span = m_DragStartValue.y - m_DragStartValue.x;
+                    if (v.x < m_LowLimit) { v.x = m_LowLimit; v.y = m_LowLimit + span; }
+                    else if (v.y > m_HighLimit) { v.y = m_HighLimit; v.x = m_HighLimit - span; }
+                    value = v;
+                    break;
+                }
+                case DragPart.MinThumb:
+                {
+                    float nx = Mathf.Clamp(m_DragStartValue.x + delta, m_LowLimit, maxValue);
+                    value = new Vector2(nx, maxValue);
+                    break;
+                }
+                case DragPart.MaxThumb:
+                {
+                    float ny = Mathf.Clamp(m_DragStartValue.y + delta, minValue, m_HighLimit);
+                    value = new Vector2(minValue, ny);
+                    break;
+                }
+            }
         }
 
         DragPart PartAt(float x)
@@ -283,10 +465,24 @@ namespace UnityEngine.UIElements
         void SetNavigationPart(DragPart part)
         {
             m_NavigationPart = part;
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                dragMinThumb.EnableInClassList(movableUssClassName, part == DragPart.MinThumb || part == DragPart.Middle);
+                dragMaxThumb.EnableInClassList(movableUssClassName, part == DragPart.MaxThumb || part == DragPart.Middle);
+                dragElement.EnableInClassList(movableUssClassName, part == DragPart.Middle);
+                return;
+            }
             dragMinThumb.EnableInClassList(movableUssClassName, part == DragPart.MinThumb);
             dragMaxThumb.EnableInClassList(movableUssClassName, part == DragPart.MaxThumb);
             dragElement.EnableInClassList(movableUssClassName, part == DragPart.Middle);
         }
+
+        void OnFocusIn(FocusInEvent evt)
+        {
+            if (m_NavigationPart == DragPart.None) SetNavigationPart(DragPart.MinThumb);
+        }
+
+        void OnBlur(BlurEvent evt) => SetNavigationPart(DragPart.None);
 
         void OnNavigationSubmit(NavigationSubmitEvent evt)
         {
@@ -305,21 +501,66 @@ namespace UnityEngine.UIElements
                     SetNavigationPart(DragPart.None);
                     break;
             }
-            evt.StopPropagation();
+            if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) evt.StopPropagation();
         }
 
         void OnNavigationMove(NavigationMoveEvent evt)
         {
             if (m_NavigationPart == DragPart.None) return;
-            float sign;
-            if (evt.direction == NavigationMoveEvent.Direction.Left) sign = -1f;
-            else if (evt.direction == NavigationMoveEvent.Direction.Right) sign = 1f;
+            bool left;
+            if (evt.direction == NavigationMoveEvent.Direction.Left) left = true;
+            else if (evt.direction == NavigationMoveEvent.Direction.Right) left = false;
             else return;
-            float span = Math.Abs(m_HighLimit - m_LowLimit);
-            if (float.IsNaN(span) || float.IsInfinity(span)) return;
-            float step = BaseSlider<float>.GetClosestPowerOfTen(span * 0.01f);
-            if (evt.shiftKey) step *= 10f;
-            value = MovedValue(m_NavigationPart, value, sign * step);
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                float step = BaseSlider<float>.GetClosestPowerOfTen(Mathf.Abs((m_HighLimit - m_LowLimit) * 0.01f));
+                if (evt.shiftKey) step *= 10f;
+                if (left) step = -step;
+                float absStep = Mathf.Abs(step);
+                switch (m_NavigationPart)
+                {
+                    case DragPart.MinThumb:
+                    {
+                        float nx = BaseSlider<float>.RoundToMultipleOf(value.x + step * 0.5001f, absStep);
+                        nx = Math.Clamp(nx, m_LowLimit, value.y);
+                        value = new Vector2(nx, value.y);
+                        break;
+                    }
+                    case DragPart.MaxThumb:
+                    {
+                        float ny = BaseSlider<float>.RoundToMultipleOf(value.y + step * 0.5001f, absStep);
+                        ny = Math.Clamp(ny, value.x, m_HighLimit);
+                        value = new Vector2(value.x, ny);
+                        break;
+                    }
+                    case DragPart.Middle:
+                    {
+                        float span = value.y - value.x;
+                        if (step > 0f)
+                        {
+                            float ny = BaseSlider<float>.RoundToMultipleOf(value.y + step * 0.5001f, absStep);
+                            ny = Math.Clamp(ny, value.x, m_HighLimit);
+                            value = new Vector2(ny - span, ny);
+                        }
+                        else
+                        {
+                            float nx = BaseSlider<float>.RoundToMultipleOf(value.x + step * 0.5001f, absStep);
+                            nx = Math.Clamp(nx, m_LowLimit, value.y);
+                            value = new Vector2(nx, nx + span);
+                        }
+                        break;
+                    }
+                }
+                evt.StopPropagation();
+                focusController?.IgnoreEvent(evt);
+                return;
+            }
+            float sign = left ? -1f : 1f;
+            float legacySpan = Math.Abs(m_HighLimit - m_LowLimit);
+            if (float.IsNaN(legacySpan) || float.IsInfinity(legacySpan)) return;
+            float legacyStep = BaseSlider<float>.GetClosestPowerOfTen(legacySpan * 0.01f);
+            if (evt.shiftKey) legacyStep *= 10f;
+            value = MovedValue(m_NavigationPart, value, sign * legacyStep);
             evt.StopPropagation();
             focusController?.IgnoreEvent(evt);
         }

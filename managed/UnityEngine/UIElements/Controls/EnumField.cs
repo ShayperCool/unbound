@@ -87,20 +87,30 @@ namespace UnityEngine.UIElements
 
         public EnumField(string label, Enum defaultValue = null) : base(label, null)
         {
+            bool measured = Unbound.Runtime.Compat.UitkRuntimeControlsMeasured;
             AddToClassList(ussClassName);
             labelElement.AddToClassList(labelUssClassName);
             visualInput.AddToClassList(inputUssClassName);
-            visualInput.pickingMode = PickingMode.Position;
-            m_TextElement = new EnumTextElement { pickingMode = PickingMode.Ignore };
+            if (!measured) visualInput.pickingMode = PickingMode.Position;
+            m_TextElement = measured ? new TextElement { pickingMode = PickingMode.Ignore } : new EnumTextElement { pickingMode = PickingMode.Ignore };
             m_TextElement.AddToClassList(textUssClassName);
             visualInput.Add(m_TextElement);
             m_ArrowElement = new VisualElement { pickingMode = PickingMode.Ignore };
             m_ArrowElement.AddToClassList(arrowUssClassName);
             visualInput.Add(m_ArrowElement);
-            visualInput.RegisterCallback<PointerDownEvent>(OnPointerDown);
+            if (measured)
+            {
+                RegisterCallback<PointerDownEvent>(OnPointerDown);
+                RegisterCallback<PointerMoveEvent>(OnPointerMove);
+                RegisterCallback<MouseDownEvent>(e => { if (e.button == 0) e.StopPropagation(); });
+            }
+            else
+            {
+                visualInput.RegisterCallback<PointerDownEvent>(OnPointerDown);
+            }
             RegisterCallback<NavigationSubmitEvent>(OnNavigationSubmit);
             if (defaultValue != null) Init(defaultValue);
-            else UpdateText();
+            else if (!measured) UpdateText();
         }
 
         public void Init(Enum defaultValue) => Init(defaultValue, false);
@@ -110,11 +120,24 @@ namespace UnityEngine.UIElements
             if (defaultValue == null) throw new ArgumentNullException(nameof(defaultValue));
             m_IncludeObsoleteValues = includeObsoleteValues;
             SetType(defaultValue.GetType());
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                if (!object.Equals(rawValue, defaultValue)) SetValueWithoutNotify(defaultValue);
+                else UpdateText();
+                return;
+            }
             SetValueWithoutNotify(defaultValue);
         }
 
         public override void SetValueWithoutNotify(Enum newValue)
         {
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                if (object.Equals(rawValue, newValue)) return;
+                base.SetValueWithoutNotify(newValue);
+                if (m_EnumType != null) UpdateText();
+                return;
+            }
             if (newValue != null)
             {
                 if (m_EnumType == null) SetType(newValue.GetType());
@@ -128,13 +151,16 @@ namespace UnityEngine.UIElements
         protected override void UpdateMixedValueContent()
         {
             UpdateText();
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                m_TextElement.EnableInClassList(labelUssClassName, showMixedValue);
             m_TextElement.EnableInClassList(mixedValueLabelUssClassName, showMixedValue);
         }
 
         internal void ShowMenu()
         {
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && m_EnumType == null) return;
             var menu = createMenuCallback != null ? createMenuCallback() : new GenericDropdownMenu();
-            int current = showMixedValue ? -1 : IndexOf(rawValue);
+            int current = !Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && showMixedValue ? -1 : IndexOf(rawValue);
             for (int i = 0; i < m_Entries.Count; i++)
             {
                 var entry = m_Entries[i];
@@ -194,9 +220,23 @@ namespace UnityEngine.UIElements
             ((INotifyValueChanged<string>)m_TextElement).SetValueWithoutNotify(shown);
         }
 
-        void OnPointerDown(PointerDownEvent evt)
+        void OnPointerDown(PointerDownEvent evt) => ProcessPointerDown(evt);
+
+        void OnPointerMove(PointerMoveEvent evt)
+        {
+            if (evt.button == 0 && (evt.pressedButtons & 1) != 0) ProcessPointerDown(evt);
+        }
+
+        bool ContainsPointer(int pointerId)
+        {
+            var top = elementPanel?.GetTopElementUnderPointer(pointerId);
+            return top == null || top == this || top == visualInput;
+        }
+
+        void ProcessPointerDown<T>(PointerEventBase<T> evt) where T : PointerEventBase<T>, new()
         {
             if (evt.button != 0) return;
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && !ContainsPointer(evt.pointerId)) return;
             schedule.Execute(ShowMenu);
             evt.StopPropagation();
         }

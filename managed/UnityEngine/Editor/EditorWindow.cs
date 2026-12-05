@@ -464,6 +464,8 @@ namespace UnityEditor
             // Other families keep the earlier unmeasured answer: nothing happens at the show.
             if (!Compat.EditorWindowGuiMeasured) return;
             m_Panel = new Panel(this, ContextType.Editor, EventDispatcher.CreateDefault());
+            if (Compat.UitkRuntimeControlsMeasured)
+                m_Panel.contextualMenuManager = new UnityEditor.UIElements.EditorContextualMenuManager();
             m_Panel.visualTree.Add(rootVisualElement);
             Message(this, "CreateGUI");
             if (focus) Focus();

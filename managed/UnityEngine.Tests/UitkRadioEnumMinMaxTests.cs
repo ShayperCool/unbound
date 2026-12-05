@@ -57,7 +57,12 @@ namespace UnityEngine.Tests
             public void DropDown(Rect position, VisualElement targetElement = null, bool anchored = false) => DroppedDown = true;
         }
 
-        static Panel NewPanel() => new Panel(null, ContextType.Player, EventDispatcher.CreateDefault(), null);
+        static Panel NewPanel()
+        {
+            var panel = new Panel(null, ContextType.Player, EventDispatcher.CreateDefault(), null);
+            panel.focusController = new FocusController(new VisualElementFocusRing(panel.visualTree));
+            return panel;
+        }
 
         // Radio buttons join their group when attached to a panel (tests/projects/radiogroups); a
         // RadioButtonGroup reconciles its buttons on its scheduler.
@@ -430,13 +435,23 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { ((Enum)ProbeEnum.Beta, (Enum)ProbeEnum.Gamma) }, events);
         }
 
-        // [choice] A value of another enum type fails loudly.
-        // Red on 9dbe3085: the stub SetValueWithoutNotify accepts it silently.
+        // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols ef.wrongType.*): assigning
+        // a value of another enum type does not throw and leaves text empty; unmeasured families
+        // retain the earlier ArgumentException.
         [Fact]
         public void ValueOfAnotherEnumTypeThrows()
         {
             var field = new EnumField("L", ProbeEnum.Beta);
-            Assert.Throws<ArgumentException>(() => field.value = OtherEnum.X);
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                field.value = OtherEnum.X;
+                Assert.Equal((Enum)OtherEnum.X, field.value);
+                Assert.Equal(string.Empty, field.text);
+            }
+            else
+            {
+                Assert.Throws<ArgumentException>(() => field.value = OtherEnum.X);
+            }
         }
 
         // [doc] The Manual's UXML example (<EnumField label=... name=... include-obsolete-values=...>)
@@ -553,20 +568,30 @@ namespace UnityEngine.Tests
             Assert.Null(Assert.IsType<EnumField>(notEnumRoot[0]).value);
         }
 
-        // [choice] A `value` naming no declared value of the type logs one error naming the
-        // attribute and the element; the field still takes the type, with its zero value.
-        // Red on 01e797d8: nothing is logged (Assert.Single fails).
+        // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols uxml.efBadVal.*): an
+        // unrecognized `value` leaves the field typed with null value and empty text; unmeasured
+        // families retain the earlier error log and zero-value fallback.
         [Fact]
         public void UxmlUnknownEnumValueLogsOneError()
         {
             VisualElement root = null;
             var errors = Errors(() => root = Clone($"<ui:EnumField type=\"{ProbeEnumType}\" value=\"Delta\" />"));
-            var error = Assert.Single(errors);
-            Assert.Contains("EnumField", error);
-            Assert.Contains("'value'", error);
-            Assert.Contains("Delta", error);
             var field = Assert.IsType<EnumField>(root[0]);
-            Assert.Equal((Enum)ProbeEnum.Alpha, field.value);
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                Assert.Empty(errors);
+                Assert.Equal(typeof(ProbeEnum), field.type);
+                Assert.Null(field.value);
+                Assert.Equal(string.Empty, field.text);
+            }
+            else
+            {
+                var error = Assert.Single(errors);
+                Assert.Contains("EnumField", error);
+                Assert.Contains("'value'", error);
+                Assert.Contains("Delta", error);
+                Assert.Equal((Enum)ProbeEnum.Alpha, field.value);
+            }
         }
 
         // [choice] A `value` without a `type` cannot be read; it logs one error naming the attribute
@@ -604,10 +629,9 @@ namespace UnityEngine.Tests
             Assert.Equal("Beta", field.text);
         }
 
-        // [choice] `value` is read as the builder reads its other enum attributes: a declared name in
-        // any case, or an integer.
-        // Red on 85fcc53e (own red base): only the exact declared name was accepted, so "gamma"
-        // logged an error and a.value is Alpha (the first Assert.Equal fails).
+        // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols uxml.efLowerVal.*):
+        // EnumField `value` parsing is case-sensitive (accepting integers and exact names);
+        // unmeasured families retain case-insensitive parsing.
         [Fact]
         public void UxmlEnumValueIgnoresCaseAndAcceptsNumbers()
         {
@@ -617,11 +641,22 @@ namespace UnityEngine.Tests
                 + $"<ui:EnumField name=\"b\" type=\"{ProbeEnumType}\" value=\"BETA\" />"
                 + $"<ui:EnumField name=\"c\" type=\"{ProbeEnumType}\" value=\"1\" />"));
             var a = Assert.IsType<EnumField>(root[0]);
-            Assert.Equal((Enum)ProbeEnum.Gamma, a.value);
-            Assert.Equal("Gamma Ray", a.text);
-            Assert.Equal((Enum)ProbeEnum.Beta, Assert.IsType<EnumField>(root[1]).value);
-            Assert.Equal((Enum)ProbeEnum.Beta, Assert.IsType<EnumField>(root[2]).value);
-            Assert.Empty(errors);
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                Assert.Null(a.value);
+                Assert.Equal(string.Empty, a.text);
+                Assert.Null(Assert.IsType<EnumField>(root[1]).value);
+                Assert.Equal((Enum)ProbeEnum.Beta, Assert.IsType<EnumField>(root[2]).value);
+                Assert.Empty(errors);
+            }
+            else
+            {
+                Assert.Equal((Enum)ProbeEnum.Gamma, a.value);
+                Assert.Equal("Gamma Ray", a.text);
+                Assert.Equal((Enum)ProbeEnum.Beta, Assert.IsType<EnumField>(root[1]).value);
+                Assert.Equal((Enum)ProbeEnum.Beta, Assert.IsType<EnumField>(root[2]).value);
+                Assert.Empty(errors);
+            }
         }
 
         // [choice] A member whose value lies outside Int32 (here a ulong) is still applied by name,
@@ -737,9 +772,21 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector2(10, 10), slider.value);
             slider.value = new Vector2(6, 8);
             slider.maxValue = -5;
-            Assert.Equal(new Vector2(5, 5), slider.value);
-            slider.value = new Vector2(9, 7);
-            Assert.Equal(new Vector2(9, 9), slider.value);
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                // Measured (Unity 6000.0.71f1, tests/projects/uitkruntimecontrols mm.clamp.*):
+                // ClampValues clamps y to >= lowLimit then clamps x to <= y, so (6, -5) -> (5, 6)
+                // and (9, 7) -> (7, 9).
+                Assert.Equal(new Vector2(5, 6), slider.value);
+                slider.value = new Vector2(9, 7);
+                Assert.Equal(new Vector2(7, 9), slider.value);
+            }
+            else
+            {
+                Assert.Equal(new Vector2(5, 5), slider.value);
+                slider.value = new Vector2(9, 7);
+                Assert.Equal(new Vector2(9, 9), slider.value);
+            }
         }
 
         // [doc] The slider sends ChangeEvent<Vector2> (the Manual's example registers it).
@@ -801,13 +848,109 @@ namespace UnityEngine.Tests
             Move(NavigationMoveEvent.Direction.Left);
             Assert.Equal(new Vector2(1, 19), slider.value);
             Submit();
-            Assert.Equal(new[] { false, false, true }, State());
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                Assert.Equal(new[] { true, true, true }, State());
+            else
+                Assert.Equal(new[] { false, false, true }, State());
             Move(NavigationMoveEvent.Direction.Left);
             Assert.Equal(new Vector2(0, 18), slider.value);
             Submit();
             Assert.Equal(new[] { false, false, false }, State());
             Move(NavigationMoveEvent.Direction.Right);
             Assert.Equal(new Vector2(0, 18), slider.value);
+        }
+
+        [Fact]
+        public void MeasuredEnumFieldAndMinMaxSliderControls()
+        {
+            if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) return;
+
+            // EnumField: plain TextElement, input pickingMode Ignore, untyped value keeps text empty,
+            // ShowMenu no-ops when untyped, mixed value toggles both label and mixed classes.
+            var empty = new EnumField();
+            var input = empty.Q(null, EnumField.inputUssClassName);
+            var textEl = input.Q(null, EnumField.textUssClassName);
+            Assert.Equal(typeof(TextElement), textEl.GetType());
+            Assert.Equal(PickingMode.Ignore, input.pickingMode);
+            empty.value = ProbeEnum.Beta;
+            Assert.Equal((Enum)ProbeEnum.Beta, empty.value);
+            Assert.Equal(string.Empty, empty.text);
+            int menuCalls = 0;
+            empty.createMenuCallback = () => { menuCalls++; return new RecordingMenu(); };
+            empty.ShowMenu();
+            Assert.Equal(0, menuCalls);
+
+            var mixed = new EnumField("M", ProbeEnum.Alpha) { showMixedValue = true };
+            Assert.Equal(BaseField<Enum>.mixedValueString, mixed.text);
+            var mixedText = mixed.Q(null, EnumField.textUssClassName);
+            Assert.True(mixedText.ClassListContains(EnumField.labelUssClassName));
+            Assert.True(mixedText.ClassListContains(BaseField<Enum>.mixedValueLabelUssClassName));
+            mixed.showMixedValue = false;
+            Assert.Equal("Alpha", mixed.text);
+            Assert.False(mixedText.ClassListContains(EnumField.labelUssClassName));
+            Assert.False(mixedText.ClassListContains(BaseField<Enum>.mixedValueLabelUssClassName));
+
+            // MinMaxSlider: named children, crossed-limit ArgumentException, mixed keeps dragger,
+            // FocusIn/Blur navigation state, tracker click and UXML min-value-only defaults max to 0.
+            var slider = new MinMaxSlider("S", 20, 60, 0, 100);
+            Assert.Equal("unity-tracker", slider.Q(null, MinMaxSlider.trackerUssClassName).name);
+            Assert.Equal("unity-dragger", slider.dragElement.name);
+            Assert.Equal("unity-thumb-min", slider.dragMinThumb.name);
+            Assert.Equal("unity-thumb-max", slider.dragMaxThumb.name);
+            Assert.Equal(PickingMode.Position, slider.dragElement.pickingMode);
+
+            var loEx = Assert.Throws<ArgumentException>(() => slider.lowLimit = 150);
+            Assert.Equal("lowLimit is greater than highLimit", loEx.Message);
+            var hiEx = Assert.Throws<ArgumentException>(() => slider.highLimit = -5);
+            Assert.Equal("highLimit is smaller than lowLimit", hiEx.Message);
+
+            slider.showMixedValue = true;
+            Assert.NotNull(slider.dragElement.parent);
+            slider.showMixedValue = false;
+
+            using var panel = NewPanel();
+            panel.visualTree.style.width = 200;
+            panel.visualTree.style.height = 100;
+            var mmInput = slider.Q(null, MinMaxSlider.inputUssClassName);
+            mmInput.style.width = 200;
+            mmInput.style.height = 20;
+            slider.dragElement.style.position = Position.Absolute;
+            slider.dragMinThumb.style.position = Position.Absolute;
+            slider.dragMinThumb.style.width = 10;
+            slider.dragMaxThumb.style.position = Position.Absolute;
+            slider.dragMaxThumb.style.width = 10;
+            panel.visualTree.Add(slider);
+            panel.ApplyStyles();
+            panel.ValidateLayout();
+            panel.ApplyStyles();
+            panel.ValidateLayout();
+
+            // Clicking tracker left of dragger moves minValue; clicking right moves maxValue.
+            var trackerRect = mmInput.worldBound;
+            using (var down = PointerDownEvent.GetPooled(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(trackerRect.xMin + 10, trackerRect.center.y) }))
+            {
+                down.target = mmInput;
+                mmInput.SendEvent(down);
+            }
+            Assert.True(slider.minValue < 20f);
+            using (var down = PointerDownEvent.GetPooled(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(trackerRect.xMax - 10, trackerRect.center.y) }))
+            {
+                down.target = mmInput;
+                mmInput.SendEvent(down);
+            }
+            Assert.True(slider.maxValue > 60f);
+
+            slider.Blur();
+            Assert.False(slider.dragMinThumb.ClassListContains(MinMaxSlider.movableUssClassName));
+            Assert.False(slider.dragMaxThumb.ClassListContains(MinMaxSlider.movableUssClassName));
+            slider.Focus();
+            Assert.True(slider.dragMinThumb.ClassListContains(MinMaxSlider.movableUssClassName));
+            slider.Blur();
+            Assert.False(slider.dragMinThumb.ClassListContains(MinMaxSlider.movableUssClassName));
+
+            var uxmlRoot = Clone("<ui:MinMaxSlider name=\"m\" min-value=\"3\" low-limit=\"0\" high-limit=\"10\" />");
+            var uxmlSlider = Assert.IsType<MinMaxSlider>(uxmlRoot[0]);
+            Assert.Equal(new Vector2(0, 3), uxmlSlider.value);
         }
 
         // [doc] The Manual's UXML example: <MinMaxSlider label=... min-value="0" max-value="20"

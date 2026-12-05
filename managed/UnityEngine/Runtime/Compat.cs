@@ -302,6 +302,10 @@ namespace Unbound.Runtime
         /// (tests/projects/uitkpercent pixelRound.*): single-precision scaling and 0.001f tie/grid
         /// epsilon. Other families retain standard double-precision Yoga pixel rounding.</summary>
         internal static bool UIToolkitPixelRoundingMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary>UI Toolkit EnumField, MinMaxSlider, ContextualMenuManipulator, DropdownMenu and
+        /// EditorWindow ContextualMenuManager behaviour measured on 6000.0.71f1
+        /// (tests/projects/uitkruntimecontrols). Other families retain the earlier unmeasured fallbacks.</summary>
+        internal static bool UitkRuntimeControlsMeasured => Family == ReleaseFamily.Unity6000_0;
         /// <summary>Uncreated object wrappers measured by defaultstate on 6000.0.71f1.
         /// Other releases retain their previous unmeasured wrapper state.</summary>
         internal static bool UncreatedObjectWrappersMeasured => Family == ReleaseFamily.Unity6000_0;

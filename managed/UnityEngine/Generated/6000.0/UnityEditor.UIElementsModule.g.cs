@@ -142,13 +142,6 @@ namespace UnityEditor.UIElements
         [global::Unbound.Stub] public DoubleAttributeConverter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.DoubleAttributeConverter.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class EditorContextualMenuManager : global::UnityEngine.UIElements.ContextualMenuManager
-    {
-        [global::Unbound.Stub] public override void DisplayMenuIfEventMatches(global::UnityEngine.UIElements.EventBase evt, global::UnityEngine.UIElements.IEventHandler eventHandler) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.EditorContextualMenuManager.DisplayMenuIfEventMatches"); }
-        [global::Unbound.Stub] protected internal override void DoDisplayMenu(global::UnityEngine.UIElements.DropdownMenu menu, global::UnityEngine.UIElements.EventBase triggerEvent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.EditorContextualMenuManager.DoDisplayMenu"); }
-        [global::Unbound.Stub] public EditorContextualMenuManager() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.EditorContextualMenuManager.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class EditorCursorManager : global::UnityEngine.UIElements.ICursorManager
     {
         [global::Unbound.Stub] public void SetCursor(global::UnityEngine.UIElements.Cursor cursor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.EditorCursorManager.SetCursor"); }
