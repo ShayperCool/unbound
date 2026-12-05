@@ -1483,8 +1483,8 @@ material reload, macOS arm64 toolchain artefacts, the STP-under-motion residual 
 | Row | Missing |
 | --- | --- |
 | Quaternion factory float bits | signed zeros and one-step rounding in Euler/AngleAxis controls (quaternioneuler) |
-| Material.FindPass on generated passes | 11/923 `*.surface.mat.findPass` keys of generated passes past the forward ones (shaderpasscount) |
-| Texture/RenderTexture/TextAsset cloning | GPU visibility of SetPixels32, SetPixelData, LoadRawTextureData and ReadPixels writes on clones unmeasured (assetclones) |
+| Material.FindPass on generated passes | done for pass indices in Unity 6000.0.71f1, built-in pipeline (`tests/projects/shaderpasscount` 923/923, `tests/projects/shadertargets` `surface.*`); execution of generated deferred, meta, and shadow programs remains unsupported (loud) |
+| Texture/RenderTexture/TextAsset cloning | done for Unity 6000.0.71f1 (`tests/projects/assetclones` 14340/14340 + color 109/109, `tests/projects/assetclonewriters` 406/406: GPU and CPU visibility of unapplied `SetPixels32`, `SetPixelData`, `LoadRawTextureData`, and `ReadPixels` writes on mipmapped sources and clones, including active `GetPixelData` stores); GPU-only textures without retained CPU storage remain unsupported (loud) |
 | `Resources.UnloadAsset` / `UnloadUnusedAssets` | Cubemap, arrays, 3D, serialized textures, sprites, fonts, shaders, clips, MonoScripts, shared-file assets unmeasured |
 | SerializedProperty `.Array` depth/type | measured once in an exploratory capture, not compared by builtinserial |
 | Yield wrapper marshalling | coroutine pointer ownership and other wrappers (yieldlayouts) |
