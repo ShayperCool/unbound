@@ -74,6 +74,9 @@ pub struct Output {
     pub text: String,
     /// `#pragma` lines of the top-level source, in order (active branches only).
     pub pragmas: Vec<Pragma>,
+    /// 1-based line numbers and words of active `#pragma` lines in the top-level source file itself
+    /// (excluding `#include_with_pragmas` files), for compiler diagnostics.
+    pub top_pragmas: Vec<(u32, Vec<String>)>,
     /// Active instanced-property declarations, including those in included files.
     pub instanced_properties: HashSet<String>,
     pub instanced_buffer_sizes: HashMap<String, Option<u32>>,
@@ -84,6 +87,7 @@ pub struct Preprocessor<'a> {
     resolve: &'a Resolve<'a>,
     once: HashSet<PathBuf>,
     pragmas: Vec<Pragma>,
+    top_pragmas: Vec<(u32, Vec<String>)>,
     instanced_properties: HashSet<String>,
     instanced_buffer_sizes: HashMap<String, Option<u32>>,
     instance_buffer: Option<String>,
@@ -107,6 +111,7 @@ impl<'a> Preprocessor<'a> {
             resolve,
             once: HashSet::new(),
             pragmas: Vec::new(),
+            top_pragmas: Vec::new(),
             instanced_properties: HashSet::new(),
             instanced_buffer_sizes: HashMap::new(),
             instance_buffer: None,
@@ -152,6 +157,7 @@ impl<'a> Preprocessor<'a> {
         Ok(Output {
             text: out,
             pragmas: self.pragmas,
+            top_pragmas: self.top_pragmas,
             instanced_properties: self.instanced_properties,
             instanced_buffer_sizes: self.instanced_buffer_sizes,
         })
@@ -263,6 +269,9 @@ impl<'a> Preprocessor<'a> {
                             }
                             _ => {
                                 if top {
+                                    if self.depth == 0 {
+                                        self.top_pragmas.push(((number + 1) as u32, words.clone()));
+                                    }
                                     self.pragmas.push(Pragma { words });
                                 }
                             }

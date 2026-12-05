@@ -1069,15 +1069,62 @@ impl ShaderLab {
                 x
             }
             fn skip_balanced_braces(&mut self) -> bool {
-                let Some((Token::Open, open_line)) = self.next() else {
+                match self.next() {
+                    Some((Token::Open, open_line)) => {
+                        let open_line = *open_line;
+                        let mut depth = 1usize;
+                        while let Some((tok, _)) = self.next() {
+                            match tok {
+                                Token::Open => depth += 1,
+                                Token::Close => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        return true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.errors
+                            .push((open_line, "Parse error: unclosed '{' block".into()));
+                        false
+                    }
+                    Some((_, line)) => {
+                        self.errors
+                            .push((*line, "Parse error: syntax error, expected '{'".into()));
+                        false
+                    }
+                    None => {
+                        self.errors.push((
+                            self.last_line,
+                            "Parse error: syntax error, expected '{'".into(),
+                        ));
+                        false
+                    }
+                }
+            }
+            fn skip_value(&mut self) -> Option<&'a Token> {
+                match self.peek() {
+                    Some((
+                        tok @ (Token::Word(_) | Token::Num(_) | Token::Prop(_) | Token::Str(_)),
+                        _,
+                    )) => {
+                        self.i += 1;
+                        Some(tok)
+                    }
+                    _ => None,
+                }
+            }
+            fn skip_paren_group(&mut self) -> bool {
+                let Some((Token::LParen, open_line)) = self.next() else {
                     return false;
                 };
                 let open_line = *open_line;
                 let mut depth = 1usize;
                 while let Some((tok, _)) = self.next() {
                     match tok {
-                        Token::Open => depth += 1,
-                        Token::Close => {
+                        Token::LParen => depth += 1,
+                        Token::RParen => {
                             depth -= 1;
                             if depth == 0 {
                                 return true;
@@ -1087,20 +1134,92 @@ impl ShaderLab {
                     }
                 }
                 self.errors
-                    .push((open_line, "Parse error: unclosed '{' block".into()));
+                    .push((open_line, "Parse error: unclosed '('".into()));
                 false
             }
-            fn skip_line_args(&mut self, cmd_line: u32) {
-                while let Some((tok, line)) = self.peek() {
-                    if *line != cmd_line || matches!(tok, Token::Close | Token::Open) {
-                        break;
-                    }
-                    if let Token::Word(w) = tok {
-                        if w.starts_with(BLOCK_WORD) || is_shaderlab_block_command(w) {
-                            break;
+            fn skip_inline_args(&mut self, canonical: &str) {
+                match canonical {
+                    "Color" => {
+                        if matches!(self.peek(), Some((Token::LParen, _))) {
+                            self.skip_paren_group();
+                        } else {
+                            self.skip_value();
                         }
                     }
-                    self.i += 1;
+                    "Blend" => {
+                        if matches!(self.peek(), Some((Token::Num(_), _)))
+                            && matches!(
+                                self.t.get(self.i + 1),
+                                Some((Token::Word(_) | Token::Prop(_), _))
+                            )
+                        {
+                            self.i += 1;
+                        }
+                        let off = matches!(
+                            self.skip_value(),
+                            Some(Token::Word(w)) if w.eq_ignore_ascii_case("off")
+                        );
+                        if !off {
+                            self.skip_value();
+                            if matches!(self.peek(), Some((Token::Comma, _))) {
+                                self.i += 1;
+                                self.skip_value();
+                                self.skip_value();
+                            }
+                        }
+                    }
+                    "BlendOp" => {
+                        if matches!(self.peek(), Some((Token::Num(_), _)))
+                            && matches!(
+                                self.t.get(self.i + 1),
+                                Some((Token::Word(_) | Token::Prop(_), _))
+                            )
+                        {
+                            self.i += 1;
+                        }
+                        self.skip_value();
+                        if matches!(self.peek(), Some((Token::Comma, _))) {
+                            self.i += 1;
+                            self.skip_value();
+                        }
+                    }
+                    "Offset" => {
+                        self.skip_value();
+                        if matches!(self.peek(), Some((Token::Comma, _))) {
+                            self.i += 1;
+                        }
+                        self.skip_value();
+                    }
+                    "ColorMask" => {
+                        self.skip_value();
+                        if matches!(self.peek(), Some((Token::Num(_), _))) {
+                            self.i += 1;
+                        }
+                    }
+                    "AlphaTest" => {
+                        let off = matches!(
+                            self.skip_value(),
+                            Some(Token::Word(w)) if w.eq_ignore_ascii_case("off")
+                        );
+                        if !off && matches!(self.peek(), Some((Token::Num(_) | Token::Prop(_), _)))
+                        {
+                            self.i += 1;
+                        }
+                    }
+                    "Dependency" => {
+                        self.skip_value();
+                        if matches!(self.peek(), Some((Token::Eq, _))) {
+                            self.i += 1;
+                        }
+                        self.skip_value();
+                    }
+                    "CustomEditorForRenderPipeline" => {
+                        self.skip_value();
+                        self.skip_value();
+                    }
+                    _ => {
+                        self.skip_value();
+                    }
                 }
             }
             fn check_block(&mut self, scope: u8) {
@@ -1147,14 +1266,14 @@ impl ShaderLab {
                                     self.i += 1;
                                 }
                             } else if canonical.eq_ignore_ascii_case("Fallback") && scope == 0 {
-                                self.skip_line_args(line);
+                                self.skip_inline_args("Fallback");
                             } else if canonical.eq_ignore_ascii_case("Dependency") && scope == 0 {
-                                self.skip_line_args(line);
+                                self.skip_inline_args("Dependency");
                             } else if (canonical.eq_ignore_ascii_case("CustomEditor")
                                 || canonical.eq_ignore_ascii_case("CustomEditorForRenderPipeline"))
                                 && scope == 0
                             {
-                                self.skip_line_args(line);
+                                self.skip_inline_args(canonical);
                             } else if canonical.eq_ignore_ascii_case("PackageRequirements") {
                                 if !self.skip_balanced_braces() {
                                     return;
@@ -1179,7 +1298,10 @@ impl ShaderLab {
                                     return;
                                 }
                             } else if is_shaderlab_inline_command(canonical) {
-                                self.skip_line_args(line);
+                                self.skip_inline_args(canonical);
+                                if !self.errors.is_empty() {
+                                    return;
+                                }
                             } else {
                                 self.errors.push((
                                     line,
@@ -1391,20 +1513,6 @@ fn stencil_setting(word: &str) -> &str {
         .find(|k| k.eq_ignore_ascii_case(word))
         .copied()
         .unwrap_or(word)
-}
-
-fn is_shaderlab_block_command(word: &str) -> bool {
-    word.eq_ignore_ascii_case("Properties")
-        || word.eq_ignore_ascii_case("SubShader")
-        || word.eq_ignore_ascii_case("Category")
-        || word.eq_ignore_ascii_case("Pass")
-        || word.eq_ignore_ascii_case("GrabPass")
-        || word.eq_ignore_ascii_case("Tags")
-        || word.eq_ignore_ascii_case("Stencil")
-        || word.eq_ignore_ascii_case("Material")
-        || word.eq_ignore_ascii_case("BindChannels")
-        || word.eq_ignore_ascii_case("Fog")
-        || word.eq_ignore_ascii_case("PackageRequirements")
 }
 
 fn is_shaderlab_inline_command(word: &str) -> bool {
@@ -3746,5 +3854,26 @@ Pass { Name "TAIL" }
         let errs = ShaderLab::syntax_errors(unclosed);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, 4);
+
+        let missing_brace =
+            "Shader \"Tests/MissingBrace\" {\n    SubShader {\n        Tags foo\n    }\n}\n";
+        let errs = ShaderLab::syntax_errors(missing_brace);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 3);
+        assert!(errs[0].1.contains("expected '{'"));
+
+        let missing_props_brace = "Shader \"Tests/MissingProps\" {\n    Properties\n}\n";
+        let errs = ShaderLab::syntax_errors(missing_props_brace);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].1.contains("expected '{'"));
+
+        let multiline = "Shader \"Tests/Multiline\" {\n    SubShader {\n        Blend SrcAlpha\n            OneMinusSrcAlpha\n        Pass {\n            Color (\n                1, 0, 0, 1\n            )\n        }\n    }\n}\n";
+        assert!(ShaderLab::syntax_errors(multiline).is_empty());
+
+        let trailing_junk = "Shader \"Tests/Junk\" {\n    SubShader {\n        Cull Off\n        BogusNextLine\n    }\n}\n";
+        let errs = ShaderLab::syntax_errors(trailing_junk);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 4);
+        assert!(errs[0].1.contains("BogusNextLine"));
     }
 }

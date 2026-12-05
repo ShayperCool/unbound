@@ -846,19 +846,22 @@ impl ShaderCompiler {
     /// `SHADER_TARGET` before the pragma (URP's FSR include under `#pragma target 4.5`) does
     /// not stop the reading; compiling the variant still fails on an active one.
     fn discover(&self, program: &Program, linear: bool) -> Result<Vec<preprocess::Pragma>> {
+        self.discover_output(program, linear).map(|out| out.pragmas)
+    }
+
+    fn discover_output(&self, program: &Program, linear: bool) -> Result<preprocess::Output> {
         let read = |requirements: &targets::Requirements| {
             let variant = requirements.variant(&[], self.settings.device);
             let defines = self.defines(program, &[], &variant, linear, "SHADER_STAGE_VERTEX");
             self.preprocess_with(program, &defines, true)
-                .map(|out| out.pragmas)
         };
         let unread = targets::Requirements::default();
-        let pragmas = read(&unread)?;
-        let requirements = Pragmas::read(&pragmas).requirements;
+        let out = read(&unread)?;
+        let requirements = Pragmas::read(&out.pragmas).requirements;
         if requirements.variant(&[], self.settings.device)
             == unread.variant(&[], self.settings.device)
         {
-            return Ok(pragmas);
+            return Ok(out);
         }
         read(&requirements)
     }
@@ -1325,26 +1328,30 @@ impl ShaderCompiler {
     /// errors) for a shader pass's default variant without running naga translation or disk caching.
     pub fn check_program(&mut self, program: &Program, linear: bool) -> Vec<Diagnostic> {
         let mut out = Vec::new();
-        for (line_idx, raw_line) in program.source.lines().enumerate() {
-            let trimmed = raw_line.trim_start();
-            let Some(after_hash) = trimmed.strip_prefix('#') else {
-                continue;
-            };
-            let Some(after_pragma) = after_hash
-                .trim_start()
-                .strip_prefix("pragma")
-                .filter(|r| r.starts_with(char::is_whitespace))
-            else {
-                continue;
-            };
-            let Some(directive) = after_pragma.split_whitespace().next() else {
+        let discovered = match self.discover_output(program, linear) {
+            Ok(pp) => pp,
+            Err(e) => {
+                let text = format!("{e:#}");
+                let line = self.extract_preprocess_line(&text, &program.source, program.cg);
+                out.push(Diagnostic {
+                    message: first_line(&text),
+                    details: text,
+                    line,
+                    is_warning: false,
+                });
+                return out;
+            }
+        };
+        let preamble = self.source_preamble_lines(program.cg);
+        for (raw_line, words) in &discovered.top_pragmas {
+            let Some(directive) = words.first().map(String::as_str) else {
                 continue;
             };
             if !is_known_unity_pragma(directive) {
                 out.push(Diagnostic {
                     message: format!("Unrecognized #pragma directive: {directive}"),
                     details: String::new(),
-                    line: (line_idx + 1) as u32,
+                    line: raw_line.saturating_sub(preamble).max(1),
                     is_warning: true,
                 });
             }
@@ -6258,6 +6265,29 @@ float4 frag(float4 p : SV_Position) : SV_Target {
         assert_eq!(diags.len(), 1, "expected single pragma warning: {diags:?}");
         assert!(diags[0].is_warning);
         assert_eq!(diags[0].line, 3);
+
+        let clean_comments_and_inactive = Program {
+            file: PathBuf::from("CleanBranches.shader"),
+            source: "#pragma vertex vert\n#pragma fragment frag\n\
+                     /* #pragma bogus_in_block_comment */\n\
+                     // #pragma bogus_in_line_comment\n\
+                     #if 0\n\
+                     #pragma bogus_in_inactive_if\n\
+                     #endif\n\
+                     #ifdef UNDEFINED_PROBE_MACRO\n\
+                     #pragma bogus_in_inactive_ifdef\n\
+                     #endif\n\
+                     float4 vert(float4 v : POSITION) : SV_POSITION { return v; }\n\
+                     float4 frag() : SV_Target { return float4(1,1,1,1); }\n"
+                .into(),
+            cg: false,
+            light_mode: None,
+        };
+        let clean_diags = compiler.check_program(&clean_comments_and_inactive, true);
+        assert!(
+            clean_diags.is_empty(),
+            "commented or inactive pragmas must not warn: {clean_diags:?}"
+        );
 
         let err_prog = Program {
             file: PathBuf::from("Err.shader"),
