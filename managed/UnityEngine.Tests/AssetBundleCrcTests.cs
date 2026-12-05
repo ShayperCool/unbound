@@ -27,6 +27,7 @@ namespace UnityEngine.Tests
         static readonly List<string> s_Opens = new List<string>();
         static readonly List<ulong> s_Closes = new List<ulong>();
         static ulong s_NextId;
+        static bool s_FailRead;
         readonly object previousApi, previousReady;
         readonly string file, offsetFile;
         readonly byte[] bytes = { 0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00, 1, 2, 3 };
@@ -36,11 +37,12 @@ namespace UnityEngine.Tests
         {
             previousApi = Api.GetValue(null);
             previousReady = Ready.GetValue(null);
-            var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, FreeBuffer = &Free };
+            var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, LoadDocuments = &LoadDocuments, FreeBuffer = &Free };
             Native.Initialize(&api);
             s_Opens.Clear();
             s_Closes.Clear();
             s_NextId = 9000;
+            s_FailRead = false;
             file = Path.Combine(Path.GetTempPath(), $"unbound-crc-{Guid.NewGuid():N}.bundle");
             File.WriteAllBytes(file, bytes);
             // The same archive three bytes into a file, for the offset routes (its header is read there).
@@ -82,6 +84,8 @@ namespace UnityEngine.Tests
                     status = 1;
                     result = $"CRC mismatch: the AssetBundle's uncompressed content has CRC {Good}, not the expected {crc}";
                 }
+                else if (s_FailRead)
+                    result = JsonSerializer.Serialize(new { id = ++s_NextId, files = new[] { new { path = "CAB-bad", serialized = true } }, unityVersion = "6000.0.71f1" });
                 else result = JsonSerializer.Serialize(new { id = ++s_NextId, files = Array.Empty<object>(), unityVersion = "6000.0.71f1" });
             }
             else if (operation == "bundle-close")
@@ -94,6 +98,16 @@ namespace UnityEngine.Tests
             response->Length = bytes.Length;
             bytes.CopyTo(new Span<byte>(response->Data, bytes.Length));
             return status;
+        }
+
+        [UnmanagedCallersOnly]
+        static int LoadDocuments(byte* path, int pathLength, NativeBuffer* response)
+        {
+            var err = Encoding.UTF8.GetBytes("corrupt serialized file");
+            response->Data = (byte*)NativeMemory.Alloc((nuint)err.Length);
+            response->Length = err.Length;
+            err.CopyTo(new Span<byte>(response->Data, err.Length));
+            return 1;
         }
 
         [UnmanagedCallersOnly]
@@ -199,6 +213,65 @@ namespace UnityEngine.Tests
             Assert.True(good.isDone);
             Unload(good.assetBundle);
             Assert.Equal(5, errors.Count);
+        }
+
+        [Fact]
+        public void LoadedBundleIdentityFollowsReleaseGatingAndCleansUpOnReadFailure()
+        {
+            // Verify default(AssetIdScope) does not clobber an active AsAssets() scope on unmeasured releases.
+            using (ObjectRegistry.AsAssets())
+            {
+                var bundle = AssetBundle.LoadFromMemory(bytes);
+                Assert.NotNull(bundle);
+                try
+                {
+                    if (Compat.SceneFileInstanceIdsMeasured)
+                    {
+                        Assert.True(bundle.GetInstanceID() > 0);
+                        Assert.True(bundle.IsPersistentAsset);
+                    }
+                    else
+                    {
+                        Assert.False(bundle.IsPersistentAsset);
+                    }
+                    // Outer AsAssets() scope must remain intact after FromOpened returns.
+                    var after = new Texture2D(1, 1);
+                    try { Assert.True(after.GetInstanceID() > 0); }
+                    finally { Object.DestroyImmediate(after); }
+                }
+                finally
+                {
+                    bundle.Unload(false);
+                }
+            }
+
+            // Outside AsAssets(), sign follows Compat.SceneFileInstanceIdsMeasured directly.
+            var standalone = AssetBundle.LoadFromMemory(bytes);
+            Assert.NotNull(standalone);
+            try
+            {
+                Assert.Equal(Compat.SceneFileInstanceIdsMeasured ? 1 : -1, Math.Sign(standalone.GetInstanceID()));
+                Assert.Equal(Compat.SceneFileInstanceIdsMeasured, standalone.IsPersistentAsset);
+            }
+            finally
+            {
+                standalone.Unload(false);
+            }
+
+            // Failed ReadContents unregisters and marks the created AssetBundle destroyed without leaking.
+            int beforeCount = ObjectRegistry.All(typeof(AssetBundle)).Count;
+            s_FailRead = true;
+            try
+            {
+                Assert.Null(AssetBundle.LoadFromMemory(bytes));
+                Assert.Single(s_Closes, id => id >= 9000 && id == s_NextId);
+                Assert.Equal(beforeCount, ObjectRegistry.All(typeof(AssetBundle)).Count);
+                Assert.Contains(errors, e => e.Contains("Failed to read the AssetBundle"));
+            }
+            finally
+            {
+                s_FailRead = false;
+            }
         }
     }
 }
