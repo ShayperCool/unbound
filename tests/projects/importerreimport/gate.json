@@ -1,0 +1,28 @@
+{
+  "commands": [
+    "python3 tests/projects/importerreimport/run.py gate"
+  ],
+  "summary": "importerreimport: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/EditorTypes.cs",
+    "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Editor/ShaderUtil.cs",
+    "managed/UnityEngine/Graphics/AssetImporters.cs",
+    "managed/UnityEngine/Graphics/ComputeShader.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "crates/unbound-app/src/shaderlab.rs",
+    "crates/unbound-assets/src/cache.rs",
+    "crates/unbound-assets/src/texture.rs",
+    "crates/unbound-runtime/src/shader_declarations.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-shaders/",
+    "crates/unbound/src/declarations.rs",
+    "tests/projects/lifecycle/Packages/",
+    "tests/projects/lifecycle/ProjectSettings/"
+  ]
+}
