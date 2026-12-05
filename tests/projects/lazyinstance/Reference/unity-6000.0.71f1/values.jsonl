@@ -1,0 +1,249 @@
+{"k":"asyncSingle.before.ddolFile.sign","v":1}
+{"k":"asyncSingle.before.ddolNew.sign","v":-1}
+{"k":"asyncSingle.before.doomed.sign","v":1}
+{"k":"asyncSingle.after.ddolFile.sameId","v":true}
+{"k":"asyncSingle.after.ddolFile.sign","v":1}
+{"k":"asyncSingle.after.ddolFile.persistent","v":false}
+{"k":"asyncSingle.after.ddolFile.valid","v":true}
+{"k":"asyncSingle.after.ddolFile.lookup","v":true}
+{"k":"asyncSingle.after.ddolFile.lazyById","v":true}
+{"k":"asyncSingle.after.ddolFile.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.after.ddolNew.sameId","v":true}
+{"k":"asyncSingle.after.ddolNew.sign","v":-1}
+{"k":"asyncSingle.after.ddolNew.persistent","v":false}
+{"k":"asyncSingle.after.ddolNew.valid","v":true}
+{"k":"asyncSingle.after.ddolNew.lookup","v":true}
+{"k":"asyncSingle.after.ddolNew.lazyById","v":true}
+{"k":"asyncSingle.after.ddolNew.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.after.doomed.valid","v":false}
+{"k":"asyncSingle.after.doomed.broken","v":true}
+{"k":"asyncSingle.singleA.go.sign","v":1}
+{"k":"asyncSingle.singleA.go.persistent","v":false}
+{"k":"asyncSingle.singleA.go.valid","v":true}
+{"k":"asyncSingle.singleA.go.lookup","v":true}
+{"k":"asyncSingle.singleA.go.lazyById","v":true}
+{"k":"asyncSingle.singleA.go.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleA.transform.sign","v":1}
+{"k":"asyncSingle.singleA.transform.persistent","v":false}
+{"k":"asyncSingle.singleA.transform.valid","v":true}
+{"k":"asyncSingle.singleA.transform.lookup","v":true}
+{"k":"asyncSingle.singleA.transform.lazyById","v":true}
+{"k":"asyncSingle.singleA.transform.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleA.marker.sign","v":1}
+{"k":"asyncSingle.singleA.marker.persistent","v":false}
+{"k":"asyncSingle.singleA.marker.valid","v":true}
+{"k":"asyncSingle.singleA.marker.lookup","v":true}
+{"k":"asyncSingle.singleA.marker.lazyById","v":true}
+{"k":"asyncSingle.singleA.marker.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleA.camera.sign","v":1}
+{"k":"asyncSingle.singleA.camera.persistent","v":false}
+{"k":"asyncSingle.singleA.camera.valid","v":true}
+{"k":"asyncSingle.singleA.camera.lookup","v":true}
+{"k":"asyncSingle.singleA.camera.lazyById","v":true}
+{"k":"asyncSingle.singleA.camera.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleA.box.sign","v":1}
+{"k":"asyncSingle.singleA.box.persistent","v":false}
+{"k":"asyncSingle.singleA.box.valid","v":true}
+{"k":"asyncSingle.singleA.box.lookup","v":true}
+{"k":"asyncSingle.singleA.box.lazyById","v":true}
+{"k":"asyncSingle.singleA.box.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleB.go.sign","v":1}
+{"k":"asyncSingle.singleB.go.persistent","v":false}
+{"k":"asyncSingle.singleB.go.valid","v":true}
+{"k":"asyncSingle.singleB.go.lookup","v":true}
+{"k":"asyncSingle.singleB.go.lazyById","v":true}
+{"k":"asyncSingle.singleB.go.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleB.transform.sign","v":1}
+{"k":"asyncSingle.singleB.transform.persistent","v":false}
+{"k":"asyncSingle.singleB.transform.valid","v":true}
+{"k":"asyncSingle.singleB.transform.lookup","v":true}
+{"k":"asyncSingle.singleB.transform.lazyById","v":true}
+{"k":"asyncSingle.singleB.transform.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.singleB.marker.sign","v":1}
+{"k":"asyncSingle.singleB.marker.persistent","v":false}
+{"k":"asyncSingle.singleB.marker.valid","v":true}
+{"k":"asyncSingle.singleB.marker.lookup","v":true}
+{"k":"asyncSingle.singleB.marker.lazyById","v":true}
+{"k":"asyncSingle.singleB.marker.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"asyncSingle.logs","v":""}
+{"k":"bundle.things.bundle.sign","v":1}
+{"k":"bundle.things.bundle.persistent","v":true}
+{"k":"bundle.things.bundle.valid","v":true}
+{"k":"bundle.things.bundle.lookup","v":true}
+{"k":"bundle.things.bundle.lazyById","v":true}
+{"k":"bundle.things.bundle.lazyByAsset","v":"ok"}
+{"k":"bundle.things.mat.sign","v":1}
+{"k":"bundle.things.mat.persistent","v":true}
+{"k":"bundle.things.mat.valid","v":true}
+{"k":"bundle.things.mat.lookup","v":true}
+{"k":"bundle.things.mat.lazyById","v":true}
+{"k":"bundle.things.mat.lazyByAsset","v":"ok"}
+{"k":"bundle.things.mesh.sign","v":1}
+{"k":"bundle.things.mesh.persistent","v":true}
+{"k":"bundle.things.mesh.valid","v":true}
+{"k":"bundle.things.mesh.lookup","v":true}
+{"k":"bundle.things.mesh.lazyById","v":true}
+{"k":"bundle.things.mesh.lazyByAsset","v":"ok"}
+{"k":"bundle.things.txt.sign","v":1}
+{"k":"bundle.things.txt.persistent","v":true}
+{"k":"bundle.things.txt.valid","v":true}
+{"k":"bundle.things.txt.lookup","v":true}
+{"k":"bundle.things.txt.lazyById","v":true}
+{"k":"bundle.things.txt.lazyByAsset","v":"ok"}
+{"k":"bundle.things.tex.sign","v":1}
+{"k":"bundle.things.tex.persistent","v":true}
+{"k":"bundle.things.tex.valid","v":true}
+{"k":"bundle.things.tex.lookup","v":true}
+{"k":"bundle.things.tex.lazyById","v":true}
+{"k":"bundle.things.tex.lazyByAsset","v":"ok"}
+{"k":"bundle.things.prefab.sign","v":1}
+{"k":"bundle.things.prefab.persistent","v":true}
+{"k":"bundle.things.prefab.valid","v":true}
+{"k":"bundle.things.prefab.lookup","v":true}
+{"k":"bundle.things.prefab.lazyById","v":true}
+{"k":"bundle.things.prefab.lazyByAsset","v":"ok"}
+{"k":"bundle.things.prefab.transform.sign","v":1}
+{"k":"bundle.things.prefab.transform.persistent","v":true}
+{"k":"bundle.things.prefab.transform.valid","v":true}
+{"k":"bundle.things.prefab.transform.lookup","v":true}
+{"k":"bundle.things.prefab.transform.lazyById","v":true}
+{"k":"bundle.things.prefab.transform.lazyByAsset","v":"ok"}
+{"k":"bundle.things.prefab.child.sign","v":1}
+{"k":"bundle.things.prefab.child.persistent","v":true}
+{"k":"bundle.things.prefab.child.valid","v":true}
+{"k":"bundle.things.prefab.child.lookup","v":true}
+{"k":"bundle.things.prefab.child.lazyById","v":true}
+{"k":"bundle.things.prefab.child.lazyByAsset","v":"ok"}
+{"k":"bundle.things.clone.sign","v":-1}
+{"k":"bundle.things.clone.persistent","v":false}
+{"k":"bundle.things.clone.valid","v":true}
+{"k":"bundle.things.clone.lookup","v":true}
+{"k":"bundle.things.clone.lazyById","v":true}
+{"k":"bundle.things.clone.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"bundle.things.clone.transform.sign","v":-1}
+{"k":"bundle.things.clone.transform.persistent","v":false}
+{"k":"bundle.things.clone.transform.valid","v":true}
+{"k":"bundle.things.clone.transform.lookup","v":true}
+{"k":"bundle.things.clone.transform.lazyById","v":true}
+{"k":"bundle.things.clone.transform.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"bundle.scene.bundle.sign","v":1}
+{"k":"bundle.scene.bundle.persistent","v":true}
+{"k":"bundle.scene.bundle.valid","v":true}
+{"k":"bundle.scene.bundle.lookup","v":true}
+{"k":"bundle.scene.bundle.lazyById","v":true}
+{"k":"bundle.scene.bundle.lazyByAsset","v":"ok"}
+{"k":"bundle.scene.cube.go.sign","v":1}
+{"k":"bundle.scene.cube.go.persistent","v":false}
+{"k":"bundle.scene.cube.go.valid","v":true}
+{"k":"bundle.scene.cube.go.lookup","v":true}
+{"k":"bundle.scene.cube.go.lazyById","v":true}
+{"k":"bundle.scene.cube.go.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"bundle.scene.cube.transform.sign","v":1}
+{"k":"bundle.scene.cube.transform.persistent","v":false}
+{"k":"bundle.scene.cube.transform.valid","v":true}
+{"k":"bundle.scene.cube.transform.lookup","v":true}
+{"k":"bundle.scene.cube.transform.lazyById","v":true}
+{"k":"bundle.scene.cube.transform.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"bundle.afterUnload.mat.valid","v":false}
+{"k":"bundle.afterUnload.mat.broken","v":true}
+{"k":"bundle.logs","v":""}
+{"k":"saveNew.so.before.sign","v":-1}
+{"k":"saveNew.so.before.persistent","v":false}
+{"k":"saveNew.so.before.valid","v":true}
+{"k":"saveNew.so.before.lookup","v":true}
+{"k":"saveNew.so.before.lazyById","v":true}
+{"k":"saveNew.so.before.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"saveNew.so.sameId","v":true}
+{"k":"saveNew.so.lazyBeforeStillResolves","v":true}
+{"k":"saveNew.so.after.sign","v":-1}
+{"k":"saveNew.so.after.persistent","v":true}
+{"k":"saveNew.so.after.valid","v":true}
+{"k":"saveNew.so.after.lookup","v":true}
+{"k":"saveNew.so.after.lazyById","v":true}
+{"k":"saveNew.so.after.lazyByAsset","v":"ok"}
+{"k":"saveNew.so.loadSameRef","v":true}
+{"k":"saveNew.so.loadSameId","v":true}
+{"k":"saveNew.sub.before.sign","v":-1}
+{"k":"saveNew.sub.before.persistent","v":false}
+{"k":"saveNew.sub.before.valid","v":true}
+{"k":"saveNew.sub.before.lookup","v":true}
+{"k":"saveNew.sub.before.lazyById","v":true}
+{"k":"saveNew.sub.before.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"saveNew.sub.afterAdd.sameId","v":true}
+{"k":"saveNew.sub.afterAdd.sign","v":-1}
+{"k":"saveNew.sub.afterAdd.persistent","v":true}
+{"k":"saveNew.sub.afterAdd.valid","v":true}
+{"k":"saveNew.sub.afterAdd.lookup","v":true}
+{"k":"saveNew.sub.afterAdd.lazyById","v":true}
+{"k":"saveNew.sub.afterAdd.lazyByAsset","v":"ok"}
+{"k":"saveNew.sub.afterSave.sameId","v":true}
+{"k":"saveNew.sub.afterSave.sign","v":-1}
+{"k":"saveNew.sub.afterSave.persistent","v":true}
+{"k":"saveNew.sub.afterSave.valid","v":true}
+{"k":"saveNew.sub.afterSave.lookup","v":true}
+{"k":"saveNew.sub.afterSave.lazyById","v":true}
+{"k":"saveNew.sub.afterSave.lazyByAsset","v":"ok"}
+{"k":"saveNew.mat.before.sign","v":-1}
+{"k":"saveNew.mat.before.persistent","v":false}
+{"k":"saveNew.mat.before.valid","v":true}
+{"k":"saveNew.mat.before.lookup","v":true}
+{"k":"saveNew.mat.before.lazyById","v":true}
+{"k":"saveNew.mat.before.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"saveNew.mat.sameId","v":true}
+{"k":"saveNew.mat.after.sign","v":-1}
+{"k":"saveNew.mat.after.persistent","v":true}
+{"k":"saveNew.mat.after.valid","v":true}
+{"k":"saveNew.mat.after.lookup","v":true}
+{"k":"saveNew.mat.after.lazyById","v":true}
+{"k":"saveNew.mat.after.lazyByAsset","v":"ok"}
+{"k":"saveNew.prefabSrc.before.sign","v":-1}
+{"k":"saveNew.prefabSrc.before.persistent","v":false}
+{"k":"saveNew.prefabSrc.before.valid","v":true}
+{"k":"saveNew.prefabSrc.before.lookup","v":true}
+{"k":"saveNew.prefabSrc.before.lazyById","v":true}
+{"k":"saveNew.prefabSrc.before.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"saveNew.prefabSrc.sameId","v":true}
+{"k":"saveNew.prefabSrc.after.sign","v":-1}
+{"k":"saveNew.prefabSrc.after.persistent","v":false}
+{"k":"saveNew.prefabSrc.after.valid","v":true}
+{"k":"saveNew.prefabSrc.after.lookup","v":true}
+{"k":"saveNew.prefabSrc.after.lazyById","v":true}
+{"k":"saveNew.prefabSrc.after.lazyByAsset","v":"ArgumentException: Object that does not belong to a persisted asset cannot be set as the target of a LazyLoadReference."}
+{"k":"saveNew.prefabAsset.go.sign","v":1}
+{"k":"saveNew.prefabAsset.go.persistent","v":true}
+{"k":"saveNew.prefabAsset.go.valid","v":true}
+{"k":"saveNew.prefabAsset.go.lookup","v":true}
+{"k":"saveNew.prefabAsset.go.lazyById","v":true}
+{"k":"saveNew.prefabAsset.go.lazyByAsset","v":"ok"}
+{"k":"saveNew.prefabAsset.transform.sign","v":1}
+{"k":"saveNew.prefabAsset.transform.persistent","v":true}
+{"k":"saveNew.prefabAsset.transform.valid","v":true}
+{"k":"saveNew.prefabAsset.transform.lookup","v":true}
+{"k":"saveNew.prefabAsset.transform.lazyById","v":true}
+{"k":"saveNew.prefabAsset.transform.lazyByAsset","v":"ok"}
+{"k":"saveNew.prefabAsset.child.sign","v":1}
+{"k":"saveNew.prefabAsset.child.persistent","v":true}
+{"k":"saveNew.prefabAsset.child.valid","v":true}
+{"k":"saveNew.prefabAsset.child.lookup","v":true}
+{"k":"saveNew.prefabAsset.child.lazyById","v":true}
+{"k":"saveNew.prefabAsset.child.lazyByAsset","v":"ok"}
+{"k":"saveNew.logs","v":""}
+{"k":"yamlSave.loaded.broken.isSet","v":true}
+{"k":"yamlSave.loaded.broken.isBroken","v":true}
+{"k":"yamlSave.loaded.broken.sign","v":1}
+{"k":"yamlSave.loaded.valid.match","v":true}
+{"k":"yamlSave.loaded.null.isSet","v":false}
+{"k":"yamlSave.resaved.brokenExternal","v":"{fileID: 2100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 2}"}
+{"k":"yamlSave.resaved.validRef","v":"{fileID: 2100000, guid: 9d4e2b5a8c1f48d2b7e6f9a13c4d5e6f, type: 2}"}
+{"k":"yamlSave.resaved.nullRef","v":"{fileID: 0}"}
+{"k":"yamlSave.resaved.arbitraryNonzero","v":"{fileID: 0}"}
+{"k":"yamlSave.resaved.destroyedRuntime","v":"{fileID: 0}"}
+{"k":"yamlSave.resaved.liveRuntime","v":"{fileID: 0}"}
+{"k":"yamlSave.created.brokenExternal","v":"{fileID: 2100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 2}"}
+{"k":"yamlSave.created.validRef","v":"{fileID: 2100000, guid: 9d4e2b5a8c1f48d2b7e6f9a13c4d5e6f, type: 2}"}
+{"k":"yamlSave.created.nullRef","v":"{fileID: 0}"}
+{"k":"yamlSave.created.arbitraryNonzero","v":"{fileID: 0}"}
+{"k":"yamlSave.created.destroyedRuntime","v":"{fileID: 0}"}
+{"k":"yamlSave.created.liveRuntime","v":"{fileID: 0}"}
+{"k":"yamlSave.logs","v":""}
+{"k":"complete","v":true}
