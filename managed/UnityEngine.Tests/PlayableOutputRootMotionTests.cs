@@ -214,15 +214,29 @@ namespace UnityEngine.Tests
                 Near.Equal(new Vector3(5f, 0f, 0f), root.transform.position);
                 Near.Equal(Vector3.zero, animator.deltaPosition);
                 Near.Equal(Vector3.zero, animator.velocity);
-                // Unbound's choice (unmeasured): a seek jumps the clip's time; it moves the root by nothing.
+                // On 6000.0 (playablerootmotion clipJob.reverse.0), SetTime preserves previousTime
+                // so the next evaluation computes root motion across the seek interval; unmeasured
+                // release families retain the zero-motion seek fallback.
                 playable.SetTime(.75);
                 g.Evaluate(.25f);
-                Near.Equal(new Vector3(5f, 0f, 0f), root.transform.position);
-                Near.Equal(Vector3.zero, animator.deltaPosition);
-                Near.Equal(Vector3.zero, animator.velocity);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(new Vector3(6.5f, 0f, 0f), root.transform.position, 1e-4f);
+                    Near.Equal(new Vector3(1.5f, 0f, 0f), animator.deltaPosition, 1e-4f);
+                    Near.Equal(new Vector3(6f, 0f, 0f), animator.velocity, 1e-4f);
+                }
+                else
+                {
+                    Near.Equal(new Vector3(5f, 0f, 0f), root.transform.position);
+                    Near.Equal(Vector3.zero, animator.deltaPosition);
+                    Near.Equal(Vector3.zero, animator.velocity);
+                }
                 // Playback continues from the seeked time: .75 to 1.
                 g.Evaluate(.25f);
-                Near.Equal(new Vector3(5.5f, 0f, 0f), root.transform.position, 1e-4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                    Near.Equal(new Vector3(7f, 0f, 0f), root.transform.position, 1e-4f);
+                else
+                    Near.Equal(new Vector3(5.5f, 0f, 0f), root.transform.position, 1e-4f);
                 Near.Equal(new Vector3(.5f, 0f, 0f), animator.deltaPosition, 1e-4f);
             }
             finally

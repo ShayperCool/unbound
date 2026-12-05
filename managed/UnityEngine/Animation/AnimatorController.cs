@@ -392,6 +392,19 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Whether at least one transform entry in the mask is active (or no transform
+        /// filter is configured).</summary>
+        internal bool HasAnyActiveTransform
+        {
+            get
+            {
+                if (m_Elements.Count == 0) return true;
+                foreach (var e in m_Elements)
+                    if (e.Active) return true;
+                return false;
+            }
+        }
+
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             m_Elements.Clear();

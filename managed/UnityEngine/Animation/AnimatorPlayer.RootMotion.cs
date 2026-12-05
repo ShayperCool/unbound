@@ -94,10 +94,11 @@ namespace Unbound.Runtime
             }
         }
 
-        static void ClearRootWeights(float[] w, int pos, int rot)
+        static void ClearRootWeights(float[] w, int pos, int rot, int euler = -1)
         {
             if (pos >= 0) for (int c = pos; c < pos + 3 && c < w.Length; c++) w[c] = 0f;
             if (rot >= 0) for (int c = rot; c < rot + 4 && c < w.Length; c++) w[c] = 0f;
+            if (euler >= 0) for (int c = euler; c < euler + 3 && c < w.Length; c++) w[c] = 0f;
         }
 
         static bool HandlesStateMove(StateMachineBehaviour behaviour) => s_StateMove.GetOrAdd(behaviour.GetType(), type =>
@@ -130,25 +131,26 @@ namespace Unbound.Runtime
             if (human != null && HumanRootMotion(animator, human, count)) return;
             var t = animator.transform;
             int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
+            int euler = Compat.AnimationStreamVelocityWrites ? Bindings.ChannelOf(t, "euler") : -1;
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove && !m_HasStateMove)
             {
-                KeepRootSteps(pos, rot);
+                KeepRootSteps(pos, rot, euler);
                 return;
             }
             for (int l = 0; l < count; l++)
             {
                 var p = m_LayerPoses[l].AnimationPose;
-                ClearRootWeights(p.Weight, pos, rot);
-                ClearRootWeights(p.Keep, pos, rot);
-                ClearRootWeights(p.Fill, pos, rot);
-                ClearRootWeights(p.Rest, pos, rot);
+                ClearRootWeights(p.Weight, pos, rot, euler);
+                ClearRootWeights(p.Keep, pos, rot, euler);
+                ClearRootWeights(p.Fill, pos, rot, euler);
+                ClearRootWeights(p.Rest, pos, rot, euler);
             }
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove)
             {
-                KeepRootSteps(pos, rot);
+                KeepRootSteps(pos, rot, euler);
                 return;
             }
-            var (delta, turn) = ContributionMotion(pos, rot);
+            var (delta, turn) = ContributionMotion(pos, rot, euler: euler);
             // Root motion scales in its own frame before applying the current world rotation.
             // TransformVector would apply a nonuniform parent's scale after the root's rotation.
             var scale = RootMotionScale(t);
@@ -192,7 +194,7 @@ namespace Unbound.Runtime
         /// own frame: each layer's states sum their positions and blend their rotations by weight
         /// (a holding state takes the layer's last step, see <see cref="HoldWeight"/>), then the
         /// layers add their positions by layer weight and compose their rotations.</summary>
-        (Vector3 Delta, Quaternion Turn) ContributionMotion(int pos, int rot, bool baseLayerOnly = false)
+        (Vector3 Delta, Quaternion Turn) ContributionMotion(int pos, int rot, bool baseLayerOnly = false, int euler = -1)
         {
             var delta = Vector3.zero;
             var turn = Quaternion.identity;
@@ -213,7 +215,7 @@ namespace Unbound.Runtime
                 var bound = Bindings.Bind(clip);
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
                 var (d, q) = MotionDelta(bound, clip, ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length) + offset,
-                    ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset, pos, rot);
+                    ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset, pos, rot, euler);
                 AddRootStep(layerIndex, d, q, weight);
             }
             int layerCount = baseLayerOnly ? 1 : Layers.Length;
@@ -244,9 +246,9 @@ namespace Unbound.Runtime
 
         /// <summary>An evaluation that requests no root motion still keeps the layers' own steps
         /// for their holding states (see <see cref="HoldWeight"/>).</summary>
-        void KeepRootSteps(int pos, int rot)
+        void KeepRootSteps(int pos, int rot, int euler = -1)
         {
-            if (m_MayHold) ContributionMotion(pos, rot);
+            if (m_MayHold) ContributionMotion(pos, rot, euler: euler);
         }
 
         /// <summary>A state's step in its layer: its position by weight, its rotation into the
@@ -297,6 +299,31 @@ namespace Unbound.Runtime
         /// <paramref name="start"/>/<paramref name="startRotation"/> are the root's current pose in
         /// the root motion convention of <see cref="Animator.CaptureRootMotionPose"/>. False when
         /// humanoid clips play: their stream root motion is not computed.</summary>
+        /// <summary>Raw local-frame generic root motion delta and turn for this controller's last
+        /// evaluation, without world-space scale/rotation conversion (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/playablerootmotion ctrlJob.*). False when humanoid clips play.</summary>
+        internal bool GenericLocalRootMotion(out Vector3 delta, out Quaternion turn, bool genericBaseOnly = false)
+        {
+            delta = Vector3.zero;
+            turn = Quaternion.identity;
+            var animator = m_Animator;
+            var t = animator.transform;
+            if (!genericBaseOnly)
+            {
+                foreach (var (_, _, _, clip, _, _) in m_Contributions)
+                    if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator)) return false;
+            }
+            int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
+            int euler = Compat.AnimationStreamVelocityWrites ? Bindings.ChannelOf(t, "euler") : -1;
+            if (!animator.m_ApplyRootMotion && !MoveCallbacks.Any(animator))
+            {
+                KeepRootSteps(pos, rot, euler);
+                return true;
+            }
+            (delta, turn) = ContributionMotion(pos, rot, genericBaseOnly, euler);
+            return true;
+        }
+
         internal bool StreamRootMotion(float deltaTime, out Vector3 start, out Quaternion startRotation,
             out Vector3 velocity, out Vector3 angularVelocity, bool genericBaseOnly = false)
         {
@@ -411,18 +438,18 @@ namespace Unbound.Runtime
             }
         }
 
-        (Vector3, Quaternion) MotionDelta(BoundClip bound, AnimationClip clip, double from, double to, int pos, int rot)
+        (Vector3, Quaternion) MotionDelta(BoundClip bound, AnimationClip clip, double from, double to, int pos, int rot, int euler = -1)
         {
             if (!clip.isLooping || Math.Floor(from) == Math.Floor(to))
-                return RootDelta(bound, ClipTime(clip, from, clip.isLooping), ClipTime(clip, to, clip.isLooping), pos, rot);
+                return RootDelta(bound, ClipTime(clip, from, clip.isLooping), ClipTime(clip, to, clip.isLooping), pos, rot, euler);
             if (to < from)
             {
-                var (back, reverse) = MotionDelta(bound, clip, to, from, pos, rot);
+                var (back, reverse) = MotionDelta(bound, clip, to, from, pos, rot, euler);
                 var inverse = Quaternion.Inverse(reverse);
                 return (inverse * -back, inverse);
             }
-            var (delta, turn) = RootDelta(bound, ClipTime(clip, from, true), clip.StartTime + clip.length, pos, rot);
-            var (cycleDelta, cycleTurn) = RootDelta(bound, clip.StartTime, clip.StartTime + clip.length, pos, rot);
+            var (delta, turn) = RootDelta(bound, ClipTime(clip, from, true), clip.StartTime + clip.length, pos, rot, euler);
+            var (cycleDelta, cycleTurn) = RootDelta(bound, clip.StartTime, clip.StartTime + clip.length, pos, rot, euler);
             long cycles = (long)Math.Floor(to) - (long)Math.Floor(from) - 1;
             while (cycles > 0)
             {
@@ -431,7 +458,7 @@ namespace Unbound.Runtime
                 cycleTurn *= cycleTurn;
                 cycles >>= 1;
             }
-            var (lastDelta, lastTurn) = RootDelta(bound, clip.StartTime, ClipTime(clip, to, true), pos, rot);
+            var (lastDelta, lastTurn) = RootDelta(bound, clip.StartTime, ClipTime(clip, to, true), pos, rot, euler);
             return (delta + turn * lastDelta, turn * lastTurn);
         }
 
@@ -607,15 +634,15 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A clip's root movement from one time to another, in its root frame at the first.</summary>
-        (Vector3, Quaternion) RootDelta(BoundClip bound, float t0, float t1, int pos, int rot)
+        (Vector3, Quaternion) RootDelta(BoundClip bound, float t0, float t1, int pos, int rot, int euler = -1)
         {
-            var (p0, r0) = RootPose(bound, t0, pos, rot);
-            var (p1, r1) = RootPose(bound, t1, pos, rot);
+            var (p0, r0) = RootPose(bound, t0, pos, rot, euler);
+            var (p1, r1) = RootPose(bound, t1, pos, rot, euler);
             var inverse = Quaternion.Inverse(r0);
             return (inverse * (p1 - p0), inverse * r1);
         }
 
-        (Vector3, Quaternion) RootPose(BoundClip bound, float time, int pos, int rot)
+        (Vector3, Quaternion) RootPose(BoundClip bound, float time, int pos, int rot, int euler = -1)
         {
             // A root node's motion (MotionT/MotionQ) moves the root as its own curves would; the
             // node keeps its curves (measured, tests/projects/modelroot).
@@ -636,6 +663,13 @@ namespace Unbound.Runtime
                 r = new Quaternion(pose.Value[rot], pose.Value[rot + 1], pose.Value[rot + 2], pose.Value[rot + 3]);
                 float n = Mathf.Sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
                 r = n > 1e-6f ? new Quaternion(r.x / n, r.y / n, r.z / n, r.w / n) : Quaternion.identity;
+            }
+            else if (euler >= 0 && (pose.Weight[euler] > 0f || pose.Weight[euler + 1] > 0f || pose.Weight[euler + 2] > 0f))
+            {
+                float ex = pose.Weight[euler] > 0f ? pose.Value[euler] / pose.Weight[euler] : 0f;
+                float ey = pose.Weight[euler + 1] > 0f ? pose.Value[euler + 1] / pose.Weight[euler + 1] : 0f;
+                float ez = pose.Weight[euler + 2] > 0f ? pose.Value[euler + 2] / pose.Weight[euler + 2] : 0f;
+                r = Quaternion.Euler(ex, ey, ez);
             }
             return (p, r);
         }

@@ -897,12 +897,30 @@ namespace Unbound.Runtime.Playables
             return new Quaternion(q.z, q.x, q.y, q.w);
         }
 
+        internal static Vector3 EulerAngularVelocity(Quaternion q, float deltaTime)
+        {
+            if (deltaTime == 0f) return Vector3.zero;
+            var a = Quaternion.ToEulerRad(new Quaternion(q.y, q.z, q.x, q.w));
+            return new Vector3(a.z, a.x, a.y) / deltaTime;
+        }
+
         internal Vector3 JobAngularVelocity(float deltaTime)
         {
             if (deltaTime == 0f) return Vector3.zero;
-            var q = JobTurn(deltaTime);
-            var a = Quaternion.ToEulerRad(new Quaternion(q.y, q.z, q.x, q.w));
-            return new Vector3(a.z, a.x, a.y) / deltaTime;
+            return EulerAngularVelocity(JobTurn(deltaTime), deltaTime);
+        }
+
+        internal static StreamMotion FromRootMotionStep(RootMotionStep step, float deltaTime)
+        {
+            if (!step.Known || deltaTime == 0f)
+                return new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
+            return new StreamMotion
+            {
+                Computed = true,
+                Velocity = step.Delta / deltaTime,
+                AngularVelocity = EulerAngularVelocity(step.Turn, deltaTime),
+                StartRotation = Quaternion.identity,
+            };
         }
 
         /// <summary>The motion of the stream an input playable produced (just evaluated): a
@@ -1049,27 +1067,54 @@ namespace Unbound.Runtime.Playables
             bool ran = false;
             try
             {
+                int connectedCount = 0;
+                if (measuredVelocities && ProcessInputs)
+                {
+                    for (int i = 0; i < node.Inputs.Count; i++)
+                        if (node.Inputs[i].Node != null) connectedCount++;
+                }
+                if (measuredVelocities && (!ProcessInputs || connectedCount == 0))
+                {
+                    context.Motion = new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
+                }
                 for (int i = 0; i < node.Inputs.Count; i++)
                 {
                     var input = node.Inputs[i];
                     if (input.Node == null) continue;
-                    if (i == 0 && ProcessInputs)
+                    if (!ProcessInputs) continue;
+                    if (i == 0 && (!measuredVelocities || connectedCount == 1))
                     {
                         e.EvaluateInto(input.Node, input.SourcePort, weight * input.Weight, into);
                         if (measuredVelocities)
                         {
                             inputJob = input.Node.Kind as JobKind;
-                            context.Motion = inputJob?.m_RootPhaseMotion
-                                ?? new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
+                            context.Motion = inputJob != null
+                                ? inputJob.m_RootPhaseMotion
+                                : StreamMotion.FromRootMotionStep(into.Motion, into.DeltaTime);
                         }
                         else context.Motion = StreamMotion.Of(e, input.Node, into);
                         context.Inputs.Add((context, input.Weight));
                         continue;
                     }
-                    if (!ProcessInputs) continue;
                     var s = e.Evaluate(input.Node, input.SourcePort, weight * input.Weight);
                     var inputContext = StreamContext.Open(s, handles, e);
-                    inputContext.Motion = StreamMotion.Of(e, input.Node, s);
+                    if (measuredVelocities)
+                    {
+                        var jobIn = input.Node.Kind as JobKind;
+                        inputContext.Motion = jobIn != null
+                            ? jobIn.m_RootPhaseMotion
+                            : StreamMotion.FromRootMotionStep(s.Motion, s.DeltaTime);
+                        // Unity evaluates inputs 0..N-1 into the job's output stream in order,
+                        // leaving the last connected input's pose and motion in the job stream.
+                        inputJob = jobIn;
+                        into.CopyFrom(s);
+                        into.Motion = s.Motion;
+                        context.Motion = inputContext.Motion;
+                    }
+                    else
+                    {
+                        inputContext.Motion = StreamMotion.Of(e, input.Node, s);
+                    }
                     context.Inputs.Add((inputContext, input.Weight));
                     into.Inputs.Add((s, input.Weight));
                 }
@@ -1326,9 +1371,60 @@ namespace UnityEngine.Animations
             else c.Motion.AngularVelocity = value;
         }
 
+        static bool TryReadMeasuredRootPose(StreamContext c, out Vector3 position, out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+            var e = c.Evaluation;
+            if (e == null || e.MotionMode == RootMotionMode.Zero || e.Animator == null || e.Bindings == null) return true;
+            using var engine = MainThreadCheck.Engine();
+            var root = e.Animator.transform;
+            var b = e.Bindings;
+            int pos = b.ChannelOf(root, "position");
+            int rot = b.ChannelOf(root, "rotation");
+            int euler = b.ChannelOf(root, "euler");
+            if (pos < 0 && rot < 0 && euler < 0) return true;
+            var s = c.Stream;
+            if (pos >= 0 && pos + 2 < s.FloatCount && (s.Animated[pos] || s.Animated[pos + 1] || s.Animated[pos + 2]))
+            {
+                var defPos = root.localPosition;
+                position = new Vector3(
+                    s.Animated[pos] ? s.Values[pos] : defPos.x,
+                    s.Animated[pos + 1] ? s.Values[pos + 1] : defPos.y,
+                    s.Animated[pos + 2] ? s.Values[pos + 2] : defPos.z);
+            }
+            else position = root.localPosition;
+            if (s.HasRootPoseRotation)
+            {
+                rotation = s.RootPoseRotation;
+            }
+            else if (rot >= 0 && rot + 3 < s.FloatCount && s.Animated[rot])
+            {
+                var q = new Quaternion(s.Values[rot], s.Values[rot + 1], s.Values[rot + 2], s.Values[rot + 3]);
+                float n = MathF.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+                rotation = n > 1e-6f ? new Quaternion(q.x / n, q.y / n, q.z / n, q.w / n) : Quaternion.identity;
+            }
+            else if (euler >= 0 && euler + 2 < s.FloatCount && (s.Animated[euler] || s.Animated[euler + 1] || s.Animated[euler + 2]))
+            {
+                var defEuler = root.localEulerAngles;
+                float ex = s.Animated[euler] ? s.Values[euler] : defEuler.x;
+                float ey = s.Animated[euler + 1] ? s.Values[euler + 1] : defEuler.y;
+                float ez = s.Animated[euler + 2] ? s.Values[euler + 2] : defEuler.z;
+                rotation = Quaternion.Euler(ex, ey, ez);
+            }
+            else rotation = root.localRotation;
+            return true;
+        }
+
         public Vector3 velocity
         {
-            get => MotionContext("velocity").Motion.Velocity;
+            get
+            {
+                var c = MotionContext("velocity");
+                if (c.Evaluation?.UsesMeasuredJobVelocities == true && (c.Evaluation.MotionMode == RootMotionMode.Zero || c.Stream.DeltaTime == 0f))
+                    return Vector3.zero;
+                return c.Motion.Velocity;
+            }
             set => SetJobVelocity("velocity", StreamVelocityEdits.Linear, value);
         }
 
@@ -1337,8 +1433,10 @@ namespace UnityEngine.Animations
             get
             {
                 var c = MotionContext("angularVelocity");
-                return c.Evaluation?.UsesMeasuredJobVelocities == true
-                    ? c.Motion.JobAngularVelocity(c.Stream.DeltaTime) : c.Motion.AngularVelocity;
+                if (c.Evaluation?.UsesMeasuredJobVelocities == true)
+                    return c.Evaluation.MotionMode == RootMotionMode.Zero || c.Stream.DeltaTime == 0f
+                        ? Vector3.zero : c.Motion.JobAngularVelocity(c.Stream.DeltaTime);
+                return c.Motion.AngularVelocity;
             }
             set => SetJobVelocity("angularVelocity", StreamVelocityEdits.Angular, value);
         }
@@ -1348,7 +1446,12 @@ namespace UnityEngine.Animations
             get
             {
                 var c = MotionContext("rootMotionPosition");
-                return c.Evaluation?.UsesMeasuredJobVelocities == true ? c.Motion.StartPosition : c.Motion.Position(c.Stream.DeltaTime);
+                if (c.Evaluation?.UsesMeasuredJobVelocities == true)
+                {
+                    TryReadMeasuredRootPose(c, out var pos, out _);
+                    return pos;
+                }
+                return c.Motion.Position(c.Stream.DeltaTime);
             }
         }
 
@@ -1357,7 +1460,12 @@ namespace UnityEngine.Animations
             get
             {
                 var c = MotionContext("rootMotionRotation");
-                return c.Evaluation?.UsesMeasuredJobVelocities == true ? c.Motion.StartRotation : c.Motion.Rotation(c.Stream.DeltaTime);
+                if (c.Evaluation?.UsesMeasuredJobVelocities == true)
+                {
+                    TryReadMeasuredRootPose(c, out _, out var rot);
+                    return rot;
+                }
+                return c.Motion.Rotation(c.Stream.DeltaTime);
             }
         }
 
@@ -1399,7 +1507,15 @@ namespace UnityEngine.Animations
         {
             CheckIsValid();
             animationStream.CheckIsValid();
-            Context.Motion = animationStream.Context.Motion;
+            var c = Context;
+            if (c.Evaluation?.UsesMeasuredJobVelocities == true)
+            {
+                if (c.Evaluation.MotionMode == RootMotionMode.Zero) return;
+                c.Motion = animationStream.Context.Motion;
+                c.VelocityEdits |= StreamVelocityEdits.Linear | StreamVelocityEdits.Angular;
+                return;
+            }
+            c.Motion = animationStream.Context.Motion;
         }
     }
 

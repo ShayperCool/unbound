@@ -163,8 +163,16 @@ namespace UnityEngine.Tests
                 Assert.Equal(before, Hits("AnimationStream.velocity"));
                 Near.Equal(Vector3.zero, MotionJob.SeenVelocity);
                 Near.Equal(Vector3.zero, MotionJob.SeenAngularVelocity);
-                Near.Equal(start, MotionJob.SeenRootPosition, 1e-4f);
-                Near.Equal(startRotation, MotionJob.SeenRootRotation, 1e-4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(Vector3.zero, MotionJob.SeenRootPosition, 1e-4f);
+                    Near.Equal(Quaternion.identity, MotionJob.SeenRootRotation, 1e-4f);
+                }
+                else
+                {
+                    Near.Equal(start, MotionJob.SeenRootPosition, 1e-4f);
+                    Near.Equal(startRotation, MotionJob.SeenRootRotation, 1e-4f);
+                }
             }
             finally
             {
@@ -186,10 +194,12 @@ namespace UnityEngine.Tests
                 MotionJob.Reset();
                 g.Evaluate(.25f);
                 Assert.Equal(1, MotionJob.Calls);
-                Near.Equal(new Vector3(0f, 0f, 7f), MotionJob.SeenVelocity);
-                Near.Equal(new Vector3(0f, 2f, 0f), MotionJob.SeenAngularVelocity);
-                // The Animator does not apply stream root motion yet: the setter stays loud.
-                Assert.True(Hits("AnimationStream.velocity (set)") > warned);
+                Near.Equal(new Vector3(0f, 0f, 7f), MotionJob.SeenVelocity, 1e-4f);
+                Near.Equal(new Vector3(0f, 2f, 0f), MotionJob.SeenAngularVelocity, 1e-4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                    Assert.Equal(warned, Hits("AnimationStream.velocity (set)"));
+                else
+                    Assert.True(Hits("AnimationStream.velocity (set)") > warned);
             }
             finally
             {
@@ -247,7 +257,10 @@ namespace UnityEngine.Tests
                 g.Evaluate(.25f);
                 Assert.Equal(1, MotionJob.Calls);
                 Near.Equal(Vector3.zero, MotionJob.SeenVelocity);
-                Assert.True(Hits("AnimationStream.velocity") > before);
+                if (Compat.AnimationStreamVelocityWrites)
+                    Assert.Equal(before, Hits("AnimationStream.velocity"));
+                else
+                    Assert.True(Hits("AnimationStream.velocity") > before);
             }
             finally
             {
@@ -277,6 +290,174 @@ namespace UnityEngine.Tests
             {
                 g.Destroy();
                 Object.DestroyImmediate(root);
+            }
+        }
+
+        static AnimationClip EulerRootClip(string name, Vector3 posEnd, Vector3 eulerEnd)
+        {
+            var clip = new AnimationClip { name = name };
+            clip.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, posEnd.x));
+            clip.SetCurve("", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Linear(0f, 0f, 1f, posEnd.y));
+            clip.SetCurve("", typeof(Transform), "m_LocalPosition.z", AnimationCurve.Linear(0f, 0f, 1f, posEnd.z));
+            clip.SetCurve("", typeof(Transform), "localEulerAnglesRaw.x", AnimationCurve.Linear(0f, 0f, 1f, eulerEnd.x));
+            clip.SetCurve("", typeof(Transform), "localEulerAnglesRaw.y", AnimationCurve.Linear(0f, 0f, 1f, eulerEnd.y));
+            clip.SetCurve("", typeof(Transform), "localEulerAnglesRaw.z", AnimationCurve.Linear(0f, 0f, 1f, eulerEnd.z));
+            return clip;
+        }
+
+        // Measured on Unity 6000.0.71f1 (tests/projects/playablerootmotion): Euler root curves drive
+        // generic playable root motion and local-space stream velocities, while unmeasured families
+        // retain the legacy quaternion-only path.
+        [Fact]
+        public void EulerRootCurvesDriveGenericPlayableRootMotionOnMeasuredFamily()
+        {
+            var clip = EulerRootClip("EulerTurn", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
+            var parent = new GameObject("ScaledParent");
+            parent.transform.SetPositionAndRotation(new Vector3(10f, 0f, 4f), Quaternion.Euler(0f, 30f, 0f));
+            parent.transform.localScale = new Vector3(2f, 1f, 0.5f);
+            var root = new GameObject("Actor");
+            root.transform.SetParent(parent.transform, false);
+            root.transform.localPosition = new Vector3(2f, 0f, 1f);
+            root.transform.localRotation = Quaternion.Euler(0f, 20f, 0f);
+            var animator = root.AddComponent<Animator>();
+            animator.applyRootMotion = true;
+            var g = PlayableGraph.Create("euler-root-motion");
+            try
+            {
+                var output = AnimationPlayableOutput.Create(g, "anim", animator);
+                var cp = AnimationClipPlayable.Create(g, clip);
+                var job = AnimationScriptPlayable.Create(g, new MotionJob(), 1);
+                job.ConnectInput(0, cp, 0, 1f);
+                output.SetSourcePlayable(job);
+                g.Play();
+                g.Evaluate(0f);
+                MotionJob.Reset();
+                g.Evaluate(0.25f);
+                Assert.Equal(1, MotionJob.Calls);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(new Vector3(4f, 0f, 0f), MotionJob.SeenVelocity, 1e-4f);
+                    Near.Equal(new Vector3(0f, Mathf.PI * 0.5f, 0f), MotionJob.SeenAngularVelocity, 1e-4f);
+                    Near.Equal(new Vector3(1f, 0f, 0f), MotionJob.SeenRootPosition, 1e-4f);
+                    Near.Equal(Quaternion.Euler(0f, 22.5f, 0f), MotionJob.SeenRootRotation, 1e-4f);
+                    Near.Equal(Quaternion.Euler(0f, 22.5f, 0f), animator.deltaRotation, 1e-4f);
+                }
+                else
+                {
+                    Near.Equal(Quaternion.identity, animator.deltaRotation, 1e-4f);
+                }
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(parent);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
+        // Measured on Unity 6000.0.71f1 (tests/projects/playablerootmotion): additive layers skip
+        // root motion while still blending the stream's root pose; an AvatarMask that leaves ""
+        // inactive and activates another bone masks root motion while keeping root pose updates.
+        [Fact]
+        public void LayerMixerAdditiveAndMaskedRootRulesMatchMeasuredFamily()
+        {
+            var clipA = EulerRootClip("A", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
+            var clipB = EulerRootClip("B", new Vector3(0f, 0f, 3f), new Vector3(90f, 0f, 0f));
+            var mask = new AvatarMask();
+            mask.transformCount = 2;
+            mask.SetTransformPath(0, "");
+            mask.SetTransformActive(0, false);
+            mask.SetTransformPath(1, "Child");
+            mask.SetTransformActive(1, true);
+            var rootA = Rig("AddRig", out var animA);
+            var rootM = Rig("MaskRig", out var animM);
+            var gA = PlayableGraph.Create("layer-additive");
+            var gM = PlayableGraph.Create("layer-masked");
+            try
+            {
+                var lmA = AnimationLayerMixerPlayable.Create(gA, 2);
+                gA.Connect(AnimationClipPlayable.Create(gA, clipA), 0, lmA, 0);
+                gA.Connect(AnimationClipPlayable.Create(gA, clipB), 0, lmA, 1);
+                lmA.SetInputWeight(0, 1f);
+                lmA.SetInputWeight(1, 0.5f);
+                lmA.SetLayerAdditive(1, true);
+                var jobA = AnimationScriptPlayable.Create(gA, new MotionJob(), 1);
+                jobA.ConnectInput(0, lmA, 0, 1f);
+                AnimationPlayableOutput.Create(gA, "Out", animA).SetSourcePlayable(jobA);
+                gA.Play();
+                gA.Evaluate(0f);
+                MotionJob.Reset();
+                gA.Evaluate(0.4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(new Vector3(4f, 0f, 0f), MotionJob.SeenVelocity, 1e-4f);
+                    Near.Equal(new Vector3(0f, Mathf.PI * 0.5f, 0f), MotionJob.SeenAngularVelocity, 1e-4f);
+                    Near.Equal(new Vector3(1.6f, 0f, 0.6f), MotionJob.SeenRootPosition, 1e-4f);
+                }
+
+                var lmM = AnimationLayerMixerPlayable.Create(gM, 2);
+                gM.Connect(AnimationClipPlayable.Create(gM, clipA), 0, lmM, 0);
+                gM.Connect(AnimationClipPlayable.Create(gM, clipB), 0, lmM, 1);
+                lmM.SetInputWeight(0, 1f);
+                lmM.SetInputWeight(1, 1f);
+                lmM.SetLayerMaskFromAvatarMask(1, mask);
+                var jobM = AnimationScriptPlayable.Create(gM, new MotionJob(), 1);
+                jobM.ConnectInput(0, lmM, 0, 1f);
+                AnimationPlayableOutput.Create(gM, "Out", animM).SetSourcePlayable(jobM);
+                gM.Play();
+                gM.Evaluate(0f);
+                MotionJob.Reset();
+                gM.Evaluate(0.4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(new Vector3(4f, 0f, 0f), MotionJob.SeenVelocity, 1e-4f);
+                    Near.Equal(new Vector3(0f, 0f, 1.2f), MotionJob.SeenRootPosition, 1e-4f);
+                    Near.Equal(Quaternion.Euler(36f, 0f, 0f), MotionJob.SeenRootRotation, 1e-4f);
+                }
+            }
+            finally
+            {
+                gA.Destroy();
+                gM.Destroy();
+                Object.DestroyImmediate(mask);
+                Object.DestroyImmediate(rootA);
+                Object.DestroyImmediate(rootM);
+                Object.DestroyImmediate(clipA);
+                Object.DestroyImmediate(clipB);
+            }
+        }
+
+        // Measured on Unity 6000.0.71f1 (tests/projects/playablerootmotion): SetProcessInputs(false)
+        // skips evaluating inputs so the job sees zero motion and can write its own velocity.
+        [Fact]
+        public void SetProcessInputsFalseSkipsInputMotionAndAllowsVelocityOverride()
+        {
+            var clip = EulerRootClip("A", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
+            var root = Rig("NoProc", out var animator);
+            var g = PlayableGraph.Create("no-process-inputs");
+            try
+            {
+                var cp = AnimationClipPlayable.Create(g, clip);
+                var job = AnimationScriptPlayable.Create(g, new MotionJob
+                {
+                    SetVelocity = true,
+                    Velocity = new Vector3(2f, -1f, 3f),
+                    AngularVelocity = new Vector3(0.2f, 0.5f, -0.1f),
+                }, 1);
+                job.SetProcessInputs(false);
+                job.ConnectInput(0, cp, 0, 1f);
+                AnimationPlayableOutput.Create(g, "Out", animator).SetSourcePlayable(job);
+                g.Play();
+                g.Evaluate(0f);
+                g.Evaluate(0.25f);
+                if (Compat.AnimationStreamVelocityWrites)
+                    Near.Equal(new Vector3(0.5f, -0.25f, 0.75f), animator.deltaPosition, 1e-4f);
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(clip);
             }
         }
     }
