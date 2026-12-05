@@ -145,6 +145,23 @@ public static class ObjectNewProbe
             // ScriptableObject created with new vs CreateInstance.
             ProbeOne("plainSO", () => new ScriptableObject());
             ProbeOne("newGUISkin", () => new GUISkin());
+            GUISkin ciSkin = null;
+            ProbeOne("createInstanceGUISkin", () =>
+            {
+                ciSkin = ScriptableObject.CreateInstance<GUISkin>();
+                return ciSkin;
+            });
+            // Control: setting customStyles = null on an existing GUISkin triggers "custom styles is null".
+            {
+                var skin = ScriptableObject.CreateInstance<GUISkin>();
+                try
+                {
+                    string setNullLogs = CaptureLogs(() => skin.customStyles = null, out var setNullEx);
+                    Put("guiSkinSetCustomStylesNull.ex", setNullEx == null ? "none" : setNullEx.GetType().FullName);
+                    Put("guiSkinSetCustomStylesNull.logs", setNullLogs);
+                }
+                finally { Object.DestroyImmediate(skin); }
+            }
             ProbeOne("newStyleSheet", () => new UnityEngine.UIElements.StyleSheet());
             UserScriptableObject newSo = null;
             ProbeOne("newUserSO", () =>

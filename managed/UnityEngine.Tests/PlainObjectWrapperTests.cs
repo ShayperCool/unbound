@@ -37,6 +37,18 @@ namespace UnityEngine.Tests
 
         sealed class NestedScriptable : ScriptableObject { }
 
+        sealed class ThrowingScriptable : ScriptableObject
+        {
+            public ThrowingScriptable() => throw new InvalidOperationException("boom from ctor");
+        }
+
+        sealed class ReentrantScriptable : ScriptableObject
+        {
+            public readonly ScriptableObject InnerInField = new ScriptableObject();
+            public readonly ScriptableObject InnerInCtor;
+            public ReentrantScriptable() { InnerInCtor = new ScriptableObject(); }
+        }
+
         sealed class CaptureLogs : ILogHandler
         {
             internal readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
@@ -154,6 +166,61 @@ namespace UnityEngine.Tests
                     Assert.Equal(99, created.SeenCtorValueInAwake);
                 }
                 finally { Object.DestroyImmediate(created); }
+
+                // GUISkin controls: CreateInstance<GUISkin>() emits zero logs; new GUISkin() warns
+                // and logs "custom styles is null"; setting customStyles = null logs "custom styles is null".
+                logs.Entries.Clear();
+                var createdSkin = ScriptableObject.CreateInstance<GUISkin>();
+                try
+                {
+                    Assert.Empty(logs.Entries);
+                    createdSkin.customStyles = null;
+                    var nullLog = Assert.Single(logs.Entries);
+                    Assert.Equal(LogType.Log, nullLog.Type);
+                    Assert.Equal("custom styles is null", nullLog.Message);
+                }
+                finally { Object.DestroyImmediate(createdSkin); }
+
+                logs.Entries.Clear();
+                var directSkin = new GUISkin();
+                try
+                {
+                    Assert.Equal(2, logs.Entries.Count);
+                    Assert.Equal(LogType.Warning, logs.Entries[0].Type);
+                    Assert.Contains("UnityEngine.GUISkin must be instantiated using the ScriptableObject.CreateInstance method", logs.Entries[0].Message);
+                    Assert.Equal(LogType.Log, logs.Entries[1].Type);
+                    Assert.Equal("custom styles is null", logs.Entries[1].Message);
+                }
+                finally { Object.DestroyImmediate(directSkin); }
+
+                // Re-entrant `new ScriptableObject()` inside field initializer and ctor body during
+                // CreateInstance: inner direct `new` throws MainThreadCheck during construction (matching
+                // CreateInstance's construction scope) or warns without stealing the outer instance's backing.
+                logs.Entries.Clear();
+                var reentrant = new ReentrantScriptable();
+                try
+                {
+                    Assert.Equal(3, logs.Entries.Count);
+                    Assert.All(logs.Entries, e => Assert.Equal(LogType.Warning, e.Type));
+                    Assert.Contains("UnityEngine.ScriptableObject must be instantiated", logs.Entries[0].Message);
+                    Assert.Contains("ReentrantScriptable must be instantiated", logs.Entries[1].Message);
+                    Assert.Contains("UnityEngine.ScriptableObject must be instantiated", logs.Entries[2].Message);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(reentrant.InnerInField);
+                    Object.DestroyImmediate(reentrant.InnerInCtor);
+                    Object.DestroyImmediate(reentrant);
+                }
+
+                // Constructor exception propagates through ObjectConstruction.CreateScriptable.
+                var ctorEx = Assert.Throws<InvalidOperationException>(() => ScriptableObject.CreateInstance<ThrowingScriptable>());
+                Assert.Equal("boom from ctor", ctorEx.Message);
+
+                // Calling `new ScriptableObject()` inside a ScriptableObject's field initializer during
+                // CreateInstance does not steal the outer instance's backing and hits MainThreadCheck.
+                var reentrantEx = Assert.Throws<UnityException>(() => ScriptableObject.CreateInstance<ReentrantScriptable>());
+                Assert.Contains("ScriptableObject.ctor is not allowed to be called from a ScriptableObject constructor", reentrantEx.Message);
 
                 // Main-thread check on direct `new ScriptableObject()`.
                 var mainThreadField = typeof(PlayerLoopDriver).GetField("s_MainThreadId", BindingFlags.Static | BindingFlags.NonPublic);
