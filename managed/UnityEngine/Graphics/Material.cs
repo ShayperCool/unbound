@@ -2109,8 +2109,9 @@ namespace UnityEngine
         }
 
         /// <summary>Takes every setting of <paramref name="saved"/> (the material read from its file
-        /// again) and destroys it: Resources.UnloadAsset.</summary>
-        internal void RevertTo(Material saved)
+        /// again), optionally destroying it (<see cref="Resources.UnloadAsset"/> passes true;
+        /// in-place model reimport passes false so hierarchy remapping still sees it until teardown).</summary>
+        internal void RevertTo(Material saved, bool destroySaved = true)
         {
             m_Tags.Clear();
             CopyProperties(saved);
@@ -2122,7 +2123,7 @@ namespace UnityEngine
                 m_Name = saved.m_Name;
                 hideFlags = saved.hideFlags;
             }
-            DestroyImmediate(saved, true);
+            if (destroySaved) DestroyImmediate(saved, true);
         }
 
         /// <summary>

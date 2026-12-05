@@ -82,6 +82,8 @@ namespace UnityEngine
 
         internal void TakeImport(Shader fresh)
         {
+            Unregister(this);
+            Unregister(fresh);
             m_Name = fresh.m_Name;
             m_RenderQueue = fresh.m_RenderQueue;
             m_SourceKey = fresh.m_SourceKey;
@@ -98,8 +100,11 @@ namespace UnityEngine
             m_ImporterTextures = fresh.m_ImporterTextures;
             m_DefaultTextures.Clear();
             m_NonModifiableTextures.Clear();
+            m_PassInfo = null;
+            m_PassInfoName = null;
             ResetCachedMessages();
-            PropertiesChanged();
+            PropertiesChanged(fresh.ProfilerPropertyLayout.HasValue);
+            ProfilerPropertyLayout = fresh.ProfilerPropertyLayout;
             SourceKeysChanged();
             Register(this);
         }
