@@ -1598,7 +1598,6 @@ fn is_known_unity_pragma(directive: &str) -> bool {
             | "enable_d3d11_debug_symbols"
             | "prefer_hlslcc"
             | "use_dxc"
-            | "hlslcc_bytecode_disassembly"
             | "debug"
             | "editor_sync_compilation"
             | "fragmentoption"
@@ -1656,6 +1655,7 @@ fn is_known_unity_pragma(directive: &str) -> bool {
     ) || directive.starts_with("multi_compile")
         || directive.starts_with("shader_feature")
         || directive.starts_with("dynamic_branch")
+        || directive.starts_with("hlslcc_")
 }
 
 /// The UAV registers a program declares (`name : register(uN)`), by name: glslang's bindings do
