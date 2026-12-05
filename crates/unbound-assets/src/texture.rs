@@ -501,7 +501,7 @@ fn platform_max_size(imp: &Value, build_target: &str) -> (u32, ResizeAlgorithm) 
     let max = chosen
         .and_then(|e| int(e, "maxTextureSize"))
         .unwrap_or(global)
-        .clamp(32, 16384) as u32;
+        .clamp(1, 16384) as u32;
     let algorithm = match chosen.and_then(|e| int(e, "resizeAlgorithm")) {
         Some(1) => ResizeAlgorithm::Bilinear,
         _ => ResizeAlgorithm::Mitchell,
@@ -1630,7 +1630,7 @@ impl Importer for TextureImporter {
     // 60: BC1/BC3 blocks whose projected endpoints collapse to one RGB565 value encode the
     //     truncated block mean via the solid-colour table.
     // 61: 24-bit truecolor TGAs with nonzero attribute bits decode as opaque RGB.
-    const VERSION: u32 = 61;
+    const VERSION: u32 = 62;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).

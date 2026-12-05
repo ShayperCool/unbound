@@ -2154,6 +2154,9 @@ namespace Unbound.Runtime
             try { (fresh, registered) = ReadFileAgain(guid); }
             finally { s_ReimportTextureHandles.Remove(guid); }
             var kept = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            List<(long Key, Sprite Sprite)> addedSprites = null;
+            List<(long Key, Sprite Sprite)> removedSprites = null;
+            bool allowSpriteDiff = Compat.ImporterReimportMeasured && texture != null;
             string refused = fresh == null ? "its file no longer imports" : null;
             // A failed import may have uploaded into the texture's handle: the texture takes what its
             // file imports to again, without postprocessors (said).
@@ -2169,11 +2172,22 @@ namespace Unbound.Runtime
                     var old = pair.Value;
                     if (old == null || old.m_Destroyed) continue;
                     fresh.Objects.TryGetValue(pair.Key, out var copy);
+                    if (copy == null && allowSpriteDiff && old is Sprite oldSprite && oldSprite.m_AtlasBinding == null)
+                    {
+                        (removedSprites ??= new List<(long, Sprite)>()).Add((pair.Key, oldSprite));
+                        continue;
+                    }
                     if (InPlaceRefusal(old, copy) is string why) refused ??= why;
                     else kept[copy] = old;
                 }
-                foreach (var key in fresh.Objects.Keys)
-                    if (!loaded.Objects.ContainsKey(key)) refused ??= "its new import has objects the loaded one has not";
+                foreach (var pair in fresh.Objects)
+                {
+                    if (loaded.Objects.ContainsKey(pair.Key)) continue;
+                    if (allowSpriteDiff && pair.Value is Sprite newSprite && newSprite.m_AtlasBinding == null)
+                        (addedSprites ??= new List<(long, Sprite)>()).Add((pair.Key, newSprite));
+                    else
+                        refused ??= "its new import has objects the loaded one has not";
+                }
             }
             if (refused != null)
             {
@@ -2184,7 +2198,175 @@ namespace Unbound.Runtime
                 return;
             }
             TakeInPlace(kept, loaded.Path, changed);
+            if (addedSprites != null || removedSprites != null)
+            {
+                Object Kept(Object o) => o != null && kept.TryGetValue(o, out var mine) ? mine : o;
+                var removedIds = new List<long>();
+                if (removedSprites != null)
+                {
+                    foreach (var (key, _) in removedSprites)
+                    {
+                        loaded.Objects.Remove(key);
+                        removedIds.Add(key);
+                    }
+                }
+                if (addedSprites != null)
+                {
+                    foreach (var (key, freshSprite) in addedSprites)
+                    {
+                        RemapReferences(freshSprite, Kept);
+                        loaded.Objects[key] = freshSprite;
+                        registered[(guid, key)] = freshSprite;
+                    }
+                }
+                RefreshObjects(loaded, removedIds);
+                if (removedSprites != null)
+                {
+                    foreach (var (_, oldSprite) in removedSprites)
+                        if (oldSprite != null && !oldSprite.m_Destroyed) Object.DestroyImmediate(oldSprite, true);
+                }
+            }
             DestroyFresh(fresh, registered);
+        }
+
+        /// <summary>Reimports a loaded model asset in place, preserving surviving GameObject,
+        /// Component, Mesh, Material, and sub-asset identities and instance IDs while updating
+        /// geometry, hierarchy, and import settings (matches Unity 6000.0.71f1,
+        /// tests/projects/importerreimport mdl.*).</summary>
+        internal static void ReimportModelInPlace(string guid)
+        {
+            if (!s_Files.TryGetValue(guid, out var loaded) || loaded == null)
+            {
+                Invalidate(guid);
+                if (Native.IsReady) LoadFile(guid);
+                return;
+            }
+            ImportedInSession(guid);
+            UnityEditor.AssetPostprocessing.ForgetPreprocessed(loaded.Path);
+            var (fresh, registered) = ReadFileAgain(guid);
+            if (fresh == null
+                || loaded.MainObject is not GameObject oldRoot || oldRoot == null || oldRoot.m_Destroyed
+                || fresh.MainObject is not GameObject freshRoot || freshRoot == null || freshRoot.m_Destroyed
+                || oldRoot.m_Transform == null || freshRoot.m_Transform == null
+                || oldRoot.m_Transform.GetType() != freshRoot.m_Transform.GetType())
+            {
+                if (fresh != null) DestroyFresh(fresh, registered);
+                Invalidate(guid);
+                if (Native.IsReady) LoadFile(guid);
+                return;
+            }
+            try
+            {
+                var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in fresh.Objects)
+                {
+                    var freshObj = pair.Value;
+                    if (freshObj == null || freshObj.m_Destroyed) continue;
+                    if (loaded.Objects.TryGetValue(pair.Key, out var oldObj)
+                        && oldObj != null && !oldObj.m_Destroyed
+                        && oldObj.GetType() == freshObj.GetType())
+                    {
+                        if (freshObj is GameObject fgo && oldObj is GameObject ogo
+                            && (fgo.m_Transform == null || ogo.m_Transform == null || fgo.m_Transform.GetType() != ogo.m_Transform.GetType()))
+                            continue;
+                        map[freshObj] = oldObj;
+                    }
+                }
+                map[freshRoot] = oldRoot;
+                map[freshRoot.m_Transform] = oldRoot.m_Transform;
+                var drop = new List<Object>();
+                foreach (var pair in map)
+                {
+                    if (pair.Key is Component fc && pair.Value is Component oc)
+                    {
+                        if (fc.m_GameObject == null || !map.TryGetValue(fc.m_GameObject, out var mappedGo)
+                            || !ReferenceEquals(mappedGo, oc.m_GameObject))
+                            drop.Add(pair.Key);
+                    }
+                }
+                foreach (var k in drop) map.Remove(k);
+
+                // Update mapped non-hierarchy sub-assets in place and adopt newly created sub-assets.
+                List<Object> swappedSubAssets = null;
+                foreach (var pair in fresh.Objects)
+                {
+                    var freshObj = pair.Value;
+                    if (freshObj == null || freshObj.m_Destroyed || freshObj is GameObject || freshObj is Component) continue;
+                    if (map.TryGetValue(freshObj, out var oldObj))
+                    {
+                        oldObj.m_Name = freshObj.m_Name;
+                        if (oldObj is Mesh oldMesh && freshObj is Mesh freshMesh)
+                        {
+                            using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
+                                oldMesh.RevertTo(freshMesh);
+                        }
+                        else if (oldObj is Material oldMat && freshObj is Material freshMat)
+                        {
+                            oldMat.RevertTo(freshMat);
+                        }
+                        else
+                        {
+                            SwapContent(freshObj, oldObj);
+                            (swappedSubAssets ??= new List<Object>()).Add(oldObj);
+                        }
+                        oldObj.SetHideFlagsQuietly(freshObj.HideFlagsNoThrow);
+                    }
+                    else
+                    {
+                        map[freshObj] = freshObj;
+                        registered[(guid, pair.Key)] = freshObj;
+                    }
+                }
+
+                // Sync the model's GameObject and Component hierarchy in place, remapping references to kept objects.
+                var refs = new ValueReferences();
+                using (PrefabRecordTiming.QuietScope.Begin())
+                using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
+                    PrefabContents.Sync(freshRoot, oldRoot, map, refs);
+
+                Object Kept(Object o) => o != null && map.TryGetValue(o, out var mine) ? mine : o;
+                if (swappedSubAssets != null)
+                    for (int i = 0; i < swappedSubAssets.Count; i++)
+                        RemapReferences(swappedSubAssets[i], Kept);
+
+                foreach (var pair in map)
+                    if (pair.Key != null && pair.Value != null && !pair.Value.m_Destroyed)
+                        pair.Value.SetHideFlagsQuietly(pair.Key.HideFlagsNoThrow);
+                loaded.PostprocessAnswer = fresh.PostprocessAnswer;
+
+                var oldSnapshot = new List<(long Id, Object Obj)>(loaded.Objects.Count);
+                foreach (var pair in loaded.Objects) oldSnapshot.Add((pair.Key, pair.Value));
+
+                loaded.Objects.Clear();
+                foreach (var pair in fresh.Objects)
+                {
+                    if (pair.Value != null && map.TryGetValue(pair.Value, out var target)
+                        && target != null && !target.m_Destroyed)
+                    {
+                        loaded.Objects[pair.Key] = target;
+                    }
+                }
+                var removedIds = new List<long>();
+                var removedSubAssets = new List<Object>();
+                foreach (var (id, oldObj) in oldSnapshot)
+                {
+                    if (!loaded.Objects.ContainsKey(id))
+                    {
+                        removedIds.Add(id);
+                        if (oldObj != null && !oldObj.m_Destroyed && oldObj is not GameObject && oldObj is not Component)
+                            removedSubAssets.Add(oldObj);
+                    }
+                }
+                RefreshObjects(loaded, removedIds);
+                for (int i = 0; i < removedSubAssets.Count; i++)
+                    if (!removedSubAssets[i].m_Destroyed) Object.DestroyImmediate(removedSubAssets[i], true);
+                foreach (var o in loaded.Objects.Values)
+                    if (o != null && !o.m_Destroyed) UnityEditor.EditorUtility.ClearDirty(o);
+            }
+            finally
+            {
+                DestroyFresh(fresh, registered);
+            }
         }
 
         /// <summary>The renderer handle each asset read again in place makes its new 2D texture
@@ -2255,6 +2437,14 @@ namespace Unbound.Runtime
                     if (texture.TakeImport((Texture2D)pair.Key) is string why)
                         Debug.LogWarning($"Unbound: {path} was imported again; its texture '{texture.name}' {why}");
                 }
+                else if (Compat.ImporterReimportMeasured && pair.Value is Shader shader)
+                {
+                    shader.TakeImport((Shader)pair.Key);
+                }
+                else if (Compat.ImporterReimportMeasured && pair.Value is ComputeShader compute)
+                {
+                    compute.TakeImport((ComputeShader)pair.Key);
+                }
                 else
                 {
                     SwapContent(pair.Key, pair.Value);
@@ -2321,7 +2511,8 @@ namespace Unbound.Runtime
             || o.GetType() == typeof(Material)
             || (o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported)
             || o.GetType() == typeof(Sprite)
-            || o.GetType() == typeof(UnityEditor.DefaultAsset);
+            || o.GetType() == typeof(UnityEditor.DefaultAsset)
+            || (Compat.ImporterReimportMeasured && (o.GetType() == typeof(Shader) || o.GetType() == typeof(ComputeShader)));
 
         /// <summary>The fields a text asset's or a UI Toolkit document's own classes declare
         /// (everything below Object, ScriptableObject's enabled state too, which both hold)

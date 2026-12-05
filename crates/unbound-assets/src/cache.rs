@@ -112,6 +112,12 @@ impl AssetCache {
         Ok(())
     }
 
+    /// Removes any in-memory `.meta` settings override for `meta` so subsequent imports read the
+    /// `.meta` file on disk again.
+    pub fn clear_settings(&self, meta: &Path) {
+        self.settings.lock().unwrap().remove(meta);
+    }
+
     /// The imported `source`, from the cache or by running `importer` (and storing the result).
     /// `meta` is the asset's `.meta` file; a missing `.meta` imports with default settings.
     pub fn get_or_import<I: Importer>(
