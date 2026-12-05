@@ -877,9 +877,10 @@ namespace UnityEngine
         /// LoadRawTextureData, ReadPixels). It changes only the retained CPU storage: once the
         /// texture has GPU storage its texels change through Apply or GPU copies, not at a later
         /// use. Measured on Unity 6000.0.71f1 for SetPixel (tests/projects/assetclones
-        /// texture.dirty.source.gpu, sampled through Blit) and SetPixels (tests/projects/samplerbias
-        /// cache/pixels/unapplied, sampled through a material). A texture without GPU storage
-        /// still uploads its current CPU texels at first use (<see cref="EnsureUploaded"/>).</summary>
+        /// texture.dirty.source.gpu, sampled through Blit), SetPixels (tests/projects/samplerbias
+        /// cache/pixels/unapplied, sampled through a material), and SetPixels32, SetPixelData,
+        /// LoadRawTextureData, and ReadPixels on both sources and clones (tests/projects/assetclonewriters).
+        /// A texture without GPU storage still uploads its current CPU texels at first use (<see cref="EnsureUploaded"/>).</summary>
         void CpuTexelsChanged()
         {
             if (m_NativeHandle == 0) m_PixelsDirty = true;
