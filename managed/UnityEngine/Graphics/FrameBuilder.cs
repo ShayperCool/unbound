@@ -1407,7 +1407,7 @@ namespace Unbound.Runtime
                 if (s_ShadowmaskLight != null)
                     properties = BakedLighting.ApplyShadowmask(item.Renderer, s_ShadowmaskLight, lightmaps, properties, s_DrawKeywords);
                 properties = ReflectionProbe.Apply(item.Renderer, properties, srp);
-                properties = SpeedTreeWindSystem.Apply(item.Renderer, properties);
+                properties = SpeedTreeWindSystem.Apply(item.Renderer, item.Material, properties);
             }
             else if (item.Lighting != null)
             {

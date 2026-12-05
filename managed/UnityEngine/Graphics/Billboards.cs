@@ -75,7 +75,12 @@ namespace UnityEngine
     {
         BillboardAsset m_Billboard;
         Mesh m_Mesh;
-        (BillboardAsset, int, Vector3) m_MeshKey;
+        (BillboardAsset, int, Vector3, float) m_MeshKey;
+        Vector4[] m_Coords;
+        int m_CoordsVersion = -1;
+        BillboardAsset m_CoordsAsset;
+        readonly Dictionary<int, object> m_BillboardProperties = new Dictionary<int, object>(8);
+        readonly BoxedVectors m_BillboardBoxes = new BoxedVectors(5);
 
         public BillboardRenderer() { InitializeBillboardDefaults(); }
 
@@ -120,68 +125,122 @@ namespace UnityEngine
         static readonly int s_Tangent = Shader.PropertyToID("unity_BillboardTangent");
         static readonly int s_CameraParams = Shader.PropertyToID("unity_BillboardCameraParams");
 
-        internal override void CollectDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        /// <summary>The world yaw of <paramref name="rotation"/> wrapped into <c>[0, 2*pi)</c>
+        /// radians, matching the billboard vertex <c>texcoord1.z</c> in Unity 6000.0.71f1
+        /// (<c>tests/projects/speedtree7wind</c>).</summary>
+        internal static float WrappedYawRadians(Quaternion rotation)
         {
-            var asset = m_Billboard;
-            if (asset == null || asset.vertexCount == 0 || asset.indexCount == 0) return;
-            var scale = transform.lossyScale;
-            var key = (asset, asset.m_Version, scale);
-            if (m_Mesh == null || m_MeshKey != key)
+            const float TwoPi = 2f * MathF.PI;
+            float yaw = Quaternion.ToEulerRad(rotation).y;
+            return yaw - MathF.Floor(yaw / TwoPi) * TwoPi;
+        }
+
+        /// <summary>Builds the billboard geometry for <paramref name="asset"/> with vertex
+        /// <c>texcoord1 = (widthScale, heightScale, rotationRad, 0)</c> (shared by standalone
+        /// <see cref="BillboardRenderer"/> and Terrain billboard tree LODs).</summary>
+        internal static void PopulateBillboardMesh(Mesh mesh, BillboardAsset asset, float widthScale, float heightScale, float rotationRad, Bounds localBounds)
+        {
+            mesh.Clear();
+            var source = asset.Vertices;
+            var vertices = new Vector3[source.Length];
+            var uv0 = new Vector2[source.Length];
+            var uv1 = new List<Vector4>(source.Length);
+            var normals = new Vector3[source.Length];
+            var tangents = new Vector4[source.Length];
+            var tc1 = new Vector4(widthScale, heightScale, rotationRad, 0f);
+            for (int i = 0; i < source.Length; i++)
             {
-                if (m_Mesh == null)
-                    using (ObjectRegistry.AsAssets())
-                        m_Mesh = new Mesh { name = "Billboard", hideFlags = HideFlags.HideAndDontSave };
-                m_Mesh.Clear();
-                var source = asset.Vertices;
-                var vertices = new Vector3[source.Length];
-                var uv0 = new Vector2[source.Length];
-                var uv1 = new List<Vector4>();
-                var normals = new Vector3[source.Length];
-                var tangents = new Vector4[source.Length];
-                for (int i = 0; i < source.Length; i++)
-                {
-                    uv0[i] = source[i];
-                    // Width and height scales, rotation, wind weight.
-                    uv1.Add(new Vector4(scale.x, scale.y, 0f, 0f));
-                    normals[i] = Vector3.forward;
-                    tangents[i] = new Vector4(1f, 0f, 0f, -1f);
-                }
-                m_Mesh.vertices = vertices;
-                m_Mesh.uv = uv0;
-                m_Mesh.SetUVs(1, uv1);
-                m_Mesh.normals = normals;
-                m_Mesh.tangents = tangents;
-                var indices = asset.Indices;
-                var triangles = new int[indices.Length];
-                for (int i = 0; i < indices.Length; i++) triangles[i] = indices[i];
-                m_Mesh.SetTriangles(triangles, 0, true);
-                m_Mesh.bounds = GetLocalBounds();
-                m_MeshKey = key;
+                uv0[i] = source[i];
+                uv1.Add(tc1);
+                normals[i] = Vector3.forward;
+                tangents[i] = new Vector4(1f, 0f, 0f, -1f);
             }
-            int from = into.Count;
-            FrameBuilder.AddMeshDraws(this, m_Mesh, Matrix4x4.Translate(transform.position), Color.white, camera, into,
-                fallbackSingleMaterial: asset.material != null);
+            mesh.vertices = vertices;
+            mesh.uv = uv0;
+            mesh.SetUVs(1, uv1);
+            mesh.normals = normals;
+            mesh.tangents = tangents;
+            var indices = asset.Indices;
+            var triangles = new int[indices.Length];
+            for (int i = 0; i < indices.Length; i++) triangles[i] = indices[i];
+            mesh.SetTriangles(triangles, 0, true);
+            mesh.bounds = localBounds;
+        }
+
+        /// <summary>Populates the per-camera and per-batch billboard shader properties onto draws
+        /// <paramref name="from"/>..<c>into.Count</c> using caller-owned cached storage to avoid
+        /// per-frame allocations.</summary>
+        internal static void ApplyBillboardProperties(BillboardAsset asset, FrameBuilder.CameraContext camera,
+            List<FrameBuilder.DrawItem> into, int from, ref Vector4[] coords, ref BillboardAsset coordsAsset, ref int coordsVersion,
+            Dictionary<int, object> cachedProperties, BoxedVectors boxes)
+        {
+            if (from >= into.Count) return;
             // The view the billboard turns to: from the camera's forward in the XZ plane.
             var eye = -camera.Forward;
             var tangent = new Vector3(-eye.z, 0f, eye.x).normalized;
             var normal = new Vector3(tangent.z, 0f, -tangent.x);
             float angle = Mathf.Atan2(normal.z, normal.x);
             if (angle < 0f) angle += 2f * Mathf.PI;
-            var coords = new Vector4[16];
-            Array.Copy(asset.ImageTexCoords, coords, Math.Min(16, asset.imageCount));
+            if (coords == null || !ReferenceEquals(coordsAsset, asset) || coordsVersion != asset.m_Version)
+            {
+                coords ??= new Vector4[16];
+                Array.Clear(coords, 0, coords.Length);
+                Array.Copy(asset.ImageTexCoords, coords, Math.Min(16, asset.imageCount));
+                coordsAsset = asset;
+                coordsVersion = asset.m_Version;
+            }
+            var info = boxes.Box(0, new Vector4(asset.imageCount, asset.imageCount / (2f * Mathf.PI), 0f, 0f));
+            var size = boxes.Box(1, new Vector4(asset.width, asset.height, asset.bottom, 0f));
+            var nrm = boxes.Box(2, (Vector4)normal);
+            var tan = boxes.Box(3, (Vector4)tangent);
+            var cam = boxes.Box(4, new Vector4(camera.Position.x, camera.Position.y, camera.Position.z, angle));
+            int count = into.Count - from;
             for (int i = from; i < into.Count; i++)
             {
                 var item = into[i];
-                var properties = item.Properties != null ? new Dictionary<int, object>(item.Properties) : new Dictionary<int, object>();
-                properties[s_Info] = new Vector4(asset.imageCount, asset.imageCount / (2f * Mathf.PI), 0f, 0f);
-                properties[s_Size] = new Vector4(asset.width, asset.height, asset.bottom, 0f);
+                Dictionary<int, object> properties;
+                if (count == 1 && cachedProperties != null)
+                {
+                    cachedProperties.Clear();
+                    if (item.Properties != null)
+                        foreach (var pair in item.Properties) cachedProperties[pair.Key] = pair.Value;
+                    properties = cachedProperties;
+                }
+                else
+                {
+                    properties = item.Properties != null ? new Dictionary<int, object>(item.Properties) : new Dictionary<int, object>(6);
+                }
+                properties[s_Info] = info;
+                properties[s_Size] = size;
                 properties[s_ImageTexCoords] = coords;
-                properties[s_Normal] = (Vector4)normal;
-                properties[s_Tangent] = (Vector4)tangent;
-                properties[s_CameraParams] = new Vector4(camera.Position.x, camera.Position.y, camera.Position.z, angle);
+                properties[s_Normal] = nrm;
+                properties[s_Tangent] = tan;
+                properties[s_CameraParams] = cam;
                 item.Properties = properties;
                 into[i] = item;
             }
+        }
+
+        internal override void CollectDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        {
+            var asset = m_Billboard;
+            if (asset == null || asset.vertexCount == 0 || asset.indexCount == 0) return;
+            var scale = transform.lossyScale;
+            float rotationRad = Compat.RenderingMeasured ? WrappedYawRadians(transform.rotation) : 0f;
+            var key = (asset, asset.m_Version, scale, rotationRad);
+            if (m_Mesh == null || m_MeshKey != key)
+            {
+                if (m_Mesh == null)
+                    using (ObjectRegistry.AsAssets())
+                        m_Mesh = new Mesh { name = "Billboard", hideFlags = HideFlags.HideAndDontSave };
+                PopulateBillboardMesh(m_Mesh, asset, scale.x, scale.y, rotationRad, GetLocalBounds());
+                m_MeshKey = key;
+            }
+            int from = into.Count;
+            FrameBuilder.AddMeshDraws(this, m_Mesh, Matrix4x4.Translate(transform.position), Color.white, camera, into,
+                fallbackSingleMaterial: asset.material != null);
+            ApplyBillboardProperties(asset, camera, into, from, ref m_Coords, ref m_CoordsAsset, ref m_CoordsVersion,
+                m_BillboardProperties, m_BillboardBoxes);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
