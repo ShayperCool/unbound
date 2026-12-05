@@ -41,6 +41,11 @@ pub fn restart_in_debug() -> bool {
 /// reloads them whatever changed, as the Editor does (tests/projects/compileevents).
 static COMPILE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Set when scripts ask for a domain reload without recompilation (`EditorUtility.RequestScriptReload`,
+/// or when `EditorApplication.UnlockReloadAssemblies` releases the last lock with a pending script
+/// reload request; tests/projects/scriptreload).
+static SCRIPT_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 /// The scripting defines scripts set in this run (`PlayerSettings.SetScriptingDefineSymbols`), by the
 /// key ProjectSettings stores them under. They replace the project's for the run's compilations
 /// and are handed to a relaunched session ([`DEFINES_VARIABLE`]); the project's files are not
@@ -62,6 +67,10 @@ pub(crate) fn request_restart(optimized: bool) {
 
 pub(crate) fn request_compilation() {
     COMPILE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn request_script_reload() {
+    SCRIPT_RELOAD_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 pub(crate) fn set_scripting_defines(group: &str, defines: &str) {
@@ -340,18 +349,38 @@ impl Game {
 
     /// Applies the edits made since the last call: scripts are recompiled and patched in.
     /// Call between frames.
-    /// Also runs a compilation scripts asked for (without watching too).
+    /// Also runs a compilation or script reload scripts asked for (without watching too).
     pub fn apply_changes(&mut self) {
         let requested = COMPILE_REQUESTED.swap(false, Ordering::SeqCst);
+        let reload_requested = SCRIPT_RELOAD_REQUESTED.swap(false, Ordering::SeqCst);
         let changes = match self.watcher.as_mut() {
             Some(watcher) => watcher.poll(),
             None => Changes::default(),
         };
-        if changes.is_empty() && !requested {
-            return;
+        let ran_compile = !changes.scripts.is_empty() || changes.graph || requested;
+        if !changes.is_empty() || requested {
+            if let Err(error) = self.apply(&changes, requested) {
+                tracing::error!("applying changes: {error:#}");
+            }
         }
-        if let Err(error) = self.apply(&changes, requested) {
-            tracing::error!("applying changes: {error:#}");
+        if reload_requested && !ran_compile && !restart_requested() {
+            match self
+                .runtime
+                .call::<_, Json>("process-script-reload", &serde_json::json!({}))
+            {
+                Ok(response) => match response["status"].as_str().unwrap_or("") {
+                    "restart-required" => {
+                        tracing::info!(
+                            "reloading scripts due to EditorUtility.RequestScriptReload"
+                        );
+                        RESTART.store(true, Ordering::SeqCst);
+                    }
+                    "locked" | "blocked-by-editing" | "edit-mode-ignored" | "quitting" | "none" => {
+                    }
+                    other => tracing::warn!("script reload: {other}"),
+                },
+                Err(error) => tracing::error!("processing script reload: {error:#}"),
+            }
         }
     }
 

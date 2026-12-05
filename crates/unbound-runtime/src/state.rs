@@ -1864,6 +1864,11 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::game::request_compilation();
             Ok("{}".to_string())
         }
+        "request-script-reload" => {
+            // EditorUtility.RequestScriptReload: reloaded without recompilation between frames.
+            crate::game::request_script_reload();
+            Ok("{}".to_string())
+        }
         "import-settings" => {
             // An AssetPostprocessor's preprocessor changed an asset's import settings: the asset
             // imports with them for the rest of the session (the .meta is not written).

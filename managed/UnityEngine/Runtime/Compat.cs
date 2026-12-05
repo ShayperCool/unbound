@@ -1903,10 +1903,12 @@ namespace Unbound.Runtime
         /// <c>CompilationPipeline.GetSystemAssemblyDirectories</c>/<c>GetScriptAssemblies</c>/
         /// <c>ToAssemblies</c>, <c>CustomScriptAssembly</c>/<c>CustomScriptAssemblyData</c>/
         /// <c>DefineConstraintsHelper</c>/<c>UnityCodeGenHelpers</c>/<c>AssetPath</c>,
-        /// <c>EditorCompilation.FindCustomScriptAssemblyFromScriptPath</c>, and
-        /// <c>EditorCompilationInterface.Get/SetCompileScriptsOutputDirectory</c> measured on
-        /// Unity 6000.0.71f1 (<c>tests/projects/scriptcompilation</c>). Other release families
-        /// report <c>Stubs.NotImplemented</c> on the new members.</summary>
+        /// <c>EditorCompilation.FindCustomScriptAssemblyFromScriptPath</c>,
+        /// <c>EditorCompilationInterface.Get/SetCompileScriptsOutputDirectory</c>, and
+        /// <c>EditorUtility.RequestScriptReload</c>/<c>InternalEditorUtility.IsScriptReloadRequested</c>
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/scriptcompilation</c>,
+        /// <c>tests/projects/scriptreload</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> or <c>Stubs.Ignored</c> on the new members.</summary>
         internal const string ScriptCompilationFamily = "6000.0";
         internal static bool ScriptCompilationMeasured => Family == ReleaseFamily.Unity6000_0;
 
