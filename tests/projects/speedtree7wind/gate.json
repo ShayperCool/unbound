@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/speedtree7wind/run.py gate --if-staged"
+  ],
+  "summary": "speedtree7wind( \\w+)?: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Terrain/SpeedTreeWind.cs",
+    "managed/UnityEngine/Terrain/SpeedTreeWindSimulation.cs",
+    "managed/UnityEngine/Terrain/SpeedTree8WindState.cs",
+    "managed/UnityEngine/Terrain/TerrainRenderer.cs",
+    "managed/UnityEngine/Graphics/Billboards.cs",
+    "managed/UnityEngine/Wind/WindZone.cs",
+    "managed/UnityEngine/Editor/SpeedTree8/"
+  ]
+}
