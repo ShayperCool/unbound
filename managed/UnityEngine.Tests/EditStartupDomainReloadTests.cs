@@ -1893,12 +1893,14 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             const string shaderGuid = "f1a50000000000000000000000009921";
             const string matGuid = "f1a50000000000000000000000009922";
             const string prefabGuid = "f1a50000000000000000000000009923";
+            const string inlineMatPrefabGuid = "f1a50000000000000000000000009926";
             const string unrelatedShaderGuid = "f1a50000000000000000000000009924";
             const string unrelatedMatGuid = "f1a50000000000000000000000009925";
             const string shaderName = "Tests/ShaderGraphDependentEviction";
             const string unrelatedShaderName = "Tests/UnrelatedPureEngineShader";
 
             var shader = Shader.Create(shaderName, 2450);
+            shader.IsPersistentAsset = true;
             Shader.Register(shader);
             var mat = new Material(shader) { name = "DependentMat", IsPersistentAsset = true };
             var prefabGo = new GameObject("DependentPrefab") { IsPersistentAsset = true };
@@ -1906,7 +1908,16 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             mr.IsPersistentAsset = true;
             mr.sharedMaterials = new[] { mat };
 
+            // A loaded prefab holding an unpersisted (runtime-created) Material that references the
+            // evicted shader must also be evicted across domain reload.
+            var inlineMat = new Material(shader) { name = "UnpersistedInlineMat", IsPersistentAsset = false };
+            var inlinePrefabGo = new GameObject("InlineMatPrefab") { IsPersistentAsset = true };
+            var inlineMr = inlinePrefabGo.AddComponent<MeshRenderer>();
+            inlineMr.IsPersistentAsset = true;
+            inlineMr.sharedMaterials = new[] { inlineMat };
+
             var unrelatedShader = Shader.Create(unrelatedShaderName, 2000);
+            unrelatedShader.IsPersistentAsset = true;
             Shader.Register(unrelatedShader);
             var unrelatedMat = new Material(unrelatedShader) { name = "UnrelatedMat", IsPersistentAsset = true };
 
@@ -1921,6 +1932,12 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
                 prefabFile.Objects[400000] = prefabGo.transform;
                 prefabFile.Objects[2300000] = mr;
                 AssetDatabaseRuntime.AddLoaded(prefabFile);
+
+                var inlinePrefabFile = new LoadedFile { Guid = inlineMatPrefabGuid, Path = "Assets/InlineMatPrefab.prefab", MainObject = inlinePrefabGo };
+                inlinePrefabFile.Objects[100000] = inlinePrefabGo;
+                inlinePrefabFile.Objects[400000] = inlinePrefabGo.transform;
+                inlinePrefabFile.Objects[2300000] = inlineMr;
+                AssetDatabaseRuntime.AddLoaded(inlinePrefabFile);
 
                 var unrelatedShaderFile = new LoadedFile { Guid = unrelatedShaderGuid, Path = "Assets/Unrelated.shader", MainObject = unrelatedShader };
                 unrelatedShaderFile.Objects[4800000] = unrelatedShader;
@@ -1942,9 +1959,11 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
                 Assert.Null(AssetDatabaseRuntime.LoadedOrNull(shaderGuid));
                 Assert.Null(AssetDatabaseRuntime.LoadedOrNull(matGuid));
                 Assert.Null(AssetDatabaseRuntime.LoadedOrNull(prefabGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(inlineMatPrefabGuid));
                 Assert.False((bool)shader);
                 Assert.False((bool)mat);
                 Assert.False((bool)prefabGo);
+                Assert.False((bool)inlinePrefabGo);
                 Assert.Null(Shader.Find(shaderName));
 
                 // Pure-engine assets that do not depend on evicted objects remain cached and alive.
@@ -1958,11 +1977,14 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             {
                 Shader.Unregister(shader);
                 Shader.Unregister(unrelatedShader);
+                AssetDatabaseRuntime.EvictForDomainReload(inlineMatPrefabGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(prefabGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(matGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(shaderGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(unrelatedMatGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(unrelatedShaderGuid);
+                if (inlinePrefabGo) Object.DestroyImmediate(inlinePrefabGo);
+                if (inlineMat) Object.DestroyImmediate(inlineMat);
                 if (prefabGo) Object.DestroyImmediate(prefabGo);
                 if (mat) Object.DestroyImmediate(mat);
                 if (shader) Object.DestroyImmediate(shader);
