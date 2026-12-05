@@ -253,7 +253,6 @@ namespace Unbound.Runtime
         internal static bool HasAnimatorCurveOn(Animator animator, string name)
         {
             if (animator == null || string.IsNullOrEmpty(name)) return false;
-            if (Unbound.Runtime.Humanoid.HumanClipImport.CurveIndex(name) >= 0) return false;
             if (animator.m_Player is { } attached && ControllerHasAnimatorCurve(attached.Controller, attached.Graph, name))
                 return true;
             var outputs = Unbound.Runtime.Playables.AnimationOutputs.Of(animator);
@@ -358,12 +357,14 @@ namespace Unbound.Runtime
         /// evaluated) keeps its values.
         /// Documented (6000.0 Manual, "Animation curves on imported clips"): the parameter takes the
         /// curve's value; the clips of the same controller blend; a clip without the curve blends
-        /// with the parameter's default. Unbound's choices (unmeasured): the outer graph's weights
-        /// (outputs, mixers, layer mixers) do not scale a playable's own sample, so a playable at
-        /// weight 0 is driven too; "keep" (a state without write defaults) holds the parameter's
-        /// current value; the sample is taken at each evaluation of the playable (a playable reached
-        /// twice samples twice, with the same layers); a layer that animates nothing of the channel
-        /// leaves the parameter unchanged.
+        /// with the parameter's default. On Unity 6000.0.71f1 (tests/projects/animsynccurve), outer
+        /// graph weights do not scale a playable's own curve value while its effective weight is
+        /// nonzero, and a playable whose effective weight is 0 freezes its curve-driven parameter
+        /// value while remaining curve-controlled (other releases keep the unmeasured fallback that
+        /// samples at weight 0 too). Remaining unmeasured choices: "keep" (a state without write
+        /// defaults) holds the parameter's current value; the sample is taken at each evaluation of
+        /// the playable (a playable reached twice samples twice, with the same layers); a layer that
+        /// animates nothing of the channel leaves the parameter unchanged.
         /// </summary>
         internal static void Sample(AnimatorPlayer player, Animator animator)
         {

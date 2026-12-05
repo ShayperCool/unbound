@@ -14,8 +14,10 @@ namespace UnityEngine.Tests
     /// tests/projects/animrest (playablecurve.*, synclayer.*): IsParameterControlledByCurve returns
     /// false before the playable has been bound/evaluated, true while playing and after the Animator
     /// swaps its controller; SyncLayer synchronizes layer time and speed without an Unbound notice.
-    /// Outer graph mixing weights remain unmeasured and are marked so. Created objects and graphs
-    /// are destroyed in <see cref="Dispose"/>, which also fails on unexpected warnings.
+    /// Outer graph mixers, multi-Animator graphs, SyncLayer persistence/Once/negative speeds and
+    /// thread enforcement are measured in tests/projects/animsynccurve (6000.0.71f1). Created
+    /// objects and graphs are destroyed in <see cref="Dispose"/>, which also fails on unexpected
+    /// warnings.
     /// </summary>
     [Collection("Animation")]
     public class PlayableControllerParameterCurveTests : System.IDisposable
@@ -710,6 +712,76 @@ namespace UnityEngine.Tests
                 Assert.True(acpA.IsParameterControlledByCurve("Speed"));
                 Assert.True(acpA.IsParameterControlledByCurve("Run"));
             }
+        }
+
+        [Fact]
+        public void HasAnimatorParameterCurveMatchesHashedPlayerClipBindingsAndExcludesHumanoidCurves()
+        {
+            var clip = Keep(new AnimationClip { name = "HashedClip" });
+            clip.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding
+                {
+                    Hashed = true,
+                    PathHash = 0,
+                    Path = "",
+                    ClassId = 95,
+                    Attribute = "",
+                    AttributeHash = HashedBindings.Crc32("Speed"),
+                },
+                Curve = AnimationCurve.Constant(0f, 1f, 3f),
+            });
+            clip.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding
+                {
+                    Hashed = true,
+                    PathHash = 0,
+                    Path = "",
+                    ClassId = 95,
+                    Attribute = "",
+                    AttributeHash = HashedBindings.Crc32("RootT.x"),
+                },
+                Curve = AnimationCurve.Constant(0f, 1f, 1f),
+            });
+            clip.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding
+                {
+                    Hashed = true,
+                    PathHash = HashedBindings.Crc32("Child"),
+                    Path = "#child",
+                    ClassId = 95,
+                    Attribute = "",
+                    AttributeHash = HashedBindings.Crc32("ChildParam"),
+                },
+                Curve = AnimationCurve.Constant(0f, 1f, 2f),
+            });
+            clip.m_Version++;
+
+            Assert.True(clip.HasAnimatorParameterCurve("Speed"));
+            Assert.False(clip.HasAnimatorParameterCurve("RootT.x"));
+            Assert.False(clip.HasAnimatorParameterCurve("ChildParam"));
+            Assert.False(clip.HasAnimatorParameterCurve("Missing"));
+
+            // Also verify end-to-end via AnimatorControllerPlayable on a hashed sibling clip.
+            m_Expected.Add("that could not be identified; the curve is ignored");
+            var anim = Character(null);
+            var g = Graph("hashedSib");
+            var ctrl = Locomotion();
+            var acp = AnimatorControllerPlayable.Create(g, ctrl);
+            var cp = AnimationClipPlayable.Create(g, clip);
+            var mixer = AnimationMixerPlayable.Create(g, 2);
+            g.Connect(acp, 0, mixer, 0);
+            g.Connect(cp, 0, mixer, 1);
+            mixer.SetInputWeight(0, 0.5f);
+            mixer.SetInputWeight(1, 0.5f);
+            var output = AnimationPlayableOutput.Create(g, "Out", anim);
+            output.SetSourcePlayable(mixer);
+            g.Evaluate(0.1f);
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+                Assert.True(acp.IsParameterControlledByCurve("Speed"));
+            Assert.False(acp.IsParameterControlledByCurve("Run"));
         }
     }
 }

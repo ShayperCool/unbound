@@ -328,16 +328,18 @@ public static class AnimSyncCurveProbe
             Object.Destroy(go);
         }
 
-        // 2b. Sibling AnimationClipPlayable has curve matching acp's float & int parameters
+        // 2b. Sibling AnimationClipPlayable has curve matching acp's float, int, bool & trigger parameters
         {
             var go = MakeRig("MixerSibClipRig");
             var anim = go.AddComponent<Animator>();
             var clipNone = MakeParamClip("NoParamClip");
-            var clipSib = MakeParamClip("SibParamClip", ("SibP", 0f, 10f), ("SibInt", 0f, 10f));
+            var clipSib = MakeParamClip("SibParamClip", ("SibP", 0f, 10f), ("SibInt", 0f, 10f), ("SibBool", 0f, 1f), ("SibTrig", 0f, 1f));
             var ctrl = MakeController("SibCtrl", clipNone,
                 ("SibP", AnimatorControllerParameterType.Float, 1.5f, 0),
                 ("OnlyOwn", AnimatorControllerParameterType.Float, 2.0f, 0),
-                ("SibInt", AnimatorControllerParameterType.Int, 0f, 7));
+                ("SibInt", AnimatorControllerParameterType.Int, 0f, 7),
+                ("SibBool", AnimatorControllerParameterType.Bool, 0f, 0),
+                ("SibTrig", AnimatorControllerParameterType.Trigger, 0f, 0));
 
             var graph = PlayableGraph.Create("MixerSibClipGraph");
             graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
@@ -355,10 +357,50 @@ public static class AnimSyncCurveProbe
             graph.Evaluate(0.25f);
             yield return true;
             Put("playablecurve.mixer.sibClip.w05",
-                $"sib={acp.IsParameterControlledByCurve("SibP")} own={acp.IsParameterControlledByCurve("OnlyOwn")} int={acp.IsParameterControlledByCurve("SibInt")} val={F(acp.GetFloat("SibP"))} intVal={acp.GetInteger("SibInt")}");
+                $"sib={acp.IsParameterControlledByCurve("SibP")} own={acp.IsParameterControlledByCurve("OnlyOwn")} int={acp.IsParameterControlledByCurve("SibInt")} bool={acp.IsParameterControlledByCurve("SibBool")} trig={acp.IsParameterControlledByCurve("SibTrig")} val={F(acp.GetFloat("SibP"))} intVal={acp.GetInteger("SibInt")}");
 
+            s_Logs.Clear();
             acp.SetFloat("SibP", 99f);
             Put("playablecurve.mixer.sibClip.afterSet", F(acp.GetFloat("SibP")));
+            Logs("playablecurve.mixer.sibClip.setFloatName");
+
+            acp.SetFloat(Animator.StringToHash("SibP"), 88f);
+            Put("playablecurve.mixer.sibClip.afterSetHash", F(acp.GetFloat("SibP")));
+            Logs("playablecurve.mixer.sibClip.setFloatHash");
+
+            acp.SetInteger("SibInt", 99);
+            Put("playablecurve.mixer.sibClip.afterSetInt", acp.GetInteger("SibInt"));
+            Logs("playablecurve.mixer.sibClip.setIntName");
+
+            acp.SetInteger(Animator.StringToHash("SibInt"), 88);
+            Put("playablecurve.mixer.sibClip.afterSetIntHash", acp.GetInteger("SibInt"));
+            Logs("playablecurve.mixer.sibClip.setIntHash");
+
+            // Mismatched-type write on a curve-controlled parameter: tests curve warning vs type-mismatch order.
+            acp.SetFloat("SibInt", 77f);
+            Logs("playablecurve.mixer.sibClip.setFloatOnInt");
+
+            acp.SetBool("SibBool", true);
+            Put("playablecurve.mixer.sibClip.afterSetBool", acp.GetBool("SibBool"));
+            Logs("playablecurve.mixer.sibClip.setBoolName");
+
+            acp.SetBool(Animator.StringToHash("SibBool"), true);
+            Put("playablecurve.mixer.sibClip.afterSetBoolHash", acp.GetBool("SibBool"));
+            Logs("playablecurve.mixer.sibClip.setBoolHash");
+
+            acp.SetTrigger("SibTrig");
+            Put("playablecurve.mixer.sibClip.afterSetTrig", acp.GetBool("SibTrig"));
+            Logs("playablecurve.mixer.sibClip.setTrigName");
+
+            acp.SetTrigger(Animator.StringToHash("SibTrig"));
+            Put("playablecurve.mixer.sibClip.afterSetTrigHash", acp.GetBool("SibTrig"));
+            Logs("playablecurve.mixer.sibClip.setTrigHash");
+
+            acp.ResetTrigger("SibTrig");
+            Logs("playablecurve.mixer.sibClip.resetTrigName");
+
+            acp.ResetTrigger(Animator.StringToHash("SibTrig"));
+            Logs("playablecurve.mixer.sibClip.resetTrigHash");
 
             mixer.SetInputWeight(0, 1f);
             mixer.SetInputWeight(1, 0f);
@@ -662,6 +704,43 @@ public static class AnimSyncCurveProbe
             graph.Evaluate(0.25f);
             yield return true;
             Put("playablecurve.multi.shared",
+                $"a={acp.IsParameterControlledByCurve("ParamA")} b={acp.IsParameterControlledByCurve("ParamB")} vA={F(acp.GetFloat("ParamA"))} vB={F(acp.GetFloat("ParamB"))}");
+
+            graph.Destroy();
+            Object.Destroy(goA);
+            Object.Destroy(goB);
+        }
+
+        // 3g. Reverse output order for shared playable (OutB with ParamA+ParamB created before OutA with ParamA only)
+        {
+            var goA = MakeRig("SharedRevA");
+            var goB = MakeRig("SharedRevB");
+            var animA = goA.AddComponent<Animator>();
+            var animB = goB.AddComponent<Animator>();
+            var clipA = MakeParamClip("SharedRevOwn", ("ParamA", 0f, 4f));
+            var clipB = MakeParamClip("SharedRevSibB", ("ParamB", 0f, 8f));
+            var ctrl = MakeController("SharedRevCtrl", clipA,
+                ("ParamA", AnimatorControllerParameterType.Float, 1f, 0),
+                ("ParamB", AnimatorControllerParameterType.Float, 2f, 0));
+
+            var graph = PlayableGraph.Create("SharedRevGraph");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            var acp = AnimatorControllerPlayable.Create(graph, ctrl);
+            var cpB = AnimationClipPlayable.Create(graph, clipB);
+            var mixerB = AnimationMixerPlayable.Create(graph, 2);
+            graph.Connect(acp, 0, mixerB, 0);
+            graph.Connect(cpB, 0, mixerB, 1);
+            mixerB.SetInputWeight(0, 0.5f);
+            mixerB.SetInputWeight(1, 0.5f);
+            var outB = AnimationPlayableOutput.Create(graph, "OutB", animB);
+            var outA = AnimationPlayableOutput.Create(graph, "OutA", animA);
+            outB.SetSourcePlayable(mixerB);
+            outA.SetSourcePlayable(acp);
+
+            graph.Play();
+            graph.Evaluate(0.25f);
+            yield return true;
+            Put("playablecurve.multi.sharedRev",
                 $"a={acp.IsParameterControlledByCurve("ParamA")} b={acp.IsParameterControlledByCurve("ParamB")} vA={F(acp.GetFloat("ParamA"))} vB={F(acp.GetFloat("ParamB"))}");
 
             graph.Destroy();

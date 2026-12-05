@@ -395,14 +395,32 @@
 {"k":"playablecurve.mixer.own.w05","v":"own=True plain=False val=1"}
 {"k":"playablecurve.mixer.own.w0","v":"own=True plain=False val=1"}
 {"k":"playablecurve.mixer.own.w1","v":"own=True plain=False val=3"}
-{"k":"playablecurve.mixer.sibClip.w05","v":"sib=True own=False int=True val=1.5 intVal=7"}
+{"k":"playablecurve.mixer.sibClip.w05","v":"sib=True own=False int=True bool=True trig=True val=1.5 intVal=7"}
 {"k":"playablecurve.mixer.sibClip.afterSet","v":"1.5"}
+{"k":"playablecurve.mixer.sibClip.setFloatName.logs","v":"Warning: Parameter 'SibP' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetHash","v":"1.5"}
+{"k":"playablecurve.mixer.sibClip.setFloatHash.logs","v":"Warning: Parameter 'Hash -2091198674' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetInt","v":7}
+{"k":"playablecurve.mixer.sibClip.setIntName.logs","v":"Warning: Parameter 'SibInt' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetIntHash","v":7}
+{"k":"playablecurve.mixer.sibClip.setIntHash.logs","v":"Warning: Parameter 'Hash -309808115' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.setFloatOnInt.logs","v":"Warning: Parameter 'SibInt' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetBool","v":false}
+{"k":"playablecurve.mixer.sibClip.setBoolName.logs","v":"Warning: Parameter 'SibBool' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetBoolHash","v":false}
+{"k":"playablecurve.mixer.sibClip.setBoolHash.logs","v":"Warning: Parameter 'Hash -1750134693' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetTrig","v":false}
+{"k":"playablecurve.mixer.sibClip.setTrigName.logs","v":"Warning: Parameter 'SibTrig' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.afterSetTrigHash","v":false}
+{"k":"playablecurve.mixer.sibClip.setTrigHash.logs","v":"Warning: Parameter 'Hash 933975605' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.resetTrigName.logs","v":"Warning: Parameter 'SibTrig' is controlled by a curve."}
+{"k":"playablecurve.mixer.sibClip.resetTrigHash.logs","v":"Warning: Parameter 'Hash 933975605' is controlled by a curve."}
 {"k":"playablecurve.mixer.sibClip.w10","v":"sib=True val=1.5"}
 {"k":"playablecurve.mixer.sibCtrl.acp1","v":"p1=True p2=True v1=1 v2=2"}
 {"k":"playablecurve.mixer.sibCtrl.acp2","v":"p1=True p2=True v1=10 v2=2"}
 {"k":"playablecurve.layermixer.w105","v":"own=True layer=True vOwn=1 vLayer=3"}
 {"k":"playablecurve.layermixer.w01","v":"own=True layer=True vOwn=1 vLayer=3"}
-{"k":"playablecurve.mixer.logs","v":"Warning: Parameter 'SibP' is controlled by a curve."}
+{"k":"playablecurve.mixer.logs","v":""}
 {"k":"playablecurve.multi.sep.before","v":"a=False/False b=False/False free=False"}
 {"k":"playablecurve.multi.sep.f1","v":"a=True/False:1/2 b=False/True:3/2 free=False:1"}
 {"k":"playablecurve.multi.sep.f2","v":"a=2/0.5 b=4/0.5"}
@@ -413,5 +431,6 @@
 {"k":"playablecurve.multi.ownCtrl.before","v":"play=False"}
 {"k":"playablecurve.multi.ownCtrl.after","v":"anim=True:1.5 play=True:1.5"}
 {"k":"playablecurve.multi.shared","v":"a=True b=True vA=1 vB=2"}
+{"k":"playablecurve.multi.sharedRev","v":"a=True b=False vA=1 vB=2"}
 {"k":"playablecurve.multi.logs","v":""}
 {"k":"complete","v":true}
