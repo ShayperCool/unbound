@@ -357,13 +357,12 @@ impl Game {
             Some(watcher) => watcher.poll(),
             None => Changes::default(),
         };
-        let ran_compile = !changes.scripts.is_empty() || changes.graph || requested;
         if !changes.is_empty() || requested {
             if let Err(error) = self.apply(&changes, requested) {
                 tracing::error!("applying changes: {error:#}");
             }
         }
-        if reload_requested && !ran_compile && !restart_requested() {
+        if reload_requested && !restart_requested() {
             match self
                 .runtime
                 .call::<_, Json>("process-script-reload", &serde_json::json!({}))

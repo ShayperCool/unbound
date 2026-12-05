@@ -60,12 +60,11 @@ internal static class HotReload
         var response = new HotReloadResponse();
         var compiled = compiler.Compile(request.Compile);
         response.Compile = compiled;
-        // A compilation clears any pending standalone EditorUtility.RequestScriptReload
-        // (tests/projects/scriptreload round5): compilation handles or cancels the reload itself.
-        UnityEditor.EditorApplication.ClearScriptReloadRequest();
         RaiseCompilationEvents(compiled, request.Reload, request.Compile);
         if (compiled.Failed > 0)
         {
+            // A failed compilation cancels any pending standalone EditorUtility.RequestScriptReload.
+            UnityEditor.EditorApplication.ClearScriptReloadRequest();
             response.Status = "compile-errors";
             response.Milliseconds = watch.ElapsedMilliseconds;
             return response;
@@ -189,6 +188,9 @@ internal static class HotReload
     /// (EditorInitialization).</summary>
     static HotReloadResponse Restart(HotReloadResponse response, string reason, System.Diagnostics.Stopwatch watch, bool optimized = false)
     {
+        // This reload (immediate or deferred until UnlockReloadAssemblies) subsumes any pending
+        // standalone EditorUtility.RequestScriptReload (tests/projects/scriptreload round5).
+        UnityEditor.EditorApplication.ClearScriptReloadRequest();
         // Locked reloads (EditorApplication.LockReloadAssemblies) wait for the last unlock.
         if (UnityEditor.EditorApplication.TryDeferReload(optimized))
         {

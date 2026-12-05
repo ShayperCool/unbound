@@ -2,7 +2,9 @@
 
 Unity 6000.0.71f1, Play mode (`Assets/Editor/ScriptReloadProbe.cs`). The canonical
 `Reference/unity-6000.0.71f1/values.jsonl` was published from two byte-identical Unity 6000.0.71f1
-Editor captures (`sr-r1`, `sr-r2`).
+Editor captures (`sr-r1`, `sr-r2`). Documented contract:
+[EditorUtility.RequestScriptReload](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorUtility.RequestScriptReload.html)
+and [EditorApplication.LockReloadAssemblies](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorApplication.LockReloadAssemblies.html).
 
 ## Controls
 
