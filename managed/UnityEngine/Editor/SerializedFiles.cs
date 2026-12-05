@@ -938,6 +938,12 @@ namespace Unbound.Runtime
                             return Reference(target);
                         if (id != 0 && AssetDatabaseRuntime.TryGetPersistentLocation(id, out var guid, out var fileId))
                             return FormatGuidReference(guid, fileId);
+                        if (id != 0 && Compat.SceneFileInstanceIdsMeasured)
+                        {
+                            if (ObjectRegistry.TryGetMissingReference(id, out var missing) && !string.IsNullOrEmpty(missing.Guid))
+                                return $"{{fileID: {missing.FileId}, guid: {missing.Guid}, type: {missing.Type}}}";
+                            return "{fileID: 0}";
+                        }
                         if (id != 0)
                             throw new NotSupportedException("Unbound cannot write an unresolved LazyLoadReference without losing its target reference.");
                         return "{fileID: 0}";

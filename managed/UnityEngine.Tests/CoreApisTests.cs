@@ -97,9 +97,43 @@ MonoBehaviour:
             Assert.Null(sample.other.asset);
             Assert.Equal("{\"mat\":{\"instanceID\":" + material.GetInstanceID() + "},\"none\":{\"instanceID\":0},\"other\":{\"instanceID\":" + sample.other.instanceID + "}}",
                 JsonUtility.ToJson(sample));
-            // The broken reference is still set. Saving must not turn it into {fileID: 0}.
-            var saveError = Assert.Throws<NotSupportedException>(() => UnityYamlWriter.Write(new Object[] { sample }));
-            Assert.Contains("unresolved LazyLoadReference", saveError.Message);
+            // On 6000.0 (lazyinstance yamlSave.*), saving preserves loaded broken external
+            // references ({fileID, guid, type}) and writes {fileID: 0} for unmapped nonzero IDs.
+            // Unmeasured release families keep throwing NotSupportedException.
+            if (Compat.SceneFileInstanceIdsMeasured)
+            {
+                string yaml = UnityYamlWriter.Write(new Object[] { sample });
+                Assert.Contains("mat: {fileID: 0}", yaml);
+                Assert.Contains("none: {fileID: 0}", yaml);
+                Assert.Contains("other: {fileID: 2100000, guid: bb, type: 2}", yaml);
+
+                // Unmapped positive/negative arbitrary IDs and destroyed runtime IDs serialize as {fileID: 0}.
+                var destroyed = new Texture2D(1, 1);
+                int destroyedId = destroyed.GetInstanceID();
+                Object.DestroyImmediate(destroyed);
+                sample.mat = new LazyLoadReference<Texture2D>(123456);
+                sample.none = new LazyLoadReference<Texture2D>(destroyedId);
+                sample.other = new LazyLoadReference<Material>(-789012);
+                string unmappedYaml = UnityYamlWriter.Write(new Object[] { sample });
+                Assert.Contains("mat: {fileID: 0}", unmappedYaml);
+                Assert.Contains("none: {fileID: 0}", unmappedYaml);
+                Assert.Contains("other: {fileID: 0}", unmappedYaml);
+
+                // Same missing target reuses the same positive instance ID; distinct types stay distinct.
+                int idA1 = ObjectRegistry.MissingId(new ObjectRef(2100000, "cc", 2));
+                int idA2 = ObjectRegistry.MissingId(new ObjectRef(2100000, "cc", 2));
+                int idB = ObjectRegistry.MissingId(new ObjectRef(2100000, "cc", 3));
+                Assert.True(idA1 > 0);
+                Assert.Equal(idA1, idA2);
+                Assert.NotEqual(idA1, idB);
+                Assert.True(ObjectRegistry.TryGetMissingReference(idB, out var missingB));
+                Assert.Equal(3, missingB.Type);
+            }
+            else
+            {
+                var saveError = Assert.Throws<NotSupportedException>(() => UnityYamlWriter.Write(new Object[] { sample }));
+                Assert.Contains("unresolved LazyLoadReference", saveError.Message);
+            }
             Object.DestroyImmediate(sample);
             Object.DestroyImmediate(material);
         }

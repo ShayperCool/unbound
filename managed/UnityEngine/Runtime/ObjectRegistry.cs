@@ -66,20 +66,30 @@ namespace Unbound.Runtime
             public void Dispose() => t_RegisterAsAsset = previous;
         }
 
-        static readonly Dictionary<string, int> s_Missing = new Dictionary<string, int>();
+        static readonly Dictionary<(string Guid, long FileId, int Type), int> s_MissingByRef = new Dictionary<(string, long, int), int>();
+        static readonly Dictionary<int, ObjectRef> s_MissingRefs = new Dictionary<int, ObjectRef>();
 
         /// <summary>An asset id no object will ever have, the same for every reference to one
-        /// missing target (a LazyLoadReference to a deleted asset is set but broken).</summary>
-        internal static int MissingId(string target)
+        /// missing target (a LazyLoadReference to a deleted asset is set but broken), retaining
+        /// the serialized <see cref="ObjectRef"/> so saving preserves external broken references
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/lazyinstance yamlSave.*).</summary>
+        internal static int MissingId(ObjectRef reference)
         {
+            var key = (reference.Guid ?? "", reference.FileId, reference.Type);
             lock (s_Objects)
             {
-                if (s_Missing.TryGetValue(target, out var id)) return id;
+                if (s_MissingByRef.TryGetValue(key, out var id)) return id;
                 id = s_NextAssetId;
                 s_NextAssetId += 2;
-                s_Missing[target] = id;
+                s_MissingByRef[key] = id;
+                s_MissingRefs[id] = reference;
                 return id;
             }
+        }
+
+        internal static bool TryGetMissingReference(int id, out ObjectRef reference)
+        {
+            lock (s_Objects) return s_MissingRefs.TryGetValue(id, out reference);
         }
 
         internal static void ReplaceWrapper(Object obj)
