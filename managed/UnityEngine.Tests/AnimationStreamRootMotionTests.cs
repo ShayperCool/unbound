@@ -2,6 +2,7 @@ using System.Linq;
 using Unbound.Runtime;
 using Unbound.Tests;
 using UnityEngine.Animations;
+using UnityEngine.Experimental.Animations;
 using UnityEngine.Playables;
 using Xunit;
 
@@ -452,6 +453,67 @@ namespace UnityEngine.Tests
                 g.Evaluate(0.25f);
                 if (Compat.AnimationStreamVelocityWrites)
                     Near.Equal(new Vector3(0.5f, -0.25f, 0.75f), animator.deltaPosition, 1e-4f);
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
+        // Regression guard for Animation Rigging: a second output using
+        // AnimationStreamSource.PreviousInputs with a 0-input job must preserve Output 0's root motion.
+        [Fact]
+        public void PreviousInputsRiggingJobPreservesFirstOutputsRootMotion()
+        {
+            var clip = EulerRootClip("Walk", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
+            var root = Rig("Rigged", out var animator);
+            var g = PlayableGraph.Create("previous-inputs-rigging");
+            try
+            {
+                var out0 = AnimationPlayableOutput.Create(g, "base", animator);
+                out0.SetSourcePlayable(AnimationClipPlayable.Create(g, clip));
+                var out1 = AnimationPlayableOutput.Create(g, "rig", animator);
+                out1.SetAnimationStreamSource(AnimationStreamSource.PreviousInputs);
+                out1.SetSourcePlayable(AnimationScriptPlayable.Create(g, new MotionJob(), 0));
+                out1.SetWeight(1f);
+                g.Play();
+                g.Evaluate(0f);
+                g.Evaluate(0.25f);
+                Near.Equal(new Vector3(1f, 0f, 0f), animator.deltaPosition, 1e-4f);
+                if (Compat.AnimationStreamVelocityWrites)
+                    Near.Equal(Quaternion.Euler(0f, 22.5f, 0f), animator.deltaRotation, 1e-4f);
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
+        // Regression guard: an unsupported motion playable (e.g. AnimationOffsetPlayable) feeding a
+        // job must keep RootMotionStep.Unknown so ApplyRootMotion warns instead of silently zeroing.
+        [Fact]
+        public void UnsupportedMotionPlayableIntoJobStaysLoudAndKeepsRootCurves()
+        {
+            var clip = EulerRootClip("OffsetWalk", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
+            var root = Rig("OffsetRig", out var animator);
+            var g = PlayableGraph.Create("unsupported-node-job");
+            try
+            {
+                var offset = AnimationOffsetPlayable.Create(g, new Vector3(1f, 0f, 0f), Quaternion.identity, 1);
+                offset.ConnectInput(0, AnimationClipPlayable.Create(g, clip), 0, 1f);
+                var job = AnimationScriptPlayable.Create(g, new MotionJob(), 1);
+                job.ConnectInput(0, offset, 0, 1f);
+                AnimationPlayableOutput.Create(g, "Out", animator).SetSourcePlayable(job);
+                g.Play();
+                g.Evaluate(0f);
+                int before = Hits("Animator root motion of this playable graph output");
+                g.Evaluate(0.25f);
+                Assert.True(Hits("Animator root motion of this playable graph output") > before);
+                Near.Equal(Vector3.zero, animator.deltaPosition, 1e-4f);
             }
             finally
             {

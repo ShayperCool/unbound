@@ -392,13 +392,12 @@ namespace UnityEngine
             return false;
         }
 
-        /// <summary>Whether at least one transform entry in the mask is active (or no transform
-        /// filter is configured).</summary>
+        /// <summary>Whether this mask defines transform entries and at least one of them is active.</summary>
         internal bool HasAnyActiveTransform
         {
             get
             {
-                if (m_Elements.Count == 0) return true;
+                if (m_Elements.Count == 0) return false;
                 foreach (var e in m_Elements)
                     if (e.Active) return true;
                 return false;

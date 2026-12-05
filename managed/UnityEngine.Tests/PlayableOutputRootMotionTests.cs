@@ -203,7 +203,7 @@ namespace UnityEngine.Tests
 
         // Red at da57c463: the first evaluation put the root at the clip's x = 0 and the seek at x = 1.5.
         [Fact]
-        public void ZeroTimeAndSeeksMoveTheRootByNothing()
+        public void ZeroTimeMovesNothingAndSeeksFollowMeasuredRelease()
         {
             var root = Rig(out var animator);
             var g = ClipGraph(animator, RootClip(new Vector3(2f, 0f, 0f)), out var playable);

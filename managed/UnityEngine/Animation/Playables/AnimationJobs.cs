@@ -1029,19 +1029,14 @@ namespace Unbound.Runtime.Playables
                 && AnimationEvaluation.HumanMotionClip(first.Node) && AnimationEvaluation.HumanMotionClip(second.Node);
         }
 
-        // The measured topology is a chain of full-weight jobs above an empty mixer.
-        internal static bool HasEmptyMotionSource(PlayableNode node)
+        // An empty mixer or layer mixer has no connected inputs (zero motion, rather than an
+        // unsupported motion playable whose RootMotionStep.Unknown must stay loud).
+        static bool IsEmptyMotionContainer(PlayableNode node)
         {
-            if (node?.Kind is not JobKind) return false;
-            for (int depth = 0; depth < 64 && node != null && !node.Destroyed; depth++)
-            {
-                if (node.Kind is MixerKind) return node.Inputs.Count == 0;
-                if (node.Kind is not JobKind { ProcessInputs: true } || node.Inputs.Count != 1) return false;
-                var input = node.Inputs[0];
-                if (input.Weight != 1f || input.SourcePort != 0) return false;
-                node = input.Node;
-            }
-            return false;
+            if (node == null || node.Destroyed || node.Kind is not (MixerKind or LayerMixerKind)) return false;
+            for (int i = 0; i < node.Inputs.Count; i++)
+                if (node.Inputs[i].Node != null) return false;
+            return true;
         }
 
         void InvokeJob(IntPtr stream, UnityEngine.Animations.JobMethodIndex method)
@@ -1065,6 +1060,7 @@ namespace Unbound.Runtime.Playables
             }
             JobKind inputJob = null;
             bool ran = false;
+            bool defaultZeroMotion = false;
             try
             {
                 int connectedCount = 0;
@@ -1073,7 +1069,8 @@ namespace Unbound.Runtime.Playables
                     for (int i = 0; i < node.Inputs.Count; i++)
                         if (node.Inputs[i].Node != null) connectedCount++;
                 }
-                if (measuredVelocities && (!ProcessInputs || connectedCount == 0))
+                defaultZeroMotion = !ProcessInputs || connectedCount == 0;
+                if (measuredVelocities && defaultZeroMotion)
                 {
                     context.Motion = new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
                 }
@@ -1088,6 +1085,7 @@ namespace Unbound.Runtime.Playables
                         if (measuredVelocities)
                         {
                             inputJob = input.Node.Kind as JobKind;
+                            defaultZeroMotion = IsEmptyMotionContainer(input.Node);
                             context.Motion = inputJob != null
                                 ? inputJob.m_RootPhaseMotion
                                 : StreamMotion.FromRootMotionStep(into.Motion, into.DeltaTime);
@@ -1104,9 +1102,11 @@ namespace Unbound.Runtime.Playables
                         inputContext.Motion = jobIn != null
                             ? jobIn.m_RootPhaseMotion
                             : StreamMotion.FromRootMotionStep(s.Motion, s.DeltaTime);
-                        // Unity evaluates inputs 0..N-1 into the job's output stream in order,
-                        // leaving the last connected input's pose and motion in the job stream.
+                        // Inputs 0..N-1 evaluate into the job's output stream in order, leaving the
+                        // last connected input's pose and motion in the job stream (6000.0.71f1,
+                        // tests/projects/playablerootmotion copyMotion.*).
                         inputJob = jobIn;
+                        defaultZeroMotion = IsEmptyMotionContainer(input.Node);
                         into.CopyFrom(s);
                         into.Motion = s.Motion;
                         context.Motion = inputContext.Motion;
@@ -1120,7 +1120,7 @@ namespace Unbound.Runtime.Playables
                 }
                 entry = context.Motion;
                 ran = true;
-                if (Job == null && measuredVelocities) BeginAnimationPhase(context, into, inputJob);
+                if (Job == null && measuredVelocities) BeginAnimationPhase(context, into, inputJob, defaultZeroMotion);
                 if (Job != null)
                 {
                     var stream = context.ToStream();
@@ -1133,7 +1133,7 @@ namespace Unbound.Runtime.Playables
                         }
                         finally
                         {
-                            if (measuredVelocities) BeginAnimationPhase(context, into, inputJob);
+                            if (measuredVelocities) BeginAnimationPhase(context, into, inputJob, defaultZeroMotion);
                         }
                         context.UseKinematicAnimationRoot = e.UsesMeasuredKinematicJobRoot;
                         context.UseLayerAnimationRoot = e.UsesMeasuredLayerJobRoot;
@@ -1175,7 +1175,7 @@ namespace Unbound.Runtime.Playables
             }
         }
 
-        void BeginAnimationPhase(StreamContext context, AnimStream into, JobKind input)
+        void BeginAnimationPhase(StreamContext context, AnimStream into, JobKind input, bool defaultZeroMotion)
         {
             m_RootPhaseMotion = context.Motion;
             if (context.VelocityEdits != StreamVelocityEdits.None)
@@ -1185,7 +1185,7 @@ namespace Unbound.Runtime.Playables
                     Delta = m_RootPhaseMotion.Velocity * into.DeltaTime,
                     Turn = m_RootPhaseMotion.JobTurn(into.DeltaTime),
                 };
-            else if (!into.Motion.Known && context.Evaluation.MotionMode == RootMotionMode.Compute)
+            else if (!into.Motion.Known && defaultZeroMotion && context.Evaluation.MotionMode == RootMotionMode.Compute)
                 into.Motion = RootMotionStep.Zero;
 
             // The input's animation callback ran when it was evaluated. Apply its field
@@ -1395,24 +1395,9 @@ namespace UnityEngine.Animations
             }
             else position = root.localPosition;
             if (s.HasRootPoseRotation)
-            {
                 rotation = s.RootPoseRotation;
-            }
-            else if (rot >= 0 && rot + 3 < s.FloatCount && s.Animated[rot])
-            {
-                var q = new Quaternion(s.Values[rot], s.Values[rot + 1], s.Values[rot + 2], s.Values[rot + 3]);
-                float n = MathF.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-                rotation = n > 1e-6f ? new Quaternion(q.x / n, q.y / n, q.z / n, q.w / n) : Quaternion.identity;
-            }
-            else if (euler >= 0 && euler + 2 < s.FloatCount && (s.Animated[euler] || s.Animated[euler + 1] || s.Animated[euler + 2]))
-            {
-                var defEuler = root.localEulerAngles;
-                float ex = s.Animated[euler] ? s.Values[euler] : defEuler.x;
-                float ey = s.Animated[euler + 1] ? s.Values[euler + 1] : defEuler.y;
-                float ez = s.Animated[euler + 2] ? s.Values[euler + 2] : defEuler.z;
-                rotation = Quaternion.Euler(ex, ey, ez);
-            }
-            else rotation = root.localRotation;
+            else if (!AnimationEvaluation.TryReadRootRotation(b, s, root, useBindDefaults: false, out rotation))
+                rotation = root.localRotation;
             return true;
         }
 
