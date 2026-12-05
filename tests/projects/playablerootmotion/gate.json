@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/playablerootmotion/run.py gate"
+  ],
+  "summary": "playablerootmotion: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Animation/Playables/AnimationJobs.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationOutputs.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationPlayables.cs",
+    "managed/UnityEngine/Animation/AnimatorPlayer.RootMotion.cs",
+    "managed/UnityEngine/Animation/AnimatorController.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/animatorapi/Assets/Scenes/",
+    "tests/projects/animatorapi/Packages/",
+    "tests/projects/animatorapi/ProjectSettings/"
+  ]
+}
