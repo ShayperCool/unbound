@@ -1,0 +1,8 @@
+#pragma kernel CSMain
+#include "NonExistentProbeComputeInclude.hlsl"
+RWStructuredBuffer<float> Result;
+[numthreads(1,1,1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    Result[id.x] = 1.0;
+}
