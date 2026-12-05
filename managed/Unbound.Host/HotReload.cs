@@ -60,6 +60,9 @@ internal static class HotReload
         var response = new HotReloadResponse();
         var compiled = compiler.Compile(request.Compile);
         response.Compile = compiled;
+        // A compilation clears any pending standalone EditorUtility.RequestScriptReload
+        // (tests/projects/scriptreload round5): compilation handles or cancels the reload itself.
+        UnityEditor.EditorApplication.ClearScriptReloadRequest();
         RaiseCompilationEvents(compiled, request.Reload, request.Compile);
         if (compiled.Failed > 0)
         {

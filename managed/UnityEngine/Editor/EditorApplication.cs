@@ -893,6 +893,12 @@ namespace UnityEditor
 
         static int s_ReloadLocks;
         static bool s_ReloadPending, s_ReloadPendingOptimized;
+        static bool s_ScriptReloadRequested;
+
+        const string k_AssetEditingReloadError =
+            "Reloading assemblies requested but can't be done because asset database editing is started. " +
+            "StartAssetEditing/StopAssetEditing is recommended to only be used inside method scope. " +
+            "AssetDatabase.StopAssetEditing() call(s) is missing.";
 
         /// <summary>The session is an Edit-mode one (<c>unbound test</c>): the Test Framework holds the
         /// reload lock for its whole run and expects a reload to resume it, which a restarted session
@@ -917,6 +923,54 @@ namespace UnityEditor
             Native.Call("script-reload", optimized ? "{\"optimized\":true}" : "{}");
         };
 
+        /// <summary>Queues a domain reload without script recompilation, processed between frames
+        /// once <see cref="CanReloadAssemblies"/> is true (Unity 6000.0.71f1,
+        /// tests/projects/scriptreload).</summary>
+        internal static void RequestScriptReload()
+        {
+            MainThreadCheck.Check("RequestScriptReload");
+            if (!Compat.ScriptCompilationMeasured)
+            {
+                Stubs.Ignored("EditorUtility.RequestScriptReload", "does not reload the scripts (they reload when their sources change)");
+                return;
+            }
+            s_ScriptReloadRequested = true;
+            if (Native.IsReady) Native.Call("request-script-reload", "{}");
+        }
+
+        internal static bool IsScriptReloadRequested()
+        {
+            MainThreadCheck.Check("IsScriptReloadRequested");
+            if (!Compat.ScriptCompilationMeasured) return false;
+            return s_ScriptReloadRequested;
+        }
+
+        internal static void ClearScriptReloadRequest() => s_ScriptReloadRequested = false;
+
+        /// <summary>Consumes a pending <see cref="RequestScriptReload"/> between frames: waits
+        /// while reload locks are held, cancels with Unity's error if AssetDatabase editing is
+        /// active, otherwise raises <see cref="AssemblyReloadEvents.beforeAssemblyReload"/> and
+        /// asks the host to restart the session (tests/projects/scriptreload).</summary>
+        internal static string ProcessScriptReload()
+        {
+            if (!s_ScriptReloadRequested) return "none";
+            if (s_ReloadLocks > 0) return "locked";
+            s_ScriptReloadRequested = false;
+            if (AssetDatabase.Editing)
+            {
+                Debug.LogError(k_AssetEditingReloadError);
+                return "blocked-by-editing";
+            }
+            if (s_EditModeSession)
+            {
+                Debug.LogWarning("Unbound: the scripts asked for a reload during an Edit-mode session (unbound test), which does not reload them; the run goes on with the loaded scripts");
+                return "edit-mode-ignored";
+            }
+            if (PlayerLoopDriver.QuitRequested) return "quitting";
+            AssemblyReloadEvents.RaiseBefore();
+            return "restart-required";
+        }
+
         /// <summary>No assembly reloads until as many unlocks: a compilation still compiles and
         /// raises its events, its reload waits for the last unlock (the Test Framework holds the lock
         /// during an Edit-mode run).</summary>
@@ -925,10 +979,20 @@ namespace UnityEditor
         public static void UnlockReloadAssemblies()
         {
             if (s_ReloadLocks > 0) s_ReloadLocks--;
-            if (s_ReloadLocks != 0 || !s_ReloadPending) return;
-            bool optimized = s_ReloadPendingOptimized;
-            s_ReloadPending = s_ReloadPendingOptimized = false;
-            s_DeferredReload(optimized);
+            if (s_ReloadLocks != 0) return;
+            if (s_ReloadPending)
+            {
+                bool optimized = s_ReloadPendingOptimized;
+                s_ReloadPending = s_ReloadPendingOptimized = false;
+                s_ScriptReloadRequested = false;
+                s_DeferredReload(optimized);
+                return;
+            }
+            // A standalone RequestScriptReload deferred by LockReloadAssemblies does not fire
+            // beforeAssemblyReload synchronously inside UnlockReloadAssemblies; it runs on the
+            // next tick between frames (tests/projects/scriptreload round3).
+            if (s_ScriptReloadRequested && Native.IsReady)
+                Native.Call("request-script-reload", "{}");
         }
 
         internal static bool CanReloadAssemblies()

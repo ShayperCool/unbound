@@ -1141,8 +1141,8 @@ namespace UnityEditor
             JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(source), dest);
         }
 
-        public static void RequestScriptReload() =>
-            Unbound.Runtime.Stubs.Ignored("EditorUtility.RequestScriptReload", "does not reload the scripts (they reload when their sources change)");
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        public static void RequestScriptReload() => EditorApplication.RequestScriptReload();
 
         [Unbound.EditorFaithful("Unbound's Editor runs natively, not under Rosetta")]
         public static bool IsRunningUnderCPUEmulation() => false;

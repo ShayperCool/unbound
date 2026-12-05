@@ -13,10 +13,11 @@ namespace UnityEditorInternal
     /// </summary>
     public partial class InternalEditorUtility
     {
-        /// <summary>Whether the scripts are waiting to be reloaded on request: Unbound reloads them
-        /// when their sources change and takes no such request (EditorUtility.RequestScriptReload).</summary>
-        [Unbound.EditorFaithful("no script reload is ever pending on request: RequestScriptReload reloads nothing")]
-        internal static bool IsScriptReloadRequested() => false;
+        /// <summary>Whether a standalone script reload requested through
+        /// <see cref="EditorUtility.RequestScriptReload"/> is pending (Unity 6000.0.71f1,
+        /// tests/projects/scriptreload).</summary>
+        [Unbound.ImplementedIn(Compat.ScriptCompilationFamily)]
+        internal static bool IsScriptReloadRequested() => EditorApplication.IsScriptReloadRequested();
 
         [Unbound.EditorFaithful("Unbound has no editor views to repaint (as the batch-mode Editor)")]
         public static void RepaintAllViews() { }

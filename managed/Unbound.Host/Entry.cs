@@ -69,6 +69,8 @@ public static unsafe class Entry
                 var reload = JsonSerializer.Deserialize<HotReloadRequest>(body, Json)
                     ?? throw new ArgumentException("empty hot-reload request");
                 return JsonSerializer.Serialize(HotReload.Run(Compiler, reload), Json);
+            case "process-script-reload":
+                return JsonSerializer.Serialize(new { status = UnityEditor.EditorApplication.ProcessScriptReload() }, Json);
             case "facades":
                 var facades = JsonSerializer.Deserialize<FacadesRequest>(body, Json)
                     ?? throw new ArgumentException("empty facades request");
