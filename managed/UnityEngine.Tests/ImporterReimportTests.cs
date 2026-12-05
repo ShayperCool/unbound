@@ -186,5 +186,86 @@ namespace UnityEngine.Tests
                 UnityEngine.Object.DestroyImmediate(rt, true);
             }
         }
+
+        [Fact]
+        public void ShaderTakeImportUpdatesRegistryClearsPassInfoAndPreservesProfilerLayout()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            const string oldName = "Tests/ImporterReimportOldName";
+            const string newName = "Tests/ImporterReimportNewName";
+            var shader = MakeTestShader(oldName, "Assets/RenameTest.shader");
+            shader.PropertiesChanged(layoutKnown: true);
+            Shader.Register(shader);
+            var fresh = MakeTestShader(newName, "Assets/RenameTest.shader");
+            fresh.PropertiesChanged(layoutKnown: true);
+            Shader.Register(fresh);
+            try
+            {
+                // Populate m_PassInfo before reimport.
+                var _info = shader.PassInfo;
+                var expectedLayout = fresh.ProfilerPropertyLayout;
+                Assert.NotNull(expectedLayout);
+
+                shader.TakeImport(fresh);
+                UnityEngine.Object.DestroyImmediate(fresh);
+
+                Assert.Equal(newName, shader.name);
+                Assert.Same(shader, Shader.Find(newName));
+                Assert.Null(Shader.Find(oldName));
+                Assert.Equal(expectedLayout, shader.ProfilerPropertyLayout);
+            }
+            finally
+            {
+                Shader.Unregister(shader);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
+        }
+
+        [Fact]
+        public void MaterialRevertWithoutDestroyKeepsFreshAliveForPrefabSyncRemapping()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            var shader = MakeTestShader("Tests/ModelMatSync", "Assets/ModelMatSync.shader");
+            var oldRoot = new GameObject("Model");
+            var oldRenderer = oldRoot.AddComponent<MeshRenderer>();
+            var oldMat = new Material(shader) { name = "EmbeddedMat", color = Color.red };
+            oldRenderer.sharedMaterial = oldMat;
+
+            var freshRoot = new GameObject("Model");
+            var freshRenderer = freshRoot.AddComponent<MeshRenderer>();
+            var freshMat = new Material(shader) { name = "EmbeddedMat", color = Color.green };
+            freshRenderer.sharedMaterial = freshMat;
+
+            try
+            {
+                int oldMatId = oldMat.GetInstanceID();
+                oldMat.RevertTo(freshMat, destroySaved: false);
+                Assert.False(freshMat.m_Destroyed);
+                Assert.True(freshMat != null);
+
+                var map = new System.Collections.Generic.Dictionary<UnityEngine.Object, UnityEngine.Object>(System.Collections.Generic.ReferenceEqualityComparer.Instance)
+                {
+                    [freshRoot] = oldRoot,
+                    [freshRoot.transform] = oldRoot.transform,
+                    [freshRenderer] = oldRenderer,
+                    [freshMat] = oldMat,
+                };
+                var refs = new ValueReferences();
+                PrefabContents.Sync(freshRoot, oldRoot, map, refs);
+
+                Assert.False(oldMat.m_Destroyed);
+                Assert.Equal(oldMatId, oldMat.GetInstanceID());
+                Assert.Same(oldMat, oldRenderer.sharedMaterial);
+                Assert.Equal(Color.green, oldMat.color);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(freshRoot);
+                UnityEngine.Object.DestroyImmediate(freshMat);
+                UnityEngine.Object.DestroyImmediate(oldRoot);
+                UnityEngine.Object.DestroyImmediate(oldMat);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
+        }
     }
 }

@@ -2302,7 +2302,7 @@ namespace Unbound.Runtime
                         }
                         else if (oldObj is Material oldMat && freshObj is Material freshMat)
                         {
-                            oldMat.RevertTo(freshMat);
+                            oldMat.RevertTo(freshMat, destroySaved: false);
                         }
                         else
                         {
@@ -2340,8 +2340,8 @@ namespace Unbound.Runtime
                 loaded.Objects.Clear();
                 foreach (var pair in fresh.Objects)
                 {
-                    if (pair.Value != null && map.TryGetValue(pair.Value, out var target)
-                        && target != null && !target.m_Destroyed)
+                    if (pair.Value is not null && map.TryGetValue(pair.Value, out var target)
+                        && target is not null && !target.m_Destroyed)
                     {
                         loaded.Objects[pair.Key] = target;
                     }
