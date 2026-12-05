@@ -143,12 +143,12 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         doc.panelSettings = settings;
         var root = doc.rootVisualElement;
         root.style.width = 400;
-        root.style.height = 300;
+        root.style.height = 400;
 
-        // Add laid-out controls first, then wait a few frames so panel layout settles.
+        // Add laid-out controls first in non-overlapping regions, then wait a few frames so panel layout settles.
         var menuContainer = new TemplateContainer { name = "menu-root" };
         menuContainer.style.width = 400;
-        menuContainer.style.height = 300;
+        menuContainer.style.height = 120;
         root.Add(menuContainer);
         var efInteractive = new EnumField("Pick", UitkControlsProbeEnum.Beta);
         efInteractive.style.width = 200;
@@ -156,6 +156,9 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         menuContainer.Add(efInteractive);
 
         var mmLayout = new MinMaxSlider("Range", 20f, 60f, 0f, 100f);
+        mmLayout.style.position = Position.Absolute;
+        mmLayout.style.left = 0;
+        mmLayout.style.top = 200;
         mmLayout.style.width = 200;
         mmLayout.style.height = 24;
         mmLayout.labelElement.style.display = DisplayStyle.None;
@@ -315,7 +318,7 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
             dropdown.RemoveFromHierarchy();
         }
 
-        // Mixed-value EnumField opens menu with no item checked.
+        // Mixed-value EnumField opens menu with IndexOf(rawValue) still checked on Unity 6000.0.
         interactive.showMixedValue = true;
         Send(interactive, NavigationSubmitEvent.GetPooled());
         var mixedDropdown = visualTree.Q(null, GenericDropdownMenu.ussClassName);
@@ -333,6 +336,8 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         interactive.parent.Add(untypedInPanel);
         Send(untypedInPanel, NavigationSubmitEvent.GetPooled());
         Put("ef.untypedNav.menuOpened", visualTree.Q(null, GenericDropdownMenu.ussClassName) != null);
+        untypedInPanel.RemoveFromHierarchy();
+        f.RemoveFromHierarchy();
 
         // PointerDownEvent button 0 on visualInput schedules ShowMenu (verified after yield return null).
         var interInput = interactive.Q(null, EnumField.inputUssClassName);
@@ -342,6 +347,7 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         Put("ef.rightDown.menuOpenedNow", visualTree.Q(null, GenericDropdownMenu.ussClassName) != null);
         Send(interInput, PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, center, 0)));
         Put("ef.leftDown.menuOpenedSync", visualTree.Q(null, GenericDropdownMenu.ussClassName) != null);
+        Send(interInput, PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, center, 0)));
     }
 
     void RecordEnumFieldMenuAfterTick(VisualElement root, EnumField interactive)
@@ -414,6 +420,7 @@ public sealed class UitkRuntimeControlsProbe : MonoBehaviour
         lim.showMixedValue = true;
         Put("mm.mixed.draggerHasParent", lim.Q(null, MinMaxSlider.draggerUssClassName) != null);
         lim.showMixedValue = false;
+        lim.RemoveFromHierarchy();
 
         // Laid-out geometry & pointer interactions on mmLayout (width 200, thumbs 10, limits 0..100, value 20..60).
         Put("mm.layout.inputW", input.layout.width);
