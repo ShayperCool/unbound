@@ -809,16 +809,21 @@ namespace UnityEngine
         /// </summary>
         public void SyncLayer(int layer)
         {
+            if (Compat.AnimSyncAndPlayableCurveMeasured) MainThreadCheck.Check("SyncLayer");
             (m_SyncedLayers ??= new HashSet<int>()).Add(layer);
         }
 
         HashSet<int> m_SyncedLayers;
 
         /// <summary>Applies layer time and speed synchronization before states advance in an
-        /// update (zero-allocation hot path; see <see cref="SyncLayer"/>).</summary>
+        /// update (zero-allocation hot path; see <see cref="SyncLayer"/>). On Unity 6000.0.71f1
+        /// (tests/projects/animsynccurve <c>synclayer.drop.*</c>), synced speed persists across
+        /// updates whose weight sum is at or below <see cref="AnimationState.WeightEpsilon"/> until
+        /// the state's speed is reassigned or synced again.</summary>
         void SyncLayerTimes(List<AnimationState> states)
         {
-            for (int i = 0; i < states.Count; i++) states[i].m_HasSyncedSpeed = false;
+            if (!Compat.AnimSyncAndPlayableCurveMeasured)
+                for (int i = 0; i < states.Count; i++) states[i].m_HasSyncedSpeed = false;
             if (m_SyncedLayers == null) return;
             foreach (int layer in m_SyncedLayers)
             {
@@ -1325,7 +1330,7 @@ namespace UnityEngine
         public float speed
         {
             get { RequireState(); return m_Speed; }
-            set { RequireState(); m_Speed = value; }
+            set { RequireState(); m_Speed = value; m_SyncedSpeed = value; m_HasSyncedSpeed = false; }
         }
 
         public float normalizedSpeed
@@ -1336,7 +1341,7 @@ namespace UnityEngine
                 float l = length;
                 return m_Speed / l;
             }
-            set { RequireState(); m_Speed = value * length; }
+            set { RequireState(); m_Speed = value * length; m_SyncedSpeed = m_Speed; m_HasSyncedSpeed = false; }
         }
 
         public float length { get { RequireState(); return m_Clip.length; } }

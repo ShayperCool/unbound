@@ -53,9 +53,10 @@ namespace UnityEngine.Animations
 
         // ------------------------------------------------------------------ parameters
 
-        int Parameter(string name, AnimatorControllerParameterType expected, out AnimatorPlayer player)
+        int Parameter(string name, AnimatorControllerParameterType expected, out AnimatorPlayer player, bool write = false)
         {
-            player = Player;
+            var kind = PlayableGraphData.Get(m_Handle)?.Kind as ControllerKind;
+            player = kind?.State;
             if (player == null) return -1;
             int i = player.ParameterIndex(name);
             if (i < 0)
@@ -63,17 +64,28 @@ namespace UnityEngine.Animations
                 Debug.LogWarning(AnimatorErrors.MissingParameter(name));
                 return -1;
             }
+            if (write && Compat.AnimSyncAndPlayableCurveMeasured && ControlledByCurve(kind, player, i))
+            {
+                Debug.LogWarning(AnimatorErrors.ControlledByCurve(name));
+                return -1;
+            }
             return Matches(player, i, expected, name, 0) ? i : -1;
         }
 
-        int Parameter(int id, AnimatorControllerParameterType expected, out AnimatorPlayer player)
+        int Parameter(int id, AnimatorControllerParameterType expected, out AnimatorPlayer player, bool write = false)
         {
-            player = Player;
+            var kind = PlayableGraphData.Get(m_Handle)?.Kind as ControllerKind;
+            player = kind?.State;
             if (player == null) return -1;
             int i = player.ParameterIndex(id);
             if (i < 0)
             {
                 Debug.LogWarning(AnimatorErrors.MissingParameter(AnimatorErrors.HashLabel(id)));
+                return -1;
+            }
+            if (write && Compat.AnimSyncAndPlayableCurveMeasured && ControlledByCurve(kind, player, i))
+            {
+                Debug.LogWarning(AnimatorErrors.ControlledByCurve(AnimatorErrors.HashLabel(id)));
                 return -1;
             }
             return Matches(player, i, expected, null, id) ? i : -1;
@@ -92,13 +104,13 @@ namespace UnityEngine.Animations
 
         public void SetFloat(string name, float value)
         {
-            int i = Parameter(name, AnimatorControllerParameterType.Float, out var p);
+            int i = Parameter(name, AnimatorControllerParameterType.Float, out var p, write: true);
             if (i >= 0) p.Floats[i] = value;
         }
 
         public void SetFloat(int id, float value)
         {
-            int i = Parameter(id, AnimatorControllerParameterType.Float, out var p);
+            int i = Parameter(id, AnimatorControllerParameterType.Float, out var p, write: true);
             if (i >= 0) p.Floats[i] = value;
         }
 
@@ -108,13 +120,13 @@ namespace UnityEngine.Animations
 
         public void SetBool(string name, bool value)
         {
-            int i = Parameter(name, AnimatorControllerParameterType.Bool, out var p);
+            int i = Parameter(name, AnimatorControllerParameterType.Bool, out var p, write: true);
             if (i >= 0) p.Bools[i] = value;
         }
 
         public void SetBool(int id, bool value)
         {
-            int i = Parameter(id, AnimatorControllerParameterType.Bool, out var p);
+            int i = Parameter(id, AnimatorControllerParameterType.Bool, out var p, write: true);
             if (i >= 0) p.Bools[i] = value;
         }
 
@@ -124,37 +136,37 @@ namespace UnityEngine.Animations
 
         public void SetInteger(string name, int value)
         {
-            int i = Parameter(name, AnimatorControllerParameterType.Int, out var p);
+            int i = Parameter(name, AnimatorControllerParameterType.Int, out var p, write: true);
             if (i >= 0) p.Ints[i] = value;
         }
 
         public void SetInteger(int id, int value)
         {
-            int i = Parameter(id, AnimatorControllerParameterType.Int, out var p);
+            int i = Parameter(id, AnimatorControllerParameterType.Int, out var p, write: true);
             if (i >= 0) p.Ints[i] = value;
         }
 
         public void SetTrigger(string name)
         {
-            int i = Parameter(name, AnimatorControllerParameterType.Trigger, out var p);
+            int i = Parameter(name, AnimatorControllerParameterType.Trigger, out var p, write: true);
             if (i >= 0) p.Bools[i] = true;
         }
 
         public void SetTrigger(int id)
         {
-            int i = Parameter(id, AnimatorControllerParameterType.Trigger, out var p);
+            int i = Parameter(id, AnimatorControllerParameterType.Trigger, out var p, write: true);
             if (i >= 0) p.Bools[i] = true;
         }
 
         public void ResetTrigger(string name)
         {
-            int i = Parameter(name, AnimatorControllerParameterType.Trigger, out var p);
+            int i = Parameter(name, AnimatorControllerParameterType.Trigger, out var p, write: true);
             if (i >= 0) p.Bools[i] = false;
         }
 
         public void ResetTrigger(int id)
         {
-            int i = Parameter(id, AnimatorControllerParameterType.Trigger, out var p);
+            int i = Parameter(id, AnimatorControllerParameterType.Trigger, out var p, write: true);
             if (i >= 0) p.Bools[i] = false;
         }
 
@@ -195,11 +207,13 @@ namespace UnityEngine.Animations
         static bool ControlledByCurve(ControllerKind kind, AnimatorPlayer player, int index)
         {
             var p = player.Graph.Parameters[index];
-            if (p.Type != AnimatorControllerParameterType.Float) return false;
             var animator = player.Bindings.Root != null ? player.Bindings.Root.GetComponent<Animator>() : null;
             if (animator == null) return false;
-            if (player.Attached) return player.Bindings.AnimatesParameter(animator, p.Name);
+            if (player.Attached) return p.Type == AnimatorControllerParameterType.Float && player.Bindings.AnimatesParameter(animator, p.Name);
             if (!kind.Bound) return false;
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+                return PlayableParameters.HasAnimatorCurveOn(animator, p.Name);
+            if (p.Type != AnimatorControllerParameterType.Float) return false;
             return player.Bindings.FeedsParameter(player, animator, p.Name);
         }
 

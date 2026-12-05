@@ -751,14 +751,50 @@ namespace Unbound.Runtime.Playables
         internal override bool CanSetWeights => false;
         internal override bool FinishesAtDuration => false;
 
-        /// <summary>The player, made for the Animator an animation output of the graph targets.</summary>
+        /// <summary>Whether <paramref name="target"/> is reachable from <paramref name="root"/>
+        /// through connected inputs (zero-allocation, depth-capped).</summary>
+        internal static bool Reaches(PlayableNode root, PlayableNode target, int depth = 0)
+        {
+            if (root == null || root.Destroyed || depth > 64) return false;
+            if (ReferenceEquals(root, target)) return true;
+            for (int i = 0; i < root.Inputs.Count; i++)
+            {
+                var inp = root.Inputs[i].Node;
+                if (inp != null && Reaches(inp, target, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Whether any live animation output in <paramref name="node"/>'s graph targeting
+        /// <paramref name="animator"/> currently reaches <paramref name="node"/>.</summary>
+        internal static bool ReachesAnimator(PlayableNode node, Animator animator)
+        {
+            if (node == null || node.Destroyed || node.Graph == null || animator == null) return false;
+            var outputs = node.Graph.Outputs;
+            for (int i = 0; i < outputs.Count; i++)
+            {
+                var o = outputs[i];
+                if (o.Destroyed || o.Source == null) continue;
+                if (!ReferenceEquals((o.Engine as AnimationOutputState)?.Target, animator)) continue;
+                if (Reaches(o.Source, node)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>The player, made for the Animator an animation output of the graph targets.
+        /// On Unity 6000.0.71f1 (tests/projects/animsynccurve), only outputs that actually reach
+        /// this playable bind it.</summary>
         internal AnimatorPlayer EnsurePlayer()
         {
             if (Player != null || Controller == null || Node == null) return Player;
+            bool measured = Compat.AnimSyncAndPlayableCurveMeasured;
             foreach (var o in Node.Graph.Outputs)
             {
+                if (o.Destroyed) continue;
                 var target = (o.Engine as AnimationOutputState)?.Target;
-                if (target != null) return EnsurePlayer(target);
+                if (target == null) continue;
+                if (measured && !Reaches(o.Source, Node)) continue;
+                return EnsurePlayer(target);
             }
             return null;
         }
@@ -778,6 +814,20 @@ namespace Unbound.Runtime.Playables
             return Player;
         }
 
+        AnimatorPlayer BindPlayer(AnimationEvaluation e)
+        {
+            var player = EnsurePlayer(e.Animator);
+            if (player == null) return null;
+            if (!ReferenceEquals(player.Bindings, e.Bindings))
+            {
+                if (!ReferenceEquals(player.Bindings.Root, e.Bindings.Root) && !Compat.AnimSyncAndPlayableCurveMeasured)
+                    return null;
+                player.Rebind(e.Bindings, e.Animator);
+            }
+            Bound = true;
+            return player;
+        }
+
         internal override void Prepare(PlayableNode node, in FrameData info)
         {
             EnsurePlayer()?.StepLayers(info.deltaTime * info.effectiveSpeed);
@@ -785,26 +835,13 @@ namespace Unbound.Runtime.Playables
 
         internal override void Bind(AnimationEvaluation e, PlayableNode node)
         {
-            var player = EnsurePlayer(e.Animator);
-            if (player == null) return;
-            if (!ReferenceEquals(player.Bindings, e.Bindings))
-            {
-                if (!ReferenceEquals(player.Bindings.Root, e.Bindings.Root)) return;
-                player.Rebind(e.Bindings);
-            }
-            Bound = true;
+            BindPlayer(e);
         }
 
         internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
         {
-            var player = EnsurePlayer(e.Animator);
+            var player = BindPlayer(e);
             if (player == null) return;
-            if (!ReferenceEquals(player.Bindings, e.Bindings))
-            {
-                if (!ReferenceEquals(player.Bindings.Root, e.Bindings.Root)) return;
-                player.Rebind(e.Bindings);
-            }
-            Bound = true;
             if (e.ReferencePose) return;
             player.EvaluateInto(into.Values, into.Animated, into.Objects, into.ObjectAnimated);
             if (player.FootIK()) into.FootIK = true;
@@ -815,8 +852,11 @@ namespace Unbound.Runtime.Playables
                 Humanoid(e, player, human, weight, into);
             }
             // Its parameter curves drive its own float parameters from its own layers, before the
-            // graph mixes this pose with anything (see PlayableParameters.Sample).
-            PlayableParameters.Sample(player, e.Animator);
+            // graph mixes this pose with anything (see PlayableParameters.Sample). Under an outer
+            // mixer or layer mixer, a weight-0 branch is skipped and leaves parameters unchanged
+            // (matches the Unity 6000.0.71f1 Editor, tests/projects/animsynccurve).
+            if (!Compat.AnimSyncAndPlayableCurveMeasured || weight > 0f)
+                PlayableParameters.Sample(player, e.Animator);
             e.Note(this, node);
         }
 

@@ -240,9 +240,62 @@ namespace Unbound.Runtime
                 for (int e = 0; e < o && !seen; e++) seen = ReferenceEquals(outputs[e].Graph, graph) && !outputs[e].Destroyed;
                 if (seen) continue;
                 foreach (var node in graph.Nodes)
-                    if (!node.Destroyed && node.Kind is Unbound.Runtime.Playables.ControllerKind kind && kind.Controller != null)
+                    if (!node.Destroyed && node.Kind is Unbound.Runtime.Playables.ControllerKind kind && kind.Controller != null
+                        && (!Compat.AnimSyncAndPlayableCurveMeasured || Unbound.Runtime.Playables.ControllerKind.ReachesAnimator(node, animator)))
                         yield return kind;
             }
+        }
+
+        /// <summary>Whether any non-legacy clip currently reachable from <paramref name="animator"/>'s
+        /// own controller or live animation outputs carries a non-humanoid root Animator curve named
+        /// <paramref name="name"/> (matches the Unity 6000.0.71f1 Editor, tests/projects/animsynccurve
+        /// <c>playablecurve.*</c>; zero-allocation).</summary>
+        internal static bool HasAnimatorCurveOn(Animator animator, string name)
+        {
+            if (animator == null || string.IsNullOrEmpty(name)) return false;
+            if (Unbound.Runtime.Humanoid.HumanClipImport.CurveIndex(name) >= 0) return false;
+            if (animator.m_Player is { } attached && ControllerHasAnimatorCurve(attached.Controller, attached.Graph, name))
+                return true;
+            var outputs = Unbound.Runtime.Playables.AnimationOutputs.Of(animator);
+            if (outputs == null) return false;
+            for (int i = 0; i < outputs.Count; i++)
+            {
+                var o = outputs[i];
+                if (o.Destroyed || o.Source == null || o.Graph == null || o.Graph.Destroyed) continue;
+                if (!ReferenceEquals((o.Engine as Unbound.Runtime.Playables.AnimationOutputState)?.Target, animator)) continue;
+                if (TreeHasAnimatorCurve(o.Source, name, 0)) return true;
+            }
+            return false;
+        }
+
+        static bool ControllerHasAnimatorCurve(RuntimeAnimatorController controller, ControllerGraph graph, string name)
+        {
+            if (controller == null || graph == null) return false;
+            foreach (var original in graph.Clips)
+            {
+                var clip = controller.MapClip(original);
+                if (clip != null && !clip.m_Legacy && clip.HasAnimatorParameterCurve(name)) return true;
+            }
+            return false;
+        }
+
+        static bool TreeHasAnimatorCurve(Unbound.Runtime.Playables.PlayableNode node, string name, int depth)
+        {
+            if (node == null || node.Destroyed || depth > 64) return false;
+            if (node.Kind is Unbound.Runtime.Playables.ClipKind ck)
+            {
+                if (ck.Clip != null && !ck.Clip.m_Legacy && ck.Clip.HasAnimatorParameterCurve(name)) return true;
+            }
+            else if (node.Kind is Unbound.Runtime.Playables.ControllerKind ctrl)
+            {
+                if (ctrl.Controller != null && ControllerHasAnimatorCurve(ctrl.Controller, ctrl.Controller.Graph, name)) return true;
+            }
+            for (int i = 0; i < node.Inputs.Count; i++)
+            {
+                var inp = node.Inputs[i].Node;
+                if (inp != null && TreeHasAnimatorCurve(inp, name, depth + 1)) return true;
+            }
+            return false;
         }
 
         internal static int FloatIndex(ControllerGraph graph, string name)

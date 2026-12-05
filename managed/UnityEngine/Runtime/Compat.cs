@@ -818,6 +818,12 @@ namespace Unbound.Runtime
         /// 6000.0.71f1. Other families are unmeasured.</summary>
         internal static bool AnimatableBindingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Animation.SyncLayer main-thread enforcement and synced-speed persistence across
+        /// zero-weight frames, plus AnimatorControllerPlayable parameter curve binding across outer
+        /// mixers, multi-Animator graphs, and parameter write guards, measured on Unity 6000.0.71f1
+        /// by tests/projects/animsynccurve. Other families retain their earlier behavior.</summary>
+        internal static bool AnimSyncAndPlayableCurveMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>EditorGUI's inspector titlebar, the enabled state of objects, presets, help and
         /// mini thumbnails, measured by tests/projects/editortitlebar and
         /// tests/projects/editorhelpunsupported on Unity 6000.0.71f1. Other families keep their

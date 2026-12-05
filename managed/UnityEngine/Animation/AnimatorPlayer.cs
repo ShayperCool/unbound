@@ -113,7 +113,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal sealed partial class AnimatorPlayer
     {
-        readonly Animator m_Animator;
+        Animator m_Animator;
         internal readonly RuntimeAnimatorController Controller;
         internal readonly ControllerGraph Graph;
         internal AnimationBindings Bindings;
@@ -250,9 +250,11 @@ namespace Unbound.Runtime
         /// <summary>Rebinds this player to <paramref name="bindings"/> when the target Animator's
         /// bindings were replaced (e.g. a runtimeAnimatorController swap while a PlayableGraph
         /// remains attached; tests/projects/animrest <c>playablecurve.afterSwap</c>).</summary>
-        internal void Rebind(AnimationBindings bindings)
+        internal void Rebind(AnimationBindings bindings, Animator animator = null)
         {
-            if (bindings == null || ReferenceEquals(Bindings, bindings)) return;
+            if (bindings == null) return;
+            if (ReferenceEquals(Bindings, bindings) && (animator == null || ReferenceEquals(m_Animator, animator))) return;
+            if (animator != null) m_Animator = animator;
             Bindings = bindings;
             Bindings.Owner ??= m_Animator;
             m_PosedFloats = -1;
