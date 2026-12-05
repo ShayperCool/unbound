@@ -23,6 +23,8 @@ namespace UnityEngine
 
         internal static string TypeMismatch(string label) => $"Parameter type '{label}' does not match.";
 
+        internal static string ControlledByCurve(string label) => $"Parameter '{label}' is controlled by a curve.";
+
         /// <summary>Whether a parameter of one type is used as another: bools and triggers are
         /// both boolean values.</summary>
         internal static bool Mismatched(AnimatorControllerParameterType type, AnimatorControllerParameterType expected) =>

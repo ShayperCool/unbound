@@ -240,11 +240,11 @@ namespace UnityEngine.Tests
         }
 
         /// <summary>The Animator's own controller's clip has the curve Speed; the playable's
-        /// controller has the float Speed but none of its clips has the curve. Documented: false
-        /// when no curve controls the playable's parameter; the Animator's own curve does not claim
-        /// it. The Animator's own query and parameter are unchanged (true, 0.8 after its update);
-        /// the playable's Speed keeps its default 0.5 through both updates (Unbound's choice,
-        /// unmeasured). RED at 0f003eed: the playable answers true (shared bindings, ledger L-4).</summary>
+        /// controller has the float Speed but none of its clips has the curve. On Unity 6000.0.71f1
+        /// (tests/projects/animsynccurve <c>playablecurve.multi.ownCtrl.*</c>), the curve bound on
+        /// the Animator marks the playable's parameter as curve-controlled after evaluation while
+        /// leaving the playable's parameter value at its own default 0.5; unmeasured release
+        /// families retain false.</summary>
         [Fact]
         public void TheAnimatorsOwnCurveDoesNotClaimThePlayablesParameter()
         {
@@ -257,14 +257,14 @@ namespace UnityEngine.Tests
             g.Evaluate(0f);
             Near.Equal(0.8f, animator.GetFloat("Speed"));
             Near.Equal(0.5f, playable.GetFloat("Speed"));
-            Assert.False(playable.IsParameterControlledByCurve("Speed"));
+            Assert.Equal(Compat.AnimSyncAndPlayableCurveMeasured, playable.IsParameterControlledByCurve("Speed"));
         }
 
         /// <summary>Two controller playables mixed on one output of an Animator without a
-        /// controller: only the one whose own clip has the curve answers true. The other has the
-        /// float Speed too, answers false and keeps its default 0.5 (documented contract for the
-        /// answers; the value is Unbound's choice, unmeasured). RED at 0f003eed: the curve's own
-        /// playable answers false (the other playable's parts are guards, the same at 0f003eed).</summary>
+        /// controller: on Unity 6000.0.71f1 (tests/projects/animsynccurve
+        /// <c>playablecurve.mixer.sibCtrl.*</c>), both playables report Speed as curve-controlled
+        /// because Speed is bound on the target Animator, while the plain playable keeps its own
+        /// default 0.5; unmeasured release families retain false for the plain playable.</summary>
         [Fact]
         public void AnotherPlayablesCurveDoesNotClaimItsParameter()
         {
@@ -281,7 +281,7 @@ namespace UnityEngine.Tests
             output.SetSourcePlayable(mixer);
             g.Evaluate(0f);
             Assert.True(curved.IsParameterControlledByCurve("Speed"));
-            Assert.False(plain.IsParameterControlledByCurve("Speed"));
+            Assert.Equal(Compat.AnimSyncAndPlayableCurveMeasured, plain.IsParameterControlledByCurve("Speed"));
             Near.Equal(0.5f, plain.GetFloat("Speed"));
         }
 
@@ -471,6 +471,245 @@ namespace UnityEngine.Tests
             animation.SyncLayer(2);
             Assert.Equal(before, Hits("Animation.SyncLayer"));
             Assert.DoesNotContain(m_Logs, l => l.Contains("Animation.SyncLayer"));
+        }
+
+        // ------------------------------------------------------------------ SyncLayer Once / negative / drop / thread
+
+        [Fact]
+        public void SyncLayerOnceMixedSignsStopEachStateByItsOwnSpeedDirection()
+        {
+            var shortClip = Keep(new AnimationClip { legacy = true, wrapMode = WrapMode.Once, name = "Short" });
+            shortClip.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var longClip = Keep(new AnimationClip { legacy = true, wrapMode = WrapMode.Once, name = "Long" });
+            longClip.SetCurve("", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Linear(0f, 0f, 2f, 2f));
+            var zeroClip = Keep(new AnimationClip { legacy = true, wrapMode = WrapMode.Once, name = "Zero" });
+            zeroClip.SetCurve("", typeof(Transform), "m_LocalPosition.z", new AnimationCurve(new Keyframe(0f, 0f)));
+            Assert.Equal(0f, zeroClip.length);
+
+            var go = Keep(new GameObject("OnceMixed"));
+            var anim = go.AddComponent<Animation>();
+            anim.AddClip(shortClip, "Short");
+            anim.AddClip(longClip, "Long");
+            anim.AddClip(zeroClip, "Zero");
+            var s = anim["Short"]; s.layer = 0; s.weight = 0.75f; s.speed = 3f; s.time = 0.6f; s.enabled = true;
+            var l = anim["Long"]; l.layer = 0; l.weight = 0.25f; l.speed = -1f; l.time = 1.2f; l.enabled = true;
+            var z = anim["Zero"]; z.layer = 0; z.weight = 1f; z.speed = 1f; z.enabled = true; // degenerate zero-length clip
+            anim.SyncLayer(0);
+
+            anim.Step(0f);
+            anim.Step(0.125f);
+            Assert.True(s.enabled);
+            Assert.True(l.enabled);
+            Assert.False(float.IsNaN(s.time));
+            Assert.False(float.IsNaN(l.time));
+
+            // Next step pushes both past normalizedTime 1.0: Short (speed > 0) stops, Long (speed < 0) stays alive.
+            anim.Step(0.125f);
+            Assert.False(s.enabled);
+            Assert.True(l.enabled);
+            Assert.True(l.time > 2f);
+
+            // Once Short has stopped, Long owns 100% of layer weight and reverses using its own negative speed.
+            float beforeReverse = l.time;
+            anim.Step(0.125f);
+            Assert.True(l.enabled);
+            Assert.True(l.time < beforeReverse);
+        }
+
+        [Fact]
+        public void SyncLayerPersistsSyncedSpeedAcrossZeroWeightsAndResetsOnSpeedWrite()
+        {
+            var shortClip = Keep(new AnimationClip { legacy = true, wrapMode = WrapMode.Loop, name = "DropS" });
+            shortClip.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var longClip = Keep(new AnimationClip { legacy = true, wrapMode = WrapMode.Loop, name = "DropL" });
+            longClip.SetCurve("", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Linear(0f, 0f, 2f, 2f));
+
+            var go = Keep(new GameObject("DropZero"));
+            var anim = go.AddComponent<Animation>();
+            anim.AddClip(shortClip, "Short");
+            anim.AddClip(longClip, "Long");
+            var s = anim["Short"]; s.layer = 0; s.weight = 0.25f; s.speed = 1f; s.time = 0.1f; s.enabled = true;
+            var l = anim["Long"]; l.layer = 0; l.weight = 0.75f; l.speed = 3f; l.time = 1.0f; l.enabled = true;
+            anim.SyncLayer(0);
+
+            anim.Step(0f);
+            anim.Step(0.125f); // avgNormTime = 0.4, avgNormSpeed = 1.375 -> Short=0.571875, Long=1.14375
+            Near.Equal(0.571875f, s.time, 1e-4f);
+            Near.Equal(1.14375f, l.time, 1e-4f);
+
+            s.weight = 0f;
+            l.weight = 0f;
+            anim.Step(0.125f);
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+            {
+                Near.Equal(0.571875f + 0.125f * 1.375f, s.time, 1e-4f);
+                Near.Equal(1.14375f + 0.125f * 2.75f, l.time, 1e-4f);
+            }
+            else
+            {
+                Near.Equal(0.571875f + 0.125f * 1f, s.time, 1e-4f);
+                Near.Equal(1.14375f + 0.125f * 3f, l.time, 1e-4f);
+            }
+
+            // Reassigning speed resets synced speed for Short only.
+            float sBefore = s.time;
+            float lBefore = l.time;
+            s.speed = 1f;
+            anim.Step(0.125f);
+            Near.Equal(sBefore + 0.125f * 1f, s.time, 1e-4f);
+            Near.Equal(lBefore + 0.125f * (Compat.AnimSyncAndPlayableCurveMeasured ? 2.75f : 3f), l.time, 1e-4f);
+        }
+
+        [Fact]
+        public void SyncLayerEnforcesMainThreadOnMeasuredRelease()
+        {
+            var go = Keep(new GameObject("SyncThread"));
+            var anim = go.AddComponent<Animation>();
+            var mainThreadField = typeof(PlayerLoopDriver).GetField("s_MainThreadId",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            int prevMainThreadId = (int)mainThreadField.GetValue(null);
+            mainThreadField.SetValue(null, System.Environment.CurrentManagedThreadId);
+            System.Exception caught = null;
+            try
+            {
+                var thread = new System.Threading.Thread(() =>
+                {
+                    try { anim.SyncLayer(0); }
+                    catch (System.Exception ex) { caught = ex; }
+                });
+                thread.Start();
+                thread.Join();
+            }
+            finally
+            {
+                mainThreadField.SetValue(null, prevMainThreadId);
+            }
+
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+            {
+                Assert.IsType<UnityException>(caught);
+                Assert.Contains("SyncLayer can only be called from the main thread.", caught.Message);
+            }
+            else
+            {
+                Assert.Null(caught);
+            }
+        }
+
+        // ------------------------------------------------------------------ outer mixers & multi-Animator graphs
+
+        [Fact]
+        public void OuterMixerWeightZeroFreezesPlayableCurveValueAndSiblingClipMarksCurveControlAndGuardsWrites()
+        {
+            var animator = Character(null);
+            var g = Graph("outerMixer");
+            var output = AnimationPlayableOutput.Create(g, "anim", animator);
+            var mixer = AnimationMixerPlayable.Create(g, 2);
+
+            var ctrl = SpeedCurveController(out var ownClip, 0.8f);
+            // Add a sibling clip with curves for a bool/int-like parameter ("Run") and a float parameter ("Speed")
+            var sibClip = Keep(new AnimationClip { name = "Sib" });
+            sibClip.SetCurve("", typeof(Animator), "Run", AnimationCurve.Constant(0f, 1f, 1f));
+            sibClip.SetCurve("", typeof(Animator), "RootT.x", AnimationCurve.Constant(0f, 1f, 5f)); // humanoid name must not match
+
+            var acp = AnimatorControllerPlayable.Create(g, ctrl);
+            var cp = AnimationClipPlayable.Create(g, sibClip);
+            g.Connect(acp, 0, mixer, 0);
+            g.Connect(cp, 0, mixer, 1);
+            mixer.SetInputWeight(0, 0.5f);
+            mixer.SetInputWeight(1, 0.5f);
+            output.SetSourcePlayable(mixer);
+
+            m_Expected.Add("Parameter 'Speed' is controlled by a curve.");
+            m_Expected.Add("Parameter 'Run' is controlled by a curve.");
+            m_Expected.Add("Parameter type 'Run' does not match.");
+            m_Expected.Add("animating Animator.Run is not supported yet");
+
+            g.Evaluate(0f);
+            Assert.True(acp.IsParameterControlledByCurve("Speed"));
+            Near.Equal(0.8f, acp.GetFloat("Speed"));
+            Assert.Equal(Compat.AnimSyncAndPlayableCurveMeasured, acp.IsParameterControlledByCurve("Run"));
+
+            // Writing a curve-controlled parameter is refused with warning before type-mismatch check on 6000.0.
+            acp.SetFloat("Speed", 99f);
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+            {
+                Near.Equal(0.8f, acp.GetFloat("Speed"));
+                Assert.Contains(m_Logs, l => l.Contains("Parameter 'Speed' is controlled by a curve."));
+            }
+            else
+            {
+                Near.Equal(99f, acp.GetFloat("Speed"));
+            }
+
+            // Calling SetFloat on curve-controlled bool parameter "Run" logs curve warning before type mismatch on 6000.0.
+            int logsBefore = m_Logs.Count;
+            acp.SetFloat("Run", 1f);
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+                Assert.Contains(m_Logs.Skip(logsBefore), l => l.Contains("Parameter 'Run' is controlled by a curve."));
+            else
+                Assert.Contains(m_Logs.Skip(logsBefore), l => l.Contains("Parameter type 'Run' does not match."));
+
+            // Drop mixer weight of acp to 0 and change curve to verify parameter value freezes on 6000.0.
+            ownClip.m_Curves[ownClip.m_Curves.Count - 1].Curve = AnimationCurve.Constant(0f, 1f, 2.5f);
+            ownClip.m_Version++;
+            mixer.SetInputWeight(0, 0f);
+            mixer.SetInputWeight(1, 1f);
+            g.Evaluate(0.1f);
+            Assert.True(acp.IsParameterControlledByCurve("Speed"));
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+                Near.Equal(0.8f, acp.GetFloat("Speed"));
+            else
+                Near.Equal(2.5f, acp.GetFloat("Speed"));
+        }
+
+        [Fact]
+        public void MultiAnimatorGraphBindsEachPlayableToItsOwnOutputAndSupportsRebind()
+        {
+            var animA = Character(null);
+            var animB = Character(null);
+            var g = Graph("multiAnim");
+
+            var ctrlA = SpeedCurveController(1.2f);
+            var ctrlB = Locomotion();
+            var sibClipB = Keep(new AnimationClip { name = "SibB" });
+            sibClipB.SetCurve("", typeof(Animator), "Run", AnimationCurve.Constant(0f, 1f, 1f));
+            m_Expected.Add("animating Animator.Run is not supported yet");
+
+            var acpA = AnimatorControllerPlayable.Create(g, ctrlA);
+            var acpB = AnimatorControllerPlayable.Create(g, ctrlB);
+            var acpFree = AnimatorControllerPlayable.Create(g, ctrlA);
+            var cpB = AnimationClipPlayable.Create(g, sibClipB);
+            var mixerB = AnimationMixerPlayable.Create(g, 2);
+            g.Connect(acpB, 0, mixerB, 0);
+            g.Connect(cpB, 0, mixerB, 1);
+            mixerB.SetInputWeight(0, 0.5f);
+            mixerB.SetInputWeight(1, 0.5f);
+
+            var outA = AnimationPlayableOutput.Create(g, "OutA", animA);
+            var outB = AnimationPlayableOutput.Create(g, "OutB", animB);
+            outA.SetSourcePlayable(acpA);
+            outB.SetSourcePlayable(mixerB);
+
+            g.Evaluate(0.1f);
+            Assert.True(acpA.IsParameterControlledByCurve("Speed"));
+            Assert.False(acpA.IsParameterControlledByCurve("Run"));
+            Near.Equal(1.2f, acpA.GetFloat("Speed"));
+            Assert.False(acpFree.IsParameterControlledByCurve("Speed"));
+
+            if (Compat.AnimSyncAndPlayableCurveMeasured)
+            {
+                Assert.False(acpB.IsParameterControlledByCurve("Speed"));
+                Assert.True(acpB.IsParameterControlledByCurve("Run"));
+
+                // Move acpA from outA (animA) into mixerB (animB): it rebinds to animB and sees Run too.
+                outA.SetSourcePlayable(Playable.Null);
+                g.Disconnect(mixerB, 0);
+                g.Connect(acpA, 0, mixerB, 0);
+                g.Evaluate(0.1f);
+                Assert.True(acpA.IsParameterControlledByCurve("Speed"));
+                Assert.True(acpA.IsParameterControlledByCurve("Run"));
+            }
         }
     }
 }

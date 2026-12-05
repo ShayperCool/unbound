@@ -356,6 +356,20 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Whether the clip has a root-path Animator curve matching <paramref name="name"/>
+        /// (excluding humanoid muscle/body/goal curves; zero-allocation).</summary>
+        internal bool HasAnimatorParameterCurve(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            for (int i = 0; i < m_Curves.Count; i++)
+            {
+                var b = m_Curves[i].Binding;
+                if (b.Path.Length == 0 && b.Attribute == name && b.ResolveType() == typeof(Animator))
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>Whether the clip has a root node's MotionT/MotionQ curves (the model importer
         /// makes them for a generic avatar's root node).</summary>
         internal bool hasRootMotion => MotionCurves() != null;
