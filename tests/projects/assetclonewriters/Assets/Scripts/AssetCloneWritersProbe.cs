@@ -157,14 +157,6 @@ public sealed class AssetCloneWritersProbe : MonoBehaviour
         Object.DestroyImmediate(src);
     }
 
-    void ClearRt(RenderTexture rt, Color c)
-    {
-        var prev = RenderTexture.active;
-        RenderTexture.active = rt;
-        GL.Clear(true, true, c);
-        RenderTexture.active = prev;
-    }
-
     void ReadFromRt(Texture2D dst, RenderTexture rt, Color clearColor, bool recalcMips)
     {
         var prev = RenderTexture.active;
