@@ -89,5 +89,121 @@ namespace UnityEngine.Tests
                 AssemblyReloadEvents.beforeAssemblyReload -= raised;
             }
         }
+
+        [Fact]
+        public void RequestScriptReloadHonorsLocksAssetEditingAndUnmeasuredFallback()
+        {
+            var handler = Debug.unityLogger.logHandler;
+            var logs = new Logs();
+            bool session = EditorApplication.s_EditModeSession;
+            int before = 0;
+            AssemblyReloadEvents.AssemblyReloadCallback raised = () => before++;
+            AssemblyReloadEvents.beforeAssemblyReload += raised;
+            Debug.unityLogger.logHandler = logs;
+            EditorApplication.s_EditModeSession = false;
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    EditorApplication.ClearScriptReloadRequest();
+                    Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal("none", EditorApplication.ProcessScriptReload());
+
+                    // Main-thread enforcement.
+                    var mainThreadField = typeof(Unbound.Runtime.PlayerLoopDriver).GetField("s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                    int prevMainThread = (int)mainThreadField.GetValue(null);
+                    mainThreadField.SetValue(null, Environment.CurrentManagedThreadId);
+                    try
+                    {
+                        Exception workerEx = null;
+                        Exception queryEx = null;
+                        var worker = new System.Threading.Thread(() =>
+                        {
+                            try { EditorUtility.RequestScriptReload(); }
+                            catch (Exception ex) { workerEx = ex; }
+                            try { UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested(); }
+                            catch (Exception ex) { queryEx = ex; }
+                        });
+                        worker.Start();
+                        worker.Join();
+                        Assert.IsType<UnityException>(workerEx);
+                        Assert.Contains("RequestScriptReload can only be called from the main thread.", workerEx.Message);
+                        Assert.IsType<UnityException>(queryEx);
+                        Assert.Contains("IsScriptReloadRequested can only be called from the main thread.", queryEx.Message);
+                        Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    }
+                    finally
+                    {
+                        mainThreadField.SetValue(null, prevMainThread);
+                    }
+
+                    // Nested locks keep IsScriptReloadRequested true until unlocked; unlocking does not
+                    // synchronously fire beforeAssemblyReload.
+                    EditorApplication.LockReloadAssemblies();
+                    EditorApplication.LockReloadAssemblies();
+                    EditorUtility.RequestScriptReload();
+                    Assert.True(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal("locked", EditorApplication.ProcessScriptReload());
+                    Assert.True(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal(0, before);
+
+                    EditorApplication.UnlockReloadAssemblies();
+                    Assert.Equal("locked", EditorApplication.ProcessScriptReload());
+                    EditorApplication.UnlockReloadAssemblies();
+                    Assert.Equal(0, before);
+                    Assert.True(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+
+                    // Next tick processes the reload and raises beforeAssemblyReload once.
+                    Assert.Equal("restart-required", EditorApplication.ProcessScriptReload());
+                    Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal(1, before);
+
+                    // StartAssetEditing blocks and clears the request with Unity's exact error message.
+                    AssetDatabase.StartAssetEditing();
+                    try
+                    {
+                        EditorUtility.RequestScriptReload();
+                        Assert.True(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                        Assert.Equal("blocked-by-editing", EditorApplication.ProcessScriptReload());
+                        Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                        Assert.Equal(1, before);
+                        var entry = Assert.Single(logs.Entries);
+                        Assert.Equal(LogType.Error, entry.Item1);
+                        Assert.Contains("asset database editing is started", entry.Item2);
+                    }
+                    finally
+                    {
+                        AssetDatabase.StopAssetEditing();
+                    }
+
+                    // Edit-mode sessions warn and do not reload.
+                    logs.Entries.Clear();
+                    EditorApplication.s_EditModeSession = true;
+                    EditorUtility.RequestScriptReload();
+                    Assert.Equal("edit-mode-ignored", EditorApplication.ProcessScriptReload());
+                    Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Equal(1, before);
+                    Assert.Single(logs.Entries);
+                    Assert.Equal(LogType.Warning, logs.Entries[0].Item1);
+                }
+
+                // Unmeasured release families keep the ignored stub and return false.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Unbound.Runtime.Stubs.Forget("EditorUtility.RequestScriptReload");
+                    EditorUtility.RequestScriptReload();
+                    Assert.False(UnityEditorInternal.InternalEditorUtility.IsScriptReloadRequested());
+                    Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "EditorUtility.RequestScriptReload" && h.Value > 0);
+                    Unbound.Runtime.Stubs.Forget("EditorUtility.RequestScriptReload");
+                }
+            }
+            finally
+            {
+                EditorApplication.ClearScriptReloadRequest();
+                EditorApplication.s_EditModeSession = session;
+                Debug.unityLogger.logHandler = handler;
+                AssemblyReloadEvents.beforeAssemblyReload -= raised;
+            }
+        }
     }
 }
