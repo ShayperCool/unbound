@@ -315,17 +315,140 @@ namespace UnityEditor
 
         const string NoMessages = "is not known: shaders compile when they first draw, so no compiler messages are reported";
 
-        // Shaders compile when they first draw, so an import knows of no compiler messages (a
-        // shader the Editor compiles without any, as the Standard shader, answers the same:
-        // tests/projects/editor shader.messages).
+        /// <summary>For unit tests without a native host: overrides fetching shader messages by file path.</summary>
+        internal static Func<string, ShaderMessage[]> s_FetchShaderMessagesForTests;
+        /// <summary>For unit tests without a native host: overrides fetching compute shader messages by file path.</summary>
+        internal static Func<string, ShaderMessage[]> s_FetchComputeMessagesForTests;
+
+        static ShaderMessage[] ParseMessagesJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return Array.Empty<ShaderMessage>();
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return Array.Empty<ShaderMessage>();
+            int count = doc.RootElement.GetArrayLength();
+            if (count == 0) return Array.Empty<ShaderMessage>();
+            var list = new ShaderMessage[count];
+            int i = 0;
+            foreach (var elem in doc.RootElement.EnumerateArray())
+            {
+                string msg = elem.TryGetProperty("message", out var m) ? m.GetString() ?? "" : "";
+                string details = elem.TryGetProperty("messageDetails", out var d) ? d.GetString() ?? "" : "";
+                string file = elem.TryGetProperty("file", out var f) ? f.GetString() ?? "" : "";
+                int line = elem.TryGetProperty("line", out var l) ? l.GetInt32() : 0;
+                var platform = elem.TryGetProperty("platform", out var p) ? (ShaderCompilerPlatform)p.GetInt32() : ShaderCompilerPlatform.None;
+                var severity = elem.TryGetProperty("severity", out var s) ? (ShaderCompilerMessageSeverity)s.GetInt32() : ShaderCompilerMessageSeverity.Error;
+                list[i++] = new ShaderMessage(msg, details, file, line, platform, severity);
+            }
+            return list;
+        }
+
+        static ShaderMessage[] EnsureShaderMessages(Shader s)
+        {
+            if (s.m_MessagesCleared) return s.m_CachedMessages ?? Array.Empty<ShaderMessage>();
+            if (s.m_MessagesLoaded) return s.m_CachedMessages ?? Array.Empty<ShaderMessage>();
+            ShaderMessage[] fetched = Array.Empty<ShaderMessage>();
+            if (!string.IsNullOrEmpty(s.m_AssetFile))
+            {
+                if (s_FetchShaderMessagesForTests != null)
+                {
+                    fetched = s_FetchShaderMessagesForTests(s.m_AssetFile) ?? Array.Empty<ShaderMessage>();
+                }
+                else if (Native.IsReady)
+                {
+                    try
+                    {
+                        var json = Native.Call("shader-messages", "{\"file\":" + System.Text.Json.JsonSerializer.Serialize(s.m_AssetFile) + "}");
+                        fetched = ParseMessagesJson(json);
+                    }
+                    catch (Exception)
+                    {
+                        fetched = Array.Empty<ShaderMessage>();
+                    }
+                }
+            }
+            s.m_CachedMessages = fetched;
+            s.m_MessagesLoaded = true;
+            return fetched;
+        }
+
+        static ShaderMessage[] EnsureComputeMessages(ComputeShader s)
+        {
+            if (s.m_MessagesLoaded) return s.m_CachedMessages ?? Array.Empty<ShaderMessage>();
+            ShaderMessage[] fetched = Array.Empty<ShaderMessage>();
+            if (!string.IsNullOrEmpty(s.m_File))
+            {
+                if (s_FetchComputeMessagesForTests != null)
+                {
+                    fetched = s_FetchComputeMessagesForTests(s.m_File) ?? Array.Empty<ShaderMessage>();
+                }
+                else if (Native.IsReady)
+                {
+                    try
+                    {
+                        var json = Native.Call("compute-messages", "{\"file\":" + System.Text.Json.JsonSerializer.Serialize(s.m_File) + "}");
+                        fetched = ParseMessagesJson(json);
+                    }
+                    catch (Exception)
+                    {
+                        fetched = Array.Empty<ShaderMessage>();
+                    }
+                }
+            }
+            s.m_CachedMessages = fetched;
+            s.m_MessagesLoaded = true;
+            return fetched;
+        }
+
+        static Shader RequireShader(Shader s, string paramName, string api)
+        {
+            if (s == null) throw new ArgumentNullException(paramName);
+            if (!MainThreadCheck.Allowed) MainThreadCheck.Throw(api);
+            return s;
+        }
+
+        static ComputeShader RequireCompute(ComputeShader s, string paramName, string api)
+        {
+            if (s == null) throw new ArgumentNullException(paramName);
+            if (!MainThreadCheck.Allowed) MainThreadCheck.Throw(api);
+            return s;
+        }
+
+        static RayTracingShader RequireRayTracing(RayTracingShader s, string paramName, string api)
+        {
+            if (s == null) throw new ArgumentNullException(paramName);
+            if (!MainThreadCheck.Allowed) MainThreadCheck.Throw(api);
+            return s;
+        }
+
+        [Unbound.ImplementedIn(Compat.ImporterReimportFamily)]
+        internal static void FetchCachedMessages(Shader s)
+        {
+            if (!Compat.ImporterReimportMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.FetchCachedMessages");
+                return;
+            }
+            RequireShader(s, nameof(s), "FetchCachedMessages");
+            EnsureShaderMessages(s);
+        }
 
         public static int GetShaderMessageCount(Shader s)
         {
-            if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.GetShaderMessageCount", NoMessages);
-            return 0;
+            if (!Compat.ImporterReimportMeasured)
+            {
+                if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.GetShaderMessageCount", NoMessages);
+                return 0;
+            }
+            RequireShader(s, nameof(s), "GetShaderMessageCount");
+            return EnsureShaderMessages(s).Length;
         }
 
-        public static ShaderMessage[] GetShaderMessages(Shader s)
+        public static ShaderMessage[] GetShaderMessages(Shader s) =>
+            Compat.ImporterReimportMeasured
+                ? GetShaderMessages(s, ShaderCompilerPlatform.None)
+                : UnmeasuredShaderMessages();
+
+        static ShaderMessage[] UnmeasuredShaderMessages()
         {
             if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.GetShaderMessages", NoMessages);
             return Array.Empty<ShaderMessage>();
@@ -333,51 +456,118 @@ namespace UnityEditor
 
         public static ShaderMessage[] GetShaderMessages(Shader s, ShaderCompilerPlatform platform)
         {
-            if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.GetShaderMessages", NoMessages);
-            return Array.Empty<ShaderMessage>();
+            if (!Compat.ImporterReimportMeasured)
+            {
+                if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.GetShaderMessages", NoMessages);
+                return Array.Empty<ShaderMessage>();
+            }
+            RequireShader(s, nameof(s), "GetShaderMessages");
+            var all = EnsureShaderMessages(s);
+            if (all.Length == 0) return Array.Empty<ShaderMessage>();
+            if (platform == ShaderCompilerPlatform.None)
+            {
+                var copy = new ShaderMessage[all.Length];
+                Array.Copy(all, copy, all.Length);
+                return copy;
+            }
+            int matched = 0;
+            for (int i = 0; i < all.Length; i++)
+                if (all[i].platform == platform) matched++;
+            if (matched == 0) return Array.Empty<ShaderMessage>();
+            var filtered = new ShaderMessage[matched];
+            int k = 0;
+            for (int i = 0; i < all.Length; i++)
+                if (all[i].platform == platform) filtered[k++] = all[i];
+            return filtered;
         }
 
-        [Unbound.EditorFaithful("no compiler messages are kept, so there are none to clear")]
-        public static void ClearShaderMessages(Shader s) { }
+        public static void ClearShaderMessages(Shader s)
+        {
+            if (!Compat.ImporterReimportMeasured) return;
+            RequireShader(s, nameof(s), "ClearShaderMessages");
+            s.m_CachedMessages = Array.Empty<ShaderMessage>();
+            s.m_MessagesLoaded = true;
+            s.m_MessagesCleared = true;
+        }
 
         public static int GetComputeShaderMessageCount(ComputeShader s)
         {
-            Stubs.Ignored("ShaderUtil.GetComputeShaderMessageCount", NoMessages);
-            return 0;
+            if (!Compat.ImporterReimportMeasured)
+            {
+                Stubs.Ignored("ShaderUtil.GetComputeShaderMessageCount", NoMessages);
+                return 0;
+            }
+            RequireCompute(s, nameof(s), "GetComputeShaderMessageCount");
+            return EnsureComputeMessages(s).Length;
         }
 
         public static ShaderMessage[] GetComputeShaderMessages(ComputeShader s)
         {
-            Stubs.Ignored("ShaderUtil.GetComputeShaderMessages", NoMessages);
-            return Array.Empty<ShaderMessage>();
+            if (!Compat.ImporterReimportMeasured)
+            {
+                Stubs.Ignored("ShaderUtil.GetComputeShaderMessages", NoMessages);
+                return Array.Empty<ShaderMessage>();
+            }
+            RequireCompute(s, nameof(s), "GetComputeShaderMessages");
+            var all = EnsureComputeMessages(s);
+            if (all.Length == 0) return Array.Empty<ShaderMessage>();
+            var copy = new ShaderMessage[all.Length];
+            Array.Copy(all, copy, all.Length);
+            return copy;
         }
 
         public static int GetRayTracingShaderMessageCount(RayTracingShader s)
         {
-            Stubs.Ignored("ShaderUtil.GetRayTracingShaderMessageCount", NoMessages);
+            if (!Compat.ImporterReimportMeasured)
+            {
+                Stubs.Ignored("ShaderUtil.GetRayTracingShaderMessageCount", NoMessages);
+                return 0;
+            }
+            RequireRayTracing(s, nameof(s), "GetRayTracingShaderMessageCount");
             return 0;
         }
 
         public static ShaderMessage[] GetRayTracingShaderMessages(RayTracingShader s)
         {
-            Stubs.Ignored("ShaderUtil.GetRayTracingShaderMessages", NoMessages);
+            if (!Compat.ImporterReimportMeasured)
+            {
+                Stubs.Ignored("ShaderUtil.GetRayTracingShaderMessages", NoMessages);
+                return Array.Empty<ShaderMessage>();
+            }
+            RequireRayTracing(s, nameof(s), "GetRayTracingShaderMessages");
             return Array.Empty<ShaderMessage>();
         }
 
         public static bool ShaderHasError(Shader shader)
         {
-            if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.ShaderHasError", NoMessages);
+            if (!Compat.ImporterReimportMeasured)
+            {
+                if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.ShaderHasError", NoMessages);
+                return false;
+            }
+            RequireShader(shader, nameof(shader), "ShaderHasError");
+            var msgs = EnsureShaderMessages(shader);
+            for (int i = 0; i < msgs.Length; i++)
+                if (msgs[i].severity == ShaderCompilerMessageSeverity.Error) return true;
             return false;
         }
 
         public static bool ShaderHasWarnings(Shader shader)
         {
-            if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.ShaderHasWarnings", NoMessages);
+            if (!Compat.ImporterReimportMeasured)
+            {
+                if (!ScriptedImports.Importing) Stubs.Ignored("ShaderUtil.ShaderHasWarnings", NoMessages);
+                return false;
+            }
+            RequireShader(shader, nameof(shader), "ShaderHasWarnings");
+            var msgs = EnsureShaderMessages(shader);
+            for (int i = 0; i < msgs.Length; i++)
+                if (msgs[i].severity == ShaderCompilerMessageSeverity.Warning) return true;
             return false;
         }
 
-        [global::System.@ObsoleteAttribute("ClearShaderErrors has been deprecated. Use ClearShaderMessages instead (UnityUpgradable) -> ClearShaderMessages(*)")] [Unbound.EditorFaithful("no compiler errors are kept, so there are none to clear")]
-        public static void ClearShaderErrors(Shader s) { }
+        [global::System.@ObsoleteAttribute("ClearShaderErrors has been deprecated. Use ClearShaderMessages instead (UnityUpgradable) -> ClearShaderMessages(*)")]
+        public static void ClearShaderErrors(Shader s) => ClearShaderMessages(s);
 
         [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
         public static string GetCustomEditorForRenderPipeline(Shader shader, string renderPipelineType)

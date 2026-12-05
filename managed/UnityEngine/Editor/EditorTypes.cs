@@ -110,6 +110,16 @@ namespace UnityEditor
             severity = sev;
         }
 
+        internal ShaderMessage(string msg, string details, string filePath, int lineNumber, ShaderCompilerPlatform compilerPlatform, ShaderCompilerMessageSeverity sev)
+        {
+            message = msg ?? string.Empty;
+            messageDetails = details ?? string.Empty;
+            file = filePath ?? string.Empty;
+            line = lineNumber;
+            platform = compilerPlatform;
+            severity = sev;
+        }
+
         public string message { get; }
         public string messageDetails { get; }
         public string file { get; }

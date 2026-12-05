@@ -153,6 +153,7 @@ namespace Unbound.Runtime
             // The renderer knows a project shader by its content key: each file draws its own
             // source when several declare one name (tests/projects/shadernames).
             if (declared != null) shader.m_SourceKey = Shader.ContentKey(declared, bytes);
+            shader.m_AssetFile = info.File;
             shader.m_Properties.Clear();
             shader.m_Properties.AddRange(ShaderLab.Properties(source, out bool layoutKnown));
             ShaderLab.Editors(source, shader);

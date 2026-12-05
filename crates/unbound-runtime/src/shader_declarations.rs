@@ -50,6 +50,14 @@ pub trait Provider: Send + Sync {
     fn all_shaders(&self) -> String {
         "[]".into()
     }
+    /// Compiler messages (errors and warnings) for a `.shader` asset file as a JSON array.
+    fn shader_messages(&self, _file: &str) -> String {
+        "[]".into()
+    }
+    /// Compiler messages (errors and warnings) for a `.compute` asset file as a JSON array.
+    fn compute_messages(&self, _file: &str) -> String {
+        "[]".into()
+    }
 }
 
 static PROVIDER: RwLock<Option<Arc<dyn Provider>>> = RwLock::new(None);
@@ -93,6 +101,28 @@ pub(crate) fn compute_request(request: &str) -> anyhow::Result<String> {
 pub(crate) fn all_shaders_request() -> anyhow::Result<String> {
     let provider = provider().ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
     Ok(provider.all_shaders())
+}
+
+/// `shader-messages`: `{"file": ...}`.
+pub(crate) fn shader_messages_request(request: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        file: String,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let provider = provider().ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+    Ok(provider.shader_messages(&r.file))
+}
+
+/// `compute-messages`: `{"file": ...}`.
+pub(crate) fn compute_messages_request(request: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        file: String,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let provider = provider().ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+    Ok(provider.compute_messages(&r.file))
 }
 
 #[cfg(test)]

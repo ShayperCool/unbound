@@ -33,6 +33,8 @@ struct Block {
     cg: bool,
     /// `GLSLPROGRAM`: not compiled.
     glsl: bool,
+    /// 1-based line number in the `.shader` file where this block's first code line starts.
+    start_line: u32,
     code: String,
 }
 
@@ -133,7 +135,7 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
     let mut blocks: Vec<Block> = Vec::new();
     let mut in_program = false;
     let mut in_block_comment = false;
-    for line in source.lines() {
+    for (line_idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         if in_program {
             if trimmed.starts_with("ENDCG")
@@ -164,6 +166,7 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
                 include: keyword.ends_with("INCLUDE"),
                 cg: keyword.starts_with("CG"),
                 glsl: keyword.starts_with("GLSL"),
+                start_line: (line_idx + 2) as u32,
                 code: String::new(),
             });
             continue;
@@ -472,6 +475,11 @@ pub struct PassProgram {
     pub file: PathBuf,
     /// A surface shader's program (Unity generates the pass from it).
     pub surface: bool,
+    /// 1-based line number in the `.shader` file where this pass's program block starts
+    /// (after any `CGINCLUDE`/`HLSLINCLUDE` prefix lines).
+    pub start_line: u32,
+    /// Number of lines prepended from `CGINCLUDE`/`HLSLINCLUDE` blocks before the pass body.
+    pub include_lines: u32,
 }
 
 /// A program stage beside vertex and fragment that Unbound's renderer does not run.
@@ -944,6 +952,284 @@ impl ShaderLab {
         Some(shader)
     }
 
+    /// Validates ShaderLab structure and returns `(1-based line, message)` syntax errors
+    /// (such as missing `Shader` header, unclosed blocks/braces, or unknown directives inside
+    /// `Shader`/`Category`/`SubShader`/`Pass` blocks).
+    pub fn syntax_errors(source: &str) -> Vec<(u32, String)> {
+        let mut tokens: Vec<(Token, u32)> = Vec::new();
+        let mut in_program: Option<(&'static str, u32)> = None;
+        let mut in_block_comment = false;
+        let mut last_line = 1u32;
+
+        for (idx, raw_line) in source.lines().enumerate() {
+            let line_no = (idx + 1) as u32;
+            last_line = line_no;
+            let mut rest = raw_line;
+            loop {
+                if let Some((_kw, _start)) = in_program {
+                    if let Some((at, close_kw)) = find_word(rest, &PROGRAM_CLOSE, false) {
+                        in_program = None;
+                        rest = &rest[at + close_kw.len()..];
+                        continue;
+                    }
+                    break;
+                }
+                // Strip comments outside program blocks and split on program openings.
+                let mut code_buf = String::new();
+                let mut opened: Option<(&'static str, usize)> = None;
+                let bytes = rest.as_bytes();
+                let mut i = 0;
+                let mut in_str = false;
+                while i < bytes.len() {
+                    if in_block_comment {
+                        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            in_block_comment = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    let b = bytes[i];
+                    if in_str {
+                        code_buf.push(rest[i..].chars().next().unwrap());
+                        let ch_len = rest[i..].chars().next().unwrap().len_utf8();
+                        if b == b'"' {
+                            in_str = false;
+                        }
+                        i += ch_len;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = true;
+                        code_buf.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                        break;
+                    }
+                    if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                        in_block_comment = true;
+                        i += 2;
+                        continue;
+                    }
+                    // Check if a program opening keyword starts right here as a whole word.
+                    let prev_ident =
+                        i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if !prev_ident {
+                        if let Some(&kw) = PROGRAM_OPEN.iter().find(|&&kw| {
+                            rest[i..].starts_with(kw)
+                                && !rest
+                                    .as_bytes()
+                                    .get(i + kw.len())
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        }) {
+                            opened = Some((kw, i + kw.len()));
+                            break;
+                        }
+                    }
+                    let ch = rest[i..].chars().next().unwrap();
+                    code_buf.push(ch);
+                    i += ch.len_utf8();
+                }
+                for tok in tokenize_text(&code_buf) {
+                    tokens.push((tok, line_no));
+                }
+                if let Some((kw, next_idx)) = opened {
+                    tokens.push((Token::Word(format!("{BLOCK_WORD}0")), line_no));
+                    in_program = Some((kw, line_no));
+                    rest = &rest[next_idx..];
+                    continue;
+                }
+                break;
+            }
+        }
+
+        if let Some((kw, start_line)) = in_program {
+            return vec![(start_line, format!("Parse error: unclosed {kw} block"))];
+        }
+
+        struct SyntaxChecker<'a> {
+            t: &'a [(Token, u32)],
+            i: usize,
+            errors: Vec<(u32, String)>,
+            last_line: u32,
+        }
+
+        impl<'a> SyntaxChecker<'a> {
+            fn peek(&self) -> Option<&'a (Token, u32)> {
+                self.t.get(self.i)
+            }
+            fn next(&mut self) -> Option<&'a (Token, u32)> {
+                let x = self.t.get(self.i);
+                if x.is_some() {
+                    self.i += 1;
+                }
+                x
+            }
+            fn skip_balanced_braces(&mut self) -> bool {
+                let Some((Token::Open, open_line)) = self.next() else {
+                    return false;
+                };
+                let open_line = *open_line;
+                let mut depth = 1usize;
+                while let Some((tok, _)) = self.next() {
+                    match tok {
+                        Token::Open => depth += 1,
+                        Token::Close => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.errors
+                    .push((open_line, "Parse error: unclosed '{' block".into()));
+                false
+            }
+            fn skip_line_args(&mut self, cmd_line: u32) {
+                while let Some((tok, line)) = self.peek() {
+                    if *line != cmd_line || matches!(tok, Token::Close | Token::Open) {
+                        break;
+                    }
+                    if let Token::Word(w) = tok {
+                        if w.starts_with(BLOCK_WORD) || is_shaderlab_block_command(w) {
+                            break;
+                        }
+                    }
+                    self.i += 1;
+                }
+            }
+            fn check_block(&mut self, scope: u8) {
+                // scope: 0 = Shader/Category, 1 = SubShader, 2 = Pass
+                let Some((Token::Open, open_line)) = self.next() else {
+                    let line = self.peek().map_or(self.last_line, |(_, l)| *l);
+                    self.errors
+                        .push((line, "Parse error: syntax error, expected '{'".into()));
+                    return;
+                };
+                let open_line = *open_line;
+                while let Some((tok, line)) = self.next() {
+                    let line = *line;
+                    match tok {
+                        Token::Close => return,
+                        Token::Word(w) if w.starts_with(BLOCK_WORD) => {}
+                        Token::Word(w) => {
+                            let canonical = command(w);
+                            if canonical.eq_ignore_ascii_case("Properties") && scope == 0 {
+                                if !self.skip_balanced_braces() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("SubShader") && scope == 0 {
+                                self.check_block(1);
+                                if !self.errors.is_empty() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("Category") && scope == 0 {
+                                self.check_block(0);
+                                if !self.errors.is_empty() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("Pass") && scope == 1 {
+                                self.check_block(2);
+                                if !self.errors.is_empty() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("GrabPass") && scope == 1 {
+                                if !self.skip_balanced_braces() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("UsePass") && scope == 1 {
+                                if matches!(self.peek(), Some((Token::Str(_), _))) {
+                                    self.i += 1;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("Fallback") && scope == 0 {
+                                self.skip_line_args(line);
+                            } else if canonical.eq_ignore_ascii_case("Dependency") && scope == 0 {
+                                self.skip_line_args(line);
+                            } else if (canonical.eq_ignore_ascii_case("CustomEditor")
+                                || canonical.eq_ignore_ascii_case("CustomEditorForRenderPipeline"))
+                                && scope == 0
+                            {
+                                self.skip_line_args(line);
+                            } else if canonical.eq_ignore_ascii_case("PackageRequirements") {
+                                if !self.skip_balanced_braces() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("Tags")
+                                || canonical.eq_ignore_ascii_case("Stencil")
+                                || canonical.eq_ignore_ascii_case("Material")
+                                || canonical.eq_ignore_ascii_case("BindChannels")
+                                || canonical.eq_ignore_ascii_case("Fog")
+                            {
+                                if !self.skip_balanced_braces() {
+                                    return;
+                                }
+                            } else if canonical.eq_ignore_ascii_case("SetTexture") {
+                                while let Some((t, _)) = self.peek() {
+                                    if matches!(t, Token::Open | Token::Close) {
+                                        break;
+                                    }
+                                    self.i += 1;
+                                }
+                                if !self.skip_balanced_braces() {
+                                    return;
+                                }
+                            } else if is_shaderlab_inline_command(canonical) {
+                                self.skip_line_args(line);
+                            } else {
+                                self.errors.push((
+                                    line,
+                                    format!("Parse error: syntax error, unexpected {w}"),
+                                ));
+                                return;
+                            }
+                        }
+                        other => {
+                            self.errors.push((
+                                line,
+                                format!("Parse error: syntax error, unexpected {other:?}"),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                self.errors
+                    .push((open_line, "Parse error: unclosed '{' block".into()));
+            }
+        }
+
+        let mut checker = SyntaxChecker {
+            t: &tokens,
+            i: 0,
+            errors: Vec::new(),
+            last_line,
+        };
+        match checker.next() {
+            Some((Token::Word(w), _)) if w.eq_ignore_ascii_case("Shader") => {}
+            Some((_, line)) => {
+                return vec![(*line, "Parse error: syntax error, expected 'Shader'".into())];
+            }
+            None => {
+                return vec![(1, "Parse error: empty shader source".into())];
+            }
+        }
+        match checker.next() {
+            Some((Token::Str(_), _)) => {}
+            Some((_, line)) => {
+                return vec![(*line, "Parse error: expected shader name string".into())];
+            }
+            None => {
+                return vec![(last_line, "Parse error: expected shader name string".into())];
+            }
+        }
+        checker.check_block(0);
+        checker.errors
+    }
+
     /// The passes drawn in built-in forward rendering, in order: `Always` and `ForwardBase`
     /// passes (`Vertex` ones when there are no forward passes). `ForwardAdd` passes draw per
     /// additional pixel light, which Unbound does not have.
@@ -1105,6 +1391,43 @@ fn stencil_setting(word: &str) -> &str {
         .find(|k| k.eq_ignore_ascii_case(word))
         .copied()
         .unwrap_or(word)
+}
+
+fn is_shaderlab_block_command(word: &str) -> bool {
+    word.eq_ignore_ascii_case("Properties")
+        || word.eq_ignore_ascii_case("SubShader")
+        || word.eq_ignore_ascii_case("Category")
+        || word.eq_ignore_ascii_case("Pass")
+        || word.eq_ignore_ascii_case("GrabPass")
+        || word.eq_ignore_ascii_case("Tags")
+        || word.eq_ignore_ascii_case("Stencil")
+        || word.eq_ignore_ascii_case("Material")
+        || word.eq_ignore_ascii_case("BindChannels")
+        || word.eq_ignore_ascii_case("Fog")
+        || word.eq_ignore_ascii_case("PackageRequirements")
+}
+
+fn is_shaderlab_inline_command(word: &str) -> bool {
+    matches!(
+        word,
+        "Blend"
+            | "BlendOp"
+            | "ZWrite"
+            | "ZTest"
+            | "Cull"
+            | "Offset"
+            | "ColorMask"
+            | "Lighting"
+            | "SeparateSpecular"
+            | "ColorMaterial"
+            | "Color"
+            | "AlphaTest"
+            | "Name"
+            | "LOD"
+            | "ZClip"
+            | "AlphaToMask"
+            | "Conservative"
+    )
 }
 
 /// A tag's name as Unbound looks it up: Unity's tag names are case-insensitive (the legacy
@@ -1281,9 +1604,12 @@ impl Parser<'_> {
             return None;
         }
         let mut code = String::new();
+        let mut include_lines = 0u32;
         for &i in &self.includes {
             if self.blocks[i].cg == block.cg {
                 code.push_str(&self.blocks[i].code);
+                include_lines =
+                    include_lines.saturating_add(self.blocks[i].code.lines().count() as u32);
             }
         }
         code.push_str(&block.code);
@@ -1292,6 +1618,8 @@ impl Parser<'_> {
             cg: block.cg,
             file: self.path.to_path_buf(),
             surface: false,
+            start_line: block.start_line,
+            include_lines,
         })
     }
 
@@ -3381,5 +3709,42 @@ Pass { Name "TAIL" }
                  SubShader 1 where the Unity Editor on Vulkan draws SubShader 0",
             ]
         );
+    }
+
+    #[test]
+    fn syntax_errors_reports_unknown_directive_and_accepts_valid_shaderlab() {
+        let valid = r#"Shader "Tests/Valid"
+{
+    Properties { _Color ("Color", Color) = (1,1,1,1) }
+    SubShader
+    {
+        Tags { "RenderType"="Opaque" }
+        LOD 100
+        Cull Off
+        Blend SrcAlpha OneMinusSrcAlpha
+        Pass
+        {
+            Name "Forward"
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            ENDCG
+        }
+    }
+    Fallback "Diffuse"
+    CustomEditor "MyEditor"
+}"#;
+        assert!(ShaderLab::syntax_errors(valid).is_empty());
+
+        let broken = "Shader \"Tests/Broken\"\n{\n    SubShader\n    {\n        InvalidDirectiveXYZ 123\n        Pass { Color (1,0,0,1) }\n    }\n}\n";
+        let errs = ShaderLab::syntax_errors(broken);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 5);
+        assert!(errs[0].1.contains("InvalidDirectiveXYZ"));
+
+        let unclosed = "Shader \"Tests/Unclosed\" {\n    SubShader {\n        Pass {\n            CGPROGRAM\n            void v() {}\n";
+        let errs = ShaderLab::syntax_errors(unclosed);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 4);
     }
 }
