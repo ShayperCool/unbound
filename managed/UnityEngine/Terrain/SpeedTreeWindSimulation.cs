@@ -554,6 +554,11 @@ namespace UnityEngine
         /// draw reads the global value as any constant. Bound as zero here.</summary>
         static readonly int s_Animation8 = Shader.PropertyToID("_ST_WindAnimation"), s_AnimationHistory8 = Shader.PropertyToID("_ST_WindAnimationHistory");
         static readonly int s_SimpleWindId = Shader.PropertyToID("_Wind");
+        static readonly int s_WindQualityId = Shader.PropertyToID("_WindQuality");
+        static readonly int s_WindSharedId = Shader.PropertyToID("_WIND_SHARED");
+        static readonly int s_WindBranch1Id = Shader.PropertyToID("_WIND_BRANCH1");
+        static readonly int s_WindBranch2Id = Shader.PropertyToID("_WIND_BRANCH2");
+        static readonly int s_WindRippleId = Shader.PropertyToID("_WIND_RIPPLE");
         static readonly object s_ZeroVector = Vector4.zero;
         /// <summary>Whether a spherical zone was active at this frame's wind update (the draws
         /// look for local winds only then, though they take the zones active when they draw).</summary>
@@ -564,14 +569,29 @@ namespace UnityEngine
         static Vector3 s_Directional;
         static bool s_AnyWind;
 
-        /// <summary>A local wind and the trees that draw with it (its first tree's bounds say
-        /// which zones reach it).</summary>
+        /// <summary>Per-instance SpeedTree wind state owned by a placed Terrain tree instance.</summary>
+        internal sealed class TerrainTreeWind
+        {
+            internal readonly SpeedTreeWindAsset Asset;
+            internal readonly Bounds WorldBounds;
+            internal LocalWind Local;
+
+            internal TerrainTreeWind(SpeedTreeWindAsset asset, Bounds worldBounds)
+            {
+                Asset = asset;
+                WorldBounds = worldBounds;
+            }
+        }
+
+        /// <summary>A local wind and the trees (or Terrain tree instance) that draw with it (its
+        /// first tree's bounds say which zones reach it).</summary>
         internal sealed class LocalWind
         {
             /// <summary>The local wind, of the asset's kind (SpeedTree 8 or 9).</summary>
             internal readonly SpeedTreeWindMotion Wind;
             internal readonly SpeedTreeWindAsset Asset;
             internal readonly List<Tree> Trees = new List<Tree>();
+            internal TerrainTreeWind TerrainTree;
 
             internal LocalWind(SpeedTreeWindAsset asset)
             {
@@ -647,6 +667,16 @@ namespace UnityEngine
             if (local == null) return;
             tree.m_LocalWind = null;
             local.Trees.Remove(tree);
+            if (local.Trees.Count == 0 && local.TerrainTree == null) s_Locals.Remove(local);
+        }
+
+        /// <summary>Releases any active local wind owned by a placed Terrain SpeedTree instance.</summary>
+        internal static void DetachTerrain(TerrainTreeWind instance)
+        {
+            var local = instance?.Local;
+            if (local == null) return;
+            instance.Local = null;
+            local.TerrainTree = null;
             if (local.Trees.Count == 0) s_Locals.Remove(local);
         }
 
@@ -700,16 +730,31 @@ namespace UnityEngine
                 var asset = local.Asset;
                 if (asset == null)
                 {
+                    if (local.TerrainTree != null)
+                    {
+                        local.TerrainTree.Local = null;
+                        local.TerrainTree = null;
+                    }
                     foreach (var tree in local.Trees) tree.m_LocalWind = null;
                     local.Trees.Clear();
                     s_Locals.RemoveAt(i--);
                     continue;
                 }
+                if (local.TerrainTree != null)
+                {
+                    var terrainSpherical = SphericalWind(local.TerrainTree.WorldBounds);
+                    if (!local.Wind.UpdateLocal(time, s_Directional, terrainSpherical, AssetWind(asset), asset)) continue;
+                    local.TerrainTree.Local = null;
+                    local.TerrainTree = null;
+                    s_Locals.RemoveAt(i--);
+                    continue;
+                }
                 // A safety net: destroying a tree detaches it. A destroyed first tree leaves, and
                 // the same place is looked at again (the next wind, or this one's next tree).
-                if (local.Trees[0] == null)
+                if (local.Trees.Count == 0 || local.Trees[0] == null)
                 {
-                    Detach(local.Trees[0]);
+                    if (local.Trees.Count > 0) Detach(local.Trees[0]);
+                    else s_Locals.RemoveAt(i);
                     i--;
                     continue;
                 }
@@ -953,11 +998,89 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
-        /// one. The previous frame's constants are only for a renderer that draws per-object
-        /// motion vectors (others draw with zeros there).</summary>
-        internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties)
+        /// <summary>Whether a Terrain SpeedTree material disables wind: SpeedTree 7/8 checks
+        /// <c>_WindQuality == 0</c> (or missing), SpeedTree 9 checks all four wind-part flags
+        /// (<c>_WIND_SHARED</c>, <c>_WIND_BRANCH1</c>, <c>_WIND_BRANCH2</c>, <c>_WIND_RIPPLE</c>)
+        /// being zero or missing (Unity 6000.0.71f1, <c>tests/projects/speedtree7wind</c>
+        /// <c>TerrainNoWind</c>).</summary>
+        internal static bool ShouldDisableTerrainWind(Material material, SpeedTreeWindAsset asset)
         {
+            if (material == null || asset == null) return true;
+            if (asset.IsSpeedTree8)
+                return !material.HasFloat(s_WindQualityId) || material.GetFloat(s_WindQualityId) == 0f;
+            return (!material.HasFloat(s_WindSharedId) || material.GetFloat(s_WindSharedId) == 0f)
+                && (!material.HasFloat(s_WindBranch1Id) || material.GetFloat(s_WindBranch1Id) == 0f)
+                && (!material.HasFloat(s_WindBranch2Id) || material.GetFloat(s_WindBranch2Id) == 0f)
+                && (!material.HasFloat(s_WindRippleId) || material.GetFloat(s_WindRippleId) == 0f);
+        }
+
+        /// <summary>Binds SpeedTree wind constants for a placed Terrain SpeedTree instance. Unlike
+        /// standalone trees, Terrain mesh LODs bind their wind constants immediately (even before
+        /// any WindZone exists) and check spherical zones directly at draw time; billboard LODs do
+        /// not bind wind constants in Unity 6000.0.71f1 (<c>tests/projects/speedtree7wind</c>).</summary>
+        internal static Dictionary<int, object> ApplyTerrain(TerrainTreeWind instance, Material material, bool isBillboard,
+            MotionVectorGenerationMode motionVectors, Dictionary<int, object> properties)
+        {
+            if (instance == null || instance.Asset == null) return properties;
+            if (!Compat.RenderingMeasured)
+            {
+                Stubs.Ignored("Terrain SpeedTree wind", "Terrain SpeedTree wind binding is unmeasured for this Unity release family");
+                return properties;
+            }
+            if (isBillboard) return properties;
+            var asset = instance.Asset;
+            if (ShouldDisableTerrainWind(material, asset)) return properties;
+
+            SpeedTreeWindMotion wind;
+            if (instance.Local != null)
+            {
+                wind = instance.Local.Wind;
+            }
+            else
+            {
+                var assetWind = AssetWind(asset);
+                var spherical = SphericalWind(instance.WorldBounds);
+                if (spherical.x != 0f || spherical.y != 0f || spherical.z != 0f)
+                {
+                    var local = new LocalWind(asset) { TerrainTree = instance };
+                    instance.Local = local;
+                    s_Locals.Add(local);
+                    var total = new Vector3(s_Directional.x + spherical.x, s_Directional.y + spherical.y, s_Directional.z + spherical.z);
+                    local.Wind.Begin(assetWind, total, asset, assetWind.DrawnStrength != 0f);
+                }
+                wind = assetWind;
+            }
+
+            bool withHistory = motionVectors == MotionVectorGenerationMode.Object;
+            var values = wind.Constants;
+            var merged = DrawPropertyPool.Copy(properties);
+            if (asset.IsSpeedTree8)
+            {
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) merged[s_Ids8[i]] = values[i];
+                if (withHistory)
+                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) merged[s_Ids8[i]] = values[i];
+                return merged;
+            }
+            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = values[i];
+            if (withHistory)
+                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = values[i];
+            return merged;
+        }
+
+        /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
+        /// one. Standalone <see cref="BillboardRenderer"/> components do not bind SpeedTree wind in
+        /// Unity 6000.0.71f1 (<c>tests/projects/speedtree7wind</c>); the previous frame's constants
+        /// are only for a renderer that draws per-object motion vectors (others draw with zeros
+        /// there).</summary>
+        internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties) =>
+            Apply(renderer, null, properties);
+
+        internal static Dictionary<int, object> Apply(Renderer renderer, Material material, Dictionary<int, object> properties)
+        {
+            if (renderer is TreeRenderer terrainTree && terrainTree.m_SpeedTreeWind != null)
+                return ApplyTerrain(terrainTree.m_SpeedTreeWind, material, terrainTree.m_IsBillboard,
+                    terrainTree.m_MotionVectorGenerationMode, properties);
+            if (Compat.RenderingMeasured && renderer is not MeshRenderer) return properties;
             if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree)) return properties;
             var asset = tree.windAsset;
             if (asset == null) return properties;

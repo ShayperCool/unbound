@@ -19,6 +19,8 @@ namespace UnityEngine
     internal sealed class TreeRenderer : Renderer
     {
         internal Bounds m_LocalBounds;
+        internal SpeedTreeWindSystem.TerrainTreeWind m_SpeedTreeWind;
+        internal bool m_IsBillboard;
 
         internal override Bounds GetLocalBounds() => m_LocalBounds;
     }
@@ -92,7 +94,20 @@ namespace UnityEngine
 
         // ------------------------------------------------------------ trees
 
-        /// <summary>A part of a placed tree: one of its prefab's mesh renderers.</summary>
+        /// <summary>Cached per-part state for a Terrain SpeedTree billboard LOD part so collecting
+        /// draws performs no per-frame allocations.</summary>
+        sealed class BillboardPartState
+        {
+            internal BillboardAsset Asset;
+            internal Mesh OwnedMesh;
+            internal Vector4[] Coords;
+            internal BillboardAsset CoordsAsset;
+            internal int CoordsVersion = -1;
+            internal readonly Dictionary<int, object> Properties = new Dictionary<int, object>(8);
+            internal readonly BoxedVectors Boxes = new BoxedVectors(5);
+        }
+
+        /// <summary>A part of a placed tree: one of its prefab's mesh or billboard renderers.</summary>
         struct TreePart
         {
             internal TreeRenderer Renderer;
@@ -109,9 +124,12 @@ namespace UnityEngine
             /// renderer's shadow casting.</summary>
             internal LegacyTree Legacy;
             internal Rendering.ShadowCastingMode Shadows;
+            /// <summary>Non-null for a SpeedTree billboard LOD part drawn via <see cref="BillboardRenderer"/>.</summary>
+            internal BillboardPartState Billboard;
         }
 
         readonly List<TreePart> m_Trees = new List<TreePart>();
+        readonly List<SpeedTreeWindSystem.TerrainTreeWind> m_TerrainWinds = new List<SpeedTreeWindSystem.TerrainTreeWind>();
         TerrainData m_TreesData;
         int m_TreesVersion = -1;
         Vector3 m_TreesOrigin;
@@ -159,15 +177,37 @@ namespace UnityEngine
                 // Collected under the terrain renderer's filter, the trees take its rendering
                 // layers for lighting too (unmeasured: Unbound's choice).
                 part.Renderer.renderingLayerMask = renderingLayerMask;
-                FrameBuilder.AddMeshDraws(part.Renderer, part.Mesh, part.Model, Color.white, camera, into);
+                if (part.Billboard is { } bb)
+                {
+                    int from = into.Count;
+                    FrameBuilder.AddMeshDraws(part.Renderer, part.Mesh, part.Model, Color.white, camera, into,
+                        fallbackSingleMaterial: bb.Asset.material != null);
+                    BillboardRenderer.ApplyBillboardProperties(bb.Asset, camera, into, from,
+                        ref bb.Coords, ref bb.CoordsAsset, ref bb.CoordsVersion, bb.Properties, bb.Boxes);
+                }
+                else
+                {
+                    FrameBuilder.AddMeshDraws(part.Renderer, part.Mesh, part.Model, Color.white, camera, into);
+                }
             }
             AddBillboards(terrain, camera, distance, into);
         }
 
+        void ClearTreeParts()
+        {
+            foreach (var wind in m_TerrainWinds) SpeedTreeWindSystem.DetachTerrain(wind);
+            m_TerrainWinds.Clear();
+            foreach (var part in m_Trees)
+            {
+                if (part.Billboard?.OwnedMesh != null) DestroyImmediate(part.Billboard.OwnedMesh);
+                part.Renderer.OnEngineDestroy();
+            }
+            m_Trees.Clear();
+        }
+
         internal void BuildTrees(Terrain terrain, TerrainData data, Vector3 origin)
         {
-            foreach (var part in m_Trees) part.Renderer.OnEngineDestroy();
-            m_Trees.Clear();
+            ClearTreeParts();
             DestroyBillboards();
             m_TreesData = data;
             m_TreesVersion = data.m_TreesVersion;
@@ -198,28 +238,82 @@ namespace UnityEngine
                 var group = prefab.GetComponent<LODGroup>();
                 var reference = group != null ? placement.MultiplyPoint3x4(group.localReferencePoint) : world;
                 float groupSize = group != null ? group.size * Mathf.Max(Mathf.Abs(root.localScale.x * tree.widthScale), Mathf.Abs(root.localScale.y * tree.heightScale)) : 0f;
-                foreach (var (source, levels) in PartsOf(prefab))
+                var parts = PartsOf(prefab);
+                var windAsset = FindSpeedTreeWindAsset(prefab, parts);
+                SpeedTreeWindSystem.TerrainTreeWind treeWind = null;
+                if (windAsset != null)
                 {
+                    var protoBounds = PrototypeBounds(prefab, parts);
+                    var instanceScale = new Vector3(tree.widthScale, tree.heightScale, tree.widthScale);
+                    var worldBounds = new Bounds(
+                        world + Vector3.Scale(protoBounds.center, instanceScale),
+                        Vector3.Scale(protoBounds.size, new Vector3(Mathf.Abs(instanceScale.x), Mathf.Abs(instanceScale.y), Mathf.Abs(instanceScale.z))));
+                    treeWind = new SpeedTreeWindSystem.TerrainTreeWind(windAsset, worldBounds);
+                    m_TerrainWinds.Add(treeWind);
+                }
+                foreach (var (source, levels) in parts)
+                {
+                    if (source is BillboardRenderer br)
+                    {
+                        var bbAsset = br.billboard;
+                        if (bbAsset == null || bbAsset.vertexCount == 0 || bbAsset.indexCount == 0) continue;
+                        float widthScale = tree.widthScale * root.localScale.x;
+                        float heightScale = tree.heightScale * root.localScale.y;
+                        var localBounds = new Bounds(
+                            new Vector3(0f, (bbAsset.bottom + bbAsset.height * 0.5f) * heightScale, 0f),
+                            new Vector3(bbAsset.width * widthScale, bbAsset.height * heightScale, bbAsset.width * widthScale));
+                        Mesh bbMesh;
+                        using (ObjectRegistry.AsAssets())
+                            bbMesh = new Mesh { name = "TerrainBillboard", hideFlags = HideFlags.HideAndDontSave };
+                        BillboardRenderer.PopulateBillboardMesh(bbMesh, bbAsset, widthScale, heightScale, tree.rotation, localBounds);
+                        var renderer = (TreeRenderer)ComponentFactory.Create(typeof(TreeRenderer), terrain.gameObject);
+                        renderer.hideFlags = HideFlags.HideAndDontSave;
+                        var sourceMats = br.sharedMaterials;
+                        renderer.m_Materials = sourceMats.Length > 0 && sourceMats[0] != null
+                            ? sourceMats
+                            : (bbAsset.material != null ? new[] { bbAsset.material } : Array.Empty<Material>());
+                        renderer.shadowCastingMode = br.shadowCastingMode;
+                        renderer.receiveShadows = br.receiveShadows;
+                        renderer.motionVectorGenerationMode = br.motionVectorGenerationMode;
+                        renderer.m_LocalBounds = new Bounds((world - origin) + localBounds.center, localBounds.size);
+                        renderer.m_SpeedTreeWind = treeWind;
+                        renderer.m_IsBillboard = true;
+                        m_Trees.Add(new TreePart
+                        {
+                            Renderer = renderer,
+                            Mesh = bbMesh,
+                            Model = Matrix4x4.Translate(world),
+                            Position = world,
+                            Levels = levels,
+                            Group = group,
+                            Reference = reference,
+                            Size = groupSize,
+                            Billboard = new BillboardPartState { Asset = bbAsset, OwnedMesh = bbMesh },
+                        });
+                        continue;
+                    }
                     var filter = source.GetComponent<MeshFilter>();
                     var mesh = filter != null ? filter.sharedMesh : null;
                     if (mesh == null) continue;
                     var model = placement * (root.worldToLocalMatrix * source.transform.localToWorldMatrix);
-                    var renderer = (TreeRenderer)ComponentFactory.Create(typeof(TreeRenderer), terrain.gameObject);
-                    renderer.hideFlags = HideFlags.HideAndDontSave;
-                    renderer.m_Materials = source.sharedMaterials;
-                    renderer.shadowCastingMode = source.shadowCastingMode;
-                    renderer.receiveShadows = source.receiveShadows;
-                    renderer.m_LocalBounds = Transformed(Matrix4x4.Translate(-origin) * model, mesh.bounds);
+                    var meshRenderer = (TreeRenderer)ComponentFactory.Create(typeof(TreeRenderer), terrain.gameObject);
+                    meshRenderer.hideFlags = HideFlags.HideAndDontSave;
+                    meshRenderer.m_Materials = source.sharedMaterials;
+                    meshRenderer.shadowCastingMode = source.shadowCastingMode;
+                    meshRenderer.receiveShadows = source.receiveShadows;
+                    meshRenderer.motionVectorGenerationMode = source.motionVectorGenerationMode;
+                    meshRenderer.m_LocalBounds = Transformed(Matrix4x4.Translate(-origin) * model, mesh.bounds);
+                    meshRenderer.m_SpeedTreeWind = treeWind;
                     if (UsesTreeInstanceProperties(source.sharedMaterials))
                     {
                         var block = new MaterialPropertyBlock();
                         block.SetColor("_TreeInstanceColor", tree.color);
                         block.SetVector("_TreeInstanceScale", new Vector4(tree.widthScale, tree.heightScale, tree.widthScale, 0f));
-                        renderer.m_PropertyBlock = block;
+                        meshRenderer.m_PropertyBlock = block;
                     }
                     m_Trees.Add(new TreePart
                     {
-                        Renderer = renderer,
+                        Renderer = meshRenderer,
                         Mesh = mesh,
                         Model = model,
                         Position = world,
@@ -230,6 +324,54 @@ namespace UnityEngine
                     });
                 }
             }
+        }
+
+        static SpeedTreeWindAsset FindSpeedTreeWindAsset(GameObject prefab, List<(Renderer Renderer, int Levels)> parts)
+        {
+            var rootTree = prefab.GetComponent<Tree>();
+            if (rootTree != null && rootTree.windAsset != null) return rootTree.windAsset;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var t = parts[i].Renderer.GetComponent<Tree>();
+                if (t != null && t.windAsset != null) return t.windAsset;
+            }
+            return null;
+        }
+
+        static Bounds PrototypeBounds(GameObject prefab, List<(Renderer Renderer, int Levels)> parts)
+        {
+            var root = prefab.transform;
+            var toRoot = root.worldToLocalMatrix;
+            var rootScaleMatrix = Matrix4x4.TRS(Vector3.zero, root.rotation, root.localScale);
+            bool any = false;
+            Bounds bounds = default;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var r = parts[i].Renderer;
+                Bounds local;
+                Matrix4x4 localToWorld;
+                if (r is MeshRenderer mr)
+                {
+                    var filter = mr.GetComponent<MeshFilter>();
+                    var mesh = filter != null ? filter.sharedMesh : null;
+                    if (mesh == null) continue;
+                    local = mesh.bounds;
+                    localToWorld = mr.transform.localToWorldMatrix;
+                }
+                else if (r is BillboardRenderer br && br.billboard != null)
+                {
+                    local = br.localBounds;
+                    localToWorld = br.BoundsMatrix;
+                }
+                else
+                {
+                    continue;
+                }
+                var partBounds = Transformed(rootScaleMatrix * (toRoot * localToWorld), local);
+                if (any) bounds.Encapsulate(partBounds);
+                else { bounds = partBounds; any = true; }
+            }
+            return bounds;
         }
 
         /// <summary>Whether a tree prefab without a LOD group has materials naming a BillboardShader
@@ -245,26 +387,28 @@ namespace UnityEngine
             return false;
         }
 
-        /// <summary>A tree prefab's drawn mesh renderers with the LOD levels each is in: its LOD
-        /// group's renderers, else its root's (the terrain draws no child renderers of a prefab
-        /// without LOD levels).</summary>
-        static IEnumerable<(MeshRenderer Renderer, int Levels)> PartsOf(GameObject prefab)
+        /// <summary>A tree prefab's drawn mesh and billboard renderers with the LOD levels each is
+        /// in: its LOD group's renderers, else its root's (the terrain draws no child renderers of
+        /// a prefab without LOD levels).</summary>
+        static List<(Renderer Renderer, int Levels)> PartsOf(GameObject prefab)
         {
+            var result = new List<(Renderer, int)>();
             var group = prefab.GetComponent<LODGroup>();
             if (group != null)
             {
-                var levels = new Dictionary<MeshRenderer, int>();
+                var levels = new Dictionary<Renderer, int>();
                 var lods = group.GetLODs();
                 for (int i = 0; i < lods.Length && i < 31; i++)
                     foreach (var r in lods[i].renderers)
-                        if (r is MeshRenderer m && m)
-                            levels[m] = (levels.TryGetValue(m, out var bits) ? bits : 0) | (1 << i);
-                foreach (var pair in levels) yield return (pair.Key, pair.Value);
-                yield break;
+                        if ((r is MeshRenderer || r is BillboardRenderer) && r)
+                            levels[r] = (levels.TryGetValue(r, out var bits) ? bits : 0) | (1 << i);
+                foreach (var pair in levels) result.Add((pair.Key, pair.Value));
+                return result;
             }
             var root = prefab.GetComponent<MeshRenderer>();
-            if (root != null) yield return (root, 0);
+            if (root != null) result.Add((root, 0));
             else Warn($"tree prefab '{prefab.name}' has no MeshRenderer on its root: the terrain draws nothing for it.");
+            return result;
         }
 
         static bool UsesTreeInstanceProperties(Material[] materials)
@@ -498,8 +642,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             base.OnEngineDestroy();
-            foreach (var part in m_Trees) part.Renderer.OnEngineDestroy();
-            m_Trees.Clear();
+            ClearTreeParts();
             DestroyBillboards();
             foreach (var m in m_Passes) if (m != null) DestroyImmediate(m);
             m_Passes = Array.Empty<Material>();
