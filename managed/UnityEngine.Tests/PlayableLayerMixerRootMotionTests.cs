@@ -145,10 +145,20 @@ namespace UnityEngine.Tests
                 mixer.SetLayerAdditive(1, true);
                 g.Evaluate(0f);
                 g.Evaluate(.5f);
-                // Unbound's choice (unmeasured): (1, 0, 0) + .5 · (0, 0, 2).
-                Near.Equal(new Vector3(2f, 0f, 2f), animator.velocity, 1e-4f);
-                Near.Equal(new Vector3(1f, 0f, 1f), animator.deltaPosition, 1e-4f);
-                Near.Equal(new Vector3(6f, 0f, 1f), root.transform.position, 1e-4f);
+                // On 6000.0 (playablerootmotion layer.additive*), additive layers do not contribute
+                // to root motion; unmeasured release families retain the earlier additive fallback.
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    Near.Equal(new Vector3(2f, 0f, 0f), animator.velocity, 1e-4f);
+                    Near.Equal(new Vector3(1f, 0f, 0f), animator.deltaPosition, 1e-4f);
+                    Near.Equal(new Vector3(6f, 0f, 0f), root.transform.position, 1e-4f);
+                }
+                else
+                {
+                    Near.Equal(new Vector3(2f, 0f, 2f), animator.velocity, 1e-4f);
+                    Near.Equal(new Vector3(1f, 0f, 1f), animator.deltaPosition, 1e-4f);
+                    Near.Equal(new Vector3(6f, 0f, 1f), root.transform.position, 1e-4f);
+                }
             }
             finally
             {

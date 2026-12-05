@@ -35,6 +35,11 @@ namespace Unbound.Runtime.Playables
         /// <summary>The root motion the stream carries (unknown unless clips, mixers, layer mixers,
         /// controller playables or jobs set it).</summary>
         internal RootMotionStep Motion = RootMotionStep.Unknown;
+        /// <summary>The root transform's sampled local rotation as a quaternion so Euler root
+        /// curves blend in quaternion space across mixers and layers (6000.0.71f1,
+        /// tests/projects/playablerootmotion).</summary>
+        internal Quaternion RootPoseRotation = Quaternion.identity;
+        internal bool HasRootPoseRotation;
         /// <summary>The humanoid body relative to its clip's motion, including bake/loop settings.
         /// Supported humanoid clip and mixer outputs use this sample for root movement.</summary>
         internal HumanRootMotionSample BodyMotion;
@@ -87,6 +92,8 @@ namespace Unbound.Runtime.Playables
         {
             Bindings = b;
             Motion = RootMotionStep.Unknown;
+            RootPoseRotation = Quaternion.identity;
+            HasRootPoseRotation = false;
             BodyMotion = default;
             FootIK = false;
             GoalsInMotion = false;
@@ -131,6 +138,8 @@ namespace Unbound.Runtime.Playables
 
         internal void CopyFrom(AnimStream o)
         {
+            RootPoseRotation = o.RootPoseRotation;
+            HasRootPoseRotation = o.HasRootPoseRotation;
             BodyMotion = o.BodyMotion;
             FootIK = o.FootIK;
             GoalsInMotion = o.GoalsInMotion;
@@ -237,16 +246,33 @@ namespace Unbound.Runtime.Playables
             return new RootMotionStep { Known = true, Delta = delta, Turn = turn };
         }
 
-        /// <summary>An output's motion over the motion so far, by the output's weight.</summary>
+        /// <summary>An output's or override layer's motion over the motion so far, by weight
+        /// (NLERP on Unity 6000.0.71f1, tests/projects/playablerootmotion layer.override04 /
+        /// outputs.twoBlend; SLERP on unmeasured releases).</summary>
         internal static RootMotionStep Over(RootMotionStep to, RootMotionStep from, float w)
         {
             if (w >= 1f) return from;
             if (w <= 0f) return to;
+            Quaternion turn;
+            if (Compat.AnimationStreamVelocityWrites)
+            {
+                var q = from.Turn;
+                if (QuaternionMath.Dot(to.Turn, q) < 0f) q = new Quaternion(-q.x, -q.y, -q.z, -q.w);
+                turn = QuaternionMath.Normalize(new Quaternion(
+                    to.Turn.x + (q.x - to.Turn.x) * w,
+                    to.Turn.y + (q.y - to.Turn.y) * w,
+                    to.Turn.z + (q.z - to.Turn.z) * w,
+                    to.Turn.w + (q.w - to.Turn.w) * w));
+            }
+            else
+            {
+                turn = QuaternionMath.Slerp(to.Turn, from.Turn, Mathf.Clamp01(w));
+            }
             return new RootMotionStep
             {
                 Known = to.Known && from.Known,
                 Delta = to.Delta + (from.Delta - to.Delta) * w,
-                Turn = QuaternionMath.Slerp(to.Turn, from.Turn, Mathf.Clamp01(w)),
+                Turn = turn,
             };
         }
 
@@ -561,6 +587,13 @@ namespace Unbound.Runtime.Playables
                 if (w >= 0.5f) to.Objects[c] = from.Objects[c];
                 to.ObjectAnimated[c] = true;
             }
+            if (Compat.AnimationStreamVelocityWrites && from.HasRootPoseRotation && RootRotationAllowed(to.Bindings, mask))
+            {
+                if (!to.HasRootPoseRotation) to.RootPoseRotation = DefaultRootRotation(to.Bindings);
+                if (w >= 1f) to.RootPoseRotation = from.RootPoseRotation;
+                else if (w > 0f) to.RootPoseRotation = NlerpQuat(to.RootPoseRotation, from.RootPoseRotation, w);
+                to.HasRootPoseRotation = true;
+            }
         }
 
         /// <summary>to += w (from - reference) on the channels <paramref name="from"/> animates
@@ -594,6 +627,75 @@ namespace Unbound.Runtime.Playables
                 to.Values[c] += w * (from.Values[c] - reference.Values[c]);
                 to.Animated[c] = true;
             }
+            if (Compat.AnimationStreamVelocityWrites && from.HasRootPoseRotation && RootRotationAllowed(to.Bindings, mask))
+            {
+                var def = DefaultRootRotation(to.Bindings);
+                if (!to.HasRootPoseRotation) to.RootPoseRotation = def;
+                var refRot = reference.HasRootPoseRotation ? reference.RootPoseRotation : def;
+                var delta = Quaternion.Inverse(refRot) * from.RootPoseRotation;
+                if (delta.w < 0f) delta = new Quaternion(-delta.x, -delta.y, -delta.z, -delta.w);
+                var weighted = QuaternionMath.Normalize(new Quaternion(delta.x * w, delta.y * w, delta.z * w, delta.w));
+                to.RootPoseRotation = to.RootPoseRotation * weighted;
+                to.HasRootPoseRotation = true;
+            }
+        }
+
+        internal static void CaptureRootPoseRotation(AnimationEvaluation e, AnimStream s)
+        {
+            if (!Compat.AnimationStreamVelocityWrites || e.Animator == null || e.Bindings == null) return;
+            var b = e.Bindings;
+            var root = e.Animator.transform;
+            if (root == null) return;
+            int rot = b.ChannelOf(root, "rotation");
+            if (rot >= 0 && rot + 3 < s.FloatCount && s.Animated[rot])
+            {
+                s.RootPoseRotation = QuaternionMath.Normalize(Q(s.Values, rot));
+                s.HasRootPoseRotation = true;
+                return;
+            }
+            int euler = b.ChannelOf(root, "euler");
+            if (euler >= 0 && euler + 2 < s.FloatCount && (s.Animated[euler] || s.Animated[euler + 1] || s.Animated[euler + 2]))
+            {
+                float ex = s.Animated[euler] ? s.Values[euler] : b.Defaults[euler];
+                float ey = s.Animated[euler + 1] ? s.Values[euler + 1] : b.Defaults[euler + 1];
+                float ez = s.Animated[euler + 2] ? s.Values[euler + 2] : b.Defaults[euler + 2];
+                s.RootPoseRotation = Quaternion.Euler(ex, ey, ez);
+                s.HasRootPoseRotation = true;
+            }
+        }
+
+        static Quaternion DefaultRootRotation(AnimationBindings b)
+        {
+            var root = b?.Root != null ? b.Root.transform : null;
+            if (root == null) return Quaternion.identity;
+            int rot = b.ChannelOf(root, "rotation");
+            if (rot >= 0 && rot + 3 < b.Defaults.Length) return QuaternionMath.Normalize(Q(b.Defaults, rot));
+            int euler = b.ChannelOf(root, "euler");
+            if (euler >= 0 && euler + 2 < b.Defaults.Length)
+                return Quaternion.Euler(b.Defaults[euler], b.Defaults[euler + 1], b.Defaults[euler + 2]);
+            return root.localRotation;
+        }
+
+        static bool RootRotationAllowed(AnimationBindings b, bool[] mask)
+        {
+            if (mask == null) return true;
+            var root = b?.Root != null ? b.Root.transform : null;
+            if (root == null) return true;
+            int rot = b.ChannelOf(root, "rotation");
+            if (rot >= 0 && rot < mask.Length) return mask[rot];
+            int euler = b.ChannelOf(root, "euler");
+            if (euler >= 0 && euler < mask.Length) return mask[euler];
+            return true;
+        }
+
+        static Quaternion NlerpQuat(Quaternion to, Quaternion from, float w)
+        {
+            if (QuaternionMath.Dot(to, from) < 0f) from = new Quaternion(-from.x, -from.y, -from.z, -from.w);
+            return QuaternionMath.Normalize(new Quaternion(
+                to.x + (from.x - to.x) * w,
+                to.y + (from.y - to.y) * w,
+                to.z + (from.z - to.z) * w,
+                to.w + (from.w - to.w) * w));
         }
 
         internal static Quaternion Q(float[] v, int c) => new Quaternion(v[c], v[c + 1], v[c + 2], v[c + 3]);
@@ -789,6 +891,36 @@ namespace Unbound.Runtime.Playables
                 }
                 if (animated) into.ObjectAnimated[c] = true;
             }
+            if (Compat.AnimationStreamVelocityWrites)
+            {
+                float rx = 0f, ry = 0f, rz = 0f, rw = 0f, total = 0f;
+                bool any = false;
+                foreach (var (s, weight) in inputs)
+                {
+                    if (!s.HasRootPoseRotation) continue;
+                    any = true;
+                    if (weight <= 0f) continue;
+                    var q = s.RootPoseRotation;
+                    if (total > 0f && rx * q.x + ry * q.y + rz * q.z + rw * q.w < 0f)
+                        q = new Quaternion(-q.x, -q.y, -q.z, -q.w);
+                    rx += weight * q.x; ry += weight * q.y; rz += weight * q.z; rw += weight * q.w;
+                    total += weight;
+                }
+                if (any)
+                {
+                    if (total < 1f)
+                    {
+                        float r = 1f - total;
+                        var d = DefaultRootRotation(b);
+                        if (total > 0f && rx * d.x + ry * d.y + rz * d.z + rw * d.w < 0f)
+                            d = new Quaternion(-d.x, -d.y, -d.z, -d.w);
+                        rx += r * d.x; ry += r * d.y; rz += r * d.z; rw += r * d.w;
+                    }
+                    float m = MathF.Sqrt(rx * rx + ry * ry + rz * rz + rw * rw);
+                    into.RootPoseRotation = m > 1e-8f ? new Quaternion(rx / m, ry / m, rz / m, rw / m) : Quaternion.identity;
+                    into.HasRootPoseRotation = true;
+                }
+            }
         }
 
         // ------------------------------------------------------------------ an Animator's outputs
@@ -876,10 +1008,11 @@ namespace Unbound.Runtime.Playables
                 // channels (bound by generic clips of the same graph, a controller's generic states)
                 // are not written, as with generic root motion (6000.0.71f1, tests/projects/humanoid
                 // genericCut.toGenericOn: a controller's unused generic state leaves the motion alone).
-                if ((animator.m_ApplyRootMotion || MoveCallbacks.Any(animator)) && RootAnimation.Channels(e, out int rootPos, out int rootRot))
+                if ((animator.m_ApplyRootMotion || MoveCallbacks.Any(animator)) && RootAnimation.Channels(e, out int rootPos, out int rootRot, out int rootEuler))
                 {
                     if (rootPos >= 0) for (int c = rootPos; c < rootPos + 3 && c < result.FloatCount; c++) result.Animated[c] = false;
                     if (rootRot >= 0) for (int c = rootRot; c < rootRot + 4 && c < result.FloatCount; c++) result.Animated[c] = false;
+                    if (rootEuler >= 0) for (int c = rootEuler; c < rootEuler + 3 && c < result.FloatCount; c++) result.Animated[c] = false;
                 }
                 // The same sample and feet-pivot memory as controller-driven humanoid motion.
                 // Advance it once even when motion is not requested, as the controller does.
@@ -945,10 +1078,7 @@ namespace Unbound.Runtime.Playables
                 var source = (o.Engine as AnimationOutputState)?.StreamSource ?? AnimationStreamSource.DefaultValues;
                 e.AdditiveBodyController = e.MotionMode == RootMotionMode.Human && e.m_ExplicitEvaluation
                     && o.Graph.UpdateMode == DirectorUpdateMode.Manual ? o.Source.Kind as ControllerKind : null;
-                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites && !withController
-                    && !animator.isHuman && o.Graph.UpdateMode == DirectorUpdateMode.Manual && o.Weight == 1f
-                    && source == AnimationStreamSource.DefaultValues && JobKind.HasEmptyMotionSource(o.Source)
-                    && outputs.Count == 1 && AnimationOutputs.ActiveCount(animator) == 1;
+                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites && !animator.isHuman;
                 bool directManualHumanJob = e.MotionMode == RootMotionMode.Human && o.Graph.UpdateMode == DirectorUpdateMode.Manual
                     && o.Weight == 1f && source == AnimationStreamSource.DefaultValues && JobKind.HasSingleHumanClipInput(o.Source);
                 e.UsesMeasuredKinematicJobRoot = Compat.HumanStreamKinematicBodyRoot && directManualHumanJob;
@@ -1250,8 +1380,10 @@ namespace Unbound.Runtime.Playables
             var t = animator.transform;
             var b = result.Bindings;
             int pos = b.ChannelOf(t, "position"), rot = b.ChannelOf(t, "rotation");
+            int euler = Compat.AnimationStreamVelocityWrites ? b.ChannelOf(t, "euler") : -1;
             if (pos >= 0) for (int c = pos; c < pos + 3 && c < result.FloatCount; c++) result.Animated[c] = false;
             if (rot >= 0) for (int c = rot; c < rot + 4 && c < result.FloatCount; c++) result.Animated[c] = false;
+            if (euler >= 0) for (int c = euler; c < euler + 3 && c < result.FloatCount; c++) result.Animated[c] = false;
             RootMotionStep.RootFrame(animator, out _, out _, out var scale);
             // A humanoid Animator moves by its human scale, its pivot the moved root, as with its
             // controller (6000.0.71f1, tests/projects/humanoid genericOnHuman, genericOnHuman.graph).

@@ -126,6 +126,7 @@ namespace Unbound.Runtime.Playables
             }
             // Under root motion playables the root starts where the clip's first frame is removed.
             if (e.RootMotion && RemoveStartOffset) RemoveStart(e, bound, into);
+            AnimationEvaluation.CaptureRootPoseRotation(e, into);
             if (!e.ReferencePose && into.BodyMotion.HasMotion)
             {
                 AnimationEvaluation.GoalsToMotion(into, into.BodyMotion.Body, inverse: false);
@@ -184,8 +185,8 @@ namespace Unbound.Runtime.Playables
         /// rotation, a root node's motion (MotionT/MotionQ curves) or body curves that move it.</summary>
         bool AnimatesRoot(AnimationEvaluation e)
         {
-            if (Clip.MotionCurves() != null || BodyMoves(e) || !RootAnimation.Channels(e, out int pos, out int rot)) return true;
-            return RootAnimation.Any(m_Pose.Weight, e.Bindings.FloatCount, pos, rot);
+            if (Clip.MotionCurves() != null || BodyMoves(e) || !RootAnimation.Channels(e, out int pos, out int rot, out int euler)) return true;
+            return RootAnimation.Any(m_Pose.Weight, e.Bindings.FloatCount, pos, rot, euler);
         }
 
         readonly AnimationPose m_MotionPose = new AnimationPose();
@@ -195,51 +196,53 @@ namespace Unbound.Runtime.Playables
         /// time on the clip (wrapped when it loops, clamped otherwise), whole loops included, as the
         /// Animator's own clip root motion moves between a state's previous and current times. The
         /// root is the Animator's transform; a root node's MotionT/MotionQ curves move it when the
-        /// clip has them. Unbound's choices (unmeasured): a seek (SetTime) or a paused playable
-        /// moves the root by nothing; a playable whose own time wrapped at its duration
-        /// (DirectorWrapMode.Loop) moved forward through the wrap.
+        /// clip has them. On Unity 6000.0.71f1 (tests/projects/playablerootmotion), Euler root
+        /// curves contribute rotational motion and seeks still compute the delta between previous
+        /// and current time; other releases skip seeks and read quaternion curves only.
         /// </summary>
         RootMotionStep Motion(AnimationEvaluation e, BoundClip bound, PlayableNode node)
         {
-            if (!node.LastPlaying || (node.FrameFlags & FrameData.Flags.SeekOccured) != 0) return RootMotionStep.Zero;
+            if (!node.LastPlaying || (!Compat.AnimationStreamVelocityWrites && (node.FrameFlags & FrameData.Flags.SeekOccured) != 0))
+                return RootMotionStep.Zero;
             double from = ClipClock(node.PreviousTime), to = ClipClock(node.Time);
             if ((node.FrameFlags & FrameData.Flags.Loop) != 0 && to < from && node.Duration > 0 && node.Duration < double.MaxValue)
                 to += node.Duration;
             if (from == to) return RootMotionStep.Zero;
             var root = e.Animator.transform;
             int pos = e.Bindings.ChannelOf(root, "position"), rot = e.Bindings.ChannelOf(root, "rotation");
-            if (pos < 0 && rot < 0 && Clip.MotionCurves() == null && !BodyMoves(e)) return RootMotionStep.Zero;
-            return Between(e, bound, from, to, pos, rot);
+            int euler = Compat.AnimationStreamVelocityWrites ? e.Bindings.ChannelOf(root, "euler") : -1;
+            if (pos < 0 && rot < 0 && euler < 0 && Clip.MotionCurves() == null && !BodyMoves(e)) return RootMotionStep.Zero;
+            return Between(e, bound, from, to, pos, rot, euler);
         }
 
-        RootMotionStep Between(AnimationEvaluation e, BoundClip bound, double from, double to, int pos, int rot)
+        RootMotionStep Between(AnimationEvaluation e, BoundClip bound, double from, double to, int pos, int rot, int euler)
         {
             float length = Clip.length;
-            if (!Loops || length <= 0f) return Segment(e, bound, (float)ClipTime(from), (float)ClipTime(to), pos, rot);
-            if (to < from) return Between(e, bound, to, from, pos, rot).Inverse();
+            if (!Loops || length <= 0f) return Segment(e, bound, (float)ClipTime(from), (float)ClipTime(to), pos, rot, euler);
+            if (to < from) return Between(e, bound, to, from, pos, rot, euler).Inverse();
             double first = Math.Floor(from / length), last = Math.Floor(to / length);
-            if (first == last) return Segment(e, bound, (float)ClipTime(from), (float)ClipTime(to), pos, rot);
+            if (first == last) return Segment(e, bound, (float)ClipTime(from), (float)ClipTime(to), pos, rot, euler);
             float start = Clip.StartTime, end = start + length;
-            var motion = Segment(e, bound, (float)ClipTime(from), end, pos, rot);
-            var cycle = Segment(e, bound, start, end, pos, rot);
+            var motion = Segment(e, bound, (float)ClipTime(from), end, pos, rot, euler);
+            var cycle = Segment(e, bound, start, end, pos, rot, euler);
             for (long n = (long)(last - first) - 1; n > 0; n >>= 1)
             {
                 if ((n & 1) != 0) motion = motion.Then(cycle);
                 cycle = cycle.Then(cycle);
             }
-            return motion.Then(Segment(e, bound, start, (float)ClipTime(to), pos, rot));
+            return motion.Then(Segment(e, bound, start, (float)ClipTime(to), pos, rot, euler));
         }
 
         /// <summary>The root's movement from one clip time to another, in its frame at the first.</summary>
-        RootMotionStep Segment(AnimationEvaluation e, BoundClip bound, float t0, float t1, int pos, int rot)
+        RootMotionStep Segment(AnimationEvaluation e, BoundClip bound, float t0, float t1, int pos, int rot, int euler)
         {
-            var (p0, r0) = RootPose(e, bound, t0, pos, rot);
-            var (p1, r1) = RootPose(e, bound, t1, pos, rot);
+            var (p0, r0) = RootPose(e, bound, t0, pos, rot, euler);
+            var (p1, r1) = RootPose(e, bound, t1, pos, rot, euler);
             var inverse = Quaternion.Inverse(r0);
             return new RootMotionStep { Known = true, Delta = inverse * (p1 - p0), Turn = inverse * r1 };
         }
 
-        (Vector3, Quaternion) RootPose(AnimationEvaluation e, BoundClip bound, float time, int pos, int rot)
+        (Vector3, Quaternion) RootPose(AnimationEvaluation e, BoundClip bound, float time, int pos, int rot, int euler)
         {
             if (Clip.MotionCurves() != null) return Clip.MotionPose(time);
             if (BodyMoves(e)) return Clip.BodyMotionPose(time);
@@ -256,6 +259,13 @@ namespace Unbound.Runtime.Playables
                 r = new Quaternion(m_MotionPose.Value[rot], m_MotionPose.Value[rot + 1], m_MotionPose.Value[rot + 2], m_MotionPose.Value[rot + 3]);
                 float n = MathF.Sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
                 r = n > 1e-6f ? new Quaternion(r.x / n, r.y / n, r.z / n, r.w / n) : Quaternion.identity;
+            }
+            else if (euler >= 0 && (m_MotionPose.Weight[euler] > 0f || m_MotionPose.Weight[euler + 1] > 0f || m_MotionPose.Weight[euler + 2] > 0f))
+            {
+                float ex = m_MotionPose.Weight[euler] > 0f ? m_MotionPose.Value[euler] / m_MotionPose.Weight[euler] : 0f;
+                float ey = m_MotionPose.Weight[euler + 1] > 0f ? m_MotionPose.Value[euler + 1] / m_MotionPose.Weight[euler + 1] : 0f;
+                float ez = m_MotionPose.Weight[euler + 2] > 0f ? m_MotionPose.Value[euler + 2] / m_MotionPose.Weight[euler + 2] : 0f;
+                r = Quaternion.Euler(ex, ey, ez);
             }
             return (p, r);
         }
@@ -475,31 +485,34 @@ namespace Unbound.Runtime.Playables
     {
         /// <summary>The first position and rotation channels of the Animator's transform (-1 when not
         /// bound); false without an Animator.</summary>
-        internal static bool Channels(AnimationEvaluation e, out int pos, out int rot)
+        internal static bool Channels(AnimationEvaluation e, out int pos, out int rot, out int euler)
         {
-            pos = rot = -1;
+            pos = rot = euler = -1;
             var t = e.Animator != null ? e.Animator.transform : null;
             if (t == null || e.Bindings == null) return false;
             pos = e.Bindings.ChannelOf(t, "position");
             rot = e.Bindings.ChannelOf(t, "rotation");
+            if (Compat.AnimationStreamVelocityWrites) euler = e.Bindings.ChannelOf(t, "euler");
             return true;
         }
 
         /// <summary>Any of the root's channels below <paramref name="count"/> has a weight.</summary>
-        internal static bool Any(float[] weight, int count, int pos, int rot)
+        internal static bool Any(float[] weight, int count, int pos, int rot, int euler = -1)
         {
             count = Math.Min(count, weight.Length);
             for (int c = pos; pos >= 0 && c < pos + 3 && c < count; c++) if (weight[c] > 0f) return true;
             for (int c = rot; rot >= 0 && c < rot + 4 && c < count; c++) if (weight[c] > 0f) return true;
+            for (int c = euler; euler >= 0 && c < euler + 3 && c < count; c++) if (weight[c] > 0f) return true;
             return false;
         }
 
         /// <summary>Any of the root's channels below <paramref name="count"/> is animated.</summary>
-        internal static bool Any(bool[] animated, int count, int pos, int rot)
+        internal static bool Any(bool[] animated, int count, int pos, int rot, int euler = -1)
         {
             count = Math.Min(count, animated.Length);
             for (int c = pos; pos >= 0 && c < pos + 3 && c < count; c++) if (animated[c]) return true;
             for (int c = rot; rot >= 0 && c < rot + 4 && c < count; c++) if (animated[c]) return true;
+            for (int c = euler; euler >= 0 && c < euler + 3 && c < count; c++) if (animated[c]) return true;
             return false;
         }
     }
@@ -530,7 +543,11 @@ namespace Unbound.Runtime.Playables
             var root = b.PathRoot();
             if (m_MaskCache.TryGetValue(layer, out var cached) && cached.Mask == mask && cached.Count == b.FloatCount && cached.Root == root) return cached.Channels;
             var channels = new bool[b.FloatCount];
-            for (int c = 0; c < channels.Length; c++) channels[c] = mask.AllowsGroup(root, b.FloatOwner[c]);
+            var rootTransform = Compat.AnimationStreamVelocityWrites && mask.HasAnyActiveTransform && e.Animator != null
+                ? e.Animator.transform : null;
+            for (int c = 0; c < channels.Length; c++)
+                channels[c] = mask.AllowsGroup(root, b.FloatOwner[c])
+                    || (rootTransform != null && ReferenceEquals(b.FloatOwner[c]?.Transform, rootTransform));
             m_MaskCache[layer] = (mask, b.FloatCount, root, channels);
             return channels;
         }
@@ -596,6 +613,9 @@ namespace Unbound.Runtime.Playables
         static RootMotionStep LayerMotion(RootMotionStep below, RootMotionStep layer, float w, bool additive)
         {
             if (w <= 0f) return below;
+            // On Unity 6000.0.71f1 (tests/projects/playablerootmotion layer.additive*), additive
+            // layers do not contribute to root motion.
+            if (additive && Compat.AnimationStreamVelocityWrites) return below;
             if (!layer.Known) return RootMotionStep.Unknown;
             if (!additive) return RootMotionStep.Over(below, layer, w);
             return new RootMotionStep
@@ -844,6 +864,7 @@ namespace Unbound.Runtime.Playables
             if (player == null) return;
             if (e.ReferencePose) return;
             player.EvaluateInto(into.Values, into.Animated, into.Objects, into.ObjectAnimated);
+            AnimationEvaluation.CaptureRootPoseRotation(e, into);
             if (player.FootIK()) into.FootIK = true;
             if (e.Animator.Human is { } human)
             {
@@ -907,7 +928,7 @@ namespace Unbound.Runtime.Playables
             }
             if (into.BodyMotion.HasMotion) into.GoalsInMotion = true;
             else if (e.MotionMode == RootMotionMode.Human && (player.SampledRootNodeMotion()
-                || RootAnimation.Channels(e, out int pos, out int rot) && RootAnimation.Any(into.Animated, into.FloatCount, pos, rot)))
+                || RootAnimation.Channels(e, out int pos, out int rot, out int euler) && RootAnimation.Any(into.Animated, into.FloatCount, pos, rot, euler)))
                 Stubs.Ignored("AnimatorControllerPlayable root motion of states without humanoid clips on a humanoid",
                     "a controller with humanoid clips played through an AnimatorControllerPlayable does not move the root while only its states "
                     + "without a humanoid clip play (the root stays where it is; not measured)");
@@ -945,12 +966,21 @@ namespace Unbound.Runtime.Playables
             var motion = RootMotionStep.Zero;
             if (e.MotionMode is not (RootMotionMode.Zero or RootMotionMode.GenericControllerWithoutRootMotion))
             {
-                if (!player.StreamRootMotion(into.DeltaTime, out _, out _, out var velocity, out var angular,
-                    genericBaseOnly: ReferenceEquals(e.GenericMotionController, this))) return RootMotionStep.Unknown;
-                motion = RootMotionStep.FromVelocities(e.Animator, into.DeltaTime, velocity, angular);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    if (!player.GenericLocalRootMotion(out var delta, out var turn,
+                        genericBaseOnly: ReferenceEquals(e.GenericMotionController, this))) return RootMotionStep.Unknown;
+                    motion = new RootMotionStep { Known = true, Delta = delta, Turn = turn };
+                }
+                else
+                {
+                    if (!player.StreamRootMotion(into.DeltaTime, out _, out _, out var velocity, out var angular,
+                        genericBaseOnly: ReferenceEquals(e.GenericMotionController, this))) return RootMotionStep.Unknown;
+                    motion = RootMotionStep.FromVelocities(e.Animator, into.DeltaTime, velocity, angular);
+                }
             }
-            motion.RootUnanimated = RootAnimation.Channels(e, out int pos, out int rot)
-                && !RootAnimation.Any(into.Animated, into.FloatCount, pos, rot) && !player.SampledRootNodeMotion();
+            motion.RootUnanimated = RootAnimation.Channels(e, out int pos, out int rot, out int euler)
+                && !RootAnimation.Any(into.Animated, into.FloatCount, pos, rot, euler) && !player.SampledRootNodeMotion();
             return motion;
         }
 
