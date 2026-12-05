@@ -2001,6 +2001,53 @@ namespace Unbound.Runtime
                 return seen;
             }
 
+            /// <summary>Whether any object in <paramref name="file"/> directly references any
+            /// object in <paramref name="targets"/> (walking through non-<see cref="Object"/>
+            /// containers such as arrays, lists, dictionaries, and helper structs, and stopping at
+            /// references to other <see cref="Object"/> instances).</summary>
+            internal static bool FileReferencesAny(LoadedFile file, HashSet<Object> targets)
+            {
+                if (file == null || targets == null || targets.Count == 0) return false;
+                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                var pending = new Stack<object>();
+                void Seed(Object obj)
+                {
+                    if (obj is not null && seen.Add(obj)) pending.Push(obj);
+                }
+                foreach (var obj in file.Objects.Values) Seed(obj);
+                Seed(file.MainObject);
+
+                bool CheckOrPush(object value)
+                {
+                    if (value is null || value is string || value is System.Reflection.MemberInfo || value is System.Reflection.Assembly || value is System.Reflection.Module || value is System.Reflection.Pointer)
+                        return false;
+                    if (value is Object refObj)
+                        return targets.Contains(refObj);
+                    if (seen.Add(value)) pending.Push(value);
+                    return false;
+                }
+
+                while (pending.Count > 0)
+                {
+                    var value = pending.Pop();
+                    if (value is Array array)
+                    {
+                        if (MayHoldReferences(array.GetType().GetElementType()))
+                            foreach (var item in array)
+                                if (CheckOrPush(item)) return true;
+                        continue;
+                    }
+                    foreach (var field in FieldsOf(value.GetType()))
+                    {
+                        object item;
+                        try { item = field.GetValue(value); }
+                        catch (Exception) { continue; }
+                        if (CheckOrPush(item)) return true;
+                    }
+                }
+                return false;
+            }
+
             /// <summary>The instance fields of a type and its bases that may hold references.</summary>
             static System.Reflection.FieldInfo[] FieldsOf(Type type)
             {
