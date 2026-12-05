@@ -248,26 +248,7 @@ namespace Unbound.Runtime.Playables
             if (BodyMoves(e)) return Clip.BodyMotionPose(time);
             m_MotionPose.Reset(e.Bindings.FloatCount, e.Bindings.ObjectCount);
             ClipSampling.Sample(bound, time, 1f, m_MotionPose);
-            var p = Vector3.zero;
-            if (pos >= 0 && m_MotionPose.Weight[pos] > 0f)
-                p = new Vector3(m_MotionPose.Value[pos] / m_MotionPose.Weight[pos],
-                    m_MotionPose.Value[pos + 1] / Math.Max(m_MotionPose.Weight[pos + 1], 1e-6f),
-                    m_MotionPose.Value[pos + 2] / Math.Max(m_MotionPose.Weight[pos + 2], 1e-6f));
-            var r = Quaternion.identity;
-            if (rot >= 0 && m_MotionPose.Weight[rot] > 0f)
-            {
-                r = new Quaternion(m_MotionPose.Value[rot], m_MotionPose.Value[rot + 1], m_MotionPose.Value[rot + 2], m_MotionPose.Value[rot + 3]);
-                float n = MathF.Sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
-                r = n > 1e-6f ? new Quaternion(r.x / n, r.y / n, r.z / n, r.w / n) : Quaternion.identity;
-            }
-            else if (euler >= 0 && (m_MotionPose.Weight[euler] > 0f || m_MotionPose.Weight[euler + 1] > 0f || m_MotionPose.Weight[euler + 2] > 0f))
-            {
-                float ex = m_MotionPose.Weight[euler] > 0f ? m_MotionPose.Value[euler] / m_MotionPose.Weight[euler] : 0f;
-                float ey = m_MotionPose.Weight[euler + 1] > 0f ? m_MotionPose.Value[euler + 1] / m_MotionPose.Weight[euler + 1] : 0f;
-                float ez = m_MotionPose.Weight[euler + 2] > 0f ? m_MotionPose.Value[euler + 2] / m_MotionPose.Weight[euler + 2] : 0f;
-                r = Quaternion.Euler(ex, ey, ez);
-            }
-            return (p, r);
+            return AnimatorPlayer.SampleRootPose(m_MotionPose, pos, rot, euler);
         }
 
         readonly AnimationPose m_StartPose = new AnimationPose();
@@ -524,7 +505,7 @@ namespace Unbound.Runtime.Playables
         internal readonly List<AvatarMask> Masks = new List<AvatarMask>();
         internal readonly List<bool> Additive = new List<bool>();
         internal bool SingleLayerOptimization = true;
-        readonly Dictionary<int, (AvatarMask Mask, int Count, Transform Root, bool[] Channels)> m_MaskCache = new Dictionary<int, (AvatarMask, int, Transform, bool[])>();
+        readonly Dictionary<int, (AvatarMask Mask, int Count, Transform Root, Transform AnimatorRoot, bool Measured, bool[] Channels)> m_MaskCache = new Dictionary<int, (AvatarMask, int, Transform, Transform, bool, bool[])>();
 
         internal void Ensure(int layer)
         {
@@ -541,14 +522,17 @@ namespace Unbound.Runtime.Playables
             if (mask == null || !mask.Filters) return null;
             var b = e.Bindings;
             var root = b.PathRoot();
-            if (m_MaskCache.TryGetValue(layer, out var cached) && cached.Mask == mask && cached.Count == b.FloatCount && cached.Root == root) return cached.Channels;
-            var channels = new bool[b.FloatCount];
-            var rootTransform = Compat.AnimationStreamVelocityWrites && mask.HasAnyActiveTransform && e.Animator != null
+            bool measured = Compat.AnimationStreamVelocityWrites;
+            var rootTransform = measured && mask.HasAnyActiveTransform && e.Animator != null
                 ? e.Animator.transform : null;
+            if (m_MaskCache.TryGetValue(layer, out var cached) && cached.Mask == mask && cached.Count == b.FloatCount
+                && cached.Root == root && cached.AnimatorRoot == rootTransform && cached.Measured == measured)
+                return cached.Channels;
+            var channels = new bool[b.FloatCount];
             for (int c = 0; c < channels.Length; c++)
                 channels[c] = mask.AllowsGroup(root, b.FloatOwner[c])
                     || (rootTransform != null && ReferenceEquals(b.FloatOwner[c]?.Transform, rootTransform));
-            m_MaskCache[layer] = (mask, b.FloatCount, root, channels);
+            m_MaskCache[layer] = (mask, b.FloatCount, root, rootTransform, measured, channels);
             return channels;
         }
 

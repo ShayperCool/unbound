@@ -168,9 +168,10 @@ public static class PlayableRootMotionProbe
         }
     }
 
-    struct CopySecondInputJob : IAnimationJob
+    struct CopyInputJob : IAnimationJob
     {
-        public NativeArray<StreamSample> samples; // 0=in0, 1=in1, 2=afterCopyRoot, 3=anim
+        public int copyIndex;
+        public NativeArray<StreamSample> samples; // 0=in0, 1=in1, 2=beforeCopy, 3=afterCopyRoot, 4=anim
 
         public void ProcessRootMotion(AnimationStream stream)
         {
@@ -178,13 +179,14 @@ public static class PlayableRootMotionProbe
             var in1 = stream.GetInputStream(1);
             samples[0] = StreamSample.Read(in0);
             samples[1] = StreamSample.Read(in1);
-            stream.CopyAnimationStreamMotion(in1);
             samples[2] = StreamSample.Read(stream);
+            stream.CopyAnimationStreamMotion(copyIndex == 0 ? in0 : in1);
+            samples[3] = StreamSample.Read(stream);
         }
 
         public void ProcessAnimation(AnimationStream stream)
         {
-            samples[3] = StreamSample.Read(stream);
+            samples[4] = StreamSample.Read(stream);
         }
     }
 
@@ -296,15 +298,23 @@ public static class PlayableRootMotionProbe
         RunLayerMixer("layer.additive10", clipA, clipB, weight1: 1.0f, additive: true, maskOutRoot: false);
         RunLayerMixer("layer.unanimatedRoot", clipA, clipChild, weight1: 1.0f, additive: false, maskOutRoot: false);
         RunLayerMixer("layer.maskedOutRoot", clipA, clipB, weight1: 1.0f, additive: false, maskOutRoot: true);
+        var clipBScale = MakeRootClip("ClipBScale", new Vector3(0f, 0f, 3f), new Vector3(90f, 0f, 0f), useEulerCurve: true, loop: true);
+        clipBScale.SetCurve("", typeof(Transform), "m_LocalScale.x", AnimationCurve.Linear(0f, 1f, 1f, 3f));
+        clipBScale.SetCurve("Child", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Linear(0f, 0f, 1f, 5f));
+        RunLayerMixer("layer.maskedOutRootOff", clipA, clipBScale, weight1: 1.0f, additive: false, maskOutRoot: true, applyRootMotion: false, recordExtra: true);
+        RunLayerMixer("layer.maskedOutRootScale", clipA, clipBScale, weight1: 1.0f, additive: false, maskOutRoot: true, applyRootMotion: true, recordExtra: true);
 
         RunControllerJob("ctrlJob.read", clipA, writeOverride: false);
         RunControllerJob("ctrlJob.override", clipA, writeOverride: true);
 
-        RunCopyMotion("copyMotion.twoInputs", clipA, clipB);
+        RunCopyMotion("copyMotion.copyIn0", clipA, clipB, copyIndex: 0);
+        RunCopyMotion("copyMotion.copyIn1", clipA, clipB, copyIndex: 1);
         RunNoProcessInputs("noProcessInputs.setVel", clipA);
 
         RunWeightedOutputs("outputs.singleHalf", clipA, clipB, twoOutputs: false);
         RunWeightedOutputs("outputs.twoBlend", clipA, clipB, twoOutputs: true);
+
+        Object.DestroyImmediate(clipBScale);
 
         Object.DestroyImmediate(clipA);
         Object.DestroyImmediate(clipB);
@@ -392,9 +402,9 @@ public static class PlayableRootMotionProbe
         }
     }
 
-    static void RunLayerMixer(string prefix, AnimationClip clip0, AnimationClip clip1, float weight1, bool additive, bool maskOutRoot)
+    static void RunLayerMixer(string prefix, AnimationClip clip0, AnimationClip clip1, float weight1, bool additive, bool maskOutRoot, bool applyRootMotion = true, bool recordExtra = false)
     {
-        var (parent, actor, anim) = MakeRig(prefix, scaledParent: true, applyRootMotion: true);
+        var (parent, actor, anim) = MakeRig(prefix, scaledParent: true, applyRootMotion: applyRootMotion);
         var rootOut = new NativeArray<StreamSample>(2, Allocator.Persistent);
         var animOut = new NativeArray<StreamSample>(1, Allocator.Persistent);
         var mask = maskOutRoot ? new AvatarMask() : null;
@@ -429,6 +439,13 @@ public static class PlayableRootMotionProbe
             PutMotion($"{prefix}.root", rootOut[0]);
             PutMotion($"{prefix}.anim", animOut[0]);
             PutAnimator(prefix, actor, anim);
+            if (recordExtra)
+            {
+                PutV3($"{prefix}.localPos", actor.localPosition);
+                PutQ($"{prefix}.localRot", actor.localRotation);
+                PutV3($"{prefix}.localScale", actor.localScale);
+                PutV3($"{prefix}.childPos", actor.Find("Child").localPosition);
+            }
         }
         finally
         {
@@ -485,17 +502,17 @@ public static class PlayableRootMotionProbe
         }
     }
 
-    static void RunCopyMotion(string prefix, AnimationClip clipA, AnimationClip clipB)
+    static void RunCopyMotion(string prefix, AnimationClip clipA, AnimationClip clipB, int copyIndex)
     {
         var (parent, actor, anim) = MakeRig(prefix, scaledParent: true, applyRootMotion: true);
-        var samples = new NativeArray<StreamSample>(4, Allocator.Persistent);
+        var samples = new NativeArray<StreamSample>(5, Allocator.Persistent);
         var graph = PlayableGraph.Create(prefix);
         try
         {
             graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
             var cpA = AnimationClipPlayable.Create(graph, clipA);
             var cpB = AnimationClipPlayable.Create(graph, clipB);
-            var job = AnimationScriptPlayable.Create(graph, new CopySecondInputJob { samples = samples }, 2);
+            var job = AnimationScriptPlayable.Create(graph, new CopyInputJob { copyIndex = copyIndex, samples = samples }, 2);
             job.ConnectInput(0, cpA, 0, 0.3f);
             job.ConnectInput(1, cpB, 0, 0.7f);
             AnimationPlayableOutput.Create(graph, "Out", anim).SetSourcePlayable(job);
@@ -505,8 +522,9 @@ public static class PlayableRootMotionProbe
             graph.Evaluate(0.4f);
             PutMotion($"{prefix}.in0", samples[0]);
             PutMotion($"{prefix}.in1", samples[1]);
-            PutMotion($"{prefix}.copied", samples[2]);
-            PutMotion($"{prefix}.anim", samples[3]);
+            PutMotion($"{prefix}.before", samples[2]);
+            PutMotion($"{prefix}.copied", samples[3]);
+            PutMotion($"{prefix}.anim", samples[4]);
             PutAnimator(prefix, actor, anim);
         }
         finally

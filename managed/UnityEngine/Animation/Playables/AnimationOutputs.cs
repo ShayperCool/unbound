@@ -640,26 +640,37 @@ namespace Unbound.Runtime.Playables
             }
         }
 
-        internal static void CaptureRootPoseRotation(AnimationEvaluation e, AnimStream s)
+        internal static bool TryReadRootRotation(AnimationBindings b, AnimStream s, Transform root, bool useBindDefaults, out Quaternion rotation)
         {
-            if (!Compat.AnimationStreamVelocityWrites || e.Animator == null || e.Bindings == null) return;
-            var b = e.Bindings;
-            var root = e.Animator.transform;
-            if (root == null) return;
+            rotation = Quaternion.identity;
+            if (b == null || root == null) return false;
             int rot = b.ChannelOf(root, "rotation");
             if (rot >= 0 && rot + 3 < s.FloatCount && s.Animated[rot])
             {
-                s.RootPoseRotation = QuaternionMath.Normalize(Q(s.Values, rot));
-                s.HasRootPoseRotation = true;
-                return;
+                rotation = QuaternionMath.Normalize(Q(s.Values, rot));
+                return true;
             }
             int euler = b.ChannelOf(root, "euler");
             if (euler >= 0 && euler + 2 < s.FloatCount && (s.Animated[euler] || s.Animated[euler + 1] || s.Animated[euler + 2]))
             {
-                float ex = s.Animated[euler] ? s.Values[euler] : b.Defaults[euler];
-                float ey = s.Animated[euler + 1] ? s.Values[euler + 1] : b.Defaults[euler + 1];
-                float ez = s.Animated[euler + 2] ? s.Values[euler + 2] : b.Defaults[euler + 2];
-                s.RootPoseRotation = Quaternion.Euler(ex, ey, ez);
+                var defEuler = useBindDefaults
+                    ? new Vector3(b.Defaults[euler], b.Defaults[euler + 1], b.Defaults[euler + 2])
+                    : root.localEulerAngles;
+                float ex = s.Animated[euler] ? s.Values[euler] : defEuler.x;
+                float ey = s.Animated[euler + 1] ? s.Values[euler + 1] : defEuler.y;
+                float ez = s.Animated[euler + 2] ? s.Values[euler + 2] : defEuler.z;
+                rotation = Quaternion.Euler(ex, ey, ez);
+                return true;
+            }
+            return false;
+        }
+
+        internal static void CaptureRootPoseRotation(AnimationEvaluation e, AnimStream s)
+        {
+            if (!Compat.AnimationStreamVelocityWrites || e.Animator == null || e.Bindings == null) return;
+            if (TryReadRootRotation(e.Bindings, s, e.Animator.transform, useBindDefaults: true, out var rotation))
+            {
+                s.RootPoseRotation = rotation;
                 s.HasRootPoseRotation = true;
             }
         }
@@ -1078,7 +1089,8 @@ namespace Unbound.Runtime.Playables
                 var source = (o.Engine as AnimationOutputState)?.StreamSource ?? AnimationStreamSource.DefaultValues;
                 e.AdditiveBodyController = e.MotionMode == RootMotionMode.Human && e.m_ExplicitEvaluation
                     && o.Graph.UpdateMode == DirectorUpdateMode.Manual ? o.Source.Kind as ControllerKind : null;
-                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites && !animator.isHuman;
+                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites && !animator.isHuman
+                    && source != AnimationStreamSource.PreviousInputs;
                 bool directManualHumanJob = e.MotionMode == RootMotionMode.Human && o.Graph.UpdateMode == DirectorUpdateMode.Manual
                     && o.Weight == 1f && source == AnimationStreamSource.DefaultValues && JobKind.HasSingleHumanClipInput(o.Source);
                 e.UsesMeasuredKinematicJobRoot = Compat.HumanStreamKinematicBodyRoot && directManualHumanJob;

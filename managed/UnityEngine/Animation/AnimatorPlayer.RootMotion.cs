@@ -159,7 +159,7 @@ namespace Unbound.Runtime
             if (human != null) delta *= animator.humanScale;
             animator.m_DeltaPosition = animator.m_MotionRootRotation * Vector3.Scale(scale, delta);
             animator.m_DeltaRotation = turn;
-            MatchStep(animator, scale, pos, rot);
+            MatchStep(animator, scale, pos, rot, euler);
             if (human != null)
             {
                 var moved = animator.m_MotionRootPosition + animator.m_DeltaPosition;
@@ -291,14 +291,6 @@ namespace Unbound.Runtime
             return hold;
         }
 
-        /// <summary>A controller playable's root motion as an animation stream reports it
-        /// (AnimationStream.velocity and angularVelocity): the contribution deltas of the evaluation
-        /// that just built this player's layer poses, converted as the Animator's own root motion is,
-        /// over the stream's delta time. Nothing moves and target matching does not take part. Zero
-        /// motion when the Animator requests none (applyRootMotion off and no OnAnimatorMove).
-        /// <paramref name="start"/>/<paramref name="startRotation"/> are the root's current pose in
-        /// the root motion convention of <see cref="Animator.CaptureRootMotionPose"/>. False when
-        /// humanoid clips play: their stream root motion is not computed.</summary>
         /// <summary>Raw local-frame generic root motion delta and turn for this controller's last
         /// evaluation, without world-space scale/rotation conversion (matches the Unity 6000.0.71f1
         /// Editor, tests/projects/playablerootmotion ctrlJob.*). False when humanoid clips play.</summary>
@@ -324,30 +316,26 @@ namespace Unbound.Runtime
             return true;
         }
 
+        /// <summary>A controller playable's root motion as an animation stream reports it
+        /// (AnimationStream.velocity and angularVelocity): the contribution deltas of the evaluation
+        /// that just built this player's layer poses, converted as the Animator's own root motion is,
+        /// over the stream's delta time. Nothing moves and target matching does not take part. Zero
+        /// motion when the Animator requests none (applyRootMotion off and no OnAnimatorMove).
+        /// <paramref name="start"/>/<paramref name="startRotation"/> are the root's current pose in
+        /// the root motion convention of <see cref="Animator.CaptureRootMotionPose"/>. False when
+        /// humanoid clips play: their stream root motion is not computed.</summary>
         internal bool StreamRootMotion(float deltaTime, out Vector3 start, out Quaternion startRotation,
             out Vector3 velocity, out Vector3 angularVelocity, bool genericBaseOnly = false)
         {
             velocity = Vector3.zero;
             angularVelocity = Vector3.zero;
-            var animator = m_Animator;
-            var t = animator.transform;
+            var t = m_Animator.transform;
             var parent = t.parent;
             // The convention of Animator.SyncRootPose (the animation stream's root composition).
             start = parent == null ? t.localPosition
                 : parent.position + parent.rotation * Vector3.Scale(parent.lossyScale, t.localPosition);
             startRotation = parent == null ? t.localRotation : parent.rotation * t.localRotation;
-            if (!genericBaseOnly)
-            {
-                foreach (var (_, _, _, clip, _, _) in m_Contributions)
-                    if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator)) return false;
-            }
-            int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
-            if (!animator.m_ApplyRootMotion && !MoveCallbacks.Any(animator))
-            {
-                KeepRootSteps(pos, rot);
-                return true;
-            }
-            var (delta, turn) = ContributionMotion(pos, rot, genericBaseOnly);
+            if (!GenericLocalRootMotion(out var delta, out var turn, genericBaseOnly)) return false;
             RootVelocities(startRotation * Vector3.Scale(RootMotionScale(t), delta), turn, startRotation, deltaTime,
                 out velocity, out angularVelocity);
             return true;
@@ -505,7 +493,7 @@ namespace Unbound.Runtime
         /// <summary>Target matching of a generic rig: every target is the root, which the base
         /// layer's motion would bring from the previous time to the end of the match (the goals with
         /// their orientation offset).</summary>
-        void MatchStep(Animator animator, Vector3 scale, int pos, int rot)
+        void MatchStep(Animator animator, Vector3 scale, int pos, int rot, int euler = -1)
         {
             if (!MatchProgress(animator, out var match, out double from, out double to, out float share)) return;
             var run = Layers[0].Current;
@@ -517,7 +505,7 @@ namespace Unbound.Runtime
                 if (layerIndex != 0 || contribution != run || weight <= 0f) continue;
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
                 var (d, q) = MotionDelta(Bindings.Bind(clip), clip, ClipSampling.StateClipNormalized(from, clip.length) + offset,
-                    ClipSampling.StateClipNormalized(match.Finish || match.PredictCurrentPose ? to : match.End, clip.length) + offset, pos, rot);
+                    ClipSampling.StateClipNormalized(match.Finish || match.PredictCurrentPose ? to : match.End, clip.length) + offset, pos, rot, euler);
                 toEnd += d * weight;
                 turnToEnd *= QuaternionMath.Slerp(Quaternion.identity, q, Mathf.Clamp01(weight));
             }
@@ -654,6 +642,11 @@ namespace Unbound.Runtime
             var pose = m_RootScratch ??= new AnimationPose();
             pose.Reset(Bindings.FloatCount, Bindings.ObjectCount);
             ClipSampling.Sample(bound, time, 1f, pose);
+            return SampleRootPose(pose, pos, rot, euler);
+        }
+
+        internal static (Vector3, Quaternion) SampleRootPose(AnimationPose pose, int pos, int rot, int euler)
+        {
             var p = Vector3.zero;
             if (pos >= 0 && pose.Weight[pos] > 0f)
                 p = new Vector3(pose.Value[pos] / pose.Weight[pos], pose.Value[pos + 1] / Math.Max(pose.Weight[pos + 1], 1e-6f), pose.Value[pos + 2] / Math.Max(pose.Weight[pos + 2], 1e-6f));
