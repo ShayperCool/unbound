@@ -476,6 +476,7 @@ impl Engine {
             let mut mixer = self.mixer();
             let device_channels = device.as_ref().map(|d| d.channels());
             mixer.reconfigure(self.mixer_config(requested, rate, device_channels))?;
+            mixer.requested_speaker_mode = requested.speaker_mode;
             mixer.discard_output = device.is_none();
             self.clock.store(&mixer);
         }
