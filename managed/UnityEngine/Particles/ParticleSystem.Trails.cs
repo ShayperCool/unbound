@@ -128,7 +128,9 @@ namespace UnityEngine
         internal void ReservePlayParticleCapacity()
         {
             float maxLife = Mathf.Max(0f, m_Main.startLifetime.MaxValue);
-            float rate = m_Emission.enabled ? Mathf.Max(0f, m_Emission.rateOverTime.MaxValue) : 0f;
+            float rate = m_Emission.enabled
+                ? Mathf.Max(0f, m_Emission.rateOverTime.MaxValue) + Mathf.Max(0f, m_Emission.rateOverDistance.MaxValue)
+                : 0f;
             double estimated = Math.Ceiling(rate * maxLife);
             if (m_Emission.enabled && m_Emission.bursts != null)
             {
@@ -165,8 +167,10 @@ namespace UnityEngine
             m_TrailStorageParticles = Math.Max(m_TrailStorageParticles, stepSlots);
         }
 
-        /// <summary>A newborn particle gets its trail (or not, by the ratio).</summary>
-        void StartTrail(ref Particle p, Vector3? birthPosition = null)
+        /// <summary>A newborn particle gets its trail (or not, by the ratio). On 6000.0,
+        /// <see cref="Emit(int)"/> seeds the initial trail point immediately at birth while
+        /// <see cref="Emit(EmitParams, int)"/> waits for the first simulation step.</summary>
+        void StartTrail(ref Particle p, Vector3? birthPosition = null, bool seedInitialPoint = false)
         {
             p.m_TrailId = 0;
             if (!m_Trails.enabled) return;
@@ -176,6 +180,12 @@ namespace UnityEngine
             var trail = NewTrail(ref p);
             p.m_TrailId = AddTrail(trail) + 1;
             trail.BirthPosition = birthPosition.HasValue ? TrailSpacePoint(birthPosition.Value) : null;
+            if (seedInitialPoint)
+            {
+                trail.Points.Add(trail.Head);
+                trail.Times.Add((float)m_TrailTime);
+                m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
+            }
         }
 
         /// <summary>A particle written into a live slot keeps the slot's trail, or its lack of one
@@ -256,6 +266,9 @@ namespace UnityEngine
                 TrailRandom(p.m_RandomSeed, 0x591bc05cu))), color);
         }
 
+        static bool TrailPointExpired(double now, float stamp, float lifetime, bool measured) =>
+            measured ? now - stamp > lifetime : (float)now - stamp > lifetime;
+
         /// <summary>After a step: each trail takes a point where its particle moved far enough and
         /// drops the points that lived out their time; orphaned trails only fade.</summary>
         void UpdateTrails()
@@ -263,7 +276,8 @@ namespace UnityEngine
             if (m_TrailList.Count == 0) return;
             EnsureTrailStorageForCount();
             float minDistance = Mathf.Max(m_Trails.minVertexDistance, 0f);
-            double now = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured ? m_TrailTime : (float)m_TrailTime;
+            bool measuredClock = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
+            double now = m_TrailTime;
             for (int i = 0; i < m_Count; i++)
             {
                 ref var p = ref m_Particles[i];
@@ -277,7 +291,7 @@ namespace UnityEngine
                 // distance it has not covered since) restarts its trail at its head: the expired
                 // points go, without a cut tail, and a point is taken whatever the distance
                 // (6000.0.71f1, tests/projects/particletrails cap/*/die0ntmv0.29, 3 and 0.31 alike).
-                bool stale = newest >= 0 && now - trail.Times[newest] > trail.Lifetime;
+                bool stale = newest >= 0 && TrailPointExpired(now, trail.Times[newest], trail.Lifetime, measuredClock);
                 if (stale)
                 {
                     trail.Points.Clear();
@@ -298,7 +312,7 @@ namespace UnityEngine
                 if (trail == null) continue;
                 if (trail.Spent) continue;
                 int expired = 0;
-                while (expired < trail.Times.Count && now - trail.Times[expired] > trail.Lifetime) expired++;
+                while (expired < trail.Times.Count && TrailPointExpired(now, trail.Times[expired], trail.Lifetime, measuredClock)) expired++;
                 if (expired == trail.Times.Count && trail.Orphan)
                 {
                     trail.Points.Clear();
