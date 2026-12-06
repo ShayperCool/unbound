@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 107;
+        internal const uint CurrentVersion = 108;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -271,5 +271,15 @@ namespace Unbound.Runtime
         /// else 0.
         /// </summary>
         internal delegate* unmanaged<ulong, byte*, int, byte*, int, float*, int, int> AudioMixerEffectGetFloatBuffer;
+        /// <summary>
+        /// Returns the latest 1-based `Command::EndFrame` sequence submitted to the render backend
+        /// (0 when no GPU frame has been submitted or no GPU backend is active).
+        /// </summary>
+        internal delegate* unmanaged<ulong> GpuSubmittedFrameId;
+        /// <summary>
+        /// Returns the completed GPU execution duration in nanoseconds for the rendered frame with
+        /// 1-based `gpu_frame_id`, or 0 when unavailable or not yet completed on the GPU.
+        /// </summary>
+        internal delegate* unmanaged<ulong, ulong> GpuFrameTimeNs;
     }
 }

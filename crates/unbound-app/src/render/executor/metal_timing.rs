@@ -1,0 +1,530 @@
+//! Metal hardware GPU frame timing for `UnityEngine.FrameTimingManager` on macOS.
+//!
+//! Each submitted `wgpu` command batch on the Metal queue is bracketed by lightweight marker
+//! command buffers on the same `MTLCommandQueue` (whose command buffers execute in strict FIFO
+//! submission order). Marker completion handlers read hardware `GPUStartTime` and `GPUEndTime`
+//! and accumulate per-frame GPU duration in nanoseconds into a fixed lock-free atomic ring
+//! indexed by 1-based `Command::EndFrame` sequence number. When a rendered frame has no `wgpu`
+//! submissions, `end_frame` commits a single marker command buffer so idle frames still measure
+//! real GPU execution time, matching the Unity 6000.0.71f1 macOS Metal Editor
+//! (`tests/projects/macframetiming`, `tests/projects/asyncread`).
+use block2::RcBlock;
+use objc2::Message;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLDevice, MTLResourceOptions,
+};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use wgpu::hal::api::Metal;
+
+/// Fixed ring of recent frames (covers the 32-frame history plus the 4-frame delay with margin).
+const FRAME_SLOTS: usize = 64;
+
+/// Fixed ring of in-flight bracketed GPU submissions (zero per-frame heap collections).
+const SUBMISSION_SLOTS: usize = 256;
+
+/// Lock-free per-frame GPU duration accumulator.
+struct FrameSlot {
+    /// 1-based `Command::EndFrame` sequence number currently occupying this slot (0: empty).
+    frame_id: AtomicU64,
+    /// Accumulated completed GPU duration in nanoseconds for `frame_id`.
+    gpu_ns: AtomicU64,
+    /// Number of timed submissions still awaiting Metal GPU completion for `frame_id`.
+    pending: AtomicU32,
+    /// Set once `Command::EndFrame` has finished submitting all GPU work for `frame_id`.
+    finalized: AtomicBool,
+}
+
+impl FrameSlot {
+    const fn new() -> Self {
+        Self {
+            frame_id: AtomicU64::new(0),
+            gpu_ns: AtomicU64::new(0),
+            pending: AtomicU32::new(0),
+            finalized: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Lock-free start/end timestamp handoff for one bracketed `queue.submit` batch.
+///
+/// Both completion handlers (`start_cb` and `end_cb`) race cleanly via `done.fetch_add(1, AcqRel)`:
+/// whichever handler finishes second sees `1`, reads both timestamps (synchronized by the
+/// release/acquire edge on `done`), accumulates `(end - start)` into the owning `FrameSlot`, and
+/// decrements `FrameSlot::pending`.
+struct SubmissionSlot {
+    /// Unique submission sequence number guarding against wrap-around reuse.
+    seq: AtomicU64,
+    /// `GPUStartTime` seconds bit-cast as `u64` (`0` when unavailable).
+    start_bits: AtomicU64,
+    /// `GPUEndTime` seconds bit-cast as `u64` (`0` when unavailable).
+    end_bits: AtomicU64,
+    /// Completion barrier counter: 0 -> 1 -> 2.
+    done: AtomicU8,
+}
+
+impl SubmissionSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            start_bits: AtomicU64::new(0),
+            end_bits: AtomicU64::new(0),
+            done: AtomicU8::new(0),
+        }
+    }
+}
+
+/// Lock-free ring shared between the Metal completion handlers, the render thread, and the game
+/// thread's `FrameTimingManager` queries.
+pub struct MetalGpuTimingRing {
+    frames: [FrameSlot; FRAME_SLOTS],
+    submissions: [SubmissionSlot; SUBMISSION_SLOTS],
+    next_submission_seq: AtomicU64,
+}
+
+impl MetalGpuTimingRing {
+    pub fn new() -> Self {
+        Self {
+            frames: [const { FrameSlot::new() }; FRAME_SLOTS],
+            submissions: [const { SubmissionSlot::new() }; SUBMISSION_SLOTS],
+            next_submission_seq: AtomicU64::new(1),
+        }
+    }
+
+    fn frame_slot(&self, frame_id: u64) -> &FrameSlot {
+        &self.frames[(frame_id as usize) % FRAME_SLOTS]
+    }
+
+    /// Prepares the ring slot for a new 1-based `frame_id` before any submission enters it.
+    fn prepare_frame(&self, frame_id: u64) {
+        let slot = self.frame_slot(frame_id);
+        slot.finalized.store(false, Ordering::Release);
+        // Clear `frame_id` to 0 first so any very old completion handler from 64 frames ago
+        // observes a mismatch and exits without touching the reset counters.
+        slot.frame_id.store(0, Ordering::Release);
+        slot.gpu_ns.store(0, Ordering::Relaxed);
+        slot.pending.store(0, Ordering::Relaxed);
+        slot.frame_id.store(frame_id, Ordering::Release);
+    }
+
+    /// Reserves a `SubmissionSlot` and increments `pending` on `frame_id`'s slot.
+    fn begin_submission(&self, frame_id: u64) -> (usize, u64) {
+        let slot = self.frame_slot(frame_id);
+        slot.pending.fetch_add(1, Ordering::AcqRel);
+        let seq = self.next_submission_seq.fetch_add(1, Ordering::Relaxed);
+        let idx = (seq as usize) % SUBMISSION_SLOTS;
+        let sub = &self.submissions[idx];
+        sub.seq.store(0, Ordering::Release);
+        sub.start_bits.store(0, Ordering::Relaxed);
+        sub.end_bits.store(0, Ordering::Relaxed);
+        sub.done.store(0, Ordering::Relaxed);
+        sub.seq.store(seq, Ordering::Release);
+        (idx, seq)
+    }
+
+    /// Cancels a reserved submission when a Metal command buffer could not be created.
+    #[cfg(test)]
+    fn cancel_submission(&self, frame_id: u64, sub_idx: usize, seq: u64) {
+        let sub = &self.submissions[sub_idx];
+        if sub.seq.load(Ordering::Acquire) == seq {
+            sub.seq.store(0, Ordering::Release);
+        }
+        let slot = self.frame_slot(frame_id);
+        if slot.frame_id.load(Ordering::Acquire) == frame_id {
+            slot.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Records the start timestamp (`GPUStartTime` in seconds) for a bracketed submission.
+    fn record_start(&self, frame_id: u64, sub_idx: usize, seq: u64, start_secs: f64) {
+        let sub = &self.submissions[sub_idx];
+        if sub.seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let bits = if start_secs.is_finite() && start_secs > 0.0 {
+            start_secs.to_bits()
+        } else {
+            0
+        };
+        sub.start_bits.store(bits, Ordering::Relaxed);
+        if sub.done.fetch_add(1, Ordering::AcqRel) == 1 {
+            let end_bits = sub.end_bits.load(Ordering::Relaxed);
+            if sub.seq.load(Ordering::Acquire) == seq {
+                self.complete_interval(frame_id, bits, end_bits);
+            }
+        }
+    }
+
+    /// Records the end timestamp (`GPUEndTime` in seconds) for a bracketed submission.
+    fn record_end(&self, frame_id: u64, sub_idx: usize, seq: u64, end_secs: f64) {
+        let sub = &self.submissions[sub_idx];
+        if sub.seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let bits = if end_secs.is_finite() && end_secs > 0.0 {
+            end_secs.to_bits()
+        } else {
+            0
+        };
+        sub.end_bits.store(bits, Ordering::Relaxed);
+        if sub.done.fetch_add(1, Ordering::AcqRel) == 1 {
+            let start_bits = sub.start_bits.load(Ordering::Relaxed);
+            if sub.seq.load(Ordering::Acquire) == seq {
+                self.complete_interval(frame_id, start_bits, bits);
+            }
+        }
+    }
+
+    /// Records a single-command-buffer duration (`start_secs..end_secs`) directly on `frame_id`.
+    fn complete_single(&self, frame_id: u64, start_secs: f64, end_secs: f64) {
+        let start_bits = if start_secs.is_finite() && start_secs > 0.0 {
+            start_secs.to_bits()
+        } else {
+            0
+        };
+        let end_bits = if end_secs.is_finite() && end_secs > 0.0 {
+            end_secs.to_bits()
+        } else {
+            0
+        };
+        self.complete_interval(frame_id, start_bits, end_bits);
+    }
+
+    fn complete_interval(&self, frame_id: u64, start_bits: u64, end_bits: u64) {
+        let slot = self.frame_slot(frame_id);
+        if slot.frame_id.load(Ordering::Acquire) != frame_id {
+            return;
+        }
+        let delta_ns = duration_ns(start_bits, end_bits);
+        if delta_ns > 0 {
+            slot.gpu_ns.fetch_add(delta_ns, Ordering::AcqRel);
+        }
+        if slot.frame_id.load(Ordering::Acquire) == frame_id {
+            slot.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn finalize_frame(&self, frame_id: u64) {
+        let slot = self.frame_slot(frame_id);
+        if slot.frame_id.load(Ordering::Acquire) == frame_id {
+            slot.finalized.store(true, Ordering::Release);
+        }
+    }
+
+    /// Completed GPU execution duration in nanoseconds for `frame_id`, or `0` when the frame has
+    /// not yet finished on the GPU, has been evicted, or `frame_id == 0`.
+    pub fn gpu_frame_time_ns(&self, frame_id: u64) -> u64 {
+        if frame_id == 0 {
+            return 0;
+        }
+        let slot = self.frame_slot(frame_id);
+        if slot.frame_id.load(Ordering::Acquire) != frame_id {
+            return 0;
+        }
+        if !slot.finalized.load(Ordering::Acquire) {
+            return 0;
+        }
+        if slot.pending.load(Ordering::Acquire) != 0 {
+            return 0;
+        }
+        let ns = slot.gpu_ns.load(Ordering::Acquire);
+        if slot.frame_id.load(Ordering::Acquire) != frame_id {
+            return 0;
+        }
+        ns
+    }
+}
+
+fn duration_ns(start_bits: u64, end_bits: u64) -> u64 {
+    if start_bits == 0 || end_bits == 0 {
+        return 0;
+    }
+    let start = f64::from_bits(start_bits);
+    let end = f64::from_bits(end_bits);
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return 0;
+    }
+    let ns = (end - start) * 1e9;
+    if !ns.is_finite() || ns <= 0.0 {
+        return 0;
+    }
+    ns.round().min(u64::MAX as f64) as u64
+}
+
+/// Number of GPU frames allowed in flight on Metal before `end_frame` waits for the oldest one.
+/// Combined with `GpuBackend`'s 1-frame render-thread queue (`MAX_IN_FLIGHT_FRAMES = 1`), this
+/// bounds total in-flight frames to 3 (matching Metal's triple-buffered pipeline) and guarantees
+/// completed hardware GPU timestamps are available within `FrameTimingManager`'s 4-frame delay
+/// even when running unpaced (`vSyncCount = 0` or `--frames`).
+const MAX_GPU_FRAMES_IN_FLIGHT: usize = 2;
+
+/// Owned Metal command queue and tiny private scratch buffer used by [`UnityRenderer`] to bracket
+/// GPU submissions on macOS.
+///
+/// SAFETY: Metal devices, command queues and private buffers may be held and used across threads
+/// (as wgpu's Metal backend holds them).
+pub(super) struct MetalFrameTiming {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
+    ring: Arc<MetalGpuTimingRing>,
+    next_frame_id: u64,
+    frame_prepared: bool,
+    frame_had_submission: bool,
+    last_cb_in_frame: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    in_flight: [Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>; MAX_GPU_FRAMES_IN_FLIGHT],
+}
+
+// SAFETY: `MTLCommandQueue` and `MTLBuffer` are thread-safe Metal objects; `MetalFrameTiming` is
+// owned by `UnityRenderer` (moving between threads only via synchronized `Backend` ownership).
+unsafe impl Send for MetalFrameTiming {}
+
+impl MetalFrameTiming {
+    /// Creates Metal GPU timing resources from `wgpu`'s active Metal device and queue, or `None`
+    /// when the renderer is not using Metal.
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let raw_device = unsafe { device.as_hal::<Metal>() }?.raw_device().clone();
+        let raw_queue = unsafe { queue.as_hal::<Metal>() }?.as_raw().retain();
+        let scratch =
+            raw_device.newBufferWithLength_options(4, MTLResourceOptions::StorageModePrivate)?;
+        Some(Self {
+            queue: raw_queue,
+            scratch,
+            ring: Arc::new(MetalGpuTimingRing::new()),
+            next_frame_id: 1,
+            frame_prepared: false,
+            frame_had_submission: false,
+            last_cb_in_frame: None,
+            in_flight: [const { None }; MAX_GPU_FRAMES_IN_FLIGHT],
+        })
+    }
+
+    pub(super) fn ring(&self) -> Arc<MetalGpuTimingRing> {
+        Arc::clone(&self.ring)
+    }
+
+    fn ensure_prepared(&mut self) {
+        if !self.frame_prepared {
+            self.ring.prepare_frame(self.next_frame_id);
+            self.frame_prepared = true;
+        }
+    }
+
+    /// Encodes a 1-byte blit fill into `self.scratch` so Metal populates hardware `GPUStartTime`
+    /// and `GPUEndTime` on the command buffer.
+    fn make_marker(&self) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let cb = self.queue.commandBufferWithUnretainedReferences()?;
+        let blit = cb.blitCommandEncoder()?;
+        blit.fillBuffer_range_value(&self.scratch, NSRange::new(0, 1), 0);
+        blit.endEncoding();
+        Some(cb)
+    }
+
+    /// Brackets a `wgpu::Queue::submit` batch with start and end Metal marker command buffers and
+    /// returns the `wgpu::SubmissionIndex`.
+    pub(super) fn submit_timed<I>(
+        &mut self,
+        queue: &wgpu::Queue,
+        commands: I,
+    ) -> wgpu::SubmissionIndex
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+    {
+        self.ensure_prepared();
+        let frame_id = self.next_frame_id;
+        let Some(start_cb) = self.make_marker() else {
+            return queue.submit(commands);
+        };
+        let Some(end_cb) = self.make_marker() else {
+            return queue.submit(commands);
+        };
+        let (sub_idx, seq) = self.ring.begin_submission(frame_id);
+
+        let start_ring = Arc::clone(&self.ring);
+        let start_block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes a valid completed `MTLCommandBuffer` pointer to the handler.
+            let start = unsafe { cb.as_ref().GPUStartTime() };
+            start_ring.record_start(frame_id, sub_idx, seq, start);
+        });
+        // SAFETY: `start_block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
+        unsafe { start_cb.addCompletedHandler(RcBlock::as_ptr(&start_block)) };
+
+        let end_ring = Arc::clone(&self.ring);
+        let end_block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes a valid completed `MTLCommandBuffer` pointer to the handler.
+            let end = unsafe { cb.as_ref().GPUEndTime() };
+            end_ring.record_end(frame_id, sub_idx, seq, end);
+        });
+        // SAFETY: `end_block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
+        unsafe { end_cb.addCompletedHandler(RcBlock::as_ptr(&end_block)) };
+
+        start_cb.commit();
+        let index = queue.submit(commands);
+        end_cb.commit();
+        self.last_cb_in_frame = Some(end_cb);
+        self.frame_had_submission = true;
+        index
+    }
+
+    /// Finalizes the current rendered frame (`Command::EndFrame`), emitting one lightweight GPU
+    /// marker if no passes were submitted so idle frames still measure hardware GPU duration, and
+    /// waiting on the oldest in-flight GPU frame (`MAX_GPU_FRAMES_IN_FLIGHT` frames ago) to bound
+    /// GPU queue depth under unpaced workloads.
+    pub(super) fn end_frame(&mut self) {
+        self.ensure_prepared();
+        let frame_id = self.next_frame_id;
+        if !self.frame_had_submission
+            && let Some(marker_cb) = self.make_marker()
+        {
+            let slot = self.ring.frame_slot(frame_id);
+            slot.pending.fetch_add(1, Ordering::AcqRel);
+            let ring = Arc::clone(&self.ring);
+            let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes a valid completed `MTLCommandBuffer` pointer.
+                let (start, end) = unsafe {
+                    let r = cb.as_ref();
+                    (r.GPUStartTime(), r.GPUEndTime())
+                };
+                ring.complete_single(frame_id, start, end);
+            });
+            // SAFETY: `block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
+            unsafe { marker_cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            marker_cb.commit();
+            self.last_cb_in_frame = Some(marker_cb);
+        }
+        self.ring.finalize_frame(frame_id);
+        let slot = (frame_id as usize) % MAX_GPU_FRAMES_IN_FLIGHT;
+        if let Some(oldest) =
+            std::mem::replace(&mut self.in_flight[slot], self.last_cb_in_frame.take())
+        {
+            oldest.waitUntilCompleted();
+        }
+        self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        self.frame_prepared = false;
+        self.frame_had_submission = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_accumulates_multiple_submissions_and_handles_out_of_order_callbacks() {
+        let ring = MetalGpuTimingRing::new();
+        ring.prepare_frame(1);
+
+        // First submission: normal start -> end order (2.5 ms).
+        let (s1, seq1) = ring.begin_submission(1);
+        // Second submission: end arrives before start (1.25 ms).
+        let (s2, seq2) = ring.begin_submission(1);
+        ring.finalize_frame(1);
+
+        // Still pending until both submissions complete.
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+
+        ring.record_start(1, s1, seq1, 10.000);
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+        ring.record_end(1, s1, seq1, 10.0025);
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+
+        ring.record_end(1, s2, seq2, 10.00525);
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+        ring.record_start(1, s2, seq2, 10.004);
+
+        assert_eq!(ring.gpu_frame_time_ns(1), 3_750_000);
+    }
+
+    #[test]
+    fn ring_ignores_unfinalized_zero_and_stale_frames() {
+        let ring = MetalGpuTimingRing::new();
+        assert_eq!(ring.gpu_frame_time_ns(0), 0);
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+
+        ring.prepare_frame(1);
+        let (s1, seq1) = ring.begin_submission(1);
+        ring.record_start(1, s1, seq1, 5.0);
+        ring.record_end(1, s1, seq1, 5.001);
+        // Not finalized yet.
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+        ring.finalize_frame(1);
+        assert_eq!(ring.gpu_frame_time_ns(1), 1_000_000);
+
+        // Wrap around 64 frames later and reuse slot 1.
+        let reused_id = 1 + FRAME_SLOTS as u64;
+        ring.prepare_frame(reused_id);
+        let (s_old, seq_old) = (s1, seq1);
+        // A stale callback for frame 1 must not corrupt frame 65.
+        ring.record_start(1, s_old, seq_old, 1.0);
+        ring.record_end(1, s_old, seq_old, 2.0);
+        ring.finalize_frame(reused_id);
+
+        assert_eq!(ring.gpu_frame_time_ns(1), 0);
+        assert_eq!(ring.gpu_frame_time_ns(reused_id), 0);
+    }
+
+    #[test]
+    fn ring_clamps_invalid_or_non_monotonic_timestamps_and_completes_pending() {
+        let ring = MetalGpuTimingRing::new();
+        ring.prepare_frame(2);
+        let (s1, seq1) = ring.begin_submission(2);
+        let (s2, seq2) = ring.begin_submission(2);
+        ring.cancel_submission(2, s2, seq2);
+        ring.finalize_frame(2);
+
+        // Non-monotonic timestamps (end < start) contribute 0 ns and still complete pending.
+        ring.record_start(2, s1, seq1, 10.0);
+        ring.record_end(2, s1, seq1, 9.5);
+        assert_eq!(ring.gpu_frame_time_ns(2), 0);
+        assert_eq!(ring.frame_slot(2).pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn metal_device_records_positive_gpu_frame_time() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Some(adapter) =
+            bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .ok()
+        else {
+            return;
+        };
+        let (device, queue) =
+            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("Metal device");
+        let mut timing = MetalFrameTiming::new(&device, &queue).expect("MetalFrameTiming");
+        let ring = timing.ring();
+
+        // Idle frame (single marker in end_frame).
+        timing.end_frame();
+        // Submitted frame (bracketed empty encoder).
+        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        timing.submit_timed(&queue, [encoder.finish()]);
+        timing.end_frame();
+
+        // Wait up to 2 seconds for Metal GPU completion handlers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (ring.gpu_frame_time_ns(1) == 0 || ring.gpu_frame_time_ns(2) == 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ring.gpu_frame_time_ns(1) > 0,
+            "idle Metal frame should report > 0 ns"
+        );
+        assert!(
+            ring.gpu_frame_time_ns(2) > 0,
+            "submitted Metal frame should report > 0 ns"
+        );
+    }
+}
