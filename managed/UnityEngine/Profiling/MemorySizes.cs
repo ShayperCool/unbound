@@ -201,7 +201,10 @@ namespace Unbound.Runtime
         {
             var graphics = GraphicsFormatUtility.GetGraphicsFormat(format, false);
             if (graphics == GraphicsFormat.None) return 0;
-            bool decompressed = gpu && !SystemInfo.IsFormatSupported(graphics, GraphicsFormatUsage.Sample);
+            var sampleFormat = graphics == GraphicsFormatUtility.Texture2DAlpha8 ? GraphicsFormat.R8_UNorm
+                : graphics == GraphicsFormatUtility.Texture2DARGB32UNorm ? GraphicsFormat.B8G8R8A8_UNorm
+                : graphics;
+            bool decompressed = gpu && !SystemInfo.IsFormatSupported(sampleFormat, GraphicsFormatUsage.Sample);
             long size = 0;
             for (int i = 0; i < Math.Max(1, mips); i++)
             {

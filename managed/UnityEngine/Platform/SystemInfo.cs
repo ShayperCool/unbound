@@ -419,7 +419,8 @@ namespace UnityEngine
             // 8- and 16-bit formats, false for ASTC, PVRTC and YUY2: tests/projects/texturecompression
             // sys.tf.*).
             var graphics = GraphicsFormatUtility.GetGraphicsFormat(format, false);
-            if (graphics != GraphicsFormat.None && !GraphicsFormatUtility.IsIEEE754Format(graphics)
+            if (graphics != GraphicsFormat.None && graphics != GraphicsFormat.YUV2
+                && !GraphicsFormatUtility.IsIEEE754Format(graphics)
                 && !GraphicsFormatUtility.IsCompressedFormat(graphics))
                 return true;
             return IsFormatSupported(graphics, GraphicsFormatUsage.Sample);

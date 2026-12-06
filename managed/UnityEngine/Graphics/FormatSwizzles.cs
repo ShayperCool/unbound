@@ -24,6 +24,7 @@ namespace UnityEngine.Experimental.Rendering
 
         static readonly FormatSwizzle[] s_Rgba = { FormatSwizzle.FormatSwizzleR, FormatSwizzle.FormatSwizzleG, FormatSwizzle.FormatSwizzleB, FormatSwizzle.FormatSwizzleA };
         static readonly FormatSwizzle[] s_Bgra = { FormatSwizzle.FormatSwizzleB, FormatSwizzle.FormatSwizzleG, FormatSwizzle.FormatSwizzleR, FormatSwizzle.FormatSwizzleA };
+        static readonly FormatSwizzle[] s_Argb = { FormatSwizzle.FormatSwizzleA, FormatSwizzle.FormatSwizzleR, FormatSwizzle.FormatSwizzleG, FormatSwizzle.FormatSwizzleB };
 
         /// <summary>The swizzles of every named format, packed four to an int (a byte a channel),
         /// made once from the format descriptions on first use (a nested class, so the
@@ -45,9 +46,18 @@ namespace UnityEngine.Experimental.Rendering
             }
         }
 
-        static FormatSwizzle Swizzle(GraphicsFormat format, int channel) =>
-            Swizzles.Table.TryGetValue(format, out int packed) ? (FormatSwizzle)((packed >> (8 * channel)) & 0xFF)
+        static FormatSwizzle Swizzle(GraphicsFormat format, int channel)
+        {
+            if (Unbound.Runtime.Compat.DefaultConstructorStateMeasured)
+            {
+                if (format == Texture2DAlpha8)
+                    return channel == 3 ? FormatSwizzle.FormatSwizzleR : FormatSwizzle.FormatSwizzle0;
+                if (format == Texture2DARGB32UNorm || format == Texture2DARGB32SRGB)
+                    return s_Argb[channel];
+            }
+            return Swizzles.Table.TryGetValue(format, out int packed) ? (FormatSwizzle)((packed >> (8 * channel)) & 0xFF)
                 : channel == 3 ? FormatSwizzle.FormatSwizzle1 : FormatSwizzle.FormatSwizzle0;
+        }
 
         /// <summary>
         /// A format's channels read in order (blue first for the blue-first families); the
