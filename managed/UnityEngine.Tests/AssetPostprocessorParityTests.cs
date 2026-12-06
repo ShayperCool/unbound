@@ -439,5 +439,33 @@ namespace UnityEngine.Tests
             Assert.Empty(node.Get("events")?.Items ?? Array.Empty<YNode>());
             Assert.Empty(node.Get("curves")?.Items ?? Array.Empty<YNode>());
         }
+
+        [Fact]
+        public void ClipAnimationReplacingEventsDoesNotResurrectStaleObjectRef()
+        {
+            const string yaml =
+                "name: Take001\n" +
+                "takeName: Take001\n" +
+                "events:\n" +
+                "  - time: 0.2\n" +
+                "    functionName: OldEvent\n" +
+                "    data: \n" +
+                "    floatParameter: 0\n" +
+                "    intParameter: 0\n" +
+                "    messageOptions: 0\n" +
+                "    objectReferenceParameter: {fileID: 11400000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 2}\n";
+            var clip = ModelImporterClipAnimation.FromNode(UnityYamlText.ParseTopLevel(yaml).ToNode());
+            // Replacing events with a new instance (and a null slot) must not inherit the old ObjectRef.
+            clip.events = new AnimationEvent[]
+            {
+                new AnimationEvent { time = 0.5f, functionName = "NewEvent" },
+                null,
+            };
+            var serialized = clip.ToNode();
+            var ev = Assert.Single(serialized.Get("events")?.Seq() ?? Array.Empty<YNode>());
+            Assert.Equal("NewEvent", ev.Get("functionName")?.Scalar);
+            Assert.Equal("0", ev.Get("objectReferenceParameter")?.Get("fileID")?.Scalar);
+            Assert.Null(ev.Get("objectReferenceParameter")?.Get("guid"));
+        }
     }
 }
