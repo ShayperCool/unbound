@@ -302,5 +302,130 @@ namespace UnityEngine.Tests
             Assert.False(PerformanceReportingSettings.enabled);
             Assert.Equal(beforePerfSettings + 1, Hits("UnityEditor.Analytics.PerformanceReportingSettings.enabled"));
         }
+
+        struct CountingStruct
+        {
+            public int[] Calls;
+            public override string ToString()
+            {
+                Calls[0]++;
+                return "counted";
+            }
+        }
+
+        [Fact]
+        public void CustomEventFormatsStructOnceAndNegativeMaxPerHourDoesNotGrowQueue()
+        {
+            using var measured = TestRelease.Pin(TestRelease.Measured);
+            EditorServiceSettings.Configured = true;
+            var counter = new int[1];
+            Assert.Equal(AnalyticsResult.Ok, UnityEngine.Analytics.Analytics.CustomEvent("structEv",
+                new Dictionary<string, object> { ["s"] = new CountingStruct { Calls = counter }, ["c"] = '\u03b1' }));
+            Assert.Equal(1, counter[0]);
+
+            Assert.Equal(AnalyticsResult.Ok, UnityEngine.Analytics.Analytics.RegisterEvent("unlimited", -1, 10, "unity.test"));
+            for (int i = 0; i < 20; i++)
+                Assert.Equal(AnalyticsResult.Ok, UnityEngine.Analytics.Analytics.SendEvent("unlimited", new Dictionary<string, object>()));
+            var regDict = (System.Collections.IDictionary)AnalyticsRegisteredEvents.GetValue(null);
+            var entry = regDict[("unlimited", 1, "")];
+            var timestamps = (Queue<long>)entry.GetType().GetField("TimestampsMs", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(entry);
+            Assert.Empty(timestamps);
+        }
+
+        [Fact]
+        public void EditorAnalyticsSettingsColdNoOpReadsMutationsAndYamlEscaping()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var temp = Path.Combine(Path.GetTempPath(), "unbound-escfg-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(temp, "ProjectSettings"));
+                const string yaml =
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!310 &1\nUnityConnectSettings:\n" +
+                    "  m_ObjectHideFlags: 0\n  m_Enabled: 1\n  m_EventUrl: http://127.0.0.1:9/ev\n" +
+                    "  m_ConfigUrl: http://127.0.0.1:9/cfg\n  m_DashboardUrl: http://127.0.0.1:9/dash\n" +
+                    "  UnityAnalyticsSettings:\n    m_Enabled: 1\n    m_TestMode: 1\n" +
+                    "    m_InitializeOnStartup: 0\n    m_PackageRequiringCoreStatsPresent: 1\n" +
+                    "  PerformanceReportingSettings:\n    m_Enabled: 1\n";
+                string assetPath = Path.Combine(temp, "ProjectSettings", "UnityConnectSettings.asset");
+                File.WriteAllText(assetPath, yaml);
+                ProjectInfo.ProjectPath = temp;
+                EditorSession.IsPlaying = true;
+                SettingsAssets.Reset();
+
+                using var measured = TestRelease.Pin(TestRelease.Measured);
+                var file = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
+                Assert.NotNull(file);
+
+                // Cold no-op writes on non-default disk values must neither warn nor dirty the asset.
+                int ignoredBefore = Hits("UnityEditor.Analytics.AnalyticsSettings.enabled")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.testMode")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.initializeOnStartup")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.packageRequiringCoreStatsPresent")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.eventUrl")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.configUrl")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.dashboardUrl")
+                    + Hits("UnityEditor.Analytics.PerformanceReportingSettings.enabled");
+
+                AnalyticsSettings.enabled = true;
+                AnalyticsSettings.testMode = true;
+                AnalyticsSettings.initializeOnStartup = false;
+                AnalyticsSettings.packageRequiringCoreStatsPresent = true;
+                AnalyticsSettings.eventUrl = "http://127.0.0.1:9/ev";
+                AnalyticsSettings.configUrl = "http://127.0.0.1:9/cfg";
+                AnalyticsSettings.dashboardUrl = "http://127.0.0.1:9/dash";
+                PerformanceReportingSettings.enabled = true;
+
+                Assert.False(file.Dirty);
+                int ignoredAfter = Hits("UnityEditor.Analytics.AnalyticsSettings.enabled")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.testMode")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.initializeOnStartup")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.packageRequiringCoreStatsPresent")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.eventUrl")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.configUrl")
+                    + Hits("UnityEditor.Analytics.AnalyticsSettings.dashboardUrl")
+                    + Hits("UnityEditor.Analytics.PerformanceReportingSettings.enabled");
+                Assert.Equal(ignoredBefore, ignoredAfter);
+
+                // Positive non-default reads.
+                Assert.True(AnalyticsSettings.enabled);
+                Assert.True(AnalyticsSettings.testMode);
+                Assert.False(AnalyticsSettings.initializeOnStartup);
+                Assert.True(AnalyticsSettings.packageRequiringCoreStatsPresent);
+                Assert.True(PerformanceReportingSettings.enabled);
+                Assert.Equal("http://127.0.0.1:9/ev", AnalyticsSettings.eventUrl);
+                Assert.Equal("http://127.0.0.1:9/cfg", AnalyticsSettings.configUrl);
+                Assert.Equal("http://127.0.0.1:9/dash", AnalyticsSettings.dashboardUrl);
+
+                // Live mutations in Edit mode including YAML-special characters round-trip cleanly.
+                EditorSession.IsPlaying = false;
+                const string specialUrl = "http://127.0.0.1:9/a: b #frag \"q\" ";
+                AnalyticsSettings.testMode = false;
+                AnalyticsSettings.initializeOnStartup = true;
+                AnalyticsSettings.packageRequiringCoreStatsPresent = false;
+                PerformanceReportingSettings.enabled = false;
+                AnalyticsSettings.eventUrl = specialUrl;
+                AnalyticsSettings.configUrl = "http://127.0.0.1:9/cfg2";
+                AnalyticsSettings.dashboardUrl = "http://127.0.0.1:9/dash2";
+                Assert.True(file.Dirty);
+
+                // Reparse written YAML to confirm valid escaping and exact values.
+                var parsed = UnityYamlText.Parse(UnityYamlText.Write(file.Documents));
+                var body = Assert.Single(parsed).Body.ToNode();
+                Assert.Equal(specialUrl, body.Str("m_EventUrl"));
+                Assert.Equal("http://127.0.0.1:9/cfg2", body.Str("m_ConfigUrl"));
+                Assert.Equal("http://127.0.0.1:9/dash2", body.Str("m_DashboardUrl"));
+                Assert.False(body.Get("UnityAnalyticsSettings").Bool("m_TestMode"));
+                Assert.True(body.Get("UnityAnalyticsSettings").Bool("m_InitializeOnStartup"));
+                Assert.False(body.Get("UnityAnalyticsSettings").Bool("m_PackageRequiringCoreStatsPresent"));
+                Assert.False(body.Get("PerformanceReportingSettings").Bool("m_Enabled"));
+            }
+            finally
+            {
+                SettingsAssets.Reset();
+                ProjectInfo.ProjectPath = prevProject;
+                if (Directory.Exists(temp)) Directory.Delete(temp, true);
+            }
+        }
     }
 }
