@@ -10,6 +10,7 @@
     "managed/UnityEngine/Graphics/Material.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "crates/unbound/src/declarations.rs",
+    "crates/unbound-assets/src/shader_tags.rs",
     "crates/unbound-app/src/shaderlab.rs",
     "crates/unbound-app/src/materials.rs",
     "crates/unbound-app/src/backend.rs",

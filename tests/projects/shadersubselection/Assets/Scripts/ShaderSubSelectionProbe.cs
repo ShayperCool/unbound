@@ -373,6 +373,7 @@ public class ShaderSubSelectionProbe : MonoBehaviour
             ("Probe/SubSel/MixedVertexLMRGBM", new[] { "VlmrDrop", "VlmrCustomSurvive", "VlmrSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedAlways", new[] { "AlwDrop", "AlwSib", "AlwCustomKeep", "AlwSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedPrepass", new[] { "PreBaseDrop", "PreBaseSame", "PreFinalSib", "PreCustomKeep", "PreSub1Keep" }, new[] { "SubId" }),
+            ("Probe/SubSel/MixedPrepassUsePass", new[] { "PreUpDrop", "DonorPreBase", "PreUpFinalKeep", "PreUpCustomKeep", "PreUpSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedPrepassFinal", new[] { "PreFinalDrop", "PreFinalSame", "PreBaseSib", "PreFCustomKeep", "PreFSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedDeferred", new[] { "DefDrop", "DefSib", "DefCustomKeep", "DefSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedMeta", new[] { "MetaDrop", "MetaSib", "MetaCustomKeep", "MetaSub1Keep" }, new[] { "SubId" }),
