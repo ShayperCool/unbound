@@ -61,6 +61,7 @@ namespace Unbound.Tests
             try
             {
                 string swVers = RunTool("/usr/bin/sw_vers", "-productVersion").Trim();
+                if (swVers.Split('.').Length == 2) swVers += ".0";
                 Assert.Equal("Mac OS X " + swVers, SystemInfo.operatingSystem);
                 Assert.Equal(OperatingSystemFamily.MacOSX, SystemInfo.operatingSystemFamily);
                 Assert.Equal(DeviceType.Desktop, SystemInfo.deviceType);
@@ -186,6 +187,7 @@ namespace Unbound.Tests
                 "\"metal\":{\"name\":\"Apple M3 Max\",\"vendor\":\"Apple\",\"version\":\"Metal\"," +
                 "\"vendorId\":0,\"deviceId\":0,\"memoryMb\":49152,\"maxBufferBytes\":34359738368}}";
 
+            var prevProfile = GraphicsDeviceProfile.Current;
             MachineIdentity.s_MacHostCallForTests = (method, _) => method switch
             {
                 "mac-system-info" => infoJson,
@@ -194,6 +196,7 @@ namespace Unbound.Tests
             };
             MachineIdentity.ResetMacCacheForTests();
             SystemInfo.ResetBatteryCacheForTests();
+            GraphicsDeviceProfile.Select("Metal");
             try
             {
                 Assert.Equal("Mac OS X 15.4.0", SystemInfo.operatingSystem);
@@ -212,6 +215,7 @@ namespace Unbound.Tests
                 Assert.Equal(0, SystemInfo.graphicsDeviceID);
                 Assert.Equal(0, SystemInfo.graphicsDeviceVendorID);
                 Assert.Equal(49152, SystemInfo.graphicsMemorySize);
+                Assert.Equal(34359738368L, SystemInfo.maxGraphicsBufferSize);
 
                 // Desktop Mac without internal battery.
                 Assert.Equal(-1f, SystemInfo.batteryLevel);
@@ -243,6 +247,7 @@ namespace Unbound.Tests
             }
             finally
             {
+                GraphicsDeviceProfile.Select(prevProfile.Type.ToString());
                 MachineIdentity.s_MacHostCallForTests = null;
                 MachineIdentity.ResetMacCacheForTests();
                 SystemInfo.ResetBatteryCacheForTests();
