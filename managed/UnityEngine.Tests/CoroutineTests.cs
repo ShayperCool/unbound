@@ -72,7 +72,7 @@ namespace UnityEngine.Tests
                 Time.s_Time = start;
                 double began = Time.timeAsDouble;
                 const float duration = 0.1f;
-                var coroutine = new Coroutine();
+                var coroutine = new CoroutineState();
                 coroutine.Wait(new WaitForSeconds(duration));
                 Time.s_FrameCount++;
                 Time.s_Time = start + duration - 1e-9;

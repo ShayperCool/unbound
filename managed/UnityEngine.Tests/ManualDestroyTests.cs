@@ -367,9 +367,9 @@ namespace UnityEngine.Tests
             var routine = subject.StartCoroutine(Forever());
 
             Object.Destroy(subject.gameObject);
-            Assert.False(routine.Done);
+            Assert.False(Coroutines.Find(routine.m_Ptr)?.Done ?? true);
             RunNode(UpdateDelayed);
-            Assert.True(routine.Done);
+            Assert.True(Coroutines.Find(routine.m_Ptr)?.Done ?? true);
         }
 
         static UnityEngine.LowLevel.PlayerLoopSystem WithoutDelayedPoints(
