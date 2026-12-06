@@ -18,6 +18,35 @@ namespace UnityEngine
         internal long m_CreationOrder;
         internal int m_Layer;
         internal string m_Tag = "Untagged";
+        internal uint m_TagIndex;
+        internal bool m_HasTagIndex = true;
+
+        internal void AssignSerializedTag(string tag)
+        {
+            m_Tag = tag ?? "Untagged";
+            if (TagManager.TryGetTagIndex(m_Tag, out uint index))
+            {
+                m_TagIndex = index;
+                m_HasTagIndex = true;
+            }
+            else
+            {
+                m_TagIndex = TagManager.UndefinedTagIndex;
+                m_HasTagIndex = false;
+            }
+        }
+
+        internal uint ResolveTagIndex()
+        {
+            if (m_HasTagIndex) return m_TagIndex;
+            if (TagManager.TryGetTagIndex(m_Tag, out uint index))
+            {
+                m_TagIndex = index;
+                m_HasTagIndex = true;
+                return index;
+            }
+            return TagManager.UndefinedTagIndex;
+        }
         internal bool m_IsActive = true;
         /// <summary>The serialized StaticEditorFlags (m_StaticEditorFlags): ContributeGI (1)
         /// places a renderer in the realtime GI precompute.</summary>
@@ -175,8 +204,11 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_tag");
-                if (Compat.EditorDialogsTagsMeasured && !TagManager.IsDefined(m_Tag))
-                    return "Undefined";
+                if (Compat.EditorDialogsTagsMeasured)
+                {
+                    string name = TagManager.TagToString(ResolveTagIndex());
+                    return name.Length > 0 ? name : "Undefined";
+                }
                 return m_Tag;
             }
             set
@@ -191,6 +223,11 @@ namespace UnityEngine
                     return;
                 }
                 m_Tag = value;
+                if (TagManager.TryGetTagIndex(value, out uint index))
+                {
+                    m_TagIndex = index;
+                    m_HasTagIndex = true;
+                }
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
@@ -307,7 +344,7 @@ namespace UnityEngine
                     Log.Engine(LogType.Error, err, this);
                     return false;
                 }
-                return m_Tag == tag;
+                return TagManager.TryGetTagIndex(tag, out uint index) && ResolveTagIndex() == index;
             }
             if (m_Tag == tag && !string.IsNullOrEmpty(tag)) return true;
             var error = ObjectErrors.TagError(tag);
@@ -318,7 +355,12 @@ namespace UnityEngine
         public bool CompareTag(TagHandle tag)
         {
             MainThreadCheck.Check("CompareTagHandle_Internal");
-            return m_Tag == tag.Name;
+            if (Compat.EditorDialogsTagsMeasured)
+            {
+                ThrowIfDestroyed();
+                return ResolveTagIndex() == tag.TagIndex;
+            }
+            return m_Tag == TagManager.TagToString(tag.TagIndex);
         }
 
         // ------------------------------------------------------------------ components
@@ -605,6 +647,13 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("FindGameObjectWithTag");
             ObjectErrors.CheckTagLookup(tag);
+            if (Compat.EditorDialogsTagsMeasured)
+            {
+                if (!TagManager.TryGetTagIndex(tag, out uint index)) return null;
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
+                    if (go.ResolveTagIndex() == index) return go;
+                return null;
+            }
             foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
                 if (go.m_Tag == tag) return go;
             return null;
@@ -615,6 +664,13 @@ namespace UnityEngine
             MainThreadCheck.Check("FindGameObjectsWithTag");
             ObjectErrors.CheckTagLookup(tag);
             var list = new List<GameObject>();
+            if (Compat.EditorDialogsTagsMeasured)
+            {
+                if (!TagManager.TryGetTagIndex(tag, out uint index)) return list.ToArray();
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
+                    if (go.ResolveTagIndex() == index) list.Add(go);
+                return list.ToArray();
+            }
             foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
                 if (go.m_Tag == tag) list.Add(go);
             return list.ToArray();
@@ -639,13 +695,32 @@ namespace UnityEngine
 
     public partial struct TagHandle
     {
-        internal string Name;
+        private uint _tagIndex;
+        internal uint TagIndex => _tagIndex;
+
+        /// <summary>Looks up a defined tag handle by name (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/editordialogstags rest taghandle.*).</summary>
         public static TagHandle GetExistingTag(string tagName)
         {
-            if (!TagManager.IsDefined(tagName))
+            if (Compat.EditorDialogsTagsMeasured)
+            {
+                MainThreadCheck.Check("ExtractTagThrowing");
+                if (string.IsNullOrEmpty(tagName))
+                    throw new ArgumentException(ObjectErrors.TagNullOrEmpty);
+                if (!TagManager.TryGetTagIndex(tagName, out uint index))
+                    throw new UnityException(ObjectErrors.TagNotDefined(tagName));
+                return new TagHandle { _tagIndex = index };
+            }
+            if (!TagManager.TryGetTagIndex(tagName, out uint legacyIndex))
                 throw new ArgumentException($"Tag \"{tagName}\" is not defined.");
-            return new TagHandle { Name = tagName };
+            return new TagHandle { _tagIndex = legacyIndex };
         }
-        public override string ToString() => Name;
+
+        public override string ToString()
+        {
+            if (Compat.EditorDialogsTagsMeasured)
+                MainThreadCheck.Check("TagToString");
+            return TagManager.TagToString(_tagIndex);
+        }
     }
 }

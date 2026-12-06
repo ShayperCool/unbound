@@ -392,10 +392,10 @@ namespace Unbound.Runtime
             {
                 m_IsActive = body.Bool("m_IsActive", true),
                 m_Layer = body.Int("m_Layer"),
-                m_Tag = body.Str("m_TagString", "Untagged"),
                 m_IsPrefabAsset = kind == Kind.PrefabAsset || kind == Kind.Bundle,
                 IsPersistentAsset = kind != Kind.Scene,
             };
+            go.AssignSerializedTag(body.Str("m_TagString", "Untagged"));
             go.m_StaticEditorFlags = (uint)body.Long("m_StaticEditorFlags");
             go.m_NavMeshLayer = (uint)body.Long("m_NavMeshLayer");
             if (scene != null) go.m_Scene = scene.Handle;

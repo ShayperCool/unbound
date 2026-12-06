@@ -434,6 +434,8 @@ namespace Unbound.Runtime
                 m_IsActive = sourceGo.m_IsActive,
                 m_Layer = sourceGo.m_Layer,
                 m_Tag = sourceGo.m_Tag,
+                m_TagIndex = sourceGo.m_TagIndex,
+                m_HasTagIndex = sourceGo.m_HasTagIndex,
                 m_Scene = scene,
             };
             go.m_StaticEditorFlags = sourceGo.m_StaticEditorFlags;

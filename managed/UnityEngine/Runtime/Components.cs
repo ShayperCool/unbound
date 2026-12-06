@@ -523,13 +523,72 @@ namespace Unbound.Runtime
         }
     }
 
-    /// <summary>The project's tags (ProjectSettings/TagManager.asset) and the built-in ones.</summary>
+    /// <summary>The project's tags (ProjectSettings/TagManager.asset) and the built-in ones,
+    /// indexed as in Unity 6000.0.71f1 (built-ins at 0, 1, 2, 3, 5, 6, 7; custom tags from 20000;
+    /// tests/projects/editordialogstags).</summary>
     internal static class TagManager
     {
-        static readonly HashSet<string> s_Tags = new HashSet<string>
+        internal const uint CustomTagStart = 20000;
+        internal const uint UndefinedTagIndex = uint.MaxValue;
+        internal const uint MainCameraIndex = 5;
+
+        static readonly (uint Index, string Name)[] s_BuiltinEntries =
         {
-            "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController",
+            (0, "Untagged"),
+            (1, "Respawn"),
+            (2, "Finish"),
+            (3, "EditorOnly"),
+            (5, "MainCamera"),
+            (6, "Player"),
+            (7, "GameController"),
         };
+
+        static readonly Dictionary<string, uint> s_TagToIndex = InitTagToIndex();
+        static readonly Dictionary<uint, string> s_IndexToTag = InitIndexToTag();
+        static readonly List<string> s_Ordered = InitOrdered();
+
+        static Dictionary<string, uint> InitTagToIndex()
+        {
+            var map = new Dictionary<string, uint>(s_BuiltinEntries.Length);
+            foreach (var (idx, name) in s_BuiltinEntries) map[name] = idx;
+            return map;
+        }
+
+        static Dictionary<uint, string> InitIndexToTag()
+        {
+            var map = new Dictionary<uint, string>(s_BuiltinEntries.Length);
+            foreach (var (idx, name) in s_BuiltinEntries) map[idx] = name;
+            return map;
+        }
+
+        static List<string> InitOrdered()
+        {
+            var list = new List<string>(s_BuiltinEntries.Length);
+            foreach (var (_, name) in s_BuiltinEntries) list.Add(name);
+            return list;
+        }
+
+        static bool IsBuiltinName(string tag)
+        {
+            for (int i = 0; i < s_BuiltinEntries.Length; i++)
+                if (s_BuiltinEntries[i].Name == tag) return true;
+            return false;
+        }
+
+        static uint NextCustomIndex()
+        {
+            uint max = 0;
+            bool anyCustom = false;
+            foreach (uint idx in s_IndexToTag.Keys)
+            {
+                if (idx >= CustomTagStart && (!anyCustom || idx > max))
+                {
+                    max = idx;
+                    anyCustom = true;
+                }
+            }
+            return anyCustom ? max + 1 : CustomTagStart;
+        }
 
         internal static string[] Layers = DefaultLayers();
 
@@ -563,9 +622,6 @@ namespace Unbound.Runtime
             }
         }
 
-        static readonly string[] s_Builtin = { "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController" };
-        static readonly List<string> s_Ordered = new List<string>(s_Builtin);
-
         /// <summary>The tags in the Editor's order: the built-in ones, then the project's.</summary>
         internal static string[] All => s_Ordered.ToArray();
 
@@ -574,36 +630,79 @@ namespace Unbound.Runtime
         {
             if (replace)
             {
-                s_Tags.Clear();
+                s_TagToIndex.Clear();
+                s_IndexToTag.Clear();
                 s_Ordered.Clear();
-                foreach (var tag in s_Builtin) { s_Tags.Add(tag); s_Ordered.Add(tag); }
+                foreach (var (idx, name) in s_BuiltinEntries)
+                {
+                    s_TagToIndex[name] = idx;
+                    s_IndexToTag[idx] = name;
+                    s_Ordered.Add(name);
+                }
             }
+            uint nextCustom = NextCustomIndex();
             foreach (var tag in tags)
-                if (!string.IsNullOrEmpty(tag) && s_Tags.Add(tag)) s_Ordered.Add(tag);
+            {
+                if (string.IsNullOrEmpty(tag) || s_TagToIndex.ContainsKey(tag)) continue;
+                uint idx = nextCustom++;
+                s_TagToIndex[tag] = idx;
+                s_IndexToTag[idx] = tag;
+                s_Ordered.Add(tag);
+            }
         }
 
         internal static bool RemoveTag(string tag)
         {
-            if (string.IsNullOrEmpty(tag) || !s_Tags.Remove(tag)) return false;
+            if (string.IsNullOrEmpty(tag) || !s_TagToIndex.TryGetValue(tag, out uint idx)) return false;
+            s_TagToIndex.Remove(tag);
+            s_IndexToTag.Remove(idx);
             s_Ordered.Remove(tag);
             return true;
         }
 
-        /// <summary>Re-inserts any built-in tags removed via RemoveTag in their canonical leading
-        /// order (matches TagManager save/consistency behaviour in Unity 6000.0.71f1,
-        /// tests/projects/editordialogstags removetag.afterSpecialSave).</summary>
-        internal static void RestoreBuiltinTags()
+        /// <summary>Restores canonical built-in tags and compacts custom tag indices densely from
+        /// <see cref="CustomTagStart"/> in their current order (matches TagManager save behaviour
+        /// in Unity 6000.0.71f1, tests/projects/editordialogstags removetag.afterSpecialSave and
+        /// readd.saveCompact).</summary>
+        internal static void RebuildOnSave()
         {
-            bool missing = false;
-            for (int i = 0; i < s_Builtin.Length; i++)
-                if (!s_Tags.Contains(s_Builtin[i])) { missing = true; break; }
-            if (!missing) return;
             var custom = new List<string>(s_Ordered.Count);
             for (int i = 0; i < s_Ordered.Count; i++)
-                if (Array.IndexOf(s_Builtin, s_Ordered[i]) < 0) custom.Add(s_Ordered[i]);
+                if (!IsBuiltinName(s_Ordered[i])) custom.Add(s_Ordered[i]);
             SetProjectTags(custom, replace: true);
         }
 
-        internal static bool IsDefined(string tag) => tag != null && s_Tags.Contains(tag);
+        internal static (uint Index, string Name)[] Snapshot()
+        {
+            var entries = new (uint Index, string Name)[s_Ordered.Count];
+            for (int i = 0; i < s_Ordered.Count; i++)
+                entries[i] = (s_TagToIndex[s_Ordered[i]], s_Ordered[i]);
+            return entries;
+        }
+
+        internal static void RestoreSnapshot((uint Index, string Name)[] entries)
+        {
+            s_TagToIndex.Clear();
+            s_IndexToTag.Clear();
+            s_Ordered.Clear();
+            foreach (var (idx, name) in entries)
+            {
+                s_TagToIndex[name] = idx;
+                s_IndexToTag[idx] = name;
+                s_Ordered.Add(name);
+            }
+        }
+
+        internal static bool IsDefined(string tag) => tag != null && s_TagToIndex.ContainsKey(tag);
+
+        internal static bool TryGetTagIndex(string tag, out uint index)
+        {
+            if (tag != null && s_TagToIndex.TryGetValue(tag, out index)) return true;
+            index = UndefinedTagIndex;
+            return false;
+        }
+
+        internal static string TagToString(uint index) =>
+            s_IndexToTag.TryGetValue(index, out var name) ? name : "";
     }
 }
