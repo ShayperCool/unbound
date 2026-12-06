@@ -1681,6 +1681,17 @@ namespace Unbound.Runtime
         /// maxCollisionShapes shapes.</summary>
         internal static bool ParticleCollision2DSystemShapesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Medium and Low quality particle World collision voxel-cache scheduling and
+        /// persistence measured on Unity 6000.0.71f1 (tests/projects/particlerender
+        /// collide/cache/* and tests/projects/particlecollisioncache): only active playing/live
+        /// non-paused systems participate in QualitySettings.particleRaycastBudget sharing, each
+        /// system's per-frame ray budget rounds up to a multiple of four, Simulate passes a zero
+        /// ray budget, newborn particles run collision passes in four-particle chunks (advancing
+        /// the rolling ray offset across chunks), voxelSize clamps to at least 1e-4, and cached
+        /// voxel planes persist across voxelSize changes. Other release families retain the prior
+        /// unmeasured voxel-cache paths.</summary>
+        internal static bool ParticleCollisionVoxelCacheMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>6000.0.71f1 has no serialized PCM switch and ignores an injected m_EnablePCM
         /// (measured by physicsscenesettings). Older settings documents expose this legacy switch;
         /// their selectable SAT path is documented, but not yet measured by this fixture.</summary>

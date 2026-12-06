@@ -96,7 +96,9 @@ namespace UnityEngine
             m_CollisionEvents.Clear();
             ClearTriggerEvents();
             RefreshParticleStorage();
-            m_Rays = m_AssignedRays;
+            m_Rays = Compat.ParticleCollisionVoxelCacheMeasured
+                ? (m_AssignedRays > 0 ? (m_AssignedRays + 3) & ~3 : 0)
+                : m_AssignedRays;
             m_CollectTriggers = true;
             BeginDistanceBatch();
             try
@@ -1002,9 +1004,16 @@ namespace UnityEngine
             float duration = Mathf.Max(m_Main.duration, 0.0001f);
             int requestIndex = 0, requestStart = 0;
             m_Newborn = true;
-            if (simulate) BeginRayPass(aligned, aligned + lanes);
+            bool chunkedCollisions = simulate && !m_ProceduralPrewarm && Compat.ParticleCollisionVoxelCacheMeasured;
+            if (simulate && !chunkedCollisions) BeginRayPass(aligned, aligned + lanes);
             for (int j = 0; j < lanes; j++)
             {
+                if (chunkedCollisions && (j & 3) == 0)
+                {
+                    int chunkStart = aligned + j;
+                    int chunkEnd = Math.Min(aligned + count, chunkStart + 4);
+                    if (chunkStart < chunkEnd) BeginRayPass(chunkStart, chunkEnd);
+                }
                 while (requestIndex + 1 < m_EmissionRequests.Count && j >= requestStart + m_EmissionRequests[requestIndex].count)
                     requestStart += m_EmissionRequests[requestIndex++].count;
                 var request = m_EmissionRequests[requestIndex];
@@ -1052,28 +1061,40 @@ namespace UnityEngine
                 bool initialized = InitParticle(ref m_Particles[index], emitter, Mathf.Clamp01(birthTime / duration),
                     false, ref overrides, spread, spreadCount, null, j, requested);
                 m_ShapeSampleDiscarded = false;
-                if (!initialized) { marks[index] |= SlotMark.Dead; continue; }
-                m_SlotPoints[index] = m_Particles[index].m_Position;
-                if (!simulate) continue;
-                BeginModuleSample(j, m_Particles[index].m_RandomSeed);
-                var context = m_Context;
-                if (j >= count)
+                if (!initialized) { marks[index] |= SlotMark.Dead; }
+                else
                 {
-                    context.BirthSubs = false;
-                    context.TemporaryLane = true;
+                    m_SlotPoints[index] = m_Particles[index].m_Position;
+                    if (simulate)
+                    {
+                        BeginModuleSample(j, m_Particles[index].m_RandomSeed);
+                        var context = m_Context;
+                        if (j >= count)
+                        {
+                            context.BirthSubs = false;
+                            context.TemporaryLane = true;
+                        }
+                        if (m_ProceduralPrewarm)
+                        {
+                            // Aged, not moved, until the prewarm ends; a burst dates from its step's start.
+                            m_Particles[index].m_AgePercent = request.rate || j >= count ? age : m_LastStepDt;
+                        }
+                        else
+                        {
+                            m_IntegrateSlot = m_RingSlot = index;
+                            if (!Integrate(ref m_Particles[index], age, ref context)) marks[index] |= SlotMark.Dead;
+                        }
+                    }
                 }
-                if (m_ProceduralPrewarm)
+                if (chunkedCollisions && (j & 3) == 3)
                 {
-                    // Aged, not moved, until the prewarm ends; a burst dates from its step's start.
-                    m_Particles[index].m_AgePercent = request.rate || j >= count ? age : m_LastStepDt;
-                    continue;
+                    m_IntegrateSlot = m_RingSlot = -1;
+                    FlushCollisions(m_Context, marks);
                 }
-                m_IntegrateSlot = m_RingSlot = index;
-                if (!Integrate(ref m_Particles[index], age, ref context)) marks[index] |= SlotMark.Dead;
             }
             // The newborns' collision pass.
             m_IntegrateSlot = m_RingSlot = -1;
-            FlushCollisions(m_Context, marks);
+            if (!chunkedCollisions) FlushCollisions(m_Context, marks);
             // Initialize complete groups before removing the births that died at once
             // (expired, or discarded by the shape texture), in ascending slot order (the
             // existing particles' four-slot order regresses particlerandom ratebatch/edge).

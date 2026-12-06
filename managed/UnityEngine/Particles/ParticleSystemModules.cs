@@ -537,7 +537,11 @@ namespace UnityEngine
             public bool enableDynamicColliders { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.enableDynamicColliders; set => W.enableDynamicColliders = value; }
             public int maxCollisionShapes { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.maxCollisionShapes; set => W.maxCollisionShapes = value; }
             public ParticleSystemCollisionQuality quality { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.quality; set => W.quality = value; }
-            public float voxelSize { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.voxelSize; set => W.voxelSize = value; }
+            public float voxelSize
+            {
+                get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.voxelSize;
+                set => W.voxelSize = Compat.ParticleCollisionVoxelCacheMeasured ? Mathf.Max(value, 1e-4f) : value;
+            }
             public float radiusScale { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.radiusScale; set => W.radiusScale = value; }
             public bool sendCollisionMessages { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.sendCollisionMessages; set => W.sendCollisionMessages = value; }
             public float colliderForce { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.colliderForce; set => W.colliderForce = value; }

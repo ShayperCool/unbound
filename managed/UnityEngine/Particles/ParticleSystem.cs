@@ -491,8 +491,10 @@ namespace UnityEngine
                     }
                     float total = Mathf.Max(0f, t) * ps.m_Main.simulationSpeed;
                     ps.m_BirthCallRemaining = total;
-                    // A Simulate call queries as much as the system's last frame allowed.
-                    ps.m_Rays = ps.m_AssignedRays;
+                    // In Unity 6000.0 Simulate always passes a zero ray budget, colliding only
+                    // against planes already cached (tests/projects/particlerender
+                    // collide/cache/simulate_medium and tests/projects/particlecollisioncache).
+                    ps.m_Rays = Compat.ParticleCollisionVoxelCacheMeasured ? 0 : ps.m_AssignedRays;
                     if (fixedTimeStep)
                     {
                         float step = Mathf.Max(Time.fixedDeltaTime, 0.0001f);

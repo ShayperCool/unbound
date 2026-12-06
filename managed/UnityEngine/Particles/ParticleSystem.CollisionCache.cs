@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Unbound.Runtime;
 
 namespace UnityEngine
 {
@@ -35,9 +36,10 @@ namespace UnityEngine
         }
 
         /// <summary>The planes found so far, by voxel and direction (kept for the system's life),
-        /// and the voxel size, simulation space and collision mode they were stored for: a change
-        /// of any empties the cache (Unbound's choice, unmeasured), as its keys and planes would
-        /// mean other places or other colliders.</summary>
+        /// and the voxel size, simulation space and collision mode they were stored for. Under
+        /// <see cref="Compat.ParticleCollisionVoxelCacheMeasured"/>, changing <c>voxelSize</c>
+        /// preserves existing cached entries (measured in Unity 6000.0.71f1); changing simulation
+        /// space or collision mode still clears the cache.</summary>
         readonly Dictionary<VoxelKey, CachedPlane> m_PlaneCache = new Dictionary<VoxelKey, CachedPlane>();
         float m_PlaneCacheVoxel;
         ParticleSystemSimulationSpace m_PlaneCacheSpace;
@@ -66,11 +68,17 @@ namespace UnityEngine
         /// <summary>Shares the frame's queries out among the systems (see the class comment).</summary>
         internal static void AssignRayBudgets(ParticleSystem[] systems, int n)
         {
+            bool measured = Compat.ParticleCollisionVoxelCacheMeasured;
             s_RaySystems.Clear();
             for (int i = 0; i < n; i++)
             {
                 var ps = systems[i];
                 if (ps == null || !ps.m_Registered) continue;
+                if (measured && (ps.m_IsPaused || (!ps.m_IsPlaying && ps.m_Count == 0)))
+                {
+                    ps.m_AssignedRays = 0;
+                    continue;
+                }
                 var quality = ps.m_Collision.quality;
                 int interval = s_RayIntervals[Mathf.Clamp((int)quality, 0, s_RayIntervals.Length - 1)];
                 if (quality != ps.m_RayQuality)
@@ -111,8 +119,9 @@ namespace UnityEngine
         /// <paramref name="end"/>: the window of slots that query, from the rolling offset.</summary>
         void BeginRayPass(int start, int end)
         {
-            if (!UsesCollisionCache) return;
-            if (m_PlaneCacheVoxel != CacheVoxel || m_PlaneCacheSpace != m_Main.simulationSpace || m_PlaneCacheMode != m_Collision.mode)
+            if (!UsesCollisionCache || start >= end) return;
+            bool clearForVoxel = !Compat.ParticleCollisionVoxelCacheMeasured && m_PlaneCacheVoxel != CacheVoxel;
+            if (clearForVoxel || m_PlaneCacheSpace != m_Main.simulationSpace || m_PlaneCacheMode != m_Collision.mode)
             {
                 m_PlaneCache.Clear();
                 m_PlaneCacheVoxel = CacheVoxel;
