@@ -71,7 +71,8 @@ and a later SetCurve. The scale and rotation cases among them (`emptyScale`, `al
 `emptyScaleAfter` and the same for Rotation: a component without keys set before and after a keyed
 one, and a keyed component alone, sampled) were added from two identical captures of the macOS
 Editor, whose other records equal the reference's but for one log of
-`EditorUtility.DisplayDialogComplex` that the macOS Editor writes. After them, also from the macOS
+`EditorUtility.DisplayDialogComplex` that the macOS Editor writes (`Reference/unity-6000.0.71f1/macos-dialog.jsonl`,
+applied by `compare.py` on macOS). After them, also from the macOS
 Editor: `SetCurveKeys.*.zeroRotation` (a rotation keyed by x alone from 0, sampled at 0, 0.5 and
 0 again) and `EnsureQuaternionContinuity.*` (keys in the other hemisphere with their own tangents
 and a stepped one, components keyed at different times, and a continuous rotation beside an Euler
