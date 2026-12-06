@@ -392,9 +392,10 @@ namespace UnityEngine.Tests
             }
             else
             {
-                // A 0.1-scaled emitter: positions shrink, but the speed part of the length (the
-                // unscaled speed × velocityScale = 10 m) does not; the tail ends inside the view.
-                velocity.x = 0f; velocity.y = 20f; velocity.z = 0f;
+                // A 0.1-scaled emitter: on 6000.0 stretched velocity scales with the emitter
+                // (tests/projects/particletrailsbake), so velocity 200 yields world speed 20 and a
+                // 10 m tail into the view; unmeasured releases keep unscaled speed 20 × 0.5 = 10 m.
+                velocity.x = 0f; velocity.y = Compat.ParticleTrailsAndBakeMeasured ? 200f : 20f; velocity.z = 0f;
                 renderer.velocityScale = 0.5f;
                 ps.transform.localScale = Vector3.one * 0.1f;
                 ps.transform.position = kFar + new Vector3(0f, 9f, 10f);

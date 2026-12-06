@@ -258,5 +258,105 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(mesh);
             }
         }
+
+        [Fact]
+        public void ObsoleteUseTransformBakesRotationAndScaleWithoutPositionOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            var ps = Make(s => { var m = s.main; m.simulationSpace = ParticleSystemSimulationSpace.Local; });
+            var camGo = new GameObject("cam");
+            var bakedLegacy = new Mesh();
+            var bakedRotScale = new Mesh();
+            try
+            {
+                ps.transform.position = new Vector3(4f, -3f, 7f);
+                ps.transform.rotation = Quaternion.Euler(20f, 35f, 15f);
+                ps.transform.localScale = new Vector3(2f, 0.5f, 3f);
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                r.alignment = ParticleSystemRenderSpace.Local;
+                Emit(ps, new Vector3(0.2f, 0.1f, -0.3f), Vector3.zero, 1f);
+                var cam = camGo.AddComponent<Camera>();
+#pragma warning disable 618
+                r.BakeMesh(bakedLegacy, cam, true);
+#pragma warning restore 618
+                r.BakeMesh(bakedRotScale, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                Assert.Equal(bakedRotScale.vertexCount, bakedLegacy.vertexCount);
+                for (int i = 0; i < bakedRotScale.vertexCount; i++)
+                    AssertNear(bakedRotScale.vertices[i], bakedLegacy.vertices[i]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(bakedLegacy);
+                Object.DestroyImmediate(bakedRotScale);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void PrefilledBakeTexturePreservesTailBytesPastBakedDataOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            var ps = Make();
+            var camGo = new GameObject("cam");
+            var vt = new Texture2D(32, 32, TextureFormat.RGBAFloat, false);
+            var it = new Texture2D(32, 32, TextureFormat.RGBAFloat, false);
+            try
+            {
+                var sentinel = new Color(77.25f, -33.5f, 12.75f, 99.0f);
+                var fill = new Color[32 * 32];
+                for (int i = 0; i < fill.Length; i++) fill[i] = sentinel;
+                vt.SetPixels(fill); vt.Apply(false, false);
+                it.SetPixels(fill); it.Apply(false, false);
+
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                Emit(ps, Vector3.zero, Vector3.zero, 1f);
+                int n = r.BakeTexture(ref vt, ref it, camGo.AddComponent<Camera>(), ParticleSystemBakeTextureOptions.PerVertex);
+                Assert.Equal(6, n);
+                var vPixels = vt.GetPixels();
+                var iPixels = it.GetPixels();
+                // Tail well past the baked records keeps its sentinel values untouched.
+                Assert.Equal(sentinel, vPixels[vPixels.Length - 1]);
+                Assert.Equal(sentinel, iPixels[iPixels.Length - 1]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(vt);
+                Object.DestroyImmediate(it);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void StretchedVelocityScaleUsesWorldSpeedOn6000AndLocalSpeedWhenUnmeasured()
+        {
+            foreach (var (release, expectedLength) in new[] { (TestRelease.Measured, 2f), (TestRelease.Unmeasured, 1f) })
+            {
+                using var _ = TestRelease.Pin(release);
+                var ps = Make(s => { var m = s.main; m.simulationSpace = ParticleSystemSimulationSpace.Local; m.scalingMode = ParticleSystemScalingMode.Local; });
+                try
+                {
+                    ps.transform.localScale = new Vector3(2f, 2f, 2f);
+                    var r = ps.GetComponent<ParticleSystemRenderer>();
+                    r.renderMode = ParticleSystemRenderMode.Stretch;
+                    r.lengthScale = 0f;
+                    r.velocityScale = 0.5f;
+                    Emit(ps, Vector3.zero, new Vector3(0f, 2f, 0f), 1f);
+                    var geometry = new ParticleSystemRenderer.Geometry();
+                    Assert.True(geometry.Build(r, ps, View()));
+                    Assert.Equal(expectedLength, (geometry.Positions[0] - geometry.Positions[1]).magnitude, 3);
+                }
+                finally { Object.DestroyImmediate(ps.gameObject); }
+            }
+        }
     }
 }

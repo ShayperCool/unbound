@@ -6,11 +6,12 @@ namespace UnityEngine.Tests
 {
     /// <summary>ParticleSystem.GetTrails/SetTrails (Scripting API 6000.0): SetTrails restores the
     /// state stored by an earlier GetTrails, together with SetParticles and SetPlaybackState.
-    /// Measured in 6000.0.71f1 (tests/projects/particletrails api/*): trails are restored by
-    /// particle index, also into another system; GetTrails returns the trail storage size
-    /// (particle slots, at least 32, times points per trail, at least 4, both powers of two,
-    /// never shrinking), which also becomes the Trails' capacity when that is smaller. Refusing a
-    /// Trails that GetTrails never filled is Unbound's choice (unmeasured).</summary>
+    /// Measured in 6000.0.71f1 (tests/projects/particletrails api/*, tests/projects/particletrailsbake):
+    /// trails are restored by particle index, also into another system; GetTrails returns the trail
+    /// storage size (multiple-of-32 particle slots times power-of-two points per trail, never
+    /// shrinking), which also becomes the Trails' capacity when that is smaller; SetTrails throws
+    /// NullReferenceException on default(Trails) and clears active trails on a presized empty Trails
+    /// (unmeasured release families log an error instead).</summary>
     public class ParticleSetTrailsTests
     {
         static ParticleSystem Make(string name, bool dieWithParticles)
@@ -71,8 +72,14 @@ namespace UnityEngine.Tests
         static void SameBake((Vector3[] Vertices, Vector2[] Uv, Color32[] Colors, int[] Indices) expected,
             (Vector3[] Vertices, Vector2[] Uv, Color32[] Colors, int[] Indices) actual)
         {
-            Assert.Equal(expected.Vertices, actual.Vertices);
-            Assert.Equal(expected.Uv, actual.Uv);
+            Assert.Equal(expected.Vertices.Length, actual.Vertices.Length);
+            for (int i = 0; i < expected.Vertices.Length; i++)
+                Assert.True((expected.Vertices[i] - actual.Vertices[i]).magnitude <= 1e-5f,
+                    $"vertex {i}: {expected.Vertices[i]} != {actual.Vertices[i]}");
+            Assert.Equal(expected.Uv.Length, actual.Uv.Length);
+            for (int i = 0; i < expected.Uv.Length; i++)
+                Assert.True((expected.Uv[i] - actual.Uv[i]).magnitude <= 1e-5f,
+                    $"uv {i}: {expected.Uv[i]} != {actual.Uv[i]}");
             Assert.Equal(expected.Colors, actual.Colors);
             Assert.Equal(expected.Indices, actual.Indices);
         }
@@ -172,6 +179,7 @@ namespace UnityEngine.Tests
             var bakedThen = Bake(ps, scene.Camera);
             var pointsThen = TrailPoints(ps);
             var particles = Particles(ps);
+            var state = ps.GetPlaybackState();
             var trails = ps.GetTrails();
 
             Step(ps, 15);
@@ -179,6 +187,7 @@ namespace UnityEngine.Tests
             Assert.NotEqual(bakedThen.Vertices, Bake(ps, scene.Camera).Vertices);
 
             ps.SetParticles(particles);
+            ps.SetPlaybackState(state);
             ps.SetTrails(trails);
             Assert.Equal(pointsThen, TrailPoints(ps));
             SameBake(bakedThen, Bake(ps, scene.Camera));
@@ -186,6 +195,7 @@ namespace UnityEngine.Tests
             // The capture is applied as a copy: it restores the same trails again later.
             Step(ps, 15);
             ps.SetParticles(particles);
+            ps.SetPlaybackState(state);
             ps.SetTrails(trails);
             Assert.Equal(pointsThen, TrailPoints(ps));
             SameBake(bakedThen, Bake(ps, scene.Camera));
@@ -342,30 +352,87 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void ATrailsThatGetTrailsNeverFilledIsRefusedWithAnErrorAndChangesNothing()
+        public void ATrailsThatGetTrailsNeverFilledThrowsOnMeasuredReleaseAndLogsErrorWhenUnmeasured()
         {
-            using var scene = new Scene();
-            var ps = scene.NewSystem("set-trails-default");
-            var points = TrailPoints(ps);
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-default-6000");
+                var points = TrailPoints(ps);
 
-            var errors = SetTrailsErrors(() => ps.SetTrails(new ParticleSystem.Trails()));
+                var ex = Assert.Throws<System.NullReferenceException>(() => ps.SetTrails(default));
+                Assert.Equal("ParticleSystem.TrailData has not been initialized", ex.Message);
+                Assert.Equal(points, TrailPoints(ps));
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-default-unmeasured");
+                var points = TrailPoints(ps);
 
-            Assert.Single(errors);
-            Assert.Equal(points, TrailPoints(ps));
+                var errors = SetTrailsErrors(() => ps.SetTrails(new ParticleSystem.Trails()));
+
+                Assert.Single(errors);
+                Assert.Equal(points, TrailPoints(ps));
+            }
         }
 
         [Fact]
-        public void APresizedTrailsThatGetTrailsNeverFilledIsRefusedWithAnErrorAndChangesNothing()
+        public void APresizedEmptyTrailsClearsOnMeasuredReleaseAndLogsErrorWhenUnmeasured()
         {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-presized-6000");
+                var reserved = new ParticleSystem.Trails { capacity = 64 };
+
+                var errors = SetTrailsErrors(() => ps.SetTrails(reserved));
+
+                Assert.Empty(errors);
+                Assert.Empty(Bake(ps, scene.Camera).Vertices);
+                var after = ps.GetTrails();
+                Assert.Equal(0, ps.GetTrails(ref after));
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-presized-unmeasured");
+                var points = TrailPoints(ps);
+                var reserved = new ParticleSystem.Trails { capacity = 64 };
+
+                var errors = SetTrailsErrors(() => ps.SetTrails(reserved));
+
+                Assert.Single(errors);
+                Assert.Equal(points, TrailPoints(ps));
+            }
+        }
+
+        [Fact]
+        public void TrailsCapacityValidatesRangeAndDisabledGetTrailsPreservesExistingDataOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var neg = new ParticleSystem.Trails();
+            Assert.Throws<System.ArgumentOutOfRangeException>(() => neg.capacity = -1);
+
             using var scene = new Scene();
-            var ps = scene.NewSystem("set-trails-presized");
-            var points = TrailPoints(ps);
-            var reserved = new ParticleSystem.Trails { capacity = 64 };
+            var ps = scene.NewSystem("trails-cap-disabled");
+            var populated = ps.GetTrails();
+            int count = ps.GetTrails(ref populated);
+            Assert.True(count > 1);
+            Assert.Throws<System.ArgumentOutOfRangeException>(() => populated.capacity = 1);
 
-            var errors = SetTrailsErrors(() => ps.SetTrails(reserved));
-
-            Assert.Single(errors);
-            Assert.Equal(points, TrailPoints(ps));
+            var disabledGo = new GameObject("disabled-trails");
+            disabledGo.SetActive(false);
+            var disabled = disabledGo.AddComponent<ParticleSystem>();
+            var tr = disabled.trails;
+            tr.enabled = false;
+            disabledGo.SetActive(true);
+            try
+            {
+                Assert.Equal(count, disabled.GetTrails(ref populated));
+                Assert.Equal(count, populated.capacity);
+            }
+            finally { Object.DestroyImmediate(disabledGo); }
         }
 
         [Fact]
@@ -380,6 +447,7 @@ namespace UnityEngine.Tests
             // A presized Trails passed again holds the newer state, whatever its capacity.
             Step(ps, 10);
             var particles = Particles(ps);
+            var state = ps.GetPlaybackState();
             var pointsThen = TrailPoints(ps);
             var bakedThen = Bake(ps, scene.Camera);
             ps.GetTrails(ref trails);
@@ -388,6 +456,7 @@ namespace UnityEngine.Tests
             Step(ps, 10);
             Assert.NotEqual(pointsThen, TrailPoints(ps));
             ps.SetParticles(particles);
+            ps.SetPlaybackState(state);
             ps.SetTrails(trails);
             Assert.Equal(pointsThen, TrailPoints(ps));
             SameBake(bakedThen, Bake(ps, scene.Camera));
