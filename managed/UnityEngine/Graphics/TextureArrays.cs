@@ -397,7 +397,7 @@ namespace UnityEngine
             int channels = hdr ? -1 : PixelFormats.GpuChannelFormat(Format, linear);
             int code = hdr ? PixelFormats.GpuFloatFormat(Format) : channels >= 0 ? channels : linear ? 1 : 0;
             int texelBytes = hdr ? 16 : PixelFormats.GpuTexelBytes(code);
-            bool blueOne = PixelFormats.SamplesBlueOne(Format, code);
+            bool rgbaChannelFallback = !hdr && texelBytes == 4 && Format is TextureFormat.R8 or TextureFormat.RG16;
             int texels = 0;
             for (int image = 0; image < Images; image++)
                 for (int mip = 0; mip < Mips; mip++) texels += Size(mip);
@@ -421,9 +421,10 @@ namespace UnityEngine
                     {
                         var level = new Color32[Size(mip)];
                         PixelFormats.Decode(Format, Level(image, mip), level);
-                        if (blueOne)
-                            for (int i = 0; i < level.Length; i++) level[i].b = 255;
-                        PixelFormats.GpuTexels(code, level, new Span<byte>(data, at, level.Length * texelBytes));
+                        if (rgbaChannelFallback)
+                            PixelFormats.GpuRgbaFallbackTexels(Format, code, level, new Span<byte>(data, at, level.Length * texelBytes));
+                        else
+                            PixelFormats.GpuTexels(code, level, new Span<byte>(data, at, level.Length * texelBytes));
                         at += level.Length * texelBytes;
                     }
                 }

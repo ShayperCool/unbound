@@ -580,7 +580,9 @@ namespace UnityEngine
             bool hdr = IsHdr;
             int packet = PacketFormat();
             int texelBytes = hdr ? 16 : PixelFormats.GpuTexelBytes(packet);
-            bool blueOne = PixelFormats.SamplesBlueOne(m_Format, packet);
+            bool rgbaChannelFallback = !hdr && texelBytes == 4 && m_Format is TextureFormat.R8 or TextureFormat.RG16;
+            bool r8Fallback = rgbaChannelFallback && m_Format == TextureFormat.R8;
+            byte fallbackBlue = (byte)(PixelFormats.SamplesBlueOne(m_Format, packet) ? 255 : 0);
             int pixels = 0;
             for (int m = 0; m < m_MipCount; m++) { int s = Math.Max(1, m_Width >> m); pixels += s * s; }
             var data = new byte[pixels * 6 * texelBytes];
@@ -605,7 +607,12 @@ namespace UnityEngine
                         else
                         {
                             Color32 b = c;
-                            if (blueOne) b.b = 255;
+                            if (rgbaChannelFallback)
+                            {
+                                if (r8Fallback) b.g = 0;
+                                b.b = fallbackBlue;
+                                b.a = 255;
+                            }
                             PixelFormats.GpuTexels(packet, new ReadOnlySpan<Color32>(in b), new Span<byte>(data, at, texelBytes));
                             at += texelBytes;
                         }

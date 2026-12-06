@@ -271,3 +271,29 @@ keeps its channels' bits there (tests/projects/samplerstates Packed.*, GraphicsD
 PackedTargetsKeepChannelBits); unmeasured on Metal, where Unbound's 8-bit store is sampled.
 Whether the Vulkan Editor's ReadPixels reads a B8G8R8A8
 target is unmeasured; Unbound keeps refusing every target without ReadPixels usage there.
+
+## R8 and RG16 sRGB views (`opengl-r8-srgb`, `vulkan-r8-srgb`)
+
+`--device opengl-r8-srgb` and `--device vulkan-r8-srgb` run the `tex.r8srgb.*` controls in a Linear
+project on Linux OpenGL Core and Vulkan (125 records each, two identical Unity 6000.0.71f1 Editor
+captures on NVIDIA RTX 4060). Other drivers and release families remain unmeasured.
+
+- `R8_SRGB` supports `Sample` and `Linear` on both OpenGL Core and Vulkan; `Texture2D` and
+  `Texture2DArray` creation via `TextureFormat.R8` (sRGB) or `GraphicsFormat.R8_SRGB` succeeds,
+  sRGB sampling decodes red into `(srgb(r), 0, 0, 1)`, and `Graphics.CopyTexture` between
+  `R8_UNorm` and `R8_SRGB` (and from/to an `R8` render texture) transfers raw bytes on both devices.
+- `R8G8_SRGB` has no supported usages on OpenGL Core or Vulkan (compatible Render and Sample format:
+  `R8G8B8A8_SRGB`). `new Texture2D(..., GraphicsFormat.R8G8_SRGB, ...)` fails (`== null`);
+  `new Texture2D(..., TextureFormat.RG16, ..., linear: false)` and `Texture2DArray(..., RG16, ...)`
+  succeed with `R8G8_SRGB` metadata and sample `(srgb(r), srgb(g), 1, 1)` on OpenGL Core and Vulkan
+  (on Metal, where `R8G8_SRGB` supports `Sample`, blue stays 0).
+- `Graphics.CopyTexture` between `RG16` linear (`R8G8_UNorm`) and `RG16` sRGB (`R8G8_SRGB` /
+  fallback `R8G8B8A8_SRGB`) differs by device: OpenGL Core leaves destination GPU texels untouched
+  (preserving uninitialized grey `(srgb(205), srgb(205), 1, 1)` on the sRGB side and
+  `(205/255, 205/255, 0, 1)` on the linear side), while Vulkan performs GPU sRGB conversion
+  (`R8G8_UNorm -> R8G8B8A8_SRGB` sRGB-encodes with blue 0; `R8G8B8A8_SRGB -> R8G8_UNorm`
+  sRGB-decodes into RG8).
+- `RenderTexture` descriptors with `GraphicsFormat.R8_SRGB` or `R8G8_SRGB` throw
+  `ArgumentException` on both devices; `new RenderTexture(..., RenderTextureFormat.R8/RG16,
+  RenderTextureReadWrite.sRGB)` falls back to `R8G8B8A8_SRGB` while `RenderTextureReadWrite.Default`
+  stays `R8_UNorm` / `R8G8_UNorm`.

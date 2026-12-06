@@ -720,6 +720,11 @@ enum CopyKind {
     ToR8,
     ToRgba8,
     ToBgra8,
+    /// Two-channel `Rg8Unorm` <-> fallback `Rgba8UnormSrgb` (`R8G8_SRGB`) sRGB-converting copies
+    /// on Vulkan (`DeviceConventions::rg8_srgb_copies_convert`, tests/projects/textureformats
+    /// `vulkan-r8-srgb.jsonl` `tex.r8srgb.copy.RG16.*`).
+    Rg8ToRgba8Srgb,
+    Rgba8SrgbToRg8,
     /// RGBA8 texels with red and blue traded: the stored bytes of a texture stored blue first
     /// copied into one stored red first, or back (`DeviceConventions::bgra_copies_bytes`).
     SwapRedBlue,
@@ -736,7 +741,7 @@ enum CopyKind {
 const COPY_SAMPLE_CLASSES: usize = 4;
 
 impl CopyKind {
-    const COUNT: usize = 13;
+    const COUNT: usize = 15;
 
     fn index(self) -> usize {
         self as usize
@@ -3478,6 +3483,10 @@ impl UnityRenderer {
             CopyKind::UintBits => BITS_COPY_WGSL.replace("SCALAR", "u32"),
             CopyKind::SintBits => BITS_COPY_WGSL.replace("SCALAR", "i32"),
             CopyKind::ToR8 | CopyKind::ToRgba8 | CopyKind::ToBgra8 => CHANNEL_COPY_WGSL.into(),
+            CopyKind::Rg8ToRgba8Srgb => {
+                CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rg, 0.0, 1.0);")
+            }
+            CopyKind::Rgba8SrgbToRg8 => CHANNEL_COPY_WGSL.into(),
             CopyKind::SwapRedBlue => {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return texel.bgra;")
             }
@@ -3515,6 +3524,8 @@ impl UnityRenderer {
             CopyKind::UintBits => wgpu::TextureFormat::Rgba32Uint,
             CopyKind::SintBits => wgpu::TextureFormat::Rgba32Sint,
             CopyKind::ToR8 => wgpu::TextureFormat::R8Unorm,
+            CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
+            CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
             CopyKind::ToRgba8
             | CopyKind::SwapRedBlue
             | CopyKind::Packed565
@@ -6754,9 +6765,31 @@ impl UnityRenderer {
             && !screen_end(source)
             && !screen_end(destination)
             && blue_first(source) != blue_first(destination);
+        let rg8_srgb_kind = if self.conventions.rg8_srgb_copies_convert && self.color_space == 1 {
+            let src_srgb = self
+                .textures
+                .get(&source)
+                .is_some_and(|t| t.srgb_view.is_some());
+            let dst_srgb = self
+                .textures
+                .get(&destination)
+                .is_some_and(|t| t.srgb_view.is_some());
+            match (src.format(), src_srgb, dst.format(), dst_srgb) {
+                (wgpu::TextureFormat::Rg8Unorm, false, wgpu::TextureFormat::Rgba8Unorm, true) => {
+                    Some(CopyKind::Rg8ToRgba8Srgb)
+                }
+                (wgpu::TextureFormat::Rgba8Unorm, true, wgpu::TextureFormat::Rg8Unorm, false) => {
+                    Some(CopyKind::Rgba8SrgbToRg8)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let channel_kind = bytes_swap
             .then(|| swapped_copy_kind(src.format(), dst.format()))
             .flatten()
+            .or(rg8_srgb_kind)
             .or_else(|| channel_copy_kind(src.format(), dst.format(), screen_order))
             .filter(|_| {
                 src.dimension() == wgpu::TextureDimension::D2
@@ -6857,23 +6890,29 @@ impl UnityRenderer {
             return None;
         };
         self.mark_resolve_copied(&destination_attachment);
-        let channels = channel_kind.map(|kind| ChannelCopy {
-            source: src.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("unbound channel copy source"),
-                format: Some(src.format().remove_srgb_suffix()),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_mip_level: smip,
-                mip_level_count: Some(1),
-                base_array_layer: source_slice.max(0) as u32,
-                array_layer_count: Some(1),
-                ..Default::default()
-            }),
-            size: wgpu::Extent3d {
-                width: sw as u32,
-                height: sh as u32,
-                depth_or_array_layers: 1,
-            },
-            transfer: ChannelTransfer::Storage(kind),
+        let channels = channel_kind.map(|kind| {
+            let source_view_format = match kind {
+                CopyKind::Rgba8SrgbToRg8 => src.format().add_srgb_suffix(),
+                _ => src.format().remove_srgb_suffix(),
+            };
+            ChannelCopy {
+                source: src.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("unbound channel copy source"),
+                    format: Some(source_view_format),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: smip,
+                    mip_level_count: Some(1),
+                    base_array_layer: source_slice.max(0) as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                }),
+                size: wgpu::Extent3d {
+                    width: sw as u32,
+                    height: sh as u32,
+                    depth_or_array_layers: 1,
+                },
+                transfer: ChannelTransfer::Storage(kind),
+            }
         });
         Some(Copy {
             channels,
@@ -7064,7 +7103,12 @@ impl UnityRenderer {
                                     self.depth_copy_pipeline(kind, c.source.sample_count(), false);
                                 let group =
                                     Self::channel_copy_group(&device, &layout, &channels.source);
-                                (pipeline, group, c.destination.format().remove_srgb_suffix())
+                                let target_format = match kind {
+                                    CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+                                    CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
+                                    _ => c.destination.format().remove_srgb_suffix(),
+                                };
+                                (pipeline, group, target_format)
                             }
                             ChannelTransfer::Framebuffer {
                                 srgb,

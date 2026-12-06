@@ -1102,10 +1102,14 @@ namespace UnityEngine
                 fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, m_GpuTexels.Length);
                 return;
             }
-            if (PixelFormats.SamplesBlueOne(m_Format, format))
+            if (m_Format is TextureFormat.R8 or TextureFormat.RG16)
             {
-                if (ReferenceEquals(pixels, m_Pixels)) pixels = (Color32[])pixels.Clone();
-                for (int i = 0; i < pixels.Length; i++) pixels[i].b = 255;
+                // Reused across uploads so R8/RG16 sRGB fallback Apply() does not allocate.
+                int byteLen = pixels.Length * 4;
+                if (m_GpuTexels?.Length != byteLen) m_GpuTexels = new byte[byteLen];
+                PixelFormats.GpuRgbaFallbackTexels(m_Format, format, pixels, m_GpuTexels);
+                fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, byteLen);
+                return;
             }
             fixed (Color32* p = pixels) UploadByteTexels(format, (byte*)p, pixels.Length * 4);
         }
@@ -1520,10 +1524,33 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether texels of `format` uploaded as `packet` (RGBA8) sample blue one: RG16
-        /// sampled through an sRGB view, as R8G8_SRGB samples (the Unity 6000.0.71f1 Editor,
-        /// tests/projects/texturecompression channels.RG16.srgb).</summary>
+        /// sampled through an sRGB view on devices where `R8G8_SRGB` is unsupported for sampling
+        /// and falls back to `R8G8B8A8_SRGB` (the Unity 6000.0.71f1 Editor on OpenGL Core and
+        /// Vulkan, tests/projects/texturecompression channels.RG16.srgb, tests/projects/
+        /// textureformats opengl-r8-srgb/vulkan-r8-srgb). On devices that support `R8G8_SRGB`
+        /// natively (Metal), blue stays zero.</summary>
         internal static bool SamplesBlueOne(UnityEngine.TextureFormat format, int packet) =>
-            format == UnityEngine.TextureFormat.RG16 && packet == 0;
+            format == UnityEngine.TextureFormat.RG16 && packet == 0
+            && !UnityEngine.SystemInfo.IsFormatSupported(
+                UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8_SRGB,
+                UnityEngine.Experimental.Rendering.GraphicsFormatUsage.Sample);
+
+        /// <summary>Writes RGBA8 fallback upload texels for R8/RG16, clamping unused channels so
+        /// uninitialized textures (205,205,205,205) still sample alpha 1 and the expected G/B.</summary>
+        internal static void GpuRgbaFallbackTexels(UnityEngine.TextureFormat format, int packet,
+            ReadOnlySpan<UnityEngine.Color32> cells, Span<byte> into)
+        {
+            bool r8 = format == UnityEngine.TextureFormat.R8;
+            byte blue = (byte)(SamplesBlueOne(format, packet) ? 255 : 0);
+            for (int i = 0; i < cells.Length; i++)
+            {
+                var c = cells[i];
+                into[i * 4] = c.r;
+                into[i * 4 + 1] = r8 ? (byte)0 : c.g;
+                into[i * 4 + 2] = blue;
+                into[i * 4 + 3] = 255;
+            }
+        }
 
         /// <summary>Bytes per texel of an 8-bit packet format's upload data.</summary>
         internal static int GpuTexelBytes(int format) => format switch
@@ -1587,6 +1614,8 @@ namespace Unbound.Runtime
                 case UnityEngine.TextureFormat.Alpha8:
                 case UnityEngine.TextureFormat.R8:
                     return width * height;
+                case UnityEngine.TextureFormat.RG16:
+                    return width * height * 2;
                 case UnityEngine.TextureFormat.RGB24:
                     return width * height * 3;
                 case UnityEngine.TextureFormat.RGBA32:
@@ -1626,6 +1655,9 @@ namespace Unbound.Runtime
                     break;
                 case UnityEngine.TextureFormat.R8:
                     for (int i = 0; i < n && i < data.Length; i++) into[i] = new UnityEngine.Color32(data[i], 0, 0, 255);
+                    break;
+                case UnityEngine.TextureFormat.RG16:
+                    for (int i = 0; i < n && i * 2 + 1 < data.Length; i++) into[i] = new UnityEngine.Color32(data[i * 2], data[i * 2 + 1], 0, 255);
                     break;
                 default:
                     UnityEngine.Debug.LogWarning($"Unbound: raw texture data in {format} is not supported.");
@@ -1711,6 +1743,12 @@ namespace Unbound.Runtime
                 {
                     var b = new byte[pixels.Length];
                     for (int i = 0; i < pixels.Length; i++) b[i] = pixels[i].r;
+                    return b;
+                }
+                case UnityEngine.TextureFormat.RG16:
+                {
+                    var b = new byte[pixels.Length * 2];
+                    for (int i = 0; i < pixels.Length; i++) { b[i * 2] = pixels[i].r; b[i * 2 + 1] = pixels[i].g; }
                     return b;
                 }
                 case UnityEngine.TextureFormat.ARGB32:
