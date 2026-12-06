@@ -1598,18 +1598,25 @@ namespace UnityEngine
                         {
                             // Velocity-aligned billboards orient their forward axis along velocity
                             // using world +Z as reference up, falling back to world axes when
-                            // stationary (6000.0.71f1, bakemesh.billVelocity.*).
-                            if (velocity.sqrMagnitude <= 1e-10f)
+                            // stationary (6000.0.71f1, bakemesh.billVelocity.*). Divide by the
+                            // actual length instead of Vector3.normalized (whose 1e-5f cutoff
+                            // drops small nonzero velocities and near-parallel cross products).
+                            const float MinSqrLength = 1e-30f;
+                            float vSqr = velocity.sqrMagnitude;
+                            if (!(vSqr > MinSqrLength))
                             {
                                 right = Vector3.right;
                                 up = Vector3.up;
                                 return;
                             }
-                            var f = velocity.normalized;
+                            var f = velocity / Mathf.Sqrt(vSqr);
                             right = Vector3.Cross(Vector3.forward, f);
-                            if (right.sqrMagnitude < 1e-8f) right = Vector3.right;
-                            else right.Normalize();
-                            up = Vector3.Cross(f, right).normalized;
+                            float rSqr = right.sqrMagnitude;
+                            if (rSqr > MinSqrLength) right /= Mathf.Sqrt(rSqr);
+                            else right = Vector3.right;
+                            up = Vector3.Cross(f, right);
+                            float uSqr = up.sqrMagnitude;
+                            if (uSqr > MinSqrLength) up /= Mathf.Sqrt(uSqr);
                             return;
                         }
                         if (velocity.sqrMagnitude > 1e-10f)
