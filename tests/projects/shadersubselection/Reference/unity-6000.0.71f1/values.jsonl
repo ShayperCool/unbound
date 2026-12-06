@@ -613,6 +613,7 @@
 {"k":"excluded.ExclNoFall.findPass.D3DOnly","v":"-1"}
 {"k":"excluded.ExclNoFall.findPass.<empty>","v":"-1"}
 {"k":"excluded.ExclNoFall.passName0","v":"<Unnamed Pass 0>"}
+{"k":"excluded.ExclNoFall.findPass.roundTrip0","v":"0"}
 {"k":"excluded.ExclNoFall.activePass0.LightMode","v":"<none>"}
 {"k":"excluded.ExclNoFall.activePass0.PassRole","v":"<none>"}
 {"k":"excluded.ExclNoFall.drawn","v":"255,0,255"}
@@ -638,6 +639,7 @@
 {"k":"excluded.ExclWithFall.findPass.FbPass0","v":"0"}
 {"k":"excluded.ExclWithFall.findPass.FbPass1","v":"1"}
 {"k":"excluded.ExclWithFall.passName0","v":"FbPass0"}
+{"k":"excluded.ExclWithFall.findPass.roundTrip0","v":"0"}
 {"k":"excluded.ExclWithFall.activePass0.LightMode","v":"FbMode0"}
 {"k":"excluded.ExclWithFall.activePass0.PassRole","v":"fb0"}
 {"k":"excluded.ExclWithFall.drawn","v":"128,0,0"}
@@ -660,6 +662,7 @@
 {"k":"excluded.ExclDeadFall.findPass.OwnDead","v":"-1"}
 {"k":"excluded.ExclDeadFall.findPass.D3DOnly","v":"-1"}
 {"k":"excluded.ExclDeadFall.passName0","v":"<Unnamed Pass 0>"}
+{"k":"excluded.ExclDeadFall.findPass.roundTrip0","v":"0"}
 {"k":"excluded.ExclDeadFall.activePass0.LightMode","v":"<none>"}
 {"k":"excluded.ExclDeadFall.activePass0.PassRole","v":"<none>"}
 {"k":"excluded.ExclDeadFall.drawn","v":"255,0,255"}
@@ -685,6 +688,7 @@
 {"k":"excluded.ExclFirstTagged.findPass.KeptP0","v":"0"}
 {"k":"excluded.ExclFirstTagged.findPass.KeptP1","v":"1"}
 {"k":"excluded.ExclFirstTagged.passName0","v":"KeptP0"}
+{"k":"excluded.ExclFirstTagged.findPass.roundTrip0","v":"0"}
 {"k":"excluded.ExclFirstTagged.activePass0.LightMode","v":"KeptLm0"}
 {"k":"excluded.ExclFirstTagged.activePass0.PassRole","v":"kept0"}
 {"k":"excluded.ExclFirstTagged.drawn","v":"96,128,0"}
@@ -704,6 +708,7 @@
 {"k":"excluded.MixedUntagged.findPass.SurviveUntagged","v":"-1"}
 {"k":"excluded.MixedUntagged.findPass.Sub1Keep","v":"0"}
 {"k":"excluded.MixedUntagged.passName0","v":"Sub1Keep"}
+{"k":"excluded.MixedUntagged.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedUntagged.activePass0.LightMode","v":"MixU1"}
 {"k":"excluded.MixedUntagged.activePass0.PassRole","v":"<none>"}
 {"k":"excluded.MixedUntagged.drawn","v":"160,128,0"}
@@ -723,6 +728,7 @@
 {"k":"excluded.MixedForward.findPass.FwdAddDrop","v":"-1"}
 {"k":"excluded.MixedForward.findPass.FwdSub1Keep","v":"0"}
 {"k":"excluded.MixedForward.passName0","v":"FwdSub1Keep"}
+{"k":"excluded.MixedForward.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedForward.activePass0.LightMode","v":"MixF1"}
 {"k":"excluded.MixedForward.activePass0.PassRole","v":"<none>"}
 {"k":"excluded.MixedForward.drawn","v":"224,128,0"}
@@ -745,6 +751,7 @@
 {"k":"excluded.MixedShadow.findPass.ShCasterDrop","v":"-1"}
 {"k":"excluded.MixedShadow.findPass.ShSub1","v":"-1"}
 {"k":"excluded.MixedShadow.passName0","v":"ShFwdKeep"}
+{"k":"excluded.MixedShadow.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedShadow.activePass0.LightMode","v":"FORWARDBASE"}
 {"k":"excluded.MixedShadow.activePass0.PassRole","v":"shfwd"}
 {"k":"excluded.MixedShadow.drawn","v":"32,192,0"}
@@ -764,6 +771,7 @@
 {"k":"excluded.MixedShadowSibling.findPass.ShSibSecond","v":"-1"}
 {"k":"excluded.MixedShadowSibling.findPass.ShSibFwdKeep","v":"0"}
 {"k":"excluded.MixedShadowSibling.passName0","v":"ShSibFwdKeep"}
+{"k":"excluded.MixedShadowSibling.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedShadowSibling.activePass0.LightMode","v":"FORWARDBASE"}
 {"k":"excluded.MixedShadowSibling.activePass0.PassRole","v":"sibfwd"}
 {"k":"excluded.MixedShadowSibling.drawn","v":"48,224,0"}
@@ -783,6 +791,7 @@
 {"k":"excluded.MixedVertex.findPass.VtxCustomSurvive","v":"-1"}
 {"k":"excluded.MixedVertex.findPass.VtxSub1Keep","v":"0"}
 {"k":"excluded.MixedVertex.passName0","v":"VtxSub1Keep"}
+{"k":"excluded.MixedVertex.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedVertex.activePass0.LightMode","v":"MixV1"}
 {"k":"excluded.MixedVertex.activePass0.PassRole","v":"vtxs1"}
 {"k":"excluded.MixedVertex.drawn","v":"112,224,0"}
@@ -801,6 +810,7 @@
 {"k":"excluded.MixedGrabLone.findPass.GrabDrop","v":"-1"}
 {"k":"excluded.MixedGrabLone.findPass.GrabSub1Keep","v":"0"}
 {"k":"excluded.MixedGrabLone.passName0","v":"GrabSub1Keep"}
+{"k":"excluded.MixedGrabLone.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedGrabLone.activePass0.LightMode","v":"MixG1"}
 {"k":"excluded.MixedGrabLone.activePass0.PassRole","v":"grs1"}
 {"k":"excluded.MixedGrabLone.drawn","v":"160,224,0"}
@@ -822,6 +832,7 @@
 {"k":"excluded.MixedSrp.findPass.SrpKeep1","v":"0"}
 {"k":"excluded.MixedSrp.findPass.SrpKeep2","v":"1"}
 {"k":"excluded.MixedSrp.passName0","v":"SrpKeep1"}
+{"k":"excluded.MixedSrp.findPass.roundTrip0","v":"0"}
 {"k":"excluded.MixedSrp.activePass0.LightMode","v":"CustomMode"}
 {"k":"excluded.MixedSrp.activePass0.PassRole","v":"srp1"}
 {"k":"excluded.MixedSrp.drawn","v":"96,224,0"}
@@ -836,6 +847,7 @@
 {"k":"excluded.PipeDeadFall.builtin.tag.SubId.fb","v":"pipe_dead0"}
 {"k":"excluded.PipeDeadFall.builtin.findPass.PipeDeadP0","v":"-1"}
 {"k":"excluded.PipeDeadFall.builtin.passName0","v":"<Unnamed Pass 0>"}
+{"k":"excluded.PipeDeadFall.builtin.findPass.roundTrip0","v":"0"}
 {"k":"excluded.PipeDeadFall.builtin.activePass0.LightMode","v":"<none>"}
 {"k":"excluded.PipeDeadFall.builtin.drawn","v":"255,0,255"}
 {"k":"excluded.PipeDeadFall.alpha.queue","v":"2045"}
@@ -845,6 +857,7 @@
 {"k":"excluded.PipeDeadFall.alpha.tag.SubId.fb","v":"pipe_dead0"}
 {"k":"excluded.PipeDeadFall.alpha.findPass.PipeDeadP0","v":"0"}
 {"k":"excluded.PipeDeadFall.alpha.passName0","v":"PipeDeadP0"}
+{"k":"excluded.PipeDeadFall.alpha.findPass.roundTrip0","v":"0"}
 {"k":"excluded.PipeDeadFall.alpha.activePass0.LightMode","v":"PipeDeadLm"}
 {"k":"excluded.PipeDeadFall.alpha.drawn","v":"192,224,0"}
 {"k":"excluded.PipeDeadFall.builtinNegLod.queue","v":"2045"}
@@ -854,6 +867,7 @@
 {"k":"excluded.PipeDeadFall.builtinNegLod.tag.SubId.fb","v":"pipe_dead0"}
 {"k":"excluded.PipeDeadFall.builtinNegLod.findPass.PipeDeadP0","v":"0"}
 {"k":"excluded.PipeDeadFall.builtinNegLod.passName0","v":"PipeDeadP0"}
+{"k":"excluded.PipeDeadFall.builtinNegLod.findPass.roundTrip0","v":"0"}
 {"k":"excluded.PipeDeadFall.builtinNegLod.activePass0.LightMode","v":"PipeDeadLm"}
 {"k":"excluded.PipeDeadFall.builtinNegLod.drawn","v":"192,224,0"}
 {"k":"excluded.PipeDeadFall.alphaNegLod.queue","v":"2045"}
@@ -863,6 +877,51 @@
 {"k":"excluded.PipeDeadFall.alphaNegLod.tag.SubId.fb","v":"pipe_dead0"}
 {"k":"excluded.PipeDeadFall.alphaNegLod.findPass.PipeDeadP0","v":"0"}
 {"k":"excluded.PipeDeadFall.alphaNegLod.passName0","v":"PipeDeadP0"}
+{"k":"excluded.PipeDeadFall.alphaNegLod.findPass.roundTrip0","v":"0"}
 {"k":"excluded.PipeDeadFall.alphaNegLod.activePass0.LightMode","v":"PipeDeadLm"}
 {"k":"excluded.PipeDeadFall.alphaNegLod.drawn","v":"192,224,0"}
+{"k":"excluded.PipeDeadMissingFall.found","v":"true"}
+{"k":"excluded.PipeDeadMissingFall.isSupported","v":"true"}
+{"k":"excluded.PipeDeadMissingFall.subshaderCount","v":"2"}
+{"k":"excluded.PipeDeadMissingFall.passCounts","v":"1,3"}
+{"k":"excluded.PipeDeadMissingFall.builtin.queue","v":"2000"}
+{"k":"excluded.PipeDeadMissingFall.builtin.passCount","v":"3"}
+{"k":"excluded.PipeDeadMissingFall.builtin.mat.passCount","v":"3"}
+{"k":"excluded.PipeDeadMissingFall.builtin.tag.SubId.noFb","v":"def"}
+{"k":"excluded.PipeDeadMissingFall.builtin.tag.SubId.fb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.builtin.findPass.PipeDeadMissingP0","v":"-1"}
+{"k":"excluded.PipeDeadMissingFall.builtin.passName0","v":"<Unnamed Pass 0>"}
+{"k":"excluded.PipeDeadMissingFall.builtin.findPass.roundTrip0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.builtin.activePass0.LightMode","v":"<none>"}
+{"k":"excluded.PipeDeadMissingFall.builtin.drawn","v":"255,0,255"}
+{"k":"excluded.PipeDeadMissingFall.alpha.queue","v":"2047"}
+{"k":"excluded.PipeDeadMissingFall.alpha.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.alpha.mat.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.alpha.tag.SubId.noFb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.alpha.tag.SubId.fb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.alpha.findPass.PipeDeadMissingP0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.alpha.passName0","v":"PipeDeadMissingP0"}
+{"k":"excluded.PipeDeadMissingFall.alpha.findPass.roundTrip0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.alpha.activePass0.LightMode","v":"PipeDeadMissingLm"}
+{"k":"excluded.PipeDeadMissingFall.alpha.drawn","v":"224,224,0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.queue","v":"2047"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.mat.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.tag.SubId.noFb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.tag.SubId.fb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.findPass.PipeDeadMissingP0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.passName0","v":"PipeDeadMissingP0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.findPass.roundTrip0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.activePass0.LightMode","v":"PipeDeadMissingLm"}
+{"k":"excluded.PipeDeadMissingFall.builtinNegLod.drawn","v":"224,224,0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.queue","v":"2047"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.mat.passCount","v":"1"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.tag.SubId.noFb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.tag.SubId.fb","v":"pipe_dead_missing0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.findPass.PipeDeadMissingP0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.passName0","v":"PipeDeadMissingP0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.findPass.roundTrip0","v":"0"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.activePass0.LightMode","v":"PipeDeadMissingLm"}
+{"k":"excluded.PipeDeadMissingFall.alphaNegLod.drawn","v":"224,224,0"}
 {"k":"complete","v":true}
