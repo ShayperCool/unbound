@@ -792,6 +792,62 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             DestroyImmediate(goSim);
         }
 
+        // 1f7. Moving a paused local emitter leaves its world-space trail head stationary until SetParticles
+        {
+            var go = new GameObject("trails_paused_move");
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var m = ps.main; m.playOnAwake = false; m.simulationSpace = ParticleSystemSimulationSpace.Local;
+            m.startSpeed = 2f; m.startLifetime = 5f;
+            var e = ps.emission; e.enabled = false;
+            var sh = ps.shape; sh.enabled = false;
+            var tr = ps.trails; tr.enabled = true; tr.worldSpace = true; tr.minVertexDistance = 0.1f; tr.lifetime = 1f;
+            var r = ps.GetComponent<ParticleSystemRenderer>();
+            ps.Emit(1);
+            ps.Simulate(0.1f, false, false, false);
+            ps.Simulate(0.1f, false, false, false);
+            var mesh = new Mesh();
+            r.BakeTrailsMesh(mesh, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.pausedMove.before", mesh);
+
+            go.transform.position = new Vector3(3f, 2f, 1f);
+            r.BakeTrailsMesh(mesh, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.pausedMove.afterMove", mesh);
+
+            var arr = new ParticleSystem.Particle[1];
+            ps.GetParticles(arr);
+            ps.SetParticles(arr, 1);
+            r.BakeTrailsMesh(mesh, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.pausedMove.afterSetParticles", mesh);
+
+            DestroyImmediate(mesh);
+            DestroyImmediate(go);
+        }
+
+        // 1f8. Mixed manual Emit + automatic burst reserves aligned batch capacity for GetTrails and PerParticle BakeTexture
+        foreach (var (tag, emitBefore, burstCount) in new[] { ("mixed255", 1, 255), ("burst256", 0, 256), ("emit256", 256, 0) })
+        {
+            var go = new GameObject("trails_reserve_" + tag);
+            go.SetActive(false);
+            var ps = go.AddComponent<ParticleSystem>();
+            var m = ps.main; m.playOnAwake = false; m.maxParticles = 1000; m.startLifetime = 2f;
+            var e = ps.emission; e.enabled = true; e.rateOverTime = 0f;
+            if (burstCount > 0) e.SetBursts(new[] { new ParticleSystem.Burst(0f, burstCount) });
+            var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.PerParticle; tr.ratio = 1f;
+            go.SetActive(true);
+            var r = ps.GetComponent<ParticleSystemRenderer>();
+            ps.Play();
+            if (emitBefore > 0) ps.Emit(emitBefore);
+            ps.Simulate(0.05f, false, false, false);
+            var td = new ParticleSystem.Trails();
+            int gt = ps.GetTrails(ref td);
+            Texture2D vt = null;
+            r.BakeTexture(ref vt, m_MainCam, ParticleSystemBakeTextureOptions.PerParticle);
+            RecordInts("trails.reserve." + tag, new[] { ps.particleCount, gt, vt != null ? vt.width : 0, vt != null ? vt.height : 0 });
+            if (vt != null) DestroyImmediate(vt);
+            DestroyImmediate(go);
+        }
+
         // 1g. dieWithParticles false/true + worldSpace false/true carrier round-trip
         foreach (bool dieWith in new[] { false, true })
         {
@@ -1256,6 +1312,70 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             RecordMesh("bakemesh.billHierarchyShear", shearMesh);
             DestroyImmediate(shearMesh);
             DestroyImmediate(shearParent);
+        }
+
+        // 2k. Stationary Velocity-aligned billboard falls back to world axes under an oblique camera
+        {
+            var camGo = new GameObject("ObliqueCam");
+            camGo.transform.position = new Vector3(2f, 3f, -5f);
+            camGo.transform.LookAt(Vector3.zero, Vector3.up);
+            var cam = camGo.AddComponent<Camera>();
+            cam.fieldOfView = 60f;
+            cam.aspect = 4f / 3f;
+
+            foreach (bool withRot in new[] { false, true })
+            {
+                var ps = MakeSystem("bakemesh_vel0_" + withRot, (s, r) =>
+                {
+                    var m = s.main; m.startSize3D = true; m.startRotation3D = true; m.startSpeed = 0f;
+                    r.renderMode = ParticleSystemRenderMode.Billboard;
+                    r.alignment = ParticleSystemRenderSpace.Velocity;
+                    r.pivot = new Vector3(0.3f, -0.4f, 1.2f);
+                });
+                Emit(ps, Vector3.zero, Vector3.zero,
+                    rot3D: withRot ? new Vector3(20f, 35f, 50f) : Vector3.zero,
+                    size3D: new Vector3(0.5f, 2f, 0.8f), seed: 443u);
+                var mesh = new Mesh();
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mesh, cam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh("bakemesh.billVelocity.stationary." + (withRot ? "rot3d" : "norot"), mesh, includeTangents: true);
+                DestroyImmediate(mesh);
+                DestroyImmediate(ps.gameObject);
+            }
+
+            // 2l. Spherical normalDirection blend across World, Velocity, View, Horizontal and Vertical with zero and nonzero pivot
+            var sphereCases = new (string, ParticleSystemRenderMode, ParticleSystemRenderSpace, Vector3)[]
+            {
+                ("world", ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.World, Vector3.zero),
+                ("velocity", ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.Velocity, new Vector3(0.1f, 3f, 0.5f)),
+                ("view", ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.View, Vector3.zero),
+                ("horiz", ParticleSystemRenderMode.HorizontalBillboard, ParticleSystemRenderSpace.View, Vector3.zero),
+                ("vert", ParticleSystemRenderMode.VerticalBillboard, ParticleSystemRenderSpace.View, Vector3.zero),
+            };
+            foreach (var (name, mode, align, vel) in sphereCases)
+            {
+                foreach (bool usePivot in new[] { false, true })
+                {
+                    foreach (float nd in new[] { 0.25f, 1f })
+                    {
+                        var ps = MakeSystem($"bakemesh_sph_{name}_{usePivot}_{nd}", (s, r) =>
+                        {
+                            var m = s.main; m.startSize3D = true; m.startSpeed = 0f;
+                            r.renderMode = mode;
+                            r.alignment = align;
+                            r.pivot = usePivot ? new Vector3(0.3f, -0.4f, 1.2f) : Vector3.zero;
+                            r.normalDirection = nd;
+                        });
+                        Emit(ps, Vector3.zero, vel, size3D: new Vector3(0.5f, 2f, 0.8f), seed: 444u);
+                        var mesh = new Mesh();
+                        ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mesh, cam, ParticleSystemBakeMeshOptions.Default);
+                        RecordMesh($"bakemesh.spherical.{name}.piv{(usePivot ? "1" : "0")}.nd{(nd < 0.5f ? "025" : "100")}", mesh);
+                        DestroyImmediate(mesh);
+                        DestroyImmediate(ps.gameObject);
+                    }
+                }
+            }
+
+            DestroyImmediate(camGo);
         }
     }
 
