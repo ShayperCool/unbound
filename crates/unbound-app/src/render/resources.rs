@@ -279,22 +279,32 @@ const NVIDIA_VENDOR_ID: u32 = 0x10de;
 /// Whether the device reads stored depth through a declared comparison binding: the native
 /// sampler opt-in vendor/wgpu-sampler accepts on NVIDIA OpenGL and Vulkan alone (its
 /// `native-depth-state.patch`, whose Core validation this mirrors: change both together), where
-/// it was measured. Elsewhere (Metal, other drivers) a
-/// comparison binding compares, as before the opt-in, instead of making a sampler the device
-/// refuses.
+/// it was measured. On Metal a comparison binding always compares, matching the Unity 6000.0.71f1
+/// macOS Editor (`tests/projects/shadowsampling/Reference/unity-6000.0.71f1/metal.jsonl`); on
+/// other unmeasured drivers it also compares instead of making a sampler the device refuses.
 pub fn stored_depth_reads(info: &wgpu::AdapterInfo) -> bool {
     info.vendor == NVIDIA_VENDOR_ID
         && matches!(info.backend, wgpu::Backend::Gl | wgpu::Backend::Vulkan)
 }
 
+/// Whether comparing through a declared comparison binding when texture state disables comparison
+/// is an unmeasured fallback that should warn once. NVIDIA OpenGL Core and Vulkan read stored
+/// depth; Metal compares as the Unity 6000.0.71f1 macOS Editor does
+/// (`tests/projects/shadowsampling/Reference/unity-6000.0.71f1/metal.jsonl`).
+pub fn warns_stored_depth_fallback(info: &wgpu::AdapterInfo) -> bool {
+    !stored_depth_reads(info) && info.backend != wgpu::Backend::Metal
+}
+
 /// The warning key of a comparison binding that compares where its texture turns comparison off.
 pub const STORED_DEPTH_WARNING: &str = "stored-depth-compare";
 
-/// What a device without stored-depth reads ([`stored_depth_reads`]) does instead, warned once.
+/// What an unmeasured device without stored-depth reads ([`warns_stored_depth_fallback`]) does
+/// instead, warned once.
 pub fn stored_depth_warning() -> String {
     "a shader samples a depth texture through a comparison sampler while the texture turns \
      comparison off (RenderTexture.depthCompareMode / shadowSamplingMode): this device compares \
-     instead of reading stored depth (measured only on NVIDIA OpenGL Core and Vulkan)"
+     instead of reading stored depth (stored-depth reads measured only on NVIDIA OpenGL Core and \
+     Vulkan; Metal compares as in the macOS Editor)"
         .to_string()
 }
 
@@ -3120,17 +3130,21 @@ mod tests {
             transient_saves_memory: None,
             limit_bucket: None,
         };
-        // NVIDIA OpenGL and Vulkan (measured); not Metal, nor other vendors' drivers.
-        assert!(stored_depth_reads(&info(
-            NVIDIA_VENDOR_ID,
-            wgpu::Backend::Gl
-        )));
-        assert!(stored_depth_reads(&info(
-            NVIDIA_VENDOR_ID,
-            wgpu::Backend::Vulkan
-        )));
-        assert!(!stored_depth_reads(&info(0x106b, wgpu::Backend::Metal)));
-        assert!(!stored_depth_reads(&info(0x1002, wgpu::Backend::Vulkan)));
+        // NVIDIA OpenGL and Vulkan (measured); not Metal (compares as the macOS Editor does),
+        // nor other vendors' drivers.
+        let nv_gl = info(NVIDIA_VENDOR_ID, wgpu::Backend::Gl);
+        let nv_vk = info(NVIDIA_VENDOR_ID, wgpu::Backend::Vulkan);
+        let metal = info(0x106b, wgpu::Backend::Metal);
+        let amd_vk = info(0x1002, wgpu::Backend::Vulkan);
+        assert!(stored_depth_reads(&nv_gl));
+        assert!(stored_depth_reads(&nv_vk));
+        assert!(!stored_depth_reads(&metal));
+        assert!(!stored_depth_reads(&amd_vk));
+        // Only unmeasured non-Metal devices without stored-depth reads warn on fallback.
+        assert!(!warns_stored_depth_fallback(&nv_gl));
+        assert!(!warns_stored_depth_fallback(&nv_vk));
+        assert!(!warns_stored_depth_fallback(&metal));
+        assert!(warns_stored_depth_fallback(&amd_vk));
         // Where the device cannot read stored depth, a texture that turns comparison off still
         // compares (mode 4) instead of asking for the native state.
         assert_eq!(depth_comparison_mode(Some(false), false, false), 4);
