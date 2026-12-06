@@ -51,6 +51,9 @@ pub enum NewImporter {
     VisualEffect,
     /// A SpeedTree 7 (`.spm`) tree, with what its `.meta` takes from the file.
     SpeedTree7(crate::speedtree8_meta::TreeShape),
+    /// A corrupt or unreadable SpeedTree 7 (`.spm`) file, whose `.meta` still uses
+    /// `SpeedTreeImporter` with empty `lODSettings` and `selectedWindQuality: -1`.
+    SpeedTree7Corrupt,
     /// A SpeedTree 8 (`.st`) tree, with what its `.meta` takes from the file.
     SpeedTree8(crate::speedtree8_meta::TreeShape),
     /// A ScriptedImporter of the Editor's own (UI Toolkit's style sheets, documents, themes):
@@ -122,12 +125,15 @@ pub fn importer_for(path: &Path, is_dir: bool) -> Option<NewImporter> {
             NewImporter::Audio
         }
         "ttf" | "otf" | "ttc" | "dfont" => NewImporter::Font,
-        // A SpeedTree 7 or 8 tree of a measured layout/version (another is left without a .meta, reported).
-        "spm" => NewImporter::SpeedTree7(
-            std::fs::read(path)
-                .ok()
-                .and_then(|bytes| crate::speedtree7_meta::shape(&bytes))?,
-        ),
+        // A SpeedTree 7 or 8 tree of a measured layout/version (corrupt `.spm` files still get
+        // Unity 6000.0's empty SpeedTreeImporter `.meta`; unmeasured layouts are left without a `.meta`, reported).
+        "spm" => match std::fs::read(path)
+            .ok()
+            .and_then(|bytes| crate::speedtree7_meta::classify(&bytes))?
+        {
+            crate::speedtree7_meta::SpmMeta::Valid(shape) => NewImporter::SpeedTree7(shape),
+            crate::speedtree7_meta::SpmMeta::Corrupt => NewImporter::SpeedTree7Corrupt,
+        },
         "st" => NewImporter::SpeedTree8(
             std::fs::read(path)
                 .ok()
@@ -424,6 +430,7 @@ pub fn text(importer: NewImporter, guid: Guid, asset: &Path, context: &MetaConte
             "VisualEffectImporter:\n  externalObjects: {{}}\n  serializedVersion: 1\n  template:\n    name: \n    category: \n    description: \n    icon: {{instanceID: 0}}\n    thumbnail: {{instanceID: 0}}\n{TRAILER}"
         )),
         NewImporter::SpeedTree7(shape) => out.push_str(&crate::speedtree7_meta::section(&shape)),
+        NewImporter::SpeedTree7Corrupt => out.push_str(&crate::speedtree7_meta::corrupt_section()),
         NewImporter::SpeedTree8(shape) => out.push_str(&crate::speedtree8_meta::section(&shape)),
         NewImporter::Scripted { script, validation } => {
             out.push_str(&scripted_section(
@@ -865,7 +872,32 @@ mod tests {
         ));
         let bad = dir.join("Bad.spm");
         std::fs::write(&bad, b"not a tree").unwrap();
-        assert_eq!(importer_for(&bad, false), None);
+        assert_eq!(
+            importer_for(&bad, false),
+            Some(NewImporter::SpeedTree7Corrupt)
+        );
+        let bad_text = super::text(
+            NewImporter::SpeedTree7Corrupt,
+            guid,
+            &bad,
+            &MetaContext::default(),
+        );
+        assert!(bad_text.contains("  bestWindQuality: 4\n  selectedWindQuality: -1\n"));
+        assert!(bad_text.contains("  hasBillboard: 0\n  lODSettings: []\n"));
+        assert!(bad_text.contains("  motionVectorModeEnumValue: -1\n"));
+        // Unsupported layout (non-Unity coordinate system) stays refused.
+        let mut unsupported = crate::speedtree7_meta::tests::tree(1, false, &[0]);
+        let srt_start = unsupported
+            .windows(16)
+            .position(|w| w == b"SRT 07.0.0\0\0\0\0\0\0")
+            .unwrap();
+        unsupported[srt_start + 17] = 1;
+        let end = unsupported.len() - 2;
+        let chk = crate::speedtree7_meta::checksum(&unsupported[srt_start..end]);
+        unsupported[end..].copy_from_slice(&chk.to_le_bytes());
+        let unmeasured = dir.join("Unmeasured.spm");
+        std::fs::write(&unmeasured, unsupported).unwrap();
+        assert_eq!(importer_for(&unmeasured, false), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
