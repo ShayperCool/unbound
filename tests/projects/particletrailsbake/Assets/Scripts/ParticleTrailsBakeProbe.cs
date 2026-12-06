@@ -1232,7 +1232,10 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             ("00003", new Vector3(0.0003f, 0.0003f, 0.0003f)),
             ("200000", new Vector3(200000f, 200000f, 200000f)),
             ("anisoTiny", new Vector3(1e-13f, 1f, 0.5f)),
-            ("anisoDrop5e7", new Vector3(5e-7f, 1f, 0.5f)),
+            ("anisoDrop525e7", new Vector3(5.25e-7f, 1f, 0.5f)),
+            ("anisoKeep540e7", new Vector3(5.40e-7f, 1f, 0.5f)),
+            ("anisoDrop580e7", new Vector3(5.80e-7f, 1f, 0.25f)),
+            ("anisoKeep610e7", new Vector3(6.10e-7f, 1f, 0.25f)),
             ("anisoKeep7e7", new Vector3(7e-7f, 1f, 0.5f)),
             ("anisoHuge", new Vector3(1e15f, 1f, 0.5f)),
         })

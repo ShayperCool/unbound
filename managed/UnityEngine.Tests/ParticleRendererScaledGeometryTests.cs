@@ -549,15 +549,24 @@ namespace UnityEngine.Tests
                 AssertNear(new Vector3(0f, -0.6f, -0.8f), baked.normals[0], 1e-3f);
                 AssertNear(new Vector3(0f, 0.6f, 0.8f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
 
-                ps.transform.localScale = new Vector3(5e-7f, 1f, 0.5f);
+                // Direct-inverse |det(M/rms)| > 1e-6 transition on (s, 1, 0.5) at ~5.379e-7:
+                ps.transform.localScale = new Vector3(5.25e-7f, 1f, 0.5f);
                 r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
                 AssertNear(new Vector3(0f, -0.6f, -0.8f), baked.normals[0], 1e-3f);
 
-                // At (7e-7, 1, 0.5), X stays above the singular cutoff -> (1, 0, 0).
-                ps.transform.localScale = new Vector3(7e-7f, 1f, 0.5f);
+                ps.transform.localScale = new Vector3(5.40e-7f, 1f, 0.5f);
                 r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
                 AssertNear(Vector3.right, baked.normals[0], 1e-3f);
                 AssertNear(Vector3.right, new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+
+                // SVD fallback sigma > rms * 1e-6 transition on (s, 1, 0.25) at ~5.951e-7:
+                ps.transform.localScale = new Vector3(5.80e-7f, 1f, 0.25f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(new Vector3(0f, -0.3511f, -0.9363f), baked.normals[0], 1e-3f);
+
+                ps.transform.localScale = new Vector3(6.10e-7f, 1f, 0.25f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(Vector3.right, baked.normals[0], 1e-3f);
 
                 // At (1e15, 1, 0.5), Y/Z drop below the singular cutoff and X's inverse (1e-15) drops below 1e-30 sqr -> zero.
                 ps.transform.localScale = new Vector3(1e15f, 1f, 0.5f);
