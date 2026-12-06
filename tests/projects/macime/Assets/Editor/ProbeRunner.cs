@@ -35,6 +35,11 @@ public static class ProbeRunner
         PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
         PlayModeWindow.SetCustomRenderingResolution(640, 360, "MacImeProbe");
         PlayModeWindow.SetPlayModeFocused(true);
+        EditorApplication.playModeStateChanged += state =>
+        {
+            if (state == PlayModeStateChange.EnteredPlayMode)
+                PlayModeWindow.SetPlayModeFocused(true);
+        };
         EditorApplication.isPaused = false;
         EditorApplication.EnterPlaymode();
     }

@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -11,6 +10,7 @@ using System.Threading;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.LowLevel;
 using UnityEngine.UIElements;
 using Debug = UnityEngine.Debug;
 
@@ -64,20 +64,75 @@ public class MacImeProbe : MonoBehaviour
         w.Flush();
     }
 
+    [DllImport("/System/Library/Frameworks/Carbon.framework/Carbon")]
+    static extern IntPtr TISCreateInputSourceList(IntPtr properties, bool includeAllInstalled);
+    [DllImport("/System/Library/Frameworks/Carbon.framework/Carbon")]
+    static extern IntPtr TISGetInputSourceProperty(IntPtr source, IntPtr propertyKey);
+    [DllImport("/System/Library/Frameworks/Carbon.framework/Carbon")]
+    static extern int TISEnableInputSource(IntPtr source);
+    [DllImport("/System/Library/Frameworks/Carbon.framework/Carbon")]
+    static extern int TISSelectInputSource(IntPtr source);
+    [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+    static extern long CFArrayGetCount(IntPtr array);
+    [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+    static extern IntPtr CFArrayGetValueAtIndex(IntPtr array, long idx);
+    [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+    static extern bool CFStringGetCString(IntPtr str, byte[] buffer, long bufferSize, uint encoding);
+    [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+    static extern void CFRelease(IntPtr obj);
+
+    static IntPtr s_CarbonHandle;
+    static IntPtr s_KTisInputSourceId;
+
+    static string ReadCfString(IntPtr cfStr)
+    {
+        if (cfStr == IntPtr.Zero) return null;
+        var buf = new byte[512];
+        if (!CFStringGetCString(cfStr, buf, buf.Length, 0x08000100u)) return null;
+        int len = Array.IndexOf<byte>(buf, 0);
+        if (len < 0) len = buf.Length;
+        return Encoding.UTF8.GetString(buf, 0, len);
+    }
+
+    static void EnableAndSelect(string sourceId, bool select)
+    {
+        if (s_CarbonHandle == IntPtr.Zero)
+        {
+            s_CarbonHandle = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", 1);
+            IntPtr keyPtr = dlsym(s_CarbonHandle, "kTISPropertyInputSourceID");
+            if (keyPtr != IntPtr.Zero) s_KTisInputSourceId = Marshal.ReadIntPtr(keyPtr);
+        }
+        IntPtr list = TISCreateInputSourceList(IntPtr.Zero, true);
+        if (list == IntPtr.Zero) throw new InvalidOperationException("TISCreateInputSourceList returned null");
+        try
+        {
+            long count = CFArrayGetCount(list);
+            for (long i = 0; i < count; i++)
+            {
+                IntPtr src = CFArrayGetValueAtIndex(list, i);
+                if (ReadCfString(TISGetInputSourceProperty(src, s_KTisInputSourceId)) != sourceId) continue;
+                TISEnableInputSource(src);
+                if (select)
+                {
+                    int err = TISSelectInputSource(src);
+                    if (err != 0) throw new InvalidOperationException("TISSelectInputSource failed (" + err + ") for " + sourceId);
+                }
+                return;
+            }
+        }
+        finally
+        {
+            CFRelease(list);
+        }
+        throw new InvalidOperationException("macOS input source not found: " + sourceId);
+    }
+
     static void SelectInputSource(string sourceId)
     {
-        var ctrl = Environment.GetEnvironmentVariable("MAC_IME_CONTROL");
-        if (string.IsNullOrEmpty(ctrl)) throw new InvalidOperationException("MAC_IME_CONTROL is not set");
-        var psi = new ProcessStartInfo("python3") { UseShellExecute = false, RedirectStandardError = true };
-        psi.ArgumentList.Add(ctrl);
-        psi.ArgumentList.Add("select");
-        psi.ArgumentList.Add(sourceId);
-        using (var p = Process.Start(psi))
-        {
-            p.WaitForExit(10000);
-            if (p.ExitCode != 0)
-                throw new InvalidOperationException("ime_control select failed (" + p.ExitCode + "): " + p.StandardError.ReadToEnd());
-        }
+        const string parentJp = "com.apple.inputmethod.Kotoeri.RomajiTyping";
+        if (sourceId.StartsWith(parentJp + ".", StringComparison.Ordinal))
+            EnableAndSelect(parentJp, select: false);
+        EnableAndSelect(sourceId, select: true);
     }
 
     static string WorkerException(Action action)
@@ -333,6 +388,19 @@ public class MacImeProbe : MonoBehaviour
         for (int i = 0; i < count; i++) yield return null;
     }
 
+    static IEnumerator SelectInputSourceAndWait(string sourceId, bool expectedSelected)
+    {
+        SelectInputSource(sourceId);
+        float deadline = Time.realtimeSinceStartup + 2.0f;
+        while (Time.realtimeSinceStartup < deadline)
+        {
+            yield return null;
+            bool kbOk = Keyboard.current == null || Keyboard.current.imeSelected.isPressed == expectedSelected;
+            if (Input.imeIsSelected == expectedSelected && kbOk) break;
+        }
+        yield return WaitFrames(4);
+    }
+
     static string JsonArray(List<string> items)
     {
         var sb = new StringBuilder("[");
@@ -385,8 +453,7 @@ public class MacImeProbe : MonoBehaviour
             RecordCommon(w, includeTisCheck: false);
 
             // 2. Configured macOS input source switching (ABC <-> Japanese Romaji IME) across Auto/On/Off.
-            SelectInputSource(AbcInputSource);
-            yield return WaitFrames(8);
+            yield return SelectInputSourceAndWait(AbcInputSource, expectedSelected: false);
             foreach (var mode in new[] { IMECompositionMode.Auto, IMECompositionMode.On, IMECompositionMode.Off })
             {
                 Input.imeCompositionMode = mode;
@@ -395,8 +462,7 @@ public class MacImeProbe : MonoBehaviour
                 WriteRow(w, "tis.abc." + mode, "[" + B(Input.imeIsSelected) + "," + B(kbSel) + "]");
             }
 
-            SelectInputSource(JpInputSource);
-            yield return WaitFrames(10);
+            yield return SelectInputSourceAndWait(JpInputSource, expectedSelected: true);
             foreach (var mode in new[] { IMECompositionMode.Auto, IMECompositionMode.On, IMECompositionMode.Off })
             {
                 Input.imeCompositionMode = mode;
@@ -405,23 +471,40 @@ public class MacImeProbe : MonoBehaviour
                 WriteRow(w, "tis.jp." + mode, "[" + B(Input.imeIsSelected) + "," + B(kbSel) + "]");
             }
 
-            SelectInputSource(AbcInputSource);
-            yield return WaitFrames(8);
+            Input.imeCompositionMode = IMECompositionMode.Auto;
+            yield return SelectInputSourceAndWait(AbcInputSource, expectedSelected: false);
             WriteRow(w, "tis.abc.restored",
                 "[" + B(Input.imeIsSelected) + "," + B(Keyboard.current != null && Keyboard.current.imeSelected.isPressed) + "]");
 
-            // 3. Input System Keyboard IME commands.
+            // 3. Input System Keyboard IME commands (return codes, mode, and textFieldInput).
             Input.imeCompositionMode = IMECompositionMode.Auto;
             yield return WaitFrames(2);
-            Keyboard.current?.SetIMEEnabled(true);
+            long rOn = -99, rOff = -99, rPos = -99;
+            bool tfiAfterOn = false;
+            if (Keyboard.current != null)
+            {
+                var cmdOn = EnableIMECompositionCommand.Create(true);
+                rOn = Keyboard.current.ExecuteCommand(ref cmdOn);
+                tfiAfterOn = GetGuiTextFieldInput();
+            }
             yield return WaitFrames(2);
-            WriteRow(w, "kb.setImeEnabled.true", "[" + (int)Input.imeCompositionMode + "]");
-            Keyboard.current?.SetIMEEnabled(false);
+            WriteRow(w, "kb.setImeEnabled.true",
+                "[" + rOn + "," + (int)Input.imeCompositionMode + "," + B(tfiAfterOn) + "]");
+            if (Keyboard.current != null)
+            {
+                var cmdOff = EnableIMECompositionCommand.Create(false);
+                rOff = Keyboard.current.ExecuteCommand(ref cmdOff);
+            }
             yield return WaitFrames(2);
-            WriteRow(w, "kb.setImeEnabled.false", "[" + (int)Input.imeCompositionMode + "]");
-            Keyboard.current?.SetIMECursorPosition(new Vector2(77.5f, 88.25f));
+            WriteRow(w, "kb.setImeEnabled.false",
+                "[" + rOff + "," + (int)Input.imeCompositionMode + "," + B(GetGuiTextFieldInput()) + "]");
+            if (Keyboard.current != null)
+            {
+                var cmdPos = SetIMECursorPositionCommand.Create(new Vector2(77.5f, 88.25f));
+                rPos = Keyboard.current.ExecuteCommand(ref cmdPos);
+            }
             yield return WaitFrames(2);
-            WriteRow(w, "kb.setImeCursorPos", V(Input.compositionCursorPos));
+            WriteRow(w, "kb.setImeCursorPos", "[" + rPos + "," + V(Input.compositionCursorPos) + "]");
 
             // 4. AppKit NSTextInputClient composition, update, commit, and cancel.
             if (view == IntPtr.Zero) view = FindTextInputView();
@@ -452,6 +535,16 @@ public class MacImeProbe : MonoBehaviour
                 WriteRow(w, "nstext.commit",
                     "[" + Q(Input.compositionString) + "," + Q(m_LegacyInput) + "," + Q(m_InputSystemText)
                     + "," + JsonArray(m_InputSystemIme) + "," + JsonArray(m_ImguiKeyEvents) + "]");
+
+                // Commit under an active IME input source (Japanese Romaji) populates Input.inputString.
+                yield return SelectInputSourceAndWait(JpInputSource, expectedSelected: true);
+                yield return DispatchMarked(view, "かんじ");
+                ClearAccumulators();
+                yield return DispatchInsert(view, "漢字");
+                WriteRow(w, "nstext.commit.jp",
+                    "[" + Q(Input.compositionString) + "," + Q(m_LegacyInput) + "," + Q(m_InputSystemText)
+                    + "," + JsonArray(m_InputSystemIme) + "," + JsonArray(m_ImguiKeyEvents) + "]");
+                yield return SelectInputSourceAndWait(AbcInputSource, expectedSelected: false);
 
                 ClearAccumulators();
                 yield return DispatchMarked(view, "てすと");
