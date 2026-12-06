@@ -58,25 +58,61 @@ impl ImeSnapshot {
     /// Applies a window event; answers the byte range of `text` it added (empty unless it
     /// committed text).
     pub fn apply(&mut self, event: ImeEvent<'_>, text: &mut String) -> std::ops::Range<usize> {
+        self.apply_with_selection(event, text, true).0
+    }
+
+    /// Applies a window event, optionally leaving `selected` untouched when the OS reports input
+    /// source selection separately (macOS Carbon TIS). Answers the committed byte range in `text`
+    /// and whether the composition string changed.
+    pub fn apply_with_selection(
+        &mut self,
+        event: ImeEvent<'_>,
+        text: &mut String,
+        drive_selected: bool,
+    ) -> (std::ops::Range<usize>, bool) {
         let start = text.len();
-        match event {
+        let composition_changed = match event {
             ImeEvent::Preedit { value, cursor } => {
+                let next_cursor = if value.is_empty() { None } else { cursor };
+                let changed = self.composition != value || self.cursor != next_cursor;
                 self.composition.clear();
                 self.composition.push_str(value);
-                self.cursor = if value.is_empty() { None } else { cursor };
+                self.cursor = next_cursor;
+                changed
             }
             ImeEvent::Commit(value) => {
                 // The committed text replaces the composition it came from.
+                let had_composition = !self.composition.is_empty();
                 self.clear_composition();
                 text.push_str(value);
+                had_composition
             }
-            ImeEvent::Enabled => self.selected = true,
+            ImeEvent::Enabled => {
+                if drive_selected {
+                    self.selected = true;
+                }
+                false
+            }
             ImeEvent::Disabled => {
-                self.selected = false;
+                let had_composition = !self.composition.is_empty();
+                if drive_selected {
+                    self.selected = false;
+                }
                 self.clear_composition();
+                had_composition
             }
+        };
+        (start..text.len(), composition_changed)
+    }
+
+    /// Updates whether the user's keyboard input source is configured for IME input, returning
+    /// true when the value changed.
+    pub fn set_selected(&mut self, selected: bool) -> bool {
+        if self.selected == selected {
+            return false;
         }
-        start..text.len()
+        self.selected = selected;
+        true
     }
 
     /// Whether a window reads the input method; losing it drops what it had reported.
@@ -154,6 +190,30 @@ pub fn event(event: ImeEvent<'_>, text: &mut String) -> std::ops::Range<usize> {
     let range = state.apply(event, text);
     VERSION.fetch_add(1, Ordering::Release);
     range
+}
+
+/// Applies a window input method event while leaving `selected` to the OS input-source observer
+/// when `drive_selected` is false. Answers the committed byte range in `text` and whether the
+/// composition string changed.
+pub fn event_with_selection(
+    event: ImeEvent<'_>,
+    text: &mut String,
+    drive_selected: bool,
+) -> (std::ops::Range<usize>, bool) {
+    let mut state = STATE.lock().unwrap();
+    let (range, changed) = state.apply_with_selection(event, text, drive_selected);
+    if changed || !range.is_empty() || drive_selected {
+        VERSION.fetch_add(1, Ordering::Release);
+    }
+    (range, changed)
+}
+
+/// Publishes whether the user's keyboard input source is configured for IME input.
+pub fn set_selected(selected: bool) {
+    let mut state = STATE.lock().unwrap();
+    if state.set_selected(selected) {
+        VERSION.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// The `ime-state` control call.
@@ -322,5 +382,47 @@ mod tests {
         assert_eq!(range, 1..7);
         assert_eq!(&text[range], "日本");
         assert!(s.apply(ImeEvent::Disabled, &mut text).is_empty());
+    }
+
+    #[test]
+    fn external_selection_mode_preserves_os_selected_across_preedit_and_disable() {
+        let mut s = ImeSnapshot::new();
+        let mut text = String::new();
+        assert!(s.set_selected(true));
+        assert!(!s.set_selected(true));
+
+        let (range, changed) =
+            s.apply_with_selection(preedit("か", Some((3, 3))), &mut text, false);
+        assert!(range.is_empty());
+        assert!(changed);
+        assert_eq!(s.composition, "か");
+        assert!(s.selected);
+
+        // Identical preedit reports no change.
+        let (range, changed) =
+            s.apply_with_selection(preedit("か", Some((3, 3))), &mut text, false);
+        assert!(range.is_empty());
+        assert!(!changed);
+
+        // Disabled clears composition without clearing OS-driven selection.
+        let (range, changed) = s.apply_with_selection(ImeEvent::Disabled, &mut text, false);
+        assert!(range.is_empty());
+        assert!(changed);
+        assert_eq!(s.composition, "");
+        assert!(s.selected);
+
+        // Dead-key style preedit with OS selection false must not set selected true.
+        assert!(s.set_selected(false));
+        let _ = s.apply_with_selection(ImeEvent::Enabled, &mut text, false);
+        assert!(!s.selected);
+        let (range, changed) = s.apply_with_selection(preedit("´", Some((2, 2))), &mut text, false);
+        assert!(range.is_empty());
+        assert!(changed);
+        assert!(!s.selected);
+        let (range, changed) = s.apply_with_selection(ImeEvent::Commit("é"), &mut text, false);
+        assert_eq!(&text[range], "é");
+        assert!(changed);
+        assert_eq!(s.composition, "");
+        assert!(!s.selected);
     }
 }

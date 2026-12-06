@@ -1513,6 +1513,12 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         let backend = std::sync::Arc::new(unbound_app::backend::GpuBackend::with_shader_roots(
             shader_roots.clone(),
         ));
+        let ime_supported = cfg!(target_os = "macos")
+            && project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+        if ime_supported {
+            unbound_app::initialize_ime();
+        }
         let game =
             unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
         let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1534,11 +1540,20 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 remote: None,
                 mac_warp_measured: project.version.measured_family()
                     == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                ime_supported,
             },
         )?;
         let code = *exit.lock().unwrap();
         code
     } else {
+        let ime_supported = cfg!(target_os = "macos")
+            && project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+        if ime_supported {
+            // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
+            // warnings.
+            unbound_runtime::ime::attach(true);
+        }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
         game.run_headless(u32::MAX, width, height);
         game.exit_code()
@@ -1712,6 +1727,14 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         if !run.snapshots.is_empty() {
             anyhow::bail!("--snapshot needs a window; it cannot be used with --headless");
         }
+        if cfg!(target_os = "macos")
+            && project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0)
+        {
+            // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
+            // warnings.
+            unbound_runtime::ime::attach(true);
+        }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
         if run.watch {
             game.watch()?;
@@ -1763,6 +1786,11 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     let backend = std::sync::Arc::new(unbound_app::backend::GpuBackend::with_shader_roots(
         shader_roots.clone(),
     ));
+    let ime_supported = cfg!(target_os = "macos")
+        && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+    if ime_supported && remote.is_none() {
+        unbound_app::initialize_ime();
+    }
     let mut game =
         unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
     if run.watch {
@@ -1802,6 +1830,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             remote,
             mac_warp_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            ime_supported,
         },
     )
 }
