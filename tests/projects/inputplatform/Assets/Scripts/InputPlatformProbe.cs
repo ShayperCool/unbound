@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using UnityEngine;
@@ -12,6 +13,23 @@ using UnityEditor;
 
 public class InputPlatformProbe : MonoBehaviour
 {
+    const string MacObjC = "/usr/lib/libobjc.A.dylib";
+    [DllImport(MacObjC)] static extern IntPtr objc_getClass(string name);
+    [DllImport(MacObjC)] static extern IntPtr sel_registerName(string name);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr ObjcSendPtr(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern long ObjcSendLong(IntPtr obj, IntPtr sel);
+
+    static void RecordMacChangeCount()
+    {
+        string path = Environment.GetEnvironmentVariable("INPUTPLATFORM_CHANGE_COUNT_FILE");
+        if (string.IsNullOrEmpty(path)) return;
+        IntPtr pbClass = objc_getClass("NSPasteboard");
+        if (pbClass == IntPtr.Zero) return;
+        IntPtr pb = ObjcSendPtr(pbClass, sel_registerName("generalPasteboard"));
+        if (pb == IntPtr.Zero) return;
+        long count = ObjcSendLong(pb, sel_registerName("changeCount"));
+        File.WriteAllText(path, count.ToString(CultureInfo.InvariantCulture) + "\n");
+    }
     public static Action<int> finished;
     readonly StringBuilder output = new StringBuilder();
     string directory;
@@ -155,13 +173,13 @@ public class InputPlatformProbe : MonoBehaviour
             for (int i = 0; i < samples.Length; i++)
             {
                 string text = samples[i];
-                WriteRow("clipboard.set." + i, Try(() => { GUIUtility.systemCopyBuffer = text; return "true"; }));
+                WriteRow("clipboard.set." + i, Try(() => { try { GUIUtility.systemCopyBuffer = text; return "true"; } finally { RecordMacChangeCount(); } }));
                 string got = GUIUtility.systemCopyBuffer;
                 WriteRow("clipboard." + i, "[" + (got == text ? "true" : "false") + "," + got.Length + "," + (EditorGUIUtility.systemCopyBuffer == got ? "true" : "false") + "]");
                 string ext = ClipboardUtf8("get");
                 WriteRow("clipboard.externalRead." + i, ext == got ? "true" : "false");
             }
-            EditorGUIUtility.systemCopyBuffer = "editor setter";
+            try { EditorGUIUtility.systemCopyBuffer = "editor setter"; } finally { RecordMacChangeCount(); }
             WriteRow("clipboard.editorSetter", Q(GUIUtility.systemCopyBuffer));
             WriteRow("clipboard.editorSetter.externalRead", ClipboardUtf8("get") == "editor setter" ? "true" : "false");
             ClipboardUtf8("set", "external 世界 😀\r\nline2");
@@ -202,7 +220,7 @@ public class InputPlatformProbe : MonoBehaviour
             for (int i = 0; i < samples.Length; i++)
             {
                 string text = samples[i];
-                Add("clipboard.set." + i, Try(() => { GUIUtility.systemCopyBuffer = text; return "true"; }));
+                Add("clipboard.set." + i, Try(() => { try { GUIUtility.systemCopyBuffer = text; return "true"; } finally { RecordMacChangeCount(); } }));
                 string got = GUIUtility.systemCopyBuffer;
                 Add("clipboard." + i, "[" + (got == text ? "true" : "false") + "," + got.Length + "," + (EditorGUIUtility.systemCopyBuffer == got ? "true" : "false") + "]");
                 using (var reader = BeginClipboardUtf8("get"))
@@ -214,7 +232,7 @@ public class InputPlatformProbe : MonoBehaviour
                     Add("clipboard.externalRead." + i, read.Result == got ? "true" : "false");
                 }
             }
-            EditorGUIUtility.systemCopyBuffer = "editor setter";
+            try { EditorGUIUtility.systemCopyBuffer = "editor setter"; } finally { RecordMacChangeCount(); }
             Add("clipboard.editorSetter", Q(GUIUtility.systemCopyBuffer));
             Add("clipboard.editorSetter.externalRead", ClipboardUtf8("get") == "editor setter" ? "true" : "false");
             ClipboardUtf8("set", "external 世界 😀\r\nline2");

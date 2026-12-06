@@ -79,6 +79,23 @@ class ComparatorTests(unittest.TestCase):
         )
         self.assertEqual([], restored)
 
+        # If the engine stalls after a tracked GUIUtility write (changeCount 40 -> 41), cleanup still restores.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cc_file = Path(tmp)/'last-change-count.txt'
+            cc_file.write_text('41\n', encoding='utf-8')
+            expected = macos_clipboard.read_recorded_change_count(cc_file, fallback=40)
+            self.assertEqual(41, expected)
+            self.assertTrue(
+                macos_clipboard.restore_if_unchanged(
+                    [('public.utf8-plain-text', b'before')],
+                    expected_change_count=expected,
+                    get_change_count=lambda: 41,
+                    restore=lambda s: restored.append(s),
+                )
+            )
+            self.assertEqual(1, len(restored))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -63,8 +63,12 @@ python3 tests/projects/inputplatform/macos_clipboard.py check --release 6000.0.7
 
 `clipboard_control.py` uses AppKit `NSPasteboard` on macOS (`get`, `set`, `nontext` via
 `NSPasteboardTypePNG`, and `clear` via `clearContents`), snapshots the host pasteboard before each
-run, and restores it only when `NSPasteboard.changeCount` still matches the probe's last write (so
-a copy made externally after the probe finishes is never overwritten). The macOS matrix covers empty string, `\n`/`\r\n`/`\r`/`\t`, Unicode (BMP and
+run, tracks `NSPasteboard.changeCount` on every probe write (both `GUIUtility`/`EditorGUIUtility`
+and `clipboard_control.py`), and restores the snapshot only when `changeCount` still matches the
+probe's last write (checked immediately before `clearContents`). Because macOS
+`NSPasteboard.generalPasteboard` is shared across an Aqua login session without an atomic
+compare-and-swap API, run `macos_clipboard.py` in a dedicated macOS login session when full
+isolation from an interactive desktop clipboard is required. The macOS matrix covers empty string, `\n`/`\r\n`/`\r`/`\t`, Unicode (BMP and
 emoji), 1 MiB text, `null` (coerced to `""`), cross-property reads/writes between `GUIUtility` and
 `EditorGUIUtility`, external pasteboard reads/writes, non-text PNG (`""`), cleared pasteboard
 (`""`), off-main-thread `UnityException` checks for all four accessors, and zero warnings/errors.
