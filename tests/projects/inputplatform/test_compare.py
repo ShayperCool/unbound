@@ -319,6 +319,44 @@ class ComparatorTests(unittest.TestCase):
             self.assertTrue(any('incomplete capture' in e for e in win_errors), win_errors)
             self.assertTrue(any('warp.in1.next.legacy' in e for e in win_errors), win_errors)
 
+            # Truncated mid-UTF-8 byte at EOF must not raise UnicodeDecodeError and must preserve
+            # earlier valid rows, engine exit code, and CG trace diagnostics.
+            trunc_path = Path(tmp)/'truncated.jsonl'
+            trunc_trace = Path(tmp)/'trunc-trace.log'
+            trunc_trace.write_text('warp 1.00 2.00\nwarp 3.00 4.00\nassoc 1\n', encoding='utf-8')
+            trunc_path.write_bytes(
+                (json.dumps({'k': 'lockedMotion.after.delta', 'v': [99, 99]}) + '\n').encode('utf-8')
+                + b'{"k":"hostVerify.logs","v":["\xe2'
+            )
+            _, trunc_errors = macos_warp.evaluate_host_capture(
+                trunc_path, trace_log=trunc_trace, engine_exit=124, log_path=Path(tmp)/'unbound.log'
+            )
+            self.assertTrue(any('engine exit 124' in e for e in trunc_errors), trunc_errors)
+            self.assertTrue(any('invalid UTF-8' in e for e in trunc_errors), trunc_errors)
+            self.assertTrue(any('lockedMotion.after.delta' in e for e in trunc_errors), trunc_errors)
+            self.assertTrue(any('missing marker before_unlock' in e for e in trunc_errors), trunc_errors)
+            self.assertTrue(any('did not cancel suppression' in e for e in trunc_errors), trunc_errors)
+
+            # Duplicate rows (wrong followed by expected, OR expected followed by wrong) must report
+            # BOTH the duplicate AND the failing value without overwriting/losing it.
+            dup_wrong_first = Path(tmp)/'dup-wrong-first.jsonl'
+            dup_lines = [json.dumps({'k': k, 'v': v}) for k, v in good.items() if k != 'complete']
+            dup_lines.insert(0, json.dumps({'k': 'lockedMotion.after.delta', 'v': [99, 99]}))
+            dup_lines.append(json.dumps({'k': 'complete', 'v': True}))
+            dup_wrong_first.write_text('\n'.join(dup_lines) + '\n', encoding='utf-8')
+            _, dup1_errors = macos_warp.evaluate_host_capture(dup_wrong_first)
+            self.assertTrue(any('duplicate record' in e and 'lockedMotion.after.delta' in e for e in dup1_errors), dup1_errors)
+            self.assertTrue(any('expected [12, 7], got [99, 99]' in e for e in dup1_errors), dup1_errors)
+
+            dup_wrong_second = Path(tmp)/'dup-wrong-second.jsonl'
+            dup2_lines = [json.dumps({'k': k, 'v': v}) for k, v in good.items() if k != 'complete']
+            dup2_lines.append(json.dumps({'k': 'lockedMotion.after.delta', 'v': [88, 88]}))
+            dup2_lines.append(json.dumps({'k': 'complete', 'v': True}))
+            dup_wrong_second.write_text('\n'.join(dup2_lines) + '\n', encoding='utf-8')
+            _, dup2_errors = macos_warp.evaluate_host_capture(dup_wrong_second)
+            self.assertTrue(any('duplicate record' in e and 'lockedMotion.after.delta' in e for e in dup2_errors), dup2_errors)
+            self.assertTrue(any('expected [12, 7], got [88, 88]' in e for e in dup2_errors), dup2_errors)
+
         # CoreGraphics call trace verification: unlocked & Confined warps re-associate;
         # same-frame Locked warp disassociates before warping and no locked warp re-associates.
         good_trace = [

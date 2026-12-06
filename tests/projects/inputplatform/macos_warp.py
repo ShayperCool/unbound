@@ -269,12 +269,15 @@ def verify_cg_trace(lines):
         else:
             events.append(parts[0])
     failures = []
-    if 'marker before_unlock' not in events:
+    has_marker = 'marker before_unlock' in events
+    if has_marker:
+        marker_idx = events.index('marker before_unlock')
+        before_unlock = events[:marker_idx]
+        after_unlock = events[marker_idx + 1:]
+    else:
         failures.append(f'cg-trace: missing marker before_unlock (events={events!r})')
-        return failures
-    marker_idx = events.index('marker before_unlock')
-    before_unlock = events[:marker_idx]
-    after_unlock = events[marker_idx + 1:]
+        before_unlock = events
+        after_unlock = []
 
     locked = False
     unlocked_warps = 0
@@ -306,22 +309,28 @@ def verify_cg_trace(lines):
         failures.append(f'cg-trace: expected at least 3 locked warps while disassociated, got {locked_warps} (events={events!r})')
     if not locked:
         failures.append(f'cg-trace: cursor was not disassociated at before_unlock marker (events={events!r})')
-    if 'assoc 1' not in after_unlock:
+    if has_marker and 'assoc 1' not in after_unlock:
         failures.append(f'cg-trace: expected assoc 1 after before_unlock marker, got {after_unlock!r}')
     return failures
 
 
 def read_candidate(path):
-    """Read a JSONL capture without hiding concurrent failures behind an incomplete-capture error."""
+    """Read a JSONL capture line by line without losing earlier rows on truncation or duplicates."""
     records = {}
+    duplicate_overrides = []
     errors = []
     rows = []
     try:
-        text = Path(path).read_text(encoding='utf-8')
+        raw_bytes = Path(path).read_bytes()
     except OSError as error:
-        return None, [f'could not read {path}: {error}']
-    for line_no, raw in enumerate(text.splitlines(), 1):
-        if not raw.strip():
+        return None, [], [f'could not read {path}: {error}']
+    for line_no, raw_line in enumerate(raw_bytes.splitlines(), 1):
+        if not raw_line.strip():
+            continue
+        try:
+            raw = raw_line.decode('utf-8')
+        except UnicodeDecodeError as error:
+            errors.append(f'line {line_no}: invalid UTF-8: {error}')
             continue
         try:
             row = json.loads(raw)
@@ -335,13 +344,17 @@ def read_candidate(path):
         if not isinstance(key, str):
             errors.append(f'line {line_no}: non-string key {key!r}')
             continue
+        val = row['v']
         if key in records:
-            errors.append(f'{key}: duplicate record')
-        records[key] = row['v']
+            errors.append(f'{key}: duplicate record (first={records[key]!r}, later={val!r})')
+            if val != records[key]:
+                duplicate_overrides.append((key, val))
+        else:
+            records[key] = val
         rows.append(row)
     if not rows or rows[-1] != {'k': 'complete', 'v': True}:
         errors.append('incomplete capture')
-    return records, errors
+    return records, duplicate_overrides, errors
 
 
 def verify_host_capture(actual):
@@ -498,15 +511,27 @@ def verify_host_capture(actual):
     return failures
 
 
+def _append_duplicate_failures(failures, base_failures, dup_key, dup_failures):
+    seen = set(base_failures) | set(failures)
+    for err in dup_failures:
+        if err not in seen and dup_key in err:
+            seen.add(err)
+            failures.append(f'duplicate: {err}')
+
+
 def evaluate_windowed_capture(reference, path, engine_exit=0, log_path=None):
     failures = []
     if engine_exit:
         suffix = f', see {log_path}' if log_path is not None else ''
         failures.append(f'windowed: engine exit {engine_exit}{suffix}')
-    actual, read_errors = read_candidate(path)
+    actual, duplicate_overrides, read_errors = read_candidate(path)
     failures.extend(f'parity: {err}' for err in read_errors)
     if actual is not None:
-        failures.extend(compare_windowed(reference, actual))
+        base_failures = compare_windowed(reference, actual)
+        failures.extend(base_failures)
+        for dup_key, dup_val in duplicate_overrides:
+            dup_failures = compare_windowed(reference, {**actual, dup_key: dup_val})
+            _append_duplicate_failures(failures, base_failures, dup_key, dup_failures)
     return actual, failures
 
 
@@ -515,14 +540,24 @@ def evaluate_host_capture(path, trace_log=None, engine_exit=0, log_path=None):
     if engine_exit:
         suffix = f', see {log_path}' if log_path is not None else ''
         failures.append(f'host-verify: engine exit {engine_exit}{suffix}')
-    actual, read_errors = read_candidate(path)
+    actual, duplicate_overrides, read_errors = read_candidate(path)
     failures.extend(f'host-verify: {err}' for err in read_errors)
     if actual is not None:
-        failures.extend(verify_host_capture(actual))
+        base_failures = verify_host_capture(actual)
+        failures.extend(base_failures)
+        for dup_key, dup_val in duplicate_overrides:
+            dup_failures = verify_host_capture({**actual, dup_key: dup_val})
+            _append_duplicate_failures(failures, base_failures, dup_key, dup_failures)
     if trace_log is not None:
         trace_path = Path(trace_log)
         if trace_path.is_file():
-            failures.extend(verify_cg_trace(trace_path.read_text(encoding='utf-8').splitlines()))
+            trace_lines = []
+            for line_no, raw_line in enumerate(trace_path.read_bytes().splitlines(), 1):
+                try:
+                    trace_lines.append(raw_line.decode('utf-8'))
+                except UnicodeDecodeError as error:
+                    failures.append(f'cg-trace: line {line_no}: invalid UTF-8: {error}')
+            failures.extend(verify_cg_trace(trace_lines))
         else:
             failures.append('cg-trace: missing cg-trace.log')
     return actual, failures
