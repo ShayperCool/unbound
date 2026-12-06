@@ -50,37 +50,48 @@ pub(crate) struct WarpOutcome {
 /// Moves the system pointer to Unity's window coordinates (`x`, `y` in physical pixels from the
 /// window's bottom left) on macOS via AppKit/CoreGraphics, allowing coordinates outside the window
 /// (matches the macOS Unity 6000.0.71f1 Editor, `tests/projects/inputplatform` `macos_warp.py`).
-/// When `locked` is false, cancels Quartz's default local-event suppression interval via
-/// `CGAssociateMouseAndMouseCursorPosition(true)`; when `locked` is true, keeps mouse movement
-/// disassociated from the cursor. Returns `None` on platforms that do not use this path (Linux,
-/// no window). Called on the main thread (AppKit).
+/// When transitioning into `locked` on the same frame (`locked && !was_locked`), disassociates
+/// mouse movement from the cursor before warping so Quartz warps while locked rather than waiting
+/// for Bevy's `Last` grab pass; when `locked` is false, cancels Quartz's default local-event
+/// suppression interval via `CGAssociateMouseAndMouseCursorPosition(true)`. Returns `None` on
+/// platforms that do not use this path (Linux, no window). Called on the main thread (AppKit).
 pub(crate) fn warp(
     window: PointerWindow,
     x: f64,
     y: f64,
+    was_locked: bool,
     locked: bool,
 ) -> Option<Option<WarpOutcome>> {
     match window {
         #[cfg(target_os = "macos")]
-        PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y, locked)),
+        PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y, was_locked, locked)),
         PointerWindow::None => {
-            let _ = (x, y, locked);
+            let _ = (x, y, was_locked, locked);
             None
         }
     }
 }
 
-/// Whether `CGAssociateMouseAndMouseCursorPosition(true)` should follow `CGWarpMouseCursorPosition`
-/// to cancel Quartz's default local-event suppression interval.
+/// Applies a Quartz cursor warp with the required association state:
+/// - `locked && !was_locked`: disassociate before warping (same-frame lock + warp before Bevy `Last`)
+/// - `locked && was_locked`: warp while already disassociated without re-associating
+/// - `!locked`: warp, then re-associate (`true`) to cancel Quartz's local-event suppression interval
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn perform_quartz_warp(
     old_quartz: (f64, f64),
     target_quartz: (f64, f64),
+    was_locked: bool,
     locked: bool,
     cg_warp: impl FnOnce(f64, f64) -> i32,
-    cg_associate: impl FnOnce(bool) -> i32,
+    mut cg_associate: impl FnMut(bool) -> i32,
     read_actual_quartz: impl FnOnce() -> (f64, f64),
 ) -> Result<(f64, f64), i32> {
+    if locked && !was_locked {
+        let status = cg_associate(false);
+        if status != 0 {
+            return Err(status);
+        }
+    }
     let status = cg_warp(target_quartz.0, target_quartz.1);
     if status != 0 {
         return Err(status);
@@ -143,7 +154,13 @@ pub(crate) fn appkit_screen_to_quartz(
 }
 
 #[cfg(target_os = "macos")]
-fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64, locked: bool) -> Option<WarpOutcome> {
+fn appkit_warp(
+    view: *mut std::ffi::c_void,
+    x: f64,
+    y: f64,
+    was_locked: bool,
+    locked: bool,
+) -> Option<WarpOutcome> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -212,6 +229,7 @@ fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64, locked: bool) -> Opt
         let quartz_jump = match perform_quartz_warp(
             old_quartz,
             target_quartz,
+            was_locked,
             locked,
             |qx, qy| unsafe { CGWarpMouseCursorPosition(CGPoint { x: qx, y: qy }) },
             |connected| unsafe { CGAssociateMouseAndMouseCursorPosition(connected) },
@@ -332,51 +350,125 @@ mod tests {
     }
 
     #[test]
-    fn unlocked_quartz_warp_reassociates_and_locked_warp_does_not() {
-        let mut assoc_calls = Vec::new();
+    fn quartz_warp_respects_unlocked_settled_locked_and_same_frame_lock_transitions() {
+        let ops = std::cell::RefCell::new(Vec::new());
         let jump_unlocked = perform_quartz_warp(
             (100.0, 200.0),
             (250.0, 120.0),
             false,
-            |_, _| 0,
+            false,
+            |_, _| {
+                ops.borrow_mut().push("warp");
+                0
+            },
             |connected| {
-                assoc_calls.push(connected);
+                ops.borrow_mut()
+                    .push(if connected { "assoc 1" } else { "assoc 0" });
                 0
             },
             || (250.0, 120.0),
         )
         .unwrap();
         assert_eq!(jump_unlocked, (150.0, -80.0));
-        assert_eq!(assoc_calls, vec![true]);
+        assert_eq!(*ops.borrow(), vec!["warp", "assoc 1"]);
 
-        assoc_calls.clear();
-        let jump_locked = perform_quartz_warp(
+        // Same-frame transition unlocked -> locked disassociates BEFORE warping, never re-associates.
+        ops.borrow_mut().clear();
+        let jump_same_frame_lock = perform_quartz_warp(
             (250.0, 120.0),
+            (210.0, 160.0),
+            false,
+            true,
+            |_, _| {
+                ops.borrow_mut().push("warp");
+                0
+            },
+            |connected| {
+                ops.borrow_mut()
+                    .push(if connected { "assoc 1" } else { "assoc 0" });
+                0
+            },
+            || (210.0, 160.0),
+        )
+        .unwrap();
+        assert_eq!(jump_same_frame_lock, (-40.0, 40.0));
+        assert_eq!(*ops.borrow(), vec!["assoc 0", "warp"]);
+
+        // Settled locked warp does not touch association.
+        ops.borrow_mut().clear();
+        let jump_locked = perform_quartz_warp(
+            (210.0, 160.0),
             (180.0, 300.0),
             true,
-            |_, _| 0,
+            true,
+            |_, _| {
+                ops.borrow_mut().push("warp");
+                0
+            },
             |connected| {
-                assoc_calls.push(connected);
+                ops.borrow_mut()
+                    .push(if connected { "assoc 1" } else { "assoc 0" });
                 0
             },
             || (180.0, 300.0),
         )
         .unwrap();
-        assert_eq!(jump_locked, (-70.0, 180.0));
-        assert!(assoc_calls.is_empty());
+        assert_eq!(jump_locked, (-30.0, 140.0));
+        assert_eq!(*ops.borrow(), vec!["warp"]);
 
+        // Same-frame unlock + warp re-associates after warping (also cancelling suppression).
+        ops.borrow_mut().clear();
+        let jump_unlock = perform_quartz_warp(
+            (180.0, 300.0),
+            (120.0, 200.0),
+            true,
+            false,
+            |_, _| {
+                ops.borrow_mut().push("warp");
+                0
+            },
+            |connected| {
+                ops.borrow_mut()
+                    .push(if connected { "assoc 1" } else { "assoc 0" });
+                0
+            },
+            || (120.0, 200.0),
+        )
+        .unwrap();
+        assert_eq!(jump_unlock, (-60.0, -100.0));
+        assert_eq!(*ops.borrow(), vec!["warp", "assoc 1"]);
+
+        // Failing warp or pre-warp disassociate aborts cleanly without trailing re-association.
+        ops.borrow_mut().clear();
         let err = perform_quartz_warp(
             (0.0, 0.0),
             (10.0, 10.0),
             false,
+            false,
             |_, _| -1,
             |connected| {
-                assoc_calls.push(connected);
+                ops.borrow_mut()
+                    .push(if connected { "assoc 1" } else { "assoc 0" });
                 0
             },
             || (10.0, 10.0),
         );
         assert_eq!(err, Err(-1));
-        assert!(assoc_calls.is_empty());
+        assert!(ops.borrow().is_empty());
+
+        let err_disassoc = perform_quartz_warp(
+            (0.0, 0.0),
+            (10.0, 10.0),
+            false,
+            true,
+            |_, _| {
+                ops.borrow_mut().push("warp");
+                0
+            },
+            |_| -2,
+            || (10.0, 10.0),
+        );
+        assert_eq!(err_disassoc, Err(-2));
+        assert!(ops.borrow().is_empty());
     }
 }
