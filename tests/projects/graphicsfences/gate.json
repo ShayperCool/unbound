@@ -1,0 +1,25 @@
+{
+  "commands": [
+    "python3 tests/projects/graphicsfences/run.py check"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/GraphicsFences.cs",
+    "managed/UnityEngine/Graphics/CommandBuffer.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Platform/SystemInfo.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "managed/UnityEngine/Runtime/Native.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
+    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-runtime/src/render_protocol.rs",
+    "crates/unbound-runtime/src/native_api.rs",
+    "crates/unbound-app/src/backend.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-app/src/render/executor/compute.rs",
+    "crates/unbound-app/src/render/executor/metal_timing.rs",
+    "tests/projects/nativegfx/",
+    "tests/projects/uitk/"
+  ]
+}
