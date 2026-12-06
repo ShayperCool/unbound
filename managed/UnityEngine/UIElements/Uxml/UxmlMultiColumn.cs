@@ -82,18 +82,8 @@ namespace Unbound.UIElements
                     if (parsed.HasGuid && !parsed.HasFileId && !parsed.HasType && LookupInfoByGuid(parsed.Guid) != null) continue;
                     if (parsed.HasAllReferenceParams)
                     {
-                        bool suppressPathHintWarn = a.Value.StartsWith("?", StringComparison.Ordinal)
-                            || a.Value.StartsWith("project://?", StringComparison.Ordinal);
-                        if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, out _, out var resolvedPath, out _))
-                        {
-                            if (!suppressPathHintWarn && !string.IsNullOrEmpty(parsed.ProjectPath)
-                                && !string.Equals(resolvedPath, parsed.ProjectPath, StringComparison.Ordinal))
-                                WarnIfRootedAssetPath(parsed.ProjectPath);
-                        }
-                        else if (LookupInfoByGuid(parsed.Guid) == null)
-                        {
+                        if (LookupInfoByGuid(parsed.Guid) == null)
                             WarnIfRootedAssetPath(parsed.ProjectPath);
-                        }
                         continue;
                     }
                     WarnIfRootedAssetPath(parsed.ProjectPath);
@@ -142,6 +132,7 @@ namespace Unbound.UIElements
             public readonly string ProjectPath;
             public readonly string Guid;
             public readonly long FileId;
+            public readonly int AssetType;
             public readonly bool HasValidQuery;
             public readonly bool HasGuid;
             public readonly bool HasFileId;
@@ -151,7 +142,7 @@ namespace Unbound.UIElements
             public bool HasAllReferenceParams => HasValidQuery && HasGuid && HasFileId && HasType;
 
             public ParsedTemplateUri(bool ok, bool invalidLocation, bool invalidScheme, string errorToken,
-                string pathWithoutFragment, string projectPath, string guid, long fileId,
+                string pathWithoutFragment, string projectPath, string guid, long fileId, int assetType,
                 bool hasValidQuery, bool hasGuid, bool hasFileId, bool hasType, string subAsset)
             {
                 Ok = ok;
@@ -162,6 +153,7 @@ namespace Unbound.UIElements
                 ProjectPath = projectPath;
                 Guid = guid;
                 FileId = fileId;
+                AssetType = assetType;
                 HasValidQuery = hasValidQuery;
                 HasGuid = hasGuid;
                 HasFileId = hasFileId;
@@ -173,7 +165,7 @@ namespace Unbound.UIElements
         static ParsedTemplateUri ParseTemplateUri(string assetPath, string rawUrl)
         {
             if (string.IsNullOrEmpty(rawUrl))
-                return new ParsedTemplateUri(false, true, false, "''", rawUrl, null, null, 0, false, false, false, false, null);
+                return new ParsedTemplateUri(false, true, false, "''", rawUrl, null, null, 0, 0, false, false, false, false, null);
 
             string path = rawUrl;
             string subAsset = null;
@@ -193,19 +185,19 @@ namespace Unbound.UIElements
                 }
                 catch (UriFormatException)
                 {
-                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, path, null, null, 0, false, false, false, false, null);
+                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, path, null, null, 0, 0, false, false, false, false, null);
                 }
             }
             else if (Uri.TryCreate(path, UriKind.Absolute, out uri))
             {
                 if (!string.Equals(uri.Scheme, s_ProjectRootUri.Scheme, StringComparison.OrdinalIgnoreCase))
-                    return new ParsedTemplateUri(false, false, true, uri.Scheme, path, null, null, 0, false, false, false, false, null);
+                    return new ParsedTemplateUri(false, false, true, uri.Scheme, path, null, null, 0, 0, false, false, false, false, null);
             }
             else
             {
                 var baseUri = new Uri(s_ProjectRootUri, assetPath ?? string.Empty);
                 if (!Uri.TryCreate(baseUri, path, out uri))
-                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, path, null, null, 0, false, false, false, false, null);
+                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, path, null, null, 0, 0, false, false, false, false, null);
             }
 
             string projectPath = Uri.UnescapeDataString(uri.AbsolutePath);
@@ -214,6 +206,7 @@ namespace Unbound.UIElements
 
             string guid = null;
             long fileId = 0;
+            int assetType = 0;
             bool hasValidQuery = false, hasGuid = false, hasFileId = false, hasType = false;
             string query = uri.Query;
             if (!string.IsNullOrEmpty(query) && query.Length > 1)
@@ -240,12 +233,12 @@ namespace Unbound.UIElements
                     }
                     else if (k == "type")
                     {
-                        hasType = int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+                        hasType = int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out assetType);
                     }
                 }
             }
 
-            return new ParsedTemplateUri(true, false, false, null, path, projectPath, guid, fileId, hasValidQuery, hasGuid, hasFileId, hasType, subAsset);
+            return new ParsedTemplateUri(true, false, false, null, path, projectPath, guid, fileId, assetType, hasValidQuery, hasGuid, hasFileId, hasType, subAsset);
         }
 
         static bool HasDotSegment(string path)
@@ -350,14 +343,19 @@ namespace Unbound.UIElements
                 || IsSameAssetPath(asset, projectPath);
         }
 
-        static bool TryResolveExactAsset(VisualTreeAsset self, string guid, long fileId, out Object resolved, out string resolvedPath, out string resolvedName)
+        static bool IsMatchingReferenceType(Unbound.Runtime.AssetDatabaseRuntime.AssetInfo info, int assetType) =>
+            string.Equals(info?.Kind, "yaml", StringComparison.Ordinal)
+                ? assetType == 2
+                : assetType == 3 || assetType == 1;
+
+        static bool TryResolveExactAsset(VisualTreeAsset self, string guid, long fileId, int assetType, out Object resolved, out string resolvedPath, out string resolvedName)
         {
             resolved = null;
             resolvedPath = null;
             resolvedName = null;
             if (string.IsNullOrEmpty(guid) || fileId == 0) return false;
             var info = LookupInfoByGuid(guid);
-            if (info == null) return false;
+            if (info == null || !IsMatchingReferenceType(info, assetType)) return false;
             var selfGuid = LookupInfoByPath(self?.m_UaAssetPath)?.Guid;
             if (!string.IsNullOrEmpty(selfGuid) && string.Equals(selfGuid, guid, StringComparison.OrdinalIgnoreCase))
             {
@@ -415,7 +413,7 @@ namespace Unbound.UIElements
                     bool suppressPathHintWarn = a.Value.StartsWith("?", StringComparison.Ordinal)
                         || a.Value.StartsWith("project://?", StringComparison.Ordinal);
                     string warningMessage = null;
-                    if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, out _, out var resolvedPath, out var resolvedName))
+                    if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, parsed.AssetType, out _, out var resolvedPath, out var resolvedName))
                     {
                         if (!suppressPathHintWarn && !string.IsNullOrEmpty(parsed.ProjectPath)
                             && !string.Equals(resolvedPath, parsed.ProjectPath, StringComparison.Ordinal))
@@ -686,10 +684,10 @@ namespace Unbound.UIElements
             var parsed = ParseTemplateUri(asset?.m_UaAssetPath, value);
             if (!parsed.Ok) return null;
 
-            // Full reference (?fileID=...&guid=...&type=...): require exact (guid, fileId) match.
+            // Full reference (?fileID=...&guid=...&type=...): require exact (guid, fileId, type) match.
             if (parsed.HasAllReferenceParams)
             {
-                if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, out var obj, out _, out _)
+                if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, parsed.AssetType, out var obj, out _, out _)
                     && obj is VisualTreeAsset vta && !ReferenceEquals(vta, asset))
                     return vta;
                 return null;
