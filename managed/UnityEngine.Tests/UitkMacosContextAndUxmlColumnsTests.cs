@@ -615,6 +615,25 @@ namespace UnityEngine.Tests
             Assert.Equal("a", aliasMlv.columns[0].name);
             Assert.Equal(2, aliasImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns")));
             Assert.Empty(aliasCloneLogs);
+
+            // Boundary slashes: trailing slash folder and leading double slash warn on import and stay unset.
+            VisualTreeAsset slashVta = null;
+            var slashImportLogs = CaptureLogs(() => slashVta = ImportUxml("BoundarySlashes", @"
+                <ui:MultiColumnListView name=""mlv"">
+                    <ui:Columns>
+                        <ui:Column name=""a"" header-template=""project://database//Assets/Resources/RowCell.uxml"" cell-template=""project://database/Assets/Resources/"" />
+                    </ui:Columns>
+                </ui:MultiColumnListView>"));
+            var slashRoot = new VisualElement();
+            var slashCloneLogs = CaptureLogs(() => slashVta.CloneTree(slashRoot));
+            var slashMlv = slashRoot.Q<MultiColumnListView>("mlv");
+            Assert.Single(slashMlv.columns);
+            Assert.Null(slashMlv.columns[0].headerTemplate);
+            Assert.Null(slashMlv.columns[0].cellTemplate);
+            Assert.Equal(2, slashImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Invalid AssetDatabase path: /Assets/Resources/RowCell.uxml")));
+            Assert.Contains(slashImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("The specified URI does not exist in the current project : /Assets/Resources/RowCell.uxml"));
+            Assert.Contains(slashImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("The specified URI does not exist in the current project : Assets/Resources/"));
+            Assert.Empty(slashCloneLogs);
         }
 
         [Fact]
