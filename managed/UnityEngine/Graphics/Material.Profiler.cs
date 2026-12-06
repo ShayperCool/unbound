@@ -12,7 +12,7 @@ namespace UnityEngine
         // tests/projects/materialmemory and tests/projects/profilermemoryrest (Unity 6000.0.71f1).
         const long ProfilerKeyBytes = 12;
         const long ProfilerInitialPropertyStateBytes = 416;
-        const long ProfilerPersistentBaseBytes = 608;
+        const long ProfilerPersistentBaseReductionBytes = 1224;
         const long ProfilerKeywordSlotBytes = 40;
         const int ProfilerKeywordInlineBytes = 31;
         const long ProfilerDisabledPassSlotBytes = 4;
@@ -680,11 +680,12 @@ namespace UnityEngine
 
             if (IsPersistentAsset)
             {
+                long persistentBaseBytes = initializedBaseBytes - ProfilerPersistentBaseReductionBytes;
                 if (m_State.m_ProfilerStorage == ProfilerStorage.Pending)
-                    return ProfilerPersistentBaseBytes + keywordBytes;
+                    return persistentBaseBytes + keywordBytes;
                 long assetKeys = extra != null && extra.HasCustomEntries ? extra.Entries.Count : layout.KeyCount;
                 long assetValBytes = extra != null && extra.HasCustomEntries ? extra.ValueBytes : layout.TotalBytes;
-                return ProfilerPersistentBaseBytes + ProfilerInitialPropertyStateBytes
+                return persistentBaseBytes + ProfilerInitialPropertyStateBytes
                     + assetKeys * ProfilerKeyBytes + assetValBytes + keywordBytes;
             }
 

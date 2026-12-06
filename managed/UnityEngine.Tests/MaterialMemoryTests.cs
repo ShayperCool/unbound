@@ -393,11 +393,12 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData("Metal", 1832L, 1416L, 1864L)]
-        [InlineData("OpenGLCore", 2072L, 1656L, 2104L)]
-        [InlineData("Vulkan", 2072L, 1656L, 2104L)]
+        [InlineData("Metal", 1832L, 1416L, 1864L, 608L, 1040L)]
+        [InlineData("OpenGLCore", 2072L, 1656L, 2104L, 848L, 1280L)]
+        [InlineData("Vulkan", 2072L, 1656L, 2104L, 848L, 1280L)]
         public void MeasuredGraphicsDevicesReportTheirInitializedAndPendingMaterialBases(
-            string device, long emptyBase, long pendingHeader, long singleFloatTotal)
+            string device, long emptyBase, long pendingHeader, long singleFloatTotal,
+            long persistentPending, long persistentSingleFloatTotal)
         {
             GraphicsDeviceProfile.Select(device);
             using var release = TestRelease.Pin(TestRelease.Measured);
@@ -407,6 +408,7 @@ namespace UnityEngine.Tests
             var emptyMaterial = new Material(emptyShader);
             var floatMaterial = new Material(floatShader);
             var pendingInstance = Object.Instantiate(floatMaterial);
+            Material persistent = null;
             try
             {
                 Assert.Equal(emptyBase, Profiler.GetRuntimeMemorySizeLong(emptyMaterial));
@@ -414,9 +416,21 @@ namespace UnityEngine.Tests
                 Assert.Equal(pendingHeader, Profiler.GetRuntimeMemorySizeLong(pendingInstance));
                 Assert.True(pendingInstance.HasFloat("_Parameter"));
                 Assert.Equal(singleFloatTotal, Profiler.GetRuntimeMemorySizeLong(pendingInstance));
+
+                var body = TestYaml.DocumentBody("%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: DevicePersistent\n  m_Shader: {fileID: 4800000, guid: 11111111111111111111111111111111, type: 3}\n");
+                persistent = new Material { IsPersistentAsset = true };
+                persistent.ReadSerialized(body, new SingleShaderResolver(floatShader));
+                Assert.Equal(persistentPending, Profiler.GetRuntimeMemorySizeLong(persistent));
+                Assert.True(persistent.HasFloat("_Parameter"));
+                Assert.Equal(persistentSingleFloatTotal, Profiler.GetRuntimeMemorySizeLong(persistent));
             }
             finally
             {
+                if (persistent != null)
+                {
+                    persistent.IsPersistentAsset = false;
+                    Object.DestroyImmediate(persistent);
+                }
                 Object.DestroyImmediate(pendingInstance);
                 Object.DestroyImmediate(floatMaterial);
                 Object.DestroyImmediate(emptyMaterial);

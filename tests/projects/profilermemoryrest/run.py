@@ -79,11 +79,6 @@ def main():
             value_probe.seal_value_capture(out)
             return 0
 
-        ref = PROBE / 'Reference' / f'unity-{args.release}' / backend
-        if not ref.exists():
-            # Cross-platform fallback: only metal reference exists before Linux records opengl/vulkan.
-            print(f'{PROBE.name} {backend}: skipped (no reference {ref})')
-            continue
         status = max(status, value_probe.gate(
             PROBE, VARIABLE, str(out), 0, ['--frames', '12', '--size', '64x64', *flags],
             base=BASE, profile=backend,

@@ -19,7 +19,7 @@ This probe extends `tests/projects/spritememory` and `tests/projects/materialmem
 
 ## Reference and gate
 
-Two independently sealed 6000.0.71f1 Metal Editor captures agree on all 167 keys (`Reference/unity-6000.0.71f1/metal/values.jsonl`). Linux OpenGL Core and Vulkan references use the same runner with `--backend opengl` / `--backend vulkan`.
+Two independently sealed 6000.0.71f1 Editor captures agree on all 167 keys for each graphics device (`Reference/unity-6000.0.71f1/{metal,opengl,vulkan}/values.jsonl`). Linux OpenGL Core and Vulkan references use `--backend opengl` / `--backend vulkan`.
 
 ```sh
 python3 tests/projects/profilermemoryrest/run.py gate --release 6000.0.71f1
