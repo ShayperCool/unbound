@@ -1,23 +1,50 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
 
 namespace Unbound.Runtime
 {
-    /// <summary>Fences share a state across struct copies and command-buffer replays. GPU
-    /// completion comes from the queue; CPU visibility waits the release's frames after the fence
-    /// ran (<see cref="Compat.GraphicsFenceFrames"/>).</summary>
+    /// <summary>
+    /// Fences share completion state across struct copies and command-buffer replays.
+    ///
+    /// Executed fences emit <c>Command::SignalFence</c> into <see cref="GfxStream"/> in strict
+    /// GPU command order and query completion lock-free via <see cref="Native.GraphicsFenceCompleted"/>
+    /// (zero allocations on the hot path; falls back to the synchronous control-call poller when a
+    /// non-Metal backend needs an explicit device poll). CPU visibility honours the release and
+    /// device frame delay (<see cref="Compat.GraphicsFenceFrames"/>: 1 frame on macOS Metal,
+    /// 2 frames on OpenGL Core in Unity 6000.0; 0 frames on unmeasured release families).
+    ///
+    /// Async queue waits track per-frame pending waits so waiting before creation in the same frame
+    /// throws Unity's circular-dependency <see cref="InvalidOperationException"/> and waiting on a
+    /// fence whose owner buffer never executes that frame logs Unity's hang diagnostic at end of
+    /// frame (matching Unity 6000.0.71f1 Metal, <c>tests/projects/graphicsfences</c>).
+    /// </summary>
     internal static class GraphicsFences
     {
+        internal const string CircularDependencyMessage =
+            "A circular GPUFence dependency was detected, this will cause a GPU deadlock. Check earlier fence creations / waits being performed on the graphics queue or on other async compute queues and remove this deadlock before proceeding.";
+
         internal sealed class State
         {
-            internal int Frame = -1;
+            internal int RanFrame = -1;
             internal ulong Sequence;
+            internal string OwnerCommandBufferName;
+            internal bool CreatedThisFrame;
+            internal bool WaitedBeforeCreateThisFrame;
+            internal bool PendingWaitAtEndOfFrame;
         }
 
+        static ulong s_NextSequence;
+        static readonly List<State> s_FrameStates = new List<State>();
         static bool s_RendererPresent;
+        [ThreadStatic]
+        static bool s_DeadlockPending;
+
+        internal static bool IsDeadlockException => s_DeadlockPending;
 
         /// <summary>Whether a renderer executes what is submitted (a headless run and a test
         /// have none): asked until one answers.</summary>
@@ -36,29 +63,158 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static GraphicsFence Create(GraphicsFenceType type) =>
-            new GraphicsFence { m_State = new State(), m_FenceType = type };
+        internal static GraphicsFence Create(GraphicsFenceType type, string ownerCommandBufferName = null) =>
+            new GraphicsFence
+            {
+                m_State = new State { OwnerCommandBufferName = ownerCommandBufferName },
+                m_FenceType = type,
+            };
 
         internal static void Ran(GraphicsFence fence)
         {
-            if (fence.m_FenceType == GraphicsFenceType.CPUSynchronisation)
+            var state = fence.m_State;
+            if (state == null) return;
+
+            if (Compat.RenderingMeasured && state.WaitedBeforeCreateThisFrame)
             {
-                GfxStream.Flush();
-                fence.m_State.Sequence = ulong.Parse(Native.Call("graphics-fence", "insert"), System.Globalization.CultureInfo.InvariantCulture);
+                state.WaitedBeforeCreateThisFrame = false;
+                state.PendingWaitAtEndOfFrame = false;
+                s_DeadlockPending = true;
+                try
+                {
+                    throw new InvalidOperationException(CircularDependencyMessage);
+                }
+                finally
+                {
+                    s_DeadlockPending = false;
+                }
             }
-            fence.m_State.Frame = Time.frameCount;
+
+            bool firstRun = state.RanFrame < 0;
+            if (!state.CreatedThisFrame)
+            {
+                state.CreatedThisFrame = true;
+                TrackForEndOfFrame(state);
+            }
+            state.PendingWaitAtEndOfFrame = false;
+
+            // Re-executing a CommandBuffer whose CPU fence has already completed in an earlier
+            // frame keeps the fence passed on Unity 6000.0.71f1 (tests/projects/graphicsfences).
+            if (firstRun)
+            {
+                ulong sequence = ++s_NextSequence;
+                state.Sequence = sequence;
+                state.RanFrame = Time.frameCount;
+                if (fence.m_FenceType == GraphicsFenceType.CPUSynchronisation)
+                    GfxStream.SignalFence(sequence);
+            }
         }
 
-        internal static bool Passed(GraphicsFence fence) =>
-            fence.m_State.Frame >= 0 && Time.frameCount - fence.m_State.Frame >= Compat.GraphicsFenceFrames
-            && ulong.Parse(Native.Call("graphics-fence", "poll"), System.Globalization.CultureInfo.InvariantCulture) >= fence.m_State.Sequence;
-
-        /// <summary>The Editor's checks of a fence waited on (measured: fence.wait.default, fence.cpu.wait).</summary>
-        internal static void CheckWait(GraphicsFence fence)
+        internal static void WaitExecuted(GraphicsFence fence)
         {
-            fence.Validate();
-            if (fence.m_FenceType != GraphicsFenceType.AsyncQueueSynchronisation)
+            if (!Compat.RenderingMeasured) return;
+            var state = fence.m_State;
+            if (state == null || state.RanFrame >= 0) return;
+            if (!state.WaitedBeforeCreateThisFrame)
+            {
+                state.WaitedBeforeCreateThisFrame = true;
+                state.PendingWaitAtEndOfFrame = true;
+                TrackForEndOfFrame(state);
+            }
+        }
+
+        static void TrackForEndOfFrame(State state)
+        {
+            for (int i = 0; i < s_FrameStates.Count; i++)
+                if (ReferenceEquals(s_FrameStates[i], state)) return;
+            s_FrameStates.Add(state);
+        }
+
+        internal static void EndFrame()
+        {
+            if (s_FrameStates.Count == 0) return;
+            for (int i = 0; i < s_FrameStates.Count; i++)
+            {
+                var state = s_FrameStates[i];
+                if (Compat.RenderingMeasured && state.PendingWaitAtEndOfFrame && state.RanFrame < 0)
+                {
+                    string owner = state.OwnerCommandBufferName ?? string.Empty;
+                    Debug.LogError(
+                        $"GPUFence: A WaitOnGPUFence command has been issued against a fence that has not completed and will not be created this frame, this will cause the GPU to hang. The fence should have been created by command buffer {owner}. Check that command buffer {owner} has been executed this frame \n");
+                }
+                state.CreatedThisFrame = false;
+                state.WaitedBeforeCreateThisFrame = false;
+                state.PendingWaitAtEndOfFrame = false;
+            }
+            s_FrameStates.Clear();
+        }
+
+        /// <summary>Whether the fence is still pending (false once it has been executed and its
+        /// release/device completion criteria are satisfied).</summary>
+        internal static bool IsPending(GraphicsFence fence)
+        {
+            var state = fence.m_State;
+            if (state == null) return false;
+            if (state.RanFrame < 0) return true;
+            return !HasCompletedOnGpuAndFrameDelay(state, fence.m_FenceType);
+        }
+
+        internal static bool Passed(GraphicsFence fence)
+        {
+            var state = fence.m_State;
+            if (state == null || state.RanFrame < 0) return false;
+            return HasCompletedOnGpuAndFrameDelay(state, fence.m_FenceType);
+        }
+
+        static bool HasCompletedOnGpuAndFrameDelay(State state, GraphicsFenceType type)
+        {
+            int delay = Compat.GraphicsFenceFrames;
+            if (Time.frameCount - state.RanFrame < delay)
+                return false;
+            if (type != GraphicsFenceType.CPUSynchronisation || state.Sequence == 0)
+                return true;
+            // Lock-free atomic check first (always advances asynchronously on Metal via
+            // MTLCommandBuffer completion handlers and on EndFrame polls everywhere).
+            if (Native.GraphicsFenceCompleted() >= state.Sequence)
+                return true;
+            // If running without a GPU renderer (headless/unit tests), there is no GPU queue to
+            // wait on; otherwise poll the device queue once to drain any pending callbacks on
+            // OpenGL Core / Vulkan.
+            if (!Native.IsReady)
+                return true;
+            try
+            {
+                return ulong.Parse(Native.Call("graphics-fence", "poll"), System.Globalization.CultureInfo.InvariantCulture) >= state.Sequence;
+            }
+            catch (Exception)
+            {
+                return true;
+            }
+        }
+
+        /// <summary>Validation for <c>CommandBuffer.WaitOnAsyncGraphicsFence</c>
+        /// (measured: tests/projects/cmdbuffers fence.wait.default, fence.cpu.wait;
+        /// tests/projects/graphicsfences).</summary>
+        internal static void CheckCommandBufferWait(GraphicsFence fence)
+        {
+            if (fence.m_State != null && fence.m_FenceType != GraphicsFenceType.AsyncQueueSynchronisation)
                 throw new ArgumentException("Attempting to call WaitOnAsyncGPUFence on a fence that is not of GraphicsFenceType.AsyncQueueSynchronization");
+            fence.Validate();
+        }
+
+        /// <summary>Validation for <c>Graphics.WaitOnAsyncGraphicsFence</c>: matches Unity's
+        /// distinct message on <see cref="Graphics"/> (measured: tests/projects/graphicsfences).</summary>
+        internal static void CheckGraphicsWait(GraphicsFence fence)
+        {
+            if (fence.m_State != null && fence.m_FenceType != GraphicsFenceType.AsyncQueueSynchronisation)
+                throw new ArgumentException("Graphics.WaitOnGraphicsFence can only be called with fences created with GraphicsFenceType.AsyncQueueSynchronization.");
+            fence.Validate();
+        }
+
+        internal static void ResetForTests()
+        {
+            s_FrameStates.Clear();
+            s_DeadlockPending = false;
         }
     }
 }
@@ -71,25 +227,45 @@ namespace UnityEngine.Rendering
         PixelProcessing = 1,
     }
 
+    [Obsolete("GPUFence has been deprecated. Use GraphicsFence instead (UnityUpgradable) -> GraphicsFence", false)]
+    [StructLayout(LayoutKind.Sequential, Size = 1)]
+    public partial struct GPUFence
+    {
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated GPUFence.passed always returns true)")]
+        public bool passed => true;
+    }
+
     public partial struct GraphicsFence
     {
         internal GraphicsFences.State m_State;
         internal GraphicsFenceType m_FenceType;
 
         /// <summary>Whether the GPU has passed the fence: a CPU synchronisation fence from the
-        /// release's frames after its command ran (see GraphicsFences). Without async compute an async queue
-        /// fence cannot answer (the Editor's exception, measured: fence.recorded, fence.frames);
-        /// a fence not made by CreateGraphicsFence throws (fence.default).</summary>
+        /// release/device's frames after its command ran once the GPU queue has passed it (see
+        /// <see cref="GraphicsFences"/>). Without async compute an async queue fence cannot answer
+        /// (measured: fence.recorded, fence.frames); a default/uncreated fence throws
+        /// (fence.default).</summary>
         public bool passed
         {
             get
             {
                 Validate();
+                if (!SystemInfo.supportsGraphicsFence)
+                    throw new NotSupportedException("Cannot determine if this GraphicsFence has passed as this platform has not implemented GraphicsFences.");
                 if (m_FenceType == GraphicsFenceType.AsyncQueueSynchronisation && !SystemInfo.supportsAsyncCompute)
                     throw new NotSupportedException("Cannot determine if this AsyncQueueSynchronisation GraphicsFence has passed as this platform does not support async compute.");
                 return GraphicsFences.Passed(this);
             }
         }
+
+        internal static SynchronisationStageFlags TranslateSynchronizationStageToFlags(SynchronisationStage s) =>
+            s == SynchronisationStage.VertexProcessing
+                ? SynchronisationStageFlags.VertexProcessing
+                : SynchronisationStageFlags.PixelProcessing;
+
+        internal void InitPostAllocation() { }
+
+        internal bool IsFencePending() => GraphicsFences.IsPending(this);
 
         internal void Validate()
         {
@@ -100,29 +276,52 @@ namespace UnityEngine.Rendering
 
     public partial class CommandBuffer
     {
-        /// <summary>A fence that passes once this command has run (the stage is not needed: one queue).</summary>
+        /// <summary>Records a GPU graphics fence that signals once preceding commands in the
+        /// stream finish (24 bytes, measured: runtimeapis size.fence, graphicsfences).</summary>
         public GraphicsFence CreateGraphicsFence(GraphicsFenceType fenceType, SynchronisationStageFlags stage)
         {
-            var fence = GraphicsFences.Create(fenceType);
+            EnsureNotDisposed();
+            var fence = GraphicsFences.Create(fenceType, m_Name);
             Add(c => GraphicsFences.Ran(fence), 24);
             return fence;
         }
 
         public GraphicsFence CreateAsyncGraphicsFence() => CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.PixelProcessing);
-        public GraphicsFence CreateAsyncGraphicsFence(SynchronisationStage stage) => CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.PixelProcessing);
+        public GraphicsFence CreateAsyncGraphicsFence(SynchronisationStage stage) =>
+            CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, GraphicsFence.TranslateSynchronizationStageToFlags(stage));
 
-        /// <summary>Checked when recorded; the GPU has nothing to wait for on one queue.</summary>
-        public void WaitOnAsyncGraphicsFence(GraphicsFence fence) => WaitOnFence(fence);
-        public void WaitOnAsyncGraphicsFence(GraphicsFence fence, SynchronisationStage stage) => WaitOnFence(fence);
-        public void WaitOnAsyncGraphicsFence(GraphicsFence fence, SynchronisationStageFlags stage) => WaitOnFence(fence);
+        /// <summary>Checked when recorded; skips encoding when the fence is no longer pending
+        /// (matching Unity 6000.0.71f1 sizeInBytes == 0 on completed fences).</summary>
+        public void WaitOnAsyncGraphicsFence(GraphicsFence fence) => WaitOnFence(fence, SynchronisationStageFlags.VertexProcessing);
+        public void WaitOnAsyncGraphicsFence(GraphicsFence fence, SynchronisationStage stage) =>
+            WaitOnFence(fence, GraphicsFence.TranslateSynchronizationStageToFlags(stage));
+        public void WaitOnAsyncGraphicsFence(GraphicsFence fence, SynchronisationStageFlags stage) => WaitOnFence(fence, stage);
 
         /// <summary>The wait is a command of its own (24 bytes, measured: tests/projects/runtimeapis
-        /// size.wait_fence) that does nothing when run.</summary>
-        void WaitOnFence(GraphicsFence fence)
+        /// size.wait_fence) recorded only while the fence is still pending.</summary>
+        void WaitOnFence(GraphicsFence fence, SynchronisationStageFlags stage)
         {
-            GraphicsFences.CheckWait(fence);
-            AddWithoutEffect(24);
+            GraphicsFences.CheckCommandBufferWait(fence);
+            EnsureNotDisposed();
+            if (!Compat.RenderingMeasured || fence.IsFencePending())
+                Add(c => GraphicsFences.WaitExecuted(fence), 24);
         }
+
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated no-op returning default GPUFence)")]
+        [Obsolete("CommandBuffer.CreateGPUFence has been deprecated. Use CreateGraphicsFence instead (UnityUpgradable) -> CreateAsyncGraphicsFence(*)", false)]
+        public GPUFence CreateGPUFence(SynchronisationStage stage) => default;
+
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated no-op returning default GPUFence)")]
+        [Obsolete("CommandBuffer.CreateGPUFence has been deprecated. Use CreateGraphicsFence instead (UnityUpgradable) -> CreateAsyncGraphicsFence()", false)]
+        public GPUFence CreateGPUFence() => default;
+
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated no-op, 0 bytes recorded)")]
+        [Obsolete("CommandBuffer.WaitOnGPUFence has been deprecated. Use WaitOnGraphicsFence instead (UnityUpgradable) -> WaitOnAsyncGraphicsFence(*)", false)]
+        public void WaitOnGPUFence(GPUFence fence, SynchronisationStage stage) { }
+
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated no-op, 0 bytes recorded)")]
+        [Obsolete("CommandBuffer.WaitOnGPUFence has been deprecated. Use WaitOnGraphicsFence instead (UnityUpgradable) -> WaitOnAsyncGraphicsFence(*)", false)]
+        public void WaitOnGPUFence(GPUFence fence) { }
     }
 }
 
@@ -130,18 +329,65 @@ namespace UnityEngine
 {
     public partial class Graphics
     {
-        /// <summary>A fence after the work issued so far: it runs now.</summary>
-        public static GraphicsFence CreateGraphicsFence(GraphicsFenceType fenceType, SynchronisationStageFlags stage)
+        /// <summary>Creates a fence after the GPU work issued so far: signals immediately on the
+        /// command stream.</summary>
+        public static GraphicsFence CreateGraphicsFence(GraphicsFenceType fenceType, [Internal.DefaultValue("SynchronisationStage.PixelProcessing")] SynchronisationStageFlags stage)
         {
             var fence = GraphicsFences.Create(fenceType);
             GraphicsFences.Ran(fence);
             return fence;
         }
 
-        public static GraphicsFence CreateAsyncGraphicsFence(SynchronisationStage stage) => CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.PixelProcessing);
+        public static GraphicsFence CreateAsyncGraphicsFence([Internal.DefaultValue("SynchronisationStage.PixelProcessing")] SynchronisationStage stage) =>
+            CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, GraphicsFence.TranslateSynchronizationStageToFlags(stage));
         public static GraphicsFence CreateAsyncGraphicsFence() => CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.PixelProcessing);
-        public static void WaitOnAsyncGraphicsFence(GraphicsFence fence) => GraphicsFences.CheckWait(fence);
-        public static void WaitOnAsyncGraphicsFence(GraphicsFence fence, SynchronisationStage stage) => GraphicsFences.CheckWait(fence);
+
+        public static void WaitOnAsyncGraphicsFence(GraphicsFence fence) => WaitOnAsyncGraphicsFence(fence, SynchronisationStage.PixelProcessing);
+
+        public static void WaitOnAsyncGraphicsFence(GraphicsFence fence, [Internal.DefaultValue("SynchronisationStage.PixelProcessing")] SynchronisationStage stage)
+        {
+            GraphicsFences.CheckGraphicsWait(fence);
+            if (fence.IsFencePending())
+                GraphicsFences.WaitExecuted(fence);
+        }
+
+        /// <summary>Executes <paramref name="buffer"/> on an async compute queue (or falls back to
+        /// the graphics queue when <see cref="SystemInfo.supportsAsyncCompute"/> is false, logging
+        /// Unity's error when the buffer lacks <see cref="CommandBufferExecutionFlags.AsyncCompute"/>).</summary>
+        public static void ExecuteCommandBufferAsync(CommandBuffer buffer, ComputeQueueType queueType)
+        {
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            if (buffer.IsDisposed) throw new ArgumentNullException(nameof(buffer));
+            if ((buffer.ExecutionFlags & CommandBufferExecutionFlags.AsyncCompute) == 0)
+            {
+                Debug.LogError(
+                    $"CommandBuffer '{buffer.name}' is being executed on an async compute queue but does not have the CommandBufferExecutionFlag AsyncCompute. Use CommandBuffer.SetExecutionFlags() to fix this.");
+                return;
+            }
+            ExecuteCommandBuffer(buffer);
+        }
+
+        [Unbound.EditorFaithful("Unity 6000.0.71f1 obsolete stub returning default GPUFence")]
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        [Obsolete("CreateGPUFence has been deprecated. Use CreateGraphicsFence instead (UnityUpgradable) -> CreateAsyncGraphicsFence(*)", true)]
+        public static GPUFence CreateGPUFence([Internal.DefaultValue("UnityEngine.Rendering.SynchronisationStage.PixelProcessing")] SynchronisationStage stage) => default;
+
+        [Unbound.EditorFaithful("Unity 6000.0.71f1 obsolete no-op")]
+        [Obsolete("WaitOnGPUFence has been deprecated. Use WaitOnAsyncGraphicsFence instead (UnityUpgradable) -> WaitOnAsyncGraphicsFence(*)", true)]
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void WaitOnGPUFence(GPUFence fence, [Internal.DefaultValue("UnityEngine.Rendering.SynchronisationStage.PixelProcessing")] SynchronisationStage stage) { }
+
+        [Unbound.EditorFaithful("Unity 6000.0.71f1 obsolete stub returning default GPUFence")]
+        [Obsolete("CreateGPUFence has been deprecated. Use CreateGraphicsFence instead (UnityUpgradable) -> CreateAsyncGraphicsFence(*)", true)]
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        [Internal.ExcludeFromDocs]
+        public static GPUFence CreateGPUFence() => default;
+
+        [Unbound.EditorFaithful("Unity 6000.0.71f1 obsolete no-op")]
+        [Obsolete("WaitOnGPUFence has been deprecated. Use WaitOnAsyncGraphicsFence instead (UnityUpgradable) -> WaitOnAsyncGraphicsFence(*)", true)]
+        [Internal.ExcludeFromDocs]
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static void WaitOnGPUFence(GPUFence fence) { }
     }
 
     /// <summary>A GraphicsBuffer's identity on the GPU (<see cref="GraphicsBuffer.bufferHandle"/>):

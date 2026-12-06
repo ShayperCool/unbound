@@ -543,10 +543,15 @@ namespace UnityEngine
         public static bool supportsMultiview => false;
         [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe; indirect draws run (Graphics.DrawMeshInstancedIndirect, DrawProceduralIndirect)")]
         public static bool supportsIndirectArgumentsBuffer => true;
-        /// <summary>The Editor's OpenGL Core answer (measured: cmdbuffers fence.supported); its async
-        /// queue fences cannot be asked whether they passed (supportsAsyncCompute is false).</summary>
-        [Unbound.EditorFaithful("measured: tests/projects/cmdbuffers fence.supported")]
+        /// <summary>The Editor's answer on OpenGL Core, Vulkan and Metal (measured: cmdbuffers
+        /// fence.supported, graphicsfences); async queue fences cannot be asked whether they
+        /// passed while <see cref="supportsAsyncCompute"/> is false.</summary>
+        [Unbound.EditorFaithful("measured: tests/projects/cmdbuffers fence.supported, tests/projects/graphicsfences")]
         public static bool supportsGraphicsFence => true;
+
+        [Unbound.EditorFaithful("Unity 6000.0.71f1 obsolete property returning false")]
+        [System.Obsolete("SystemInfo.supportsGPUFence has been deprecated, use SystemInfo.supportsGraphicsFence instead (UnityUpgradable) ->  supportsGraphicsFence", true)]
+        public static bool supportsGPUFence => false;
         public static bool supportsRenderTargetArrayIndexFromVertexShader { get { Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsRenderTargetArrayIndexFromVertexShader", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
         public static bool supportsMultisampled2DArrayTextures { get { Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsMultisampled2DArrayTextures", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
 

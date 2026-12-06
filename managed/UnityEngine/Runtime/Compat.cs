@@ -1471,9 +1471,10 @@ namespace Unbound.Runtime
             ? new UnityEngine.Vector4(511, 1023, 65536, 0) : UnityEngine.Vector4.zero;
 
         /// <summary>Frames after a CPU synchronisation GraphicsFence ran until it reports passed
-        /// (measured on the 6000.0.71f1 OpenGLCore Editor: tests/projects/cmdbuffers fence.*).
-        /// Other releases report it once the GPU has passed it.</summary>
-        internal static int GraphicsFenceFrames => RenderingMeasured ? 2 : 0;
+        /// (measured on the 6000.0.71f1 Editors: 2 on OpenGL Core in tests/projects/cmdbuffers
+        /// fence.*, 1 on macOS Metal in tests/projects/cmdbuffers metal.jsonl and
+        /// tests/projects/graphicsfences). Other releases report it once the GPU has passed it.</summary>
+        internal static int GraphicsFenceFrames => RenderingMeasured ? GraphicsDeviceProfile.Current.GraphicsFenceFrames : 0;
 
         /// <summary>Graphics.RenderPrimitivesIndexed with an instance count of zero draws one
         /// instance (measured on 6000.0.71f1 OpenGLCore: cmdbuffers render.indexed.instances.zero);

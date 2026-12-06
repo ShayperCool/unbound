@@ -177,6 +177,12 @@ namespace Unbound.Runtime
         /// tests/projects/nativegfx `metal.jsonl` volume.compressed3d); null elsewhere (a stub).</summary>
         internal bool? Compressed3DTextures { get; init; }
 
+        /// <summary>Frames after a CPU synchronisation GraphicsFence ran until it reports passed on
+        /// this device: 2 on OpenGL Core (tests/projects/cmdbuffers fence.*) and 1 on Metal
+        /// (tests/projects/cmdbuffers Reference/unity-6000.0.71f1/metal.jsonl fence.frame1.cpu.passed,
+        /// tests/projects/graphicsfences). Non-6000.0 families report immediately once the GPU passes.</summary>
+        internal int GraphicsFenceFrames { get; init; } = 2;
+
         /// <summary>SystemInfo.supportsDynamicResolution is measured on the device: true where
         /// <see cref="EditorDynamicResolution"/> (Metal, Vulkan), else false (OpenGL Core:
         /// tests/projects/urp `device-opengl.jsonl`, tests/projects/corecaps).</summary>
@@ -384,6 +390,7 @@ namespace Unbound.Runtime
             Texture2DMemoryOverhead = (960, 960),
             CameraMemoryBytes = 4064,
             MaterialMemoryBytes = 1832,
+            GraphicsFenceFrames = 1,
             ProceduralQuads = UnityEngine.MeshTopology.Triangles,
             MaxMsaaSamples = 4,
             DepthFetchInRenderPass = false,
