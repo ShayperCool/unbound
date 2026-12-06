@@ -3,15 +3,18 @@
 const UPPER_NAMES: [&str; 4] = ["Queue", "IgnoreProjector", "LightMode", "ShadowSupport"];
 /// `LightMode` values Unity stores upper-cased; others (`Vertex`, `VertexLM`, a render
 /// pipeline's own) as written.
-const UPPER_LIGHT_MODES: [&str; 8] = [
+const UPPER_LIGHT_MODES: [&str; 11] = [
     "Always",
     "ForwardBase",
     "ForwardAdd",
+    "PrepassBase",
+    "PrepassFinal",
     "Deferred",
     "ShadowCaster",
     "Meta",
     "MotionVectors",
     "GrabPass",
+    "SRPDefaultUnlit",
 ];
 /// Tags whose values Unity stores as `true`/`false`.
 const BOOLEAN_TAGS: [&str; 5] = [
