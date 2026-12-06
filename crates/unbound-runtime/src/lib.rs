@@ -17,6 +17,7 @@ pub mod imported_prefabs;
 pub mod keyboard_config;
 pub mod light_transport;
 pub mod lighting;
+pub mod mac_sysinfo;
 mod models;
 pub mod native_api;
 pub mod plugin_api;
