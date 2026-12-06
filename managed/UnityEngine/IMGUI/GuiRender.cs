@@ -910,7 +910,6 @@ namespace Unbound.Runtime
         static void RunFrame()
         {
             GuiRender.Clear();
-            GUIUtility.textFieldInput = false;
             if (!CollectOrder()) return;
             GuiRender.Painting = true;
             // The target the pass begins with, once for the frame (a script that leaves another
