@@ -398,9 +398,11 @@ namespace UnityEngine
             internal int m_Loop;
             internal int[] m_BurstCycles;
             internal ulong m_RandomState;
+            internal float m_TrailTime;
         }
 
-        /// <summary>Trail data of a system (trails are not simulated: always empty).</summary>
+        /// <summary>Trail data of a system captured by <see cref="GetTrails()"/> and restored by
+        /// <see cref="SetTrails(Trails)"/>.</summary>
         public partial struct Trails
         {
             internal List<Vector4> positions;
@@ -411,13 +413,38 @@ namespace UnityEngine
             internal int maxTrailCount;
             internal int maxPositionsPerTrailCount;
 
+            internal void AllocateLists()
+            {
+                positions ??= new List<Vector4>();
+                frontPositions ??= new List<int>();
+                backPositions ??= new List<int>();
+                positionCounts ??= new List<int>();
+                textureOffsets ??= new List<float>();
+            }
+
+            internal bool IsInitialized =>
+                positions != null && frontPositions != null && backPositions != null
+                && positionCounts != null && textureOffsets != null;
+
             public int capacity
             {
                 get => positions?.Capacity ?? 0;
                 set
                 {
-                    positions ??= new List<Vector4>();
-                    positions.Capacity = Math.Max(value, positions.Count);
+                    if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured)
+                    {
+                        AllocateLists();
+                        positions.Capacity = value;
+                        frontPositions.Capacity = value;
+                        backPositions.Capacity = value;
+                        positionCounts.Capacity = value;
+                        textureOffsets.Capacity = value;
+                    }
+                    else
+                    {
+                        positions ??= new List<Vector4>();
+                        positions.Capacity = Math.Max(value, positions.Count);
+                    }
                 }
             }
         }

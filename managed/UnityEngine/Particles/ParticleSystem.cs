@@ -1059,6 +1059,7 @@ namespace UnityEngine
             m_MeshVertexCursor = m_MeshVertexCursor,
             m_LightsRandom = m_LightsRandom,
             m_LightAccumulator = m_LightAccumulator,
+            m_TrailTime = (float)m_TrailTime,
         };
 
         public void SetPlaybackState(PlaybackState playbackState)
@@ -1093,6 +1094,7 @@ namespace UnityEngine
             m_MeshVertexCursor = playbackState.m_MeshVertexCursor;
             m_LightsRandom = playbackState.m_LightsRandom;
             m_LightAccumulator = playbackState.m_LightAccumulator;
+            if (Compat.ParticleTrailsAndBakeMeasured) m_TrailTime = playbackState.m_TrailTime;
         }
 
         public Trails GetTrails()
@@ -1105,31 +1107,54 @@ namespace UnityEngine
         /// <summary>Scripting API 6000.0: fills <paramref name="trailData"/> for a later SetTrails.
         /// Documented as returning the number of trails; Unity 6000.0.71f1 returns the size of the
         /// system's trail storage, which also becomes the Trails' capacity when that is smaller
-        /// (tests/projects/particletrails api/*, see <see cref="TrailStorageSize"/>).</summary>
+        /// (tests/projects/particletrails api/*, tests/projects/particletrailsbake trails.*).</summary>
         public int GetTrails(ref Trails trailData)
         {
             SyncForRead();
-            trailData.positions ??= new List<Vector4>();
-            trailData.frontPositions ??= new List<int>();
-            trailData.backPositions ??= new List<int>();
-            trailData.positionCounts ??= new List<int>();
-            trailData.textureOffsets ??= new List<float>();
-            // The trail state is captured in Unbound's own form beside these fields, which stay
-            // empty. A Trails passed again is refilled in place (Scripting API: GetTrails(ref)
-            // avoids garbage with presized data).
+            trailData.AllocateLists();
+            if (Compat.ParticleTrailsAndBakeMeasured)
+            {
+                if (!m_Trails.enabled) return trailData.positions.Count;
+                CaptureTrails(trailData);
+                int maxTrails = TrailStorageSlotCount();
+                int maxPoints = TrailStoragePointCount();
+                int size = maxTrails * maxPoints;
+                ResizeTrailList(trailData.positions, size);
+                ResizeTrailList(trailData.frontPositions, maxTrails);
+                ResizeTrailList(trailData.backPositions, maxTrails);
+                ResizeTrailList(trailData.positionCounts, maxTrails);
+                ResizeTrailList(trailData.textureOffsets, maxTrails);
+                trailData.maxTrailCount = maxTrails;
+                trailData.maxPositionsPerTrailCount = maxPoints;
+                return size;
+            }
+            // Unmeasured release families keep the previous path.
             CaptureTrails(trailData);
-            int size = TrailStorageSize();
-            if (trailData.positions.Capacity < size) trailData.positions.Capacity = size;
-            return size;
+            int legacySize = TrailStorageSize();
+            if (trailData.positions.Capacity < legacySize) trailData.positions.Capacity = legacySize;
+            return legacySize;
+        }
+
+        static void ResizeTrailList<T>(List<T> list, int count)
+        {
+            if (list.Capacity < count) list.Capacity = count;
+            if (list.Count > count) list.RemoveRange(count, list.Count - count);
+            else while (list.Count < count) list.Add(default);
         }
 
         /// <summary>Scripting API 6000.0: restores trails stored by an earlier GetTrails, used with
         /// SetParticles and SetPlaybackState. Trails go to particles by index, also in another
-        /// system (6000.0.71f1, see <see cref="RestoreTrails"/>). A Trails that GetTrails never
-        /// filled is refused with an error and changes nothing (unmeasured).</summary>
+        /// system (6000.0.71f1, tests/projects/particletrailsbake trails.*).</summary>
         public void SetTrails(Trails trailData)
         {
             SyncForWrite();
+            if (Compat.ParticleTrailsAndBakeMeasured)
+            {
+                if (!trailData.IsInitialized)
+                    throw new NullReferenceException("ParticleSystem.TrailData has not been initialized");
+                RestoreTrails(trailData);
+                return;
+            }
             if (trailData.positions == null || CaptureOf(trailData) == null)
             {
                 Debug.LogError("Unbound: ParticleSystem.SetTrails was given a Trails value that ParticleSystem.GetTrails never filled; the trails were left unchanged", this);
@@ -1187,6 +1212,7 @@ namespace UnityEngine
 
         void PlaySelf()
         {
+            if (Compat.ParticleTrailsAndBakeMeasured) ReservePlayParticleCapacity();
             m_StopPending = false;
             // Played again: the stop no longer earns the frame's job message (a system stopped,
             // played and paused in one frame gets none: tests/projects/particlejobs messages.Paused).

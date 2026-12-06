@@ -276,21 +276,26 @@ namespace UnityEngine
         }
 #pragma warning restore CS0618
 
+        static ParticleSystemBakeMeshOptions LegacyBakeOptions(bool useTransform) =>
+            !useTransform ? ParticleSystemBakeMeshOptions.Default
+            : Compat.ParticleTrailsAndBakeMeasured ? ParticleSystemBakeMeshOptions.BakeRotationAndScale
+            : ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition;
+
         [Obsolete("BakeMesh with useTransform is deprecated. Use BakeMesh with ParticleSystemBakeMeshOptions instead.", false)]
         public void BakeMesh(Mesh mesh, bool useTransform = false) =>
-            BakeMesh(mesh, Camera.main, useTransform ? ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition : ParticleSystemBakeMeshOptions.Default);
+            BakeMesh(mesh, Camera.main, LegacyBakeOptions(useTransform));
 
         [Obsolete("BakeMesh with useTransform is deprecated. Use BakeMesh with ParticleSystemBakeMeshOptions instead.", false)]
         public void BakeMesh(Mesh mesh, Camera camera, bool useTransform = false) =>
-            BakeMesh(mesh, camera, useTransform ? ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition : ParticleSystemBakeMeshOptions.Default);
+            BakeMesh(mesh, camera, LegacyBakeOptions(useTransform));
 
         [Obsolete("BakeTrailsMesh with useTransform is deprecated. Use BakeTrailsMesh with ParticleSystemBakeMeshOptions instead.", false)]
         public void BakeTrailsMesh(Mesh mesh, bool useTransform = false) =>
-            BakeTrailsMesh(mesh, Camera.main, useTransform ? ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition : ParticleSystemBakeMeshOptions.Default);
+            BakeTrailsMesh(mesh, Camera.main, LegacyBakeOptions(useTransform));
 
         [Obsolete("BakeTrailsMesh with useTransform is deprecated. Use BakeTrailsMesh with ParticleSystemBakeMeshOptions instead.", false)]
         public void BakeTrailsMesh(Mesh mesh, Camera camera, bool useTransform = false) =>
-            BakeTrailsMesh(mesh, camera, useTransform ? ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition : ParticleSystemBakeMeshOptions.Default);
+            BakeTrailsMesh(mesh, camera, LegacyBakeOptions(useTransform));
 
         public void BakeMesh(Mesh mesh, ParticleSystemBakeMeshOptions options) => BakeMesh(mesh, Camera.main, options);
 
@@ -550,7 +555,11 @@ namespace UnityEngine
                 var w = toWorld.MultiplyPoint3x4(p.m_Position);
                 var s = ps.CurrentSize3D(ref p);
                 float r = reach * maxScale * LargestAxis(s);
-                if (speedReach > 0f) r += speedReach * (p.m_Velocity + p.m_AnimatedVelocity).magnitude;
+                if (speedReach > 0f)
+                {
+                    var vel = p.m_Velocity + p.m_AnimatedVelocity;
+                    r += speedReach * (Compat.ParticleTrailsAndBakeMeasured ? toWorld.MultiplyVector(vel).magnitude : vel.magnitude);
+                }
                 min = Vector3.Min(min, w - new Vector3(r, r, r));
                 max = Vector3.Max(max, w + new Vector3(r, r, r));
                 any = true;
@@ -593,8 +602,10 @@ namespace UnityEngine
                 if (m_RenderMode == ParticleSystemRenderMode.Stretch)
                 {
                     var velocity = particle.m_Velocity + particle.m_AnimatedVelocity;
-                    var direction = toWorld.MultiplyVector(velocity).normalized;
-                    float length = size.y * Mathf.Abs(scale.x) * m_LengthScale + velocity.magnitude * m_VelocityScale;
+                    var worldVelocity = toWorld.MultiplyVector(velocity);
+                    var direction = worldVelocity.normalized;
+                    float length = size.y * Mathf.Abs(scale.x) * m_LengthScale
+                        + (Compat.ParticleTrailsAndBakeMeasured ? worldVelocity.magnitude : velocity.magnitude) * m_VelocityScale;
                     Include(position - direction * length);
                 }
             }
@@ -904,10 +915,15 @@ namespace UnityEngine
                         if (trail.Ribbon && points.Count > 0 && (point - points[points.Count - 1]).sqrMagnitude <= 1e-12f) return;
                         points.Add(point); widths.Add(width); colors.Add(color);
                     }
-                    var head = toWorld.MultiplyPoint3x4(trail.Head);
+                    var head = toWorld.MultiplyPoint3x4(Compat.ParticleTrailsAndBakeMeasured
+                        && ps.m_Trails.worldSpace
+                        && ps.m_Main.simulationSpace != ParticleSystemSimulationSpace.World
+                        && trail.Orphan
+                        ? trail.Points[trail.Points.Count - 1]
+                        : trail.Head);
                     Add(head, trail.Width, trail.Color);
                     float newerTime = trail.HeadTime;
-                    float cutoff = ps.m_TrailTime - trail.Lifetime;
+                    float cutoff = (float)(ps.m_TrailTime - trail.Lifetime);
                     for (int i = trail.Points.Count - 1; i >= 0; i--)
                     {
                         var point = toWorld.MultiplyPoint3x4(trail.Points[i]);
@@ -934,7 +950,9 @@ namespace UnityEngine
                         var side = Vector3.Cross(direction.normalized, toCamera).normalized;
                         // Native stores the facing offset as two camera-plane components.
                         side = (side - view.Forward * Vector3.Dot(side, view.Forward)).normalized;
-                        segmentSides.Add(side.sqrMagnitude > 0f ? side : view.Right);
+                        segmentSides.Add(side.sqrMagnitude > 0f ? side
+                            : Compat.ParticleTrailsAndBakeMeasured && segmentSides.Count > 0 ? segmentSides[segmentSides.Count - 1]
+                            : view.Right);
                     }
                     float smoothingWidth = (trail.Ribbon ? maximumSize * T.widthOverTrail.scalar : trail.Width) * uniformScale;
                     for (int i = 1; i < segmentSides.Count; i++)
@@ -1024,7 +1042,8 @@ namespace UnityEngine
                 // mode's scale, or with Hierarchy scaling of a local simulation the pose itself (its
                 // whole transform when drawn, none in a plain bake; tests/projects/particlerender
                 // meshscale/Hierarchy/Local/Local).
-                var localFrame = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local
+                bool hierarchyLocal = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local;
+                var localFrame = hierarchyLocal
                     ? LinearPart(toWorld) : Matrix4x4.TRS(Vector3.zero, systemRotation, scale);
                 // The rotation from simulation space to the output (stretched quads scale their
                 // corners along the simulation's axes).
@@ -1069,8 +1088,13 @@ namespace UnityEngine
                     uint seed = p.m_RandomSeed;
                     bool flipU = r.m_Flip.x > 0f && R.Value(seed, R.FlipU) < r.m_Flip.x;
                     bool flipV = r.m_Flip.y > 0f && R.Value(seed, R.FlipV) < r.m_Flip.y;
-                    if (flipU) uvRect = new Rect(uvRect.xMax, uvRect.y, -uvRect.width, uvRect.height);
-                    if (flipV) uvRect = new Rect(uvRect.x, uvRect.yMax, uvRect.width, -uvRect.height);
+                    bool flipW = r.m_Flip.z > 0f && R.Value(seed, R.FlipW) < r.m_Flip.z;
+                    bool flipUv = meshes == null || !Compat.ParticleTrailsAndBakeMeasured;
+                    if (flipUv)
+                    {
+                        if (flipU) uvRect = new Rect(uvRect.xMax, uvRect.y, -uvRect.width, uvRect.height);
+                        if (flipV) uvRect = new Rect(uvRect.x, uvRect.yMax, uvRect.width, -uvRect.height);
+                    }
                     // Billboards turn clockwise for a positive rotation, meshes counterclockwise
                     // (measured).
                     var euler = new Vector3(p.m_Rotation.x, p.m_Rotation.y, -p.m_Rotation.z) * Mathf.Rad2Deg;
@@ -1090,7 +1114,10 @@ namespace UnityEngine
                         var meshRotation = rotation3D || p.m_Rotation.x != 0f || p.m_Rotation.y != 0f
                             ? Quaternion.Euler(p.m_Rotation * Mathf.Rad2Deg)
                             : QuaternionMath.AngleAxis(p.m_Rotation.z * Mathf.Rad2Deg, p.m_AxisOfRotation);
-                        var meshTransform = AddMesh(r, m, position, streamSize, scale, localFrame, meshRotation, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
+                        var meshSize = Compat.ParticleTrailsAndBakeMeasured
+                            ? new Vector3(flipU ? -streamSize.x : streamSize.x, flipV ? -streamSize.y : streamSize.y, flipW ? -streamSize.z : streamSize.z)
+                            : streamSize;
+                        var meshTransform = AddMesh(r, m, position, meshSize, scale, localFrame, meshRotation, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
                         NoteMeshParticle(meshTransform);
                     }
                     else
@@ -1105,11 +1132,14 @@ namespace UnityEngine
                         if (r.m_RenderMode == ParticleSystemRenderMode.Stretch)
                             AddStretched(r, position, quadSize, scale, outputRotation, toWorld, p.m_Velocity + p.m_AnimatedVelocity, p.m_Rotation.z, color, uvRect, view);
                         else
-                            AddQuad(r, position, quadSize, scale, rotation, systemRotation, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
+                            AddQuad(r, position, quadSize, scale, rotation, p.m_Rotation, systemRotation, hierarchyLocal, localFrame, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
                     }
                     var nextUv = FrameRect(ps, ref p, out _, 1);
-                    if (flipU) nextUv = new Rect(nextUv.xMax, nextUv.y, -nextUv.width, nextUv.height);
-                    if (flipV) nextUv = new Rect(nextUv.x, nextUv.yMax, nextUv.width, -nextUv.height);
+                    if (flipUv)
+                    {
+                        if (flipU) nextUv = new Rect(nextUv.xMax, nextUv.y, -nextUv.width, nextUv.height);
+                        if (flipV) nextUv = new Rect(nextUv.x, nextUv.yMax, nextUv.width, -nextUv.height);
+                    }
                     WriteStreams(ps, ref p, i, firstVertex, position, streamSize, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), animFrame, nextUv, sourceMesh);
                     float extent = 0.5f * Mathf.Max(Mathf.Abs(size.x), Mathf.Max(Mathf.Abs(size.y), Mathf.Abs(size.z)));
                     min = Vector3.Min(min, position - new Vector3(extent, extent, extent));
@@ -1283,7 +1313,7 @@ namespace UnityEngine
             static readonly Vector2[] s_Corners = { new Vector2(-0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, -0.5f), new Vector2(-0.5f, -0.5f) };
             static readonly Vector2[] s_CornerUvs = { new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(1f, 0f), new Vector2(0f, 0f) };
 
-            void AddQuad(ParticleSystemRenderer r, Vector3 position, Vector3 size, Vector3 emitterScale, Quaternion rotation, Quaternion systemRotation, Color32 color, Rect uv, Vector3 velocity, View view)
+            void AddQuad(ParticleSystemRenderer r, Vector3 position, Vector3 size, Vector3 emitterScale, Quaternion rotation, Vector3 rawRotationRad, Quaternion systemRotation, bool hierarchyLocal, Matrix4x4 localFrame, Color32 color, Rect uv, Vector3 velocity, View view)
             {
                 Vector3 right, up;
                 var toCamera = view.Orthographic ? -view.Forward : (view.Position - position).normalized;
@@ -1296,9 +1326,22 @@ namespace UnityEngine
                     case ParticleSystemRenderMode.VerticalBillboard:
                     {
                         up = Vector3.up;
-                        var facing = new Vector3(-view.Forward.x, 0f, -view.Forward.z);
-                        if (facing.sqrMagnitude < 1e-8f) facing = Vector3.back;
-                        right = Vector3.Cross(facing.normalized, up).normalized;
+                        if (Compat.ParticleTrailsAndBakeMeasured)
+                        {
+                            // Vertical billboards derive their horizontal axis from the view
+                            // matrix's third column crossed with world up (6000.0.71f1,
+                            // tests/projects/particletrailsbake bakemesh.vert.*).
+                            var viewCol2 = new Vector3(view.Right.z, view.Up.z, -view.Forward.z);
+                            right = Vector3.Cross(viewCol2, up);
+                            if (right.sqrMagnitude < 1e-8f) right = Vector3.right;
+                            else right.Normalize();
+                        }
+                        else
+                        {
+                            var facing = new Vector3(-view.Forward.x, 0f, -view.Forward.z);
+                            if (facing.sqrMagnitude < 1e-8f) facing = Vector3.back;
+                            right = Vector3.Cross(facing.normalized, up).normalized;
+                        }
                         break;
                     }
                     default:
@@ -1306,25 +1349,59 @@ namespace UnityEngine
                         break;
                 }
                 // Horizontal and vertical billboards are 1/√2 of the particle's size (measured).
-                if (r.m_RenderMode == ParticleSystemRenderMode.HorizontalBillboard || r.m_RenderMode == ParticleSystemRenderMode.VerticalBillboard)
-                    size *= 0.70710678f;
+                bool planar = r.m_RenderMode == ParticleSystemRenderMode.HorizontalBillboard || r.m_RenderMode == ParticleSystemRenderMode.VerticalBillboard;
+                if (planar) size *= 0.70710678f;
                 var normal = Vector3.Cross(right, up);
                 var pivot = new Vector3(r.m_Pivot.x * size.x, r.m_Pivot.y * size.y, r.m_Pivot.z * size.z);
                 Reserve(VertexCount + 4, IndexCount + 6);
                 int start = VertexCount;
                 float spherical = Mathf.Sqrt(.5f * (1f - Mathf.Clamp01(r.m_NormalDirection)));
-                Vector3 Offset(int corner)
+                Vector3 Offset(Vector3 local)
                 {
-                    var o = Vector3.Scale(rotation * new Vector3(s_Corners[corner].x * size.x, s_Corners[corner].y * size.y, 0f), emitterScale);
-                    return right * o.x + up * o.y + normal * o.z;
+                    if (!Compat.ParticleTrailsAndBakeMeasured)
+                    {
+                        var o = Vector3.Scale(rotation * local, emitterScale);
+                        return right * o.x + up * o.y + normal * o.z;
+                    }
+                    if (planar)
+                    {
+                        // Horizontal and vertical billboards turn only about Z, then scale by size and
+                        // apply the emitter scale in world axes (6000.0.71f1, particletrailsbake).
+                        float cos = Mathf.Cos(-rawRotationRad.z), sin = Mathf.Sin(-rawRotationRad.z);
+                        float rx = (cos * local.x - sin * local.y) * size.x;
+                        float ry = (sin * local.x + cos * local.y) * size.y;
+                        return Vector3.Scale(right * rx + up * ry + normal * (local.z * size.z), emitterScale);
+                    }
+                    var sized = new Vector3(local.x * size.x, local.y * size.y, local.z * size.z);
+                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.View)
+                    {
+                        var rView = rotation * sized;
+                        return Vector3.Scale(right * rView.x + up * rView.y + view.Forward * rView.z, emitterScale);
+                    }
+                    var negRot = Quaternion.Euler(new Vector3(-rawRotationRad.x, -rawRotationRad.y, -rawRotationRad.z) * Mathf.Rad2Deg);
+                    var rNeg = negRot * sized;
+                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.Local)
+                    {
+                        if (hierarchyLocal) return localFrame.MultiplyVector(rNeg);
+                        return Vector3.Scale(systemRotation * rNeg, emitterScale);
+                    }
+                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.World)
+                        return Vector3.Scale(rNeg, emitterScale);
+                    // Facing / Velocity: scale in the alignment basis, matching 6000.0.71f1
+                    // (tests/projects/particletrailsbake bakemesh.billFacing.*).
+                    var scaled = Vector3.Scale(rNeg, emitterScale);
+                    return right * scaled.x + up * scaled.y + (-toCamera) * scaled.z;
                 }
-                var diagonal0 = Offset(0); var diagonal1 = Offset(1);
+                Vector3 CornerOffset(int corner) =>
+                    Compat.ParticleTrailsAndBakeMeasured
+                        ? Offset(new Vector3(s_Corners[corner].x, s_Corners[corner].y, 0f))
+                        : Offset(new Vector3(s_Corners[corner].x * size.x, s_Corners[corner].y * size.y, 0f));
+                var diagonal0 = CornerOffset(0); var diagonal1 = CornerOffset(1);
                 QuadFrame(diagonal0, diagonal1, out var flat, out var tangent);
-                var shiftedPivot = Vector3.Scale(rotation * pivot, emitterScale);
-                var pivotOffset = right * shiftedPivot.x + up * shiftedPivot.y + normal * shiftedPivot.z;
+                var pivotOffset = Compat.ParticleTrailsAndBakeMeasured ? Offset(r.m_Pivot) : Offset(pivot);
                 for (int c = 0; c < 4; c++)
                 {
-                    var offset = Offset(c);
+                    var offset = CornerOffset(c);
                     Positions[VertexCount] = position + offset + pivotOffset;
                     Normals[VertexCount] = flat * (1f - spherical) + offset.normalized * spherical;
                     Tangents[VertexCount] = new Vector4(tangent.x, tangent.y, tangent.z, -1f);
@@ -1411,6 +1488,39 @@ namespace UnityEngine
             void AddStretched(ParticleSystemRenderer r, Vector3 position, Vector3 size, Vector3 emitterScale, Quaternion toOutput,
                 Matrix4x4 toWorld, Vector3 localVelocity, float rotation, Color32 color, Rect uv, View view)
             {
+                if (Compat.ParticleTrailsAndBakeMeasured)
+                {
+                    var vw = toWorld.MultiplyVector(localVelocity) - view.Velocity * r.m_CameraVelocityScale;
+                    float worldSpeed = vw.magnitude;
+                    if (r.m_FreeformStretching)
+                    {
+                        AddFreeform(r, position, size, emitterScale, vw, worldSpeed, rotation, color, uv, view);
+                        return;
+                    }
+                    Vector3 mc0, mc1, mc2, mc3;
+                    var mNormal = view.Forward;
+                    if (!(worldSpeed > 1e-6f))
+                        mc0 = mc1 = mc2 = mc3 = position;
+                    else
+                    {
+                        var stretch = (vw / worldSpeed) * (size.y * emitterScale.x * r.m_LengthScale + worldSpeed * r.m_VelocityScale);
+                        var axis = ScreenSide(stretch, position, view);
+                        float width = StretchedWidth(r, view, position, size.x);
+                        var half = Vector3.Scale(axis * (width * 0.5f), emitterScale);
+                        var along = stretch.sqrMagnitude > 0f ? stretch.normalized : Vector3.zero;
+                        var pivot = along * (r.m_Pivot.x * width * emitterScale.x) + half * (4f * r.m_Pivot.y);
+                        var head = position + pivot;
+                        mc0 = head + half;
+                        mc1 = head - stretch + half;
+                        mc2 = head - stretch - half;
+                        mc3 = head - half;
+                        if (half.sqrMagnitude > 1e-20f && stretch.sqrMagnitude > 1e-20f)
+                            mNormal = Vector3.Cross(stretch.normalized, half.normalized);
+                    }
+                    var mTail = (mc1 - mc0).normalized;
+                    AddStretchedCorners(mc0, mc1, mc2, mc3, mNormal, color, uv, new Vector4(mTail.x, mTail.y, mTail.z, -1f));
+                    return;
+                }
                 // The quad is built along the simulation's axes and turned into the output space.
                 var fromOutput = Quaternion.Inverse(toOutput);
                 var v = localVelocity - fromOutput * view.Velocity * r.m_CameraVelocityScale;
@@ -1621,9 +1731,17 @@ namespace UnityEngine
                 }
                 var linear = r.m_RenderAlignment == ParticleSystemRenderSpace.Local
                     ? localFrame * Matrix4x4.Rotate(rotation) * Matrix4x4.Scale(size)
-                    : Matrix4x4.Scale(emitterScale) * Matrix4x4.Rotate(orientation * rotation) * Matrix4x4.Scale(size);
+                    : Compat.ParticleTrailsAndBakeMeasured
+                        ? Matrix4x4.Rotate(orientation) * Matrix4x4.Scale(emitterScale) * Matrix4x4.Rotate(rotation) * Matrix4x4.Scale(size)
+                        : Matrix4x4.Scale(emitterScale) * Matrix4x4.Rotate(orientation * rotation) * Matrix4x4.Scale(size);
                 if (n == 0) return linear;
                 var normalMatrix = CofactorMatrix(linear);
+                var origin = position;
+                if (Compat.ParticleTrailsAndBakeMeasured && r.m_Pivot != Vector3.zero)
+                {
+                    var bsize = mesh.bounds.size;
+                    origin += linear.MultiplyVector(new Vector3(r.m_Pivot.x * bsize.x, r.m_Pivot.y * bsize.y, -r.m_Pivot.z * bsize.z));
+                }
                 var normals = mesh.m_Normals;
                 var colors = mesh.m_Colors;
                 var uvs = mesh.m_UVs[0];
@@ -1634,10 +1752,11 @@ namespace UnityEngine
                 Color tint = color;
                 for (int v = 0; v < n; v++)
                 {
-                    Positions[VertexCount] = position + linear.MultiplyVector(vertices[v]);
+                    Positions[VertexCount] = origin + linear.MultiplyVector(vertices[v]);
                     Normals[VertexCount] = normals != null && v < normals.Length ? normalMatrix.MultiplyVector(normals[v]).normalized : -view.Forward;
                     var tangent = mesh.m_Tangents != null && v < mesh.m_Tangents.Length ? mesh.m_Tangents[v] : new Vector4(1f, 0f, 0f, -1f);
-                    var direction = linear.MultiplyVector(new Vector3(tangent.x, tangent.y, tangent.z)).normalized;
+                    var tangentVec = new Vector3(tangent.x, tangent.y, tangent.z);
+                    var direction = (Compat.ParticleTrailsAndBakeMeasured ? normalMatrix.MultiplyVector(tangentVec) : linear.MultiplyVector(tangentVec)).normalized;
                     Tangents[VertexCount] = new Vector4(direction.x, direction.y, direction.z, tangent.w);
                     Colors[VertexCount] = colors != null && v < colors.Length ? (Color32)((Color)colors[v] * tint) : color;
                     var t = uvs != null && v < uvs.Length ? uvs[v] : Vector4.zero;
