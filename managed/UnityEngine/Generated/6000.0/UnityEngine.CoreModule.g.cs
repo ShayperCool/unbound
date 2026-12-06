@@ -875,17 +875,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public static void LogStartupTiming(string tag) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.HmiPlatform.LogStartupTiming"); }
         [global::Unbound.Stub] public HmiPlatform() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.HmiPlatform.ctor"); }
     }
-    internal unsafe partial interface IPlayerEditorConnectionNative
-    {
-        void Initialize();
-        void DisconnectAll();
-        void SendMessage(global::System.Guid messageId, byte[] data, int playerId);
-        bool TrySendMessage(global::System.Guid messageId, byte[] data, int playerId);
-        void Poll();
-        void RegisterInternal(global::System.Guid messageId);
-        void UnregisterInternal(global::System.Guid messageId);
-        bool IsConnected();
-    }
     public enum IntegrityCheckLevel
     {
         Low = 1,
@@ -2725,11 +2714,6 @@ namespace UnityEngine.Networking.PlayerConnection
         [global::Unbound.Stub] void UnregisterDisconnection(global::UnityEngine.Events.UnityAction<int> callback) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.PlayerConnection.IEditorPlayerConnection.UnregisterDisconnection"); }
         [global::Unbound.Stub] void Send(global::System.Guid messageId, byte[] data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.PlayerConnection.IEditorPlayerConnection.Send"); }
         [global::Unbound.Stub] bool TrySend(global::System.Guid messageId, byte[] data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.PlayerConnection.IEditorPlayerConnection.TrySend"); return default; }
-    }
-    unsafe partial class PlayerConnection
-    {
-        [global::Unbound.Stub] internal static global::UnityEngine.IPlayerEditorConnectionNative connectionNative;
-        [global::Unbound.Stub] public bool BlockUntilRecvMsg(global::System.Guid messageId, int timeout) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.PlayerConnection.PlayerConnection.BlockUntilRecvMsg"); return default; }
     }
     [global::System.Serializable]
     [global::Unbound.Stub]

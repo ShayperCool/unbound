@@ -8,10 +8,13 @@ using UnityEngine.Networking.PlayerConnection;
 
 namespace UnityEditor.Networking.PlayerConnection
 {
-    /// <summary>Editor subscriptions and sends in the measured disconnected context.</summary>
+    /// <summary>Editor subscriptions, incoming callbacks, and sends in the measured context
+    /// (tests/projects/editorapi and tests/projects/editormenusevents).</summary>
     [Serializable]
     public partial class EditorConnection : ScriptableSingleton<EditorConnection>, IEditorPlayerConnection
     {
+        internal static IPlayerEditorConnectionNative connectionNative;
+
         readonly ConnectionMessageRegistry m_Messages = new ConnectionMessageRegistry();
         readonly UnityEvent<int> m_Connected = new UnityEvent<int>();
         readonly UnityEvent<int> m_Disconnected = new UnityEvent<int>();
@@ -19,17 +22,37 @@ namespace UnityEditor.Networking.PlayerConnection
         public List<ConnectedPlayer> ConnectedPlayers => m_connectedPlayers;
 
         public EditorConnection() { }
-        public void Initialize() => MainThreadCheck.Check("Initialize");
+        public void Initialize()
+        {
+            if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+            {
+                connectionNative.Initialize();
+                return;
+            }
+            MainThreadCheck.Check("Initialize");
+        }
         public void Register(Guid messageId, UnityAction<MessageEventArgs> callback)
         {
             if (messageId == Guid.Empty) throw new ArgumentException("Cant be Guid.Empty", nameof(messageId));
-            if (!m_Messages.Contains(messageId)) MainThreadCheck.Check("RegisterInternal");
+            if (!m_Messages.Contains(messageId))
+            {
+                if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+                    connectionNative.RegisterInternal(messageId);
+                else
+                    MainThreadCheck.Check("RegisterInternal");
+            }
             m_Messages.Register(messageId, callback, persistent: true);
         }
         public void Unregister(Guid messageId, UnityAction<MessageEventArgs> callback)
         {
             m_Messages.Unregister(messageId, callback);
-            if (!m_Messages.Contains(messageId)) MainThreadCheck.Check("UnregisterInternal");
+            if (!m_Messages.Contains(messageId))
+            {
+                if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+                    connectionNative.UnregisterInternal(messageId);
+                else
+                    MainThreadCheck.Check("UnregisterInternal");
+            }
         }
         public void RegisterConnection(UnityAction<int> callback)
         {
@@ -50,12 +73,19 @@ namespace UnityEditor.Networking.PlayerConnection
         public void Send(Guid messageId, byte[] data, int playerId)
         {
             ValidateSend(messageId);
+            if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+            {
+                connectionNative.SendMessage(messageId, data, playerId);
+                return;
+            }
             MainThreadCheck.Check("SendMessageInternal");
         }
         public bool TrySend(Guid messageId, byte[] data) => TrySend(messageId, data, 0);
         public bool TrySend(Guid messageId, byte[] data, int playerId)
         {
             ValidateSend(messageId);
+            if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+                return connectionNative.TrySendMessage(messageId, data, playerId);
             MainThreadCheck.Check("TrySendMessageInternal");
             return false;
         }
@@ -63,7 +93,15 @@ namespace UnityEditor.Networking.PlayerConnection
         {
             if (messageId == Guid.Empty) throw new ArgumentException("Can not be Guid.Empty", nameof(messageId));
         }
-        public void DisconnectAll() => MainThreadCheck.Check("DisconnectAll");
+        public void DisconnectAll()
+        {
+            if (Compat.EditorMenusEventsMeasured && connectionNative != null)
+            {
+                connectionNative.DisconnectAll();
+                return;
+            }
+            MainThreadCheck.Check("DisconnectAll");
+        }
         static void MessageCallbackInternal(IntPtr data, ulong size, ulong guid, string messageId)
         {
             byte[] bytes = null;
@@ -73,6 +111,16 @@ namespace UnityEditor.Networking.PlayerConnection
                 Marshal.Copy(data, bytes, 0, bytes.Length);
             }
             instance.m_Messages.Invoke(new Guid(messageId), new MessageEventArgs { playerId = (int)guid, data = bytes });
+        }
+        static void ConnectedCallbackInternal(int playerId, string playerName)
+        {
+            instance.m_connectedPlayers.Add(new ConnectedPlayer(playerId, playerName));
+            instance.m_Connected.Invoke(playerId);
+        }
+        static void DisconnectedCallback(int playerId)
+        {
+            instance.m_connectedPlayers.RemoveAll(p => p.playerId == playerId);
+            instance.m_Disconnected.Invoke(playerId);
         }
     }
 }

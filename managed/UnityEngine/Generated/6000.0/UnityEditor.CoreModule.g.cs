@@ -20597,8 +20597,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void RegisterImporterUndo(string path, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.RegisterImporterUndo"); }
         [global::Unbound.Stub] public static void RegisterChildrenOrderUndo(global::UnityEngine.Object objectToUndo, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.RegisterChildrenOrderUndo"); }
         [global::Unbound.Stub] internal static void RegisterFileChangeUndo(global::UnityEditor.GUID prefabToUndo, byte[] oldFileContent, byte[] newFileContent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.RegisterFileChangeUndo"); }
-        [global::Unbound.Stub] internal static bool HasUndo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.HasUndo"); return default; }
-        [global::Unbound.Stub] internal static bool HasRedo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.HasRedo"); return default; }
         [global::Unbound.Stub] internal static void BeginAtomicUndoGroup() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.BeginAtomicUndoGroup"); }
         [global::Unbound.Stub] internal static void EndAtomicUndoGroup() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.EndAtomicUndoGroup"); }
         [global::Unbound.Stub] internal static int GetGroupFromStack(int undo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.GetGroupFromStack"); return default; }
@@ -28113,10 +28111,6 @@ namespace UnityEditor.Networking.PlayerConnection
             [global::Unbound.Stub] public static string FullLog;
             [global::Unbound.Stub] public static string Logging;
         }
-    }
-    unsafe partial class EditorConnection
-    {
-        [global::Unbound.Stub] internal static global::UnityEngine.IPlayerEditorConnectionNative connectionNative;
     }
     internal enum EditorConnectionTarget
     {
@@ -40184,41 +40178,18 @@ namespace UnityEditor.VersionControl
     }
     unsafe partial class ChangeSet
     {
-        [global::Unbound.Stub] public ChangeSet(string description) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor"); }
-        [global::Unbound.Stub] public ChangeSet(string description, string revision) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor"); }
-        [global::Unbound.Stub] public ChangeSet(global::UnityEditor.VersionControl.ChangeSet other) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor"); }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.Dispose"); }
         [global::Unbound.Stub]
         internal unsafe static partial class BindingsMarshaller
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEditor.VersionControl.ChangeSet changeSet) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.BindingsMarshaller.ConvertToNative"); return default; }
         }
-        public ChangeSet() { }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class ChangeSets : global::System.Collections.Generic.List<global::UnityEditor.VersionControl.ChangeSet>
-    {
-        [global::Unbound.Stub] public ChangeSets() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSets.ctor"); }
     }
     internal enum CommandContext
     {
         Global = 1,
     }
-    public enum CompletionAction
+    unsafe partial class ConfigField
     {
-        UpdatePendingWindow = 1,
-        OnChangeContentsPendingWindow = 2,
-        OnIncomingPendingWindow = 3,
-        OnChangeSetsPendingWindow = 4,
-        OnGotLatestPendingWindow = 5,
-        OnSubmittedChangeWindow = 6,
-        OnAddedChangeWindow = 7,
-        OnCheckoutCompleted = 8,
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class ConfigField
-    {
-        [global::Unbound.Stub] internal ConfigField() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ConfigField.ctor"); }
         [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ConfigField.Dispose"); }
         public string name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ConfigField.name"); return default; } }
         public string label { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.ConfigField.label"); return default; } }
@@ -40277,14 +40248,6 @@ namespace UnityEditor.VersionControl
         Hierarchy = 1,
         Other = 2,
     }
-    [global::System.Flags]
-    [global::System.Obsolete("MergeMethod is no longer used.")]
-    public enum MergeMethod
-    {
-        MergeNone = 0,
-        MergeAll = 1,
-        [global::System.Obsolete("This member is no longer supported (UnityUpgradable) -> MergeNone")] MergeNonConflicting = 2,
-    }
     unsafe partial class Message
     {
         [global::Unbound.Stub]
@@ -40308,86 +40271,26 @@ namespace UnityEditor.VersionControl
     }
     unsafe partial class Provider
     {
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Provider.PreSubmitCallback preSubmitCallback;
         [global::Unbound.Stub] internal static global::UnityEditor.VersionControl.Asset CacheStatus(string assetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.CacheStatus"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Move(string from, string to) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Move"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.VersionControl.AssetList ConsolidateAssetList(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.CheckoutMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ConsolidateAssetList"); return default; }
         [global::Unbound.Stub] internal static bool HandlePreCheckoutCallback(ref string[] paths, ref global::UnityEditor.VersionControl.ChangeSet changeSet) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.HandlePreCheckoutCallback"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Delete(string assetProjectPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Delete"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Delete(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Delete"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Delete(global::UnityEditor.VersionControl.Asset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Delete"); return default; }
-        [global::Unbound.Stub] public static bool AddIsValid(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.AddIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Add(global::UnityEditor.VersionControl.AssetList assets, bool recursive) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Add"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Add(global::UnityEditor.VersionControl.Asset asset, bool recursive) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Add"); return default; }
-        [global::Unbound.Stub] public static bool DeleteChangeSetsIsValid(global::UnityEditor.VersionControl.ChangeSets changesets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.DeleteChangeSetsIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task DeleteChangeSets(global::UnityEditor.VersionControl.ChangeSets changesets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.DeleteChangeSets"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.VersionControl.Task RevertChangeSets(global::UnityEditor.VersionControl.ChangeSets changesets, global::UnityEditor.VersionControl.RevertMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.RevertChangeSets"); return default; }
-        [global::Unbound.Stub] public static bool SubmitIsValid(global::UnityEditor.VersionControl.ChangeSet changeset, global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.SubmitIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Submit(global::UnityEditor.VersionControl.ChangeSet changeset, global::UnityEditor.VersionControl.AssetList list, string description, bool saveOnly) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Submit"); return default; }
-        [global::Unbound.Stub] public static bool DiffIsValid(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.DiffIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task DiffHead(global::UnityEditor.VersionControl.AssetList assets, bool includingMetaFiles) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.DiffHead"); return default; }
-        [global::Unbound.Stub] public static bool ResolveIsValid(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ResolveIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Resolve(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.ResolveMethod resolveMethod) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Resolve"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Merge(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Merge"); return default; }
-        [global::System.Obsolete("MergeMethod is no longer used.")] [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Merge(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.MergeMethod method) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Merge"); return default; }
-        [global::Unbound.Stub] public static bool LockIsValid(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.LockIsValid"); return default; }
-        [global::Unbound.Stub] public static bool LockIsValid(global::UnityEditor.VersionControl.Asset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.LockIsValid"); return default; }
-        [global::Unbound.Stub] public static bool UnlockIsValid(global::UnityEditor.VersionControl.AssetList assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.UnlockIsValid"); return default; }
-        [global::Unbound.Stub] public static bool UnlockIsValid(global::UnityEditor.VersionControl.Asset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.UnlockIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Lock(global::UnityEditor.VersionControl.AssetList assets, bool locked) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Lock"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Lock(global::UnityEditor.VersionControl.Asset asset, bool locked) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Lock"); return default; }
-        [global::Unbound.Stub] public static bool RevertIsValid(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.RevertMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.RevertIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Revert(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.RevertMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Revert"); return default; }
-        [global::Unbound.Stub] public static bool RevertIsValid(global::UnityEditor.VersionControl.Asset asset, global::UnityEditor.VersionControl.RevertMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.RevertIsValid"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Revert(global::UnityEditor.VersionControl.Asset asset, global::UnityEditor.VersionControl.RevertMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Revert"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.VersionControl.Task SetFileMode(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.FileMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.SetFileMode"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.VersionControl.Task SetFileMode(string[] assets, global::UnityEditor.VersionControl.FileMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.SetFileMode"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetDescription(global::UnityEditor.VersionControl.ChangeSet changeset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetDescription"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetStatus(global::UnityEditor.VersionControl.ChangeSet changeset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetStatus"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetStatus(string changesetID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetStatus"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task IncomingChangeSetAssets(global::UnityEditor.VersionControl.ChangeSet changeset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.IncomingChangeSetAssets"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task IncomingChangeSetAssets(string changesetID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.IncomingChangeSetAssets"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetMove(global::UnityEditor.VersionControl.AssetList assets, global::UnityEditor.VersionControl.ChangeSet changeset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetMove"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetMove(global::UnityEditor.VersionControl.Asset asset, global::UnityEditor.VersionControl.ChangeSet changeset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetMove"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetMove(global::UnityEditor.VersionControl.AssetList assets, string changesetID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetMove"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSetMove(global::UnityEditor.VersionControl.Asset asset, string changesetID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSetMove"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.AssetList GetAssetListFromSelection() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.GetAssetListFromSelection"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Rect GetAtlasRectForState(int state) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.GetAtlasRectForState"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.ConfigField[] GetActiveConfigFields() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.GetActiveConfigFields"); return global::System.Array.Empty<global::UnityEditor.VersionControl.ConfigField>(); }
         [global::Unbound.Stub] internal static bool IsCustomCommandEnabled(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.IsCustomCommandEnabled"); return default; }
         [global::Unbound.Stub] internal static void ClearCustomCommands() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ClearCustomCommands"); }
         [global::Unbound.Stub] internal static bool MakeEditableImpl(string[] assets, string prompt, global::UnityEditor.VersionControl.ChangeSet changeSet, object outNotEditablePathsList) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.MakeEditableImpl"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task ChangeSets() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.ChangeSets"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Incoming() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Incoming"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task UpdateSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.UpdateSettings"); return default; }
         [global::Unbound.Stub] internal static int GenerateID() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.GenerateID"); return default; }
         [global::Unbound.Stub] internal static void InvalidateCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.InvalidateCache"); }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Internal_WarningTask(string message) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Internal_WarningTask"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.VersionControl.Task Internal_ErrorTask(string message) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.Internal_ErrorTask"); return default; }
         [global::Unbound.Stub] internal static bool PathHasMetaFile(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.PathHasMetaFile"); return default; }
         [global::Unbound.Stub] internal static bool PathIsVersioned(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.PathIsVersioned"); return default; }
         [global::Unbound.Stub] internal static void WaitForRelatedTasks(global::UnityEditor.VersionControl.Asset[] assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.WaitForRelatedTasks"); }
         [global::Unbound.Stub] internal static void WaitForRelatedTasks(string[] assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.WaitForRelatedTasks"); }
         [global::Unbound.Stub] internal static void WaitForRelatedTasks(global::UnityEditor.VersionControl.Asset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.WaitForRelatedTasks"); }
         [global::Unbound.Stub] internal static void WaitForRelatedTasks(string asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.WaitForRelatedTasks"); }
-        public static bool hasChangelistSupport { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.hasChangelistSupport"); return default; } }
         internal static global::UnityEngine.Texture2D overlayAtlas { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.overlayAtlas"); return default; } }
         internal static global::UnityEditor.VersionControl.CustomCommand[] customCommands { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Provider.customCommands"); return global::System.Array.Empty<global::UnityEditor.VersionControl.CustomCommand>(); } }
-        public unsafe delegate bool PreSubmitCallback(global::UnityEditor.VersionControl.AssetList list, ref string changesetID, ref string changesetDescription);
-    }
-    [global::System.Flags]
-    public enum ResolveMethod
-    {
-        UseMine = 1,
-        UseTheirs = 2,
-        UseMerged = 3,
-    }
-    [global::System.Flags]
-    public enum RevertMode
-    {
-        Normal = 0,
-        Unchanged = 1,
-        KeepModifications = 2,
     }
     [global::System.Flags]
     public enum SubmitResult
@@ -40399,14 +40302,6 @@ namespace UnityEditor.VersionControl
     }
     unsafe partial class Task
     {
-        [global::Unbound.Stub] public void SetCompletionAction(global::UnityEditor.VersionControl.CompletionAction action) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.SetCompletionAction"); }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.Dispose"); }
-        [global::Unbound.Stub] internal Task() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.ctor"); }
-        public global::UnityEditor.VersionControl.ChangeSets changeSets { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.changeSets"); return default; } }
-        public int userIdentifier { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.userIdentifier"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.userIdentifier"); } }
-        public int secondsSpent { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.secondsSpent"); return default; } }
-        public int progressPct { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.progressPct"); return default; } }
-        public string progressMessage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VersionControl.Task.progressMessage"); return default; } }
         [global::Unbound.Stub]
         internal unsafe static partial class BindingsMarshaller
         {
