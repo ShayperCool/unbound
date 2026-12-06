@@ -415,6 +415,8 @@ namespace Unbound.UIElements
             var errors = new List<string>();
             ReadChildren(asset, assetPath, root, rootNode, null, errors, positions, new HashSet<string>(), ref next);
             asset.m_UaRoot = rootNode;
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+                UxmlMultiColumn.ValidateOnImport(asset, rootNode);
             foreach (var e in errors) Debug.LogWarning(assetPath + ": " + e);
             if (errors.Count > 0) asset.importedWithWarnings = true;
             asset.contentHash = text.GetHashCode();
