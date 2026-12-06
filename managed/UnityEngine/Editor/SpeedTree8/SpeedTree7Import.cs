@@ -45,23 +45,29 @@ namespace Unbound.SpeedTree
         {
             if (!(AssetImporter.GetAtPath(info.Path) is SpeedTreeImporter importer))
                 throw new InvalidOperationException($"{info.Path}: its .meta names no SpeedTreeImporter");
-            var tree = Read(info.Path);
-            var import = Pass(info, importer, tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path));
+            SpeedTree7File tree = null;
+            var import = Pass(info, importer, ref tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path), out var corrupt);
+            if (corrupt != null)
+            {
+                importer.ClearTransientAssignments();
+                return corrupt;
+            }
             var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
             if (ColourMapsWithAlphaTransparent(import.ColourMapPaths(), replaced))
             {
                 SpeedTree8Imports.Repoint(import.MaterialsUsed(), replaced);
                 import.Discard();
-                import = Pass(info, importer, tree, skipPreprocess: false);
+                import = Pass(info, importer, ref tree, skipPreprocess: false, out _);
             }
             importer.m_HasImported = true;
+            importer.ClearTransientAssignments();
             return import.File();
         }
 
-        static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, SpeedTree7File tree, bool skipPreprocess)
+        static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, ref SpeedTree7File tree, bool skipPreprocess, out LoadedFile corrupt)
         {
+            corrupt = null;
             var session = new ImportSession(info.Path, new AssetImportContext(info.Path), importer);
-            var import = new Builder(importer, tree, info.Path);
             using (ScriptedImports.Scope())
             using (AssetImporter.Importing(info.Path, importer))
             using (ObjectRegistry.AsAssets())
@@ -72,12 +78,72 @@ namespace Unbound.SpeedTree
                         AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessSpeedTree"), session, Array.Empty<object>());
                 }
+                if (Compat.SpeedTreeImporterEditsMeasured)
+                    AssetPostprocessing.PersistImporterEdits(info.Path, info.Guid, importer, warnIfLoaded: false);
+                if (tree == null)
+                {
+                    if (!TryRead(info.Path, out tree, out string error))
+                    {
+                        Debug.LogError(error);
+                        corrupt = CorruptFile(info.Path);
+                        return null;
+                    }
+                }
+                var import = new Builder(importer, tree, info.Path);
                 import.Build();
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPostprocessSpeedTree", typeof(GameObject)), session, new object[] { import.Root });
                 import.SortChildrenByName();
+                return import;
             }
-            return import;
+        }
+
+        static LoadedFile CorruptFile(string path)
+        {
+            var placeholder = DefaultAsset.Create(Path.GetFileNameWithoutExtension(path), HideFlags.NotEditable);
+            var file = new LoadedFile
+            {
+                MainObject = placeholder,
+            };
+            file.Objects[DefaultAsset.FileId] = placeholder;
+            return file;
+        }
+
+        static bool TryRead(string path, out SpeedTree7File tree, out string error)
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (!Compat.SpeedTreeImporterEditsMeasured)
+            {
+                tree = SpeedTree7File.Read(bytes);
+                error = null;
+                return true;
+            }
+            if (bytes.Length == 0)
+            {
+                tree = null;
+                error = "File couldn't be read.";
+                return false;
+            }
+            if (!SpeedTree7File.HasGzipHeader(bytes))
+            {
+                tree = null;
+                error = $"The following SpeedTree file does not contain run-time data:\n\t{Path.GetFullPath(path)}\n"
+                    + "This can happen if you are trying to import a SpeedTree 'cluster' file.\n"
+                    + "Be sure to re-save it using the Unity-specific version of the SpeedTree Modeler and that you're importing a SpeedTree model file.";
+                return false;
+            }
+            try
+            {
+                tree = SpeedTree7File.Read(bytes);
+                error = null;
+                return true;
+            }
+            catch (FormatException)
+            {
+                tree = null;
+                error = "Embedded SpeedTree data is corrupt. Be sure to re-save the tree using the Unity-specific version of the SpeedTree Modeler";
+                return false;
+            }
         }
 
         /// <summary>SpeedTree 7 marks colour maps with an alpha channel (e.g. 32-bit TGA foliage and
@@ -118,12 +184,6 @@ namespace Unbound.SpeedTree
                 sorted[j + 1] = key;
             }
             return sorted;
-        }
-
-        static SpeedTree7File Read(string path)
-        {
-            var bytes = File.ReadAllBytes(path);
-            return SpeedTree7File.Read(bytes);
         }
 
         sealed class Builder
@@ -258,7 +318,7 @@ namespace Unbound.SpeedTree
                     bool isFrond = rs.Kind == SpeedTree7File.GeometryKind.Frond;
                     bool isMesh = rs.Kind == SpeedTree7File.GeometryKind.Mesh;
                     bool hasSeam = rs.HasBranchSeamBlending;
-                    bool hasDetailTex = !string.IsNullOrEmpty(rs.Textures[2]);
+                    bool hasDetailTex = rs.HasDetailLayer && !string.IsNullOrEmpty(rs.Textures[2]);
 
                     var pPos = rs.Properties[SpeedTree7File.PropPosition];
                     var pDiff = rs.Properties[SpeedTree7File.PropDiffuseTexCoords];
@@ -509,9 +569,9 @@ namespace Unbound.SpeedTree
 
                 var mainTex = Map(rs, 0, out _);
                 if (mainTex != null) material.SetTexture("_MainTex", mainTex);
-                var bumpTex = Map(rs, 1, out bool hasBump);
+                var bumpTex = Map(rs, 1, out _);
                 if (bumpTex != null) material.SetTexture("_BumpMap", bumpTex);
-                if (hasBump && level.EnableBump) material.EnableKeyword("EFFECT_BUMP");
+                if (level.EnableBump) material.EnableKeyword("EFFECT_BUMP");
                 if (level.EnableHue) material.EnableKeyword("EFFECT_HUE_VARIATION");
 
                 bool twoSided = false;
@@ -519,7 +579,7 @@ namespace Unbound.SpeedTree
                 {
                     case SpeedTree7File.GeometryKind.Branch:
                     {
-                        bool hasDetailTex = !string.IsNullOrEmpty(rs.Textures[2]);
+                        bool hasDetailTex = rs.HasDetailLayer && !string.IsNullOrEmpty(rs.Textures[2]);
                         bool hasDetail = rs.HasBranchSeamBlending || hasDetailTex;
                         material.EnableKeyword(hasDetail ? "GEOM_TYPE_BRANCH_DETAIL" : "GEOM_TYPE_BRANCH");
                         if (rs.HasBranchSeamBlending)
@@ -574,9 +634,9 @@ namespace Unbound.SpeedTree
 
                 var mainTex = Map(rs, 0, out _);
                 if (mainTex != null) material.SetTexture("_MainTex", mainTex);
-                var bumpTex = Map(rs, 1, out bool hasBump);
+                var bumpTex = Map(rs, 1, out _);
                 if (bumpTex != null) material.SetTexture("_BumpMap", bumpTex);
-                if (hasBump && level.EnableBump) material.EnableKeyword("EFFECT_BUMP");
+                if (level.EnableBump) material.EnableKeyword("EFFECT_BUMP");
                 if (level.EnableHue) material.EnableKeyword("EFFECT_HUE_VARIATION");
 
                 int quality = Mathf.Clamp(level.WindQuality, 0, SpeedTreeImporter.windQualityNames.Length - 1);

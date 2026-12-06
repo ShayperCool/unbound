@@ -532,5 +532,157 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(asset);
             }
         }
+
+        static SpeedTreeImporter SampleImporter(int unitConversion = 4, float scaleFactor = 0.5f) =>
+            (SpeedTreeImporter)AssetImporter.FromMeta(
+                "Assets/Trees/Synth.spm",
+                "8123456789abcdef0123456789abcdef",
+                "SpeedTreeImporter",
+                TestYaml.DocumentBody(
+                    "SpeedTreeImporter:\n"
+                    + "  serializedVersion: 7\n"
+                    + "  mainColor: {r: 1, g: 1, b: 1, a: 1}\n"
+                    + "  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n"
+                    + "  alphaTestRef: 0.33\n"
+                    + "  enableHueVariation: 0\n"
+                    + "  enableBumpMapping: 1\n"
+                    + "  enableSubsurfaceScattering: 1\n"
+                    + "  bestWindQuality: 4\n"
+                    + "  selectedWindQuality: 4\n"
+                    + "  enableShadowCasting: 1\n"
+                    + "  enableShadowReceiving: 1\n"
+                    + "  enableLightProbes: 1\n"
+                    + "  reflectionProbeEnumValue: 1\n"
+                    + "  hasBillboard: 1\n"
+                    + "  lODSettings:\n"
+                    + "  - enableSettingOverride: 0\n"
+                    + "    height: 0.5\n"
+                    + "    castShadows: 1\n"
+                    + "    receiveShadows: 1\n"
+                    + "    useLightProbes: 1\n"
+                    + "    reflectionProbeUsage: 1\n"
+                    + "    enableBump: 1\n"
+                    + "    enableHue: 0\n"
+                    + "    enableSubsurface: 1\n"
+                    + "    windQuality: 4\n"
+                    + "  - enableSettingOverride: 1\n"
+                    + "    height: 0.01\n"
+                    + "    castShadows: 1\n"
+                    + "    receiveShadows: 1\n"
+                    + "    useLightProbes: 0\n"
+                    + "    reflectionProbeUsage: 0\n"
+                    + "    enableBump: 1\n"
+                    + "    enableHue: 0\n"
+                    + "    enableSubsurface: 1\n"
+                    + "    windQuality: 1\n"
+                    + "  enableSmoothLODTransition: 1\n"
+                    + "  animateCrossFading: 1\n"
+                    + "  billboardTransitionCrossFadeWidth: 0.25\n"
+                    + "  fadeOutWidth: 0.25\n"
+                    + $"  scaleFactor: {scaleFactor.ToString(System.Globalization.CultureInfo.InvariantCulture)}\n"
+                    + $"  unitConversionEnumValue: {unitConversion}\n"
+                    + "  motionVectorModeEnumValue: -1\n"
+                    + "  generateColliders: 1\n"
+                    + "  generateRigidbody: 1\n"
+                    + "  materialLocation: 1\n"
+                    + "  fileIDType: 2\n"
+                    + "  userData: \n"));
+
+        [Fact]
+        public void SpeedTreeImporterSettersMutateSettingsAndValidateArrayLengths()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            var imp = SampleImporter(unitConversion: 4, scaleFactor: 0.5f);
+            imp.scaleFactor = 1.75f;
+            imp.mainColor = new Color(0.2f, 0.3f, 0.4f, 0.5f);
+            imp.hueVariation = new Color(0.6f, 0.7f, 0.8f, 0.9f);
+            imp.alphaTestRef = 0.42f;
+            imp.enableBumpByDefault = false;
+            imp.enableHueByDefault = true;
+            imp.enableSubsurfaceByDefault = false;
+            imp.castShadowsByDefault = false;
+            imp.receiveShadowsByDefault = false;
+            imp.useLightProbesByDefault = false;
+            imp.reflectionProbeUsagesByDefault = (int)ReflectionProbeUsage.Simple;
+            imp.selectedWindQuality = 2;
+            imp.generateRigidbody = false;
+            imp.generateColliders = false;
+            imp.enableSmoothLODTransition = false;
+            imp.animateCrossFading = false;
+            imp.billboardTransitionCrossFadeWidth = 0.35f;
+            imp.fadeOutWidth = 0.45f;
+            imp.materialLocation = SpeedTreeImporter.MaterialLocation.External;
+
+            Assert.Equal(1.75f, imp.scaleFactor);
+            Assert.Equal(new Color(0.2f, 0.3f, 0.4f, 0.5f), imp.mainColor);
+            Assert.Equal(new Color(0.6f, 0.7f, 0.8f, 0.9f), imp.hueVariation);
+            Assert.Equal(0.42f, imp.alphaTestRef);
+            Assert.False(imp.enableBumpByDefault);
+            Assert.True(imp.enableHueByDefault);
+            Assert.False(imp.enableSubsurfaceByDefault);
+            Assert.False(imp.castShadowsByDefault);
+            Assert.False(imp.receiveShadowsByDefault);
+            Assert.False(imp.useLightProbesByDefault);
+            Assert.Equal((int)ReflectionProbeUsage.Simple, imp.reflectionProbeUsagesByDefault);
+            Assert.Equal(2, imp.selectedWindQuality);
+            Assert.False(imp.generateRigidbody);
+            Assert.False(imp.generateColliders);
+            Assert.False(imp.enableSmoothLODTransition);
+            Assert.False(imp.animateCrossFading);
+            Assert.Equal(0.35f, imp.billboardTransitionCrossFadeWidth);
+            Assert.Equal(0.45f, imp.fadeOutWidth);
+            Assert.Equal(SpeedTreeImporter.MaterialLocation.External, imp.materialLocation);
+
+            // Per-LOD arrays update in place and validate length.
+            imp.LODHeights = new[] { 0.6f, 0.05f };
+            imp.enableSettingOverride = new[] { true, false };
+            imp.castShadows = new[] { false, true };
+            imp.receiveShadows = new[] { false, false };
+            imp.useLightProbes = new[] { false, true };
+            imp.reflectionProbeUsages = new[] { ReflectionProbeUsage.Off, ReflectionProbeUsage.BlendProbes };
+            imp.enableBump = new[] { false, true };
+            imp.enableHue = new[] { true, false };
+            imp.enableSubsurface = new[] { false, true };
+            imp.windQualities = new[] { 1, 3 };
+            Assert.Equal(new[] { 0.6f, 0.05f }, imp.LODHeights);
+            Assert.Equal(new[] { true, false }, imp.enableSettingOverride);
+            Assert.Equal(new[] { false, true }, imp.castShadows);
+            Assert.Equal(new[] { false, false }, imp.receiveShadows);
+            Assert.Equal(new[] { false, true }, imp.useLightProbes);
+            Assert.Equal(new[] { ReflectionProbeUsage.Off, ReflectionProbeUsage.BlendProbes }, imp.reflectionProbeUsages);
+            Assert.Equal(new[] { false, true }, imp.enableBump);
+            Assert.Equal(new[] { true, false }, imp.enableHue);
+            Assert.Equal(new[] { false, true }, imp.enableSubsurface);
+            Assert.Equal(new[] { 1, 3 }, imp.windQualities);
+
+            var nullEx = Assert.Throws<ArgumentException>(() => imp.LODHeights = null);
+            Assert.Equal("Array size mismatch.", nullEx.Message);
+            var shortEx = Assert.Throws<ArgumentException>(() => imp.windQualities = new[] { 1 });
+            Assert.Equal("Array size mismatch.", shortEx.Message);
+
+            // Feet unit conversion (1): assigned scaleFactor reads back immediately, then reverts to
+            // ImportScale (0.3048) after Reimported(), while selectedWindQuality clamps to bestWindQuality.
+            var feet = SampleImporter(unitConversion: 1, scaleFactor: 0.3048f);
+            feet.scaleFactor = 2.5f;
+            feet.selectedWindQuality = 99;
+            Assert.Equal(2.5f, feet.scaleFactor);
+            Assert.Equal(99, feet.selectedWindQuality);
+            feet.Reimported();
+            Assert.Equal(0.3048f, feet.scaleFactor);
+            Assert.Equal(4, feet.selectedWindQuality);
+        }
+
+        [Fact]
+        public void SpeedTreeImporterSettersStayUnmeasuredOnOtherReleaseFamilies()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            var imp = SampleImporter(unitConversion: 4, scaleFactor: 0.5f);
+            imp.scaleFactor = 2.0f;
+            imp.alphaTestRef = 0.9f;
+            imp.LODHeights = new[] { 0.8f, 0.2f };
+            Assert.Equal(0.5f, imp.scaleFactor);
+            Assert.Equal(0.33f, imp.alphaTestRef);
+            Assert.Equal(new[] { 0.5f, 0.01f }, imp.LODHeights);
+        }
     }
 }

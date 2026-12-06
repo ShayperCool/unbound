@@ -62,6 +62,7 @@ namespace Unbound.SpeedTree
                 import = Pass(info, importer, tree, skipPreprocess: false);
             }
             importer.m_HasImported = true;
+            importer.ClearTransientAssignments();
             var file = import.File();
             replaced.Clear();
             ExtraMapsLinear(import.MaterialsUsed(), replaced);
@@ -73,7 +74,6 @@ namespace Unbound.SpeedTree
         static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, SpeedTree8File tree, bool skipPreprocess = false)
         {
             var session = new ImportSession(info.Path, new AssetImportContext(info.Path), importer);
-            var import = new Builder(importer, tree, info.Path);
             using (ScriptedImports.Scope())
             using (AssetImporter.Importing(info.Path, importer))
             using (ObjectRegistry.AsAssets())
@@ -84,12 +84,15 @@ namespace Unbound.SpeedTree
                         AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessSpeedTree"), session, Array.Empty<object>());
                 }
+                if (Compat.SpeedTreeImporterEditsMeasured)
+                    AssetPostprocessing.PersistImporterEdits(info.Path, info.Guid, importer, warnIfLoaded: false);
+                var import = new Builder(importer, tree, info.Path);
                 import.Build();
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPostprocessSpeedTree", typeof(GameObject)), session, new object[] { import.Root });
                 import.SortChildrenByName();
+                return import;
             }
-            return import;
         }
 
         /// <summary>Makes the colour maps import with alpha as transparency and coverage-preserving
