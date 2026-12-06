@@ -655,20 +655,6 @@ namespace Unbound.Runtime
             return batch != null && material != null;
         }
 
-        /// <summary>
-        /// The stand-in mesh a procedural command draws and the indices it reads: vertex ids from
-        /// 0 (<see cref="ProceduralMeshes"/>: a stand-in that commands of other counts share, drawn
-        /// with the command's count; an indirect command's count from its arguments), or
-        /// its index buffer's indices over the 65536 zeroed vertices of <see cref="IndexedDraws"/>
-        /// (a direct command's from its byte offset, at most its element count and the buffer's;
-        /// an indirect command's first index and count from its arguments). Quads, which the
-        /// devices have no primitive for, are drawn as the device draws them
-        /// (<see cref="GraphicsDeviceProfile.ProceduralQuads"/>). False, warned once, when Unbound
-        /// cannot draw it: quads on a device where they are unmeasured, more vertex ids than a
-        /// shared stand-in holds (<see cref="ProceduralMeshes.MaxSharedVertices"/>), an index buffer that is not
-        /// a live index buffer or a byte offset that does not start an index, index sizes and
-        /// topologies <see cref="IndexedDraws"/> does not draw.
-        /// </summary>
         /// <summary>What a BatchRendererGroup procedural or indirect command of MeshTopology.Quads
         /// draws as on the current device and release profile: OpenGL Core and Vulkan take their
         /// measured device topology; Metal draws a triangle list on Unity 6000.0
@@ -681,6 +667,20 @@ namespace Unbound.Runtime
             return profile.ProceduralQuads;
         }
 
+        /// <summary>
+        /// The stand-in mesh a procedural command draws and the indices it reads: vertex ids from
+        /// 0 (<see cref="ProceduralMeshes"/>: a stand-in that commands of other counts share, drawn
+        /// with the command's count; an indirect command's count from its arguments), or
+        /// its index buffer's indices over the 65536 zeroed vertices of <see cref="IndexedDraws"/>
+        /// (a direct command's from its byte offset, at most its element count and the buffer's;
+        /// an indirect command's first index and count from its arguments). Quads, which the
+        /// devices have no primitive for, are drawn as the device draws them
+        /// (<see cref="ProceduralQuadsTopology"/>). False, warned once, when Unbound
+        /// cannot draw it: quads on a device or release where they are unmeasured, more vertex ids than a
+        /// shared stand-in holds (<see cref="ProceduralMeshes.MaxSharedVertices"/>), an index buffer that is not
+        /// a live index buffer or a byte offset that does not start an index, index sizes and
+        /// topologies <see cref="IndexedDraws"/> does not draw.
+        /// </summary>
         static bool ProceduralShape(MeshTopology topology, GraphicsBufferHandle indexBuffer, uint indexOffsetBytes, uint count, bool indirect, out Mesh mesh, out DrawSetup setup)
         {
             mesh = null;
@@ -725,8 +725,8 @@ namespace Unbound.Runtime
 
         /// <summary>Whether an indirect command's visible instance buffer window is refused, with
         /// the Editor's error: where batches are raw buffers, a window offset or size other than
-        /// zero (measured on Vulkan: tests/projects/brg procedural, each indirect command with a
-        /// window is logged for every list that reads it and is not drawn).</summary>
+        /// zero (measured on Vulkan and Metal: tests/projects/brg procedural, each indirect command
+        /// with a window is logged for every list that reads it and is not drawn).</summary>
         static bool RefusedWindow(uint offset, uint size)
         {
             if ((offset == 0 && size == 0) || BatchRendererGroup.BufferTarget != BatchBufferTarget.RawBuffer) return false;

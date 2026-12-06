@@ -1236,7 +1236,7 @@ namespace UnityEngine.Tests
 
         /// <summary>
         /// An indirect command's visible instance buffer window (tests/projects/brg procedural.c16):
-        /// where batches are raw buffers (Vulkan) one other than zero is refused with the Editor's
+        /// where batches are raw buffers (Vulkan and Metal) one other than zero is refused with the Editor's
         /// error, logged for every list that reads the command; a constant buffer (OpenGL Core) is
         /// read from the buffer's start, so the window's offset is counted into the packed visible
         /// offset, and a start past the 4096 indices it reads is warned about and not drawn.
