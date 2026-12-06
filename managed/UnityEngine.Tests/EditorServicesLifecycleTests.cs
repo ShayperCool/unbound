@@ -18,6 +18,8 @@ namespace UnityEngine.Tests
     public sealed class EditorServicesLifecycleTests : IDisposable
     {
         static readonly FieldInfo MainThread = typeof(PlayerLoopDriver).GetField("s_MainThreadId", BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly FieldInfo PrefsValues = typeof(PlayerPrefs).GetField("s_Values", BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly FieldInfo PrefsDirty = typeof(PlayerPrefs).GetField("s_Dirty", BindingFlags.Static | BindingFlags.NonPublic);
         static readonly FieldInfo ConsentLoaded = typeof(EndUserConsent).GetField("s_Loaded", BindingFlags.Static | BindingFlags.NonPublic);
         static readonly FieldInfo ConsentStateField = typeof(EndUserConsent).GetField("s_State", BindingFlags.Static | BindingFlags.NonPublic);
         static readonly FieldInfo IdentifiersId = typeof(UnityEngine.Identifiers.Identifiers).GetField("s_Id", BindingFlags.Static | BindingFlags.NonPublic);
@@ -43,16 +45,25 @@ namespace UnityEngine.Tests
         {
             MainThread.SetValue(null, Environment.CurrentManagedThreadId);
             ProjectInfo.PlayerPrefsPath = m_Prefs;
+            PrefsValues.SetValue(null, null);
+            PrefsDirty.SetValue(null, false);
             ResetAllServiceState();
             PlayerPrefs.DeleteAll();
+            PlayerPrefs.DeleteKey(EndUserConsent.PreferenceKey);
+            PlayerPrefs.DeleteKey(UnityEngine.Identifiers.Identifiers.PreferenceKey);
         }
 
         public void Dispose()
         {
             ResetAllServiceState();
+            PrefsValues.SetValue(null, null);
+            PrefsDirty.SetValue(null, false);
             EditorSession.IsPlaying = m_PrevPlaying;
             ProjectInfo.PlayerPrefsPath = m_PrevPrefs;
             MainThread.SetValue(null, m_PrevMainThread);
+            var prefsDir = Path.GetDirectoryName(m_Prefs);
+            if (!string.IsNullOrEmpty(prefsDir) && Directory.Exists(prefsDir))
+                Directory.Delete(prefsDir, true);
         }
 
         static void ResetAllServiceState()
