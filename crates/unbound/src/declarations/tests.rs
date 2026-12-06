@@ -1175,7 +1175,7 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     scratch.write(
         "Assets/Dropped.shader",
         "Shader \"Tests/Dropped\" {\n\
-         SubShader { Pass { Name \"FORWARD\" HLSLPROGRAM\n#pragma multi_compile _ KW_FIRST\n#pragma vertex vert\nENDHLSL } Pass { Name \"GBUFFER\" HLSLPROGRAM\n#pragma exclude_renderers gles3 glcore metal\n#pragma multi_compile _ KW_GBUFFER_ONLY\n#pragma vertex vert\nENDHLSL } Pass { Name \"META\" HLSLPROGRAM\n#pragma multi_compile_local _ KW_LAST\n#pragma vertex vert\nENDHLSL } }\n\
+         SubShader { Pass { Name \"FORWARD\" HLSLPROGRAM\n#pragma multi_compile _ KW_FIRST\n#pragma vertex vert\nENDHLSL } Pass { Name \"GBUFFER\" Tags { \"LightMode\"=\"UniversalGBuffer\" } HLSLPROGRAM\n#pragma exclude_renderers gles3 glcore metal\n#pragma multi_compile _ KW_GBUFFER_ONLY\n#pragma vertex vert\nENDHLSL } Pass { Name \"META\" HLSLPROGRAM\n#pragma multi_compile_local _ KW_LAST\n#pragma vertex vert\nENDHLSL } }\n\
          SubShader { Pass { Name \"OTHER\" } UsePass \"Tests/Dropped/GBUFFER\" }\n}",
     );
     let provider = Provider::new(inputs(
@@ -1376,11 +1376,12 @@ fn instancing_is_read_from_pragmas_and_surface_options() {
     );
 }
 
-/// A shader the device runs none of the SubShaders of has SubShaders not known, with or without
-/// a Fallback (what the Editor answers then is not measured); as another's Fallback its
-/// SubShaders are listed, not known to run.
+/// A shader whose own SubShaders are all device-excluded resolves through its Fallback chain
+/// (`isSupported == true`) or falls back to `Hidden/InternalErrorShader` (`isSupported == false`);
+/// a Fallback that itself fell back to the error shader contributes that error-shader SubShader
+/// and leaves the referring shader supported (tests/projects/shadersubselection `excluded.*`).
 #[test]
-fn a_shader_the_device_runs_no_subshader_of_is_not_known() {
+fn device_excluded_shaders_resolve_fallback_and_error_shader() {
     let scratch = Scratch::new("decl-none-run");
     scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
     // Excluded for the default device of either host OS in tests (OpenGL Core, Metal).
@@ -1394,8 +1395,12 @@ fn a_shader_the_device_runs_no_subshader_of_is_not_known() {
         &format!("Shader \"Tests/NoneFalls\" {{ {only} Fallback \"Tests/Plain\" }}"),
     );
     scratch.write(
+        "Assets/NoneDeadFall.shader",
+        &format!("Shader \"Tests/NoneDeadFall\" {{ {only} Fallback \"Tests/None\" }}"),
+    );
+    scratch.write(
         "Assets/Plain.shader",
-        "Shader \"Tests/Plain\" { SubShader { Pass { } } }",
+        "Shader \"Tests/Plain\" { SubShader { Tags { \"SubId\"=\"plain0\" } Pass { Name \"PlainP0\" } } }",
     );
     scratch.write(
         "Assets/FallsToNone.shader",
@@ -1406,35 +1411,64 @@ fn a_shader_the_device_runs_no_subshader_of_is_not_known() {
     let provider = Provider::new(inputs(
         &scratch,
         scratch.0.join("CGIncludes"),
-        data,
+        data.clone(),
         MEASURED,
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
-    for name in ["Tests/None", "Tests/NoneFalls"] {
-        let answer = ask(&provider, name);
-        assert_eq!(answer["found"], true, "{answer}");
-        assert_eq!(answer["subshaders_known"], false, "{answer}");
-        assert!(
-            answer["reason"]
-                .as_str()
-                .unwrap()
-                .contains("none of its SubShaders"),
-            "{answer}"
-        );
-    }
-    assert_eq!(ask(&provider, "Tests/Plain")["subshaders_known"], true);
-    // A shader whose own SubShaders run, falling back to one the device runs none of: its own
-    // answers stay known, the Fallback's SubShader is listed, not known to run.
+
+    // Excluded own SubShader with Fallback Off -> unsupported, falls back to error shader.
+    let none = ask(&provider, "Tests/None");
+    assert_eq!(none["found"], true, "{none}");
+    assert_eq!(none["subshaders_known"], true, "{none}");
+    assert_eq!(none["supported"], false, "{none}");
+    assert_eq!(none["subshaders"].as_array().unwrap().len(), 1, "{none}");
+    assert_eq!(none["subshaders"][0]["runs"], true, "{none}");
+
+    // Excluded own SubShader with supported Fallback -> supported, exposes Fallback's SubShader.
+    let falls = ask(&provider, "Tests/NoneFalls");
+    assert_eq!(falls["subshaders_known"], true, "{falls}");
+    assert_eq!(falls["supported"], true, "{falls}");
+    assert_eq!(falls["subshaders"].as_array().unwrap().len(), 1, "{falls}");
+    assert_eq!(
+        falls["subshaders"][0]["passes"][0]["name"], "PlainP0",
+        "{falls}"
+    );
+
+    // Excluded own SubShader with Fallback to an unsupported shader -> supported, inherits error SubShader.
+    let dead_fall = ask(&provider, "Tests/NoneDeadFall");
+    assert_eq!(dead_fall["subshaders_known"], true, "{dead_fall}");
+    assert_eq!(dead_fall["supported"], true, "{dead_fall}");
+    assert_eq!(
+        dead_fall["subshaders"].as_array().unwrap().len(),
+        1,
+        "{dead_fall}"
+    );
+    assert_eq!(dead_fall["subshaders"][0]["runs"], true, "{dead_fall}");
+
+    assert_eq!(ask(&provider, "Tests/Plain")["supported"], true);
+
+    // Supported own SubShader falling back to an unsupported shader appends its error SubShader.
     let answer = ask(&provider, "Tests/FallsToNone");
     assert_eq!(answer["subshaders_known"], true, "{answer}");
+    assert_eq!(answer["supported"], true, "{answer}");
     let subs = answer["subshaders"].as_array().unwrap();
     assert_eq!(
         subs.iter().map(|s| s["runs"].clone()).collect::<Vec<_>>(),
-        [json!(true), Value::Null],
+        [json!(true), json!(true)],
         "{answer}"
     );
-    assert_eq!(subs[1]["passes"].as_array().unwrap().len(), 1, "{answer}");
+
+    // Control: unmeasured release still refuses project shader declarations.
+    let unmeasured = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        data,
+        None,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    assert_eq!(ask(&unmeasured, "Tests/None")["subshaders_known"], false);
 }
 
 /// An `#include_with_pragmas` file's pragmas are read: keywords and targets leave the SubShader
@@ -1682,6 +1716,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
             SubShader {
                 Tags { "Custom"="Mixed" }
                 Pass {
+                    Tags { "LightMode"="ShadowCaster" }
                     HLSLPROGRAM
                     #pragma only_renderers d3d11
                     #pragma vertex vert
@@ -1689,6 +1724,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
                     ENDHLSL
                 }
                 Pass {
+                    Tags { "LightMode"="ForwardBase" }
                     HLSLPROGRAM
                     #pragma vertex vert
                     #pragma fragment frag

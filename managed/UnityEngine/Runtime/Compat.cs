@@ -11,6 +11,13 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class Compat
     {
+        /// <summary>Shader SubShader selection, case-insensitive tag lookup and override matching,
+        /// negative maximumLOD/globalMaximumLOD handling, device-excluded SubShader fallback and
+        /// Shader.isSupported, and declared active-SubShader FindPass/GetPassName/FindPassTagValue
+        /// measured on Unity 6000.0.71f1 (tests/projects/shadersubselection). Other release families
+        /// retain the prior unmeasured fallback paths.</summary>
+        internal static bool ShaderSubShaderSelectionMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Legacy Input appends SDL hat components to the analog axes (Linux
         /// 6000.0.71f1, tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
         internal static bool LegacyJoystickHatAxes => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;

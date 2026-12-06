@@ -69,6 +69,10 @@ namespace Unbound.Runtime
 
         /// <summary>Whether the host knows a shader (a compute file) by the name.</summary>
         internal bool Found;
+        /// <summary>Whether the shader has at least one device-supported own or Fallback SubShader
+        /// rather than falling back to <c>Hidden/InternalErrorShader</c> (true when omitted by an
+        /// older host or unit test stand-in).</summary>
+        internal bool Supported = true;
         /// <summary>Whether <see cref="SubShaders"/> is complete (own SubShaders, then the Fallback
         /// chain's, every pass resolved).</summary>
         internal bool SubShadersKnown;
@@ -335,9 +339,12 @@ namespace Unbound.Runtime
                 && serKnownProp.ValueKind is JsonValueKind.True or JsonValueKind.False;
             bool subKnown = Flag("subshaders_known");
             bool serKnown = hasSerKnown ? serKnownProp.GetBoolean() : subKnown;
+            bool supported = !root.TryGetProperty("supported", out var supProp)
+                || supProp.ValueKind != JsonValueKind.False;
             var d = new ShaderDeclarations
             {
                 Found = Flag("found"),
+                Supported = supported,
                 SubShadersKnown = subKnown,
                 SerializedSubShadersKnown = serKnown,
                 SerializedSubShaderCount = serializedCount,
@@ -434,11 +441,18 @@ namespace Unbound.Runtime
             return name;
         }
 
-        /// <summary>A tag's value as Unity stores it (null: none).</summary>
+        /// <summary>A tag's value as Unity stores it (null: none). On Unity 6000.0 tag names match
+        /// case-insensitively without allocating (tests/projects/shadersubselection `tagOrder.*`).</summary>
         internal static string Tag(Dictionary<string, string> tags, string name)
         {
             if (name == null) return null;
             if (tags.TryGetValue(name, out var v)) return v;
+            if (Compat.ShaderSubShaderSelectionMeasured)
+            {
+                foreach (var kv in tags)
+                    if (string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase)) return kv.Value;
+                return null;
+            }
             var upper = name.ToUpperInvariant();
             return Array.IndexOf(s_UpperNames, upper) >= 0 && tags.TryGetValue(upper, out v) ? v : null;
         }

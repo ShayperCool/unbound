@@ -431,11 +431,6 @@ fn unread_pragmas(code: &str) -> bool {
     })
 }
 
-/// Whether a shader has SubShaders and the device runs none of their passes.
-fn runs_no_subshader(lab: &ShaderLab) -> bool {
-    !lab.subshaders.is_empty() && lab.subshaders.iter().all(|sub| sub.unsupported)
-}
-
 /// Non-isolated `LightMode` values (built-in render-path tags plus `SRPDefaultUnlit` and
 /// `GrabPass`) where excluding a pass in Unity 6000.0.71f1 can reject the whole SubShader,
 /// drop sibling passes of the same path, or is not measured as an isolated SRP pass drop.
@@ -486,6 +481,7 @@ fn dropped_pass_is_isolated_srp(pass: &PassInfo) -> bool {
 struct Description {
     found: bool,
     builtin: bool,
+    supported: bool,
     serialized_subshader_count: Option<usize>,
     serialized_subshaders: Option<Result<Vec<Value>, Unknown>>,
     subshaders: Result<Vec<Value>, Unknown>,
@@ -498,6 +494,7 @@ impl Description {
         Description {
             found: false,
             builtin: false,
+            supported: true,
             serialized_subshader_count: None,
             serialized_subshaders: None,
             subshaders: Err(why.clone()),
@@ -538,6 +535,7 @@ impl Description {
         json!({
             "found": self.found,
             "builtin": self.builtin,
+            "supported": self.supported,
             "serialized_subshader_count": self.serialized_subshader_count,
             "serialized_subshaders_known": serialized_known,
             "serialized_subshaders": serialized_val,
@@ -805,6 +803,7 @@ impl State {
             return Description {
                 found: true,
                 builtin: true,
+                supported: true,
                 serialized_subshader_count: None,
                 serialized_subshaders: None,
                 subshaders: Err(why.clone()),
@@ -830,6 +829,7 @@ impl State {
         Description {
             found: true,
             builtin: true,
+            supported: true,
             serialized_subshader_count: serialized_count,
             serialized_subshaders: None,
             subshaders,
@@ -846,6 +846,7 @@ impl State {
             return Description {
                 found: true,
                 builtin: false,
+                supported: true,
                 serialized_subshader_count: None,
                 serialized_subshaders: None,
                 subshaders: Err(why.clone()),
@@ -884,19 +885,26 @@ impl State {
         } else {
             None
         };
-        // A shader the device runs none of the SubShaders of: what the Editor's queries answer
-        // then (its Fallback's, the error shader's, none) is not measured.
-        let mut subshaders = if runs_no_subshader(lab) {
-            Err(Unknown::fixed(
-                "the device runs none of its SubShaders' passes, which is not measured",
-            ))
-        } else {
-            self.subshaders(inputs, lab)
-        };
+        // Collect device-supported own SubShaders, then the Fallback chain's. When neither yields
+        // any supported SubShader (e.g. every own SubShader is excluded by `#pragma only_renderers`
+        // / `exclude_renderers` and there is no Fallback), the shader falls back to the error
+        // shader and reports `isSupported == false` (matches the Unity 6000.0.71f1 Editor,
+        // tests/projects/shadersubselection `excluded.*`).
+        let mut supported = true;
+        let mut subshaders = self.subshaders(inputs, lab);
         if let (Ok(list), Some(fallback)) = (&mut subshaders, &lab.fallback)
             && let Err(u) = self.fallbacks(inputs, fallback, list, 0)
         {
             subshaders = Err(u);
+        }
+        if let Ok(list) = &mut subshaders
+            && list.is_empty()
+        {
+            supported = false;
+            match self.error_shader_subshaders(inputs) {
+                Ok(err_subs) => *list = err_subs,
+                Err(u) => subshaders = Err(u),
+            }
         }
         // An unreadable Fallback invalidates the index for the NEXT question. A second walk
         // here would rescan immediately, forget that source, and publish/cache a partial answer.
@@ -907,11 +915,38 @@ impl State {
         Description {
             found: true,
             builtin: false,
+            supported,
             serialized_subshader_count: serialized_count,
             serialized_subshaders,
             subshaders,
             keywords,
         }
+    }
+
+    /// The SubShaders of `Hidden/InternalErrorShader` (from Unity's built-in resources when
+    /// available, else a single one-pass untagged fallback SubShader for minimal unit tests).
+    fn error_shader_subshaders(&mut self, inputs: &Inputs) -> Result<Vec<Value>, Unknown> {
+        if let Ok(map) = self.builtin(inputs)
+            && let Some(err) = map.get("Hidden/InternalErrorShader")
+        {
+            return builtin_subshaders(err);
+        }
+        Ok(vec![json!({
+            "tags": [],
+            "passes": [pass_json(
+                "",
+                &[],
+                Err(Unknown::fixed("fallback error shader variant choices are not read")),
+                Some(false),
+                Some(false),
+                false,
+                None,
+                None,
+                None,
+            )],
+            "lod": 0,
+            "runs": true,
+        })])
     }
 
     /// A project shader's keyword space: its own, then each keyword its Fallback chain declares
@@ -1010,11 +1045,19 @@ impl State {
                         inputs.release
                     )));
                 }
+                let before = out.len();
                 out.extend(self.subshaders(inputs, &lab)?);
-                return match &lab.fallback {
-                    Some(f) => self.fallbacks(inputs, f, out, depth + 1),
-                    None => Ok(()),
-                };
+                if let Some(f) = &lab.fallback {
+                    self.fallbacks(inputs, f, out, depth + 1)?;
+                }
+                if out.len() == before {
+                    // A Fallback shader that exists but has no device-supported SubShaders of its
+                    // own or via its fallback chain contributes the error shader's SubShader
+                    // (matches the Unity 6000.0.71f1 Editor, tests/projects/shadersubselection
+                    // `excluded.ExclDeadFall.*`).
+                    out.extend(self.error_shader_subshaders(inputs)?);
+                }
+                return Ok(());
             }
         }
         for candidate in [name, legacy.as_str()] {
@@ -1207,16 +1250,12 @@ impl State {
         lab: &ShaderLab,
         include_unsupported: bool,
     ) -> Result<Vec<Value>, Unknown> {
-        // A Fallback the device runs none of the SubShaders of keeps them, not known to run (a
-        // query reaching them is unknown, the shader's own answers are not); the asked shader
-        // itself is not described then ([`State::describe_project`]).
-        let none_run = runs_no_subshader(lab);
         let mut out = Vec::new();
         for sub in &lab.subshaders {
-            // The device's shader has no SubShader it runs none of the passes of
-            // (tests/projects/graphicsgaps select.restricted.SelX/SelO.subshaderCount on OpenGL
-            // Core); the renderer passes it over unless serialized own SubShaders are requested.
-            if !include_unsupported && sub.unsupported && !none_run {
+            // The device's shader drops SubShaders it runs none of the passes of
+            // (tests/projects/graphicsgaps select.restricted.SelX/SelO.subshaderCount,
+            // tests/projects/shadersubselection excluded.*); serialized own SubShaders keep them.
+            if !include_unsupported && sub.unsupported {
                 continue;
             }
             let mut passes = Vec::new();

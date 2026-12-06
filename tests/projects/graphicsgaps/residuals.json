@@ -1,9 +1,4 @@
 {
-  "A command buffer draw of a shader with no SubShader in reach draws its first SubShader in the Editor; Unbound's renderer keeps its earlier choice (the error shader for another pipeline's SubShaders, nothing past the LOD limit, measured for camera renders in tests/projects/shaderpasscount). The queries answer from the first SubShader as measured.": [
-    "select.empty.SelF.drawn",
-    "select.lower.SelF.drawn",
-    "select.lod10.drawn"
-  ],
   "The Editor's keyword space has URP's foveated rendering keyword, declared in a branch for Metal and PS5 only (FoveatedRenderingKeywords.hlsl); Unbound reads the branches active on the running device. Hypothesis, unmeasured: the Editor unites the declarations of every shader platform its installed build targets compile for (iOS here), while a branch for an uninstalled one (Direct3D 11, tests/projects/shaderkeywords D3D_ONLY) declares nothing.": [
     "keywords.Universal Render Pipeline/Unlit.count",
     "keywords.Universal Render Pipeline/Unlit.names",

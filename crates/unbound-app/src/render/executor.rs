@@ -1294,7 +1294,8 @@ pub struct UnityRenderer {
     texture_override_scratch: Vec<usize>,
     buffer_slot_scratch: Vec<BufferSlotKey>,
     planned_scratch: Vec<Planned>,
-    pass_indices_scratch: Vec<(usize, bool)>,
+    /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
+    pass_indices_scratch: Vec<(usize, u8)>,
     /// The pass writing a counter at a byte offset that is not a multiple of 4.
     unaligned_count: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     generation: u64,
@@ -5638,15 +5639,19 @@ impl UnityRenderer {
         // Rows stored top-down turn the winding (as a mirrored transform does).
         let top_down = self.conventions.top_down(target.screen_like);
         // The passes drawn: the forward ones (a renderer's), every one, or one by index.
-        // Stored into a reusable scratch vector of `(index, from_all)` to avoid per-draw heap
-        // allocations and `pass_tags` cloning.
+        // Stored into a reusable scratch vector of `(index, source)` (0=forward, 1=all,
+        // 2=explicit_all) to avoid per-draw heap allocations and `pass_tags` cloning.
         let forward = resolved.passes.len();
         let mut pass_indices = std::mem::take(&mut self.pass_indices_scratch);
         pass_indices.clear();
+        let (explicit_all, explicit_source) = match &resolved.explicit_all {
+            Some((_, all)) => (all.as_slice(), 2u8),
+            None => (resolved.all.as_slice(), 1u8),
+        };
         match draw.pass {
             -1 => {
                 for i in 0..resolved.passes.len() {
-                    pass_indices.push((i, false));
+                    pass_indices.push((i, 0));
                 }
             }
             // A renderer list's: per tag in order, the first pass with that LightMode.
@@ -5659,7 +5664,7 @@ impl UnityRenderer {
                     && *cached_gen == tags_gen
                 {
                     for &i in cached_indices {
-                        pass_indices.push((i, true));
+                        pass_indices.push((i, 1));
                     }
                 } else {
                     let mut chosen_all = Vec::new();
@@ -5685,7 +5690,7 @@ impl UnityRenderer {
                         });
                     }
                     for &i in &chosen_all {
-                        pass_indices.push((i, true));
+                        pass_indices.push((i, 1));
                     }
                     if let Some(m) = self.materials.get_mut(&draw.material) {
                         m.tagged_passes = Some((tags_gen, chosen_all));
@@ -5694,21 +5699,21 @@ impl UnityRenderer {
             }
             // A blit executes shader passes without capturing framebuffer grabs.
             -4 => {
-                for (i, p) in resolved.all.iter().enumerate() {
+                for (i, p) in explicit_all.iter().enumerate() {
                     if p.as_ref().is_ok_and(|p| p.grab.is_none()) {
-                        pass_indices.push((i, true));
+                        pass_indices.push((i, explicit_source));
                     }
                 }
             }
             -2 => {
-                for (i, p) in resolved.all.iter().enumerate() {
+                for (i, p) in explicit_all.iter().enumerate() {
                     if p.is_ok() {
-                        pass_indices.push((i, true));
+                        pass_indices.push((i, explicit_source));
                     }
                 }
             }
-            n => match resolved.all.get(n as usize) {
-                Some(Ok(_)) => pass_indices.push((n as usize, true)),
+            n => match explicit_all.get(n as usize) {
+                Some(Ok(_)) => pass_indices.push((n as usize, explicit_source)),
                 Some(Err(reason)) => {
                     let reason = reason.clone();
                     self.warn_once(format!("{}#{n}", resolved.shader), || {
@@ -5725,7 +5730,7 @@ impl UnityRenderer {
                         format!(
                             "shader `{}` has no pass {n} ({} passes): nothing drawn",
                             resolved.shader,
-                            resolved.all.len()
+                            explicit_all.len()
                         )
                     });
                     self.pass_indices_scratch = pass_indices;
@@ -5784,14 +5789,22 @@ impl UnityRenderer {
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
         let mut globals = self.globals.clone();
         self.globals_index.refresh(&globals);
-        for &(raw_index, from_all) in &pass_indices {
-            let (pass_index, pass) = if from_all {
-                (
+        for &(raw_index, source) in &pass_indices {
+            let (pass_index, pass, draw_lab) = match source {
+                0 => (raw_index, &resolved.passes[raw_index], &resolved.lab),
+                1 => (
                     forward + raw_index,
                     resolved.all[raw_index].as_ref().expect("checked ok"),
-                )
-            } else {
-                (raw_index, &resolved.passes[raw_index])
+                    &resolved.lab,
+                ),
+                _ => {
+                    let (lab, passes) = resolved.explicit_all.as_ref().expect("explicit_all");
+                    (
+                        forward + resolved.all.len() + raw_index,
+                        passes[raw_index].as_ref().expect("checked ok"),
+                        lab,
+                    )
+                }
             };
             if let Some(name) = &pass.grab {
                 if let Some(copy) = self.grab(
@@ -6197,7 +6210,7 @@ impl UnityRenderer {
                 hidden: (draw.tint == commands::DrawTint::Constant
                     && self.compiled.declares_sprite_color(id))
                 .then_some(RENDERER_COLOR),
-                lab: &resolved.lab,
+                lab: draw_lab,
                 globals: &globals,
                 globals_index,
                 globals_revision: self.globals_revision,
@@ -6232,7 +6245,7 @@ impl UnityRenderer {
                     let b = Arc::new(self.compiled.material_block(
                         id,
                         material_props,
-                        &resolved.lab,
+                        draw_lab,
                         linear,
                     ));
                     if let Some(m) = self.materials.get_mut(&draw.material) {
