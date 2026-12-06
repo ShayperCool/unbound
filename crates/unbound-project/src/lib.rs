@@ -757,7 +757,7 @@ impl Project {
                 if plugin.loads_in_editor()
                     && let Some(library) = plugins::native_library_file(path)
                 {
-                    out.push((library, plugins::native_plugin_preloaded(path)));
+                    out.push((library, plugin.is_preloaded()));
                 }
             }
         }
