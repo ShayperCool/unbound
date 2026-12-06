@@ -1,0 +1,10 @@
+{
+  "commands": [
+    "python3 tests/projects/nonboxskin2d/run.py gate"
+  ],
+  "summary": "nonboxskin2d: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Physics2D/",
+    "managed/UnityEngine/Core/Component.cs"
+  ]
+}
