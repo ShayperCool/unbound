@@ -244,11 +244,23 @@ namespace UnityEngine.Tests
 
             var shader = Make(Decoy, Sub("Overlay", pipeline: "UniversalPipeline"), Sub("Transparent"));
             Assert.Equal(3000, shader.renderQueue);
-            Shader.globalMaximumLOD = -5;
-            before = Hits("Shader.renderQueue under a negative maximum LOD");
-            Assert.Equal(2007, shader.renderQueue);
-            Assert.True(Hits("Shader.renderQueue under a negative maximum LOD") > before);
-            Shader.globalMaximumLOD = m_GlobalLod;
+            if (Compat.ShaderSubShaderSelectionMeasured)
+            {
+                // Under Unity 6000.0 negative effective LOD matches no SubShader and falls back to
+                // SubShader 0 (tests/projects/shadersubselection `negLod.globalNeg5.queue`).
+                Shader.globalMaximumLOD = -5;
+                Assert.Equal(4000, shader.renderQueue);
+                Shader.globalMaximumLOD = m_GlobalLod;
+                Assert.Equal(3000, shader.renderQueue);
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Shader.globalMaximumLOD = -5;
+                before = Hits("Shader.renderQueue under a negative maximum LOD");
+                Assert.Equal(2007, shader.renderQueue);
+                Assert.True(Hits("Shader.renderQueue under a negative maximum LOD") > before);
+                Shader.globalMaximumLOD = m_GlobalLod;
+            }
             Assert.Equal(3000, shader.renderQueue);
 
             var length = typeof(GfxStream).GetField("s_Length", BindingFlags.NonPublic | BindingFlags.Static);
