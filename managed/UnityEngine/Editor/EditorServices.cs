@@ -51,6 +51,29 @@ namespace UnityEditor
         [global::System.@ObsoleteAttribute("Editor Analytics APIs have changed significantly, please see: https://docs.editor-data.unity3d.com/Contribute/EditorAnalytics/cs_guide/")] public static AnalyticsResult SetEventWithLimitEndPoint(string eventName, string endPoint, int ver) => AnalyticsResult.Ok;
     }
 
+    public static partial class EditorAnalyticsSessionInfo
+    {
+        static readonly long s_Id = System.Random.Shared.NextInt64(1, long.MaxValue);
+        static readonly System.Diagnostics.Stopwatch s_Elapsed = System.Diagnostics.Stopwatch.StartNew();
+        static readonly string s_UserId = Guid.NewGuid().ToString("N");
+
+        static bool Check(string binding, string member)
+        {
+            MainThreadCheck.Check(binding);
+            if (Compat.EditorAnalyticsSettingsMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo." + member);
+            return false;
+        }
+
+        public static long id => Check("get_id", nameof(id)) ? s_Id : 0;
+        public static long sessionCount => Check("get_sessionCount", nameof(sessionCount)) ? 1 : 0;
+        public static long elapsedTime => Check("get_elapsedTime", nameof(elapsedTime)) ? s_Elapsed.ElapsedMilliseconds : 0;
+        public static long focusedElapsedTime => Check("get_focusedElapsedTime", nameof(focusedElapsedTime)) ? s_Elapsed.ElapsedMilliseconds : 0;
+        public static long playbackElapsedTime => Check("get_playbackElapsedTime", nameof(playbackElapsedTime)) ? (EditorSession.IsPlaying ? s_Elapsed.ElapsedMilliseconds : 0) : 0;
+        public static long activeElapsedTime => Check("get_activeElapsedTime", nameof(activeElapsedTime)) ? s_Elapsed.ElapsedMilliseconds : 0;
+        public static string userId => Check("get_userId", nameof(userId)) ? s_UserId : null;
+    }
+
     /// <summary>
     /// The cloud identity: nobody is signed in (Unbound does not log in to Unity's services).
     /// </summary>
@@ -400,33 +423,50 @@ namespace UnityEditor.Analytics
         public static bool enabled
         {
             get => ReadSettings(nameof(enabled)) && EditorServiceSettings.Configured;
-            set
-            {
-                if (!ReadSettings(nameof(enabled))) return;
-                var existingBody = SettingsAssets.ReadBody("UnityConnectSettings");
-                bool assetMatches = existingBody == null
-                    || (existingBody.Get("UnityAnalyticsSettings")?.ToNode().Bool("m_Enabled") == true) == value;
-                if (EditorServiceSettings.Configured == value && assetMatches)
-                    return;
-                if (EditorSession.IsPlaying)
-                    Stubs.Ignored("UnityEditor.Analytics.AnalyticsSettings.enabled", existingBody != null
-                        ? "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit"
-                        : "Play-mode persistence of UnityConnectSettings is unmeasured; no UnityConnectSettings.asset exists to revert");
-                EditorServiceSettings.Configured = value;
-                if (existingBody != null)
-                {
-                    SettingsAssets.Edit("UnityConnectSettings", body =>
-                    {
-                        var analytics = body.Get("UnityAnalyticsSettings");
-                        if (analytics == null)
-                        {
-                            analytics = YText.Map();
-                            body.Set("UnityAnalyticsSettings", analytics);
-                        }
-                        analytics.Set("m_Enabled", YText.Scalar(value ? "1" : "0"));
-                    });
-                }
-            }
+            set => WriteSectionBool(nameof(enabled), "UnityAnalyticsSettings", "m_Enabled",
+                EditorServiceSettings.Configured, value, v => EditorServiceSettings.Configured = v);
+        }
+
+        public static bool testMode
+        {
+            get => ReadSettings(nameof(testMode)) && EditorServiceSettings.AnalyticsTestMode;
+            set => WriteSectionBool(nameof(testMode), "UnityAnalyticsSettings", "m_TestMode",
+                EditorServiceSettings.AnalyticsTestMode, value, v => EditorServiceSettings.AnalyticsTestMode = v);
+        }
+
+        public static bool initializeOnStartup
+        {
+            get => ReadSettings(nameof(initializeOnStartup)) && EditorServiceSettings.AnalyticsInitializeOnStartup;
+            set => WriteSectionBool(nameof(initializeOnStartup), "UnityAnalyticsSettings", "m_InitializeOnStartup",
+                EditorServiceSettings.AnalyticsInitializeOnStartup, value, v => EditorServiceSettings.AnalyticsInitializeOnStartup = v, defaultValue: true);
+        }
+
+        public static bool packageRequiringCoreStatsPresent
+        {
+            get => ReadSettings(nameof(packageRequiringCoreStatsPresent)) && EditorServiceSettings.PackageRequiringCoreStatsPresent;
+            set => WriteSectionBool(nameof(packageRequiringCoreStatsPresent), "UnityAnalyticsSettings", "m_PackageRequiringCoreStatsPresent",
+                EditorServiceSettings.PackageRequiringCoreStatsPresent, value, v => EditorServiceSettings.PackageRequiringCoreStatsPresent = v);
+        }
+
+        public static string eventUrl
+        {
+            get => ReadSettings(nameof(eventUrl)) ? EditorServiceSettings.EventUrl : null;
+            set => WriteRootString(nameof(eventUrl), "m_EventUrl", EditorServiceSettings.EventUrl, value ?? "",
+                v => EditorServiceSettings.EventUrl = v);
+        }
+
+        public static string configUrl
+        {
+            get => ReadSettings(nameof(configUrl)) ? EditorServiceSettings.ConfigUrl : null;
+            set => WriteRootString(nameof(configUrl), "m_ConfigUrl", EditorServiceSettings.ConfigUrl, value ?? "",
+                v => EditorServiceSettings.ConfigUrl = v);
+        }
+
+        public static string dashboardUrl
+        {
+            get => ReadSettings(nameof(dashboardUrl)) ? EditorServiceSettings.DashboardUrl : null;
+            set => WriteRootString(nameof(dashboardUrl), "m_DashboardUrl", EditorServiceSettings.DashboardUrl, value ?? "",
+                v => EditorServiceSettings.DashboardUrl = v);
         }
 
         internal static bool enabledForPlatform =>
@@ -437,15 +477,74 @@ namespace UnityEditor.Analytics
         internal static bool hasCoreStatsInBuild =>
             ReadSettings(nameof(hasCoreStatsInBuild), forBuild: true) && EditorServiceSettings.CoreStatsRequested;
 
-        static bool ReadSettings(string member, bool forBuild = false)
+        internal static bool ReadSettings(string member, bool forBuild = false, string typeName = "UnityEditor.Analytics.AnalyticsSettings")
         {
             if (Compat.EditorAnalyticsSettingsMeasured && (!forBuild || Compat.EditorAnalyticsBuildTargetMeasured(EditorUserBuildSettings.activeBuildTarget)))
             {
                 EditorServiceSettings.Ensure();
                 return true;
             }
-            Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings." + member);
+            Stubs.NotImplemented(typeName + "." + member);
             return false;
+        }
+
+        internal static void WriteSectionBool(string member, string section, string field, bool current, bool value,
+            Action<bool> assign, bool defaultValue = false, string typeName = "UnityEditor.Analytics.AnalyticsSettings")
+        {
+            if (!ReadSettings(member, typeName: typeName)) return;
+            var existingBody = SettingsAssets.ReadBody("UnityConnectSettings");
+            bool assetMatches = existingBody == null
+                || (existingBody.Get(section)?.ToNode().Bool(field, defaultValue) ?? defaultValue) == value;
+            if (current == value && assetMatches)
+                return;
+            if (EditorSession.IsPlaying)
+                Stubs.Ignored(typeName + "." + member, existingBody != null
+                    ? "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit"
+                    : "Play-mode persistence of UnityConnectSettings is unmeasured; no UnityConnectSettings.asset exists to revert");
+            assign(value);
+            if (existingBody != null)
+            {
+                SettingsAssets.Edit("UnityConnectSettings", body =>
+                {
+                    var node = body.Get(section);
+                    if (node == null)
+                    {
+                        node = YText.Map();
+                        body.Set(section, node);
+                    }
+                    node.Set(field, YText.Scalar(value ? "1" : "0"));
+                });
+            }
+        }
+
+        static void WriteRootString(string member, string field, string current, string value, Action<string> assign)
+        {
+            if (!ReadSettings(member)) return;
+            var existingBody = SettingsAssets.ReadBody("UnityConnectSettings");
+            bool assetMatches = existingBody == null
+                || existingBody.ToNode().Str(field, "") == value;
+            if (string.Equals(current, value, StringComparison.Ordinal) && assetMatches)
+                return;
+            if (EditorSession.IsPlaying)
+                Stubs.Ignored("UnityEditor.Analytics.AnalyticsSettings." + member, existingBody != null
+                    ? "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit"
+                    : "Play-mode persistence of UnityConnectSettings is unmeasured; no UnityConnectSettings.asset exists to revert");
+            assign(value);
+            if (existingBody != null)
+                SettingsAssets.Edit("UnityConnectSettings", body => body.Set(field, YText.Scalar(value)));
+        }
+    }
+
+    public static partial class PerformanceReportingSettings
+    {
+        public static bool enabled
+        {
+            get => AnalyticsSettings.ReadSettings(nameof(enabled), typeName: "UnityEditor.Analytics.PerformanceReportingSettings")
+                && EditorServiceSettings.PerformanceReportingEnabled;
+            set => AnalyticsSettings.WriteSectionBool(nameof(enabled), "PerformanceReportingSettings", "m_Enabled",
+                EditorServiceSettings.PerformanceReportingEnabled, value,
+                v => EditorServiceSettings.PerformanceReportingEnabled = v,
+                typeName: "UnityEditor.Analytics.PerformanceReportingSettings");
         }
     }
 }
