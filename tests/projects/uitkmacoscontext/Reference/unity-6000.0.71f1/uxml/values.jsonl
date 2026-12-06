@@ -212,6 +212,22 @@
 {"k":"uxml.diag.DiagLeadingSlashTpl.cols","v":1}
 {"k":"uxml.diag.DiagLeadingSlashTpl.sorts","v":0}
 {"k":"uxml.diag.DiagLeadingSlashTpl.col0","v":"ht=<null>|ct=RowCell|mh=False|mc=True"}
+{"k":"uxml.diag.DiagRefTypeTpl.loaded","v":true}
+{"k":"uxml.diag.DiagRefTypeTpl.importLogCount","v":1}
+{"k":"uxml.diag.DiagRefTypeTpl.importLogs","v":"Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml'. Update the URL 'project://database/Assets/Resources/RowCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=0' to remove this warning."}
+{"k":"uxml.diag.DiagRefTypeTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRefTypeTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRefTypeTpl.cols","v":1}
+{"k":"uxml.diag.DiagRefTypeTpl.sorts","v":0}
+{"k":"uxml.diag.DiagRefTypeTpl.col0","v":"ht=<null>|ct=HeaderCell|mh=False|mc=True"}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.loaded","v":true}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.importLogCount","v":2}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.importLogs","v":"Warning:Invalid AssetDatabase path: /Assets/Resources/RowCell.uxml. Use path relative to the project folder. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' was moved from '/Assets/Resources/RowCell.uxml' to 'Assets/Resources/HeaderCell.uxml'. Update the URL 'project://database//Assets/Resources/RowCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3' to remove this warning."}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.cols","v":1}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.sorts","v":0}
+{"k":"uxml.diag.DiagRootedValidGuidTpl.col0","v":"ht=HeaderCell|ct=HeaderCell|mh=True|mc=True"}
 {"k":"uxml.diag.DiagAliasDupCols.loaded","v":true}
 {"k":"uxml.diag.DiagAliasDupCols.importLogCount","v":2}
 {"k":"uxml.diag.DiagAliasDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}

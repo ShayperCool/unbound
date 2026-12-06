@@ -634,6 +634,37 @@ namespace UnityEngine.Tests
             Assert.Contains(slashImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("The specified URI does not exist in the current project : /Assets/Resources/RowCell.uxml"));
             Assert.Contains(slashImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("The specified URI does not exist in the current project : Assets/Resources/"));
             Assert.Empty(slashCloneLogs);
+
+            // Full reference numeric type validation and single rooted-path warning on valid full references.
+            const string hdrGuid = "7a11b2c3d4e54f6a890123456789ab03";
+            const string rowGuid = "7a11b2c3d4e54f6a890123456789ab04";
+            var prevOverride = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
+            Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = g => g == hdrGuid
+                ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = hdrGuid, Path = "Assets/Resources/HeaderCell.uxml", Kind = "uxml" }
+                : g == rowGuid
+                    ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = rowGuid, Path = "Assets/Resources/RowCell.uxml", Kind = "uxml" }
+                    : null;
+            try
+            {
+                VisualTreeAsset typeZeroVta = null;
+                var typeZeroLogs = CaptureLogs(() => typeZeroVta = ImportUxml("TypeZeroTest", $@"
+                    <ui:MultiColumnListView name=""mlv"">
+                        <ui:Columns>
+                            <ui:Column name=""a"" header-template=""project://database/Assets/Resources/RowCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=0"" cell-template=""project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=2"" />
+                        </ui:Columns>
+                    </ui:MultiColumnListView>"));
+                Assert.Single(typeZeroLogs);
+                Assert.Contains("resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml'", typeZeroLogs[0].Message);
+                var typeZeroRoot = new VisualElement();
+                typeZeroVta.CloneTree(typeZeroRoot);
+                var typeZeroCol = typeZeroRoot.Q<MultiColumnListView>("mlv").columns[0];
+                Assert.Null(typeZeroCol.headerTemplate);
+                Assert.Null(typeZeroCol.cellTemplate);
+            }
+            finally
+            {
+                Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevOverride;
+            }
         }
 
         [Fact]
