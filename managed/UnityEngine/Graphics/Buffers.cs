@@ -121,6 +121,21 @@ namespace Unbound.Runtime
             Mirror = null;
         }
 
+        unsafe bool CopyFromMirror(Array data, int start, int elementSize, long offset, long length)
+        {
+            if (Mirror == null) return false;
+            var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+            try
+            {
+                Buffer.MemoryCopy(Mirror + offset, (byte*)pin.AddrOfPinnedObject() + (long)start * elementSize, (long)(data.Length - start) * elementSize, length);
+            }
+            finally
+            {
+                pin.Free();
+            }
+            return true;
+        }
+
         static int ElementSize(Type type) => type == typeof(bool) ? 1 : type == typeof(char) ? 2 : Marshal.SizeOf(type);
 
         /// <summary>The names a write's messages use: the buffer index argument and the API.</summary>
@@ -221,9 +236,16 @@ namespace Unbound.Runtime
             // A destroyed mesh leaves its view metadata valid, but there is no GPU buffer to
             // read. The measured GetData leaves the destination untouched (renderapi).
             if (m_DestroyedOwner) return;
-            // A buffer locked for writing cannot be read on OpenGL Core: the destination is left
-            // untouched (srpmembers lock.getDataWhileLocked). Other devices are not measured.
-            if (Locked && UnityEngine.SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.OpenGLCore) return;
+            // A buffer locked for writing cannot be read on OpenGL Core (the destination is left
+            // untouched: srpmembers lock.getDataWhileLocked). On Metal 6000.0, GetData reads the
+            // buffer including live uncommitted writes in the locked mirror (srpmembers metal.jsonl
+            // lock.getDataWhileLocked, metalsparse lock.whileLocked.*). Vulkan is unmeasured.
+            if (Locked)
+            {
+                if (GraphicsDeviceProfile.Current.LockedBufferSkipGetData) return;
+                if (Compat.MetalSparseAndLockMeasured && GraphicsDeviceProfile.Current.ReadLockedBufferFromMirror && CopyFromMirror(data, start, size, offset, length))
+                    return;
+            }
             var bytes = Native.ReadBuffer(Handle, offset, length);
             if (bytes == null)
             {

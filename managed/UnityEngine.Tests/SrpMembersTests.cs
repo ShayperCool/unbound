@@ -6,6 +6,7 @@ using UnityEditor;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using UnityEngine.Tests;
 using Xunit;
 
 namespace Unbound.Tests
@@ -360,13 +361,100 @@ namespace Unbound.Tests
                 Assert.Equal(0, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.None, 1));
                 GraphicsDeviceProfile.Select("Metal");
                 Assert.Equal(64, SystemInfo.maxTiledPixelStorageSize);
-                Assert.Equal(0, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R8G8B8A8_UNorm, 1));
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.Equal(4, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R8G8B8A8_UNorm, 1));
+                    Assert.Equal(32, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R16G16B16A16_SFloat, 4));
+                    Assert.Equal(4, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.D24_UNorm_S8_UInt, 1));
+                    Assert.Equal(8, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.D32_SFloat_S8_UInt, 1));
+                    Assert.Equal(-4, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R8G8B8A8_UNorm, -1));
+                    Assert.Equal(0, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.None, 4));
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Equal(0, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R8G8B8A8_UNorm, 1));
+                }
                 GraphicsDeviceProfile.Select("Vulkan");
                 Assert.Equal(32, SystemInfo.maxTiledPixelStorageSize);
                 Assert.Equal(4, SystemInfo.GetTiledRenderTargetStorageSize(GraphicsFormat.R8G8B8A8_UNorm, 1));
             }
             finally
             {
+                GraphicsDeviceProfile.Select(previous.Type.ToString());
+            }
+        }
+
+        [Fact]
+        public void MetalLocksReadLiveMirrorAndLogBeginWriteAssertions()
+        {
+            var previous = GraphicsDeviceProfile.Current;
+            var asserts = new System.Collections.Generic.List<string>();
+            Application.LogCallback capture = (message, stack, type) => { if (type == LogType.Assert) asserts.Add(message); };
+            Application.logMessageReceived += capture;
+            try
+            {
+                GraphicsDeviceProfile.Select("Metal");
+                using var measured = TestRelease.Pin(TestRelease.Measured);
+                var buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, GraphicsBuffer.UsageFlags.LockBufferForWrite, 8, 4);
+                buffer.LockBufferForWrite<int>(0, 0);
+                buffer.UnlockBufferAfterWrite<int>(0);
+                Assert.Empty(asserts);
+
+                buffer.SetData(new[] { 10, 11, 12, 13, 14, 15, 16, 17 });
+                var locked = buffer.LockBufferForWrite<int>(2, 3);
+                locked[0] = 200;
+                locked[2] = 202;
+                var full = new int[8];
+                buffer.GetData(full);
+                Assert.Equal(new[] { 10, 11, 200, 13, 202, 15, 16, 17 }, full);
+                var slice = new int[3];
+                buffer.GetData(slice, 0, 2, 3);
+                Assert.Equal(new[] { 200, 13, 202 }, slice);
+                buffer.UnlockBufferAfterWrite<int>(3);
+                Assert.Empty(asserts);
+
+                // Zero-count lock at end of buffer asserts offset < bufLen on Metal 6000.0.
+                buffer.LockBufferForWrite<int>(8, 0);
+                Assert.Equal(new[] { "Assertion failed on expression: 'offset < bufLen'" }, asserts);
+                buffer.UnlockBufferAfterWrite<int>(0);
+                asserts.Clear();
+
+                // Locking while already locked asserts Calling BeginWrite before EndWrite on Metal 6000.0.
+                var first = buffer.LockBufferForWrite<int>(0, 2);
+                first[0] = 300;
+                var second = buffer.LockBufferForWrite<int>(4, 2);
+                second[0] = 400;
+                Assert.Equal(new[] { "Calling BeginWrite before EndWrite" }, asserts);
+                buffer.GetData(full);
+                Assert.Equal(new[] { 300, 11, 200, 13, 400, 15, 16, 17 }, full);
+                buffer.UnlockBufferAfterWrite<int>(2);
+                asserts.Clear();
+
+                // Unmeasured release families do not log Metal's 6000.0 BeginWrite assertions.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    buffer.LockBufferForWrite<int>(8, 0);
+                    buffer.LockBufferForWrite<int>(0, 1);
+                    buffer.UnlockBufferAfterWrite<int>(0);
+                    Assert.Empty(asserts);
+                }
+
+                // OpenGL Core leaves GetData destination untouched while locked and logs no BeginWrite assertions.
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                var glLocked = buffer.LockBufferForWrite<int>(0, 1);
+                glLocked[0] = 999;
+                var untouched = new[] { -2, -2, -2, -2, -2, -2, -2, -2 };
+                buffer.GetData(untouched);
+                Assert.Equal(new[] { -2, -2, -2, -2, -2, -2, -2, -2 }, untouched);
+                buffer.LockBufferForWrite<int>(8, 0);
+                buffer.UnlockBufferAfterWrite<int>(0);
+                Assert.Empty(asserts);
+
+                buffer.Release();
+            }
+            finally
+            {
+                Application.logMessageReceived -= capture;
                 GraphicsDeviceProfile.Select(previous.Type.ToString());
             }
         }

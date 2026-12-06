@@ -9,10 +9,11 @@ namespace UnityEngine
     /// (UnloadTile). Unbound keeps every tile of an ordinary texture of the same size, format and
     /// mips: a tile that is not loaded holds zeros, which is what the Editor samples there
     /// (Unity 6000.0.71f1 Editor on OpenGL Core and Vulkan, tests/projects/graphicsgaps sparse.*).
-    /// A tile covers 64 KiB of the texture (the minimum size the API checks) in the device's
-    /// standard sparse block shape: 256x256 texels of 1 byte, 256x128 of 2, 128x128 of 4
-    /// (measured: RGBA32), 128x64 of 8 and 64x64 of 16 bytes (Vulkan's standard sparse image
-    /// block shapes). Block-compressed formats are not supported (unmeasured): creating one
+    /// A tile covers 64 KiB on OpenGL Core and Vulkan (256x256 texels of 1 byte, 256x128 of 2,
+    /// 128x128 of 4, 128x64 of 8, 64x64 of 16 bytes) and 16 KiB on Metal 6000.0 (128x128 of 1,
+    /// 128x64 of 2, 64x64 of 4, 64x32 of 8, 32x32 of 16 bytes; Unity 6000.0.71f1 macOS Metal
+    /// Editor, tests/projects/metalsparse). The minimum texture size checked by Unity is 64 KiB
+    /// across all devices. Block-compressed formats are not supported (unmeasured): creating one
     /// fails with an error.
     /// </summary>
     public sealed partial class SparseTexture : Texture
@@ -23,6 +24,8 @@ namespace UnityEngine
         Texture2D m_Tiles;
         /// <summary>The texels are 8-bit RGBA: the tiles are the texture's pixels.</summary>
         bool m_Rgba8;
+        /// <summary>The backing Texture2D supports GetPixelData for raw byte writes.</summary>
+        bool m_UsesPixelData;
 
         GraphicsFormat m_GraphicsFormat;
         int m_TileWidth, m_TileHeight;
@@ -43,6 +46,8 @@ namespace UnityEngine
         {
             if (ValidateFormat(format, width, height) && ValidateSize(width, height, format))
                 Create(width, height, format, mipCount);
+            else
+                MarkDestroyed();
         }
 
         public SparseTexture(int width, int height, TextureFormat textureFormat, int mipCount)
@@ -53,14 +58,23 @@ namespace UnityEngine
         public SparseTexture(int width, int height, TextureFormat textureFormat, int mipCount, [Internal.DefaultValue("false")] bool linear)
         {
             if (GraphicsFormatUtility.IsCrunchFormat(textureFormat)) throw new ArgumentException("Crunched SparseTexture is not supported.");
-            if (!ValidateFormat(textureFormat, width, height)) return;
+            if (!ValidateFormat(textureFormat, width, height))
+            {
+                MarkDestroyed();
+                return;
+            }
             // sRGB only in a linear-space project, as Texture2D's (a gamma project's RGBA32 is
             // R8G8B8A8_UNorm: tests/projects/graphicsgaps sparse.graphicsFormat).
             var format = GraphicsFormatUtility.GetGraphicsFormat(textureFormat, !linear && QualitySettings.activeColorSpace == ColorSpace.Linear);
             if (!SystemInfo.IsFormatSupported(format, GraphicsFormatUsage.Sparse))
+            {
                 Debug.LogError($"Creation of a SparseTexture with '{textureFormat}' is not supported on this platform.");
+                MarkDestroyed();
+            }
             else if (ValidateSize(width, height, format))
                 Create(width, height, format, mipCount);
+            else
+                MarkDestroyed();
         }
 
         internal bool ValidateFormat(TextureFormat format, int width, int height)
@@ -77,7 +91,7 @@ namespace UnityEngine
         {
             if (!SystemInfo.IsFormatSupported(format, GraphicsFormatUsage.Sparse))
             {
-                Debug.LogError($"Texture creation failed. '{format}' is not supported for Sparse usage on this platform.");
+                Debug.LogError($"Texture creation failed. '{format}' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support.");
                 return false;
             }
             if (GraphicsFormatUtility.IsCompressedFormat(format))
@@ -103,18 +117,30 @@ namespace UnityEngine
         {
             var textureFormat = GraphicsFormatUtility.GetTextureFormat(format);
             int texel = (int)GraphicsFormatUtility.GetBlockSize(format);
-            (m_TileWidth, m_TileHeight) = texel switch
-            {
-                1 => (256, 256),
-                2 => (256, 128),
-                4 => (128, 128),
-                8 => (128, 64),
-                16 => (64, 64),
-                _ => (0, 0),
-            };
+            bool tiles16KiB = Compat.MetalSparseAndLockMeasured && GraphicsDeviceProfile.Current.SparseTiles16KiB;
+            (m_TileWidth, m_TileHeight) = tiles16KiB
+                ? texel switch
+                {
+                    1 => (128, 128),
+                    2 => (128, 64),
+                    4 => (64, 64),
+                    8 => (64, 32),
+                    16 => (32, 32),
+                    _ => (0, 0),
+                }
+                : texel switch
+                {
+                    1 => (256, 256),
+                    2 => (256, 128),
+                    4 => (128, 128),
+                    8 => (128, 64),
+                    16 => (64, 64),
+                    _ => (0, 0),
+                };
             if (m_TileWidth == 0 || (int)textureFormat <= 0)
             {
                 Debug.LogError($"Unbound: a SparseTexture of the format {format} is not supported (unmeasured).");
+                MarkDestroyed();
                 return;
             }
             m_GraphicsFormat = format;
@@ -131,19 +157,25 @@ namespace UnityEngine
             };
             // Every tile starts unloaded: zero. A texture of 8-bit RGBA texels keeps them as its
             // pixels, which an update sends as they are (no copy of the texture per update).
-            m_Rgba8 = texel == 4 && !GraphicsFormatUtility.IsHDRFormat(format) && GraphicsFormatUtility.GetComponentCount(format) == 4;
+            m_Rgba8 = format == GraphicsFormat.R8G8B8A8_UNorm || format == GraphicsFormat.R8G8B8A8_SRGB;
+            m_UsesPixelData = !m_Rgba8 && Texture2DTexels.Coded(textureFormat);
             if (m_Rgba8)
             {
                 for (int mip = 0; mip < m_Tiles.mipmapCount; mip++)
                     m_Tiles.SetPixels32(new Color32[Math.Max(1, width >> mip) * Math.Max(1, height >> mip)], mip);
             }
-            else
+            else if (m_UsesPixelData)
             {
                 for (int mip = 0; mip < m_Tiles.mipmapCount; mip++)
                 {
                     var pixels = m_Tiles.GetPixelData<byte>(mip);
                     for (int i = 0; i < pixels.Length; i++) pixels[i] = 0;
                 }
+            }
+            else
+            {
+                for (int mip = 0; mip < m_Tiles.mipmapCount; mip++)
+                    m_Tiles.SetPixels(new Color[Math.Max(1, width >> mip) * Math.Max(1, height >> mip)], mip);
             }
             Changed();
         }
@@ -214,12 +246,43 @@ namespace UnityEngine
                 IncrementUpdateCount();
                 return;
             }
-            var pixels = m_Tiles.GetPixelData<byte>(miplevel);
-            for (int row = 0; row < h; row++)
+            if (m_UsesPixelData)
             {
-                int target = ((y + row) * mipWidth + x) * texel;
-                for (int i = 0; i < w * texel; i++) pixels[target + i] = data != null ? data[row * w * texel + i] : (byte)0;
+                var pixels = m_Tiles.GetPixelData<byte>(miplevel);
+                for (int row = 0; row < h; row++)
+                {
+                    int target = ((y + row) * mipWidth + x) * texel;
+                    for (int i = 0; i < w * texel; i++) pixels[target + i] = data != null ? data[row * w * texel + i] : (byte)0;
+                }
+                Changed();
+                IncrementUpdateCount();
+                return;
             }
+            var decoded = new Color[w * h];
+            if (data != null)
+            {
+                int channels = Math.Max(1, (int)GraphicsFormatUtility.GetComponentCount(m_GraphicsFormat));
+                int channelBytes = Math.Max(1, texel / channels);
+                for (int row = 0; row < h; row++)
+                    for (int col = 0; col < w; col++)
+                    {
+                        int at = (row * w + col) * texel;
+                        float r = 0f, g = 0f, b = 0f, a = 1f;
+                        for (int c = 0; c < channels && c < 4; c++)
+                        {
+                            int off = at + c * channelBytes;
+                            float v = channelBytes == 2
+                                ? Math.Max(-1f, BitConverter.ToInt16(data, off) / 32767f)
+                                : Math.Max(-1f, (sbyte)data[off] / 127f);
+                            if (c == 0) r = v;
+                            else if (c == 1) g = v;
+                            else if (c == 2) b = v;
+                            else a = v;
+                        }
+                        decoded[row * w + col] = new Color(r, g, b, a);
+                    }
+            }
+            m_Tiles.SetPixels(x, y, w, h, decoded, miplevel);
             Changed();
             IncrementUpdateCount();
         }
