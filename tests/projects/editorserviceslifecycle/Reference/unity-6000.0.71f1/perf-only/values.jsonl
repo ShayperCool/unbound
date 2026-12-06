@@ -1,0 +1,10 @@
+{"k":"perf.enabled.init","v":true}
+{"k":"perf.enabled.afterFalse","v":false}
+{"k":"perf.enabled.afterTrue","v":true}
+{"k":"edPerfSettings.enabled","v":true}
+{"k":"analytics.enabled","v":false}
+{"k":"analytics.devStats.init","v":true}
+{"k":"analytics.devStats.afterFalse","v":false}
+{"k":"analytics.devStats.afterTrue","v":true}
+{"k":"crash.enabled","v":false}
+{"k":"complete","v":true}

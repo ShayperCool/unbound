@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/editorserviceslifecycle/run.py gate"
+  ],
+  "summary": "\\d+/\\d+ values match, \\d+ failures",
+  "engine_paths": [
+    "managed/UnityEngine/Platform/EditorServices.cs",
+    "managed/UnityEngine/Platform/AnalyticsSession.cs",
+    "managed/UnityEngine/Platform/PlayerPrefs.cs",
+    "managed/UnityEngine/Editor/EditorServices.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/imguiskin/Assets/Scenes/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/analyticssession/Packages/",
+    "tests/projects/analyticssession/ProjectSettings/"
+  ]
+}

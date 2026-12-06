@@ -18647,4 +18647,7 @@
 {"key":"UnityEditor.VersionControl.ChangeSets/Property/System.Collections.Generic.List`1<UnityEditor.VersionControl.ChangeSet>/Count","status":"value","value":"0"}
 {"key":"UnityEditor.VersionControl.ChangeSets/Property/System.Collections.Generic.List`1<UnityEditor.VersionControl.ChangeSet>/Item(System.Int32)","status":"not-readable","value":"indexer-requires-arguments"}
 {"key":"UnityEditor.VersionControl.ConfigField/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Analytics.PerformanceReportingSettings/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.EditorAnalyticsSessionInfo/@factory","status":"excluded","value":"static"}
+{"key":"UnityEngine.Analytics.PerformanceReporting/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

@@ -1,0 +1,48 @@
+{"k":"edit.installId.hasKeyBefore","v":false}
+{"k":"edit.installId","v":""}
+{"k":"edit.installId.hasKeyAfter","v":false}
+{"k":"edit.consent","v":"AdsIntent: Granted, AnalyticsIntent: Denied"}
+{"k":"edit.prefsAfterDirect","v":"{\"AdsIntent\":2,\"AnalyticsIntent\":2}"}
+{"k":"edit.crash.enabled","v":false}
+{"k":"edit.crash.buffer","v":"23"}
+{"k":"edit.crash.meta","v":"edit.val"}
+{"k":"edit.analytics.enabled","v":false}
+{"k":"edit.analytics.limit","v":true}
+{"k":"edit.analytics.devStats","v":false}
+{"k":"edit.analytics.initOnStartup","v":false}
+{"k":"edit.perf.enabled","v":false}
+{"k":"play.editRan","v":true}
+{"k":"play.consent.initial","v":"AdsIntent: Granted, AnalyticsIntent: Denied"}
+{"k":"play.prefs.initial","v":"{\"AdsIntent\":2,\"AnalyticsIntent\":2}"}
+{"k":"play.consent.afterSet","v":"AdsIntent: Denied, AnalyticsIntent: Granted"}
+{"k":"play.editEventsAfterSet","v":"EDIT:AdsIntent: Granted, AnalyticsIntent: Denied"}
+{"k":"play.playEventsAfterSet","v":"PLAY:AdsIntent: Denied, AnalyticsIntent: Granted"}
+{"k":"play.installId.isValidGuid","v":true}
+{"k":"play.crash.enabled","v":true}
+{"k":"play.crash.buffer","v":"10"}
+{"k":"play.crash.metaEdit","v":"edit.val"}
+{"k":"play.analytics.enabled","v":false}
+{"k":"play.analytics.limit","v":true}
+{"k":"play.analytics.devStats","v":false}
+{"k":"play.analytics.initOnStartup","v":false}
+{"k":"play.perf.enabled","v":false}
+{"k":"play.analytics.editBlocked","v":"AnalyticsDisabled"}
+{"k":"afterScene.consent","v":"AdsIntent: Denied, AnalyticsIntent: Granted"}
+{"k":"afterScene.installIdSame","v":true}
+{"k":"afterScene.crash.enabled","v":false}
+{"k":"afterScene.crash.buffer","v":"37"}
+{"k":"afterScene.crash.metaEdit","v":"edit.val"}
+{"k":"afterScene.crash.metaPlay","v":"play.val"}
+{"k":"afterScene.analytics.enabled","v":true}
+{"k":"afterScene.analytics.limit","v":true}
+{"k":"afterScene.analytics.devStats","v":false}
+{"k":"afterScene.analytics.initOnStartup","v":false}
+{"k":"afterScene.analytics.editBlocked","v":"AnalyticsDisabled"}
+{"k":"afterScene.analytics.playBlocked","v":"AnalyticsDisabled"}
+{"k":"afterScene.perf.enabled","v":false}
+{"k":"afterScene.session.state","v":"kSessionStarted"}
+{"k":"afterScene.session.idSame","v":true}
+{"k":"afterScene.session.count","v":"1"}
+{"k":"afterScene.session.customUser","v":"reload-user"}
+{"k":"afterScene.session.customDevice","v":"reload-dev"}
+{"k":"complete","v":true}

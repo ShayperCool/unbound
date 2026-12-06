@@ -1,0 +1,89 @@
+{"k":"consent.beforeHasKey","v":false}
+{"k":"install.beforeHasKey","v":true}
+{"k":"consent.get","v":"AdsIntent: Unspecified, AnalyticsIntent: Unspecified"}
+{"k":"consent.afterGetHasKey","v":false}
+{"k":"consent.afterDirectPrefs","v":"AdsIntent: Unspecified, AnalyticsIntent: Unspecified"}
+{"k":"install.isValidGuid","v":true}
+{"k":"install.matchesPrefs","v":true}
+{"k":"crash.enabled.init","v":false}
+{"k":"crash.buffer.init","v":"10"}
+{"k":"crash.missing","v":"<null>"}
+{"k":"crash.val1024bytes","v":"512"}
+{"k":"crash.val1026bytes","v":"ArgumentException:Length of 'value' must be less than or equal to 1024"}
+{"k":"crash.val1025ascii","v":"ArgumentException:Length of 'value' must be less than or equal to 1024"}
+{"k":"crash.entry65","v":"ArgumentException:Number of metadata entries may not exceed 64"}
+{"k":"crash.updateAt64","v":"ArgumentException:Number of metadata entries may not exceed 64"}
+{"k":"crash.removeAt64","v":"ArgumentException:Number of metadata entries may not exceed 64"}
+{"k":"crash.worker.set","v":"UnityException:SetUserMetadata can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"crash.worker.get","v":"UnityException:GetUserMetadata can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"perf.enabled.init","v":false}
+{"k":"perf.enabled.afterTrue","v":false}
+{"k":"perf.gfxTime","v":"0"}
+{"k":"perf.worker.enabled","v":"UnityException:get_enabled can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"perf.worker.setEnabled","v":"UnityException:set_enabled can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"perf.worker.gfxTime","v":"UnityException:get_graphicsInitializationFinishTime can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.enabled","v":false}
+{"k":"analytics.devStats.init","v":false}
+{"k":"analytics.devStats.afterTrue","v":false}
+{"k":"analytics.limit.init","v":false}
+{"k":"analytics.limit.afterTrue","v":true}
+{"k":"analytics.limit.afterFalse","v":false}
+{"k":"analytics.initOnStartup.init","v":true}
+{"k":"analytics.initOnStartup.afterFalse","v":false}
+{"k":"analytics.optedOut","v":false}
+{"k":"analytics.eventUrl","v":"http://127.0.0.1:9"}
+{"k":"analytics.configUrl","v":"http://127.0.0.1:9"}
+{"k":"analytics.dashboardUrl","v":"http://127.0.0.1:9"}
+{"k":"analytics.resume","v":"NotInitialized"}
+{"k":"analytics.flush","v":"NotInitialized"}
+{"k":"analytics.setUserId.ok","v":"InvalidData"}
+{"k":"analytics.setUserId.empty","v":"ArgumentException:Cannot set userId to an empty or null string"}
+{"k":"analytics.setUserId.null","v":"ArgumentException:Cannot set userId to an empty or null string"}
+{"k":"analytics.setUserGender","v":"InvalidData"}
+{"k":"analytics.setUserBirthYear","v":"InvalidData"}
+{"k":"analytics.enableCustom","v":"NotInitialized"}
+{"k":"analytics.enableCustom.empty","v":"ArgumentException:Cannot set event name to an empty or null string"}
+{"k":"analytics.isCustomEnabled","v":"NotInitialized"}
+{"k":"analytics.isCustomEnabled.empty","v":"ArgumentException:Cannot set event name to an empty or null string"}
+{"k":"analytics.registerEvent","v":"NotInitialized"}
+{"k":"analytics.registerEvent.empty","v":"ArgumentException:Cannot set event name to an empty or null string"}
+{"k":"analytics.sendEvent","v":"NotInitialized"}
+{"k":"analytics.sendEvent.null","v":"ArgumentException:Cannot set parameters to null"}
+{"k":"analytics.enableEvent","v":"NotInitialized"}
+{"k":"analytics.isEventEnabled","v":"NotInitialized"}
+{"k":"analytics.setEndPoint","v":"NotInitialized"}
+{"k":"analytics.setEndPoint.null","v":"ArgumentException:Cannot set parameters to null"}
+{"k":"analytics.setPriority","v":"NotInitialized"}
+{"k":"analytics.worker.devStats","v":"UnityException:get_deviceStatsEnabledInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.limit","v":"UnityException:get_limitUserTrackingInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.initOnStartup","v":"UnityException:get_initializeOnStartupInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.optedOut","v":"UnityException:get_playerOptedOutInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.eventUrl","v":"UnityException:get_eventUrlInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.resume","v":"UnityException:ResumeInitializationInternal can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.flush","v":"UnityException:FlushArchivedEvents can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.setUserId","v":"InvalidData"}
+{"k":"analytics.worker.enableCustom","v":"UnityException:EnableCustomEventWithLimit can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.isCustomEnabled","v":"UnityException:IsCustomEventWithLimitEnabled can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.registerEvent","v":"UnityException:RegisterEventWithLimit can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.sendEvent","v":"NotInitialized"}
+{"k":"analytics.worker.enableEvent","v":"UnityException:EnableEventWithLimit can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.isEventEnabled","v":"UnityException:IsEventWithLimitEnabled can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"analytics.worker.setEndPoint","v":"NotInitialized"}
+{"k":"analytics.worker.setPriority","v":"NotInitialized"}
+{"k":"edSession.idNonZero","v":true}
+{"k":"edSession.countNonNeg","v":true}
+{"k":"edSession.elapsedNonNeg","v":true}
+{"k":"edSession.focusedNonNeg","v":true}
+{"k":"edSession.playbackNonNeg","v":true}
+{"k":"edSession.activeNonNeg","v":true}
+{"k":"edSession.userIdShape","v":"32 hex"}
+{"k":"edSession.worker.id","v":"UnityException:get_id can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"edSettings.enabled","v":false}
+{"k":"edSettings.testMode","v":false}
+{"k":"edSettings.initOnStartup","v":true}
+{"k":"edSettings.pkgCoreStats","v":false}
+{"k":"edSettings.eventUrl","v":"http://127.0.0.1:9"}
+{"k":"edSettings.configUrl","v":"http://127.0.0.1:9"}
+{"k":"edSettings.dashboardUrl","v":"http://127.0.0.1:9"}
+{"k":"edPerfSettings.enabled","v":false}
+{"k":"complete","v":true}

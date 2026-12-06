@@ -1,0 +1,16 @@
+{"k":"prefs.beforeHasKey","v":true}
+{"k":"prefs.before","v":"{\"AdsIntent\":99,\"AnalyticsIntent\":-5}"}
+{"k":"installId.beforeHasKey","v":true}
+{"k":"consent.firstGet","v":"AdsIntent: 99, AnalyticsIntent: -5"}
+{"k":"prefs.afterGetHasKey","v":true}
+{"k":"prefs.afterGet","v":"{\"AdsIntent\":99,\"AnalyticsIntent\":-5}"}
+{"k":"consent.setDefault","v":"AdsIntent: Unspecified, AnalyticsIntent: Unspecified"}
+{"k":"consent.eventsAfterDefault","v":"AdsIntent: Unspecified, AnalyticsIntent: Unspecified"}
+{"k":"prefs.afterDefaultHasKey","v":true}
+{"k":"prefs.afterDefault","v":"{\"AdsIntent\":0,\"AnalyticsIntent\":0}"}
+{"k":"consent.setGrantedDenied","v":"AdsIntent: Granted, AnalyticsIntent: Denied"}
+{"k":"consent.eventsAfterGD","v":"AdsIntent: Granted, AnalyticsIntent: Denied"}
+{"k":"prefs.afterGD","v":"{\"AdsIntent\":1,\"AnalyticsIntent\":2}"}
+{"k":"installId.val","v":"preseeded-install-id"}
+{"k":"installId.prefs","v":"preseeded-install-id"}
+{"k":"complete","v":true}
