@@ -88,11 +88,20 @@ namespace Unbound.Runtime
         static void Load()
         {
             string path = Path.Combine(UnityEngine.ProjectInfo.ProjectPath, "ProjectSettings", "UnityConnectSettings.asset");
-            if (!Native.IsReady || !File.Exists(path)) return;
-            foreach (var doc in Native.LoadDocuments(path))
+            if (!File.Exists(path)) return;
+            if (Native.IsReady)
             {
-                if (doc.ClassId != 310) continue;
-                ReadBody(doc.Body);
+                foreach (var doc in Native.LoadDocuments(path))
+                {
+                    if (doc.ClassId != 310) continue;
+                    ReadBody(doc.Body);
+                }
+                return;
+            }
+            foreach (var doc in UnityYamlText.Parse(File.ReadAllText(path)))
+            {
+                if (doc.ClassId != 310 || doc.Body == null) continue;
+                ReadBody(doc.Body.ToNode());
             }
         }
 
@@ -416,7 +425,6 @@ namespace UnityEngine.Analytics
         sealed class RegisteredEvent
         {
             internal int MaxPerHour;
-            internal int MaxItems;
             internal bool Enabled = true;
             internal string EndPoint;
             internal AnalyticsEventPriority Priority;
@@ -458,17 +466,19 @@ namespace UnityEngine.Analytics
 
         static bool TryConsumeRateLimit(Queue<long> timestamps, int maxPerHour)
         {
+            if (maxPerHour < 0) return true;
             long now = Environment.TickCount64;
             while (timestamps.Count > 0 && now - timestamps.Peek() >= RateLimitWindowMs)
                 timestamps.Dequeue();
-            if (maxPerHour >= 0 && timestamps.Count >= maxPerHour)
+            if (timestamps.Count >= maxPerHour)
                 return false;
             timestamps.Enqueue(now);
             return true;
         }
 
-        static int ParameterValueByteSize(object value)
+        static int ParameterValueByteSize(object value, string preformatted = null)
         {
+            if (preformatted != null) return Encoding.UTF8.GetByteCount(preformatted);
             if (value == null) return 4; // "null"
             switch (value)
             {
@@ -476,7 +486,10 @@ namespace UnityEngine.Analytics
                 case bool: return 1;
                 case sbyte or byte or short or ushort or int or uint: return 4;
                 case long or ulong or float or double or decimal: return 8;
-                case char c: return Encoding.UTF8.GetByteCount(c.ToString());
+                case char c:
+                    Span<char> one = stackalloc char[1];
+                    one[0] = c;
+                    return Encoding.UTF8.GetByteCount(one);
                 default: return Encoding.UTF8.GetByteCount(value.ToString() ?? "");
             }
         }
@@ -486,7 +499,6 @@ namespace UnityEngine.Analytics
             MainThreadCheck.Check(binding);
             if (!HasOfflineRuntimeState()) return AnalyticsResult.NotInitialized;
             if (!s_RuntimeEnabled) return AnalyticsResult.AnalyticsDisabled;
-            if (!Compat.OfflineLegacyAnalyticsMeasured) return AnalyticsResult.Ok;
             lock (s_EventLock)
             {
                 if (s_DisabledCustomEvents.Contains(customEventName))
@@ -682,15 +694,16 @@ namespace UnityEngine.Analytics
             foreach (var pair in eventData)
             {
                 object value = pair.Value;
+                string formatted = null;
                 if (value is float number) Convert.ToDecimal(number);
                 else if (value != null && !(value is string))
                 {
                     var type = value.GetType();
                     if (!type.IsValueType) throw new ArgumentException($"Invalid type: {type} passed");
-                    if (!type.IsPrimitive && type != typeof(decimal)) value.ToString();
+                    if (!type.IsPrimitive && type != typeof(decimal)) formatted = value.ToString() ?? "";
                 }
                 items++;
-                dataBytes += Encoding.UTF8.GetByteCount(pair.Key ?? "") + ParameterValueByteSize(value);
+                dataBytes += Encoding.UTF8.GetByteCount(pair.Key ?? "") + ParameterValueByteSize(value, formatted);
             }
             return RecordCustomEvent(customEventName, "SendCustomEvent", items, dataBytes);
         }
@@ -762,13 +775,12 @@ namespace UnityEngine.Analytics
             {
                 if (!s_RegisteredEvents.TryGetValue(key, out var entry))
                 {
-                    entry = new RegisteredEvent { MaxPerHour = maxEventPerHour, MaxItems = maxItems };
+                    entry = new RegisteredEvent { MaxPerHour = maxEventPerHour };
                     s_RegisteredEvents[key] = entry;
                 }
                 else
                 {
                     entry.MaxPerHour = maxEventPerHour;
-                    entry.MaxItems = maxItems;
                 }
             }
             return AnalyticsResult.Ok;
