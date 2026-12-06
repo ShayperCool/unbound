@@ -419,6 +419,17 @@ zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
                             Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(client));
                             Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, clientErr);
                             Assert.NotEqual(0ul, clientDetail);
+                            // A subsequent read with no buffered data must fail immediately and preserve the error
+                            // without restarting the handshake on the reset session.
+                            s_Inbound[21].Clear();
+                            var buf = new byte[32];
+                            UIntPtr read;
+                            fixed (byte* bp = buf)
+                                Assert.Equal((uint)Binding.UNITYTLS_USER_READ_FAILED, Binding.unitytls_client_read_data(client, bp, (UIntPtr)buf.Length, &read));
+                            ulong afterDetail;
+                            Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(client));
+                            Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &afterDetail));
+                            Assert.Equal(clientDetail, afterDetail);
                         }
                     }
                 }
@@ -473,10 +484,19 @@ zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
                     {
                         Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, err);
                         Assert.NotEqual(0ul, detail);
+                        // A follow-up read with empty inbound buffer must keep returning USER_READ_FAILED
+                        // and preserve the persisted error rather than clearing it on WOULD_BLOCK.
+                        fixed (byte* bp = buf)
+                            Assert.Equal((uint)Binding.UNITYTLS_USER_READ_FAILED, Binding.unitytls_client_read_data(server, bp, (UIntPtr)buf.Length, &read));
+                        ulong detail2;
+                        Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(server, &detail2));
+                        Assert.Equal(detail, detail2);
                     }
                     else
                     {
                         Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, err);
+                        fixed (byte* bp = buf)
+                            Assert.Equal((uint)Binding.UNITYTLS_USER_WOULD_BLOCK, Binding.unitytls_client_read_data(server, bp, (UIntPtr)buf.Length, &read));
                     }
                 });
             }
@@ -542,6 +562,118 @@ zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
                 Marshal.FreeHGlobal((IntPtr)clientConfig);
                 foreach (var pin in pins) pin.Free();
                 pins.Clear();
+            }
+        }
+
+        [Fact]
+        public void ClientSkipsPartialOwnCertOrKeyUnderMeasuredRelease()
+        {
+            void Check(bool onlyCert, bool expectIgnored)
+            {
+                var clientConfig = Config(0, 40);
+                clientConfig->caPEM = Ref(TransportCaPem);
+                clientConfig->hostname = Text("localhost");
+                if (onlyCert) clientConfig->serverPEM = Ref(TransportClientPem.Replace("MII", "XXX"));
+                else clientConfig->privateKeyPEM = Ref(TransportClientKey.Replace("MHc", "XXX"));
+                var client = Binding.unitytls_client_create(Binding.UnityTLSRole_Client, clientConfig);
+                try
+                {
+                    int initRet = Binding.unitytls_client_init(client);
+                    ulong detail;
+                    uint err = Binding.unitytls_client_get_errorsState(client, &detail);
+                    if (expectIgnored)
+                    {
+                        Assert.Equal(0, initRet);
+                        Assert.Equal((uint)Binding.UnityTLSClientState_Init, Binding.unitytls_client_get_state(client));
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, err);
+                    }
+                    else
+                    {
+                        Assert.Equal((int)Binding.UNITYTLS_SSL_ERROR, initRet);
+                        Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                        Assert.Equal((uint)Binding.UNITYTLS_INVALID_FORMAT, err);
+                    }
+                }
+                finally
+                {
+                    Binding.unitytls_client_destroy(client);
+                    Marshal.FreeHGlobal((IntPtr)clientConfig);
+                    foreach (var pin in pins) pin.Free();
+                    pins.Clear();
+                }
+            }
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Check(onlyCert: true, expectIgnored: true);
+                Check(onlyCert: false, expectIgnored: true);
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Check(onlyCert: true, expectIgnored: false);
+                Check(onlyCert: false, expectIgnored: false);
+            }
+        }
+
+        [Fact]
+        public void IoBeforeHandshakeSetsInvalidStateAndIoAfterFailPreservesErrorUnderMeasuredRelease()
+        {
+            void CheckBeforeHandshake(bool expectInvalidStateError)
+            {
+                Scenario(0, CaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    var msg = Encoding.ASCII.GetBytes("x");
+                    var buf = new byte[16];
+                    UIntPtr read;
+                    fixed (byte* mp = msg)
+                        Assert.Equal((uint)Binding.UNITYTLS_USER_WRITE_FAILED, Binding.unitytls_client_send_data(client, mp, (UIntPtr)msg.Length));
+                    ulong detail;
+                    uint err = Binding.unitytls_client_get_errorsState(client, &detail);
+                    Assert.Equal(expectInvalidStateError ? (uint)Binding.UNITYTLS_INVALID_STATE : (uint)Binding.UNITYTLS_SUCCESS, err);
+                    Assert.Equal(0ul, detail);
+                    fixed (byte* bp = buf)
+                        Assert.Equal((uint)Binding.UNITYTLS_USER_READ_FAILED, Binding.unitytls_client_read_data(client, bp, (UIntPtr)buf.Length, &read));
+                    err = Binding.unitytls_client_get_errorsState(client, &detail);
+                    Assert.Equal(expectInvalidStateError ? (uint)Binding.UNITYTLS_INVALID_STATE : (uint)Binding.UNITYTLS_SUCCESS, err);
+                    Assert.Equal(0ul, detail);
+                });
+            }
+
+            void CheckAfterFail()
+            {
+                Scenario(0, OtherCaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    var server = (Binding.unitytls_client*)s;
+                    Handshake(client, server);
+                    ulong detail;
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                    Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &detail));
+                    Assert.Equal(8ul, detail);
+                    var msg = Encoding.ASCII.GetBytes("x");
+                    var buf = new byte[16];
+                    UIntPtr read;
+                    fixed (byte* mp = msg)
+                        Assert.Equal((uint)Binding.UNITYTLS_USER_WRITE_FAILED, Binding.unitytls_client_send_data(client, mp, (UIntPtr)msg.Length));
+                    Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &detail));
+                    Assert.Equal(8ul, detail);
+                    fixed (byte* bp = buf)
+                        Assert.Equal((uint)Binding.UNITYTLS_USER_READ_FAILED, Binding.unitytls_client_read_data(client, bp, (UIntPtr)buf.Length, &read));
+                    Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &detail));
+                    Assert.Equal(8ul, detail);
+                });
+            }
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                CheckBeforeHandshake(expectInvalidStateError: true);
+                CheckAfterFail();
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                CheckBeforeHandshake(expectInvalidStateError: false);
+                CheckAfterFail();
             }
         }
     }
