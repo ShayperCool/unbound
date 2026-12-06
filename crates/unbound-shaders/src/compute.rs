@@ -1246,4 +1246,90 @@ RWStructuredBuffer<float4> _Out;
         assert!(samplers.contains(&("s_linear_clamp_sampler", None)));
         assert!(samplers.contains(&("s_point_repeat_sampler", None)));
     }
+
+    #[test]
+    fn rw_texture_struct_members_specialize_formats_and_compile() {
+        // Mirrors ProbeVolumeBlendStates.compute: the helper function is defined before
+        // the RWTexture3D globals it writes through the struct parameter.
+        let program = ComputeProgram {
+            file: PathBuf::from("ApvBlendLike.compute"),
+            source: r#"#pragma kernel Blend
+struct APVResourcesRW {
+    RWTexture3D<float4> L0;
+    RWTexture3D<float4> L1;
+    RWTexture3D<float4> UnusedL2;
+};
+void Store(APVResourcesRW r, int3 loc, float4 a, float4 b) {
+    r.L0[loc].rgba = a;
+    r.L1[loc].rgba = b;
+}
+Texture3D<float4> _State0_L0;
+Texture3D<float4> _State1_L0;
+RWTexture3D<float4> _Out_L0;
+RWTexture3D<float4> _Out_L1;
+[numthreads(4, 4, 4)]
+void Blend(uint3 id : SV_DispatchThreadID) {
+    float4 s0 = _State0_L0.Load(int4(id, 0));
+    float4 s1 = _State1_L0.Load(int4(id, 0));
+    APVResourcesRW output;
+    output.L0 = _Out_L0;
+    output.L1 = _Out_L1;
+    Store(output, int3(id), lerp(s0, s1, 0.5), s0);
+}"#
+            .into(),
+        };
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled = compiler
+            .compile_kernel(
+                &program,
+                "Blend",
+                &[],
+                &[
+                    ("_Out_L0".into(), "Rgba16Float".into()),
+                    ("_Out_L1".into(), "Rgba8Unorm".into()),
+                ],
+            )
+            .unwrap();
+        let storage_format = |name: &str| {
+            compiled.resources.iter().find_map(|r| match &r.kind {
+                ResourceKind::StorageTexture { format, .. } if r.name == name => {
+                    Some(format.as_str())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(storage_format("_Out_L0"), Some("Rgba16Float"));
+        assert_eq!(storage_format("_Out_L1"), Some("Rgba8Unorm"));
+    }
+
+    #[test]
+    fn out_float3_called_with_uint3_compiles() {
+        let program = ComputeProgram {
+            file: PathBuf::from("ApvUploadLike.compute"),
+            source: r#"#pragma kernel Upload
+ByteAddressBuffer _ScratchBuffer;
+RWTexture3D<float4> _Out;
+void GetLoc(uint idx, out float3 loc) {
+    uint3 dst = _ScratchBuffer.Load4(idx * 16).xyz;
+    loc = dst + uint3(1, 2, 3);
+}
+[numthreads(64, 1, 1)]
+void Upload(uint3 id : SV_DispatchThreadID) {
+    uint3 loc;
+    GetLoc(id.z, loc);
+    _Out[loc] = float4(1, 2, 3, 4);
+}"#
+            .into(),
+        };
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled = compiler
+            .compile_kernel(
+                &program,
+                "Upload",
+                &[],
+                &[("_Out".into(), "Rgba16Float".into())],
+            )
+            .unwrap();
+        assert!(compiled.wgsl.contains("textureStore"));
+    }
 }
