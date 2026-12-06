@@ -37,6 +37,22 @@ pub(crate) fn position(window: PointerWindow) -> Option<(f64, f64)> {
     }
 }
 
+/// Moves the system pointer to Unity's window coordinates (`x`, `y` in physical pixels from the
+/// window's bottom left) on macOS via AppKit/CoreGraphics, preserving cursor-lock mouse
+/// association and allowing coordinates outside the window (matches the macOS Unity 6000.0.71f1
+/// Editor, `tests/projects/inputplatform` `macos_warp.py`). Returns `None` on platforms that do
+/// not use this path (Linux, no window). Called on the main thread (AppKit).
+pub(crate) fn warp(window: PointerWindow, x: f64, y: f64) -> Option<bool> {
+    match window {
+        #[cfg(target_os = "macos")]
+        PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y)),
+        PointerWindow::None => {
+            let _ = (x, y);
+            None
+        }
+    }
+}
+
 /// A point in a view's coordinates (points; from the bottom left unless the view is flipped) as
 /// physical pixels from the top left.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -49,6 +65,112 @@ pub(crate) fn view_point_to_pixels(
 ) -> (f64, f64) {
     let from_top = if flipped { y } else { view_height - y };
     (x * scale, from_top * scale)
+}
+
+/// A point in Unity's window coordinates (physical pixels from the bottom left) as a point in an
+/// AppKit view's coordinates (points; from the bottom left unless the view is flipped).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn unity_pixels_to_view_point(
+    x: f64,
+    y: f64,
+    view_height: f64,
+    flipped: bool,
+    scale: f64,
+) -> (f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let vx = x / scale;
+    let from_bottom = y / scale;
+    let vy = if flipped {
+        view_height - from_bottom
+    } else {
+        from_bottom
+    };
+    (vx, vy)
+}
+
+/// AppKit global screen coordinates (points from the primary display's bottom left) as Quartz
+/// global display coordinates (points from the primary display's top left).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn appkit_screen_to_quartz(
+    screen_x: f64,
+    screen_y: f64,
+    main_display_height: f64,
+) -> (f64, f64) {
+    (screen_x, main_display_height - screen_y)
+}
+
+#[cfg(target_os = "macos")]
+fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    }
+
+    let view = view.cast::<AnyObject>();
+    if view.is_null() {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let window: *mut AnyObject = unsafe { msg_send![view, window] };
+        if window.is_null() {
+            return false;
+        }
+        let bounds: NSRect = unsafe { msg_send![view, bounds] };
+        let flipped: bool = unsafe { msg_send![view, isFlipped] };
+        let scale: f64 = unsafe { msg_send![window, backingScaleFactor] };
+        let (vx, vy) = unity_pixels_to_view_point(x, y, bounds.size.height, flipped, scale);
+        let none: *mut AnyObject = std::ptr::null_mut();
+        let in_window: NSPoint =
+            unsafe { msg_send![view, convertPoint: NSPoint::new(vx, vy), toView: none] };
+        let screen_rect: NSRect = unsafe {
+            msg_send![
+                window,
+                convertRectToScreen: NSRect::new(in_window, NSSize::new(1.0, 1.0))
+            ]
+        };
+        let main_bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let (qx, qy) = appkit_screen_to_quartz(
+            screen_rect.origin.x,
+            screen_rect.origin.y,
+            main_bounds.size.height,
+        );
+        let status = unsafe { CGWarpMouseCursorPosition(CGPoint { x: qx, y: qy }) };
+        if status != 0 {
+            tracing::warn!(
+                "Mouse.WarpCursorPosition({x}, {y}): CGWarpMouseCursorPosition failed with status {status}"
+            );
+            return false;
+        }
+        true
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -88,7 +210,7 @@ fn appkit_position(view: *mut std::ffi::c_void) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::view_point_to_pixels;
+    use super::{appkit_screen_to_quartz, unity_pixels_to_view_point, view_point_to_pixels};
 
     #[test]
     fn view_points_become_pixels_from_the_top_left() {
@@ -106,6 +228,42 @@ mod tests {
         assert_eq!(
             view_point_to_pixels(10.0, 30.0, 360.0, true, 2.0),
             (20.0, 60.0)
+        );
+    }
+
+    #[test]
+    fn unity_pixels_round_trip_through_view_points_at_1x_and_2x() {
+        for (scale, flipped) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
+            let physical_height = 360.0;
+            let view_height = physical_height / scale;
+            for (ux, uy) in [
+                (0.0, 0.0),
+                (120.0, 80.0),
+                (640.0, 360.0),
+                (-40.0, 80.0),
+                (120.0, -30.0),
+                (680.0, 400.0),
+            ] {
+                let (vx, vy) = unity_pixels_to_view_point(ux, uy, view_height, flipped, scale);
+                let (px, py_from_top) = view_point_to_pixels(vx, vy, view_height, flipped, scale);
+                let py_unity = physical_height - py_from_top;
+                assert!(
+                    (px - ux).abs() < 1e-9 && (py_unity - uy).abs() < 1e-9,
+                    "scale={scale} flipped={flipped} target=({ux},{uy}) -> view=({vx},{vy}) -> back=({px},{py_unity})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn appkit_screen_y_flips_relative_to_primary_display_height() {
+        // Primary display 1440pt tall: AppKit y=0 (bottom) maps to Quartz y=1440; y=1440 (top) -> 0.
+        assert_eq!(appkit_screen_to_quartz(100.0, 0.0, 1440.0), (100.0, 1440.0));
+        assert_eq!(appkit_screen_to_quartz(100.0, 1440.0, 1440.0), (100.0, 0.0));
+        // Secondary display offset left/above primary keeps the same primary-height flip.
+        assert_eq!(
+            appkit_screen_to_quartz(-320.0, 1600.0, 1440.0),
+            (-320.0, -160.0)
         );
     }
 }

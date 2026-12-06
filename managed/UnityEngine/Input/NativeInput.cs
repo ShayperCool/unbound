@@ -78,6 +78,7 @@ namespace Unbound.Runtime
         static bool s_HaveWindowMouse;
         static Vector2 s_WindowMouse;
         static int s_MouseFrames;
+        static bool s_WarpPending;
 
         sealed class Pad
         {
@@ -287,17 +288,24 @@ namespace Unbound.Runtime
         /// <summary>The mouse answers only the warp command (Input System 1.19
         /// <c>Mouse.WarpCursorPosition</c>: the position in player window space, Unity's screen
         /// coordinates as <c>Mouse.position</c> reports them, from the bottom left). The window
-        /// moves the system's cursor after the frame; the new position then arrives as the
-        /// window's next pointer move, so <c>Pointer.position</c> does not change at once, as the
-        /// package documents. Which update first reports it (the next frame's), and that the move
-        /// carries a delta like any other, are Unbound's choice (unmeasured).</summary>
+        /// moves the system's cursor after the frame; the new position arrives on the next frame,
+        /// so <c>Pointer.position</c> does not change at once, as the package documents. On macOS
+        /// 6000.0 (<c>Compat.MacWarpCursorMeasured</c>, <c>tests/projects/inputplatform</c>
+        /// <c>macos_warp.py</c>), the warp updates position with zero synthetic delta in both
+        /// backends; elsewhere, the move carries a delta like any other (unmeasured).</summary>
         static long MouseCommand(int code, byte* data, int sizeInBytes)
         {
             if (code != WarpMousePositionCommand || sizeInBytes < 8) return GenericFailure;
             var position = new Vector2(((float*)data)[0], ((float*)data)[1]);
             // No screen position is NaN or infinite (Unbound's choice: refused, unmeasured).
             if (!float.IsFinite(position.x) || !float.IsFinite(position.y)) return GenericFailure;
-            return RequestWarp(position) ? GenericSuccess : GenericFailure;
+            if (!RequestWarp(position)) return GenericFailure;
+            if (Compat.MacWarpCursorMeasured)
+            {
+                s_WarpPending = true;
+                Input.MarkCursorWarpPending();
+            }
+            return GenericSuccess;
         }
 
         /// <summary>Hands a warp to the window; tests replace it.</summary>
@@ -734,10 +742,14 @@ namespace Unbound.Runtime
             s_WindowMouse = Vector2.zero;
             s_MousePosition = Vector2.zero;
             s_MouseFrames = 0;
+            s_WarpPending = false;
+            Input.ResetCursorWarpForTests();
         }
 
         static void MouseMove(FrameInput* input, double time)
         {
+            bool warped = s_WarpPending;
+            s_WarpPending = false;
             // The host reports the system pointer, also outside the window, when it knows it.
             var window = new Vector2(input->MouseX, input->MouseY);
             // The first frame tells where the pointer is, not that it moved. On macOS the second
@@ -745,6 +757,17 @@ namespace Unbound.Runtime
             // without motion; on Linux a pointer that never moves sends nothing (see
             // ReportsUnmovedPointer). Without a current host position for the pointer nothing is sent.
             s_MouseFrames++;
+            if (warped)
+            {
+                s_HaveWindowMouse = true;
+                s_WindowMouse = window;
+                s_MousePosition = new Vector2(window.x, input->ScreenHeight - window.y);
+                var delta = Cursor.lockState == CursorLockMode.Locked && input->RawMotion != 0
+                    ? new Vector2(input->RawMotionX, -input->RawMotionY)
+                    : Vector2.zero;
+                QueueMouseState(delta, Vector2.zero, time);
+                return;
+            }
             if (!s_HaveWindowMouse)
             {
                 s_HaveWindowMouse = true;
