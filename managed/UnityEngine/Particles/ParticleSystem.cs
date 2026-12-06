@@ -954,10 +954,12 @@ namespace UnityEngine
         {
             if (count <= 0) return;
             MaterializeAxisOfRotation();
-            if (Compat.ParticleRotationSpeedStorageMeasured) m_StorageRotationSpeed = true;
             for (int k = 0; k < count; k++)
             {
                 KeepSupplied3D(particles[k].m_Flags);
+                if (Compat.ParticleRotationSpeedStorageMeasured && !m_StorageRotationSpeed
+                    && HasNonZeroAngularVelocity(in particles[k].m_AngularVelocity))
+                    m_StorageRotationSpeed = true;
                 WriteParticle(slots[k], particles[k]);
             }
             var written = new HashSet<int>();

@@ -456,6 +456,54 @@ namespace UnityEngine.Tests
                         Assert.True(nbuf[1].position.y < -0.025f);
                     }
                     finally { Object.DestroyImmediate(goNonLin); }
+
+                    // Curve gravityModifier reads m_DistEndTime / duration (not m_Time + m_DistDt).
+                    var goGravCurve = new GameObject("dist-grav-curve");
+                    goGravCurve.SetActive(false);
+                    var psGravCurve = goGravCurve.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psGravCurve.main;
+                        m.playOnAwake = false; m.duration = 1f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.gravityModifier = new ParticleSystem.MinMaxCurve(1f, AnimationCurve.Linear(0f, 0f, 1f, 1f));
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psGravCurve.shape; sh.enabled = false;
+                        var e = psGravCurve.emission; e.rateOverTime = 0f; e.rateOverDistance = 1f;
+                        goGravCurve.SetActive(true);
+                        // Simulate(0.4f): gained = 1 * (0.4 * 4) = 1.6 -> 1 particle, frac = 0.6/1.6 = 0.375, birthAge = 0.15
+                        // Nt = 0.4 -> gravMod = 0.4 -> vy = -9.81 * 0.4 * 0.15 = -0.5886 (double-counted Nt=0.8 would give -1.1772)
+                        psGravCurve.Simulate(0.4f, false, true, false);
+                        var gbuf = new ParticleSystem.Particle[4];
+                        Assert.Equal(1, psGravCurve.GetParticles(gbuf));
+                        float expectedVy = Physics.gravity.y * 0.4f * 0.15f;
+                        Assert.InRange(Math.Abs(gbuf[0].velocity.y - expectedVy), 0f, 1e-3f);
+                    }
+                    finally { Object.DestroyImmediate(goGravCurve); }
+
+                    // Distance-emitted particles receive their initial trail point on their birth call.
+                    var goTrails = new GameObject("dist-trails");
+                    goTrails.SetActive(false);
+                    var psTrails = goTrails.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psTrails.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 2f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psTrails.shape; sh.enabled = false;
+                        var e = psTrails.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        var tr = psTrails.trails; tr.enabled = true; tr.ratio = 1f;
+                        goTrails.SetActive(true);
+                        psTrails.Simulate(0.05f, false, true, false);
+                        Assert.Equal(1, psTrails.particleCount);
+                        var trails = new ParticleSystem.Trails();
+                        psTrails.GetTrails(ref trails);
+                        Assert.True(trails.positions.Count >= 1);
+                    }
+                    finally { Object.DestroyImmediate(goTrails); }
                 }
 
                 // Unmeasured release retains the legacy per-step distance emission path (oldest first).

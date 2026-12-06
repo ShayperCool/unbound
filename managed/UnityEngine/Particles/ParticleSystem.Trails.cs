@@ -244,6 +244,27 @@ namespace UnityEngine
         static bool TrailPointExpired(double now, float stamp, float lifetime, bool measured) =>
             measured ? now - stamp > lifetime : (float)now - stamp > lifetime;
 
+        /// <summary>Records the initial trail point at the current trail clock for newly emitted
+        /// particles whose trails have not yet been sampled by <see cref="UpdateTrails"/>.</summary>
+        void SeedNewbornTrails()
+        {
+            if (!m_Trails.enabled || m_TrailList.Count == 0) return;
+            EnsureTrailStorageForCount();
+            float stamp = (float)m_TrailTime;
+            for (int i = 0; i < m_Count; i++)
+            {
+                ref var p = ref m_Particles[i];
+                if (p.m_TrailId == 0 || p.m_AgePercent >= 100f) continue;
+                var trail = m_TrailList[p.m_TrailId - 1];
+                if (trail == null || trail.Orphan || trail.Points.Count > 0) continue;
+                UpdateTrailHead(ref p, trail);
+                trail.Points.Add(trail.BirthPosition ?? trail.Head);
+                trail.Times.Add(stamp);
+                trail.BirthPosition = null;
+                m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
+            }
+        }
+
         /// <summary>After a step: each trail takes a point where its particle moved far enough and
         /// drops the points that lived out their time; orphaned trails only fade.</summary>
         void UpdateTrails()

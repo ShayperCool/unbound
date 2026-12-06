@@ -927,7 +927,8 @@ namespace UnityEngine
                 m_StepRateDt = m_DistDt;
                 m_StepRateRemainder = remainder;
                 m_StepRateInvGain = invGain;
-                m_Context = MakeContext(m_DistDt);
+                m_Context = MakeContext(0f);
+                m_Context.Nt = Mathf.Clamp01(m_DistEndTime / duration);
                 m_HasContext = true;
                 m_EmissionRequests.Clear();
                 m_EmissionRequests.Add(new EmissionRequest
@@ -940,7 +941,11 @@ namespace UnityEngine
                     endPos = distEndPos,
                     spreadIndex = -1,
                 });
-                try { FlushRateBatch(simulate: true); }
+                try
+                {
+                    FlushRateBatch(simulate: true);
+                    SeedNewbornTrails();
+                }
                 finally
                 {
                     m_EmissionRequests.Clear();

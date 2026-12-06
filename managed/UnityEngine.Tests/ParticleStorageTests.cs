@@ -356,8 +356,16 @@ namespace UnityEngine.Tests
                         Assert.Equal(30f, buf[0].angularVelocity3D.z, 4);
 #pragma warning restore CS0618
 
-                        // WriteParticlesAt (SetTriggerParticles write-back) exposes written angularVelocity.
+                        // WriteParticlesAt (SetTriggerParticles write-back): zero angularVelocity leaves
+                        // rotational-speed storage unallocated; nonzero exposes written angularVelocity.
                         psTrigger.Emit(1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psTrigger.GetParticles(buf));
+                        Assert.Equal(sentinel, buf[0].angularVelocity3D);
+                        var trigZero = buf[0];
+                        trigZero.angularVelocity3D = Vector3.zero;
+                        trigZero.startColor = new Color32(10, 20, 30, 255);
+                        psTrigger.WriteParticlesAt(new[] { 0 }, new[] { trigZero }, 1);
                         buf[0].angularVelocity3D = sentinel;
                         Assert.Equal(1, psTrigger.GetParticles(buf));
                         Assert.Equal(sentinel, buf[0].angularVelocity3D);
