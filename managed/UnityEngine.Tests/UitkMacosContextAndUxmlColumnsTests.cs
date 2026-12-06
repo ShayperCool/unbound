@@ -716,6 +716,63 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(loadableMat, true);
                 Object.DestroyImmediate(matShader, true);
             }
+
+            // Two-asset circular column header/cell templates (A -> B -> A) must not overflow the stack.
+            const string cycleAGuid = "7a11b2c3d4e54f6a890123456789ac01";
+            const string cycleBGuid = "7a11b2c3d4e54f6a890123456789ac02";
+            var prevCycleInfo = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
+            Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = g => g == cycleAGuid
+                ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = cycleAGuid, Path = "Assets/Resources/CycleA.uxml", Kind = "uxml", MainFileId = Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId }
+                : g == cycleBGuid
+                    ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = cycleBGuid, Path = "Assets/Resources/CycleB.uxml", Kind = "uxml", MainFileId = Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId }
+                    : null;
+            try
+            {
+                var cycleA = ImportUxml("CycleA", $@"
+                    <ui:MultiColumnListView name=""mlvA"">
+                        <ui:Columns>
+                            <ui:Column name=""a"" header-template=""project://database/Assets/Resources/CycleB.uxml?fileID=9197481963319205126&amp;guid={cycleBGuid}&amp;type=3"" cell-template=""project://database/Assets/Resources/CycleB.uxml?fileID=9197481963319205126&amp;guid={cycleBGuid}&amp;type=3"" />
+                        </ui:Columns>
+                    </ui:MultiColumnListView>");
+                cycleA.name = "CycleA";
+                cycleA.m_UaAssetPath = "Assets/Resources/CycleA.uxml";
+                var cycleB = ImportUxml("CycleB", $@"
+                    <ui:MultiColumnListView name=""mlvB"">
+                        <ui:Columns>
+                            <ui:Column name=""b"" header-template=""project://database/Assets/Resources/CycleA.uxml?fileID=9197481963319205126&amp;guid={cycleAGuid}&amp;type=3"" cell-template=""project://database/Assets/Resources/CycleA.uxml?fileID=9197481963319205126&amp;guid={cycleAGuid}&amp;type=3"" />
+                        </ui:Columns>
+                    </ui:MultiColumnListView>");
+                cycleB.name = "CycleB";
+                cycleB.m_UaAssetPath = "Assets/Resources/CycleB.uxml";
+
+                var fileA = new Unbound.Runtime.LoadedFile { Guid = cycleAGuid, Path = "Assets/Resources/CycleA.uxml", MainObject = cycleA };
+                fileA.Objects[Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId] = cycleA;
+                var fileB = new Unbound.Runtime.LoadedFile { Guid = cycleBGuid, Path = "Assets/Resources/CycleB.uxml", MainObject = cycleB };
+                fileB.Objects[Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId] = cycleB;
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fileA);
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fileB);
+
+                var cycleRoot = new VisualElement();
+                cycleA.CloneTree(cycleRoot);
+                var mlvA = cycleRoot.Q<MultiColumnListView>("mlvA");
+                Assert.NotNull(mlvA);
+                Assert.Single(mlvA.columns);
+                Assert.Same(cycleB, mlvA.columns[0].headerTemplate);
+                Assert.Same(cycleB, mlvA.columns[0].cellTemplate);
+                var mlvB = mlvA.Q<MultiColumnListView>("mlvB");
+                Assert.NotNull(mlvB);
+                Assert.Same(cycleA, mlvB.columns[0].headerTemplate);
+                Assert.NotNull(mlvA.columns[0].makeHeader?.Invoke());
+                Assert.NotNull(mlvA.columns[0].makeCell?.Invoke());
+            }
+            finally
+            {
+                Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevCycleInfo;
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(cycleAGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(cycleAGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(cycleBGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(cycleBGuid);
+            }
         }
 
         [Fact]
