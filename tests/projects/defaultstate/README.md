@@ -1,5 +1,10 @@
 # Default state of implemented API types
 
+The GPU `GraphicsFence` parity slice adds 2 rows (`@factory` `struct` and `passed` `true`) and 1
+inventory entry for newly hand-written `UnityEngine.Rendering.GPUFence`, appended before the
+completion row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for
+byte; every earlier row and inventory entry is unchanged.
+
 The editor services lifecycle and offline legacy analytics slice adds 3 excluded `@factory`
 (`static`) rows and 3 inventory entries for `UnityEditor.Analytics.PerformanceReportingSettings`,
 `UnityEditor.EditorAnalyticsSessionInfo`, and `UnityEngine.Analytics.PerformanceReporting`,

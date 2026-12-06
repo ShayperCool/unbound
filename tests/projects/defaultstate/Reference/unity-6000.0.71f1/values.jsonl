@@ -18650,4 +18650,6 @@
 {"key":"UnityEditor.Analytics.PerformanceReportingSettings/@factory","status":"excluded","value":"static"}
 {"key":"UnityEditor.EditorAnalyticsSessionInfo/@factory","status":"excluded","value":"static"}
 {"key":"UnityEngine.Analytics.PerformanceReporting/@factory","status":"excluded","value":"static"}
+{"key":"UnityEngine.Rendering.GPUFence/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.Rendering.GPUFence/Property/UnityEngine.Rendering.GPUFence/passed","status":"value","value":"true"}
 {"key":"complete","status":"value","value":"1"}

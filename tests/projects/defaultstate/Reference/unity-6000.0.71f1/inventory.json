@@ -8686,6 +8686,12 @@
       "category": "struct",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
+      "type": "UnityEngine.Rendering.GPUFence"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
       "type": "UnityEngine.Rendering.GlobalKeyword"
     },
     {
