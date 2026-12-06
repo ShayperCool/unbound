@@ -358,5 +358,186 @@ namespace UnityEngine.Tests
                 finally { Object.DestroyImmediate(ps.gameObject); }
             }
         }
+
+        [Fact]
+        public void NegativeScaleFreeformUsesSignedLengthScaleOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var ps = Make(s => { var m = s.main; m.simulationSpace = ParticleSystemSimulationSpace.Local; m.scalingMode = ParticleSystemScalingMode.Local; });
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                ps.transform.localScale = new Vector3(-2f, 1f, 0.5f);
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Stretch;
+                r.freeformStretching = true;
+                r.lengthScale = 4f;
+                r.velocityScale = 0.5f;
+                Emit(ps, Vector3.zero, new Vector3(0f, 2f, 0f), 1f);
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0.5f, -5f);
+                cam.transform.LookAt(Vector3.zero);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                // Signed length term: |1 * (-2) * 4 + 2 * 0.5| = 7 (vs 9 if Abs(scale.x) were used),
+                // preserving corner order and normal orientation.
+                Assert.InRange(baked.bounds.size.y, 6.8f, 7.1f);
+                Assert.True(baked.normals[0].z > 0.5f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+            }
+        }
+
+        [Fact]
+        public void FractionalFlipMatchesUnitySeededSelectionOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            var ps = Make();
+            try
+            {
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                r.alignment = ParticleSystemRenderSpace.World;
+                r.flip = new Vector3(0.5f, 0.5f, 0.5f);
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startSize = 1f, startLifetime = 5f, randomSeed = 1u }, 1);
+                var geom = new ParticleSystemRenderer.Geometry();
+                Assert.True(geom.Build(r, ps, View()));
+                // Seed 1 with flip (0.5, 0.5, 0.5) flips X and Y, keeping +Z (6000.0.71f1).
+                AssertNear(new Vector3(-1f, 0f, 0f), geom.Positions[0]);
+                AssertNear(new Vector3(0f, -1f, 0f), geom.Positions[1]);
+                AssertNear(new Vector3(0f, 0f, 1f), geom.Positions[2]);
+
+                ps.Clear();
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startSize = 1f, startLifetime = 5f, randomSeed = 2u }, 1);
+                Assert.True(geom.Build(r, ps, View()));
+                // Seed 2 billboard with flip (0.5, 0.5) keeps U and flips V (6000.0.71f1).
+                Assert.Equal(0f, geom.Uvs[0].x, 4);
+                Assert.Equal(0f, geom.Uvs[0].y, 4);
+                Assert.Equal(1f, geom.Uvs[2].y, 4);
+            }
+            finally
+            {
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Theory]
+        [InlineData(ParticleSystemRenderSpace.World)]
+        [InlineData(ParticleSystemRenderSpace.Local)]
+        [InlineData(ParticleSystemRenderSpace.View)]
+        public void SingularEmitterScalePreservesMeshNormalsAndTangentsOn6000(ParticleSystemRenderSpace alignment)
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            mesh.tangents = new[]
+            {
+                new Vector4(0f, 1f, 0f, 1f),
+                new Vector4(0f, 0f, 1f, -1f),
+                new Vector4(1f, 0f, 0f, 1f),
+                new Vector4(0f, 1f, 0f, -1f),
+            };
+            var ps = Make(s => { var m = s.main; m.scalingMode = ParticleSystemScalingMode.Local; });
+            try
+            {
+                ps.transform.localScale = new Vector3(0f, 1f, 0.5f);
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                r.alignment = alignment;
+                Emit(ps, Vector3.zero, Vector3.zero, 1f);
+                var geom = new ParticleSystemRenderer.Geometry();
+                Assert.True(geom.Build(r, ps, View(), Matrix4x4.identity));
+                // Vertex 0 has normal (1,1,0)/sqrt(2): zero X scale leaves (0,1,0) normalized.
+                AssertNear(Vector3.up, geom.Normals[0]);
+                // Vertex 1 has tangent (0,0,1,-1): inverse Z scale keeps +Z and handedness.
+                AssertNear(Vector3.forward, new Vector3(geom.Tangents[1].x, geom.Tangents[1].y, geom.Tangents[1].z));
+                Assert.Equal(-1f, geom.Tangents[1].w);
+            }
+            finally
+            {
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void BillboardBehindPerspectiveCameraIsNotCollapsedByScreenClampOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var ps = Make();
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                r.maxParticleSize = 0.5f;
+                Emit(ps, Vector3.zero, Vector3.zero, 200f);
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(1f, 0f, 0f);
+                cam.transform.rotation = Quaternion.LookRotation(Vector3.right, Vector3.up);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                // Particle is behind the camera (depth < 0): Unity skips perspective clamping.
+                Assert.Equal(200f, baked.bounds.size.y, 2);
+                Assert.Equal(200f, baked.bounds.size.z, 2);
+
+                // In front of a 4:3 camera, maxParticleSize clamps against viewport width (height * aspect).
+                cam.aspect = 4f / 3f;
+                cam.fieldOfView = 60f;
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                float expectedWidth = 0.5f * (2f * 10f * Mathf.Tan(30f * Mathf.Deg2Rad)) * (4f / 3f);
+                Assert.Equal(expectedWidth, baked.bounds.size.x, 2);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+            }
+        }
+
+        [Theory]
+        [InlineData("6000.0.71f1", true)]
+        [InlineData("6000.3.0f1", false)]
+        public void FourVertexMeshIncludeParticleIndicesFollowsCompatGate(string release, bool keepsMeshIndices)
+        {
+            using var _ = TestRelease.Pin(release);
+            var mesh = Tetra();
+            var ps = Make();
+            var camGo = new GameObject("cam");
+            Texture2D vertices = null, indices = null;
+            try
+            {
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                Emit(ps, new Vector3(0f, 0f, 5f), Vector3.zero, 1f);
+                int n = r.BakeTexture(ref vertices, ref indices, camGo.AddComponent<Camera>(), ParticleSystemBakeTextureOptions.IncludeParticleIndices);
+                Assert.Equal(6, n);
+                var texels = indices.GetPixels();
+                float[] expected = keepsMeshIndices
+                    ? new float[] { 0, 1, 2, 0, 3, 1 }
+                    : new float[] { 0, 1, 2, 2, 3, 0 };
+                for (int i = 0; i < expected.Length; i++) Assert.Equal(expected[i], texels[i].r);
+            }
+            finally
+            {
+                if (vertices != null) Object.DestroyImmediate(vertices);
+                if (indices != null) Object.DestroyImmediate(indices);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
     }
 }

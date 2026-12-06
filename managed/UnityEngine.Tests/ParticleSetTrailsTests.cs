@@ -267,19 +267,45 @@ namespace UnityEngine.Tests
         [Fact]
         public void StaleTrailsGoToTheCurrentParticlesByIndex()
         {
-            using var scene = new Scene();
-            var ps = scene.NewSystem("set-trails-stale");
-            var pointsThen = TrailPoints(ps);
-            var stale = ps.GetTrails();
-            Step(ps, 15);
-            var after = TrailPoints(ps);
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-stale-measured");
+                var pointsThen = TrailPoints(ps);
+                var stale = ps.GetTrails();
+                Step(ps, 15);
+                Assert.True(ps.particleCount > pointsThen.Count);
 
-            var errors = SetTrailsErrors(() => ps.SetTrails(stale));
+                var errors = SetTrailsErrors(() => ps.SetTrails(stale));
 
-            Assert.Empty(errors);
-            var restored = TrailPoints(ps);
-            for (int i = 0; i < restored.Count; i++)
-                Assert.Equal(i < pointsThen.Count ? pointsThen[i] : after[i], restored[i]);
+                Assert.Empty(errors);
+                var restored = TrailPoints(ps);
+                for (int i = 0; i < restored.Count; i++)
+                {
+                    if (i < pointsThen.Count) Assert.Equal(pointsThen[i], restored[i]);
+                    else Assert.Empty(restored[i]);
+                }
+                // Live slots cleared past the capture resume recording on the next step.
+                Step(ps, 2);
+                var continued = TrailPoints(ps);
+                Assert.NotEmpty(continued[pointsThen.Count]);
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                using var scene = new Scene();
+                var ps = scene.NewSystem("set-trails-stale-unmeasured");
+                var pointsThen = TrailPoints(ps);
+                var stale = ps.GetTrails();
+                Step(ps, 15);
+                var after = TrailPoints(ps);
+
+                var errors = SetTrailsErrors(() => ps.SetTrails(stale));
+
+                Assert.Empty(errors);
+                var restored = TrailPoints(ps);
+                for (int i = 0; i < restored.Count; i++)
+                    Assert.Equal(i < pointsThen.Count ? pointsThen[i] : after[i], restored[i]);
+            }
         }
 
         [Fact]
@@ -460,6 +486,84 @@ namespace UnityEngine.Tests
             ps.SetTrails(trails);
             Assert.Equal(pointsThen, TrailPoints(ps));
             SameBake(bakedThen, Bake(ps, scene.Camera));
+        }
+
+        [Fact]
+        public void GetTrailsReportsAllocatedStorageImmediatelyAfterEmitBeforeSimulate()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("trails-after-emit");
+            go.SetActive(false);
+            var ps = go.AddComponent<ParticleSystem>();
+            var main = ps.main;
+            main.playOnAwake = false;
+            main.maxParticles = 512;
+            main.startLifetime = 5f;
+            var emission = ps.emission;
+            emission.enabled = false;
+            var trails = ps.trails;
+            trails.enabled = true;
+            go.SetActive(true);
+            try
+            {
+                var buf = new ParticleSystem.Trails();
+                ps.Emit(1);
+                Assert.Equal(128, ps.GetTrails(ref buf));
+                Assert.Equal(128, buf.capacity);
+                ps.Emit(64);
+                Assert.Equal(384, ps.GetTrails(ref buf));
+                Assert.Equal(384, buf.capacity);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void RepeatedGetTrailsIntoPresizedBufferAllocatesNothing()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+            var ps = scene.NewSystem("trails-no-alloc");
+            var buf = new ParticleSystem.Trails();
+            int size = ps.GetTrails(ref buf);
+            Assert.True(size > 0);
+            // Warm the capture pool once.
+            Assert.Equal(size, ps.GetTrails(ref buf));
+            int last = 0;
+            long before = System.GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 8; i++)
+                last = ps.GetTrails(ref buf);
+            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(size, last);
+            Assert.Equal(0L, allocated);
+        }
+
+        [Fact]
+        public void TrailClockAccumulatesInDoubleOn6000AndFloatWhenUnmeasured()
+        {
+            static double AccumulatedClock(string release)
+            {
+                using var _ = TestRelease.Pin(release);
+                var go = new GameObject("trail-clock");
+                go.SetActive(false);
+                var ps = go.AddComponent<ParticleSystem>();
+                var main = ps.main;
+                main.playOnAwake = false;
+                var trails = ps.trails;
+                trails.enabled = true;
+                go.SetActive(true);
+                try
+                {
+                    // 1/30f steps accumulate a measurable float-vs-double drift within 300 steps.
+                    for (int i = 0; i < 300; i++) ps.Simulate(1f / 30f, true, i == 0, false);
+                    return ps.m_TrailTime;
+                }
+                finally { Object.DestroyImmediate(go); }
+            }
+
+            double measured = AccumulatedClock(TestRelease.Measured);
+            double unmeasured = AccumulatedClock(TestRelease.Unmeasured);
+            Assert.Equal((float)unmeasured, unmeasured);
+            Assert.NotEqual(unmeasured, measured);
         }
     }
 }

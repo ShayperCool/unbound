@@ -289,12 +289,14 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
         mainCamGo.transform.LookAt(Vector3.zero, Vector3.up);
         m_MainCam = mainCamGo.AddComponent<Camera>();
         m_MainCam.fieldOfView = 60f;
+        m_MainCam.aspect = 4f / 3f;
 
         var altCamGo = new GameObject("AltCam");
         altCamGo.transform.position = new Vector3(7f, 4f, -6f);
         altCamGo.transform.LookAt(new Vector3(1f, -1f, 2f), Vector3.up);
         m_AltCam = altCamGo.AddComponent<Camera>();
         m_AltCam.fieldOfView = 45f;
+        m_AltCam.aspect = 4f / 3f;
 
         var customGo = new GameObject("CustomSpace");
         customGo.transform.position = new Vector3(-2f, 1.5f, 3f);
@@ -633,6 +635,52 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             DestroyImmediate(src.gameObject);
         }
 
+        // 1f2. Restore 1-particle capture onto 2-particle destination (slots beyond capture cleared)
+        {
+            var src = MakeTrailSystem("trails_fewer_src", lifetime: 0.4f);
+            Emit(src, new Vector3(0f, 0f, 0f), new Vector3(2f, 0f, 0f), seed: 73u);
+            for (int i = 0; i < 5; i++) src.Simulate(0.05f, true, false, false);
+            var state = src.GetPlaybackState();
+            var trails = src.GetTrails();
+
+            var dst = MakeTrailSystem("trails_fewer_dst", lifetime: 0.4f);
+            Emit(dst, new Vector3(0f, 0f, 0f), new Vector3(2f, 0f, 0f), seed: 73u);
+            Emit(dst, new Vector3(0f, 1.5f, 0f), new Vector3(0f, 2f, 0f), seed: 74u);
+            for (int i = 0; i < 5; i++) dst.Simulate(0.05f, true, false, false);
+
+            dst.SetPlaybackState(state);
+            dst.SetTrails(trails);
+            var m0 = new Mesh();
+            var m1 = new Mesh();
+            dst.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(m0, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            dst.Simulate(0.05f, true, false, false);
+            dst.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(m1, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.restore.fewerSlots.before", m0);
+            RecordMesh("trails.restore.fewerSlots.after", m1);
+            DestroyImmediate(m0); DestroyImmediate(m1);
+            DestroyImmediate(dst.gameObject);
+            DestroyImmediate(src.gameObject);
+        }
+
+        // 1f3. GetTrails immediately after Emit (before first Simulate, inactive-configured so Play never ran)
+        foreach (int emitCount in new[] { 1, 65 })
+        {
+            var go = new GameObject("trails_after_emit_" + emitCount);
+            go.SetActive(false);
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.useAutoRandomSeed = false; ps.randomSeed = 42u;
+            var m = ps.main; m.playOnAwake = false; m.maxParticles = 512; m.startLifetime = 2f; m.startSpeed = 1f;
+            var e = ps.emission; e.enabled = false;
+            var sh = ps.shape; sh.enabled = false;
+            var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.PerParticle; tr.ratio = 1f;
+            go.SetActive(true);
+            ps.Emit(emitCount);
+            var td = new ParticleSystem.Trails();
+            int sz = ps.GetTrails(ref td);
+            RecordInts("trails.storage.afterEmit." + emitCount, new[] { sz, td.capacity });
+            DestroyImmediate(go);
+        }
+
         // 1g. dieWithParticles false/true + worldSpace false/true carrier round-trip
         foreach (bool dieWith in new[] { false, true })
         {
@@ -927,6 +975,129 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
         }
         DestroyImmediate(negParent);
         DestroyImmediate(parent);
+
+        // 2f. Fractional flip on Mesh and Billboard across seeds 1..4
+        foreach (uint seed in new uint[] { 1u, 2u, 3u, 4u })
+        {
+            var psM = MakeSystem("bakemesh_flip_mesh_" + seed, (s, r) =>
+            {
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = m_Tetra;
+                r.alignment = ParticleSystemRenderSpace.World;
+                r.flip = new Vector3(0.5f, 0.5f, 0.5f);
+            });
+            Emit(psM, Vector3.zero, Vector3.zero, size: 1f, seed: seed);
+            var mm = new Mesh();
+            psM.GetComponent<ParticleSystemRenderer>().BakeMesh(mm, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("bakemesh.flipFrac.mesh.s" + seed, mm);
+            DestroyImmediate(mm);
+            DestroyImmediate(psM.gameObject);
+
+            var psB = MakeSystem("bakemesh_flip_bill_" + seed, (s, r) =>
+            {
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                r.alignment = ParticleSystemRenderSpace.View;
+                r.flip = new Vector3(0.5f, 0.5f, 0f);
+            });
+            Emit(psB, Vector3.zero, Vector3.zero, size: 1f, seed: seed);
+            var mb = new Mesh();
+            psB.GetComponent<ParticleSystemRenderer>().BakeMesh(mb, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("bakemesh.flipFrac.bill.s" + seed, mb);
+            DestroyImmediate(mb);
+            DestroyImmediate(psB.gameObject);
+        }
+
+        // 2g. Negative-scale freeform stretch control
+        {
+            var ps = MakeSystem("bakemesh_neg_stretchFree", (s, r) =>
+            {
+                var m = s.main;
+                m.simulationSpace = ParticleSystemSimulationSpace.Local;
+                m.scalingMode = ParticleSystemScalingMode.Local;
+                r.renderMode = ParticleSystemRenderMode.Stretch;
+                r.freeformStretching = true;
+                r.rotateWithStretchDirection = true;
+                r.lengthScale = 4f;
+                r.velocityScale = 0.5f;
+            });
+            ps.transform.localScale = new Vector3(-2f, 1f, 0.5f);
+            Emit(ps, Vector3.zero, new Vector3(0f, 2f, 0f), size: 1f, seed: 411u);
+            var mf = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mf, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("bakemesh.neg.stretchFree.def", mf);
+            ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mf, m_MainCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+            RecordMesh("bakemesh.neg.stretchFree.rs", mf);
+            DestroyImmediate(mf);
+            DestroyImmediate(ps.gameObject);
+        }
+
+        // 2h. Singular scale (0, 1, 0.5) mesh normals and tangents across alignments
+        foreach (var align in new[] { ParticleSystemRenderSpace.View, ParticleSystemRenderSpace.World, ParticleSystemRenderSpace.Local })
+        {
+            foreach (var scaleMode in new[] { ParticleSystemScalingMode.Local, ParticleSystemScalingMode.Hierarchy })
+            {
+                string prefix = $"bakemesh.singular.{align}.{scaleMode}";
+                var ps = MakeSystem(prefix, (s, r) =>
+                {
+                    var m = s.main;
+                    m.simulationSpace = ParticleSystemSimulationSpace.Local;
+                    m.scalingMode = scaleMode;
+                    r.renderMode = ParticleSystemRenderMode.Mesh;
+                    r.mesh = m_Tetra;
+                    r.alignment = align;
+                });
+                ps.transform.localScale = new Vector3(0f, 1f, 0.5f);
+                Emit(ps, Vector3.zero, Vector3.zero, size: 1f, seed: 421u);
+                var ms = new Mesh();
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(ms, m_AltCam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh(prefix + ".def", ms, includeTangents: true);
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(ms, m_AltCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                RecordMesh(prefix + ".rs", ms, includeTangents: true);
+                DestroyImmediate(ms);
+                DestroyImmediate(ps.gameObject);
+            }
+        }
+
+        // 2i. VerticalBillboard & Billboard with camera pointing away (depth <= 0) vs facing camera
+        {
+            var awayGo = new GameObject("AwayCam");
+            awayGo.transform.position = new Vector3(7f, 4f, -6f);
+            awayGo.transform.rotation = Quaternion.Euler(0f, 90f, 0f);
+            var awayCam = awayGo.AddComponent<Camera>();
+            awayCam.fieldOfView = 60f;
+            awayCam.aspect = 4f / 3f;
+
+            var frontGo = new GameObject("FrontCam");
+            frontGo.transform.position = new Vector3(7f, 4f, -6f);
+            frontGo.transform.LookAt(Vector3.zero, Vector3.up);
+            var frontCam = frontGo.AddComponent<Camera>();
+            frontCam.fieldOfView = 60f;
+            frontCam.aspect = 4f / 3f;
+
+            foreach (var mode in new[] { ParticleSystemRenderMode.VerticalBillboard, ParticleSystemRenderMode.Billboard })
+            {
+                foreach (float sz in new[] { 2f, 200f })
+                {
+                    var ps = MakeSystem($"bakemesh_cam_{mode}_{sz}", (s, r) =>
+                    {
+                        r.renderMode = mode;
+                        r.minParticleSize = 0f;
+                        r.maxParticleSize = 0.5f;
+                    });
+                    Emit(ps, Vector3.zero, Vector3.zero, size: sz, seed: 431u);
+                    var m = new Mesh();
+                    string tag = $"bakemesh.camClamp.{(mode == ParticleSystemRenderMode.VerticalBillboard ? "vert" : "bill")}.s{(int)sz}";
+                    ps.GetComponent<ParticleSystemRenderer>().BakeMesh(m, awayCam, ParticleSystemBakeMeshOptions.Default);
+                    RecordMesh(tag + ".away", m);
+                    ps.GetComponent<ParticleSystemRenderer>().BakeMesh(m, frontCam, ParticleSystemBakeMeshOptions.Default);
+                    RecordMesh(tag + ".front", m);
+                    DestroyImmediate(m);
+                    DestroyImmediate(ps.gameObject);
+                }
+            }
+            DestroyImmediate(awayGo);
+            DestroyImmediate(frontGo);
+        }
     }
 
     // ------------------------------------------------------------------ 3. BakeTrailsMesh

@@ -597,5 +597,43 @@ namespace UnityEngine.Tests
             Frames(1);
             Near(27 * Dt, ps.time);
         }
+
+        [Fact]
+        public void MeshPivotDisplacedOutsideOriginStaysInsideCullingBoundsOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var cube = new Mesh();
+            cube.vertices = new[]
+            {
+                new Vector3(-50f, -50f, -50f), new Vector3(50f, -50f, -50f),
+                new Vector3(50f, 50f, -50f), new Vector3(-50f, 50f, -50f),
+                new Vector3(-50f, -50f, 50f), new Vector3(50f, -50f, 50f),
+                new Vector3(50f, 50f, 50f), new Vector3(-50f, 50f, 50f),
+            };
+            cube.triangles = new[] { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7 };
+            cube.RecalculateBounds();
+            m_Objects.Add(cube);
+
+            var camera = MakeCamera(orthographic: true);
+            camera.orthographicSize = 5f;
+            // Camera looks down +Z at the pivot-displaced corner (150, 50, 60): only the
+            // pivot-displaced mesh (x = 50..150) is inside the frustum, well beyond the unpivoted
+            // mesh reach (~86.6 + 1 = 87.6).
+            camera.transform.position = kFar + new Vector3(150f, 50f, 0f);
+
+            var ps = Make(ParticleSystemCullingMode.Pause);
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var emission = ps.emission;
+            emission.enabled = false;
+            var main = ps.main;
+            main.startSize = 1f;
+            var renderer = RendererOf(ps);
+            renderer.renderMode = ParticleSystemRenderMode.Mesh;
+            renderer.mesh = cube;
+            renderer.pivot = new Vector3(1f, 0f, 0f);
+            ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startSize = 1f, startLifetime = 5f }, 1);
+            Assert.True(DrawsInView(renderer, camera));
+            Assert.True(CullSees(camera, renderer));
+        }
     }
 }
