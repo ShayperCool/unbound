@@ -7,57 +7,6 @@
 
 namespace UnityEngine.Analytics
 {
-    unsafe static partial class Analytics
-    {
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult ResumeInitialization() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.ResumeInitialization"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult IsCustomEventWithLimitEnabled(string customEventName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.IsCustomEventWithLimitEnabled"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult EnableCustomEventWithLimit(string customEventName, bool enable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.EnableCustomEventWithLimit"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult IsEventWithLimitEnabled(string eventName, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.IsEventWithLimitEnabled"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult EnableEventWithLimit(string eventName, bool enable, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.EnableEventWithLimit"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult RegisterEventWithLimit(string eventName, int maxEventPerHour, int maxItems, string vendorKey, int ver, string prefix, string assemblyInfo, bool notifyServer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.RegisterEventWithLimit"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult RegisterEventsWithLimit(string[] eventName, int maxEventPerHour, int maxItems, string vendorKey, int ver, string prefix, string assemblyInfo, bool notifyServer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.RegisterEventsWithLimit"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult SendEventWithLimit(string eventName, object parameters, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SendEventWithLimit"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult SetEventWithLimitEndPoint(string eventName, string endPoint, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetEventWithLimitEndPoint"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult SetEventWithLimitPriority(string eventName, global::UnityEngine.Analytics.AnalyticsEventPriority eventPriority, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetEventWithLimitPriority"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Analytics.AnalyticsResult QueueEvent(string eventName, object parameters, int ver, string prefix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.QueueEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult FlushEvents() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.FlushEvents"); return default; }
-        [global::System.Obsolete("SetUserId is no longer supported")] [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SetUserId(string userId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetUserId"); return default; }
-        [global::System.Obsolete("SetUserGender is no longer supported")] [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SetUserGender(global::UnityEngine.Analytics.Gender gender) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetUserGender"); return default; }
-        [global::System.Obsolete("SetUserBirthYear is no longer supported")] [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SetUserBirthYear(int birthYear) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetUserBirthYear"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult EnableCustomEvent(string customEventName, bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.EnableCustomEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult IsCustomEventEnabled(string customEventName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.IsCustomEventEnabled"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult RegisterEvent(string eventName, int maxEventPerHour, int maxItems, string vendorKey = "", string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.RegisterEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult RegisterEvent(string eventName, int maxEventPerHour, int maxItems, string vendorKey, int ver, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.RegisterEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SendEvent(string eventName, object parameters, int ver = 1, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SendEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SetEventEndPoint(string eventName, string endPoint, int ver = 1, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetEventEndPoint"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult SetEventPriority(string eventName, global::UnityEngine.Analytics.AnalyticsEventPriority eventPriority, int ver = 1, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.SetEventPriority"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult EnableEvent(string eventName, bool enabled, int ver = 1, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.EnableEvent"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Analytics.AnalyticsResult IsEventEnabled(string eventName, int ver = 1, string prefix = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.IsEventEnabled"); return default; }
-        public static bool initializeOnStartup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.initializeOnStartup"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.initializeOnStartup"); } }
-        public static bool playerOptedOut { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.playerOptedOut"); return default; } }
-        public static string eventUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.eventUrl"); return default; } }
-        public static string dashboardUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.dashboardUrl"); return default; } }
-        public static string configUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.configUrl"); return default; } }
-        public static bool limitUserTracking { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.limitUserTracking"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.limitUserTracking"); } }
-        public static bool deviceStatsEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.deviceStatsEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.Analytics.deviceStatsEnabled"); } }
-    }
-    [global::System.Flags]
-    public enum AnalyticsEventPriority
-    {
-        FlushQueueFlag = 1,
-        CacheImmediatelyFlag = 2,
-        AllowInStopModeFlag = 4,
-        SendImmediateFlag = 8,
-        NoCachingFlag = 16,
-        NoRetryFlag = 32,
-        NormalPriorityEvent = 0,
-        NormalPriorityEvent_WithCaching = 2,
-        NormalPriorityEvent_NoRetryNoCaching = 48,
-        HighPriorityEvent = 1,
-        HighPriorityEvent_InStopMode = 5,
-        HighestPriorityEvent = 9,
-        HighestPriorityEvent_NoRetryNoCaching = 49,
-    }
     [global::Unbound.Stub]
     public unsafe partial class ContinuousEvent
     {
@@ -90,12 +39,6 @@ namespace UnityEngine.Analytics
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Analytics.CustomEventData customEventData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.CustomEventData.BindingsMarshaller.ConvertToNative"); return default; }
         }
-    }
-    public enum Gender
-    {
-        Male = 0,
-        Female = 1,
-        Unknown = 2,
     }
 }
 namespace UnityEngine

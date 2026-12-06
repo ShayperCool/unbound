@@ -6602,17 +6602,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public void AddAllowedOrientationsParameter(global::UnityEditor.Analytics.EditorAnalyticsEvent eventData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsExtension.AddAllowedOrientationsParameter"); }
         [global::Unbound.Stub] protected EditorAnalyticsExtension() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsExtension.ctor"); }
     }
-    [global::Unbound.Stub]
-    public unsafe static partial class EditorAnalyticsSessionInfo
-    {
-        public static long id { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.id"); return default; } }
-        public static long sessionCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.sessionCount"); return default; } }
-        public static long elapsedTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.elapsedTime"); return default; } }
-        public static long focusedElapsedTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.focusedElapsedTime"); return default; } }
-        public static long playbackElapsedTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.playbackElapsedTime"); return default; } }
-        public static long activeElapsedTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.activeElapsedTime"); return default; } }
-        public static string userId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAnalyticsSessionInfo.userId"); return default; } }
-    }
     unsafe partial class EditorApplication
     {
         [global::Unbound.Stub] internal static void OpenFileGeneric(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorApplication.OpenFileGeneric"); }
@@ -21933,12 +21922,6 @@ namespace UnityEditor.Analytics
         [global::Unbound.Stub] internal static void SetEnabledServiceWindow(bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.SetEnabledServiceWindow"); }
         [global::Unbound.Stub] internal static void ApplyEnableSettings(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.ApplyEnableSettings"); }
         [global::Unbound.Stub] internal static bool RequiresCoreStatsInBuild() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.RequiresCoreStatsInBuild"); return default; }
-        public static bool testMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.testMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.testMode"); } }
-        public static bool initializeOnStartup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.initializeOnStartup"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.initializeOnStartup"); } }
-        public static bool packageRequiringCoreStatsPresent { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.packageRequiringCoreStatsPresent"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.packageRequiringCoreStatsPresent"); } }
-        public static string eventUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.eventUrl"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.eventUrl"); } }
-        public static string configUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.configUrl"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.configUrl"); } }
-        public static string dashboardUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.dashboardUrl"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.dashboardUrl"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class EditorAnalyticsEvent
@@ -21957,11 +21940,6 @@ namespace UnityEditor.Analytics
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEditor.Analytics.EditorAnalyticsEvent evt) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.EditorAnalyticsEvent.BindingsMarshaller.ConvertToNative"); return default; }
         }
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class PerformanceReportingSettings
-    {
-        public static bool enabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.PerformanceReportingSettings.enabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Analytics.PerformanceReportingSettings.enabled"); } }
     }
 }
 namespace UnityEditor.Android

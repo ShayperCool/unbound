@@ -62,14 +62,20 @@ namespace UnityEngine.Analytics
         internal const string SessionServicesMember = "AnalyticsSessionInfo with Unity services enabled in project settings";
         internal const string RemoteSettingsServicesMember = "RemoteSettings with Unity services enabled in project settings";
 
-        /// <summary>Only the services-disabled profile is measured: with Unity services enabled in the
-        /// project's settings the Editor may fetch settings and raise events, which a script's use of
-        /// the session or of RemoteSettings reports (the session itself starts silently, as every
-        /// Play mode starts one whether or not a script reads it).</summary>
+        /// <summary>With legacy Analytics enabled in project settings on Unity 6000.0 for an
+        /// unbound offline project, <see cref="AnalyticsSessionInfo"/> is measured
+        /// (tests/projects/editorserviceslifecycle: same session fields, <see cref="identityToken"/>
+        /// matches <see cref="userId"/>, no events). Bound projects, other release families, and
+        /// <see cref="RemoteSettings"/> with services enabled still report unsupported on use.</summary>
         internal static void CheckServicesDisabled(string member)
         {
             EditorServiceSettings.Ensure();
-            if (EditorServiceSettings.Configured) Stubs.NotImplemented(member);
+            if (!EditorServiceSettings.Configured) return;
+            if (member == SessionServicesMember
+                && Compat.OfflineLegacyAnalyticsMeasured
+                && !UnityEditor.CloudProjectSettings.projectBound)
+                return;
+            Stubs.NotImplemented(member);
         }
 
         /// <summary>A script reads or writes the session on the main thread.</summary>
@@ -82,6 +88,8 @@ namespace UnityEngine.Analytics
         /// <summary>Play mode started: a new session, the count and ids written to the preferences.</summary>
         internal static void BeginPlaySession()
         {
+            UnityEngine.Identifiers.Identifiers.BeginPlayMode();
+            UnityEngine.CrashReportHandler.CrashReportHandler.BeginPlayMode();
             long.TryParse(PlayerPrefs.GetString(CountKey), NumberStyles.Integer, CultureInfo.InvariantCulture, out long previous);
             s_Count = Math.Max(0, previous) + 1;
             s_FirstRun = s_Count == 1;
@@ -109,7 +117,18 @@ namespace UnityEngine.Analytics
         public static long sessionElapsedTime { get { Check("get_sessionElapsedTime"); return s_Elapsed.ElapsedMilliseconds; } }
         public static bool sessionFirstRun { get { Check("get_sessionFirstRun"); return s_FirstRun; } }
         public static string userId { get { Check("get_userId"); return s_UserId; } }
-        public static string identityToken { get { Check("get_identityToken"); return ""; } }
+        public static string identityToken
+        {
+            get
+            {
+                Check("get_identityToken");
+                return Compat.OfflineLegacyAnalyticsMeasured
+                    && EditorServiceSettings.Configured
+                    && !UnityEditor.CloudProjectSettings.projectBound
+                    ? s_UserId
+                    : "";
+            }
+        }
 
         public static string customUserId
         {

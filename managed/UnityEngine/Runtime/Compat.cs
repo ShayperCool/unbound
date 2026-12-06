@@ -992,8 +992,10 @@ namespace Unbound.Runtime
         /// tests/projects/editorchannels on Unity 6000.0.71f1. Other families are unmeasured.</summary>
         internal static bool EditorChannelServiceMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Initial Analytics settings from tests/projects/analyticssettings on Unity
-        /// 6000.0.71f1. The build-facing answers are measured for Linux, Android and iOS.</summary>
+        /// <summary>Editor Analytics settings (<c>AnalyticsSettings</c>, <c>PerformanceReportingSettings</c>)
+        /// and <c>EditorAnalyticsSessionInfo</c> measured on Unity 6000.0.71f1
+        /// (tests/projects/analyticssettings, tests/projects/editorserviceslifecycle).
+        /// The build-facing answers are measured for Linux, Android and iOS.</summary>
         internal static bool EditorAnalyticsSettingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Unauthenticated UnityConnect state measured by tests/projects/xrservices
@@ -1003,8 +1005,12 @@ namespace Unbound.Runtime
         internal static bool EditorAnalyticsBuildTargetMeasured(UnityEditor.BuildTarget target) =>
             target is UnityEditor.BuildTarget.StandaloneLinux64 or UnityEditor.BuildTarget.Android or UnityEditor.BuildTarget.iOS;
 
-        /// <summary>Runtime Analytics results with configured legacy Analytics in an unbound
-        /// project, measured by tests/projects/editorservices on Unity 6000.0.71f1.</summary>
+        /// <summary>Offline unbound runtime Analytics (limits, toggles, URLs, registered events,
+        /// obsolete user calls, lifecycle flags), PerformanceReporting, AnalyticsSessionInfo with
+        /// legacy analytics enabled, tolerant fresh-session EndUserConsent parsing, Identifiers
+        /// Edit/Play initialization, and CrashReportHandler metadata/capture/reload rules measured
+        /// by tests/projects/editorservices and tests/projects/editorserviceslifecycle on Unity
+        /// 6000.0.71f1. Other release families keep their prior unmeasured fallbacks or stubs.</summary>
         internal static bool OfflineLegacyAnalyticsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Dynamic Font texture requests and queries share a 500-pixel maximum on
