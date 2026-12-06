@@ -1,0 +1,11 @@
+{
+  "commands": [
+    "python3 tests/projects/particletrailsbake/run.py gate"
+  ],
+  "summary": "particletrailsbake: .*",
+  "engine_paths": [
+    "tests/projects/rendersettingssun/Assets/Scenes/",
+    "tests/projects/rendersettingssun/Assets/Scenes.meta",
+    "tests/projects/rendersettingssun/ProjectSettings/"
+  ]
+}
