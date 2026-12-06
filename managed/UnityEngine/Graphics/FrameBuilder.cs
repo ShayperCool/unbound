@@ -370,12 +370,12 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether world bounds are at least partly inside the frustum of a view-projection
-        /// matrix (OpenGL clip space). Bounds of no size count as inside: renderers that do not
-        /// know their bounds are not culled.</summary>
-        internal static bool InFrustum(Matrix4x4 viewProjection, Bounds bounds)
+        /// matrix (OpenGL clip space). When <paramref name="allowEmpty"/> is true (the default for
+        /// renderers that may not know their bounds), zero-extent bounds count as inside.</summary>
+        internal static bool InFrustum(Matrix4x4 viewProjection, Bounds bounds, bool allowEmpty = true)
         {
             var e = bounds.extents;
-            if (e.x <= 0f && e.y <= 0f && e.z <= 0f) return true;
+            if (allowEmpty && e.x <= 0f && e.y <= 0f && e.z <= 0f) return true;
             var c = bounds.center;
             var m = viewProjection;
             for (int i = 0; i < 6; i++)
@@ -2396,7 +2396,7 @@ namespace Unbound.Runtime
             {
                 if (q.Camera != null && q.Camera != camera.Camera) continue;
                 if ((mask & (1 << q.Layer)) == 0) continue;
-                bool seen = q.WorldBounds is not Bounds world || InFrustum(culling, world);
+                bool seen = q.WorldBounds is not Bounds world || InFrustum(culling, world, allowEmpty: !q.StrictWorldBounds);
                 if (ProceduralMeshes.IsIndirectQuads(q))
                 {
                     if (seen && q.Lighting.Cast != ShadowCastingMode.ShadowsOnly) ProceduralMeshes.RefusesIndirect(MeshTopology.Quads);
