@@ -1,0 +1,429 @@
+{"k":"prim.ints.self","v":"ints|n=ints|dn=Ints|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"prim.ints.Array","v":"ints.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"prim.ints.size","v":"ints.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"prim.ints.data0","v":"ints.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ints.arrRelSize","v":"ints.Array.size|d=1|t=ArraySize"}
+{"k":"prim.ints.arrRelData0","v":"ints.Array.data[0]|d=1|t=int"}
+{"k":"prim.ints.elem0","v":"ints.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ints.arrElem0","v":"ints.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ints.nextAll","v":"ints:ints:vector:Generic:d0:a1:c1:v1 / ints.Array:Array:Array:Generic:d0:a1:c1:v1 / ints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ints.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / ints.Array.data[1]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"prim.ints.nextVis","v":"ints:ints:vector:Generic:d0:a1:c1:v1 / ints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ints.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / ints.Array.data[1]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"prim.floats.self","v":"floats|n=floats|dn=Floats|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=float"}
+{"k":"prim.floats.Array","v":"floats.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=float"}
+{"k":"prim.floats.size","v":"floats.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=float"}
+{"k":"prim.floats.data0","v":"floats.Array.data[0]|n=data|dn=Element 0|t=float|pt=Float|nt=Float|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.floats.arrRelSize","v":"floats.Array.size|d=1|t=ArraySize"}
+{"k":"prim.floats.arrRelData0","v":"floats.Array.data[0]|d=1|t=float"}
+{"k":"prim.floats.elem0","v":"floats.Array.data[0]|n=data|dn=Element 0|t=float|pt=Float|nt=Float|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.floats.arrElem0","v":"floats.Array.data[0]|n=data|dn=Element 0|t=float|pt=Float|nt=Float|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.floats.nextAll","v":"floats:floats:vector:Generic:d0:a1:c1:v1 / floats.Array:Array:Array:Generic:d0:a1:c1:v1 / floats.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / floats.Array.data[0]:data:float:Float:d1:a0:c0:v0"}
+{"k":"prim.floats.nextVis","v":"floats:floats:vector:Generic:d0:a1:c1:v1 / floats.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / floats.Array.data[0]:data:float:Float:d1:a0:c0:v0"}
+{"k":"prim.bytes.self","v":"bytes|n=bytes|dn=Bytes|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=byte"}
+{"k":"prim.bytes.Array","v":"bytes.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=byte"}
+{"k":"prim.bytes.size","v":"bytes.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=byte"}
+{"k":"prim.bytes.data0","v":"bytes.Array.data[0]|n=data|dn=Element 0|t=byte|pt=Integer|nt=UInt8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bytes.arrRelSize","v":"bytes.Array.size|d=1|t=ArraySize"}
+{"k":"prim.bytes.arrRelData0","v":"bytes.Array.data[0]|d=1|t=byte"}
+{"k":"prim.bytes.elem0","v":"bytes.Array.data[0]|n=data|dn=Element 0|t=byte|pt=Integer|nt=UInt8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bytes.arrElem0","v":"bytes.Array.data[0]|n=data|dn=Element 0|t=byte|pt=Integer|nt=UInt8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bytes.nextAll","v":"bytes:bytes:vector:Generic:d0:a1:c1:v1 / bytes.Array:Array:Array:Generic:d0:a1:c1:v1 / bytes.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / bytes.Array.data[0]:data:byte:Integer:d1:a0:c0:v0 / bytes.Array.data[1]:data:byte:Integer:d1:a0:c0:v0 / bytes.Array.data[2]:data:byte:Integer:d1:a0:c0:v0"}
+{"k":"prim.bytes.nextVis","v":"bytes:bytes:vector:Generic:d0:a1:c1:v1 / bytes.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / bytes.Array.data[0]:data:byte:Integer:d1:a0:c0:v0 / bytes.Array.data[1]:data:byte:Integer:d1:a0:c0:v0 / bytes.Array.data[2]:data:byte:Integer:d1:a0:c0:v0"}
+{"k":"prim.sbytes.self","v":"sbytes|n=sbytes|dn=Sbytes|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=sbyte"}
+{"k":"prim.sbytes.Array","v":"sbytes.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=sbyte"}
+{"k":"prim.sbytes.size","v":"sbytes.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=sbyte"}
+{"k":"prim.sbytes.data0","v":"sbytes.Array.data[0]|n=data|dn=Element 0|t=sbyte|pt=Integer|nt=Int8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.sbytes.arrRelSize","v":"sbytes.Array.size|d=1|t=ArraySize"}
+{"k":"prim.sbytes.arrRelData0","v":"sbytes.Array.data[0]|d=1|t=sbyte"}
+{"k":"prim.sbytes.elem0","v":"sbytes.Array.data[0]|n=data|dn=Element 0|t=sbyte|pt=Integer|nt=Int8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.sbytes.arrElem0","v":"sbytes.Array.data[0]|n=data|dn=Element 0|t=sbyte|pt=Integer|nt=Int8|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.sbytes.nextAll","v":"sbytes:sbytes:vector:Generic:d0:a1:c1:v1 / sbytes.Array:Array:Array:Generic:d0:a1:c1:v1 / sbytes.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / sbytes.Array.data[0]:data:sbyte:Integer:d1:a0:c0:v0 / sbytes.Array.data[1]:data:sbyte:Integer:d1:a0:c0:v0"}
+{"k":"prim.sbytes.nextVis","v":"sbytes:sbytes:vector:Generic:d0:a1:c1:v1 / sbytes.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / sbytes.Array.data[0]:data:sbyte:Integer:d1:a0:c0:v0 / sbytes.Array.data[1]:data:sbyte:Integer:d1:a0:c0:v0"}
+{"k":"prim.shorts.self","v":"shorts|n=shorts|dn=Shorts|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=short"}
+{"k":"prim.shorts.Array","v":"shorts.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=short"}
+{"k":"prim.shorts.size","v":"shorts.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=short"}
+{"k":"prim.shorts.data0","v":"shorts.Array.data[0]|n=data|dn=Element 0|t=short|pt=Integer|nt=Int16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.shorts.arrRelSize","v":"shorts.Array.size|d=1|t=ArraySize"}
+{"k":"prim.shorts.arrRelData0","v":"shorts.Array.data[0]|d=1|t=short"}
+{"k":"prim.shorts.elem0","v":"shorts.Array.data[0]|n=data|dn=Element 0|t=short|pt=Integer|nt=Int16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.shorts.arrElem0","v":"shorts.Array.data[0]|n=data|dn=Element 0|t=short|pt=Integer|nt=Int16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.shorts.nextAll","v":"shorts:shorts:vector:Generic:d0:a1:c1:v1 / shorts.Array:Array:Array:Generic:d0:a1:c1:v1 / shorts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / shorts.Array.data[0]:data:short:Integer:d1:a0:c0:v0"}
+{"k":"prim.shorts.nextVis","v":"shorts:shorts:vector:Generic:d0:a1:c1:v1 / shorts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / shorts.Array.data[0]:data:short:Integer:d1:a0:c0:v0"}
+{"k":"prim.ushorts.self","v":"ushorts|n=ushorts|dn=Ushorts|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=ushort"}
+{"k":"prim.ushorts.Array","v":"ushorts.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=ushort"}
+{"k":"prim.ushorts.size","v":"ushorts.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=ushort"}
+{"k":"prim.ushorts.data0","v":"ushorts.Array.data[0]|n=data|dn=Element 0|t=ushort|pt=Integer|nt=UInt16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ushorts.arrRelSize","v":"ushorts.Array.size|d=1|t=ArraySize"}
+{"k":"prim.ushorts.arrRelData0","v":"ushorts.Array.data[0]|d=1|t=ushort"}
+{"k":"prim.ushorts.elem0","v":"ushorts.Array.data[0]|n=data|dn=Element 0|t=ushort|pt=Integer|nt=UInt16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ushorts.arrElem0","v":"ushorts.Array.data[0]|n=data|dn=Element 0|t=ushort|pt=Integer|nt=UInt16|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ushorts.nextAll","v":"ushorts:ushorts:vector:Generic:d0:a1:c1:v1 / ushorts.Array:Array:Array:Generic:d0:a1:c1:v1 / ushorts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ushorts.Array.data[0]:data:ushort:Integer:d1:a0:c0:v0"}
+{"k":"prim.ushorts.nextVis","v":"ushorts:ushorts:vector:Generic:d0:a1:c1:v1 / ushorts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ushorts.Array.data[0]:data:ushort:Integer:d1:a0:c0:v0"}
+{"k":"prim.uints.self","v":"uints|n=uints|dn=Uints|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=uint"}
+{"k":"prim.uints.Array","v":"uints.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=uint"}
+{"k":"prim.uints.size","v":"uints.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=uint"}
+{"k":"prim.uints.data0","v":"uints.Array.data[0]|n=data|dn=Element 0|t=uint|pt=Integer|nt=UInt32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.uints.arrRelSize","v":"uints.Array.size|d=1|t=ArraySize"}
+{"k":"prim.uints.arrRelData0","v":"uints.Array.data[0]|d=1|t=uint"}
+{"k":"prim.uints.elem0","v":"uints.Array.data[0]|n=data|dn=Element 0|t=uint|pt=Integer|nt=UInt32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.uints.arrElem0","v":"uints.Array.data[0]|n=data|dn=Element 0|t=uint|pt=Integer|nt=UInt32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.uints.nextAll","v":"uints:uints:vector:Generic:d0:a1:c1:v1 / uints.Array:Array:Array:Generic:d0:a1:c1:v1 / uints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / uints.Array.data[0]:data:uint:Integer:d1:a0:c0:v0"}
+{"k":"prim.uints.nextVis","v":"uints:uints:vector:Generic:d0:a1:c1:v1 / uints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / uints.Array.data[0]:data:uint:Integer:d1:a0:c0:v0"}
+{"k":"prim.longs.self","v":"longs|n=longs|dn=Longs|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=long"}
+{"k":"prim.longs.Array","v":"longs.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=long"}
+{"k":"prim.longs.size","v":"longs.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=long"}
+{"k":"prim.longs.data0","v":"longs.Array.data[0]|n=data|dn=Element 0|t=long|pt=Integer|nt=Int64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.longs.arrRelSize","v":"longs.Array.size|d=1|t=ArraySize"}
+{"k":"prim.longs.arrRelData0","v":"longs.Array.data[0]|d=1|t=long"}
+{"k":"prim.longs.elem0","v":"longs.Array.data[0]|n=data|dn=Element 0|t=long|pt=Integer|nt=Int64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.longs.arrElem0","v":"longs.Array.data[0]|n=data|dn=Element 0|t=long|pt=Integer|nt=Int64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.longs.nextAll","v":"longs:longs:vector:Generic:d0:a1:c1:v1 / longs.Array:Array:Array:Generic:d0:a1:c1:v1 / longs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / longs.Array.data[0]:data:long:Integer:d1:a0:c0:v0"}
+{"k":"prim.longs.nextVis","v":"longs:longs:vector:Generic:d0:a1:c1:v1 / longs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / longs.Array.data[0]:data:long:Integer:d1:a0:c0:v0"}
+{"k":"prim.ulongs.self","v":"ulongs|n=ulongs|dn=Ulongs|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=ulong"}
+{"k":"prim.ulongs.Array","v":"ulongs.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=ulong"}
+{"k":"prim.ulongs.size","v":"ulongs.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=ulong"}
+{"k":"prim.ulongs.data0","v":"ulongs.Array.data[0]|n=data|dn=Element 0|t=ulong|pt=Integer|nt=UInt64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ulongs.arrRelSize","v":"ulongs.Array.size|d=1|t=ArraySize"}
+{"k":"prim.ulongs.arrRelData0","v":"ulongs.Array.data[0]|d=1|t=ulong"}
+{"k":"prim.ulongs.elem0","v":"ulongs.Array.data[0]|n=data|dn=Element 0|t=ulong|pt=Integer|nt=UInt64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ulongs.arrElem0","v":"ulongs.Array.data[0]|n=data|dn=Element 0|t=ulong|pt=Integer|nt=UInt64|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.ulongs.nextAll","v":"ulongs:ulongs:vector:Generic:d0:a1:c1:v1 / ulongs.Array:Array:Array:Generic:d0:a1:c1:v1 / ulongs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ulongs.Array.data[0]:data:ulong:Integer:d1:a0:c0:v0"}
+{"k":"prim.ulongs.nextVis","v":"ulongs:ulongs:vector:Generic:d0:a1:c1:v1 / ulongs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ulongs.Array.data[0]:data:ulong:Integer:d1:a0:c0:v0"}
+{"k":"prim.bools.self","v":"bools|n=bools|dn=Bools|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=bool"}
+{"k":"prim.bools.Array","v":"bools.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=bool"}
+{"k":"prim.bools.size","v":"bools.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=bool"}
+{"k":"prim.bools.data0","v":"bools.Array.data[0]|n=data|dn=Element 0|t=bool|pt=Boolean|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bools.arrRelSize","v":"bools.Array.size|d=1|t=ArraySize"}
+{"k":"prim.bools.arrRelData0","v":"bools.Array.data[0]|d=1|t=bool"}
+{"k":"prim.bools.elem0","v":"bools.Array.data[0]|n=data|dn=Element 0|t=bool|pt=Boolean|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bools.arrElem0","v":"bools.Array.data[0]|n=data|dn=Element 0|t=bool|pt=Boolean|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.bools.nextAll","v":"bools:bools:vector:Generic:d0:a1:c1:v1 / bools.Array:Array:Array:Generic:d0:a1:c1:v1 / bools.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / bools.Array.data[0]:data:bool:Boolean:d1:a0:c0:v0 / bools.Array.data[1]:data:bool:Boolean:d1:a0:c0:v0"}
+{"k":"prim.bools.nextVis","v":"bools:bools:vector:Generic:d0:a1:c1:v1 / bools.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / bools.Array.data[0]:data:bool:Boolean:d1:a0:c0:v0 / bools.Array.data[1]:data:bool:Boolean:d1:a0:c0:v0"}
+{"k":"prim.chars.self","v":"chars|n=chars|dn=Chars|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=char"}
+{"k":"prim.chars.Array","v":"chars.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=char"}
+{"k":"prim.chars.size","v":"chars.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"prim.chars.data0","v":"chars.Array.data[0]|n=data|dn=Element 0|t=char|pt=Character|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.chars.arrRelSize","v":"chars.Array.size|d=1|t=ArraySize"}
+{"k":"prim.chars.arrRelData0","v":"chars.Array.data[0]|d=1|t=char"}
+{"k":"prim.chars.elem0","v":"chars.Array.data[0]|n=data|dn=Element 0|t=char|pt=Character|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.chars.arrElem0","v":"chars.Array.data[0]|n=data|dn=Element 0|t=char|pt=Character|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.chars.nextAll","v":"chars:chars:vector:Generic:d0:a1:c1:v1 / chars.Array:Array:Array:Generic:d0:a1:c1:v1 / chars.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / chars.Array.data[0]:data:char:Character:d1:a0:c0:v0"}
+{"k":"prim.chars.nextVis","v":"chars:chars:vector:Generic:d0:a1:c1:v1 / chars.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / chars.Array.data[0]:data:char:Character:d1:a0:c0:v0"}
+{"k":"prim.intList.self","v":"intList|n=intList|dn=Int List|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=int"}
+{"k":"prim.intList.Array","v":"intList.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=int"}
+{"k":"prim.intList.size","v":"intList.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"prim.intList.data0","v":"intList.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.intList.arrRelSize","v":"intList.Array.size|d=1|t=ArraySize"}
+{"k":"prim.intList.arrRelData0","v":"intList.Array.data[0]|d=1|t=int"}
+{"k":"prim.intList.elem0","v":"intList.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.intList.arrElem0","v":"intList.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"prim.intList.nextAll","v":"intList:intList:vector:Generic:d0:a1:c1:v1 / intList.Array:Array:Array:Generic:d0:a1:c1:v1 / intList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / intList.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / intList.Array.data[1]:data:int:Integer:d1:a0:c0:v0 / intList.Array.data[2]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"prim.intList.nextVis","v":"intList:intList:vector:Generic:d0:a1:c1:v1 / intList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / intList.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / intList.Array.data[1]:data:int:Integer:d1:a0:c0:v0 / intList.Array.data[2]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"prim.strList.self","v":"strList|n=strList|dn=Str List|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=string"}
+{"k":"prim.strList.Array","v":"strList.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=string"}
+{"k":"prim.strList.size","v":"strList.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=string"}
+{"k":"prim.strList.data0","v":"strList.Array.data[0]|n=data|dn=Element 0|t=string|pt=String|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=char"}
+{"k":"prim.strList.arrRelSize","v":"strList.Array.size|d=1|t=ArraySize"}
+{"k":"prim.strList.arrRelData0","v":"strList.Array.data[0]|d=1|t=string"}
+{"k":"prim.strList.elem0","v":"strList.Array.data[0]|n=data|dn=Element 0|t=string|pt=String|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=char"}
+{"k":"prim.strList.arrElem0","v":"strList.Array.data[0]|n=data|dn=Element 0|t=string|pt=String|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=char"}
+{"k":"prim.strList.nextAll","v":"strList:strList:vector:Generic:d0:a1:c1:v1 / strList.Array:Array:Array:Generic:d0:a1:c1:v1 / strList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / strList.Array.data[0]:data:string:String:d1:a1:c1:v0 / strList.Array.data[0].Array:Array:Array:Generic:d1:a1:c1:v0 / strList.Array.data[0].Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / strList.Array.data[0].Array.data[0]:data:char:Integer:d2:a0:c0:v0 / strList.Array.data[0].Array.data[1]:data:char:Integer:d2:a0:c0:v0 / strList.Array.data[1]:data:string:String:d1:a1:c1:v0 / strList.Array.data[1].Array:Array:Array:Generic:d1:a1:c1:v0 / strList.Array.data[1].Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0"}
+{"k":"prim.strList.nextVis","v":"strList:strList:vector:Generic:d0:a1:c1:v1 / strList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / strList.Array.data[0]:data:string:String:d1:a1:c1:v0 / strList.Array.data[1]:data:string:String:d1:a1:c1:v0"}
+{"k":"str.ascii.self","v":"ascii|n=ascii|dn=Ascii|t=string|pt=String|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=char"}
+{"k":"str.ascii.Array","v":"ascii.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=char"}
+{"k":"str.ascii.size","v":"ascii.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"str.ascii.data0","v":"ascii.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.ascii.arrRelSize","v":"ascii.Array.size|d=1|t=ArraySize"}
+{"k":"str.ascii.arrRelData0","v":"ascii.Array.data[0]|d=1|t=char"}
+{"k":"str.ascii.elem0","v":"ascii.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.ascii.arrElem0","v":"ascii.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.ascii.nextAll","v":"ascii:ascii:string:String:d0:a1:c1:v0 / ascii.Array:Array:Array:Generic:d0:a1:c1:v0 / ascii.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / ascii.Array.data[0]:data:char:Integer:d1:a0:c0:v0 / ascii.Array.data[1]:data:char:Integer:d1:a0:c0:v0"}
+{"k":"str.ascii.nextVis","v":"ascii:ascii:string:String:d0:a1:c1:v0"}
+{"k":"str.utf8.self","v":"utf8|n=utf8|dn=Utf 8|t=string|pt=String|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=3|msz=3|et=char"}
+{"k":"str.utf8.Array","v":"utf8.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=3|msz=3|et=char"}
+{"k":"str.utf8.size","v":"utf8.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"str.utf8.data0","v":"utf8.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.utf8.arrRelSize","v":"utf8.Array.size|d=1|t=ArraySize"}
+{"k":"str.utf8.arrRelData0","v":"utf8.Array.data[0]|d=1|t=char"}
+{"k":"str.utf8.elem0","v":"utf8.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.utf8.arrElem0","v":"utf8.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.utf8.nextAll","v":"utf8:utf8:string:String:d0:a1:c1:v0 / utf8.Array:Array:Array:Generic:d0:a1:c1:v0 / utf8.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / utf8.Array.data[0]:data:char:Integer:d1:a0:c0:v0 / utf8.Array.data[1]:data:char:Integer:d1:a0:c0:v0 / utf8.Array.data[2]:data:char:Integer:d1:a0:c0:v0"}
+{"k":"str.utf8.nextVis","v":"utf8:utf8:string:String:d0:a1:c1:v0"}
+{"k":"str.empty.self","v":"emptyStr|n=emptyStr|dn=Empty Str|t=string|pt=String|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=0|msz=0|et=char"}
+{"k":"str.empty.Array","v":"emptyStr.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=0|msz=0|et=char"}
+{"k":"str.empty.size","v":"emptyStr.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"str.empty.data0","v":"null"}
+{"k":"str.empty.arrRelSize","v":"emptyStr.Array.size|d=1|t=ArraySize"}
+{"k":"str.empty.arrRelData0","v":"null"}
+{"k":"str.empty.nextAll","v":"emptyStr:emptyStr:string:String:d0:a1:c1:v0 / emptyStr.Array:Array:Array:Generic:d0:a1:c1:v0 / emptyStr.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"str.empty.nextVis","v":"emptyStr:emptyStr:string:String:d0:a1:c1:v0"}
+{"k":"str.hidden.self","v":"hiddenStr|n=hiddenStr|dn=Hidden Str|t=string|pt=String|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=char"}
+{"k":"str.hidden.Array","v":"hiddenStr.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=char"}
+{"k":"str.hidden.size","v":"hiddenStr.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"str.hidden.data0","v":"hiddenStr.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.hidden.arrRelSize","v":"hiddenStr.Array.size|d=1|t=ArraySize"}
+{"k":"str.hidden.arrRelData0","v":"hiddenStr.Array.data[0]|d=1|t=char"}
+{"k":"str.hidden.elem0","v":"hiddenStr.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.hidden.arrElem0","v":"hiddenStr.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"str.hidden.nextAll","v":"hiddenStr:hiddenStr:string:String:d0:a1:c1:v0 / hiddenStr.Array:Array:Array:Generic:d0:a1:c1:v0 / hiddenStr.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / hiddenStr.Array.data[0]:data:char:Integer:d1:a0:c0:v0"}
+{"k":"str.hidden.nextVis","v":"hiddenStr:hiddenStr:string:String:d0:a1:c1:v0"}
+{"k":"str.ascii.vals","v":"65,98"}
+{"k":"str.utf8.vals","v":"97,-61,-87"}
+{"k":"obj.gos.self","v":"gameObjects|n=gameObjects|dn=Game Objects|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=PPtr<$GameObject>"}
+{"k":"obj.gos.Array","v":"gameObjects.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=PPtr<$GameObject>"}
+{"k":"obj.gos.size","v":"gameObjects.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=PPtr<$GameObject>"}
+{"k":"obj.gos.data0","v":"gameObjects.Array.data[0]|n=data|dn=Element 0|t=PPtr<$GameObject>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.gos.arrRelSize","v":"gameObjects.Array.size|d=1|t=ArraySize"}
+{"k":"obj.gos.arrRelData0","v":"gameObjects.Array.data[0]|d=1|t=PPtr<$GameObject>"}
+{"k":"obj.gos.elem0","v":"gameObjects.Array.data[0]|n=data|dn=Element 0|t=PPtr<$GameObject>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.gos.arrElem0","v":"gameObjects.Array.data[0]|n=data|dn=Element 0|t=PPtr<$GameObject>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.gos.nextAll","v":"gameObjects:gameObjects:vector:Generic:d0:a1:c1:v1 / gameObjects.Array:Array:Array:Generic:d0:a1:c1:v1 / gameObjects.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / gameObjects.Array.data[0]:data:PPtr<$GameObject>:ObjectReference:d1:a0:c1:v0 / gameObjects.Array.data[0].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / gameObjects.Array.data[0].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0 / gameObjects.Array.data[1]:data:PPtr<$GameObject>:ObjectReference:d1:a0:c1:v0 / gameObjects.Array.data[1].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / gameObjects.Array.data[1].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0"}
+{"k":"obj.gos.nextVis","v":"gameObjects:gameObjects:vector:Generic:d0:a1:c1:v1 / gameObjects.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / gameObjects.Array.data[0]:data:PPtr<$GameObject>:ObjectReference:d1:a0:c1:v0 / gameObjects.Array.data[1]:data:PPtr<$GameObject>:ObjectReference:d1:a0:c1:v0"}
+{"k":"obj.mats.self","v":"materials|n=materials|dn=Materials|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=PPtr<$Material>"}
+{"k":"obj.mats.Array","v":"materials.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=PPtr<$Material>"}
+{"k":"obj.mats.size","v":"materials.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=PPtr<$Material>"}
+{"k":"obj.mats.data0","v":"materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<$Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.mats.arrRelSize","v":"materials.Array.size|d=1|t=ArraySize"}
+{"k":"obj.mats.arrRelData0","v":"materials.Array.data[0]|d=1|t=PPtr<$Material>"}
+{"k":"obj.mats.elem0","v":"materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<$Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.mats.arrElem0","v":"materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<$Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"obj.mats.nextAll","v":"materials:materials:vector:Generic:d0:a1:c1:v1 / materials.Array:Array:Array:Generic:d0:a1:c1:v1 / materials.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / materials.Array.data[0]:data:PPtr<$Material>:ObjectReference:d1:a0:c1:v0 / materials.Array.data[0].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / materials.Array.data[0].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0"}
+{"k":"obj.mats.nextVis","v":"materials:materials:vector:Generic:d0:a1:c1:v1 / materials.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / materials.Array.data[0]:data:PPtr<$Material>:ObjectReference:d1:a0:c1:v0"}
+{"k":"val.vectors.self","v":"vectors|n=vectors|dn=Vectors|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=Vector3"}
+{"k":"val.vectors.Array","v":"vectors.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=Vector3"}
+{"k":"val.vectors.size","v":"vectors.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=Vector3"}
+{"k":"val.vectors.data0","v":"vectors.Array.data[0]|n=data|dn=Element 0|t=Vector3|pt=Vector3|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.vectors.arrRelSize","v":"vectors.Array.size|d=1|t=ArraySize"}
+{"k":"val.vectors.arrRelData0","v":"vectors.Array.data[0]|d=1|t=Vector3"}
+{"k":"val.vectors.elem0","v":"vectors.Array.data[0]|n=data|dn=Element 0|t=Vector3|pt=Vector3|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.vectors.arrElem0","v":"vectors.Array.data[0]|n=data|dn=Element 0|t=Vector3|pt=Vector3|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.vectors.nextAll","v":"vectors:vectors:vector:Generic:d0:a1:c1:v1 / vectors.Array:Array:Array:Generic:d0:a1:c1:v1 / vectors.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / vectors.Array.data[0]:data:Vector3:Vector3:d1:a0:c1:v1 / vectors.Array.data[0].x:x:float:Float:d2:a0:c0:v0 / vectors.Array.data[0].y:y:float:Float:d2:a0:c0:v0 / vectors.Array.data[0].z:z:float:Float:d2:a0:c0:v0"}
+{"k":"val.vectors.nextVis","v":"vectors:vectors:vector:Generic:d0:a1:c1:v1 / vectors.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / vectors.Array.data[0]:data:Vector3:Vector3:d1:a0:c1:v1 / vectors.Array.data[0].x:x:float:Float:d2:a0:c0:v0 / vectors.Array.data[0].y:y:float:Float:d2:a0:c0:v0 / vectors.Array.data[0].z:z:float:Float:d2:a0:c0:v0"}
+{"k":"val.masks.self","v":"masks|n=masks|dn=Masks|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=RenderingLayerMask"}
+{"k":"val.masks.Array","v":"masks.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=RenderingLayerMask"}
+{"k":"val.masks.size","v":"masks.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=RenderingLayerMask"}
+{"k":"val.masks.data0","v":"masks.Array.data[0]|n=data|dn=Element 0|t=RenderingLayerMask|pt=RenderingLayerMask|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"val.masks.arrRelSize","v":"masks.Array.size|d=1|t=ArraySize"}
+{"k":"val.masks.arrRelData0","v":"masks.Array.data[0]|d=1|t=RenderingLayerMask"}
+{"k":"val.masks.elem0","v":"masks.Array.data[0]|n=data|dn=Element 0|t=RenderingLayerMask|pt=RenderingLayerMask|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"val.masks.arrElem0","v":"masks.Array.data[0]|n=data|dn=Element 0|t=RenderingLayerMask|pt=RenderingLayerMask|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"val.masks.nextAll","v":"masks:masks:vector:Generic:d0:a1:c1:v1 / masks.Array:Array:Array:Generic:d0:a1:c1:v1 / masks.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / masks.Array.data[0]:data:RenderingLayerMask:RenderingLayerMask:d1:a0:c1:v0 / masks.Array.data[0].m_Bits:m_Bits:uint:Integer:d2:a0:c0:v0 / masks.Array.data[1]:data:RenderingLayerMask:RenderingLayerMask:d1:a0:c1:v0 / masks.Array.data[1].m_Bits:m_Bits:uint:Integer:d2:a0:c0:v0"}
+{"k":"val.masks.nextVis","v":"masks:masks:vector:Generic:d0:a1:c1:v1 / masks.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / masks.Array.data[0]:data:RenderingLayerMask:RenderingLayerMask:d1:a0:c1:v0 / masks.Array.data[1]:data:RenderingLayerMask:RenderingLayerMask:d1:a0:c1:v0"}
+{"k":"val.shs.self","v":"shs|n=shs|dn=Shs|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=SphericalHarmonicsL2"}
+{"k":"val.shs.Array","v":"shs.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=SphericalHarmonicsL2"}
+{"k":"val.shs.size","v":"shs.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=SphericalHarmonicsL2"}
+{"k":"val.shs.data0","v":"shs.Array.data[0]|n=data|dn=Element 0|t=SphericalHarmonicsL2|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.shs.arrRelSize","v":"shs.Array.size|d=1|t=ArraySize"}
+{"k":"val.shs.arrRelData0","v":"shs.Array.data[0]|d=1|t=SphericalHarmonicsL2"}
+{"k":"val.shs.elem0","v":"shs.Array.data[0]|n=data|dn=Element 0|t=SphericalHarmonicsL2|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.shs.arrElem0","v":"shs.Array.data[0]|n=data|dn=Element 0|t=SphericalHarmonicsL2|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"val.shs.header","v":"shs|n=shs|dn=Shs|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=SphericalHarmonicsL2 || shs.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=SphericalHarmonicsL2 || shs.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=SphericalHarmonicsL2"}
+{"k":"val.curves.header","v":"curves|n=curves|dn=Curves|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=AnimationCurve || curves.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=AnimationCurve || curves.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=AnimationCurve || curves.Array.data[0]|n=data|dn=Element 0|t=AnimationCurve|pt=AnimationCurve|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"val.gradients.header","v":"gradients|n=gradients|dn=Gradients|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=Gradient || gradients.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=Gradient || gradients.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=Gradient || gradients.Array.data[0]|n=data|dn=Element 0|t=Gradient|pt=Gradient|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"comp.structs.self","v":"structs|n=structs|dn=Structs|t=LeafStruct|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=LeafStruct"}
+{"k":"comp.structs.Array","v":"structs.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=LeafStruct"}
+{"k":"comp.structs.size","v":"structs.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=LeafStruct"}
+{"k":"comp.structs.data0","v":"structs.Array.data[0]|n=data|dn=Element 0|t=LeafStruct|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.structs.arrRelSize","v":"structs.Array.size|d=1|t=ArraySize"}
+{"k":"comp.structs.arrRelData0","v":"structs.Array.data[0]|d=1|t=LeafStruct"}
+{"k":"comp.structs.elem0","v":"structs.Array.data[0]|n=data|dn=Element 0|t=LeafStruct|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.structs.arrElem0","v":"structs.Array.data[0]|n=data|dn=Element 0|t=LeafStruct|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.structs.nextAll","v":"structs:structs:LeafStruct:Generic:d0:a1:c1:v1 / structs.Array:Array:Array:Generic:d0:a1:c1:v1 / structs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / structs.Array.data[0]:data:LeafStruct:Generic:d1:a0:c1:v1 / structs.Array.data[0].a:a:int:Integer:d2:a0:c0:v0 / structs.Array.data[0].tag:tag:string:String:d2:a1:c1:v0 / structs.Array.data[0].tag.Array:Array:Array:Generic:d2:a1:c1:v0 / structs.Array.data[0].tag.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / structs.Array.data[0].tag.Array.data[0]:data:char:Integer:d3:a0:c0:v0"}
+{"k":"comp.structs.nextVis","v":"structs:structs:LeafStruct:Generic:d0:a1:c1:v1 / structs.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / structs.Array.data[0]:data:LeafStruct:Generic:d1:a0:c1:v1 / structs.Array.data[0].a:a:int:Integer:d2:a0:c0:v0 / structs.Array.data[0].tag:tag:string:String:d2:a1:c1:v0"}
+{"k":"comp.outers.self","v":"outers|n=outers|dn=Outers|t=OuterItem|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=OuterItem"}
+{"k":"comp.outers.Array","v":"outers.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=OuterItem"}
+{"k":"comp.outers.size","v":"outers.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=OuterItem"}
+{"k":"comp.outers.data0","v":"outers.Array.data[0]|n=data|dn=o0|t=OuterItem|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.outers.arrRelSize","v":"outers.Array.size|d=1|t=ArraySize"}
+{"k":"comp.outers.arrRelData0","v":"outers.Array.data[0]|d=1|t=OuterItem"}
+{"k":"comp.outers.elem0","v":"outers.Array.data[0]|n=data|dn=o0|t=OuterItem|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.outers.arrElem0","v":"outers.Array.data[0]|n=data|dn=o0|t=OuterItem|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.outers.nextAll","v":"outers:outers:OuterItem:Generic:d0:a1:c1:v1 / outers.Array:Array:Array:Generic:d0:a1:c1:v1 / outers.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / outers.Array.data[0]:data:OuterItem:Generic:d1:a0:c1:v1 / outers.Array.data[0].label:label:string:String:d2:a1:c1:v0 / outers.Array.data[0].label.Array:Array:Array:Generic:d2:a1:c1:v0 / outers.Array.data[0].label.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / outers.Array.data[0].label.Array.data[0]:data:char:Integer:d3:a0:c0:v0 / outers.Array.data[0].label.Array.data[1]:data:char:Integer:d3:a0:c0:v0 / outers.Array.data[0].nums:nums:vector:Generic:d2:a1:c1:v1 / outers.Array.data[0].nums.Array:Array:Array:Generic:d2:a1:c1:v1 / outers.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / outers.Array.data[0].nums.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / outers.Array.data[0].nums.Array.data[1]:data:int:Integer:d3:a0:c0:v0 / outers.Array.data[0].tags:tags:vector:Generic:d2:a1:c1:v1 / outers.Array.data[0].tags.Array:Array:Array:Generic:d2:a1:c1:v1 / outers.Array.data[0].tags.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / outers.Array.data[0].tags.Array.data[0]:data:string:String:d3:a1:c1:v0 / outers.Array.data[0].tags.Array.data[0].Array:Array:Array:Generic:d3:a1:c1:v0 / outers.Array.data[0].tags.Array.data[0].Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / outers.Array.data[0].tags.Array.data[0].Array.data[0]:data:char:Integer:d4:a0:c0:v0 / outers.Array.data[0].tags.Array.data[0].Array.data[1]:data:char:Integer:d4:a0:c0:v0"}
+{"k":"comp.outers.nextVis","v":"outers:outers:OuterItem:Generic:d0:a1:c1:v1 / outers.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / outers.Array.data[0]:data:OuterItem:Generic:d1:a0:c1:v1 / outers.Array.data[0].label:label:string:String:d2:a1:c1:v0 / outers.Array.data[0].nums:nums:vector:Generic:d2:a1:c1:v1 / outers.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / outers.Array.data[0].nums.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / outers.Array.data[0].nums.Array.data[1]:data:int:Integer:d3:a0:c0:v0 / outers.Array.data[0].tags:tags:vector:Generic:d2:a1:c1:v1 / outers.Array.data[0].tags.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / outers.Array.data[0].tags.Array.data[0]:data:string:String:d3:a1:c1:v0"}
+{"k":"comp.nested.self","v":"nested|n=nested|dn=Nested|t=NestedHolder|pt=Generic|nt=Unknown|d=0|arr=0|fb=0|c=1|vc=1"}
+{"k":"comp.nested.Array","v":"null"}
+{"k":"comp.nested.size","v":"null"}
+{"k":"comp.nested.data0","v":"null"}
+{"k":"comp.nested.nextAll","v":"nested:nested:NestedHolder:Generic:d0:a0:c1:v1 / nested.innerInts:innerInts:vector:Generic:d1:a1:c1:v1 / nested.innerInts.Array:Array:Array:Generic:d1:a1:c1:v1 / nested.innerInts.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerInts.Array.data[0]:data:int:Integer:d2:a0:c0:v0 / nested.innerOuters:innerOuters:OuterItem:Generic:d1:a1:c1:v1 / nested.innerOuters.Array:Array:Array:Generic:d1:a1:c1:v1 / nested.innerOuters.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerOuters.Array.data[0]:data:OuterItem:Generic:d2:a0:c1:v1 / nested.innerOuters.Array.data[0].label:label:string:String:d3:a1:c1:v0 / nested.innerOuters.Array.data[0].label.Array:Array:Array:Generic:d3:a1:c1:v0 / nested.innerOuters.Array.data[0].label.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].label.Array.data[0]:data:char:Integer:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].label.Array.data[1]:data:char:Integer:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].nums:nums:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array:Array:Array:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].nums.Array.data[0]:data:int:Integer:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].tags:tags:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].tags.Array:Array:Array:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].tags.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0]:data:string:String:d4:a1:c1:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0].Array:Array:Array:Generic:d4:a1:c1:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0].Array.size:size:ArraySize:ArraySize:d5:a0:c0:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0].Array.data[0]:data:char:Integer:d5:a0:c0:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0].Array.data[1]:data:char:Integer:d5:a0:c0:v0"}
+{"k":"comp.nested.nextVis","v":"nested:nested:NestedHolder:Generic:d0:a0:c1:v1 / nested.innerInts:innerInts:vector:Generic:d1:a1:c1:v1 / nested.innerInts.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerInts.Array.data[0]:data:int:Integer:d2:a0:c0:v0 / nested.innerOuters:innerOuters:OuterItem:Generic:d1:a1:c1:v1 / nested.innerOuters.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerOuters.Array.data[0]:data:OuterItem:Generic:d2:a0:c1:v1 / nested.innerOuters.Array.data[0].label:label:string:String:d3:a1:c1:v0 / nested.innerOuters.Array.data[0].nums:nums:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].nums.Array.data[0]:data:int:Integer:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].tags:tags:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].tags.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].tags.Array.data[0]:data:string:String:d4:a1:c1:v0"}
+{"k":"comp.nested.innerInts.self","v":"nested.innerInts|n=innerInts|dn=Inner Ints|t=vector|pt=Generic|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=int"}
+{"k":"comp.nested.innerInts.Array","v":"nested.innerInts.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=int"}
+{"k":"comp.nested.innerInts.size","v":"nested.innerInts.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=2|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"comp.nested.innerInts.data0","v":"nested.innerInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=2|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.innerInts.arrRelSize","v":"nested.innerInts.Array.size|d=2|t=ArraySize"}
+{"k":"comp.nested.innerInts.arrRelData0","v":"nested.innerInts.Array.data[0]|d=2|t=int"}
+{"k":"comp.nested.innerInts.elem0","v":"nested.innerInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=2|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.innerInts.arrElem0","v":"nested.innerInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=2|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.innerInts.nextAll","v":"nested.innerInts:innerInts:vector:Generic:d1:a1:c1:v1 / nested.innerInts.Array:Array:Array:Generic:d1:a1:c1:v1 / nested.innerInts.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerInts.Array.data[0]:data:int:Integer:d2:a0:c0:v0"}
+{"k":"comp.nested.innerInts.nextVis","v":"nested.innerInts:innerInts:vector:Generic:d1:a1:c1:v1 / nested.innerInts.Array.size:size:ArraySize:ArraySize:d2:a0:c0:v0 / nested.innerInts.Array.data[0]:data:int:Integer:d2:a0:c0:v0"}
+{"k":"comp.nested.deepNums.self","v":"nested.innerOuters.Array.data[0].nums|n=nums|dn=Nums|t=vector|pt=Generic|nt=Unknown|d=3|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=int"}
+{"k":"comp.nested.deepNums.Array","v":"nested.innerOuters.Array.data[0].nums.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=3|arr=1|fb=0|c=1|vc=1|sz=1|msz=1|et=int"}
+{"k":"comp.nested.deepNums.size","v":"nested.innerOuters.Array.data[0].nums.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=4|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"comp.nested.deepNums.data0","v":"nested.innerOuters.Array.data[0].nums.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=4|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.deepNums.arrRelSize","v":"nested.innerOuters.Array.data[0].nums.Array.size|d=4|t=ArraySize"}
+{"k":"comp.nested.deepNums.arrRelData0","v":"nested.innerOuters.Array.data[0].nums.Array.data[0]|d=4|t=int"}
+{"k":"comp.nested.deepNums.elem0","v":"nested.innerOuters.Array.data[0].nums.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=4|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.deepNums.arrElem0","v":"nested.innerOuters.Array.data[0].nums.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=4|arr=0|fb=0|c=0|vc=0"}
+{"k":"comp.nested.deepNums.nextAll","v":"nested.innerOuters.Array.data[0].nums:nums:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array:Array:Array:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].nums.Array.data[0]:data:int:Integer:d4:a0:c0:v0"}
+{"k":"comp.nested.deepNums.nextVis","v":"nested.innerOuters.Array.data[0].nums:nums:vector:Generic:d3:a1:c1:v1 / nested.innerOuters.Array.data[0].nums.Array.size:size:ArraySize:ArraySize:d4:a0:c0:v0 / nested.innerOuters.Array.data[0].nums.Array.data[0]:data:int:Integer:d4:a0:c0:v0"}
+{"k":"edge.emptyInts.self","v":"emptyInts|n=emptyInts|dn=Empty Ints|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=int"}
+{"k":"edge.emptyInts.Array","v":"emptyInts.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=int"}
+{"k":"edge.emptyInts.size","v":"emptyInts.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"edge.emptyInts.data0","v":"null"}
+{"k":"edge.emptyInts.arrRelSize","v":"emptyInts.Array.size|d=1|t=ArraySize"}
+{"k":"edge.emptyInts.arrRelData0","v":"null"}
+{"k":"edge.emptyInts.nextAll","v":"emptyInts:emptyInts:vector:Generic:d0:a1:c1:v1 / emptyInts.Array:Array:Array:Generic:d0:a1:c1:v1 / emptyInts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"edge.emptyInts.nextVis","v":"emptyInts:emptyInts:vector:Generic:d0:a1:c1:v1 / emptyInts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"edge.emptyList.self","v":"emptyList|n=emptyList|dn=Empty List|t=OuterItem|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=OuterItem"}
+{"k":"edge.emptyList.Array","v":"emptyList.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=OuterItem"}
+{"k":"edge.emptyList.size","v":"emptyList.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=OuterItem"}
+{"k":"edge.emptyList.data0","v":"null"}
+{"k":"edge.emptyList.arrRelSize","v":"emptyList.Array.size|d=1|t=ArraySize"}
+{"k":"edge.emptyList.arrRelData0","v":"null"}
+{"k":"edge.emptyList.nextAll","v":"emptyList:emptyList:OuterItem:Generic:d0:a1:c1:v1 / emptyList.Array:Array:Array:Generic:d0:a1:c1:v1 / emptyList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"edge.emptyList.nextVis","v":"emptyList:emptyList:OuterItem:Generic:d0:a1:c1:v1 / emptyList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"edge.hiddenInts.self","v":"hiddenInts|n=hiddenInts|dn=Hidden Ints|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=int"}
+{"k":"edge.hiddenInts.Array","v":"hiddenInts.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=int"}
+{"k":"edge.hiddenInts.size","v":"hiddenInts.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"edge.hiddenInts.data0","v":"hiddenInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"edge.hiddenInts.arrRelSize","v":"hiddenInts.Array.size|d=1|t=ArraySize"}
+{"k":"edge.hiddenInts.arrRelData0","v":"hiddenInts.Array.data[0]|d=1|t=int"}
+{"k":"edge.hiddenInts.elem0","v":"hiddenInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"edge.hiddenInts.arrElem0","v":"hiddenInts.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"edge.hiddenInts.nextAll","v":"hiddenInts:hiddenInts:vector:Generic:d0:a1:c1:v0 / hiddenInts.Array:Array:Array:Generic:d0:a1:c1:v0 / hiddenInts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / hiddenInts.Array.data[0]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"edge.hiddenInts.nextVis","v":"hiddenInts:hiddenInts:vector:Generic:d0:a1:c1:v0"}
+{"k":"edge.oob","v":"null"}
+{"k":"edge.emptyOob","v":"null"}
+{"k":"edge.tail","v":"tail|n=tail|dn=Tail|t=int|pt=Integer|nt=Int32|d=0|arr=0|fb=0|c=0|vc=0"}
+{"k":"ref.array.self","v":"refArray|n=refArray|dn=Ref Array|t=IArrayPoly|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=managedReference<>"}
+{"k":"ref.array.Array","v":"refArray.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=3|msz=3|et=managedReference<>"}
+{"k":"ref.array.size","v":"refArray.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=managedReference<>"}
+{"k":"ref.array.data0","v":"refArray.Array.data[0]|n=data|dn=Element 0|t=managedReference<CirclePoly>|pt=ManagedReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"ref.array.arrRelSize","v":"refArray.Array.size|d=1|t=ArraySize"}
+{"k":"ref.array.arrRelData0","v":"refArray.Array.data[0]|d=1|t=managedReference<CirclePoly>"}
+{"k":"ref.array.elem0","v":"refArray.Array.data[0]|n=data|dn=Element 0|t=managedReference<CirclePoly>|pt=ManagedReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"ref.array.arrElem0","v":"refArray.Array.data[0]|n=data|dn=Element 0|t=managedReference<CirclePoly>|pt=ManagedReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"ref.array.nextAll","v":"refArray:refArray:IArrayPoly:Generic:d0:a1:c1:v1 / refArray.Array:Array:Array:Generic:d0:a1:c1:v1 / refArray.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / refArray.Array.data[0]:data:managedReference<CirclePoly>:ManagedReference:d1:a0:c1:v1 / refArray.Array.data[0].radius:radius:float:Float:d2:a0:c0:v0 / refArray.Array.data[1]:data:managedReference<>:ManagedReference:d1:a0:c1:v0 / refArray.Array.data[2]:data:managedReference<GroupPoly>:ManagedReference:d1:a0:c1:v1 / refArray.Array.data[2].label:label:string:String:d2:a1:c1:v0 / refArray.Array.data[2].label.Array:Array:Array:Generic:d2:a1:c1:v0 / refArray.Array.data[2].label.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / refArray.Array.data[2].label.Array.data[0]:data:char:Integer:d3:a0:c0:v0 / refArray.Array.data[2].values:values:vector:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array:Array:Array:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[1]:data:int:Integer:d3:a0:c0:v0"}
+{"k":"ref.array.nextVis","v":"refArray:refArray:IArrayPoly:Generic:d0:a1:c1:v1 / refArray.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / refArray.Array.data[0]:data:managedReference<CirclePoly>:ManagedReference:d1:a0:c1:v1 / refArray.Array.data[0].radius:radius:float:Float:d2:a0:c0:v0 / refArray.Array.data[1]:data:managedReference<>:ManagedReference:d1:a0:c1:v0 / refArray.Array.data[2]:data:managedReference<GroupPoly>:ManagedReference:d1:a0:c1:v1 / refArray.Array.data[2].label:label:string:String:d2:a1:c1:v0 / refArray.Array.data[2].values:values:vector:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[1]:data:int:Integer:d3:a0:c0:v0"}
+{"k":"ref.array.data1","v":"refArray.Array.data[1]|n=data|dn=Element 1|t=managedReference<>|pt=ManagedReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"ref.array.data2","v":"refArray.Array.data[2]|n=data|dn=g|t=managedReference<GroupPoly>|pt=ManagedReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=1"}
+{"k":"ref.array.data2.values.self","v":"refArray.Array.data[2].values|n=values|dn=Values|t=vector|pt=Generic|nt=Unknown|d=2|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"ref.array.data2.values.Array","v":"refArray.Array.data[2].values.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=2|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"ref.array.data2.values.size","v":"refArray.Array.data[2].values.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=3|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"ref.array.data2.values.data0","v":"refArray.Array.data[2].values.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=3|arr=0|fb=0|c=0|vc=0"}
+{"k":"ref.array.data2.values.arrRelSize","v":"refArray.Array.data[2].values.Array.size|d=3|t=ArraySize"}
+{"k":"ref.array.data2.values.arrRelData0","v":"refArray.Array.data[2].values.Array.data[0]|d=3|t=int"}
+{"k":"ref.array.data2.values.elem0","v":"refArray.Array.data[2].values.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=3|arr=0|fb=0|c=0|vc=0"}
+{"k":"ref.array.data2.values.arrElem0","v":"refArray.Array.data[2].values.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=3|arr=0|fb=0|c=0|vc=0"}
+{"k":"ref.array.data2.values.nextAll","v":"refArray.Array.data[2].values:values:vector:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array:Array:Array:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[1]:data:int:Integer:d3:a0:c0:v0"}
+{"k":"ref.array.data2.values.nextVis","v":"refArray.Array.data[2].values:values:vector:Generic:d2:a1:c1:v1 / refArray.Array.data[2].values.Array.size:size:ArraySize:ArraySize:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[0]:data:int:Integer:d3:a0:c0:v0 / refArray.Array.data[2].values.Array.data[1]:data:int:Integer:d3:a0:c0:v0"}
+{"k":"ref.list.self","v":"refList|n=refList|dn=Ref List|t=IArrayPoly|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=managedReference<>"}
+{"k":"ref.list.Array","v":"refList.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=managedReference<>"}
+{"k":"ref.list.size","v":"refList.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=managedReference<>"}
+{"k":"ref.list.data0","v":"null"}
+{"k":"ref.list.arrRelSize","v":"refList.Array.size|d=1|t=ArraySize"}
+{"k":"ref.list.arrRelData0","v":"null"}
+{"k":"ref.list.nextAll","v":"refList:refList:IArrayPoly:Generic:d0:a1:c1:v1 / refList.Array:Array:Array:Generic:d0:a1:c1:v1 / refList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"ref.list.nextVis","v":"refList:refList:IArrayPoly:Generic:d0:a1:c1:v1 / refList.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.ints.nextF","v":"floats:floats:vector:Generic:d0:a1:c1:v1"}
+{"k":"step.ints.nextVisF","v":"floats:floats:vector:Generic:d0:a1:c1:v1"}
+{"k":"step.ints.nextT","v":"ints.Array:Array:Array:Generic:d0:a1:c1:v1"}
+{"k":"step.ints.nextVisT","v":"ints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.intsArr.nextF","v":"floats:floats:vector:Generic:d0:a1:c1:v1"}
+{"k":"step.intsArr.nextVisF","v":"floats:floats:vector:Generic:d0:a1:c1:v1"}
+{"k":"step.intsArr.nextT","v":"ints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.intsArr.nextVisT","v":"ints.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.intsSize.nextF","v":"ints.Array.data[0]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"step.intsSize.nextVisF","v":"ints.Array.data[0]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"step.ascii.nextT","v":"ascii.Array:Array:Array:Generic:d0:a1:c1:v0"}
+{"k":"step.ascii.nextVisT","v":"utf8:utf8:string:String:d0:a1:c1:v0"}
+{"k":"step.asciiArr.nextT","v":"ascii.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.asciiArr.nextVisT","v":"utf8:utf8:string:String:d0:a1:c1:v0"}
+{"k":"step.asciiArr.nextF","v":"utf8:utf8:string:String:d0:a1:c1:v0"}
+{"k":"step.asciiArr.nextVisF","v":"utf8:utf8:string:String:d0:a1:c1:v0"}
+{"k":"step.hiddenInts.nextVisT","v":"refArray:refArray:IArrayPoly:Generic:d0:a1:c1:v1"}
+{"k":"step.hiddenIntsArr.nextVisT","v":"refArray:refArray:IArrayPoly:Generic:d0:a1:c1:v1"}
+{"k":"step.emptyInts.nextVisT","v":"emptyInts.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"step.emptyIntsSize.nextVisF","v":"emptyList:emptyList:OuterItem:Generic:d0:a1:c1:v1"}
+{"k":"beh.items.self","v":"items|n=items|dn=Items|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"beh.items.Array","v":"items.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=int"}
+{"k":"beh.items.size","v":"items.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=int"}
+{"k":"beh.items.data0","v":"items.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.items.arrRelSize","v":"items.Array.size|d=1|t=ArraySize"}
+{"k":"beh.items.arrRelData0","v":"items.Array.data[0]|d=1|t=int"}
+{"k":"beh.items.elem0","v":"items.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.items.arrElem0","v":"items.Array.data[0]|n=data|dn=Element 0|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.items.nextAll","v":"items:items:vector:Generic:d0:a1:c1:v1 / items.Array:Array:Array:Generic:d0:a1:c1:v1 / items.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / items.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / items.Array.data[1]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"beh.items.nextVis","v":"items:items:vector:Generic:d0:a1:c1:v1 / items.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / items.Array.data[0]:data:int:Integer:d1:a0:c0:v0 / items.Array.data[1]:data:int:Integer:d1:a0:c0:v0"}
+{"k":"beh.label.self","v":"label|n=label|dn=Label|t=string|pt=String|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=char"}
+{"k":"beh.label.Array","v":"label.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=1|msz=1|et=char"}
+{"k":"beh.label.size","v":"label.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=char"}
+{"k":"beh.label.data0","v":"label.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.label.arrRelSize","v":"label.Array.size|d=1|t=ArraySize"}
+{"k":"beh.label.arrRelData0","v":"label.Array.data[0]|d=1|t=char"}
+{"k":"beh.label.elem0","v":"label.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.label.arrElem0","v":"label.Array.data[0]|n=data|dn=Element 0|t=char|pt=Integer|nt=Unknown|d=1|arr=0|fb=0|c=0|vc=0"}
+{"k":"beh.label.nextAll","v":"label:label:string:String:d0:a1:c1:v0 / label.Array:Array:Array:Generic:d0:a1:c1:v0 / label.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / label.Array.data[0]:data:char:Integer:d1:a0:c0:v0"}
+{"k":"beh.label.nextVis","v":"label:label:string:String:d0:a1:c1:v0"}
+{"k":"builtin.go.m_Component.self","v":"m_Component|n=m_Component|dn=Component|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=3|msz=3|et=ComponentPair"}
+{"k":"builtin.go.m_Component.Array","v":"m_Component.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=3|msz=3|et=ComponentPair"}
+{"k":"builtin.go.m_Component.size","v":"m_Component.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=ComponentPair"}
+{"k":"builtin.go.m_Component.data0","v":"m_Component.Array.data[0]|n=data|dn=Element 0|t=ComponentPair|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.go.m_Component.arrRelSize","v":"m_Component.Array.size|d=1|t=ArraySize"}
+{"k":"builtin.go.m_Component.arrRelData0","v":"m_Component.Array.data[0]|d=1|t=ComponentPair"}
+{"k":"builtin.go.m_Component.elem0","v":"m_Component.Array.data[0]|n=data|dn=Element 0|t=ComponentPair|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.go.m_Component.arrElem0","v":"m_Component.Array.data[0]|n=data|dn=Element 0|t=ComponentPair|pt=Generic|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.go.m_Component.nextAll","v":"m_Component:m_Component:vector:Generic:d0:a1:c1:v0 / m_Component.Array:Array:Array:Generic:d0:a1:c1:v0 / m_Component.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / m_Component.Array.data[0]:data:ComponentPair:Generic:d1:a0:c1:v0 / m_Component.Array.data[0].component:component:PPtr<Component>:ObjectReference:d2:a0:c1:v0 / m_Component.Array.data[0].component.m_FileID:m_FileID:int:Integer:d3:a0:c0:v0 / m_Component.Array.data[0].component.m_PathID:m_PathID:long:Integer:d3:a0:c0:v0 / m_Component.Array.data[1]:data:ComponentPair:Generic:d1:a0:c1:v0 / m_Component.Array.data[1].component:component:PPtr<Component>:ObjectReference:d2:a0:c1:v0 / m_Component.Array.data[1].component.m_FileID:m_FileID:int:Integer:d3:a0:c0:v0 / m_Component.Array.data[1].component.m_PathID:m_PathID:long:Integer:d3:a0:c0:v0 / m_Component.Array.data[2]:data:ComponentPair:Generic:d1:a0:c1:v0 / m_Component.Array.data[2].component:component:PPtr<Component>:ObjectReference:d2:a0:c1:v0 / m_Component.Array.data[2].component.m_FileID:m_FileID:int:Integer:d3:a0:c0:v0 / m_Component.Array.data[2].component.m_PathID:m_PathID:long:Integer:d3:a0:c0:v0"}
+{"k":"builtin.go.m_Component.nextVis","v":"m_Component:m_Component:vector:Generic:d0:a1:c1:v0"}
+{"k":"builtin.tr.m_Children.self","v":"m_Children|n=m_Children|dn=Children|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=PPtr<Transform>"}
+{"k":"builtin.tr.m_Children.Array","v":"m_Children.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=0|sz=2|msz=2|et=PPtr<Transform>"}
+{"k":"builtin.tr.m_Children.size","v":"m_Children.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=PPtr<Transform>"}
+{"k":"builtin.tr.m_Children.data0","v":"m_Children.Array.data[0]|n=data|dn=Element 0|t=PPtr<Transform>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.tr.m_Children.arrRelSize","v":"m_Children.Array.size|d=1|t=ArraySize"}
+{"k":"builtin.tr.m_Children.arrRelData0","v":"m_Children.Array.data[0]|d=1|t=PPtr<Transform>"}
+{"k":"builtin.tr.m_Children.elem0","v":"m_Children.Array.data[0]|n=data|dn=Element 0|t=PPtr<Transform>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.tr.m_Children.arrElem0","v":"m_Children.Array.data[0]|n=data|dn=Element 0|t=PPtr<Transform>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.tr.m_Children.nextAll","v":"m_Children:m_Children:vector:Generic:d0:a1:c1:v0 / m_Children.Array:Array:Array:Generic:d0:a1:c1:v0 / m_Children.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / m_Children.Array.data[0]:data:PPtr<Transform>:ObjectReference:d1:a0:c1:v0 / m_Children.Array.data[0].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / m_Children.Array.data[0].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0 / m_Children.Array.data[1]:data:PPtr<Transform>:ObjectReference:d1:a0:c1:v0 / m_Children.Array.data[1].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / m_Children.Array.data[1].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0"}
+{"k":"builtin.tr.m_Children.nextVis","v":"m_Children:m_Children:vector:Generic:d0:a1:c1:v0"}
+{"k":"builtin.mr.m_Materials.self","v":"m_Materials|n=m_Materials|dn=Materials|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=PPtr<Material>"}
+{"k":"builtin.mr.m_Materials.Array","v":"m_Materials.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=PPtr<Material>"}
+{"k":"builtin.mr.m_Materials.size","v":"m_Materials.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=PPtr<Material>"}
+{"k":"builtin.mr.m_Materials.data0","v":"m_Materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.mr.m_Materials.arrRelSize","v":"m_Materials.Array.size|d=1|t=ArraySize"}
+{"k":"builtin.mr.m_Materials.arrRelData0","v":"m_Materials.Array.data[0]|d=1|t=PPtr<Material>"}
+{"k":"builtin.mr.m_Materials.elem0","v":"m_Materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.mr.m_Materials.arrElem0","v":"m_Materials.Array.data[0]|n=data|dn=Element 0|t=PPtr<Material>|pt=ObjectReference|nt=Unknown|d=1|arr=0|fb=0|c=1|vc=0"}
+{"k":"builtin.mr.m_Materials.nextAll","v":"m_Materials:m_Materials:vector:Generic:d0:a1:c1:v1 / m_Materials.Array:Array:Array:Generic:d0:a1:c1:v1 / m_Materials.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / m_Materials.Array.data[0]:data:PPtr<Material>:ObjectReference:d1:a0:c1:v0 / m_Materials.Array.data[0].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / m_Materials.Array.data[0].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0 / m_Materials.Array.data[1]:data:PPtr<Material>:ObjectReference:d1:a0:c1:v0 / m_Materials.Array.data[1].m_FileID:m_FileID:int:Integer:d2:a0:c0:v0 / m_Materials.Array.data[1].m_PathID:m_PathID:long:Integer:d2:a0:c0:v0"}
+{"k":"builtin.mr.m_Materials.nextVis","v":"m_Materials:m_Materials:vector:Generic:d0:a1:c1:v1 / m_Materials.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0 / m_Materials.Array.data[0]:data:PPtr<Material>:ObjectReference:d1:a0:c1:v0 / m_Materials.Array.data[1]:data:PPtr<Material>:ObjectReference:d1:a0:c1:v0"}
+{"k":"builtin.sprite.m_ScriptableObjects.self","v":"m_ScriptableObjects|n=m_ScriptableObjects|dn=Scriptable Objects|t=vector|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=PPtr<MonoBehaviour>"}
+{"k":"builtin.sprite.m_ScriptableObjects.Array","v":"m_ScriptableObjects.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=0|arr=1|fb=0|c=1|vc=1|sz=0|msz=0|et=PPtr<MonoBehaviour>"}
+{"k":"builtin.sprite.m_ScriptableObjects.size","v":"m_ScriptableObjects.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|et=PPtr<MonoBehaviour>"}
+{"k":"builtin.sprite.m_ScriptableObjects.data0","v":"null"}
+{"k":"builtin.sprite.m_ScriptableObjects.arrRelSize","v":"m_ScriptableObjects.Array.size|d=1|t=ArraySize"}
+{"k":"builtin.sprite.m_ScriptableObjects.arrRelData0","v":"null"}
+{"k":"builtin.sprite.m_ScriptableObjects.nextAll","v":"m_ScriptableObjects:m_ScriptableObjects:vector:Generic:d0:a1:c1:v1 / m_ScriptableObjects.Array:Array:Array:Generic:d0:a1:c1:v1 / m_ScriptableObjects.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"builtin.sprite.m_ScriptableObjects.nextVis","v":"m_ScriptableObjects:m_ScriptableObjects:vector:Generic:d0:a1:c1:v1 / m_ScriptableObjects.Array.size:size:ArraySize:ArraySize:d1:a0:c0:v0"}
+{"k":"builtin.mat.floats.self","v":"m_SavedProperties.m_Floats|n=m_Floats|dn=Floats|t=map|pt=Generic|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=pair"}
+{"k":"builtin.mat.floats.Array","v":"m_SavedProperties.m_Floats.Array|n=Array|dn=Array|t=Array|pt=Generic|nt=Unknown|d=1|arr=1|fb=0|c=1|vc=1|sz=2|msz=2|et=pair"}
+{"k":"builtin.mat.floats.size","v":"m_SavedProperties.m_Floats.Array.size|n=size|dn=Size|t=ArraySize|pt=ArraySize|nt=Int32|d=2|arr=0|fb=0|c=0|vc=0|et=pair"}
+{"k":"enum.field","v":"ints.Array.data[0]=10,ints.Array.data[1]=20"}
+{"k":"enum.Array","v":"ints.Array.data[0]=10,ints.Array.data[1]=20"}
+{"k":"mut.growField","v":"4:[10,20,20,20]|d3=1"}
+{"k":"mut.insertField","v":"5:[10,77,20,20,20]"}
+{"k":"mut.deleteField","v":"4:[77,20,20,20]"}
+{"k":"mut.resizeArr","v":"3:[77,20,20]"}
+{"k":"mut.insertArr","v":"4:[55,77,20,20]"}
+{"k":"mut.deleteArr","v":"3:[55,77,20]"}
+{"k":"mut.moveArr","v":"1|3:[77,20,55]"}
+{"k":"mut.sizeProp","v":"2:[77,20]"}
+{"k":"mut.beforeApply","v":"10,20"}
+{"k":"mut.afterApply","v":"77,20"}
+{"k":"mut.emptyGrow","v":"emptyInts.Array.data[1]|n=data|dn=Element 1|t=int|pt=Integer|nt=Int32|d=1|arr=0|fb=0|c=0|vc=0|v=0"}
+{"k":"mut.strWrite","v":"3|3|90|d=1"}
+{"k":"mut.strApplied","v":"XYZ"}
+{"k":"mut.mrBeforeApply","v":"2"}
+{"k":"mut.mrAfterApply","v":"3|MatA"}
+{"k":"multi.ints","v":"1|1"}
+{"k":"multi.intsArr","v":"1|1"}
+{"k":"multi.str","v":"2|2"}
+{"k":"multi.strArr","v":"2|2"}
+{"k":"complete","v":true}
