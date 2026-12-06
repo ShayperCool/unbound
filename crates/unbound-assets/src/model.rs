@@ -54,6 +54,10 @@ use std::{
 use unbound_compat::{EditorSort, MtlRules, UnityVersion};
 use unbound_yaml::{ObjectRef, Value};
 
+pub use descriptions::{
+    AnimatedUserProperty, CameraDescription, LightDescription, ModelCamera, ModelLight,
+    ModelTakeInfo, NodeDescription,
+};
 pub use materials::{MaterialDescription, TextureDescription};
 
 /// File extensions Unity's ModelImporter handles that this importer reads.
@@ -236,6 +240,22 @@ pub struct ModelSettings {
     /// whose transforms an optimized hierarchy keeps.
     #[serde(default)]
     pub extra_exposed_transform_paths: Vec<String>,
+    /// `meshes.importCameras`: import FBX camera attributes as `Camera` components.
+    #[serde(default = "default_true")]
+    pub import_cameras: bool,
+    /// `meshes.importLights`: import FBX light attributes as `Light` components.
+    #[serde(default = "default_true")]
+    pub import_lights: bool,
+    /// `meshes.importPhysicalCameras`: enable physical camera properties for FocalLength cameras.
+    #[serde(default = "default_true")]
+    pub import_physical_cameras: bool,
+    /// `animations.importAnimatedCustomProperties`: import animated FBX user properties.
+    #[serde(default)]
+    pub import_animated_custom_properties: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `meshes.secondaryUV*`: the lightmap UV unwrap settings (`ModelImporter.secondaryUV*`).
@@ -377,6 +397,14 @@ impl ModelSettings {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect(),
+            import_cameras: boolean(imp, "meshes.importCameras").unwrap_or(true),
+            import_lights: boolean(imp, "meshes.importLights").unwrap_or(true),
+            import_physical_cameras: boolean(imp, "meshes.importPhysicalCameras").unwrap_or(true),
+            import_animated_custom_properties: boolean(
+                imp,
+                "animations.importAnimatedCustomProperties",
+            )
+            .unwrap_or(false),
         }
     }
 }
@@ -409,6 +437,10 @@ pub struct ModelNode {
     pub game_object: FileId,
     pub transform: FileId,
     pub renderer: Option<ModelRenderer>,
+    #[serde(default)]
+    pub camera: Option<ModelCamera>,
+    #[serde(default)]
+    pub light: Option<ModelLight>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,6 +888,12 @@ pub struct ImportedModel {
     /// node's index and its properties in the file's order.
     #[serde(default)]
     pub user_properties: Vec<(u32, Vec<UserProperty>)>,
+    /// Animated FBX user-defined property curves for `OnPostprocessGameObjectWithAnimatedUserProperties`.
+    #[serde(default)]
+    pub animated_user_properties: Vec<AnimatedUserProperty>,
+    /// Animation takes present in the file (`ModelImporter.defaultClipAnimations`).
+    #[serde(default)]
+    pub takes: Vec<ModelTakeInfo>,
     /// The name of the file's single top-level node when it became the root (which is named
     /// after the file).
     #[serde(default)]
@@ -1049,7 +1087,8 @@ impl Importer for ModelImporter {
     // (`.blend` files, imported since, had no entries before: their key also holds Blender's.)
     // 64: a file whose content does not read imports as an empty file of its format (`read_error`).
     // 65: `source_avatar` also reads Unity 6000.0 `lastHumanDescriptionAvatarSource`.
-    const VERSION: u32 = 65;
+    // 66: FBX cameras, lights, CameraDescription/LightDescription, takes, and animated user properties.
+    const VERSION: u32 = 66;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1472,6 +1511,8 @@ fn import_with(
             settings: settings.clone(),
             warnings,
             user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
             root_node_name: None,
             file_id_table: table.clone(),
             read_error,
@@ -1525,6 +1566,7 @@ fn import_with(
             .iter()
             .any(|p| (p.flags & ufbx::PropFlags::USER_DEFINED).any())
     });
+    let mut prop_order_map: HashMap<u32, Vec<String>> = HashMap::new();
     if has_user_properties {
         let with_dom;
         let dom_scene = if reads_fbx_smoothing || is_obj {
@@ -1533,19 +1575,27 @@ fn import_with(
             with_dom = load(bytes, false, true).map_err(|e| anyhow!("{}", e.description))?;
             &with_dom
         };
-        let order = property_order(dom_scene);
+        prop_order_map = property_order(dom_scene);
         builder.model.user_properties = builder
             .sources
             .iter()
             .enumerate()
             .filter_map(|(index, node)| {
-                let names = order.get(&node.element.element_id).map(Vec::as_slice);
+                let names = prop_order_map
+                    .get(&node.element.element_id)
+                    .map(Vec::as_slice);
                 let properties = node_user_properties(node, names);
                 (!properties.is_empty()).then_some((index as u32, properties))
             })
             .collect();
     }
     builder.model.file_order = builder.file_order(root);
+    let unit_scale_factor = if is_obj || scene.settings.unit_meters <= 0.0 {
+        1.0
+    } else {
+        (scene.settings.unit_meters * 100.0) as f32
+    };
+    builder.add_cameras_and_lights(&mut ids, unit_scale_factor);
     builder.add_renderers(&mut ids)?;
     if let Some(conversion) = conversion {
         for (node, source) in builder.model.nodes.iter_mut().zip(&builder.sources) {
@@ -1635,6 +1685,18 @@ fn import_with(
     }
     let mut model = builder.model;
     model.clips = clips;
+    model.takes = descriptions::extract_takes(&scene);
+    if settings.import_animation
+        && settings.animation_type != 0
+        && settings.import_animated_custom_properties
+    {
+        model.animated_user_properties = descriptions::extract_animated_user_properties(
+            &scene,
+            &builder.sources,
+            &model.file_order,
+            &prop_order_map,
+        );
+    }
     skinned_bounds::set_skinned_local_bounds(&mut model, &paths);
     // Legacy clips under Keyframe Reduction and Compression play their rotation curves as
     // stored packed, and under the value other rig types call Optimal too. The skinned bounds
@@ -1670,11 +1732,6 @@ fn import_with(
         model
             .warnings
             .push("material animation is not imported (the clips do not animate materials)".into());
-    }
-    if !scene.cameras.is_empty() || !scene.lights.is_empty() {
-        model
-            .warnings
-            .push("cameras and lights are imported as empty nodes".into());
     }
     Ok(model)
 }
@@ -2037,6 +2094,8 @@ impl<'a> Builder<'a> {
             game_object: game_object.into(),
             transform: transform.into(),
             renderer: None,
+            camera: None,
+            light: None,
         });
         if let Some(parent) = parent {
             self.model.nodes[parent as usize].children.push(index);
@@ -2051,6 +2110,48 @@ impl<'a> Builder<'a> {
         }
         for child in children {
             self.add_node(child, Some(index), ids);
+        }
+    }
+
+    /// Attaches imported `Camera` and `Light` components (and their descriptions) to nodes whose
+    /// source FBX node carries a camera or light attribute, when the corresponding importer
+    /// setting is enabled.
+    fn add_cameras_and_lights(&mut self, ids: &mut FileIdAllocator, unit_scale_factor: f32) {
+        for index in 0..self.sources.len() {
+            let source = self.sources[index];
+            let node = &self.model.nodes[index];
+            let is_root = node.parent.is_none();
+            let key = if is_root {
+                ROOT_NODE_NAME.to_string()
+            } else {
+                node.name.clone()
+            };
+            let path = self.stable_path(index as u32);
+            let camera = if self.settings.import_cameras {
+                source.camera.as_deref().map(|cam| {
+                    let fid = self.hierarchy_id(ids, class::CAMERA, "Camera", &key, &path);
+                    descriptions::extract_camera(
+                        cam,
+                        self.scale,
+                        unit_scale_factor,
+                        self.settings.import_physical_cameras,
+                        fid.into(),
+                    )
+                })
+            } else {
+                None
+            };
+            let light = if self.settings.import_lights {
+                source.light.as_deref().map(|light| {
+                    let fid = self.hierarchy_id(ids, class::LIGHT, "Light", &key, &path);
+                    descriptions::extract_light(light, self.scale, fid.into())
+                })
+            } else {
+                None
+            };
+            let node = &mut self.model.nodes[index];
+            node.camera = camera;
+            node.light = light;
         }
     }
 
@@ -4494,6 +4595,7 @@ fn bone_weight(skin: &ufbx::SkinDeformer, vertex: usize) -> BoneWeight {
 mod axes;
 pub mod blend;
 pub mod curves;
+mod descriptions;
 mod fbx_smoothing;
 pub mod lightmap_uv;
 mod materials;

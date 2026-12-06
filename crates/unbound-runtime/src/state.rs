@@ -2004,13 +2004,98 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .filter_map(|i| model.nodes.get(*i as usize))
                 .map(|n| n.game_object.id.to_string())
                 .collect();
+            let serialize_desc = |d: &unbound_assets::model::NodeDescription| {
+                json!({
+                    "floats": d.floats.iter().map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
+                    "ints": d.ints.iter().map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
+                    "vectors": d.vectors.iter().map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
+                    "strings": d.strings.iter().map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
+                })
+            };
+            let cameras: Vec<serde_json::Value> = model
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    let cam = node.camera.as_ref()?;
+                    Some(json!({
+                        "gameObject": node.game_object.id.to_string(),
+                        "description": serialize_desc(&cam.description),
+                    }))
+                })
+                .collect();
+            let lights: Vec<serde_json::Value> = model
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    let light = node.light.as_ref()?;
+                    Some(json!({
+                        "gameObject": node.game_object.id.to_string(),
+                        "description": serialize_desc(&light.description),
+                    }))
+                })
+                .collect();
+            let animated_user_properties: Vec<serde_json::Value> = model
+                .animated_user_properties
+                .iter()
+                .filter_map(|prop| {
+                    let go = model.nodes.get(prop.node as usize)?.game_object.id;
+                    let keys: Vec<serde_json::Value> = prop
+                        .keys
+                        .iter()
+                        .map(|k| json!([k.time, k.value, k.in_slope, k.out_slope]))
+                        .collect();
+                    Some(json!({
+                        "gameObject": go.to_string(),
+                        "take": prop.take,
+                        "name": prop.name,
+                        "keys": keys,
+                    }))
+                })
+                .collect();
+            let takes: Vec<serde_json::Value> = model
+                .takes
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "firstFrame": t.first_frame,
+                        "lastFrame": t.last_frame,
+                        "sampleRate": t.sample_rate,
+                    })
+                })
+                .collect();
             Ok(json!({
                 "nodes": nodes,
                 "rootNodeName": model.root_node_name,
                 "fileOrder": file_order,
                 "sorted": model.settings.sort_hierarchy_by_name,
+                "cameras": cameras,
+                "lights": lights,
+                "animatedUserProperties": animated_user_properties,
+                "takes": takes,
             })
             .to_string())
+        }
+        "model-takes" => {
+            #[derive(Deserialize)]
+            struct Request {
+                guid: String,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let model = imported_model(Guid::parse(&r.guid).context("bad guid")?)?;
+            let takes: Vec<serde_json::Value> = model
+                .takes
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "firstFrame": t.first_frame,
+                        "lastFrame": t.last_frame,
+                        "sampleRate": t.sample_rate,
+                    })
+                })
+                .collect();
+            Ok(json!({ "takes": takes }).to_string())
         }
         "model-child-order" => {
             // The order the importer sorts children with these names into.

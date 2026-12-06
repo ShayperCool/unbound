@@ -486,6 +486,8 @@ mod tests {
                 source: FileIdSource::Derived,
             },
             renderer: None,
+            camera: None,
+            light: None,
         }
     }
 
@@ -591,6 +593,8 @@ mod tests {
             settings: ModelSettings::read(&meta),
             warnings: Vec::new(),
             user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
             root_node_name: None,
             file_id_table: Default::default(),
             read_error: None,

@@ -347,6 +347,8 @@ fn bind_pose_conversion_mirrors_and_scales() {
             settings: builder_settings.clone(),
             warnings: Vec::new(),
             user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
             root_node_name: None,
             file_id_table: Default::default(),
             read_error: None,
@@ -2534,4 +2536,109 @@ fn model_settings_reads_last_human_description_avatar_source() {
         "ModelImporter:\n  serializedVersion: 22200\n  lastHumanDescriptionAvatarSource: {instanceID: 0}\n",
     );
     assert!(ModelSettings::read(&null_ref).source_avatar.is_none());
+}
+
+#[test]
+fn fbx_cameras_lights_and_animated_user_properties_import_as_measured() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/assetpostprocessors2/Assets/Models");
+    let fbx = std::fs::read(dir.join("FullModel.fbx")).expect("FullModel.fbx");
+    let full_meta =
+        meta(&std::fs::read_to_string(dir.join("FullModel.fbx.meta")).expect("FullModel.fbx.meta"));
+    let model = ModelImporter::default()
+        .import(Path::new("Assets/Models/FullModel.fbx"), &fbx, &full_meta)
+        .expect("import FullModel.fbx");
+
+    // Perspective physical camera (ACam)
+    let acam = model
+        .nodes
+        .iter()
+        .find(|n| n.name == "ACam")
+        .and_then(|n| n.camera.as_ref())
+        .expect("ACam camera");
+    assert!(!acam.orthographic);
+    assert!(acam.use_physical_properties);
+    assert!((acam.near_clip_plane - 50.0).abs() < 1e-3);
+    assert!((acam.far_clip_plane - 25000.0).abs() < 1e-1);
+    assert!((acam.field_of_view - 37.8493).abs() < 1e-3);
+    assert!((acam.orthographic_size - 3.4286).abs() < 1e-3);
+    assert!((acam.focal_length - 35.0).abs() < 1e-3);
+    assert!((acam.sensor_size[0] - 36.0).abs() < 1e-2);
+    assert!((acam.sensor_size[1] - 24.0).abs() < 1e-2);
+    assert!((acam.lens_shift[0] - 0.0706).abs() < 1e-3);
+    assert!((acam.lens_shift[1] - -0.0529).abs() < 1e-3);
+    assert!((acam.focus_distance - 12.5).abs() < 1e-3);
+    assert_eq!(acam.gate_fit, 1);
+
+    // Orthographic camera (OrthoCam)
+    let ortho = model
+        .nodes
+        .iter()
+        .find(|n| n.name == "OrthoCam")
+        .and_then(|n| n.camera.as_ref())
+        .expect("OrthoCam camera");
+    assert!(ortho.orthographic);
+    assert!(!ortho.use_physical_properties);
+    assert!((ortho.near_clip_plane - 25.0).abs() < 1e-3);
+    assert!((ortho.far_clip_plane - 10000.0).abs() < 1e-1);
+    assert!((ortho.orthographic_size - 5.7735).abs() < 1e-3);
+
+    // Spot, Directional, and Point lights
+    let spot = model
+        .nodes
+        .iter()
+        .find(|n| n.name == "BLight")
+        .and_then(|n| n.light.as_ref())
+        .expect("BLight");
+    assert_eq!(spot.light_type, 0);
+    assert!((spot.intensity - 2.0).abs() < 1e-4);
+    assert!((spot.range - 15.0).abs() < 1e-4);
+    assert!((spot.spot_angle - 40.0).abs() < 1e-4);
+    assert_eq!(spot.shadows, 1);
+
+    let dir_light = model
+        .nodes
+        .iter()
+        .find(|n| n.name == "DirLight")
+        .and_then(|n| n.light.as_ref())
+        .expect("DirLight");
+    assert_eq!(dir_light.light_type, 1);
+    assert!((dir_light.intensity - 1.5).abs() < 1e-4);
+    assert_eq!(dir_light.shadows, 0);
+
+    let point = model
+        .nodes
+        .iter()
+        .find(|n| n.name == "PointLight")
+        .and_then(|n| n.light.as_ref())
+        .expect("PointLight");
+    assert_eq!(point.light_type, 2);
+    assert!((point.intensity - 0.5).abs() < 1e-4);
+    assert!((point.range - 12.0).abs() < 1e-4);
+    assert_eq!(point.shadows, 1);
+
+    // Animated user properties: only A+U properties are extracted, never A-only non-user props.
+    let anim_names: Vec<&str> = model
+        .animated_user_properties
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(anim_names, vec!["animWeight", "animRetarget"]);
+    assert_eq!(model.takes.len(), 1);
+    assert_eq!(model.takes[0].name, "Take001");
+
+    // Control: disabling importCameras / importLights / importAnimatedCustomProperties omits them.
+    let disabled_meta = meta(
+        &std::fs::read_to_string(dir.join("NoCamLight.fbx.meta")).expect("NoCamLight.fbx.meta"),
+    );
+    let disabled = ModelImporter::default()
+        .import(
+            Path::new("Assets/Models/NoCamLight.fbx"),
+            &fbx,
+            &disabled_meta,
+        )
+        .expect("import NoCamLight.fbx");
+    assert!(disabled.nodes.iter().all(|n| n.camera.is_none()));
+    assert!(disabled.nodes.iter().all(|n| n.light.is_none()));
+    assert!(disabled.animated_user_properties.is_empty());
 }
