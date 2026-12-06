@@ -544,14 +544,26 @@ public class InputPlatformProbe : MonoBehaviour
                 yield return null;
             }
 
-            // Locked cursor: warp, confirm position and zero delta, then inject the Quartz-style
-            // first post-warp event (warp jump + physical delta (12, -7)) followed by a second
-            // physical delta (5, -3) and verify both backends subtract the warp jump once while
-            // keeping the cursor locked at the warped position.
+            // Confined + warp in the same frame: macOS does not support confinement, so cursor stays
+            // associated (`assoc 1` after warp) while Cursor.lockState reports Confined (2).
+            Cursor.lockState = CursorLockMode.Confined;
+            Mouse.current.WarpCursorPosition(new Vector2(180, 100));
+            yield return null;
+            Add("confinedWarp.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("confinedWarp.legacy", V(Input.mousePosition));
+            Add("confinedWarp.mouse", V(Mouse.current.position.ReadValue()));
+
+            // Same-frame Locked + warp: must disassociate BEFORE warping (never calling assoc 1),
+            // then a settled locked warp, then locked motion checks. Recording beforeLockPoints
+            // before the first locked warp verifies cumulative multi-warp jump subtraction too.
             Vector2 beforeLockPoints = ReadMacHostMousePoints();
             Cursor.lockState = CursorLockMode.Locked;
+            Mouse.current.WarpCursorPosition(new Vector2(160, 96));
             yield return null;
-            yield return null;
+            Add("sameFrameLocked.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("sameFrameLocked.legacy", V(Input.mousePosition));
+            Add("sameFrameLocked.mouse", V(Mouse.current.position.ReadValue()));
+
             Mouse.current.WarpCursorPosition(new Vector2(200, 110));
             yield return null;
             Vector2 afterLockPoints = ReadMacHostMousePoints();

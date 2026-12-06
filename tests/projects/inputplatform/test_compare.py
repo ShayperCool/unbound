@@ -186,6 +186,12 @@ class ComparatorTests(unittest.TestCase):
             'unlockedMotion.after.mouse': [260, 152],
             'unlockedMotion.after.delta': [20, 12],
             'unlockedMotion.after.legacyDelta': [20, 12],
+            'confinedWarp.lock': 2,
+            'confinedWarp.legacy': [180, 100],
+            'confinedWarp.mouse': [180, 100],
+            'sameFrameLocked.lock': 1,
+            'sameFrameLocked.legacy': [160, 96],
+            'sameFrameLocked.mouse': [160, 96],
             'lockedMotion.warped.legacy': [200, 110],
             'lockedMotion.warped.mouse': [200, 110],
             'lockedMotion.warped.delta': [0, 0],
@@ -199,6 +205,7 @@ class ComparatorTests(unittest.TestCase):
             'lockedMotion.second.delta': [5, 3],
             'lockedMotion.second.legacyDelta': [5, 3],
             'hostVerify.logs': [],
+            'complete': True,
         }
         self.assertEqual([], macos_warp.verify_host_capture(good))
 
@@ -212,11 +219,35 @@ class ComparatorTests(unittest.TestCase):
         bad_locked['lockedMotion.after.delta'] = [0, 0]
         self.assertTrue(any('lockedMotion.after.delta' in e for e in macos_warp.verify_host_capture(bad_locked)))
 
-        # CoreGraphics call trace verification: unlocked warps re-associate; locked warp does not.
+        # Missing key + corrupted value + invalid hidpi.screen + unexpected extra key are ALL reported together.
+        bad_concurrent = copy.deepcopy(good)
+        del bad_concurrent['lockedMotion.second.delta']
+        bad_concurrent['lockedMotion.after.delta'] = [99, 99]
+        bad_concurrent['hidpi.screen'] = [0, 0]
+        bad_concurrent['unexpected.extra'] = 123
+        concurrent_errors = macos_warp.verify_host_capture(bad_concurrent)
+        self.assertTrue(any('lockedMotion.second.delta' in e and 'missing' in e for e in concurrent_errors), concurrent_errors)
+        self.assertTrue(any('lockedMotion.after.delta' in e for e in concurrent_errors), concurrent_errors)
+        self.assertTrue(any('hidpi.screen' in e for e in concurrent_errors), concurrent_errors)
+        self.assertTrue(any('unexpected.extra' in e for e in concurrent_errors), concurrent_errors)
+
+        # Invalid hidpi.scale does not hide other failures.
+        bad_scale_and_delta = copy.deepcopy(good)
+        bad_scale_and_delta['hidpi.scale'] = True
+        bad_scale_and_delta['lockedMotion.after.delta'] = [0, 0]
+        scale_errors = macos_warp.verify_host_capture(bad_scale_and_delta)
+        self.assertTrue(any('hidpi.scale' in e for e in scale_errors), scale_errors)
+        self.assertTrue(any('lockedMotion.after.delta' in e for e in scale_errors), scale_errors)
+
+        # CoreGraphics call trace verification: unlocked & Confined warps re-associate;
+        # same-frame Locked warp disassociates before warping and neither locked warp re-associates.
         good_trace = [
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
+            'warp -1342.00 1310.00', 'assoc 1',
+            'assoc 0',
+            'warp -1352.00 1312.50',
             'assoc 0',
             'warp -1332.00 1305.00',
             'marker before_unlock',
@@ -228,20 +259,32 @@ class ComparatorTests(unittest.TestCase):
             'warp -1372.00 1320.00',
             'warp -1312.00 1290.00',
             'warp -1452.00 1320.00',
-            'assoc 0', 'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
+            'warp -1342.00 1310.00',
+            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
+        ]))
+        # Same-frame locked warp running BEFORE assoc 0 fails (only 1 warp while disassociated).
+        self.assertTrue(macos_warp.verify_cg_trace([
+            'warp -1372.00 1320.00', 'assoc 1',
+            'warp -1312.00 1290.00', 'assoc 1',
+            'warp -1452.00 1320.00', 'assoc 1',
+            'warp -1342.00 1310.00', 'assoc 1',
+            'warp -1352.00 1312.50', 'assoc 0',
+            'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
         ]))
         # Locked warp calling assoc 1 before before_unlock fails (even with no second assoc 1).
         self.assertTrue(macos_warp.verify_cg_trace([
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
-            'assoc 0', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock', 'assoc 1',
+            'warp -1342.00 1310.00', 'assoc 1',
+            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock', 'assoc 1',
         ]))
         self.assertTrue(macos_warp.verify_cg_trace([
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
-            'assoc 0', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock',
+            'warp -1342.00 1310.00', 'assoc 1',
+            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock',
         ]))
 
 
