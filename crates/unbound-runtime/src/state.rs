@@ -2064,6 +2064,19 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                     })
                 })
                 .collect();
+            let clips: Vec<serde_json::Value> = model
+                .clips
+                .iter()
+                .filter(|c| !c.preview)
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "takeStart": c.take_start,
+                        "length": c.length,
+                        "sampleRate": c.sample_rate,
+                    })
+                })
+                .collect();
             Ok(json!({
                 "nodes": nodes,
                 "rootNodeName": model.root_node_name,
@@ -2073,6 +2086,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 "lights": lights,
                 "animatedUserProperties": animated_user_properties,
                 "takes": takes,
+                "clips": clips,
             })
             .to_string())
         }
@@ -2095,7 +2109,20 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                     })
                 })
                 .collect();
-            Ok(json!({ "takes": takes }).to_string())
+            let clips: Vec<serde_json::Value> = model
+                .clips
+                .iter()
+                .filter(|c| !c.preview)
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "takeStart": c.take_start,
+                        "length": c.length,
+                        "sampleRate": c.sample_rate,
+                    })
+                })
+                .collect();
+            Ok(json!({ "takes": takes, "clips": clips }).to_string())
         }
         "model-child-order" => {
             // The order the importer sorts children with these names into.
