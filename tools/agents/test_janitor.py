@@ -695,6 +695,102 @@ class JanitorTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 janitor.link_walk([link_dir], index_root=self.cache)
 
+    def test_link_walk_does_not_descend_into_filesystem_root_or_virtual_filesystems(self):
+        links_dir = self.root/'sys-links'
+        links_dir.mkdir()
+        outside = self.root/'normal-outside'
+        outside.mkdir()
+        target_file = self.root/'real-target'
+        target_file.write_text('keep')
+        (outside/'nested-link').symlink_to(target_file)
+        (links_dir/'normal-link').symlink_to(outside)
+        (links_dir/'root-link').symlink_to('/')
+        (links_dir/'relative-root-link').symlink_to(os.path.join(*(['..'] * 25)))
+        virtual_links = []
+        for virtual in janitor.VIRTUAL_FILESYSTEMS:
+            if Path(virtual).is_dir():
+                name = f'virtual-{virtual.strip("/")}'
+                (links_dir/name).symlink_to(virtual)
+                virtual_links.append((str(links_dir/name), virtual))
+
+        original_stat_many = run_cache_index.DirectoryIndex.stat_many
+        walked = []
+        def guard_stat_many(index, paths):
+            for path in paths:
+                text = os.fspath(path)
+                if text == '/' or any(janitor.inside(text, v) for v in janitor.VIRTUAL_FILESYSTEMS):
+                    raise AssertionError(f'link_walk descended into forbidden path: {text}')
+                walked.append(text)
+            return original_stat_many(index, paths)
+
+        with patch.object(run_cache_index.DirectoryIndex, 'stat_many', guard_stat_many):
+            found, unsettled, unreadable = janitor.link_walk([links_dir], index_root=self.cache)
+
+        self.assertEqual(unsettled, [])
+        self.assertEqual(unreadable, [])
+        found_pairs = set(found)
+        self.assertIn((str(links_dir/'root-link'), '/'), found_pairs)
+        self.assertIn((str(links_dir/'relative-root-link'), '/'), found_pairs)
+        for link_path, virtual in virtual_links:
+            self.assertIn((link_path, virtual), found_pairs)
+        # Control: normal external directory symlinks are still descended into.
+        self.assertIn(str(outside), walked)
+        self.assertIn((str(outside/'nested-link'), str(target_file)), found_pairs)
+
+    def test_link_walk_skips_virtual_proc_net_einval_and_fails_closed_on_real_einval(self):
+        links_dir = self.root/'proc-net-links'
+        links_dir.mkdir()
+        distinct_dir = self.root/'distinct-stat-dir'
+        distinct_dir.mkdir()
+        proc_net = '/proc/999999/net'
+        (links_dir/'proc-net').symlink_to(proc_net)
+        real_stat = janitor.os.stat
+        real_scandir = run_cache_index.os.scandir
+        dir_stat = os.stat(distinct_dir)
+
+        def fake_stat(path, *args, **kwargs):
+            if os.fspath(path) == proc_net:
+                return dir_stat
+            return real_stat(path, *args, **kwargs)
+
+        def fake_scandir(path, *args, **kwargs):
+            if os.fspath(path) == proc_net:
+                raise OSError(errno.EINVAL, 'Invalid argument', proc_net)
+            return real_scandir(path, *args, **kwargs)
+
+        with patch.object(janitor.os, 'stat', side_effect=fake_stat), \
+             patch.object(run_cache_index.os, 'stat', side_effect=fake_stat), \
+             patch.object(run_cache_index.os, 'scandir', side_effect=fake_scandir):
+            found, unsettled, unreadable = janitor.link_walk([links_dir], index_root=self.cache)
+        self.assertEqual(unsettled, [])
+        self.assertEqual(unreadable, [])
+        self.assertIn((str(links_dir/'proc-net'), proc_net), set(found))
+
+        # EINVAL from os.stat on a virtual filesystem target is handled safely without aborting.
+        def stat_virtual_einval(path, *args, **kwargs):
+            if os.fspath(path) == proc_net:
+                raise OSError(errno.EINVAL, 'Invalid argument', proc_net)
+            return real_stat(path, *args, **kwargs)
+        with patch.object(janitor.os, 'stat', side_effect=stat_virtual_einval):
+            found, unsettled, unreadable = janitor.link_walk([links_dir], index_root=self.cache)
+        self.assertEqual(unsettled, [])
+        self.assertEqual(unreadable, [])
+        self.assertIn((str(links_dir/'proc-net'), proc_net), set(found))
+
+        # Control: EINVAL from os.stat on a normal (non-virtual) target still fails closed.
+        normal_dir = self.root/'normal-einval'
+        normal_dir.mkdir()
+        normal_target = self.root/'normal-einval-target'
+        normal_target.mkdir()
+        (normal_dir/'bad').symlink_to(normal_target)
+        def stat_normal_einval(path, *args, **kwargs):
+            if os.fspath(path) == str(normal_target):
+                raise OSError(errno.EINVAL, 'Invalid argument', str(normal_target))
+            return real_stat(path, *args, **kwargs)
+        with patch.object(janitor.os, 'stat', side_effect=stat_normal_einval):
+            with self.assertRaises(OSError):
+                janitor.link_walk([normal_dir], index_root=self.cache)
+
     def test_runs_in_a_sheriff_or_baseline_probe_folder_stay(self):
         first, newest = self.instances('baseline-probe', ['gate-1', 'gate-2'])
         self.collect_applied()
@@ -933,6 +1029,64 @@ class JanitorTests(unittest.TestCase):
         path = self.root/'collector-open-file'
         with path.open('w'):
             self.assertNotIn(path, janitor.process_paths())
+
+    def test_process_paths_skips_einval_on_exited_proc_and_fails_closed_on_live_io_error(self):
+        fake_proc = self.root/'fake-proc'
+        (fake_proc/'self').mkdir(parents=True)
+        (fake_proc/'self/stat').write_text('1 (self) S 0 1 1 0 -1 0\n')
+
+        live_file = self.root/'live-proc-file'
+        live_file.write_text('live')
+        live_cwd = self.root/'live-cwd'
+        live_cwd.mkdir()
+
+        def make_pid(pid, stat_line):
+            pid_dir = fake_proc/str(pid)
+            (pid_dir/'fd').mkdir(parents=True)
+            (pid_dir/'stat').write_text(stat_line)
+            (pid_dir/'cwd').symlink_to(live_cwd)
+            (pid_dir/'exe').symlink_to(live_file)
+            (pid_dir/'fd/3').symlink_to(live_file)
+            (pid_dir/'maps').write_text('')
+            (pid_dir/'cmdline').write_bytes(b'worker\0')
+            (pid_dir/'environ').write_bytes(b'')
+            return pid_dir
+
+        zombie = make_pid(1001, '1001 (juicefs) Z 1 1001 1001 0 -1 0\n')
+        dead = make_pid(1002, '1002 (my (proc) name) X 1 1002 1002 0 -1 0\n')
+        live = make_pid(1003, '1003 (worker) S 1 1003 1003 0 -1 0\n')
+
+        real_readlink = janitor.os.readlink
+        def einval_on_exited(path, *args, **kwargs):
+            text = os.fspath(path)
+            if text in (str(zombie/'cwd'), str(dead/'fd/3')):
+                raise OSError(errno.EINVAL, 'Invalid argument', text)
+            return real_readlink(path, *args, **kwargs)
+
+        with patch.object(janitor.os, 'readlink', side_effect=einval_on_exited):
+            found = janitor.process_paths(proc=fake_proc, uid=os.getuid(), privileged=False)
+        self.assertIn(live_file, found)
+        self.assertIn(live_cwd, found)
+
+        # Control 1: EINVAL on a live (non-exited) process still fails closed.
+        def einval_on_live(path, *args, **kwargs):
+            text = os.fspath(path)
+            if text == str(live/'cwd'):
+                raise OSError(errno.EINVAL, 'Invalid argument', text)
+            return real_readlink(path, *args, **kwargs)
+        with patch.object(janitor.os, 'readlink', side_effect=einval_on_live):
+            with self.assertRaises(OSError):
+                janitor.process_paths(proc=fake_proc, uid=os.getuid(), privileged=False)
+
+        # Control 2: Real I/O error (EIO) still fails closed even on a zombie process.
+        def eio_on_zombie(path, *args, **kwargs):
+            text = os.fspath(path)
+            if text == str(zombie/'cwd'):
+                raise OSError(errno.EIO, 'Input/output error', text)
+            return real_readlink(path, *args, **kwargs)
+        with patch.object(janitor.os, 'readlink', side_effect=eio_on_zombie):
+            with self.assertRaises(OSError):
+                janitor.process_paths(proc=fake_proc, uid=os.getuid(), privileged=False)
 
     def test_orphan_target_removed_with_real_process_inspection(self):
         target = self.directory('builds/targets/orphan-real-proc')
