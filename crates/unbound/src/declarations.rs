@@ -353,7 +353,7 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
     }
 }
 
-pub use unbound_assets::shader_tags::canonical_tags;
+pub use unbound_assets::shader_tags::{canonical_tags, canonical_tags_for_rules};
 
 fn one_tag(name: &str, value: &str) -> Vec<(String, String)> {
     let (k, v) = (name.to_string(), value.to_string());
@@ -1083,7 +1083,10 @@ impl State {
             return match &found.use_pass {
                 Some(next) if depth < 4 => self.use_pass_meta(inputs, next, depth + 1),
                 Some(_) => Err(unresolved()),
-                None => Ok((found.name.clone(), canonical_tags(found.own_tags.iter()))),
+                None => Ok((
+                    found.name.clone(),
+                    canonical_tags_for_rules(found.own_tags.iter(), inputs.rules.is_some()),
+                )),
             };
         }
         let map = self.builtin(inputs).map_err(|u| {
@@ -1301,7 +1304,10 @@ impl State {
                 } else if let Some(target) = &pass.use_pass {
                     self.use_pass_meta(inputs, target, 0)?
                 } else {
-                    (pass.name.clone(), canonical_tags(pass.own_tags.iter()))
+                    (
+                        pass.name.clone(),
+                        canonical_tags_for_rules(pass.own_tags.iter(), inputs.rules.is_some()),
+                    )
                 };
                 let (choices, stage_keywords, stages, source_code) =
                     self.pass_program_metadata(inputs, pass);
@@ -1329,7 +1335,7 @@ impl State {
                 ));
             }
             out.push(json!({
-                "tags": tags_json(&canonical_tags(sub.tags.iter())),
+                "tags": tags_json(&canonical_tags_for_rules(sub.tags.iter(), inputs.rules.is_some())),
                 "passes": passes,
                 "lod": sub.lod,
                 "runs": runs,

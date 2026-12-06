@@ -256,6 +256,7 @@ impl Resolver {
     /// lighting }] }`. `known`: the renderer has the shader's source, whatever it draws now.
     pub fn describe(&mut self, name: &str) -> String {
         let known = self.index.get(name).is_some();
+        let measured = self.index.measured_selection();
         let (found, lab) = match self.shader(name) {
             Some(lab) => (true, lab),
             None => (false, self.error_shader()),
@@ -269,8 +270,11 @@ impl Resolver {
                     "tags": p.states.tags,
                     "lighting": p.states.fixed.lighting.unwrap_or(false),
                     "supported": !p.unsupported_surface_pass(),
-                    "query_tags": unbound_assets::shader_tags::canonical_tags(p.own_tags.iter())
-                        .into_iter().collect::<std::collections::HashMap<_, _>>(),
+                    "query_tags": unbound_assets::shader_tags::canonical_tags_for_rules(
+                        p.own_tags.iter(),
+                        measured,
+                    )
+                    .into_iter().collect::<std::collections::HashMap<_, _>>(),
                 })
             })
             .collect();
@@ -1162,9 +1166,30 @@ Fallback "Mobile/Particles/Additive"
                 .unwrap()
                 .as_nanos()
         ));
+        let light_modes = r#"Shader "Probe/LightModeCase" {
+            SubShader {
+                Pass { Name "P0" Tags { "LightMode"="PrepassBase" } ColorMask R }
+                Pass { Name "P1" Tags { "LightMode"="PrepassFinal" } ColorMask G }
+                Pass { Name "P2" Tags { "LightMode"="SRPDefaultUnlit" } ColorMask B }
+            }
+        }"#;
+        let mut r_meas = Resolver::new(index(&[light_modes]));
+        let meas_json: serde_json::Value =
+            serde_json::from_str(&r_meas.describe("Probe/LightModeCase")).unwrap();
+        let meas_modes: Vec<&str> = meas_json["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["query_tags"]["LIGHTMODE"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            meas_modes,
+            ["PREPASSBASE", "PREPASSFINAL", "SRPDEFAULTUNLIT"]
+        );
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("s0.shader"), srp_no_fb).unwrap();
         std::fs::write(dir.join("s1.shader"), &mixed_fwd).unwrap();
+        std::fs::write(dir.join("s2.shader"), light_modes).unwrap();
         let mut unm = Resolver::new(ShaderIndex::scan_for(&[dir.clone()], None));
         let unm_pipe = unm.resolve(&material("Probe/SrpOnly", vec![]));
         assert_eq!(unm_pipe.shader, ERROR_SHADER_NAME);
@@ -1172,6 +1197,18 @@ Fallback "Mobile/Particles/Additive"
         let unm_fwd = unm.resolve(&material("Probe/MixedFwd", vec![]));
         assert_eq!(unm_fwd.shader, "Probe/MixedFwd");
         assert_eq!(unm_fwd.passes.len(), 1);
+        let unm_json: serde_json::Value =
+            serde_json::from_str(&unm.describe("Probe/LightModeCase")).unwrap();
+        let unm_modes: Vec<&str> = unm_json["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["query_tags"]["LIGHTMODE"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            unm_modes,
+            ["PrepassBase", "PrepassFinal", "SRPDefaultUnlit"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

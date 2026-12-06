@@ -630,22 +630,24 @@ impl PassInfo {
 /// `excluded.Mixed*`). Scoped to the combinations measured in that fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassDropRule {
-    /// Untagged (no `LightMode` tag) or VertexLit (`Vertex`, `VertexLM`, `VertexLMRGBM`):
-    /// excluding this pass rejects the entire SubShader (`MixedUntagged`, `MixedVertex`,
-    /// `MixedVertexLM`, `MixedVertexLMRGBM`).
+    /// Untagged (no `LightMode` tag on the pass or enclosing SubShader) or VertexLit (`Vertex`,
+    /// `VertexLM`, `VertexLMRGBM`): excluding this pass rejects the entire SubShader
+    /// (`MixedUntagged`, `MixedVertex`, `MixedVertexLM`, `MixedVertexLMRGBM`).
     RejectSubShader,
     /// Measured built-in `LightMode`: excluding this pass also drops remaining passes sharing the
     /// same `mode` bit or the same render `path` bit (`ForwardBase`/`ForwardAdd` in `MixedForward`;
-    /// same-mode siblings for `ShadowCaster`, `Always`, `Deferred`, `Meta`, `MotionVectors` in
-    /// `MixedShadow*`/`MixedAlways`/`MixedDeferred`/`MixedMeta`/`MixedMotionVectors`).
-    DropModeAndPath { mode: u8, path: u8 },
-    /// Custom/SRP `LightMode` (including `SRPDefaultUnlit`, `PrepassBase`, `PrepassFinal`, or
-    /// empty `""`): excluding this pass drops only that pass (`MixedSrp`, `MixedSrpDefaultUnlit`,
-    /// `MixedPrepass*`).
+    /// same-mode siblings for `ShadowCaster`, `Always`, `Deferred`, `Meta`, `MotionVectors`,
+    /// `PrepassBase`, `PrepassFinal` in `MixedShadow*`/`MixedAlways`/`MixedDeferred`/`MixedMeta`/
+    /// `MixedMotionVectors`/`MixedPrepass*`).
+    DropModeAndPath { mode: u16, path: u8 },
+    /// Custom/SRP `LightMode` (including `SRPDefaultUnlit` or empty `""`): excluding this pass
+    /// drops only that pass (`MixedSrp`, `MixedSrpDefaultUnlit`).
     DropPassOnly,
 }
 
 fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
+    // Unity inherits a SubShader's `LightMode` tag into untagged passes during exclusion
+    // classification (tests/projects/shadersubselection `excluded.MixedSubTagConflict`).
     let mode = pass
         .states
         .tags
@@ -693,6 +695,16 @@ fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
     } else if mode.eq_ignore_ascii_case("MotionVectors") {
         PassDropRule::DropModeAndPath {
             mode: 1 << 6,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("PrepassBase") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 7,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("PrepassFinal") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 8,
             path: 0,
         }
     } else {
@@ -2208,7 +2220,7 @@ impl Parser<'_> {
             let mut kept = Vec::new();
             let mut dropped = Vec::new();
             let mut reject_all = false;
-            let mut dropped_modes: u8 = 0;
+            let mut dropped_modes: u16 = 0;
             let mut dropped_paths: u8 = 0;
             for pass in sub.declared.iter().cloned() {
                 if pass.runs_on(self.renderer) {
@@ -3154,9 +3166,16 @@ mod tests {
             assert_eq!(names(&lab), ["Sub1"], "{mode}");
         }
 
-        // Excluded Always / Deferred / Meta / MotionVectors drop same-mode siblings while keeping
-        // custom passes (measured 6000.0).
-        for mode in ["Always", "Deferred", "Meta", "MotionVectors"] {
+        // Excluded Always / Deferred / Meta / MotionVectors / PrepassBase / PrepassFinal drop
+        // same-mode siblings while keeping other modes and custom passes (measured 6000.0).
+        for mode in [
+            "Always",
+            "Deferred",
+            "Meta",
+            "MotionVectors",
+            "PrepassBase",
+            "PrepassFinal",
+        ] {
             let s = format!(
                 "Shader \"M\" {{ SubShader {{ \
                 Pass {{ Name \"Drop0\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL }} \
@@ -3167,6 +3186,15 @@ mod tests {
             assert!(!lab.subshaders[0].unsupported, "{mode}");
             assert_eq!(names(&lab), ["KeepC"], "{mode}");
         }
+
+        // SubShader-level LightMode is inherited by an untagged excluded pass (measured 6000.0).
+        let sub_tag_conflict = "Shader \"ST\" { SubShader { Tags { \"LightMode\"=\"Meta\" } \
+            Pass { Name \"DropUntagged\" HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"KeepCustom\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(sub_tag_conflict, Path::new(""), "glcore").unwrap();
+        assert!(!lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["KeepCustom"]);
 
         // Excluded SRPDefaultUnlit drops only the excluded pass, keeping same-mode and custom siblings.
         let srp_unlit = "Shader \"SU\" { SubShader { \
