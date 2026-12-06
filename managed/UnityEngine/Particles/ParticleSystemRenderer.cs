@@ -1949,10 +1949,17 @@ namespace UnityEngine
                 for (int v = 0; v < n; v++)
                 {
                     Positions[VertexCount] = origin + linear.MultiplyVector(vertices[v]);
-                    Normals[VertexCount] = normals != null && v < normals.Length ? normalMatrix.MultiplyVector(normals[v]).normalized : -view.Forward;
+                    if (normals != null && v < normals.Length)
+                    {
+                        var nv = normalMatrix.MultiplyVector(normals[v]);
+                        Normals[VertexCount] = Compat.ParticleTrailsAndBakeMeasured ? SafeNormalize(nv) : nv.normalized;
+                    }
+                    else Normals[VertexCount] = -view.Forward;
                     var tangent = mesh.m_Tangents != null && v < mesh.m_Tangents.Length ? mesh.m_Tangents[v] : new Vector4(1f, 0f, 0f, -1f);
                     var tangentVec = new Vector3(tangent.x, tangent.y, tangent.z);
-                    var direction = (Compat.ParticleTrailsAndBakeMeasured ? normalMatrix.MultiplyVector(tangentVec) : linear.MultiplyVector(tangentVec)).normalized;
+                    var direction = Compat.ParticleTrailsAndBakeMeasured
+                        ? SafeNormalize(normalMatrix.MultiplyVector(tangentVec))
+                        : linear.MultiplyVector(tangentVec).normalized;
                     Tangents[VertexCount] = new Vector4(direction.x, direction.y, direction.z, tangent.w);
                     Colors[VertexCount] = colors != null && v < colors.Length ? (Color32)((Color)colors[v] * tint) : color;
                     var t = uvs != null && v < uvs.Length ? uvs[v] : Vector4.zero;
@@ -1965,6 +1972,17 @@ namespace UnityEngine
                     foreach (var index in s.Indices) Indices[IndexCount++] = start + s.BaseVertex + index;
                 }
                 return linear;
+            }
+
+            static Vector3 SafeNormalize(Vector3 v)
+            {
+                float sqr = v.sqrMagnitude;
+                if (sqr > 1e-30f && float.IsFinite(sqr)) return v / Mathf.Sqrt(sqr);
+                float max = Mathf.Max(Mathf.Abs(v.x), Mathf.Max(Mathf.Abs(v.y), Mathf.Abs(v.z)));
+                if (!(max > 0f) || !float.IsFinite(max)) return Vector3.zero;
+                var scaled = v / max;
+                float s = scaled.sqrMagnitude;
+                return s > 0f && float.IsFinite(s) ? scaled / Mathf.Sqrt(s) : Vector3.zero;
             }
 
             static Vector3 SafeInverse(Vector3 v) => new Vector3(
