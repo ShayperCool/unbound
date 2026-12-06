@@ -447,23 +447,7 @@ pub fn create_pipeline(
                 && device
                     .features()
                     .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
-            polygon_mode: if s.point_mode
-                && triangles
-                && device
-                    .features()
-                    .contains(wgpu::Features::POLYGON_MODE_POINT)
-            {
-                wgpu::PolygonMode::Point
-            } else if s.wireframe
-                && triangles
-                && device
-                    .features()
-                    .contains(wgpu::Features::POLYGON_MODE_LINE)
-            {
-                wgpu::PolygonMode::Line
-            } else {
-                wgpu::PolygonMode::Fill
-            },
+            polygon_mode: polygon_mode(&s, triangles, device.features()),
             conservative: false,
         },
         depth_stencil,
@@ -642,6 +626,20 @@ pub fn output_mismatch(
         })
 }
 
+fn polygon_mode(
+    s: &crate::materials::RenderState,
+    triangles: bool,
+    features: wgpu::Features,
+) -> wgpu::PolygonMode {
+    if s.point_mode && triangles && features.contains(wgpu::Features::POLYGON_MODE_POINT) {
+        wgpu::PolygonMode::Point
+    } else if s.wireframe && triangles && features.contains(wgpu::Features::POLYGON_MODE_LINE) {
+        wgpu::PolygonMode::Line
+    } else {
+        wgpu::PolygonMode::Fill
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -726,6 +724,47 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
             K::Uint
         ));
+    }
+
+    #[test]
+    fn polygon_mode_prefers_point_then_line_when_supported() {
+        let mut state = crate::materials::RenderState::default();
+        assert!(!state.point_mode);
+        let both = wgpu::Features::POLYGON_MODE_POINT | wgpu::Features::POLYGON_MODE_LINE;
+        assert_eq!(
+            super::polygon_mode(&state, true, both),
+            wgpu::PolygonMode::Fill
+        );
+
+        state.wireframe = true;
+        assert_eq!(
+            super::polygon_mode(&state, true, both),
+            wgpu::PolygonMode::Line
+        );
+        assert_eq!(
+            super::polygon_mode(&state, false, both),
+            wgpu::PolygonMode::Fill
+        );
+
+        state.point_mode = true;
+        assert_eq!(
+            super::polygon_mode(&state, true, both),
+            wgpu::PolygonMode::Point
+        );
+        // Without POLYGON_MODE_POINT (e.g. Metal), falls back to Line when wireframe is set, else Fill.
+        assert_eq!(
+            super::polygon_mode(&state, true, wgpu::Features::POLYGON_MODE_LINE),
+            wgpu::PolygonMode::Line
+        );
+        state.wireframe = false;
+        assert_eq!(
+            super::polygon_mode(&state, true, wgpu::Features::POLYGON_MODE_LINE),
+            wgpu::PolygonMode::Fill
+        );
+        assert_eq!(
+            super::polygon_mode(&state, false, both),
+            wgpu::PolygonMode::Fill
+        );
     }
 
     fn validate(source: &str) {

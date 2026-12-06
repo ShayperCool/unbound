@@ -30,8 +30,6 @@ namespace UnityEngine
         internal static void Draw(RenderTexture target, int width, int height, bool emissive, bool linear, float albedoBoost, bool realtimeUVs, Action renderers)
         {
             var saved = GfxStream.Current;
-            bool wireframe = GL.wireframe;
-            bool pointMode = false;
             GfxStream.SetTarget(target.EnsureCreated());
             GfxStream.Viewport(new Rect(0, 0, width, height));
             GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth, emissive ? new Color(0f, 0f, 0f, 1f) : new Color(0f, 0f, 0f, 0f));
@@ -43,18 +41,32 @@ namespace UnityEngine
             GfxStream.GlobalFloat("unity_UseLinearSpace", linear ? 1f : 0f);
             try
             {
+                RunPasses(SystemInfo.graphicsDeviceType == Rendering.GraphicsDeviceType.Vulkan, renderers);
+            }
+            finally
+            {
+                GfxStream.Restore(saved);
+            }
+        }
+
+        /// <summary>Runs the meta rasterization passes (optional vertex point pass on Vulkan
+        /// before filled and wireframe passes) and always restores GL polygon-mode flags.</summary>
+        internal static void RunPasses(bool vertexPointPass, Action renderers)
+        {
+            bool wireframe = GL.wireframe;
+            bool pointMode = GfxStream.HasGlFlag(GfxStream.CameraPointMode);
+            try
+            {
                 // Vulkan line rasterization follows the diamond-exit rule and can leave the
                 // endpoint texel at a chart corner unwritten where OpenGL Core writes it. Draw
                 // triangle vertices first as points so skipped corners are covered while interior
                 // and edge texels are written by the filled and wireframe passes after it.
-                if (SystemInfo.graphicsDeviceType == Rendering.GraphicsDeviceType.Vulkan)
+                if (vertexPointPass)
                 {
                     GL.wireframe = false;
-                    pointMode = true;
                     GfxStream.SetGlFlag(GfxStream.CameraPointMode, true);
                     renderers();
                     GfxStream.SetGlFlag(GfxStream.CameraPointMode, false);
-                    pointMode = false;
                 }
                 for (int pass = 0; pass < 2; pass++)
                 {
@@ -64,9 +76,8 @@ namespace UnityEngine
             }
             finally
             {
-                if (pointMode) GfxStream.SetGlFlag(GfxStream.CameraPointMode, false);
+                GfxStream.SetGlFlag(GfxStream.CameraPointMode, pointMode);
                 GL.wireframe = wireframe;
-                GfxStream.Restore(saved);
             }
         }
 

@@ -90,6 +90,9 @@ namespace Unbound.Runtime
         /// camera setup and matrix change until changed.</summary>
         static uint s_GlFlags;
 
+        /// <summary>Whether a GL camera flag is currently set.</summary>
+        internal static bool HasGlFlag(uint flag) => (s_GlFlags & flag) != 0;
+
         /// <summary>Sets a GL flag; the draws that follow see it (the current matrices are sent again
         /// with it).</summary>
         internal static bool SetGlFlag(uint flag, bool on)

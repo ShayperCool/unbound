@@ -372,9 +372,7 @@ impl Geometry<'_> {
             && (d - cosine).abs() <= COSINE_ROUNDING * terms + 2.0 * f32::EPSILON * cosine.abs();
         (d >= cosine, near)
     }
-    /// The plane turned to face as `normal` does. (A plane nearly across the normal fails the
-    /// Max Angle test on either side, Max Angle being below a right angle: the side rounding
-    /// could choose then decides nothing.)
+    /// The plane turned to face as `normal` does.
     fn oriented(&self, plane: Plane, normal: V3) -> Plane {
         if dot(plane.normal(), normal) < 0.0 {
             plane.flipped()
@@ -1525,8 +1523,8 @@ fn lone_planes(geometry: &Geometry, group: usize) -> Vec<Plane> {
 }
 
 /// The automatic charts of a mesh, as the arithmetic here makes them. Fails for what is not
-/// made as the Editor makes it: limits of zero or of a right angle or more, and parts without
-/// normals projected.
+/// made as the Editor makes it: limits of zero or over 180 degrees, and parts without normals
+/// projected.
 pub fn auto_charts(mesh: &Mesh, params: &Params) -> Result<Charts> {
     check_mesh(mesh, params)?;
     charts_with(

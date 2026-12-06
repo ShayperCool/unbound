@@ -11,6 +11,7 @@
 /// are made again (`unbound-runtime` keys its cache by it).
 /// 1: the first bake of a scene from its renderers.
 /// 2: the cluster tree by what clusters see, references cut by the change of light.
+/// 3: `Segment::packed_weights` distinguishes squared 4-bit weights from 8-bit weights.
 pub const FORMAT_VERSION: u32 = 3;
 pub mod bake;
 pub mod clusters;

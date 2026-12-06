@@ -4610,27 +4610,25 @@ fn scene_transform(scene: &str, name: &str) -> ([f32; 4], [f32; 3]) {
     ([q[0], q[1], q[2], q[3]], [s[0], s[1], s[2]])
 }
 
-/// The instance matrix the managed side gives a root renderer (`RealtimeGI.WorldScale`): its
-/// rotation's inverse times its rotation and scale, in the same single-precision order.
-fn root_instance_matrix(q: [f32; 4], s: [f32; 3]) -> crate::instance::Matrix {
-    let rotation_scaled = |q: [f32; 4], s: [f32; 3]| {
-        let [x, y, z, w] = q;
-        [
-            s[0] * ((z * -2.0 * z + y * -2.0 * y) + 1.0),
-            s[0] * ((z * 2.0 * w + y * 2.0 * x) + 0.0),
-            s[0] * ((z * 2.0 * x + y * -2.0 * w) + 0.0),
-            s[1] * ((x * 2.0 * y + z * -2.0 * w) + 0.0),
-            s[1] * ((x * -2.0 * x + z * -2.0 * z) + 1.0),
-            s[1] * ((x * 2.0 * w + z * 2.0 * y) + 0.0),
-            s[2] * ((y * 2.0 * w + x * 2.0 * z) + 0.0),
-            s[2] * ((y * 2.0 * z + x * -2.0 * w) + 0.0),
-            s[2] * ((y * -2.0 * y + x * -2.0 * x) + 1.0),
-        ]
-    };
-    let (a, b) = (
-        rotation_scaled([-q[0], -q[1], -q[2], q[3]], [1.0; 3]),
-        rotation_scaled(q, s),
-    );
+fn rotation_scaled(q: [f32; 4], s: [f32; 3]) -> crate::instance::Matrix {
+    let [x, y, z, w] = q;
+    [
+        s[0] * ((z * -2.0 * z + y * -2.0 * y) + 1.0),
+        s[0] * ((z * 2.0 * w + y * 2.0 * x) + 0.0),
+        s[0] * ((z * 2.0 * x + y * -2.0 * w) + 0.0),
+        s[1] * ((x * 2.0 * y + z * -2.0 * w) + 0.0),
+        s[1] * ((x * -2.0 * x + z * -2.0 * z) + 1.0),
+        s[1] * ((x * 2.0 * w + z * 2.0 * y) + 0.0),
+        s[2] * ((y * 2.0 * w + x * 2.0 * z) + 0.0),
+        s[2] * ((y * 2.0 * z + x * -2.0 * w) + 0.0),
+        s[2] * ((y * -2.0 * y + x * -2.0 * x) + 1.0),
+    ]
+}
+
+fn matrix_product(
+    a: crate::instance::Matrix,
+    b: crate::instance::Matrix,
+) -> crate::instance::Matrix {
     let mut o = [0.0f32; 9];
     for c in 0..3 {
         for r in 0..3 {
@@ -4638,6 +4636,16 @@ fn root_instance_matrix(q: [f32; 4], s: [f32; 3]) -> crate::instance::Matrix {
         }
     }
     o
+}
+
+/// The instance matrix the managed side gives a root renderer (`RealtimeGI.WorldScale`): its
+/// rotation's inverse times its rotation and scale, in the same single-precision order.
+fn root_instance_matrix(q: [f32; 4], s: [f32; 3]) -> crate::instance::Matrix {
+    let (a, b) = (
+        rotation_scaled([-q[0], -q[1], -q[2], q[3]], [1.0; 3]),
+        rotation_scaled(q, s),
+    );
+    matrix_product(a, b)
 }
 
 #[test]
@@ -4883,48 +4891,10 @@ fn room_edge_automatic_charts_match_the_editors_precompute() {
     let data = scene_data("RoomEdge");
     let names = renderer_names("RoomEdge");
     let system = &data.systems[0];
-    let (w, h) = (
-        system.transport.width as usize,
-        system.transport.height as usize,
-    );
-    for (k, &(object, _)) in data.renderers.iter().enumerate() {
-        let name = &names[&object];
-        let st = data.renderer_st[k];
-        let mask_texels = system.chart_mask.iter().filter(|&&v| v != 0).count();
-        eprintln!(
-            "RoomEdge [{k:2}] {name:16} st=[{:.4}, {:.4}, {:.4}, {:.4}] mask_texels={mask_texels} ({w}x{h})",
-            st[0], st[1], st[2], st[3]
-        );
-    }
-    // Check MirrorX, MirrorWedge, MirrorChild, MirrorDouble, Roof90, Roof120, Box90, Box120!
-    let rotation_scaled = |q: [f32; 4], s: [f32; 3]| {
-        let [x, y, z, w] = q;
-        [
-            s[0] * ((z * -2.0 * z + y * -2.0 * y) + 1.0),
-            s[0] * ((z * 2.0 * w + y * 2.0 * x) + 0.0),
-            s[0] * ((z * 2.0 * x + y * -2.0 * w) + 0.0),
-            s[1] * ((x * 2.0 * y + z * -2.0 * w) + 0.0),
-            s[1] * ((x * -2.0 * x + z * -2.0 * z) + 1.0),
-            s[1] * ((x * 2.0 * w + z * 2.0 * y) + 0.0),
-            s[2] * ((y * 2.0 * w + x * 2.0 * z) + 0.0),
-            s[2] * ((y * 2.0 * z + x * -2.0 * w) + 0.0),
-            s[2] * ((y * -2.0 * y + x * -2.0 * x) + 1.0),
-        ]
-    };
-    let product = |a: [f32; 9], b: [f32; 9]| {
-        let mut o = [0.0f32; 9];
-        for c in 0..3 {
-            for r in 0..3 {
-                o[3 * c + r] =
-                    (b[3 * c + 1] * a[3 + r] + b[3 * c + 2] * a[6 + r]) + b[3 * c] * a[r];
-            }
-        }
-        o
-    };
     let child_matrix = |parent_name: &str, child_name: &str| {
         let (pq, ps) = scene_transform("RoomEdge", parent_name);
         let (cq, cs) = scene_transform("RoomEdge", child_name);
-        let [mut x, mut y, mut z, mut w] = cq;
+        let [x, y, z, w] = cq;
         let scaled = rotation_scaled(cq, cs);
         let (sx, sy, sz) = (
             if ps[0].is_sign_negative() { -1.0 } else { 1.0 },
@@ -4938,14 +4908,10 @@ fn room_edge_automatic_charts_match_the_editors_precompute() {
         );
         let nx = -(((ya * pq[2] - za * pq[1]) - xa * pq[3]) - w * pq[0]);
         let ny = -(((za * pq[0] - xa * pq[2]) - ya * pq[3]) - w * pq[1]);
-        let nz = -(((xa * pq[1] - za * pq[0]) - w * pq[2]) - ya * pq[0]);
+        let nz = -(((xa * pq[1] - za * pq[3]) - w * pq[2]) - ya * pq[0]);
         let nw = ((w * pq[3] - xa * pq[0]) - za * pq[2]) - ya * pq[1];
-        x = nx;
-        y = ny;
-        z = nz;
-        w = nw;
-        let scaled = product(rotation_scaled(pq, ps), scaled);
-        product(rotation_scaled([-x, -y, -z, w], [1.0; 3]), scaled)
+        let scaled = matrix_product(rotation_scaled(pq, ps), scaled);
+        matrix_product(rotation_scaled([-nx, -ny, -nz, nw], [1.0; 3]), scaled)
     };
     let cube = || {
         (

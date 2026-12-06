@@ -211,5 +211,45 @@ namespace Unbound.Tests
                 foreach (var o in made) Object.DestroyImmediate(o);
             }
         }
+
+        [Fact]
+        public void GIMaterialImagesRunsPointPassBeforeFilledAndWireframeOnVulkanAndRestoresFlags()
+        {
+            bool savedWireframe = GL.wireframe;
+            bool savedPoint = GfxStream.HasGlFlag(GfxStream.CameraPointMode);
+            try
+            {
+                // On Vulkan: vertex point pass runs first, then filled, then wireframe, and flags restore.
+                GL.wireframe = true;
+                GfxStream.SetGlFlag(GfxStream.CameraPointMode, false);
+                var vulkanPasses = new List<(bool point, bool wireframe)>();
+                GIMaterialImages.RunPasses(vertexPointPass: true, () =>
+                    vulkanPasses.Add((GfxStream.HasGlFlag(GfxStream.CameraPointMode), GL.wireframe)));
+                Assert.Equal(new[] { (true, false), (false, false), (false, true) }, vulkanPasses);
+                Assert.False(GfxStream.HasGlFlag(GfxStream.CameraPointMode));
+                Assert.True(GL.wireframe);
+
+                // On OpenGL Core: filled then wireframe only, without setting CameraPointMode.
+                GL.wireframe = false;
+                var glPasses = new List<(bool point, bool wireframe)>();
+                GIMaterialImages.RunPasses(vertexPointPass: false, () =>
+                    glPasses.Add((GfxStream.HasGlFlag(GfxStream.CameraPointMode), GL.wireframe)));
+                Assert.Equal(new[] { (false, false), (false, true) }, glPasses);
+                Assert.False(GfxStream.HasGlFlag(GfxStream.CameraPointMode));
+                Assert.False(GL.wireframe);
+
+                // If the point pass throws, finally clears CameraPointMode and restores GL.wireframe.
+                GL.wireframe = true;
+                Assert.Throws<InvalidOperationException>(() =>
+                    GIMaterialImages.RunPasses(vertexPointPass: true, () => throw new InvalidOperationException("boom")));
+                Assert.False(GfxStream.HasGlFlag(GfxStream.CameraPointMode));
+                Assert.True(GL.wireframe);
+            }
+            finally
+            {
+                GfxStream.SetGlFlag(GfxStream.CameraPointMode, savedPoint);
+                GL.wireframe = savedWireframe;
+            }
+        }
     }
 }
