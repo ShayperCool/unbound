@@ -96,6 +96,39 @@ class ComparatorTests(unittest.TestCase):
             )
             self.assertEqual(1, len(restored))
 
+    def test_macos_warp_reference_matches_and_catches_differences(self):
+        import macos_warp
+
+        ref = read(Path(__file__).parent/'Reference/unity-6000.0.71f1/macos-warp/values.jsonl')
+        cand = copy.deepcopy(ref)
+        self.assertEqual([], macos_warp.compare_windowed(ref, cand))
+
+        # 1px fractional quantization difference (e.g. 2x Retina display) is accepted for frac only.
+        cand_retina = copy.deepcopy(ref)
+        cand_retina['warp.frac.next.legacy'] = [180, 112]
+        cand_retina['warp.frac.next.mouse'] = [180, 112]
+        cand_retina['warp.frac.settled.legacy'] = [180, 112]
+        cand_retina['warp.frac.settled.mouse'] = [180, 112]
+        self.assertEqual([], macos_warp.compare_windowed(ref, cand_retina))
+
+        # >1px error on frac fails, and any error on integer/outside-window/locked/delta fails.
+        cand_bad_frac = copy.deepcopy(cand_retina)
+        cand_bad_frac['warp.frac.next.legacy'] = [180, 113]
+        cand_bad_frac['warp.frac.next.mouse'] = [180, 113]
+        cand_bad_frac['warp.frac.settled.legacy'] = [180, 113]
+        cand_bad_frac['warp.frac.settled.mouse'] = [180, 113]
+        self.assertTrue(macos_warp.compare_windowed(ref, cand_bad_frac))
+
+        cand_bad = copy.deepcopy(ref)
+        cand_bad['warp.outNegX.next.legacy'] = [0, 80]
+        cand_bad['warp.lockedIn1.next.delta'] = [10, 0]
+        del cand_bad['warp.afterUnlock.settled.mouse']
+        errors = macos_warp.compare_windowed(ref, cand_bad)
+        self.assertEqual(3, len(errors))
+        self.assertTrue(any('warp.outNegX.next.legacy' in e for e in errors))
+        self.assertTrue(any('warp.lockedIn1.next.delta' in e for e in errors))
+        self.assertTrue(any('warp.afterUnlock.settled.mouse' in e for e in errors))
+
 
 if __name__ == '__main__':
     unittest.main()
