@@ -118,6 +118,44 @@ namespace Unbound.UIElements
                 && string.Equals(resolvedPath, selfPath, StringComparison.OrdinalIgnoreCase);
         }
 
+        static bool HasDotSegment(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            foreach (var part in path.Replace('\\', '/').Split('/'))
+                if (part == "." || part == "..") return true;
+            return false;
+        }
+
+        static string NormalizeProjectUrl(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return value;
+            var trimmed = value.Trim();
+            const string projectPrefix = "project://database/";
+            if (!trimmed.StartsWith(projectPrefix, StringComparison.Ordinal)) return value;
+            int suffixStart = trimmed.IndexOfAny(new[] { '?', '#' });
+            string rawPath = suffixStart >= 0
+                ? trimmed.Substring(projectPrefix.Length, suffixStart - projectPrefix.Length)
+                : trimmed.Substring(projectPrefix.Length);
+            if (!HasDotSegment(rawPath)) return value;
+            string suffix = suffixStart >= 0 ? trimmed.Substring(suffixStart) : string.Empty;
+            return projectPrefix + NormalizePath(rawPath) + suffix;
+        }
+
+        static bool IsRootRelativeDotPath(string value, out string normalizedPath)
+        {
+            normalizedPath = null;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            var trimmed = value.Trim();
+            if (!trimmed.StartsWith("/", StringComparison.Ordinal)) return false;
+            int suffixStart = trimmed.IndexOfAny(new[] { '?', '#' });
+            if (suffixStart >= 0 && trimmed.IndexOf("guid=", suffixStart, StringComparison.Ordinal) >= 0)
+                return false;
+            string rawPath = suffixStart >= 0 ? trimmed.Substring(1, suffixStart - 1) : trimmed.Substring(1);
+            if (!HasDotSegment(rawPath)) return false;
+            normalizedPath = NormalizePath(rawPath);
+            return true;
+        }
+
         static void ValidateColumnTemplates(VisualTreeAsset asset, UxmlNode node)
         {
             for (int i = 0; i < node.Attributes.Count; i++)
@@ -132,11 +170,24 @@ namespace Unbound.UIElements
                 }
                 if (string.IsNullOrWhiteSpace(a.Value)) continue;
                 if (asset.ResolveTemplate(a.Value) != null) continue;
-                if (IsSelfReference(asset, a.Value)) continue;
-                var status = UxmlAttributeValues.ResolveReference(a.Value, typeof(VisualTreeAsset), asset, out _);
+                var normalizedUrl = NormalizeProjectUrl(a.Value);
+                if (IsSelfReference(asset, normalizedUrl)) continue;
+                if (IsRootRelativeDotPath(normalizedUrl, out var rootDotPath))
+                {
+                    // Root-relative URLs with `.` or `..` segments do not load from AssetDatabase,
+                    // but stay silent on import when the normalized project path exists on disk.
+                    var dotStatus = UxmlAttributeValues.ResolveReference("project://database/" + rootDotPath, typeof(VisualTreeAsset), asset, out _);
+                    if (dotStatus == UxmlAttributeValues.Reference.Missing)
+                    {
+                        UxmlAttributeValues.ReportUrl(node, a.Key, a.Value, asset);
+                        asset.importedWithWarnings = true;
+                    }
+                    continue;
+                }
+                var status = UxmlAttributeValues.ResolveReference(normalizedUrl, typeof(VisualTreeAsset), asset, out _);
                 if (status == UxmlAttributeValues.Reference.Missing)
                 {
-                    UxmlAttributeValues.ReportUrl(node, a.Key, a.Value, asset);
+                    UxmlAttributeValues.ReportUrl(node, a.Key, normalizedUrl, asset);
                     asset.importedWithWarnings = true;
                 }
             }
@@ -324,8 +375,10 @@ namespace Unbound.UIElements
             if (string.IsNullOrWhiteSpace(value)) return null;
             var template = asset?.ResolveTemplate(value);
             if (template != null) return ReferenceEquals(template, asset) ? null : template;
-            if (IsSelfReference(asset, value)) return null;
-            if (UxmlAttributeValues.ResolveReference(value, typeof(VisualTreeAsset), asset, out var obj)
+            var normalizedUrl = NormalizeProjectUrl(value);
+            if (IsSelfReference(asset, normalizedUrl)) return null;
+            if (IsRootRelativeDotPath(normalizedUrl, out _)) return null;
+            if (UxmlAttributeValues.ResolveReference(normalizedUrl, typeof(VisualTreeAsset), asset, out var obj)
                 == UxmlAttributeValues.Reference.Found && obj is VisualTreeAsset resolved)
                 return ReferenceEquals(resolved, asset) ? null : resolved;
             return null;
