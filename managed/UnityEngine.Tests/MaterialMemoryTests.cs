@@ -17,9 +17,9 @@ namespace UnityEngine.Tests
 
         public void Dispose() => GraphicsDeviceProfile.Select(m_PreviousDevice.Type.ToString(), m_PreviousThreading);
 
-        static Shader CreateShader(string source)
+        static Shader CreateShader(string source, string name = "Tests/MaterialMemory")
         {
-            var shader = Shader.Create("Tests/MaterialMemory", 2000);
+            var shader = Shader.Create(name, 2000);
             BuiltinShaders.ApplySource(shader, source);
             return shader;
         }
@@ -364,9 +364,46 @@ namespace UnityEngine.Tests
             }
         }
 
-        [Fact]
-        public void AnUnmeasuredReleaseKeepsMaterialAllocationUnknown()
+        [Theory]
+        [InlineData("Metal", 1832L, 1416L, 1864L)]
+        [InlineData("OpenGLCore", 2072L, 1656L, 2104L)]
+        [InlineData("Vulkan", 2072L, 1656L, 2104L)]
+        public void MeasuredGraphicsDevicesReportTheirInitializedAndPendingMaterialBases(
+            string device, long emptyBase, long pendingHeader, long singleFloatTotal)
         {
+            GraphicsDeviceProfile.Select(device);
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string emptyShaderSource = "Shader \"Tests/MaterialMemoryEmpty\" { Properties { } SubShader { Pass {} } }";
+            var emptyShader = CreateShader(emptyShaderSource, "Tests/MaterialMemoryEmpty");
+            var floatShader = CreateShader(PlainShader);
+            var emptyMaterial = new Material(emptyShader);
+            var floatMaterial = new Material(floatShader);
+            var pendingInstance = Object.Instantiate(floatMaterial);
+            try
+            {
+                Assert.Equal(emptyBase, Profiler.GetRuntimeMemorySizeLong(emptyMaterial));
+                Assert.Equal(singleFloatTotal, Profiler.GetRuntimeMemorySizeLong(floatMaterial));
+                Assert.Equal(pendingHeader, Profiler.GetRuntimeMemorySizeLong(pendingInstance));
+                Assert.True(pendingInstance.HasFloat("_Parameter"));
+                Assert.Equal(singleFloatTotal, Profiler.GetRuntimeMemorySizeLong(pendingInstance));
+            }
+            finally
+            {
+                Object.DestroyImmediate(pendingInstance);
+                Object.DestroyImmediate(floatMaterial);
+                Object.DestroyImmediate(emptyMaterial);
+                Object.DestroyImmediate(floatShader);
+                Object.DestroyImmediate(emptyShader);
+            }
+        }
+
+        [Theory]
+        [InlineData("Metal")]
+        [InlineData("OpenGLCore")]
+        [InlineData("Vulkan")]
+        public void AnUnmeasuredReleaseKeepsMaterialAllocationUnknown(string device)
+        {
+            GraphicsDeviceProfile.Select(device);
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
             var shader = CreateShader(PlainShader);
             var material = new Material(shader);
