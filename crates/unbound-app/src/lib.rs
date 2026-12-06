@@ -15,6 +15,7 @@ pub mod render;
 pub mod shaderlab;
 
 mod host_display;
+mod host_ime;
 #[cfg(target_os = "linux")]
 mod host_keyboard;
 mod host_pointer;
@@ -23,6 +24,16 @@ mod host_pointer;
 pub fn initialize_keyboard() {
     #[cfg(target_os = "linux")]
     host_keyboard::initialize();
+}
+
+/// Initializes host input-method selection state before the first frame runs (macOS).
+pub fn initialize_ime() {
+    #[cfg(target_os = "macos")]
+    {
+        host_ime::initialize();
+        unbound_runtime::ime::attach(true);
+        host_ime::poll_selected();
+    }
 }
 
 use anyhow::Result;
@@ -97,6 +108,8 @@ pub struct AppOptions {
     /// True when the project's Unity release family has measured macOS cursor-warp behaviour
     /// (`MeasuredFamily::Unity6000_0`). Unmeasured families retain the prior in-window window path.
     pub mac_warp_measured: bool,
+    /// Whether the project's Unity release has measured host IME parity on this OS.
+    pub ime_supported: bool,
 }
 
 impl Default for AppOptions {
@@ -112,6 +125,7 @@ impl Default for AppOptions {
             shader_compiler: None,
             remote: None,
             mac_warp_measured: false,
+            ime_supported: false,
         }
     }
 }
@@ -183,6 +197,7 @@ struct RunSettings {
     remote: Option<Arc<unbound_remote::Session>>,
     /// A frame for the remote session being captured.
     remote_capture: remote::CaptureState,
+    ime_supported: bool,
 }
 
 /// Starts the graphics device: makes its GPU device, which the window's renderer then takes;
@@ -297,6 +312,7 @@ pub fn run(
         pending: Arc::new(AtomicUsize::new(0)),
         remote: options.remote.clone(),
         remote_capture: Default::default(),
+        ime_supported: options.ime_supported,
     });
     app.add_systems(Startup, spawn_view);
     app.add_systems(PreUpdate, drive.after(bevy::input::InputSystems));
@@ -398,10 +414,18 @@ fn drive(
     #[cfg(target_os = "linux")]
     host_keyboard::configuration_events(&mut driver.key_events);
     // The input method is the window's own; a remote session's viewers type elsewhere.
-    // inputplatform measures defaults only: no configured input method is available to
-    // establish composition parity. Keep legacy composition explicitly unsupported; committed
-    // text continues through the normal text events.
-    unbound_runtime::ime::attach(false);
+    // On macOS 6000.0, host IME composition and Carbon TIS input-source selection are measured
+    // against the macOS Editor. Other OSes and unmeasured release families keep legacy
+    // composition explicitly unsupported while committed text continues through normal events.
+    let ime_active =
+        cfg!(target_os = "macos") && settings.ime_supported && settings.remote.is_none();
+    if ime_active {
+        host_ime::initialize();
+        unbound_runtime::ime::attach(true);
+        host_ime::poll_selected();
+    } else {
+        unbound_runtime::ime::attach(false);
+    }
     // Key and mouse button changes in the order they happened: several may fall between two
     // frames (a click within a frame is a press and a release).
     for event in window_events.read() {
@@ -438,6 +462,8 @@ fn drive(
             // `Input.compositionString` and `Input.imeIsSelected`.
             WindowEvent::Ime(input) => {
                 use unbound_runtime::ime::{self, ImeEvent};
+                let is_preedit = matches!(input, bevy::window::Ime::Preedit { .. });
+                let is_commit = matches!(input, bevy::window::Ime::Commit { .. });
                 let event = match input {
                     bevy::window::Ime::Preedit { value, cursor, .. } => ImeEvent::Preedit {
                         value,
@@ -447,16 +473,43 @@ fn drive(
                     bevy::window::Ime::Enabled { .. } => ImeEvent::Enabled,
                     bevy::window::Ime::Disabled { .. } => ImeEvent::Disabled,
                 };
-                // Committed text also comes as a text-only key event (key 0), as typed text does,
-                // so IMGUI/uGUI text fields and the Input System receive it, not only inputString.
-                let added = ime::event(event, &mut driver.text);
-                if !added.is_empty() {
+                // On macOS, Carbon TIS (`host_ime`) drives `Input.imeIsSelected` independently of
+                // winit's `Ime::Enabled` / `Ime::Disabled` composition lifecycle.
+                let (added, composition_changed) =
+                    ime::event_with_selection(event, &mut driver.text, !ime_active);
+                // Composition changes emit a zero-character KeyDown event (matching Unity
+                // 6000.0.71f1 on macOS) so IMGUI and UI Toolkit text fields update their
+                // selection and composition preview.
+                if ime_active && is_preedit && composition_changed {
+                    let start = driver.text.len() as i32;
                     driver.key_events.push(KeyEvent {
                         key: 0,
+                        pressed: 1,
+                        text_start: start,
+                        text_length: 0,
+                    });
+                }
+                // Committed text also comes as a text-only key event so IMGUI/uGUI/UI Toolkit text
+                // fields and the Input System receive it. On macOS 6000.0, NSTextInputClient
+                // insertText commits do not populate legacy Input.inputString (measured in
+                // tests/projects/macime).
+                if !added.is_empty() {
+                    driver.key_events.push(KeyEvent {
+                        key: if ime_active {
+                            KeyEvent::IME_COMMIT_KEY
+                        } else {
+                            0
+                        },
                         pressed: 1,
                         text_start: added.start as i32,
                         text_length: added.len() as i32,
                     });
+                }
+                if ime_active
+                    && is_commit
+                    && let Ok(handle) = handles.single()
+                {
+                    host_ime::finish_external_commit(host_ime::ImeWindow::of(handle));
                 }
             }
             _ => {}
@@ -672,7 +725,14 @@ fn drive(
     {
         let position = Vec2::from(request.position) / window.resolution.base_scale_factor();
         if window.ime_enabled != request.enabled {
+            let disabling = window.ime_enabled && !request.enabled;
             window.ime_enabled = request.enabled;
+            if disabling
+                && ime_active
+                && let Ok(handle) = handles.single()
+            {
+                host_ime::discard_marked_text(host_ime::ImeWindow::of(handle));
+            }
         }
         if window.ime_position != position {
             window.ime_position = position;
