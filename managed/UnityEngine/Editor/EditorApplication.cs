@@ -869,10 +869,12 @@ namespace UnityEditor
             return Menu.GetEnabled(menuItemPath);
         }
 
-        /// <summary>Runs a registered script or dynamic menu command after validation.</summary>
+        /// <summary>Runs a registered built-in, script, or dynamic menu command after validation.</summary>
         public static bool ExecuteMenuItem(string menuItemPath)
         {
             MainThreadCheck.Check("ExecuteMenuItemInternal");
+            if (Compat.EditorMenusEventsMeasured && menuItemPath == null)
+                throw Unbound.Runtime.MonoExceptions.NullReference();
             try
             {
                 if (Menu.TryExecute(menuItemPath, out bool result)) return result;
@@ -887,7 +889,7 @@ namespace UnityEditor
                 Debug.LogException(error);
                 return true;
             }
-            Stubs.Ignored("EditorApplication.ExecuteMenuItem", "runs registered script and dynamic commands; other built-in commands are not available");
+            Stubs.Ignored("EditorApplication.ExecuteMenuItem", "runs registered built-in, script and dynamic commands; other built-in commands are not available");
             return false;
         }
 

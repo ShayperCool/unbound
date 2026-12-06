@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Unbound.Runtime;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
@@ -49,6 +52,7 @@ namespace UnityEditor
             internal bool Checked;
             internal bool Supported = true;
             internal bool Builtin;
+            internal bool PlayMenuBuiltin;
             internal bool IsSubmenu;
             internal bool IsSeparator;
             internal int Priority = 1000;
@@ -66,6 +70,7 @@ namespace UnityEditor
         static object s_Assemblies;
         static int s_Generation = -1;
         static int s_AssemblyCount;
+        static bool s_BuiltinsMeasured;
 
         static Item CreateRoot() => new Item { Path = "", IsSubmenu = true, Children = new List<Item>() };
 
@@ -77,6 +82,7 @@ namespace UnityEditor
             s_Assemblies = null;
             s_Generation = -1;
             s_AssemblyCount = 0;
+            s_BuiltinsMeasured = false;
         }
         internal static event Action menuChanged;
 
@@ -127,11 +133,17 @@ namespace UnityEditor
         }
         static bool Enabled(Item item)
         {
-            if (item.Builtin)
+            if (item.PlayMenuBuiltin)
             {
                 if (Compat.EditorPlayMenusMeasured && EditorSession.IsPlaying) return true;
                 Stubs.NotImplemented("Built-in menu availability outside the measured Play-mode profile");
                 return false;
+            }
+            if (item.Builtin)
+            {
+                try { return item.Validate?.Invoke() ?? true; }
+                catch (TargetInvocationException error) { UnityEngine.Debug.LogException(error.InnerException ?? error); return false; }
+                catch (Exception error) { UnityEngine.Debug.LogException(error); return false; }
             }
             if (!item.Supported)
             {
@@ -520,21 +532,45 @@ namespace UnityEditor
         static void EnsureItems()
         {
             var assemblies = GameDomain.Assemblies();
-            if (ReferenceEquals(assemblies, s_Assemblies) && s_Generation == GameDomain.Generation && s_AssemblyCount == assemblies.Count) return;
+            bool builtinsMeasured = Compat.EditorMenusEventsMeasured;
+            if (ReferenceEquals(assemblies, s_Assemblies) && s_Generation == GameDomain.Generation && s_AssemblyCount == assemblies.Count && s_BuiltinsMeasured == builtinsMeasured) return;
             var items = new Dictionary<string, Item>(StringComparer.Ordinal);
             var root = CreateRoot();
             s_NextSequence = 0;
 
-            void AddBuiltin(string builtinPath)
+            void AddBuiltin(string builtinPath, Action execute = null, Func<bool> validate = null, string hotkey = "", int priority = 1000, bool playMenu = false)
             {
-                var parent = AddParents(builtinPath, 1000, items, root);
-                var bi = new Item { Path = builtinPath, Builtin = true, Priority = 1000, HasPriority = true, Sequence = s_NextSequence++ };
+                var parent = AddParents(builtinPath, priority, items, root);
+                var bi = new Item
+                {
+                    Path = builtinPath,
+                    Builtin = true,
+                    PlayMenuBuiltin = playMenu,
+                    Execute = execute,
+                    Validate = validate,
+                    Hotkey = hotkey,
+                    DefaultHotkey = hotkey,
+                    Priority = priority,
+                    HasPriority = true,
+                    Sequence = s_NextSequence++,
+                };
                 items.Add(builtinPath, bi);
                 parent.Children.Add(bi);
             }
-            AddBuiltin("Edit/Play");
-            AddBuiltin("Edit/Pause");
-            AddBuiltin("Edit/Step");
+
+            if (builtinsMeasured)
+            {
+                AddBuiltin("Edit/Play", () => EditorApplication.TogglePlaying(), hotkey: "%p", playMenu: true);
+                AddBuiltin("Edit/Pause", () => EditorApplication.isPaused = !EditorApplication.isPaused, hotkey: "%#p", playMenu: true);
+                AddBuiltin("Edit/Step", () => EditorApplication.Step(), hotkey: "%&p", playMenu: true);
+                RegisterMeasuredBuiltins(AddBuiltin);
+            }
+            else
+            {
+                AddBuiltin("Edit/Play", playMenu: true);
+                AddBuiltin("Edit/Pause", playMenu: true);
+                AddBuiltin("Edit/Step", playMenu: true);
+            }
 
             var validators = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
             var commands = new Dictionary<string, (MethodInfo Method, int Priority)>(StringComparer.Ordinal);
@@ -601,6 +637,15 @@ namespace UnityEditor
                 }
                 if (items.TryGetValue(path, out var prev))
                 {
+                    // Built-in commands keep their original execute handler when a project [MenuItem]
+                    // registers the same path; a validator without a built-in validator attaches to it
+                    // (matches Unity 6000.0.71f1, tests/projects/editormenusevents menu.override.static).
+                    if (builtinsMeasured && prev.Builtin)
+                    {
+                        if (prev.Validate == null && item.Validate != null)
+                            prev.Validate = item.Validate;
+                        continue;
+                    }
                     if (prev.Children != null && prev.Children.Count > 0)
                         item.Children = prev.Children;
                     parent.Children.Remove(prev);
@@ -613,6 +658,128 @@ namespace UnityEditor
             s_Assemblies = assemblies;
             s_Generation = GameDomain.Generation;
             s_AssemblyCount = assemblies.Count;
+            s_BuiltinsMeasured = builtinsMeasured;
+        }
+
+        delegate void BuiltinAdder(string path, Action execute = null, Func<bool> validate = null, string hotkey = "", int priority = 1000, bool playMenu = false);
+
+        /// <summary>Built-in Editor menu items measured on Unity 6000.0.71f1
+        /// (tests/projects/editormenusevents).</summary>
+        static void RegisterMeasuredBuiltins(BuiltinAdder add)
+        {
+            static void PlaceNew(GameObject go, GameObject parent = null) => ObjectFactory.PlaceGameObject(go, parent);
+
+            static void CreatePrimitive(PrimitiveType type)
+            {
+                var go = ObjectFactory.CreatePrimitive(type);
+                go.name = type.ToString();
+                PlaceNew(go);
+            }
+
+            static void CreateLight(string name, LightType type, LightShadows? shadows = null, Vector3? localEuler = null)
+            {
+                var go = ObjectFactory.CreateGameObject(name, typeof(Light));
+                var light = go.GetComponent<Light>();
+                light.type = type;
+                if (shadows.HasValue) light.shadows = shadows.Value;
+                if (localEuler.HasValue) go.transform.localEulerAngles = localEuler.Value;
+                PlaceNew(go);
+            }
+
+            static bool ValidateCreateEmptyParent()
+            {
+                var gos = Selection.gameObjects;
+                if (gos == null || gos.Length == 0) return false;
+                if (gos[0] == null || EditorUtility.IsPersistent(gos[0])) return false;
+                var scene = gos[0].scene;
+                var parent = gos[0].transform.parent;
+                for (int i = 1; i < gos.Length; i++)
+                {
+                    if (gos[i] == null || EditorUtility.IsPersistent(gos[i]) || gos[i].transform.parent != parent || gos[i].scene != scene)
+                        return false;
+                }
+                return true;
+            }
+
+            static void CreateEmptyParent()
+            {
+                var selected = Selection.transforms;
+                var ordered = new List<Transform>(selected.Length);
+                for (int i = 0; i < selected.Length; i++)
+                    if (selected[i] != null) ordered.Add(selected[i]);
+                ordered.Sort((a, b) => a.GetSiblingIndex().CompareTo(b.GetSiblingIndex()));
+
+                if (Selection.activeGameObject == null && Selection.gameObjects is { Length: > 0 } gos)
+                    Selection.activeGameObject = gos[0];
+                var activeTransform = Selection.activeTransform;
+                GameObject sharedParent = activeTransform != null && activeTransform.parent != null
+                    ? activeTransform.parent.gameObject
+                    : null;
+
+                var parentGo = ObjectFactory.CreateGameObject("GameObject");
+                PlaceNew(parentGo, sharedParent);
+                if (activeTransform != null)
+                    parentGo.transform.position = activeTransform.position;
+                if (sharedParent == null && activeTransform != null && parentGo.scene != activeTransform.gameObject.scene)
+                    Undo.MoveGameObjectToScene(parentGo, activeTransform.gameObject.scene, "Move To Scene");
+                if (sharedParent == null && activeTransform == null)
+                    parentGo.transform.SetAsLastSibling();
+                else if (activeTransform != null)
+                    parentGo.transform.SetSiblingIndex(activeTransform.GetSiblingIndex() + 1);
+
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    Undo.SetTransformParent(ordered[i], parentGo.transform, "Reparenting");
+                    ordered[i].SetAsLastSibling();
+                }
+            }
+
+            // GameObject creation menus
+            add("GameObject/Create Empty", () => PlaceNew(ObjectFactory.CreateGameObject("GameObject")), hotkey: "%#n", priority: 0);
+            add("GameObject/Create Empty Child", () =>
+            {
+                var sel = Selection.activeGameObject;
+                var parent = sel != null && !EditorUtility.IsPersistent(sel) ? sel : null;
+                PlaceNew(ObjectFactory.CreateGameObject("GameObject"), parent);
+            }, hotkey: "&#n", priority: 0);
+            add("GameObject/Create Empty Parent", CreateEmptyParent, ValidateCreateEmptyParent, hotkey: "%#g", priority: 0);
+
+            add("GameObject/3D Object/Cube", () => CreatePrimitive(PrimitiveType.Cube), priority: 1);
+            add("GameObject/3D Object/Sphere", () => CreatePrimitive(PrimitiveType.Sphere), priority: 2);
+            add("GameObject/3D Object/Capsule", () => CreatePrimitive(PrimitiveType.Capsule), priority: 3);
+            add("GameObject/3D Object/Cylinder", () => CreatePrimitive(PrimitiveType.Cylinder), priority: 4);
+            add("GameObject/3D Object/Plane", () => CreatePrimitive(PrimitiveType.Plane), priority: 5);
+            add("GameObject/3D Object/Quad", () => CreatePrimitive(PrimitiveType.Quad), priority: 6);
+
+            add("GameObject/Camera", () => PlaceNew(ObjectFactory.CreateGameObject("Camera", typeof(Camera), typeof(AudioListener))), priority: 11);
+
+            add("GameObject/Light/Directional Light", () => CreateLight("Directional Light", LightType.Directional, localEuler: new Vector3(50f, -30f, 0f)), priority: 1);
+            add("GameObject/Light/Point Light", () => CreateLight("Point Light", LightType.Point), priority: 2);
+            add("GameObject/Light/Spot Light", () => CreateLight("Spot Light", LightType.Spot, localEuler: new Vector3(90f, 0f, 0f)), priority: 3);
+            add("GameObject/Light/Area Light", () => CreateLight("Area Light", LightType.Rectangle, LightShadows.Soft, new Vector3(90f, 0f, 0f)), priority: 4);
+
+            add("GameObject/Audio/Audio Source", () => PlaceNew(ObjectFactory.CreateGameObject("Audio Source", typeof(AudioSource))), priority: 1);
+            add("GameObject/Audio/Audio Reverb Zone", () => PlaceNew(ObjectFactory.CreateGameObject("Audio Reverb Zone", typeof(AudioReverbZone))), priority: 2);
+
+            // Edit menus
+            add("Edit/Undo", () => Undo.PerformUndo(), () => Undo.HasUndo(), hotkey: "%z", priority: 10);
+            add("Edit/Redo", () => Undo.PerformRedo(), () => Undo.HasRedo(), hotkey: "%y", priority: 20);
+            // Key-window commands: Unity dispatches these to the active key GUIView; without an open
+            // Hierarchy/Project key window they validate true and return true as no-ops (measured in
+            // tests/projects/editormenusevents menu.edit.keyWindowCmds).
+            add("Edit/Select All", () => { }, hotkey: "%a", priority: 30);
+            add("Edit/Deselect All", () => { }, hotkey: "#d", priority: 31);
+            add("Edit/Duplicate", () => { }, hotkey: "%d", priority: 32);
+            add("Edit/Delete", () => { }, priority: 33);
+
+            // Assets & File menus
+            add("Assets/Refresh", () => AssetDatabase.Refresh(), hotkey: "%r", priority: 40);
+            add("File/Save", () =>
+            {
+                if (!Application.isPlaying) EditorSceneManager.SaveOpenScenes();
+                EditorApplication.Internal_FileMenuSaved();
+            }, hotkey: "%s", priority: 170);
+            add("File/Save Project", () => AssetDatabase.SaveAssets(), priority: 175);
         }
         /// <summary>Whether a menu method has a signature the registry runs: no parameters, or one
         /// MenuCommand (<paramref name="withCommand"/>).</summary>

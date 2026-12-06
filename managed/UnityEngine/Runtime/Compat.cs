@@ -310,6 +310,16 @@ namespace Unbound.Runtime
         /// Other lifecycle phases and releases remain unsupported.</summary>
         internal static bool EditorPlayMenusMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Built-in Editor menu execution and override precedence (GameObject creation,
+        /// Edit/Undo/Redo/Play/Pause/Step and key-window commands, Assets/Refresh, File/Save and
+        /// Save Project), ObjectChangeEvents payload parity (MoveGameObjectToScene, complete/hierarchy
+        /// undo registrations, asset create/destroy events, stream exceptions), PlayerConnection and
+        /// EditorConnection callbacks/BlockUntilRecvMsg/connectionNative, and VersionControl.Provider
+        /// offline/no-provider task parity measured on Unity 6000.0.71f1
+        /// (tests/projects/editormenusevents). Other release families keep prior unmeasured fallbacks.</summary>
+        internal const string EditorMenusEventsFamily = "6000.0";
+        internal static bool EditorMenusEventsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Pause changes also notify in Edit mode (tests/projects/mppmclones,
         /// Unity 6000.0.71f1). Other families retain Play-mode-only notifications.</summary>
         internal static bool EditorPauseEventsMeasured => Family == ReleaseFamily.Unity6000_0;
