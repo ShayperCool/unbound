@@ -357,6 +357,27 @@ class ComparatorTests(unittest.TestCase):
             self.assertTrue(any('duplicate record' in e and 'lockedMotion.after.delta' in e for e in dup2_errors), dup2_errors)
             self.assertTrue(any('expected [12, 7], got [88, 88]' in e for e in dup2_errors), dup2_errors)
 
+            # Duplicate hostPoints that break displacement must also report the displacement failure.
+            dup_host_pts = Path(tmp)/'dup-host-pts.jsonl'
+            dup_pts_lines = [json.dumps({'k': k, 'v': v}) for k, v in good.items() if k != 'complete']
+            dup_pts_lines.append(json.dumps({'k': 'hidpi.in2.hostPoints', 'v': [-1252, 180]}))
+            dup_pts_lines.append(json.dumps({'k': 'complete', 'v': True}))
+            dup_host_pts.write_text('\n'.join(dup_pts_lines) + '\n', encoding='utf-8')
+            _, dup_pts_errors = macos_warp.evaluate_host_capture(dup_host_pts)
+            self.assertTrue(any('duplicate record' in e and 'hidpi.in2.hostPoints' in e for e in dup_pts_errors), dup_pts_errors)
+            self.assertTrue(any('hostPoints displacement' in e for e in dup_pts_errors), dup_pts_errors)
+
+            # Duplicate fractional value within 1px tolerance breaking backend & next-vs-settled agreement.
+            dup_frac = Path(tmp)/'dup-frac.jsonl'
+            dup_frac_lines = [json.dumps({'k': k, 'v': v}) for k, v in ref.items() if k != 'complete']
+            dup_frac_lines.append(json.dumps({'k': 'warp.frac.next.legacy', 'v': [180, 112]}))
+            dup_frac_lines.append(json.dumps({'k': 'complete', 'v': True}))
+            dup_frac.write_text('\n'.join(dup_frac_lines) + '\n', encoding='utf-8')
+            _, dup_frac_errors = macos_warp.evaluate_windowed_capture(ref, dup_frac)
+            self.assertTrue(any('duplicate record' in e and 'warp.frac.next.legacy' in e for e in dup_frac_errors), dup_frac_errors)
+            self.assertTrue(any('legacy [180, 112] != mouse [180, 111]' in e for e in dup_frac_errors), dup_frac_errors)
+            self.assertTrue(any('next [180, 112] != settled [180, 111]' in e for e in dup_frac_errors), dup_frac_errors)
+
         # CoreGraphics call trace verification: unlocked & Confined warps re-associate;
         # same-frame Locked warp disassociates before warping and no locked warp re-associates.
         good_trace = [
@@ -408,6 +429,16 @@ class ComparatorTests(unittest.TestCase):
             'assoc 0', 'warp -1352.00 1312.00', 'warp -1332.00 1305.00', 'warp -1362.00 1320.00',
             'assoc 1', 'marker before_unlock',
         ]))
+        # Ending disassociated after unlock (`marker before_unlock`, `assoc 1`, `assoc 0`) fails.
+        end_locked_errors = macos_warp.verify_cg_trace([
+            'warp -1372.00 1320.00', 'assoc 1',
+            'warp -1312.00 1290.00', 'assoc 1',
+            'warp -1452.00 1320.00', 'assoc 1',
+            'warp -1342.00 1310.00', 'assoc 1',
+            'assoc 0', 'warp -1352.00 1312.00', 'warp -1332.00 1305.00', 'warp -1362.00 1320.00',
+            'marker before_unlock', 'assoc 1', 'assoc 0',
+        ])
+        self.assertTrue(any('ended disassociated' in e for e in end_locked_errors), end_locked_errors)
 
 
 if __name__ == '__main__':
