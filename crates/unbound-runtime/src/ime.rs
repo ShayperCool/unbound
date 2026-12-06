@@ -44,7 +44,7 @@ pub struct ImeSnapshot {
     /// Whether the window system reports the input method enabled (`Input.imeIsSelected`).
     pub selected: bool,
     /// When true and `available` is false, managed getters return empty/false without logging a
-    /// warning (macOS 6000.0 batchmode/headless).
+    /// warning (macOS and Linux 6000.0 batchmode/headless).
     pub silent_unavailable: bool,
 }
 
@@ -200,8 +200,9 @@ pub fn attach(available: bool) {
     }
 }
 
-/// Marks IME as unavailable without warning (macOS 6000.0 batchmode/headless, where composition is
-/// empty, `imeIsSelected` is false, and Input System IME device commands remain unavailable).
+/// Marks IME as unavailable without warning (macOS and Linux 6000.0 batchmode/headless, where
+/// composition is empty, `imeIsSelected` is false, and Input System IME device commands remain
+/// unavailable).
 pub fn attach_silent_unavailable() {
     let mut state = STATE.lock().unwrap();
     if state.available || !state.silent_unavailable {
