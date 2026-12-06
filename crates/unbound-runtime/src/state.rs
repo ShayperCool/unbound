@@ -2848,7 +2848,9 @@ fn native_importer(path: &str) -> Option<&'static str> {
             NewImporter::Font => "TrueTypeFontImporter",
             NewImporter::SpriteAtlas => "SpriteAtlasImporter",
             NewImporter::VisualEffect => "VisualEffectImporter",
-            NewImporter::SpeedTree7(_) | NewImporter::SpeedTree8(_) => "SpeedTreeImporter",
+            NewImporter::SpeedTree7(_)
+            | NewImporter::SpeedTree7Corrupt
+            | NewImporter::SpeedTree8(_) => "SpeedTreeImporter",
             NewImporter::Scripted { .. } | NewImporter::ProjectScripted { .. } => {
                 "ScriptedImporter"
             }

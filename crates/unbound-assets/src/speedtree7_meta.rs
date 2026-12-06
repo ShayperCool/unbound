@@ -100,16 +100,47 @@ fn best_wind_quality(opts: &[u8]) -> u32 {
     1
 }
 
-/// The shape of a SpeedTree 7 (`.spm`) file, `None` when it is not a valid `SRT 07.0.0` file of a
-/// measured layout (little-endian, Unity Y-up left-handed coordinate system).
-pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
-    let srt = extract_srt(bytes)?;
+/// Result of inspecting a SpeedTree 7 (`.spm`) file for `.meta` generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpmMeta {
+    /// Valid `SRT 07.0.0` tree of a measured layout.
+    Valid(TreeShape),
+    /// Empty, non-gzip, missing trailer, bad checksum, or truncated/corrupt `SRT 07.0.0` data.
+    /// Matches Unity 6000.0.71f1 (`tests/projects/speedtree7` profile `synthetic`): the Editor
+    /// still writes a `SpeedTreeImporter` `.meta` with `bestWindQuality: 4`,
+    /// `selectedWindQuality: -1`, `hasBillboard: 0`, and `lODSettings: []`.
+    Corrupt,
+}
+
+/// Classifies a SpeedTree 7 (`.spm`) file for `.meta` generation. Returns `None` only for valid
+/// `SRT 07.0.0` files using an unmeasured layout (big-endian, non-Unity coordinate system, or
+/// nonzero texcoord flip flag), which stay refused loudly.
+pub fn classify(bytes: &[u8]) -> Option<SpmMeta> {
+    let Some(srt) = extract_srt(bytes) else {
+        return Some(SpmMeta::Corrupt);
+    };
     // Header flags at +16..+20: [big_endian, coord_sys, texcoord_flip, reserved].
     // Measured Unity trees are little-endian (0), coordinate system 3 (Y-up left-handed), and
     // unflipped texcoords (0).
     if srt[16] != 0 || srt[17] != 3 || srt[18] != 0 {
         return None;
     }
+    Some(match parse_shape(srt) {
+        Some(shape) => SpmMeta::Valid(shape),
+        None => SpmMeta::Corrupt,
+    })
+}
+
+/// The shape of a SpeedTree 7 (`.spm`) file, `None` when it is not a valid `SRT 07.0.0` file of a
+/// measured layout (little-endian, Unity Y-up left-handed coordinate system).
+pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
+    match classify(bytes) {
+        Some(SpmMeta::Valid(shape)) => Some(shape),
+        _ => None,
+    }
+}
+
+fn parse_shape(srt: &[u8]) -> Option<TreeShape> {
     let best_wind_quality =
         best_wind_quality(&srt[WIND_OPTIONS_OFFSET..WIND_OPTIONS_OFFSET + WIND_OPTIONS_LEN]);
 
@@ -175,6 +206,20 @@ pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
 /// `fileFormatVersion` and `guid`).
 pub fn section(shape: &TreeShape) -> String {
     section_with_motion_vector(shape, -1)
+}
+
+/// The importer section Unity 6000.0.71f1 writes for a corrupt or unreadable `.spm` file
+/// (`tests/projects/speedtree7` profile `synthetic`).
+pub fn corrupt_section() -> String {
+    "SpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  \
+     hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  \
+     enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: -1\n  enableShadowCasting: 1\n  \
+     enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 0\n  lODSettings: []\n  \
+     enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  \
+     scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  \
+     generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  \
+     assetBundleVariant: \n"
+        .to_string()
 }
 
 #[cfg(test)]
@@ -323,6 +368,15 @@ pub(crate) mod tests {
         let chk = checksum(&flipped_uv[srt_start..end]);
         flipped_uv[end..].copy_from_slice(&chk.to_le_bytes());
         assert_eq!(shape(&flipped_uv), None);
+        assert_eq!(classify(&flipped_uv), None);
+        assert_eq!(classify(b""), Some(SpmMeta::Corrupt));
+        assert_eq!(classify(b"not a gzip"), Some(SpmMeta::Corrupt));
+        assert_eq!(classify(&bad_chk), Some(SpmMeta::Corrupt));
+        assert_eq!(classify(&wrong_cs), None);
+        let corrupt = corrupt_section();
+        assert!(corrupt.contains("  bestWindQuality: 4\n  selectedWindQuality: -1\n"));
+        assert!(corrupt.contains("  hasBillboard: 0\n  lODSettings: []\n"));
+        assert!(corrupt.contains("  motionVectorModeEnumValue: -1\n"));
     }
 
     #[test]
