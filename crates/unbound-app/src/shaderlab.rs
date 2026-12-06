@@ -627,16 +627,18 @@ impl PassInfo {
 
 /// How excluding a pass (by `#pragma only_renderers` / `exclude_renderers`) affects the rest of
 /// its SubShader, matching the Unity 6000.0.71f1 Editor (tests/projects/shadersubselection
-/// `excluded.Mixed*`).
+/// `excluded.Mixed*`). Scoped to the combinations measured in that fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassDropRule {
-    /// Untagged (no `LightMode` tag) or `Vertex` / `VertexLM` / `VertexLMRGBM`: excluding this
-    /// pass rejects the entire SubShader.
+    /// Untagged (no `LightMode` tag) or `Vertex`: excluding this pass rejects the entire SubShader
+    /// (`MixedUntagged`, `MixedVertex`).
     RejectSubShader,
-    /// Built-in `LightMode`: excluding this pass also drops remaining passes sharing the same
-    /// `mode` bit or the same render `path` bit (for example `ForwardBase` and `ForwardAdd`).
-    DropModeAndPath { mode: u16, path: u8 },
-    /// Custom/SRP `LightMode` or `SRPDefaultUnlit`: excluding this pass drops only that pass.
+    /// Measured built-in `LightMode`: excluding this pass also drops remaining passes sharing the
+    /// same `mode` bit or the same render `path` bit (`ForwardBase`/`ForwardAdd` in `MixedForward`,
+    /// `ShadowCaster` same-mode siblings in `MixedShadow`/`MixedShadowSibling`).
+    DropModeAndPath { mode: u8, path: u8 },
+    /// Custom/SRP `LightMode` (or unmeasured modes): excluding this pass drops only that pass
+    /// (`MixedSrp`).
     DropPassOnly,
 }
 
@@ -650,55 +652,22 @@ fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
     let Some(mode) = mode else {
         return PassDropRule::RejectSubShader;
     };
-    if mode.eq_ignore_ascii_case("Vertex")
-        || mode.eq_ignore_ascii_case("VertexLM")
-        || mode.eq_ignore_ascii_case("VertexLMRGBM")
-    {
+    if mode.eq_ignore_ascii_case("Vertex") {
         PassDropRule::RejectSubShader
-    } else if mode.eq_ignore_ascii_case("Always") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 0,
-            path: 0,
-        }
     } else if mode.eq_ignore_ascii_case("ForwardBase") {
         PassDropRule::DropModeAndPath {
-            mode: 1 << 1,
+            mode: 1 << 0,
             path: 1 << 0,
         }
     } else if mode.eq_ignore_ascii_case("ForwardAdd") {
         PassDropRule::DropModeAndPath {
-            mode: 1 << 2,
+            mode: 1 << 1,
             path: 1 << 0,
-        }
-    } else if mode.eq_ignore_ascii_case("PrepassBase") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 3,
-            path: 0,
-        }
-    } else if mode.eq_ignore_ascii_case("PrepassFinal") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 4,
-            path: 0,
         }
     } else if mode.eq_ignore_ascii_case("ShadowCaster") {
         PassDropRule::DropModeAndPath {
-            mode: 1 << 5,
+            mode: 1 << 2,
             path: 0,
-        }
-    } else if mode.eq_ignore_ascii_case("Meta") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 6,
-            path: 0,
-        }
-    } else if mode.eq_ignore_ascii_case("Deferred") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 7,
-            path: 1 << 1,
-        }
-    } else if mode.eq_ignore_ascii_case("MotionVectors") {
-        PassDropRule::DropModeAndPath {
-            mode: 1 << 8,
-            path: 1 << 2,
         }
     } else {
         PassDropRule::DropPassOnly
@@ -791,6 +760,10 @@ pub struct ShaderLab {
     pub gamma: std::collections::HashSet<String>,
     /// The `.shader` file.
     pub path: PathBuf,
+    /// Whether this shader uses the Unity 6000.0 measured SubShader selection and pass-exclusion
+    /// rules (`unbound_compat::ShaderKeywordRules::for_release`). Unmeasured release families
+    /// retain the earlier unmeasured behavior.
+    pub measured_selection: bool,
 }
 
 impl ShaderLab {
@@ -857,9 +830,13 @@ impl ShaderLab {
                 .any(|p| matches!(p.light_mode(), LightMode::Vertex | LightMode::Always));
         runs && vertex_lit
             && !sub.unsupported
-            && selection
-                .max_lod
-                .is_none_or(|max| (sub.lod as i64) <= (max as i64))
+            && selection.max_lod.is_none_or(|max| {
+                if self.measured_selection {
+                    (sub.lod as i64) <= (max as i64)
+                } else {
+                    sub.lod <= max.max(0) as u32
+                }
+            })
             && selection
                 .tag
                 .as_ref()
@@ -1004,6 +981,24 @@ impl ShaderLab {
 
     /// [`ShaderLab::parse_file`] for the device whose renderer pragma name is `renderer`.
     pub fn parse_file_for(source: &str, path: &Path, renderer: &str) -> Option<ShaderLab> {
+        Self::parse_file_for_rules(
+            source,
+            path,
+            renderer,
+            Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+        )
+    }
+
+    /// [`ShaderLab::parse_file_for`] gated by `rules` (`unbound_compat::ShaderKeywordRules::for_release`):
+    /// measured families apply the 6000.0 pass-exclusion and negative-LOD rules; `None` keeps the
+    /// prior unmeasured behavior.
+    pub fn parse_file_for_rules(
+        source: &str,
+        path: &Path,
+        renderer: &str,
+        rules: Option<unbound_compat::ShaderKeywordRules>,
+    ) -> Option<ShaderLab> {
+        let measured_selection = rules.is_some();
         let (text, blocks) = strip_blocks(source);
         let tokens = tokenize_text(&text);
         let mut p = Parser {
@@ -1013,6 +1008,7 @@ impl ShaderLab {
             includes: Vec::new(),
             path,
             renderer,
+            measured_selection,
         };
         // `Shader "Name" {`
         loop {
@@ -1030,6 +1026,7 @@ impl ShaderLab {
         let mut shader = ShaderLab {
             name,
             path: path.to_path_buf(),
+            measured_selection,
             ..Default::default()
         };
         p.body(&mut shader, &States::default());
@@ -1654,6 +1651,8 @@ struct Parser<'a> {
     path: &'a Path,
     /// The device's name in the programs' renderer pragmas.
     renderer: &'a str,
+    /// Whether the Unity 6000.0 measured SubShader pass-exclusion rules apply.
+    measured_selection: bool,
 }
 
 /// A parsed SubShader, before one is chosen.
@@ -2172,51 +2171,60 @@ impl Parser<'_> {
                 pass
             })
             .collect();
-        let mut kept = Vec::new();
-        let mut dropped = Vec::new();
-        let mut reject_all = false;
-        let mut dropped_modes: u16 = 0;
-        let mut dropped_paths: u8 = 0;
-        for pass in sub.declared.iter().cloned() {
-            if pass.runs_on(self.renderer) {
-                kept.push(pass);
-            } else {
-                match pass_drop_rule(&pass) {
-                    PassDropRule::RejectSubShader => reject_all = true,
-                    PassDropRule::DropModeAndPath { mode, path } => {
-                        dropped_modes |= mode;
-                        dropped_paths |= path;
-                    }
-                    PassDropRule::DropPassOnly => {}
-                }
-                dropped.push(pass);
-            }
-        }
-        if reject_all {
-            dropped.extend(kept.drain(..));
-        } else if dropped_modes != 0 || dropped_paths != 0 {
-            let mut still_kept = Vec::with_capacity(kept.len());
-            for pass in kept {
-                let drop_sibling = match pass_drop_rule(&pass) {
-                    PassDropRule::DropModeAndPath { mode, path } => {
-                        (mode & dropped_modes) != 0 || (path & dropped_paths) != 0
-                    }
-                    _ => false,
-                };
-                if drop_sibling {
-                    dropped.push(pass);
+        if !self.measured_selection {
+            (sub.passes, sub.dropped) = sub
+                .declared
+                .iter()
+                .cloned()
+                .partition(|pass| pass.runs_on(self.renderer));
+            sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
+        } else {
+            let mut kept = Vec::new();
+            let mut dropped = Vec::new();
+            let mut reject_all = false;
+            let mut dropped_modes: u8 = 0;
+            let mut dropped_paths: u8 = 0;
+            for pass in sub.declared.iter().cloned() {
+                if pass.runs_on(self.renderer) {
+                    kept.push(pass);
                 } else {
-                    still_kept.push(pass);
+                    match pass_drop_rule(&pass) {
+                        PassDropRule::RejectSubShader => reject_all = true,
+                        PassDropRule::DropModeAndPath { mode, path } => {
+                            dropped_modes |= mode;
+                            dropped_paths |= path;
+                        }
+                        PassDropRule::DropPassOnly => {}
+                    }
+                    dropped.push(pass);
                 }
             }
-            kept = still_kept;
+            if reject_all {
+                dropped.extend(kept.drain(..));
+            } else if dropped_modes != 0 || dropped_paths != 0 {
+                let mut still_kept = Vec::with_capacity(kept.len());
+                for pass in kept {
+                    let drop_sibling = match pass_drop_rule(&pass) {
+                        PassDropRule::DropModeAndPath { mode, path } => {
+                            (mode & dropped_modes) != 0 || (path & dropped_paths) != 0
+                        }
+                        _ => false,
+                    };
+                    if drop_sibling {
+                        dropped.push(pass);
+                    } else {
+                        still_kept.push(pass);
+                    }
+                }
+                kept = still_kept;
+            }
+            if kept.len() == 1 && kept[0].grab.is_some() {
+                dropped.extend(kept.drain(..));
+            }
+            sub.passes = kept;
+            sub.dropped = dropped;
+            sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
         }
-        if kept.len() == 1 && kept[0].grab.is_some() {
-            dropped.extend(kept.drain(..));
-        }
-        sub.passes = kept;
-        sub.dropped = dropped;
-        sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
         for stage in sub.passes.iter().flat_map(PassInfo::unsupported_stages) {
             if !sub.unsupported_stages.contains(&stage) {
                 sub.unsupported_stages.push(stage);
@@ -2543,6 +2551,8 @@ pub struct ShaderIndex {
     /// Roots that gain shaders while the game runs (the ShaderLab importers generate, Shader
     /// Graph's: `LibraryUnbound/GeneratedShaders`), with the modification time last scanned.
     live: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    /// Compatibility rules for the project's Unity release (`None` for unmeasured families).
+    rules: Option<unbound_compat::ShaderKeywordRules>,
 }
 
 /// The substitution warnings given so far: each once per process (a shader is loaded again for
@@ -2587,9 +2597,22 @@ fn generated_shaders_of(root: &Path, is_unbound_dir: impl Fn(&Path) -> bool) -> 
 }
 
 impl ShaderIndex {
-    /// Indexes every `.shader` file below the roots (an earlier root's shader wins a name).
+    /// Indexes every `.shader` file below the roots (an earlier root's shader wins a name) using
+    /// the measured Unity 6000.0 selection rules.
     pub fn scan(roots: &[PathBuf]) -> ShaderIndex {
-        let mut index = ShaderIndex::default();
+        Self::scan_for(roots, Some(unbound_compat::ShaderKeywordRules::Unity6000_0))
+    }
+
+    /// Indexes every `.shader` file below the roots under `rules` (`None` preserves unmeasured
+    /// release-family behavior).
+    pub fn scan_for(
+        roots: &[PathBuf],
+        rules: Option<unbound_compat::ShaderKeywordRules>,
+    ) -> ShaderIndex {
+        let mut index = ShaderIndex {
+            rules,
+            ..Default::default()
+        };
         for root in roots {
             if is_generated_shaders(root) {
                 index.scan_generated(root);
@@ -2673,6 +2696,11 @@ impl ShaderIndex {
         self.files.is_empty()
     }
 
+    /// Whether the Unity 6000.0 measured SubShader selection rules are enabled for this index.
+    pub fn measured_selection(&self) -> bool {
+        self.rules.is_some()
+    }
+
     pub fn get(&mut self, name: &str) -> Option<&ShaderLab> {
         let base = Selection::parse(name).0;
         if !self.live.is_empty() && !self.files.contains_key(base) {
@@ -2746,7 +2774,8 @@ impl ShaderIndex {
             .or_else(|| self.files.get(&format!("Legacy Shaders/{base}")))?;
         // Read as the scan reads it: bytes that are not UTF-8 (in comments) do not hide it.
         let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
-        let mut lab = ShaderLab::parse_file(&text, path)?;
+        let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
+        let mut lab = ShaderLab::parse_file_for_rules(&text, path, renderer, self.rules)?;
         // Found by its content key: known by that name (what the renderer reports drawing).
         if lab.name != base && generated_base(base) == Some(lab.name.as_str()) {
             lab.name = base.to_string();
@@ -2773,7 +2802,9 @@ impl ShaderIndex {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
-            let Some(lab) = ShaderLab::parse_file_for(&text, path, device.pragma_renderer()) else {
+            let Some(lab) =
+                ShaderLab::parse_file_for_rules(&text, path, device.pragma_renderer(), self.rules)
+            else {
                 continue;
             };
             if lab.subshaders.iter().all(|s| !s.uses_unsupported_stage()) {
@@ -3084,20 +3115,17 @@ mod tests {
         assert!(lab.subshaders[0].unsupported);
         assert_eq!(names(&lab), ["Sub1"]);
 
-        // Vertex / VertexLM / VertexLMRGBM excluded pass rejects the entire SubShader.
-        for mode in ["Vertex", "VertexLM", "VertexLMRGBM"] {
-            let v = format!(
-                "Shader \"V\" {{ SubShader {{ \
-                Pass {{ Name \"DropV\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL }} \
-                Pass {{ Name \"KeepC\" Tags {{ \"LightMode\"=\"CustomMode\" }} HLSLPROGRAM\n#pragma vertex v\nENDHLSL }} }} \
-                SubShader {{ Pass {{ Name \"Sub1\" }} }} }}"
-            );
-            let lab = ShaderLab::parse_file_for(&v, Path::new(""), "glcore").unwrap();
-            assert!(lab.subshaders[0].unsupported, "{mode}");
-            assert_eq!(names(&lab), ["Sub1"], "{mode}");
-        }
+        // Vertex excluded pass rejects the entire SubShader (measured 6000.0).
+        let v = "Shader \"V\" { SubShader { \
+            Pass { Name \"DropV\" Tags { \"LightMode\"=\"Vertex\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"KeepC\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(v, Path::new(""), "glcore").unwrap();
+        assert!(lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Sub1"]);
 
-        // Excluded ForwardAdd also drops sibling ForwardBase in the same render path.
+        // Excluded ForwardAdd also drops sibling ForwardBase in the same render path (measured 6000.0),
+        // while an unmeasured release family (`rules = None`) preserves ForwardBase.
         let fwd = "Shader \"F\" { SubShader { \
             Pass { Name \"FwdBase\" Tags { \"LightMode\"=\"ForwardBase\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
             Pass { Name \"FwdAdd\" Tags { \"LightMode\"=\"ForwardAdd\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } } \
@@ -3105,11 +3133,15 @@ mod tests {
         let lab = ShaderLab::parse_file_for(fwd, Path::new(""), "glcore").unwrap();
         assert!(lab.subshaders[0].unsupported);
         assert_eq!(names(&lab), ["Sub1"]);
+        let unm = ShaderLab::parse_file_for_rules(fwd, Path::new(""), "glcore", None).unwrap();
+        assert!(!unm.subshaders[0].unsupported);
+        assert_eq!(names(&unm), ["FwdBase"]);
 
-        // Excluded ShadowCaster drops only ShadowCaster and keeps ForwardBase.
+        // Excluded ShadowCaster drops sibling ShadowCaster passes and keeps ForwardBase.
         let shadow = "Shader \"S\" { SubShader { \
-            Pass { Name \"FwdBase\" Tags { \"LightMode\"=\"ForwardBase\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
-            Pass { Name \"Shadow\" Tags { \"LightMode\"=\"ShadowCaster\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } } \
+            Pass { Name \"Shadow0\" Tags { \"LightMode\"=\"ShadowCaster\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"Shadow1\" Tags { \"LightMode\"=\"ShadowCaster\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"FwdBase\" Tags { \"LightMode\"=\"ForwardBase\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } \
             SubShader { Pass { Name \"Sub1\" } } }";
         let lab = ShaderLab::parse_file_for(shadow, Path::new(""), "glcore").unwrap();
         assert!(!lab.subshaders[0].unsupported);
@@ -3145,6 +3177,18 @@ mod tests {
         lod_lab.select_with("", &Selection::parse("Probe/Neg|lod=0").1);
         assert!(lod_lab.has_subshader);
         assert_eq!(names(&lod_lab), ["B"]);
+
+        // Unmeasured release family (`rules = None`): clamps negative LOD to 0 as before.
+        let mut unm_lod = ShaderLab::parse_file_for_rules(
+            "Shader \"Probe/Neg\" { SubShader { LOD 200 Pass { Name \"A\" } } SubShader { LOD 0 Pass { Name \"B\" } } }",
+            Path::new(""),
+            "glcore",
+            None,
+        )
+        .unwrap();
+        unm_lod.select_with("", &sel);
+        assert!(unm_lod.has_subshader);
+        assert_eq!(names(&unm_lod), ["B"]);
     }
 
     #[test]

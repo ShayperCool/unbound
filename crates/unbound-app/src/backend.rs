@@ -316,6 +316,8 @@ struct Inner<R = UnityRenderer> {
     pending: Vec<Pending>,
     /// Where `.shader` files are, for the resolver.
     shader_roots: Vec<PathBuf>,
+    /// Release compatibility rules for shader parsing and SubShader selection.
+    shader_rules: Option<unbound_compat::ShaderKeywordRules>,
     /// The shader resolver before the renderer takes it, made on the first shader query (one
     /// made before the GPU is up, e.g. a render pipeline looking up its blit passes when it is
     /// created in the first frame's scripts).
@@ -328,6 +330,7 @@ impl<R> Default for Inner<R> {
             worker: None,
             pending: Vec::new(),
             shader_roots: Vec::new(),
+            shader_rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
             resolver: None,
         }
     }
@@ -336,8 +339,9 @@ impl<R> Default for Inner<R> {
 impl<R> Inner<R> {
     fn resolver(&mut self) -> &mut Resolver {
         let roots = &self.shader_roots;
+        let rules = self.shader_rules;
         self.resolver.get_or_insert_with(|| {
-            let index = ShaderIndex::scan(roots);
+            let index = ShaderIndex::scan_for(roots, rules);
             if !roots.is_empty() {
                 tracing::info!("indexed {} shaders", index.len());
             }
@@ -411,8 +415,23 @@ impl GpuBackend {
     /// A backend whose shaders are under `shader_roots` (Assets and package roots, then Unity's
     /// built-in shaders).
     pub fn with_shader_roots(shader_roots: Vec<PathBuf>) -> Self {
+        Self::with_shader_roots_and_rules(
+            shader_roots,
+            Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+        )
+    }
+
+    /// [`GpuBackend::with_shader_roots`] with explicit release compatibility `rules` (`None`
+    /// keeps unmeasured release-family shader selection behavior).
+    pub fn with_shader_roots_and_rules(
+        shader_roots: Vec<PathBuf>,
+        rules: Option<unbound_compat::ShaderKeywordRules>,
+    ) -> Self {
         let backend = Self::default();
-        backend.0.inner.lock().unwrap().shader_roots = shader_roots;
+        let mut inner = backend.0.inner.lock().unwrap();
+        inner.shader_roots = shader_roots;
+        inner.shader_rules = rules;
+        drop(inner);
         backend
     }
 

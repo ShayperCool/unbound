@@ -322,18 +322,19 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
     let (settings, project_roots, builtin_roots) = shader_setup(&project, &args.target);
+    let rules = unbound_compat::ShaderKeywordRules::for_release(project.version);
     let names = if builtin {
-        let mut all = unbound_app::shaderlab::ShaderIndex::scan(&project_roots).names();
-        all.extend(unbound_app::shaderlab::ShaderIndex::scan(&builtin_roots).names());
+        let mut all = unbound_app::shaderlab::ShaderIndex::scan_for(&project_roots, rules).names();
+        all.extend(unbound_app::shaderlab::ShaderIndex::scan_for(&builtin_roots, rules).names());
         all.sort();
         all.dedup();
         all
     } else {
-        unbound_app::shaderlab::ShaderIndex::scan(&project_roots).names()
+        unbound_app::shaderlab::ShaderIndex::scan_for(&project_roots, rules).names()
     };
     let mut roots = project_roots;
     roots.extend(builtin_roots);
-    let index = unbound_app::shaderlab::ShaderIndex::scan(&roots);
+    let index = unbound_app::shaderlab::ShaderIndex::scan_for(&roots, rules);
     let mut resolver = unbound_app::materials::Resolver::new(index);
     let mut compiler = unbound_shaders::ShaderCompiler::new(settings)?;
     let (mut good, mut bad) = (0, 0);
@@ -1510,9 +1511,12 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         let (shader_compiler, mut shader_roots, builtin_roots) =
             shader_setup(&project, &args.target);
         shader_roots.extend(builtin_roots);
-        let backend = std::sync::Arc::new(unbound_app::backend::GpuBackend::with_shader_roots(
-            shader_roots.clone(),
-        ));
+        let backend = std::sync::Arc::new(
+            unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
+                shader_roots.clone(),
+                unbound_compat::ShaderKeywordRules::for_release(project.version),
+            ),
+        );
         let game =
             unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
         let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1760,9 +1764,12 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &args.target);
     shader_roots.extend(builtin_roots);
     // Shader queries of the first frame's scripts are answered before the GPU is up.
-    let backend = std::sync::Arc::new(unbound_app::backend::GpuBackend::with_shader_roots(
-        shader_roots.clone(),
-    ));
+    let backend = std::sync::Arc::new(
+        unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
+            shader_roots.clone(),
+            unbound_compat::ShaderKeywordRules::for_release(project.version),
+        ),
+    );
     let mut game =
         unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
     if run.watch {

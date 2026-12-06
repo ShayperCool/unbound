@@ -560,7 +560,7 @@ impl State {
 
     fn project(&mut self, inputs: &Inputs) -> &mut ShaderIndex {
         self.project
-            .get_or_insert_with(|| ShaderIndex::scan(&inputs.project_roots))
+            .get_or_insert_with(|| ShaderIndex::scan_for(&inputs.project_roots, inputs.rules))
     }
 
     /// The built-in shaders' declarations, read again when the resource files changed.
@@ -626,7 +626,10 @@ impl State {
                 }
             };
             self.sources_failed = None;
-            self.sources = Some((found.cg_includes, ShaderIndex::scan(&found.shader_roots)));
+            self.sources = Some((
+                found.cg_includes,
+                ShaderIndex::scan_for(&found.shader_roots, inputs.rules),
+            ));
         }
         Ok(self.sources.as_mut().unwrap())
     }
@@ -923,30 +926,14 @@ impl State {
         }
     }
 
-    /// The SubShaders of `Hidden/InternalErrorShader` (from Unity's built-in resources when
-    /// available, else a single one-pass untagged fallback SubShader for minimal unit tests).
+    /// The SubShaders of `Hidden/InternalErrorShader` from Unity's built-in shader resources.
+    /// Preserves resource read failures rather than synthesizing a partial pass layout.
     fn error_shader_subshaders(&mut self, inputs: &Inputs) -> Result<Vec<Value>, Unknown> {
-        if let Ok(map) = self.builtin(inputs)
-            && let Some(err) = map.get("Hidden/InternalErrorShader")
-        {
-            return builtin_subshaders(err);
-        }
-        Ok(vec![json!({
-            "tags": [],
-            "passes": [pass_json(
-                "",
-                &[],
-                Err(Unknown::fixed("fallback error shader variant choices are not read")),
-                Some(false),
-                Some(false),
-                false,
-                None,
-                None,
-                None,
-            )],
-            "lod": 0,
-            "runs": true,
-        })])
+        let map = self.builtin(inputs)?;
+        let err = map.get("Hidden/InternalErrorShader").ok_or_else(|| {
+            Unknown::fixed("Hidden/InternalErrorShader is not in the built-in shader resources")
+        })?;
+        builtin_subshaders(err)
     }
 
     /// A project shader's keyword space: its own, then each keyword its Fallback chain declares

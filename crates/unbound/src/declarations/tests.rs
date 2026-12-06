@@ -1380,10 +1380,16 @@ fn instancing_is_read_from_pragmas_and_surface_options() {
 /// (`isSupported == true`) or falls back to `Hidden/InternalErrorShader` (`isSupported == false`);
 /// a Fallback that itself fell back to the error shader contributes that error-shader SubShader
 /// and leaves the referring shader supported (tests/projects/shadersubselection `excluded.*`).
+/// When built-in shader resources are unavailable or omit `Hidden/InternalErrorShader`, the
+/// resource error is preserved (`subshaders_known == false`) while `supported` stays `false`.
 #[test]
 fn device_excluded_shaders_resolve_fallback_and_error_shader() {
+    use unbound_assets::builtin_shaders::{DeclaredPass, DeclaredSubShader};
     let scratch = Scratch::new("decl-none-run");
     scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    let data = scratch.0.join("install");
+    scratch.write("install/Resources/unity_builtin_extra", "stand-in");
+    scratch.write("install/Resources/unity default resources", "stand-in");
     // Excluded for the default device of either host OS in tests (OpenGL Core, Metal).
     let only = "SubShader { Pass { HLSLPROGRAM\n#pragma vertex vert\n#pragma only_renderers d3d11 gles3\nENDHLSL } }";
     scratch.write(
@@ -1406,8 +1412,6 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         "Assets/FallsToNone.shader",
         "Shader \"Tests/FallsToNone\" { SubShader { Tags { \"Queue\"=\"Geometry+5\" } Pass { } } Fallback \"Tests/None\" }",
     );
-    let data = scratch.0.join("unity");
-    std::fs::create_dir_all(&data).unwrap();
     let provider = Provider::new(inputs(
         &scratch,
         scratch.0.join("CGIncludes"),
@@ -1416,13 +1420,51 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
+    let mut map = DeclarationMap::new();
+    map.insert(
+        "Hidden/InternalErrorShader".into(),
+        Builtin {
+            subshaders: vec![DeclaredSubShader {
+                tags: Vec::new(),
+                passes: vec![
+                    DeclaredPass {
+                        name: String::new(),
+                        tags: Vec::new(),
+                        use_pass: String::new(),
+                        is_grab_pass: false,
+                    },
+                    DeclaredPass {
+                        name: String::new(),
+                        tags: vec![("LIGHTMODE".into(), "DepthNormalsOnly".into())],
+                        use_pass: String::new(),
+                        is_grab_pass: false,
+                    },
+                    DeclaredPass {
+                        name: String::new(),
+                        tags: vec![("LIGHTMODE".into(), "DepthOnly".into())],
+                        use_pass: String::new(),
+                        is_grab_pass: false,
+                    },
+                ],
+                lod: 0,
+            }],
+            ..Default::default()
+        },
+    );
+    let seen = stamp(&unbound_assets::builtin_shaders::declaration_sources(&data)).unwrap();
+    provider.state.lock().unwrap().builtin = Some((Arc::new(map), seen));
 
-    // Excluded own SubShader with Fallback Off -> unsupported, falls back to error shader.
+    // Excluded own SubShader with Fallback Off -> unsupported, falls back to 3-pass error shader.
     let none = ask(&provider, "Tests/None");
     assert_eq!(none["found"], true, "{none}");
     assert_eq!(none["subshaders_known"], true, "{none}");
     assert_eq!(none["supported"], false, "{none}");
     assert_eq!(none["subshaders"].as_array().unwrap().len(), 1, "{none}");
+    assert_eq!(
+        none["subshaders"][0]["passes"].as_array().unwrap().len(),
+        3,
+        "{none}"
+    );
     assert_eq!(none["subshaders"][0]["runs"], true, "{none}");
 
     // Excluded own SubShader with supported Fallback -> supported, exposes Fallback's SubShader.
@@ -1435,7 +1477,7 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         "{falls}"
     );
 
-    // Excluded own SubShader with Fallback to an unsupported shader -> supported, inherits error SubShader.
+    // Excluded own SubShader with Fallback to an unsupported shader -> supported, inherits 3-pass error SubShader.
     let dead_fall = ask(&provider, "Tests/NoneDeadFall");
     assert_eq!(dead_fall["subshaders_known"], true, "{dead_fall}");
     assert_eq!(dead_fall["supported"], true, "{dead_fall}");
@@ -1444,11 +1486,19 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         1,
         "{dead_fall}"
     );
+    assert_eq!(
+        dead_fall["subshaders"][0]["passes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "{dead_fall}"
+    );
     assert_eq!(dead_fall["subshaders"][0]["runs"], true, "{dead_fall}");
 
     assert_eq!(ask(&provider, "Tests/Plain")["supported"], true);
 
-    // Supported own SubShader falling back to an unsupported shader appends its error SubShader.
+    // Supported own SubShader falling back to an unsupported shader appends its 3-pass error SubShader.
     let answer = ask(&provider, "Tests/FallsToNone");
     assert_eq!(answer["subshaders_known"], true, "{answer}");
     assert_eq!(answer["supported"], true, "{answer}");
@@ -1458,8 +1508,30 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         [json!(true), json!(true)],
         "{answer}"
     );
+    assert_eq!(subs[1]["passes"].as_array().unwrap().len(), 3, "{answer}");
 
-    // Control: unmeasured release still refuses project shader declarations.
+    // Control: unreadable/missing built-in resources preserve the resource failure instead of
+    // fabricating a synthetic pass layout, while still reporting `supported: false`.
+    let missing_data = scratch.0.join("missing-unity");
+    std::fs::create_dir_all(&missing_data).unwrap();
+    let no_builtins = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        missing_data,
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let missing_err = ask(&no_builtins, "Tests/None");
+    assert_eq!(missing_err["found"], true, "{missing_err}");
+    assert_eq!(missing_err["supported"], false, "{missing_err}");
+    assert_eq!(missing_err["subshaders_known"], false, "{missing_err}");
+    assert!(
+        !missing_err["reason"].as_str().unwrap_or("").is_empty(),
+        "{missing_err}"
+    );
+
+    // Control: unmeasured release still refuses project shader declarations and keeps supported=true.
     let unmeasured = Provider::new(inputs(
         &scratch,
         scratch.0.join("CGIncludes"),
@@ -1468,7 +1540,9 @@ fn device_excluded_shaders_resolve_fallback_and_error_shader() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
-    assert_eq!(ask(&unmeasured, "Tests/None")["subshaders_known"], false);
+    let unm = ask(&unmeasured, "Tests/None");
+    assert_eq!(unm["subshaders_known"], false, "{unm}");
+    assert_eq!(unm["supported"], true, "{unm}");
 }
 
 /// An `#include_with_pragmas` file's pragmas are read: keywords and targets leave the SubShader

@@ -188,17 +188,37 @@ impl Resolver {
     }
 
     /// The shader that draws `name`: itself, else the first in its fallback chain with a
-    /// SubShader the built-in render pipeline runs.
+    /// SubShader the active render pipeline runs. On Unity 6000.0 (`measured_selection`), a
+    /// Fallback shader whose own SubShaders and fallback chain are all device-excluded contributes
+    /// the untagged LOD 0 error shader, which matches when no replacement tag is active and the
+    /// LOD limit is non-negative (matching tests/projects/shadersubselection `excluded.PipeDeadFall.*`).
     fn shader(&mut self, name: &str) -> Option<ShaderLab> {
         // A maximum LOD carries over to the fallbacks; a replacement tag does not fall back.
-        let suffix = crate::shaderlab::Selection::parse(name).1.fallback_suffix();
+        let selection = crate::shaderlab::Selection::parse(name).1;
+        let suffix = selection.fallback_suffix();
+        let measured = self.index.measured_selection();
         let mut current = name.to_string();
-        for _ in 0..8 {
+        for step in 0..8 {
             let lab = self.index.get(&current)?.clone();
             if lab.has_subshader {
                 return Some(lab);
             }
-            current = format!("{}{}", lab.fallback?, suffix.as_deref()?);
+            if let Some(fallback) = &lab.fallback
+                && let Some(suf) = suffix.as_deref()
+            {
+                current = format!("{fallback}{suf}");
+                continue;
+            }
+            if measured
+                && step > 0
+                && !lab.subshaders.is_empty()
+                && lab.subshaders.iter().all(|s| s.unsupported)
+                && selection.tag.is_none()
+                && selection.max_lod.is_none_or(|max| max >= 0)
+            {
+                return Some(self.error_shader());
+            }
+            return None;
         }
         None
     }
@@ -300,7 +320,7 @@ impl Resolver {
                         )
                     }
                 });
-                let explicit = if selection.tag.is_none() {
+                let explicit = if self.index.measured_selection() && selection.tag.is_none() {
                     self.first_supported_subshader(&material.shader)
                 } else {
                     None
@@ -1040,5 +1060,59 @@ Fallback "Mobile/Particles/Additive"
         // Device-excluded shader with no Fallback keeps error shader even for explicit passes.
         let excl = r.resolve(&material("Probe/AllExcluded", vec![]));
         assert!(excl.explicit_all.is_none());
+
+        // Pipeline-tagged runnable SubShader + device-excluded Fallback: under built-in RP at
+        // default LOD the Fallback's error SubShader matches (draws error shader, no explicit_all);
+        // under negative LOD neither SubShader matches so explicit_all falls back to SubShader 0.
+        let pipe_dead_fall = r#"Shader "Probe/PipeDeadFall" {
+            SubShader { Tags { "RenderPipeline"="Alpha" } LOD 200 Pass { ColorMask R } }
+            Fallback "Probe/AllExcluded"
+        }"#;
+        let mut r2 = Resolver::new(index(&[pipe_dead_fall, &all_excluded]));
+        let builtin = r2.resolve(&material("Probe/PipeDeadFall", vec![]));
+        assert_eq!(builtin.shader, ERROR_SHADER_NAME);
+        assert!(builtin.explicit_all.is_none());
+        let neg = r2.resolve(&material("Probe/PipeDeadFall|lod=-2", vec![]));
+        assert_eq!(neg.shader, ERROR_SHADER_NAME);
+        let (neg_lab, neg_passes) = neg.explicit_all.expect("SubShader 0 under negative LOD");
+        assert_eq!(neg_lab.name, "Probe/PipeDeadFall");
+        assert_eq!(neg_passes[0].as_ref().unwrap().state.color_mask, 8);
+        r2.set_pipeline("Alpha");
+        let alpha = r2.resolve(&material("Probe/PipeDeadFall", vec![]));
+        assert_eq!(alpha.shader, "Probe/PipeDeadFall");
+        assert!(alpha.explicit_all.is_none());
+
+        // Unmeasured release family (`rules = None`): preserves prior behavior (no explicit_all
+        // fallback, ForwardBase kept when ForwardAdd is excluded, negative LOD clamped to 0).
+        let mixed_fwd = format!(
+            r#"Shader "Probe/MixedFwd" {{
+                SubShader {{
+                    Pass {{ Name "FwdBase" Tags {{ "LightMode"="ForwardBase" }} ColorMask R }}
+                    Pass {{ Name "FwdAdd" Tags {{ "LightMode"="ForwardAdd" }} HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma exclude_renderers {renderer}
+                    ENDHLSL }}
+                }}
+            }}"#
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-mat-unmeasured-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s0.shader"), srp_no_fb).unwrap();
+        std::fs::write(dir.join("s1.shader"), &mixed_fwd).unwrap();
+        let mut unm = Resolver::new(ShaderIndex::scan_for(&[dir.clone()], None));
+        let unm_pipe = unm.resolve(&material("Probe/SrpOnly", vec![]));
+        assert_eq!(unm_pipe.shader, ERROR_SHADER_NAME);
+        assert!(unm_pipe.explicit_all.is_none());
+        let unm_fwd = unm.resolve(&material("Probe/MixedFwd", vec![]));
+        assert_eq!(unm_fwd.shader, "Probe/MixedFwd");
+        assert_eq!(unm_fwd.passes.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
