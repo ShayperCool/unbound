@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using UnityEngine;
 
 namespace Unbound.Runtime
 {
@@ -26,18 +29,172 @@ namespace Unbound.Runtime
 
         static readonly Lazy<Dictionary<string, string>> s_Cpu = new Lazy<Dictionary<string, string>>(ReadCpu);
 
+        internal sealed class MacHostInfo
+        {
+            internal string OperatingSystem, ProcessorType, ProcessorManufacturer;
+            internal int ProcessorCount, ProcessorFrequency, SystemMemoryMb;
+            internal string DeviceModel, DeviceName, DeviceUniqueIdentifier;
+            internal Gpu Metal;
+        }
+
+        internal static Func<string, string, string> s_MacHostCallForTests;
+        static readonly object s_MacHostLock = new object();
+        static bool s_MacHostLoaded;
+        static MacHostInfo s_MacHost;
+
+        internal static void ResetMacCacheForTests()
+        {
+            lock (s_MacHostLock)
+            {
+                s_MacHostLoaded = false;
+                s_MacHost = null;
+            }
+        }
+
         /// <summary>The GPU's identity as the run's graphics device reads it, null when it could
         /// not be read.</summary>
         internal static Gpu Graphics
         {
             get
             {
+                if (Compat.MacSystemInfoMeasured && s_MacHostCallForTests != null)
+                    return MacHost?.Metal;
                 if (OperatingSystem.IsLinux() || (OperatingSystem.IsMacOS() && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal))
                     return GraphicsDeviceProfile.Current.Identity;
                 Stubs.Ignored("SystemInfo graphics device", "is not read on this OS yet: the device name, vendor, version, ids and memory answer placeholders");
                 return null;
             }
         }
+
+        /// <summary>Cached macOS system identity from the native host (`mac-system-info`), with a
+        /// direct OS fallback when running standalone managed tests without a native host.</summary>
+        internal static MacHostInfo MacHost
+        {
+            get
+            {
+                var call = s_MacHostCallForTests;
+                if (call != null)
+                {
+                    try { return ParseMacSystemInfoJson(call("mac-system-info", "{}")); }
+                    catch (Exception) { return null; }
+                }
+                lock (s_MacHostLock)
+                {
+                    if (s_MacHostLoaded) return s_MacHost;
+                    if (Native.IsReady)
+                    {
+                        try { s_MacHost = ParseMacSystemInfoJson(Native.Call("mac-system-info", "{}")); }
+                        catch (Exception) { s_MacHost = null; }
+                    }
+                    else if (OperatingSystem.IsMacOS())
+                    {
+                        s_MacHost = ReadMacInfoDirect();
+                    }
+                    s_MacHostLoaded = true;
+                    return s_MacHost;
+                }
+            }
+        }
+
+        internal static bool TryGetMacHostGpu(out Gpu gpu)
+        {
+            gpu = MacHost?.Metal;
+            return gpu != null;
+        }
+
+        /// <summary>Live macOS battery reading from the native host (`mac-battery`), or direct
+        /// IOKit fallback in standalone managed tests.</summary>
+        internal static (float Level, BatteryStatus Status) ReadMacBattery()
+        {
+            var call = s_MacHostCallForTests;
+            if (call != null)
+            {
+                try { return ParseMacBatteryJson(call("mac-battery", "{}")); }
+                catch (Exception) { return (-1f, BatteryStatus.Unknown); }
+            }
+            if (Native.IsReady)
+            {
+                try { return ParseMacBatteryJson(Native.Call("mac-battery", "{}")); }
+                catch (Exception) { return (-1f, BatteryStatus.Unknown); }
+            }
+            if (OperatingSystem.IsMacOS())
+                return ReadMacBatteryDirect();
+            return (-1f, BatteryStatus.Unknown);
+        }
+
+        internal static MacHostInfo ParseMacSystemInfoJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            Gpu metal = null;
+            if (root.TryGetProperty("metal", out var metalEl) && metalEl.ValueKind == JsonValueKind.Object)
+            {
+                metal = new Gpu
+                {
+                    Name = metalEl.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "",
+                    Vendor = metalEl.TryGetProperty("vendor", out var v) ? v.GetString() ?? "" : "",
+                    Version = metalEl.TryGetProperty("version", out var ver) ? ver.GetString() ?? "" : "",
+                    VendorId = metalEl.TryGetProperty("vendorId", out var vid) ? vid.GetInt32() : 0,
+                    DeviceId = metalEl.TryGetProperty("deviceId", out var did) ? did.GetInt32() : 0,
+                    MemoryMb = metalEl.TryGetProperty("memoryMb", out var mem) ? mem.GetInt32() : 0,
+                    MaxBufferBytes = metalEl.TryGetProperty("maxBufferBytes", out var maxBuf) ? maxBuf.GetInt64() : 0,
+                };
+            }
+            return new MacHostInfo
+            {
+                OperatingSystem = root.TryGetProperty("operatingSystem", out var os) ? os.GetString() ?? "" : "",
+                ProcessorType = root.TryGetProperty("processorType", out var pt) ? pt.GetString() ?? "<unknown>" : "<unknown>",
+                ProcessorManufacturer = root.TryGetProperty("processorManufacturer", out var pm) ? pm.GetString() ?? "<unknown>" : "<unknown>",
+                ProcessorCount = root.TryGetProperty("processorCount", out var pc) ? pc.GetInt32() : 1,
+                ProcessorFrequency = root.TryGetProperty("processorFrequency", out var pf) ? pf.GetInt32() : 0,
+                SystemMemoryMb = root.TryGetProperty("systemMemoryMb", out var sm) ? sm.GetInt32() : 1024,
+                DeviceModel = root.TryGetProperty("deviceModel", out var dm) ? dm.GetString() ?? "" : "",
+                DeviceName = root.TryGetProperty("deviceName", out var dn) ? dn.GetString() ?? "" : "",
+                DeviceUniqueIdentifier = root.TryGetProperty("deviceUniqueIdentifier", out var du) ? du.GetString() ?? "" : "",
+                Metal = metal,
+            };
+        }
+
+        internal static (float Level, BatteryStatus Status) ParseMacBatteryJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return (-1f, BatteryStatus.Unknown);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            float level = root.TryGetProperty("level", out var lvl) ? lvl.GetSingle() : -1f;
+            int statusRaw = root.TryGetProperty("status", out var st) ? st.GetInt32() : (int)BatteryStatus.Unknown;
+            var status = statusRaw >= (int)BatteryStatus.Unknown && statusRaw <= (int)BatteryStatus.Full
+                ? (BatteryStatus)statusRaw
+                : BatteryStatus.Unknown;
+            return (level, status);
+        }
+
+        internal static string CollapseBrandWhitespace(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return raw ?? "";
+            var sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (IsAsciiSpace(raw[i]) && i + 1 < raw.Length && IsAsciiSpace(raw[i + 1]))
+                    continue;
+                sb.Append(raw[i]);
+            }
+            return sb.ToString();
+        }
+
+        static bool IsAsciiSpace(char c) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+
+        internal static string ClassifyMacProcessorManufacturer(string brand)
+        {
+            if (string.IsNullOrEmpty(brand)) return "<unknown>";
+            var lower = brand.ToLowerInvariant();
+            if (lower.Contains("intel")) return "Intel";
+            if (lower.Contains("apple")) return "Apple";
+            return "<unknown>";
+        }
+
+        internal static int MacProcessorFrequencyFromTimebase(long? tbfrequency) =>
+            tbfrequency.HasValue ? (int)((double)tbfrequency.Value / 10000.0) : 0;
 
         internal static string CpuField(string name) => s_Cpu.Value.TryGetValue(name, out var value) ? value : null;
 
@@ -93,6 +250,239 @@ namespace Unbound.Runtime
             byte* buffer = stackalloc byte[Capacity];
             long length = Sysctl(name, buffer, Capacity);
             return length == 8 ? *(long*)buffer : length >= 4 ? *(int*)buffer : null;
+        }
+
+        // ------------------------------------------------------------ direct macOS fallback (standalone tests)
+
+        const string MacCoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+        const string MacIOKit = "/System/Library/Frameworks/IOKit.framework/IOKit";
+        const string MacSysConfig = "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration";
+        const string MacFoundation = "/System/Library/Frameworks/Foundation.framework/Foundation";
+        const string MacObjC = "/usr/lib/libobjc.A.dylib";
+        const uint kCFStringEncodingUTF8 = 0x08000100;
+        const int kCFNumberIntType = 9;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MacOsVersion
+        {
+            public nint Major;
+            public nint Minor;
+            public nint Patch;
+        }
+
+        [DllImport(MacCoreFoundation)] static extern void CFRelease(IntPtr cf);
+        [DllImport(MacCoreFoundation)] static extern nuint CFGetTypeID(IntPtr cf);
+        [DllImport(MacCoreFoundation)] static extern nuint CFStringGetTypeID();
+        [DllImport(MacCoreFoundation)] static extern nuint CFBooleanGetTypeID();
+        [DllImport(MacCoreFoundation)] static extern nuint CFNumberGetTypeID();
+        [DllImport(MacCoreFoundation)] static extern unsafe IntPtr CFStringCreateWithCString(IntPtr alloc, byte* cStr, uint encoding);
+        [DllImport(MacCoreFoundation)] static extern nint CFStringGetLength(IntPtr str);
+        [DllImport(MacCoreFoundation)] static extern nint CFStringGetMaximumSizeForEncoding(nint length, uint encoding);
+        [DllImport(MacCoreFoundation)] static extern unsafe byte CFStringGetCString(IntPtr str, byte* buffer, nint bufferSize, uint encoding);
+        [DllImport(MacCoreFoundation)] static extern nint CFArrayGetCount(IntPtr array);
+        [DllImport(MacCoreFoundation)] static extern IntPtr CFArrayGetValueAtIndex(IntPtr array, nint index);
+        [DllImport(MacCoreFoundation)] static extern IntPtr CFDictionaryGetValue(IntPtr dict, IntPtr key);
+        [DllImport(MacCoreFoundation)] static extern byte CFBooleanGetValue(IntPtr boolean);
+        [DllImport(MacCoreFoundation)] static extern unsafe byte CFNumberGetValue(IntPtr number, int type, void* value);
+
+        [DllImport(MacIOKit)] static extern unsafe uint IORegistryEntryFromPath(uint mainPort, byte* path);
+        [DllImport(MacIOKit)] static extern IntPtr IORegistryEntryCreateCFProperty(uint entry, IntPtr key, IntPtr allocator, uint options);
+        [DllImport(MacIOKit)] static extern int IOObjectRelease(uint obj);
+        [DllImport(MacIOKit)] static extern IntPtr IOPSCopyPowerSourcesInfo();
+        [DllImport(MacIOKit)] static extern IntPtr IOPSCopyPowerSourcesList(IntPtr blob);
+        [DllImport(MacIOKit)] static extern IntPtr IOPSGetPowerSourceDescription(IntPtr blob, IntPtr ps);
+        [DllImport(MacSysConfig)] static extern IntPtr SCDynamicStoreCopyComputerName(IntPtr store, IntPtr nameEncoding);
+
+        [DllImport(MacObjC)] static extern unsafe IntPtr objc_getClass(byte* name);
+        [DllImport(MacObjC)] static extern unsafe IntPtr sel_registerName(byte* name);
+        [DllImport(MacObjC)] static extern IntPtr objc_autoreleasePoolPush();
+        [DllImport(MacObjC)] static extern void objc_autoreleasePoolPop(IntPtr pool);
+        [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr ObjCSendPtr(IntPtr receiver, IntPtr selector);
+        [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacOsVersion ObjCSendOsVersion(IntPtr receiver, IntPtr selector);
+        [DllImport(MacObjC, EntryPoint = "objc_msgSend_stret")] static extern void ObjCSendOsVersionStret(out MacOsVersion result, IntPtr receiver, IntPtr selector);
+
+        static unsafe IntPtr CfLiteral(ReadOnlySpan<byte> utf8NullTerminated)
+        {
+            fixed (byte* p = utf8NullTerminated)
+                return CFStringCreateWithCString(IntPtr.Zero, p, kCFStringEncodingUTF8);
+        }
+
+        static unsafe string CfToManagedString(IntPtr cf)
+        {
+            if (cf == IntPtr.Zero || CFGetTypeID(cf) != CFStringGetTypeID()) return null;
+            nint chars = CFStringGetLength(cf);
+            nint maxBytes = CFStringGetMaximumSizeForEncoding(chars, kCFStringEncodingUTF8) + 1;
+            if (maxBytes <= 0 || maxBytes > 65536) return "";
+            var buf = new byte[maxBytes];
+            fixed (byte* p = buf)
+                if (CFStringGetCString(cf, p, maxBytes, kCFStringEncodingUTF8) == 0) return null;
+            int end = Array.IndexOf(buf, (byte)0);
+            return Encoding.UTF8.GetString(buf, 0, end < 0 ? buf.Length : end);
+        }
+
+        static unsafe string ReadMacOperatingSystemDirect()
+        {
+            NativeLibrary.TryLoad(MacFoundation, out _);
+            IntPtr pool = objc_autoreleasePoolPush();
+            try
+            {
+                IntPtr cls;
+                IntPtr selInfo, selVer;
+                fixed (byte* pCls = "NSProcessInfo\0"u8) cls = objc_getClass(pCls);
+                fixed (byte* pInfo = "processInfo\0"u8) selInfo = sel_registerName(pInfo);
+                fixed (byte* pVer = "operatingSystemVersion\0"u8) selVer = sel_registerName(pVer);
+                if (cls == IntPtr.Zero) return $"Mac OS X {Environment.OSVersion.Version.ToString(3)}";
+                IntPtr info = ObjCSendPtr(cls, selInfo);
+                if (info == IntPtr.Zero) return $"Mac OS X {Environment.OSVersion.Version.ToString(3)}";
+                MacOsVersion ver;
+                if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+                    ObjCSendOsVersionStret(out ver, info, selVer);
+                else
+                    ver = ObjCSendOsVersion(info, selVer);
+                return $"Mac OS X {ver.Major}.{ver.Minor}.{ver.Patch}";
+            }
+            catch (Exception)
+            {
+                return $"Mac OS X {Environment.OSVersion.Version.ToString(3)}";
+            }
+            finally
+            {
+                objc_autoreleasePoolPop(pool);
+            }
+        }
+
+        static string ReadMacComputerNameDirect()
+        {
+            try
+            {
+                IntPtr cf = SCDynamicStoreCopyComputerName(IntPtr.Zero, IntPtr.Zero);
+                if (cf == IntPtr.Zero) return "";
+                try { return CfToManagedString(cf) ?? ""; }
+                finally { CFRelease(cf); }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        static unsafe string ReadMacPlatformUuidDirect()
+        {
+            try
+            {
+                uint entry;
+                fixed (byte* path = "IOService:/\0"u8)
+                    entry = IORegistryEntryFromPath(0, path);
+                if (entry == 0) return "";
+                IntPtr key = CfLiteral("IOPlatformUUID\0"u8);
+                try
+                {
+                    IntPtr prop = key != IntPtr.Zero ? IORegistryEntryCreateCFProperty(entry, key, IntPtr.Zero, 0) : IntPtr.Zero;
+                    if (prop == IntPtr.Zero) return "";
+                    try { return CfToManagedString(prop) ?? ""; }
+                    finally { CFRelease(prop); }
+                }
+                finally
+                {
+                    if (key != IntPtr.Zero) CFRelease(key);
+                    IOObjectRelease(entry);
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        static MacHostInfo ReadMacInfoDirect()
+        {
+            string rawBrand = MacSysctlString("machdep.cpu.brand_string");
+            string brand = rawBrand != null ? CollapseBrandWhitespace(rawBrand) : "<unknown>";
+            long? memBytes = MacSysctlInteger("hw.memsize");
+            long? ncpu = MacSysctlInteger("hw.ncpu");
+            long? tbfreq = MacSysctlInteger("hw.tbfrequency");
+            return new MacHostInfo
+            {
+                OperatingSystem = ReadMacOperatingSystemDirect(),
+                ProcessorType = brand,
+                ProcessorManufacturer = ClassifyMacProcessorManufacturer(brand),
+                ProcessorCount = ncpu is > 0 ? (int)ncpu.Value : 1,
+                ProcessorFrequency = MacProcessorFrequencyFromTimebase(tbfreq),
+                SystemMemoryMb = memBytes is > 0 ? (int)((ulong)memBytes.Value >> 20) : 1024,
+                DeviceModel = MacSysctlString("hw.model") ?? "",
+                DeviceName = ReadMacComputerNameDirect(),
+                DeviceUniqueIdentifier = ReadMacPlatformUuidDirect(),
+            };
+        }
+
+        static unsafe (float Level, BatteryStatus Status) ReadMacBatteryDirect()
+        {
+            try
+            {
+                IntPtr blob = IOPSCopyPowerSourcesInfo();
+                if (blob == IntPtr.Zero) return (-1f, BatteryStatus.Unknown);
+                IntPtr list = IntPtr.Zero;
+                IntPtr kType = CfLiteral("Type\0"u8);
+                IntPtr kCur = CfLiteral("Current Capacity\0"u8);
+                IntPtr kMax = CfLiteral("Max Capacity\0"u8);
+                IntPtr kState = CfLiteral("Power Source State\0"u8);
+                IntPtr kCharged = CfLiteral("Is Charged\0"u8);
+                IntPtr kCharging = CfLiteral("Is Charging\0"u8);
+                try
+                {
+                    list = IOPSCopyPowerSourcesList(blob);
+                    if (list == IntPtr.Zero) return (-1f, BatteryStatus.Unknown);
+                    nint count = CFArrayGetCount(list);
+                    for (nint i = 0; i < count; i++)
+                    {
+                        IntPtr desc = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(list, i));
+                        if (desc == IntPtr.Zero) continue;
+                        if (CfToManagedString(CFDictionaryGetValue(desc, kType)) != "InternalBattery") continue;
+
+                        float level = -1f;
+                        IntPtr curObj = CFDictionaryGetValue(desc, kCur);
+                        IntPtr maxObj = CFDictionaryGetValue(desc, kMax);
+                        int cur = 0, max = 0;
+                        if (curObj != IntPtr.Zero && maxObj != IntPtr.Zero
+                            && CFGetTypeID(curObj) == CFNumberGetTypeID()
+                            && CFGetTypeID(maxObj) == CFNumberGetTypeID()
+                            && CFNumberGetValue(curObj, kCFNumberIntType, &cur) != 0
+                            && CFNumberGetValue(maxObj, kCFNumberIntType, &max) != 0
+                            && max != 0)
+                        {
+                            level = (float)cur / (float)max;
+                        }
+
+                        string state = CfToManagedString(CFDictionaryGetValue(desc, kState));
+                        BatteryStatus status;
+                        if (state != "AC Power")
+                        {
+                            status = BatteryStatus.Discharging;
+                        }
+                        else
+                        {
+                            IntPtr chargedObj = CFDictionaryGetValue(desc, kCharged);
+                            IntPtr chargingObj = CFDictionaryGetValue(desc, kCharging);
+                            bool isCharged = chargedObj != IntPtr.Zero && CFGetTypeID(chargedObj) == CFBooleanGetTypeID() && CFBooleanGetValue(chargedObj) != 0;
+                            bool isCharging = chargingObj != IntPtr.Zero && CFGetTypeID(chargingObj) == CFBooleanGetTypeID() && CFBooleanGetValue(chargingObj) != 0;
+                            status = isCharged ? BatteryStatus.Full
+                                : isCharging ? BatteryStatus.Charging
+                                : BatteryStatus.NotCharging;
+                        }
+                        return (level, status);
+                    }
+                    return (-1f, BatteryStatus.Unknown);
+                }
+                finally
+                {
+                    if (kType != IntPtr.Zero) CFRelease(kType);
+                    if (kCur != IntPtr.Zero) CFRelease(kCur);
+                    if (kMax != IntPtr.Zero) CFRelease(kMax);
+                    if (kState != IntPtr.Zero) CFRelease(kState);
+                    if (kCharged != IntPtr.Zero) CFRelease(kCharged);
+                    if (kCharging != IntPtr.Zero) CFRelease(kCharging);
+                    if (list != IntPtr.Zero) CFRelease(list);
+                    CFRelease(blob);
+                }
+            }
+            catch (Exception)
+            {
+                return (-1f, BatteryStatus.Unknown);
+            }
         }
 
         /// <summary>"Linux 7.0 Ubuntu 26.04 64bit": the kernel's major.minor, then the
