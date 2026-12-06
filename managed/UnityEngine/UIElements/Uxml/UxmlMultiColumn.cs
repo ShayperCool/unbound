@@ -1,0 +1,228 @@
+using System;
+using System.Globalization;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+// UXML <Columns>/<Column> and <SortColumnDescriptions>/<SortColumnDescription> instantiation for
+// MultiColumnListView and MultiColumnTreeView. Documented (Unity 6000.0 Manual "MultiColumnListView",
+// "MultiColumnTreeView"; Scripting API Columns, Column, SortColumnDescriptions,
+// SortColumnDescription): column collection settings (primary-column-name, stretch-mode,
+// reorderable, resizable, resize-preview), per-column attributes (name, title, width, min-width,
+// max-width, visible, stretchable, sortable, resizable, optional, binding-path, header-template,
+// cell-template), and sort descriptions (column-name, column-index, direction).
+// Matches the Unity 6000.0.71f1 Editor, tests/projects/uitkmacoscontext (uxml profile):
+//   - only the first <Columns> and first <SortColumnDescriptions> child are applied;
+//   - sortColumnDescriptions is assigned before columns (so columns with Count > 0 initializes the
+//     view controller with the sort descriptions already in place);
+//   - omitted attributes keep each object's constructor defaults; present invalid values overwrite
+//     with the type's parsed default (0px for Length, false for bool, 0 for int, 0 for enum);
+//   - header-template and cell-template resolve <Template> aliases first, then asset references,
+//     setting both the template property and makeHeader/makeCell when non-null;
+//   - mismatched child tags under <Columns>/<SortColumnDescriptions> are skipped.
+namespace Unbound.UIElements
+{
+    internal static class UxmlMultiColumn
+    {
+        internal static bool IsMultiColumnObjectType(Type type) =>
+            type != null && (typeof(Columns).IsAssignableFrom(type)
+                || typeof(Column).IsAssignableFrom(type)
+                || typeof(SortColumnDescriptions).IsAssignableFrom(type)
+                || typeof(SortColumnDescription).IsAssignableFrom(type));
+
+        internal static void Apply(VisualTreeAsset asset, VisualElement element, UxmlNode node)
+        {
+            if (node.Children.Count == 0) return;
+            UxmlNode columnsNode = null;
+            Type columnsType = null;
+            UxmlNode sortNode = null;
+            Type sortType = null;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                var type = UxmlBuilder.UxmlObjectType(child);
+                if (type == null || type.IsAbstract) continue;
+                if (columnsNode == null && typeof(Columns).IsAssignableFrom(type))
+                {
+                    columnsNode = child;
+                    columnsType = type;
+                }
+                else if (sortNode == null && typeof(SortColumnDescriptions).IsAssignableFrom(type))
+                {
+                    sortNode = child;
+                    sortType = type;
+                }
+            }
+            if (sortNode != null)
+            {
+                var descriptions = ReadSortColumnDescriptions(sortNode, sortType);
+                if (element is MultiColumnListView mlv) mlv.UaSetSortColumnDescriptionsFromUxml(descriptions);
+                else if (element is MultiColumnTreeView mtv) mtv.UaSetSortColumnDescriptionsFromUxml(descriptions);
+            }
+            if (columnsNode != null)
+            {
+                var columns = ReadColumns(asset, columnsNode, columnsType);
+                if (element is MultiColumnListView mlv) mlv.UaSetColumnsFromUxml(columns);
+                else if (element is MultiColumnTreeView mtv) mtv.UaSetColumnsFromUxml(columns);
+            }
+        }
+
+        static Columns ReadColumns(VisualTreeAsset asset, UxmlNode node, Type type)
+        {
+            var columns = type == typeof(Columns) ? new Columns() : (Columns)Activator.CreateInstance(type, true);
+            for (int i = 0; i < node.Attributes.Count; i++)
+            {
+                var a = node.Attributes[i];
+                switch (a.Key)
+                {
+                    case "primary-column-name":
+                        columns.primaryColumnName = a.Value;
+                        break;
+                    case "stretch-mode":
+                        columns.stretchMode = ParseEnumOrDefault<Columns.StretchMode>(a.Value);
+                        break;
+                    case "reorderable":
+                        columns.reorderable = ParseBool(a.Value);
+                        break;
+                    case "resizable":
+                        columns.resizable = ParseBool(a.Value);
+                        break;
+                    case "resize-preview":
+                        columns.resizePreview = ParseBool(a.Value);
+                        break;
+                }
+            }
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                var childType = UxmlBuilder.UxmlObjectType(child);
+                if (childType == null || childType.IsAbstract || !typeof(Column).IsAssignableFrom(childType)) continue;
+                columns.Add(ReadColumn(asset, child, childType));
+            }
+            return columns;
+        }
+
+        static Column ReadColumn(VisualTreeAsset asset, UxmlNode node, Type type)
+        {
+            var col = type == typeof(Column) ? new Column() : (Column)Activator.CreateInstance(type, true);
+            for (int i = 0; i < node.Attributes.Count; i++)
+            {
+                var a = node.Attributes[i];
+                switch (a.Key)
+                {
+                    case "name":
+                        col.name = a.Value;
+                        break;
+                    case "title":
+                        col.title = a.Value;
+                        break;
+                    case "visible":
+                        col.visible = ParseBool(a.Value);
+                        break;
+                    case "width":
+                        col.width = Length.ParseString(a.Value);
+                        break;
+                    case "min-width":
+                        col.minWidth = Length.ParseString(a.Value);
+                        break;
+                    case "max-width":
+                        col.maxWidth = Length.ParseString(a.Value);
+                        break;
+                    case "sortable":
+                        col.sortable = ParseBool(a.Value);
+                        break;
+                    case "stretchable":
+                        col.stretchable = ParseBool(a.Value);
+                        break;
+                    case "optional":
+                        col.optional = ParseBool(a.Value);
+                        break;
+                    case "resizable":
+                        col.resizable = ParseBool(a.Value);
+                        break;
+                    case "binding-path":
+                        col.bindingPath = a.Value;
+                        break;
+                    case "header-template":
+                    {
+                        var tpl = ResolveTemplate(asset, a.Value);
+                        if (tpl != null)
+                        {
+                            col.headerTemplate = tpl;
+                            col.makeHeader = () => tpl.Instantiate();
+                        }
+                        break;
+                    }
+                    case "cell-template":
+                    {
+                        var tpl = ResolveTemplate(asset, a.Value);
+                        if (tpl != null)
+                        {
+                            col.cellTemplate = tpl;
+                            col.makeCell = () => tpl.Instantiate();
+                        }
+                        break;
+                    }
+                }
+            }
+            return col;
+        }
+
+        static SortColumnDescriptions ReadSortColumnDescriptions(UxmlNode node, Type type)
+        {
+            var descriptions = type == typeof(SortColumnDescriptions)
+                ? new SortColumnDescriptions()
+                : (SortColumnDescriptions)Activator.CreateInstance(type, true);
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                var childType = UxmlBuilder.UxmlObjectType(child);
+                if (childType == null || childType.IsAbstract || !typeof(SortColumnDescription).IsAssignableFrom(childType)) continue;
+                descriptions.Add(ReadSortColumnDescription(child, childType));
+            }
+            return descriptions;
+        }
+
+        static SortColumnDescription ReadSortColumnDescription(UxmlNode node, Type type)
+        {
+            var desc = type == typeof(SortColumnDescription)
+                ? new SortColumnDescription()
+                : (SortColumnDescription)Activator.CreateInstance(type, true);
+            for (int i = 0; i < node.Attributes.Count; i++)
+            {
+                var a = node.Attributes[i];
+                switch (a.Key)
+                {
+                    case "column-name":
+                        desc.columnName = a.Value;
+                        break;
+                    case "column-index":
+                        desc.columnIndex = ParseInt(a.Value);
+                        break;
+                    case "direction":
+                        desc.direction = ParseEnumOrDefault<SortDirection>(a.Value);
+                        break;
+                }
+            }
+            return desc;
+        }
+
+        static VisualTreeAsset ResolveTemplate(VisualTreeAsset asset, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return null;
+            var template = asset?.ResolveTemplate(value);
+            if (template != null) return template;
+            if (UxmlAttributeValues.ResolveReference(value, typeof(VisualTreeAsset), asset, out var obj)
+                == UxmlAttributeValues.Reference.Found && obj is VisualTreeAsset resolved)
+                return resolved;
+            return null;
+        }
+
+        static bool ParseBool(string value) => bool.TryParse(value, out var result) && result;
+
+        static int ParseInt(string value) =>
+            int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) ? result : 0;
+
+        static T ParseEnumOrDefault<T>(string value) where T : struct, Enum =>
+            Enum.TryParse<T>(value, ignoreCase: true, out var result) ? result : default;
+    }
+}

@@ -60,6 +60,26 @@ namespace UnityEngine.UIElements
     {
         internal static Action<IMGUIContainer> s_BeginContainerCallback;
         internal static Action<IMGUIContainer> s_EndContainerCallback;
+        internal static bool s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+
+        /// <summary>Whether contextual menus trigger on pointer press (and Ctrl+left press), as on macOS
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/uitkmacoscontext macos profile).</summary>
+        public static bool isOSXContextualMenuPlatform
+        {
+            get
+            {
+                var platform = Application.platform;
+                return platform == RuntimePlatform.OSXEditor
+                    || platform == RuntimePlatform.OSXPlayer
+                    || s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+            }
+        }
+
+        internal static void EnableOSXContextualMenuEventsOnNonOSXPlatforms() =>
+            s_EnableOSXContextualMenuEventsOnNonOSXPlatforms = true;
+
+        internal static void ResetOSXContextualMenuEventsOnNonOSXPlatforms() =>
+            s_EnableOSXContextualMenuEventsOnNonOSXPlatforms = false;
 
         static readonly Stack<IMGUIContainer> s_ContainerStack = new Stack<IMGUIContainer>();
 
