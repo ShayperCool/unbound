@@ -1260,11 +1260,12 @@ namespace Unbound.Runtime
         /// inverse-source-velocity Doppler and max-distance clamp until measured.</summary>
         internal static bool AudioSpatialStereoMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Native audio spatializer and ambisonic decoder plugins
-        /// (`UnityGetAudioEffectDefinitions`, `AudioSettings` spatializer selection,
-        /// `AudioSource` spatializer/ambisonic float APIs and DSP execution) measured on
-        /// 6000.0.71f1 by tests/projects/audiospatializer. Other releases keep the loud
-        /// stub behavior until measured.</summary>
+        /// <summary>Native audio DSP plugins (`UnityGetAudioEffectDefinitions`, spatializer,
+        /// ambisonic decoder and plain AudioMixer DSP effects, `AudioSettings` spatializer
+        /// selection, `AudioSource` spatializer/ambisonic float APIs, `MixerEffectDefinitions`,
+        /// `GetFloatBuffer`, and multi-channel layouts) measured on 6000.0.71f1 by
+        /// tests/projects/audiospatializer and tests/projects/audionativedsp. Other releases keep
+        /// the loud stub behavior until measured.</summary>
         internal static bool AudioSpatializerPluginsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Source/listener bypass activation, retained disabled units and source chain

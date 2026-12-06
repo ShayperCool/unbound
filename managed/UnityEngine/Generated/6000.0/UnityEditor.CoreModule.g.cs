@@ -9399,17 +9399,6 @@ namespace UnityEditor
         string url { get; }
     }
     [global::Unbound.Stub]
-    public unsafe abstract partial class IAudioEffectPlugin
-    {
-        public abstract bool SetFloatParameter(string name, float value);
-        public abstract bool GetFloatParameter(string name, out float value);
-        public abstract bool GetFloatParameterInfo(string name, out float minRange, out float maxRange, out float defaultValue);
-        public abstract bool GetFloatBuffer(string name, out float[] data, int numsamples);
-        public abstract int GetSampleRate();
-        public abstract bool IsPluginEditableAndEnabled();
-        [global::Unbound.Stub] protected IAudioEffectPlugin() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IAudioEffectPlugin.ctor"); }
-    }
-    [global::Unbound.Stub]
     public unsafe abstract partial class IAudioEffectPluginGUI
     {
         public abstract bool OnGUI(global::UnityEditor.IAudioEffectPlugin plugin);
@@ -22398,8 +22387,7 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public override string ResolveStringPath(bool getOnlyBasePath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioGroupParameterPath.ResolveStringPath"); return default; }
         [global::Unbound.Stub] protected string GetBasePath(string group, string effect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioGroupParameterPath.GetBasePath"); return default; }
     }
-    [global::Unbound.Stub]
-    internal unsafe sealed partial class AudioMixerController : global::UnityEngine.Audio.AudioMixer
+    unsafe partial class AudioMixerController
     {
         [global::Unbound.Stub] public static float kMinVolume;
         [global::Unbound.Stub] public static float kMaxEffect;
@@ -22451,7 +22439,6 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public global::UnityEditor.Audio.AudioMixerGroupController[] GetCurrentViewGroupList() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.GetCurrentViewGroupList"); return global::System.Array.Empty<global::UnityEditor.Audio.AudioMixerGroupController>(); }
         [global::Unbound.Stub] public static float VolumeToScreenMapping(float value, float screenRange, bool forward) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.VolumeToScreenMapping"); return default; }
         [global::Unbound.Stub] public void OnUnitySelectionChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.OnUnitySelectionChanged"); }
-        [global::Unbound.Stub] public AudioMixerController() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.ctor"); }
         [global::Unbound.Stub] public int GetGroupVUInfo(global::UnityEditor.GUID group, bool fader, float[] vuLevel, float[] vuPeak) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.GetGroupVUInfo"); return default; }
         [global::Unbound.Stub] public void UpdateMuteSolo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.UpdateMuteSolo"); }
         [global::Unbound.Stub] public void UpdateBypass() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.UpdateBypass"); }
@@ -22461,12 +22448,7 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] internal static float GetVolumeSplitPoint() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.GetVolumeSplitPoint"); return default; }
         [global::Unbound.Stub] public static bool EditingTargetSnapshot() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.EditingTargetSnapshot"); return default; }
         [global::Unbound.Stub] internal bool HasValidSnapshots() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.HasValidSnapshots"); return default; }
-        public int numExposedParameters { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.numExposedParameters"); return default; } }
         public global::UnityEditor.Audio.ExposedAudioParameter[] exposedParameters { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.exposedParameters"); return global::System.Array.Empty<global::UnityEditor.Audio.ExposedAudioParameter>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.exposedParameters"); } }
-        public global::UnityEditor.Audio.AudioMixerGroupController masterGroup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.masterGroup"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.masterGroup"); } }
-        public global::UnityEngine.Audio.AudioMixerSnapshot startSnapshot { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.startSnapshot"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.startSnapshot"); } }
-        public global::UnityEditor.Audio.AudioMixerSnapshotController TargetSnapshot { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.TargetSnapshot"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.TargetSnapshot"); } }
-        public global::UnityEditor.Audio.AudioMixerSnapshotController[] snapshots { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.snapshots"); return global::System.Array.Empty<global::UnityEditor.Audio.AudioMixerSnapshotController>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.snapshots"); } }
         public global::System.Collections.Generic.List<global::UnityEditor.Audio.AudioMixerGroupController> CachedSelection { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.CachedSelection"); return new global::System.Collections.Generic.List<global::UnityEditor.Audio.AudioMixerGroupController>(); } }
         public int currentViewIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.currentViewIndex"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.currentViewIndex"); } }
         public global::UnityEditor.Audio.MixerGroupView[] views { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.views"); return global::System.Array.Empty<global::UnityEditor.Audio.MixerGroupView>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.views"); } }
@@ -22484,14 +22466,8 @@ namespace UnityEditor.Audio
             [global::Unbound.Stub] public ConnectionNode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerController.ConnectionNode.ctor"); }
         }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class AudioMixerEffectController : global::UnityEngine.Object
+    unsafe partial class AudioMixerEffectController
     {
-        [global::Unbound.Stub] public AudioMixerEffectController(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.ctor"); }
-        [global::Unbound.Stub] public bool IsSend() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.IsSend"); return default; }
-        [global::Unbound.Stub] public bool IsReceive() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.IsReceive"); return default; }
-        [global::Unbound.Stub] public bool IsDuckVolume() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.IsDuckVolume"); return default; }
-        [global::Unbound.Stub] public bool IsAttenuation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.IsAttenuation"); return default; }
         [global::Unbound.Stub] public bool DisallowsBypass() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.DisallowsBypass"); return default; }
         [global::Unbound.Stub] public void ClearCachedDisplayName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.ClearCachedDisplayName"); }
         [global::Unbound.Stub] public string GetDisplayString(global::System.Collections.Generic.Dictionary<global::UnityEditor.Audio.AudioMixerEffectController, global::UnityEditor.Audio.AudioMixerGroupController> effectMap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.GetDisplayString"); return default; }
@@ -22503,32 +22479,14 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public global::UnityEditor.GUID GetGUIDForParameter(string parameterName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.GetGUIDForParameter"); return default; }
         [global::Unbound.Stub] public float GetValueForParameter(global::UnityEditor.Audio.AudioMixerController controller, global::UnityEditor.Audio.AudioMixerSnapshotController snapshot, string parameterName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.GetValueForParameter"); return default; }
         [global::Unbound.Stub] public void SetValueForParameter(global::UnityEditor.Audio.AudioMixerController controller, global::UnityEditor.Audio.AudioMixerSnapshotController snapshot, string parameterName, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.SetValueForParameter"); }
-        [global::Unbound.Stub] public bool GetFloatBuffer(global::UnityEditor.Audio.AudioMixerController controller, string name, out float[] data, int numsamples) { data = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.GetFloatBuffer"); return default; }
         [global::Unbound.Stub] public float GetCPUUsage(global::UnityEditor.Audio.AudioMixerController controller) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.GetCPUUsage"); return default; }
         [global::Unbound.Stub] public bool ContainsParameterGUID(global::UnityEditor.GUID guid) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.ContainsParameterGUID"); return default; }
-        public global::UnityEditor.GUID effectID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.effectID"); return default; } }
-        public string effectName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.effectName"); return default; } }
-        public global::UnityEditor.Audio.AudioMixerEffectController sendTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.sendTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.sendTarget"); } }
-        public bool enableWetMix { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.enableWetMix"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.enableWetMix"); } }
-        public bool bypass { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.bypass"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectController.bypass"); } }
     }
-    [global::Unbound.Stub]
-    public unsafe partial class AudioMixerEffectPlugin : global::UnityEditor.IAudioEffectPlugin
+    unsafe partial class AudioMixerEffectPlugin
     {
-        [global::Unbound.Stub] internal global::UnityEditor.Audio.AudioMixerController m_Controller;
-        [global::Unbound.Stub] internal global::UnityEditor.Audio.AudioMixerEffectController m_Effect;
-        [global::Unbound.Stub] internal global::UnityEditor.Audio.MixerParameterDefinition[] m_ParamDefs;
-        [global::Unbound.Stub] public override bool SetFloatParameter(string name, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.SetFloatParameter"); return default; }
-        [global::Unbound.Stub] public override bool GetFloatParameter(string name, out float value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatParameter"); return default; }
-        [global::Unbound.Stub] public override bool GetFloatParameterInfo(string name, out float minRange, out float maxRange, out float defaultValue) { minRange = default; maxRange = default; defaultValue = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatParameterInfo"); return default; }
-        [global::Unbound.Stub] public override bool GetFloatBuffer(string name, out float[] data, int numsamples) { data = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatBuffer"); return default; }
-        [global::Unbound.Stub] public override int GetSampleRate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.GetSampleRate"); return default; }
-        [global::Unbound.Stub] public override bool IsPluginEditableAndEnabled() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.IsPluginEditableAndEnabled"); return default; }
         [global::Unbound.Stub] internal static void OnParameterChangesDone() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.OnParameterChangesDone"); }
-        [global::Unbound.Stub] public AudioMixerEffectPlugin() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class AudioMixerGroupController : global::UnityEngine.Audio.AudioMixerGroup
+    unsafe partial class AudioMixerGroupController
     {
         [global::Unbound.Stub] public static global::System.Collections.Generic.Dictionary<global::UnityEditor.Audio.AudioMixerEffectController, global::UnityEditor.Audio.AudioMixerGroupController> GetEffectMapSlow(global::System.Collections.Generic.List<global::UnityEditor.Audio.AudioMixerGroupController> allGroups) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.GetEffectMapSlow"); return new global::System.Collections.Generic.Dictionary<global::UnityEditor.Audio.AudioMixerEffectController, global::UnityEditor.Audio.AudioMixerGroupController>(); }
         [global::Unbound.Stub] public void InsertEffect(global::UnityEditor.Audio.AudioMixerEffectController effect, int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.InsertEffect"); }
@@ -22536,7 +22494,6 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public void DumpHierarchy(string title, int level) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.DumpHierarchy"); }
         [global::Unbound.Stub] public string GetDisplayString() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.GetDisplayString"); return default; }
         [global::Unbound.Stub] public override string ToString() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.ToString"); return default; }
-        [global::Unbound.Stub] public AudioMixerGroupController(global::UnityEngine.Audio.AudioMixer owner) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.ctor"); }
         [global::Unbound.Stub] public void PreallocateGUIDs() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.PreallocateGUIDs"); }
         [global::Unbound.Stub] public global::UnityEditor.GUID GetGUIDForVolume() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.GetGUIDForVolume"); return default; }
         [global::Unbound.Stub] public float GetValueForVolume(global::UnityEditor.Audio.AudioMixerController controller, global::UnityEditor.Audio.AudioMixerSnapshotController snapshot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.GetValueForVolume"); return default; }
@@ -22545,25 +22502,15 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public float GetValueForPitch(global::UnityEditor.Audio.AudioMixerController controller, global::UnityEditor.Audio.AudioMixerSnapshotController snapshot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.GetValueForPitch"); return default; }
         [global::Unbound.Stub] public void SetValueForPitch(global::UnityEditor.Audio.AudioMixerController controller, global::UnityEditor.Audio.AudioMixerSnapshotController snapshot, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.SetValueForPitch"); }
         [global::Unbound.Stub] public bool HasDependentMixers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.HasDependentMixers"); return default; }
-        public global::UnityEditor.GUID groupID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.groupID"); return default; } }
         public int userColorIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.userColorIndex"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.userColorIndex"); } }
-        public global::UnityEditor.Audio.AudioMixerController controller { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.controller"); return default; } }
-        public global::UnityEditor.Audio.AudioMixerGroupController[] children { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.children"); return global::System.Array.Empty<global::UnityEditor.Audio.AudioMixerGroupController>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.children"); } }
-        public global::UnityEditor.Audio.AudioMixerEffectController[] effects { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.effects"); return global::System.Array.Empty<global::UnityEditor.Audio.AudioMixerEffectController>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.effects"); } }
-        public bool mute { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.mute"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.mute"); } }
-        public bool solo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.solo"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.solo"); } }
-        public bool bypassEffects { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.bypassEffects"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerGroupController.bypassEffects"); } }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class AudioMixerSnapshotController : global::UnityEngine.Audio.AudioMixerSnapshot
+    unsafe partial class AudioMixerSnapshotController
     {
-        [global::Unbound.Stub] public AudioMixerSnapshotController(global::UnityEngine.Audio.AudioMixer owner) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.ctor"); }
         [global::Unbound.Stub] public void SetValue(global::UnityEditor.GUID guid, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.SetValue"); }
         [global::Unbound.Stub] public bool GetValue(global::UnityEditor.GUID guid, out float value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.GetValue"); return default; }
         [global::Unbound.Stub] public void SetTransitionTypeOverride(global::UnityEditor.GUID guid, global::UnityEditor.Audio.ParameterTransitionType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.SetTransitionTypeOverride"); }
         [global::Unbound.Stub] public bool GetTransitionTypeOverride(global::UnityEditor.GUID guid, out global::UnityEditor.Audio.ParameterTransitionType type) { type = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.GetTransitionTypeOverride"); return default; }
         [global::Unbound.Stub] public void ClearTransitionTypeOverride(global::UnityEditor.GUID guid) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.ClearTransitionTypeOverride"); }
-        public global::UnityEditor.GUID snapshotID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.AudioMixerSnapshotController.snapshotID"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe abstract partial class AudioParameterPath
@@ -22590,8 +22537,7 @@ namespace UnityEditor.Audio
     internal unsafe static partial class MixerEffectDefinitionReloader
     {
     }
-    [global::Unbound.Stub]
-    internal unsafe sealed partial class MixerEffectDefinitions
+    unsafe partial class MixerEffectDefinitions
     {
         [global::Unbound.Stub] public static void Refresh() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.Refresh"); }
         [global::Unbound.Stub] public static bool EffectExists(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.EffectExists"); return default; }
@@ -22599,10 +22545,6 @@ namespace UnityEditor.Audio
         [global::Unbound.Stub] public static void ClearDefinitions() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.ClearDefinitions"); }
         [global::Unbound.Stub] public static global::UnityEditor.Audio.MixerParameterDefinition[] GetEffectParameters(string effect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.GetEffectParameters"); return global::System.Array.Empty<global::UnityEditor.Audio.MixerParameterDefinition>(); }
         [global::Unbound.Stub] public static bool RegisterAudioMixerEffect(string name, global::UnityEditor.Audio.MixerParameterDefinition[] definitions) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.RegisterAudioMixerEffect"); return default; }
-        [global::Unbound.Stub] public static string[] GetAudioEffectNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectNames"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static global::UnityEditor.Audio.MixerParameterDefinition[] GetAudioEffectParameterDesc(string effectName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectParameterDesc"); return global::System.Array.Empty<global::UnityEditor.Audio.MixerParameterDefinition>(); }
-        [global::Unbound.Stub] public static bool EffectCanBeSidechainTarget(global::UnityEditor.Audio.AudioMixerEffectController effect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.EffectCanBeSidechainTarget"); return default; }
-        [global::Unbound.Stub] public MixerEffectDefinitions() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Audio.MixerEffectDefinitions.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct MixerEffectParameter
@@ -22621,18 +22563,6 @@ namespace UnityEditor.Audio
     {
         [global::Unbound.Stub] public global::UnityEditor.GUID[] guids;
         [global::Unbound.Stub] public string name;
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial struct MixerParameterDefinition
-    {
-        [global::Unbound.Stub] public string name;
-        [global::Unbound.Stub] public string description;
-        [global::Unbound.Stub] public string units;
-        [global::Unbound.Stub] public float displayScale;
-        [global::Unbound.Stub] public float displayExponent;
-        [global::Unbound.Stub] public float minRange;
-        [global::Unbound.Stub] public float maxRange;
-        [global::Unbound.Stub] public float defaultValue;
     }
     internal enum ParameterTransitionType
     {

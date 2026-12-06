@@ -2344,6 +2344,44 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .set_spatializer_plugin_name(r.name.as_deref().unwrap_or(""));
             Ok(json!({ "ok": ok }).to_string())
         }
+        "audio-mixer-effect-names" => Ok(json!(s.audio.mixer_effect_names()).to_string()),
+        "audio-mixer-effect-params" => {
+            #[derive(Deserialize)]
+            struct Request {
+                name: Option<String>,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            Ok(json!(s.audio.mixer_effect_params(r.name.as_deref().unwrap_or(""))).to_string())
+        }
+        "audio-mixer-effect-sidechain" => {
+            #[derive(Deserialize)]
+            struct Request {
+                name: Option<String>,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let ok = s
+                .audio
+                .mixer_effect_can_be_sidechain_target(r.name.as_deref().unwrap_or(""));
+            Ok(json!({ "ok": ok }).to_string())
+        }
+        "audio-mixer-effect-float-buffer" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Request {
+                group: u64,
+                effect_id: String,
+                name: String,
+                num_samples: usize,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let (ok, data) = s.audio.mixer_effect_get_float_buffer(
+                r.group,
+                &r.effect_id,
+                &r.name,
+                r.num_samples.min(1 << 20),
+            );
+            Ok(json!({ "ok": ok, "data": data }).to_string())
+        }
         // The PluginImporter section the Editor writes into a plug-in's `.meta` that has no
         // platform settings when it writes the file again; "" when the `.meta` has them.
         "plugin-meta-section" => plugin_default_section(request),

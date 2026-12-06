@@ -1,15 +1,12 @@
-//! Native audio plugin ABI (`AudioPluginInterface.h`), plugin registry and per-source DSP
-//! instances for spatializer and ambisonic decoder plugins.
+//! Native audio plugin ABI (`AudioPluginInterface.h`), plugin registry and live DSP instances
+//! for spatializer, ambisonic decoder and AudioMixer native DSP plugins.
 //!
-//! Layout and semantics match the Unity 6000.0.71f1 Editor (`tests/projects/audiospatializer`).
-use std::ffi::{c_char, c_void};
+//! Layout and semantics match the Unity 6000.0.71f1 Editor (`tests/projects/audiospatializer`,
+//! `tests/projects/audionativedsp`).
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::mixer::MixerConfig;
-
-/// Whether the unmeasured output layout notice was given (once per process).
-static LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// `UNITY_AUDIODSP_OK`.
 pub const UNITY_AUDIODSP_OK: i32 = 0;
@@ -171,12 +168,18 @@ pub struct UnityAudioEffectDefinition {
     pub getfloatbuffer: Option<GetFloatBufferCallback>,
 }
 
-/// Copied parameter range metadata from a plugin's `UnityAudioParameterDefinition`.
-#[derive(Debug, Clone, Copy)]
+/// Copied parameter metadata from a plugin's `UnityAudioParameterDefinition`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParamDef {
-    pub min: f32,
-    pub max: f32,
-    pub default_val: f32,
+    pub name: String,
+    pub description: String,
+    pub units: String,
+    pub display_scale: f32,
+    pub display_exponent: f32,
+    pub min_range: f32,
+    pub max_range: f32,
+    pub default_value: f32,
 }
 
 /// One registered native audio effect definition.
@@ -190,8 +193,10 @@ pub struct EffectDef {
     pub release: Option<ReleaseCallback>,
     pub reset: Option<ResetCallback>,
     pub process: Option<ProcessCallback>,
+    pub set_position: Option<SetPositionCallback>,
     pub set_float: Option<SetFloatParameterCallback>,
     pub get_float: Option<GetFloatParameterCallback>,
+    pub get_float_buffer: Option<GetFloatBufferCallback>,
 }
 
 impl std::fmt::Debug for EffectDef {
@@ -219,17 +224,29 @@ impl EffectDef {
         self.flags & definition_flags::IS_AMBISONIC_DECODER != 0
     }
 
+    pub fn is_mixer_effect(&self) -> bool {
+        !self.is_spatializer() && !self.is_ambisonic_decoder()
+    }
+
+    pub fn is_sidechain_target(&self) -> bool {
+        self.flags & definition_flags::IS_SIDECHAIN_TARGET != 0
+    }
+
+    pub fn needs_spatializer_data(&self) -> bool {
+        self.flags & definition_flags::NEEDS_SPATIALIZER_DATA != 0
+    }
+
     pub fn applies_distance_attenuation(&self) -> bool {
         self.flags & definition_flags::APPLIES_DISTANCE_ATTENUATION != 0
     }
 
     pub fn clamp_parameter(&self, index: usize, value: f32) -> f32 {
         if let Some(p) = self.params.get(index)
-            && p.min.is_finite()
-            && p.max.is_finite()
-            && p.min <= p.max
+            && p.min_range.is_finite()
+            && p.max_range.is_finite()
+            && p.min_range <= p.max_range
         {
-            return value.clamp(p.min, p.max);
+            return value.clamp(p.min_range, p.max_range);
         }
         value
     }
@@ -304,9 +321,14 @@ impl PluginRegistry {
                         &*(base.add(p * param_stride) as *const UnityAudioParameterDefinition)
                     };
                     params.push(ParamDef {
-                        min: pd.min,
-                        max: pd.max,
-                        default_val: pd.defaultval,
+                        name: c_fixed_str(&pd.name),
+                        description: c_ptr_str(pd.description),
+                        units: c_fixed_str(&pd.unit),
+                        display_scale: pd.displayscale,
+                        display_exponent: pd.displayexponent,
+                        min_range: pd.min,
+                        max_range: pd.max,
+                        default_value: pd.defaultval,
                     });
                 }
             }
@@ -320,12 +342,44 @@ impl PluginRegistry {
                 release: def.release,
                 reset: def.reset,
                 process: def.process,
+                set_position: def.setposition,
                 set_float: def.setfloatparameter,
                 get_float: def.getfloatparameter,
+                get_float_buffer: def.getfloatbuffer,
             }));
             added += 1;
         }
         added
+    }
+
+    pub fn mixer_effect_names(&self) -> Vec<String> {
+        self.definitions
+            .iter()
+            .filter(|d| d.is_mixer_effect())
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    pub fn find_mixer_effect(&self, name: &str) -> Option<Arc<EffectDef>> {
+        self.definitions
+            .iter()
+            .find(|d| d.is_mixer_effect() && d.name == name)
+            .cloned()
+    }
+
+    pub fn effect_param_defs(&self, name: &str) -> Option<&[ParamDef]> {
+        self.definitions
+            .iter()
+            .find(|d| d.is_mixer_effect() && d.name == name)
+            .map(|d| d.params.as_slice())
+    }
+
+    pub fn effect_can_be_sidechain_target(&self, name: &str) -> bool {
+        matches!(name, "Receive" | "Duck Volume")
+            || self
+                .definitions
+                .iter()
+                .any(|d| d.is_mixer_effect() && d.name == name && d.is_sidechain_target())
     }
 
     pub fn spatializer_names(&self) -> Vec<String> {
@@ -386,6 +440,10 @@ impl PluginRegistry {
 }
 
 fn c_name(buf: &[c_char; 32]) -> String {
+    c_fixed_str(buf)
+}
+
+fn c_fixed_str(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&c| c != 0)
@@ -397,22 +455,36 @@ fn c_name(buf: &[c_char; 32]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Whether a [`PluginInstance`] serves as a spatializer or an ambisonic decoder.
+fn c_ptr_str(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: parameter definition strings live for the lifetime of the loaded native plugin.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether a [`PluginInstance`] serves as a spatializer, an ambisonic decoder, or a plain
+/// AudioMixer DSP effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceKind {
     Spatializer,
     Ambisonic,
+    MixerEffect,
 }
 
-/// Live DSP instance owned by a single `AudioSource`.
+/// Live DSP instance owned by an `AudioSource` or an AudioMixer group effect.
 ///
-/// The `state`, `spatializer_data` and `ambisonic_data` boxes keep stable heap addresses across
-/// moves so pointers cached inside `UnityAudioEffectState` remain valid until `Drop`.
+/// The `state`, `spatializer_data`, `ambisonic_data` boxes and pinned `sidechain_buffer` keep
+/// stable heap addresses across moves so pointers cached inside `UnityAudioEffectState` remain
+/// valid until `Drop`.
 pub struct PluginInstance {
     def: Arc<EffectDef>,
     state: Box<UnityAudioEffectState>,
     spatializer_data: Option<Box<UnityAudioSpatializerData>>,
     ambisonic_data: Option<Box<UnityAudioAmbisonicData>>,
+    sidechain_buffer: Vec<f32>,
     kind: InstanceKind,
 }
 
@@ -430,24 +502,22 @@ impl std::fmt::Debug for PluginInstance {
 }
 
 impl PluginInstance {
-    /// Creates the plugin's instance for a source on `config` (its `create` callback), or None
-    /// when `create` fails (said).
+    /// Creates the plugin's instance on `config` (its `create` callback), or None when `create`
+    /// fails.
     pub fn new(def: Arc<EffectDef>, kind: InstanceKind, config: &MixerConfig) -> Option<Self> {
         let (sample_rate, buffer_size) = (config.sample_rate, config.buffer_size);
         let channels = config.output_channels();
-        if channels != 2 && !LAYOUT_SAID.swap(true, Ordering::Relaxed) {
-            // Plugins were measured on a stereo output only (tests/projects/audiospatializer).
-            tracing::warn!(
-                "Unbound: native audio spatializer and ambisonic decoder plugins are measured \
-                 on a stereo output only; on this {channels}-channel output a spatializer \
-                 processes the front pair and a decoder writes the channels it is given, \
-                 which may differ from Unity"
-            );
-        }
-        let mut spatializer_data = (kind == InstanceKind::Spatializer)
-            .then(|| Box::new(UnityAudioSpatializerData::default()));
+        let needs_spat = kind == InstanceKind::Spatializer
+            || (kind == InstanceKind::MixerEffect && def.needs_spatializer_data());
+        let mut spatializer_data =
+            needs_spat.then(|| Box::new(UnityAudioSpatializerData::default()));
         let mut ambisonic_data =
             (kind == InstanceKind::Ambisonic).then(|| Box::new(UnityAudioAmbisonicData::default()));
+        let mut sidechain_buffer = if def.is_sidechain_target() {
+            vec![0.0f32; buffer_size.max(1) as usize * channels]
+        } else {
+            Vec::new()
+        };
         let spat_ptr = spatializer_data
             .as_deref_mut()
             .map_or(std::ptr::null_mut(), |d| {
@@ -456,14 +526,24 @@ impl PluginInstance {
         let ambi_ptr = ambisonic_data
             .as_deref_mut()
             .map_or(std::ptr::null_mut(), |d| d as *mut UnityAudioAmbisonicData);
+        let sidechain_ptr = if sidechain_buffer.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            sidechain_buffer.as_mut_ptr()
+        };
+        let initial_flags = if def.is_sidechain_target() {
+            state_flags::IS_SIDECHAIN_TARGET
+        } else {
+            0
+        };
         let mut state = Box::new(UnityAudioEffectState {
             structsize: std::mem::size_of::<UnityAudioEffectState>() as u32,
             samplerate: sample_rate,
             currdsptick: 0,
             prevdsptick: 0,
-            sidechainbuffer: std::ptr::null_mut(),
+            sidechainbuffer: sidechain_ptr,
             effectdata: std::ptr::null_mut(),
-            flags: 0,
+            flags: initial_flags,
             _pad0: 0,
             internal: std::ptr::null_mut(),
             spatializerdata: spat_ptr,
@@ -477,7 +557,7 @@ impl PluginInstance {
             if res != UNITY_AUDIODSP_OK {
                 tracing::warn!(
                     "Unbound: native audio plugin '{}' failed to create an instance (result {res}); \
-                     the source plays without it",
+                     processing continues without it",
                     def.name
                 );
                 return None;
@@ -488,6 +568,7 @@ impl PluginInstance {
             state,
             spatializer_data,
             ambisonic_data,
+            sidechain_buffer,
             kind,
         })
     }
@@ -589,6 +670,49 @@ impl PluginInstance {
         attenuation_in
     }
 
+    pub fn sidechain_buffer_mut(&mut self) -> Option<&mut [f32]> {
+        (!self.sidechain_buffer.is_empty()).then_some(&mut self.sidechain_buffer[..])
+    }
+
+    pub fn clear_sidechain(&mut self) {
+        self.sidechain_buffer.fill(0.0);
+    }
+
+    pub fn set_position(&mut self, pos: u32) -> bool {
+        let Some(set_pos) = self.def.set_position else {
+            return false;
+        };
+        // SAFETY: `self.state` is a valid live instance created by `self.def.create`.
+        let res = unsafe { set_pos(self.state.as_mut() as *mut UnityAudioEffectState, pos) };
+        res == UNITY_AUDIODSP_OK
+    }
+
+    /// Invokes the plugin's `getfloatbuffer` callback.
+    ///
+    /// Matches the Unity 6000.0.71f1 Editor (`tests/projects/audionativedsp` `getfloatbuf.*`):
+    /// returns `false` when the plugin has no `getfloatbuffer` callback, and otherwise returns
+    /// `res != UNITY_AUDIODSP_OK` (so `UNITY_AUDIODSP_OK` yields `false` while non-zero returns
+    /// yield `true`).
+    pub fn get_float_buffer(&mut self, name: &str, out: &mut [f32]) -> bool {
+        let Some(get_buf) = self.def.get_float_buffer else {
+            return false;
+        };
+        let Ok(c_name) = CString::new(name) else {
+            return false;
+        };
+        let len = i32::try_from(out.len()).unwrap_or(i32::MAX);
+        // SAFETY: `self.state` is live, `c_name` is NUL-terminated, and `out` has `len` floats.
+        let res = unsafe {
+            get_buf(
+                self.state.as_mut() as *mut UnityAudioEffectState,
+                c_name.as_ptr(),
+                out.as_mut_ptr(),
+                len,
+            )
+        };
+        res != UNITY_AUDIODSP_OK
+    }
+
     pub fn reset(&mut self) {
         if let Some(reset_fn) = self.def.reset {
             // SAFETY: `self.state` is a live instance created by `self.def.create`.
@@ -618,7 +742,12 @@ impl PluginInstance {
         debug_assert!(out_buf.len() >= frames as usize * out_channels.max(0) as usize);
         self.state.prevdsptick = self.state.currdsptick;
         self.state.currdsptick = dsp_tick;
-        self.state.flags = flags;
+        let sidechain_flag = if self.def.is_sidechain_target() {
+            state_flags::IS_SIDECHAIN_TARGET
+        } else {
+            0
+        };
+        self.state.flags = flags | sidechain_flag;
         // SAFETY: buffers are sized for `frames * in_channels` and `frames * out_channels`.
         let res = unsafe {
             process_fn(
@@ -630,6 +759,9 @@ impl PluginInstance {
                 out_channels,
             )
         };
+        if !self.sidechain_buffer.is_empty() {
+            self.sidechain_buffer.fill(0.0);
+        }
         res == UNITY_AUDIODSP_OK
     }
 }
@@ -2532,5 +2664,411 @@ mod tests {
             (peak - 0.7).abs() < 0.02,
             "generator should keep plain Linear attenuation ~0.7, not plugin's 0.05 (peak={peak})"
         );
+    }
+
+    #[test]
+    fn set_position_and_get_float_buffer_callbacks_match_unity_6000_0() {
+        use std::ffi::CStr;
+        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+        static LAST_POS: AtomicU32 = AtomicU32::new(0);
+        static POS_CALLS: AtomicI32 = AtomicI32::new(0);
+
+        unsafe extern "C" fn set_pos(_state: *mut UnityAudioEffectState, pos: u32) -> i32 {
+            LAST_POS.store(pos, Ordering::Relaxed);
+            POS_CALLS.fetch_add(1, Ordering::Relaxed);
+            UNITY_AUDIODSP_OK
+        }
+
+        unsafe extern "C" fn get_buf(
+            _state: *mut UnityAudioEffectState,
+            name: *const c_char,
+            buffer: *mut f32,
+            numsamples: i32,
+        ) -> i32 {
+            let n = numsamples.max(0) as usize;
+            let key = if name.is_null() {
+                ""
+            } else {
+                unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+            };
+            if key == "Peak" {
+                for i in 0..n {
+                    unsafe { *buffer.add(i) = (i + 1) as f32 * 0.25 };
+                }
+                return UNITY_AUDIODSP_OK;
+            }
+            if key == "ErrorNonZero" {
+                for i in 0..n {
+                    unsafe { *buffer.add(i) = (i + 1) as f32 * 1.25 };
+                }
+                return 1;
+            }
+            1
+        }
+
+        static mut DEFS: [UnityAudioEffectDefinition; 2] = unsafe { std::mem::zeroed() };
+        static mut PTRS: [*mut UnityAudioEffectDefinition; 2] = [std::ptr::null_mut(); 2];
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                let names = [b"TestCbGain\0".as_slice(), b"TestNoBuf\0"];
+                for i in 0..2 {
+                    DEFS[i].structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                    DEFS[i].paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                    DEFS[i].flags = 0;
+                    DEFS[i].setposition = if i == 0 { Some(set_pos) } else { None };
+                    DEFS[i].getfloatbuffer = if i == 0 { Some(get_buf) } else { None };
+                    for (j, &b) in names[i].iter().enumerate() {
+                        DEFS[i].name[j] = b as c_char;
+                    }
+                    PTRS[i] = &raw mut DEFS[i];
+                }
+                *out = (&raw mut PTRS).cast();
+            }
+            2
+        }
+
+        let mut reg = PluginRegistry::default();
+        assert_eq!(
+            unsafe { reg.register_from_export(get_defs as *const c_void) },
+            2
+        );
+        let cfg = MixerConfig::default();
+
+        let mut with_cb = PluginInstance::new(
+            reg.find_mixer_effect("TestCbGain").unwrap(),
+            InstanceKind::MixerEffect,
+            &cfg,
+        )
+        .unwrap();
+        assert!(with_cb.set_position(12345));
+        assert_eq!(LAST_POS.load(Ordering::Relaxed), 12345);
+        assert_eq!(POS_CALLS.load(Ordering::Relaxed), 1);
+
+        // Unity 6000.0.71f1 GetFloatBuffer returns res != 0 (false on UNITY_AUDIODSP_OK, true on non-zero).
+        let mut out = [0.0f32; 4];
+        assert!(!with_cb.get_float_buffer("Peak", &mut out));
+        assert_eq!(out, [0.25, 0.5, 0.75, 1.0]);
+
+        let mut out_nz = [0.0f32; 4];
+        assert!(with_cb.get_float_buffer("ErrorNonZero", &mut out_nz));
+        assert_eq!(out_nz, [1.25, 2.5, 3.75, 5.0]);
+
+        let mut out_unk = [0.0f32; 4];
+        assert!(with_cb.get_float_buffer("Unknown", &mut out_unk));
+        assert_eq!(out_unk, [0.0; 4]);
+
+        let mut no_cb = PluginInstance::new(
+            reg.find_mixer_effect("TestNoBuf").unwrap(),
+            InstanceKind::MixerEffect,
+            &cfg,
+        )
+        .unwrap();
+        assert!(!no_cb.set_position(1));
+        assert!(!no_cb.get_float_buffer("Peak", &mut out_unk));
+        assert_eq!(out_unk, [0.0; 4]);
+    }
+
+    #[test]
+    fn mixer_runs_native_plain_sidechain_spatialdata_and_non_stereo_spatializer() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            effects::GroupSpec,
+            mixer::speaker_mode,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+        static GAIN_CREATES: AtomicI32 = AtomicI32::new(0);
+        static GAIN_RELEASES: AtomicI32 = AtomicI32::new(0);
+        static GAIN_LAST_LEN: AtomicU32 = AtomicU32::new(0);
+        static SC_FLAGS: AtomicU32 = AtomicU32::new(0);
+        static SPAT_LAST_CH: AtomicI32 = AtomicI32::new(0);
+        static SD_TX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+        struct GainInst {
+            gain: f32,
+        }
+        unsafe extern "C" fn create_gain(s: *mut UnityAudioEffectState) -> i32 {
+            GAIN_CREATES.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                (*s).effectdata = Box::into_raw(Box::new(GainInst { gain: 0.5 })) as *mut c_void
+            };
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn release_gain(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                if !(*s).effectdata.is_null() {
+                    drop(Box::from_raw((*s).effectdata as *mut GainInst));
+                    (*s).effectdata = std::ptr::null_mut();
+                    GAIN_RELEASES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn set_gain(s: *mut UnityAudioEffectState, idx: i32, val: f32) -> i32 {
+            if idx == 0 {
+                unsafe { (*((*s).effectdata as *mut GainInst)).gain = val };
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_gain(
+            s: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            GAIN_LAST_LEN.store(len, Ordering::Relaxed);
+            let gain = unsafe { (*((*s).effectdata as *mut GainInst)).gain };
+            let n = len as usize * inch.min(outch).max(0) as usize;
+            for i in 0..n {
+                unsafe { *outbuf.add(i) = *inbuf.add(i) * gain };
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_sc(
+            s: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let st = unsafe { &*s };
+            SC_FLAGS.store(st.flags, Ordering::Relaxed);
+            let n = len as usize * inch.min(outch).max(0) as usize;
+            for i in 0..n {
+                let sc = if st.sidechainbuffer.is_null() {
+                    0.0
+                } else {
+                    unsafe { *st.sidechainbuffer.add(i) }
+                };
+                unsafe { *outbuf.add(i) = *inbuf.add(i) + sc };
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_sd(
+            s: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let st = unsafe { &*s };
+            if !st.spatializerdata.is_null() {
+                let tx = unsafe { (*st.spatializerdata).listenermatrix[12] };
+                SD_TX.store(tx.to_bits(), Ordering::Relaxed);
+            }
+            let n = len as usize * inch.min(outch).max(0) as usize;
+            unsafe { std::ptr::copy_nonoverlapping(inbuf, outbuf, n) };
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_spat(
+            _s: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            SPAT_LAST_CH.store(outch, Ordering::Relaxed);
+            let ch = inch.min(outch).max(1) as usize;
+            for f in 0..len as usize {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    sum += unsafe { *inbuf.add(f * ch + c) };
+                }
+                for c in 0..ch {
+                    unsafe { *outbuf.add(f * ch + c) = sum * 0.1 * (c + 1) as f32 };
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut P_GAIN: [UnityAudioParameterDefinition; 1] = [UnityAudioParameterDefinition {
+            name: [0; 16],
+            unit: [0; 16],
+            description: std::ptr::null(),
+            min: 0.0,
+            max: 4.0,
+            defaultval: 0.5,
+            displayscale: 1.0,
+            displayexponent: 1.0,
+        }];
+        static mut DEFS: [UnityAudioEffectDefinition; 4] = unsafe { std::mem::zeroed() };
+        static mut PTRS: [*mut UnityAudioEffectDefinition; 4] = [std::ptr::null_mut(); 4];
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                for (j, &b) in b"Gain\0".iter().enumerate() {
+                    P_GAIN[0].name[j] = b as c_char;
+                }
+                let names = [
+                    b"UnitGain\0".as_slice(),
+                    b"UnitSC\0",
+                    b"UnitSD\0",
+                    b"UnitMultiSpat\0",
+                ];
+                let flags = [
+                    0,
+                    definition_flags::IS_SIDECHAIN_TARGET,
+                    definition_flags::NEEDS_SPATIALIZER_DATA,
+                    definition_flags::IS_SPATIALIZER,
+                ];
+                for i in 0..4 {
+                    DEFS[i].structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                    DEFS[i].paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                    DEFS[i].flags = flags[i];
+                    for (j, &b) in names[i].iter().enumerate() {
+                        DEFS[i].name[j] = b as c_char;
+                    }
+                    PTRS[i] = &raw mut DEFS[i];
+                }
+                DEFS[0].numparameters = 1;
+                DEFS[0].paramdefs = (&raw const P_GAIN).cast();
+                DEFS[0].create = Some(create_gain);
+                DEFS[0].release = Some(release_gain);
+                DEFS[0].setfloatparameter = Some(set_gain);
+                DEFS[0].process = Some(proc_gain);
+                DEFS[1].process = Some(proc_sc);
+                DEFS[2].process = Some(proc_sd);
+                DEFS[3].process = Some(proc_spat);
+                *out = (&raw mut PTRS).cast();
+            }
+            4
+        }
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new("UnitMultiSpat".into(), String::new());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            4
+        );
+        assert_eq!(
+            m.plugins.mixer_effect_names(),
+            vec!["UnitGain", "UnitSC", "UnitSD"]
+        );
+        assert!(m.plugins.effect_can_be_sidechain_target("UnitSC"));
+        assert!(!m.plugins.effect_can_be_sidechain_target("UnitGain"));
+
+        // Configure Master (with UnitGain + UnitSC + UnitSD) and Send group targeting UnitSC.
+        let master: GroupSpec = serde_json::from_value(serde_json::json!({
+            "handle": 1, "parent": 0, "mixer": 1, "muted": false, "bypass": false,
+            "effects": [
+                { "id": "fx-gain", "kind": "UnitGain", "nativePlugin": { "params": [10.0], "measured": true } },
+                { "id": "fx-sc", "kind": "UnitSC", "nativePlugin": { "params": [], "measured": true } },
+                { "id": "fx-sd", "kind": "UnitSD", "nativePlugin": { "params": [], "measured": true } }
+            ]
+        }))
+        .unwrap();
+        let sender: GroupSpec = serde_json::from_value(serde_json::json!({
+            "handle": 2, "parent": 0, "mixer": 1, "muted": false, "bypass": false,
+            "effects": [
+                { "id": "fx-send", "kind": "Send", "sendTarget": "fx-sc", "sendLevel": 1.0 }
+            ]
+        }))
+        .unwrap();
+        m.configure_group(master).unwrap();
+        m.configure_group(sender).unwrap();
+        assert_eq!(GAIN_CREATES.load(Ordering::Relaxed), 1);
+
+        // Set custom listener matrix translation x = 7.5 to verify NEEDS_SPATIALIZER_DATA.
+        m.listener_matrix[12] = 7.5;
+        m.add_clip(1, Clip::new(2, 48000, vec![0.1; 48000 * 2]));
+        m.add_clip(2, Clip::new(2, 48000, vec![0.2; 48000 * 2]));
+        m.update_source(
+            1,
+            SourceParams {
+                clip: 1,
+                group: 1,
+                volume: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        m.update_source(
+            2,
+            SourceParams {
+                clip: 2,
+                group: 2,
+                volume: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            1,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        assert!(m.command(
+            2,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        m.update_suspension();
+
+        // Render 6 DSP blocks (1024 frames each). Gain param 10.0 clamps to 4.0 -> 0.1 * 4.0 = 0.4,
+        // plus sidechain 0.2 -> Master outputs 0.6, sender also mixes 0.2 -> total 0.8.
+        let mut out = vec![0.0f32; 1024 * 2];
+        for _ in 0..6 {
+            m.render(&mut out, 2);
+        }
+        assert_eq!(GAIN_LAST_LEN.load(Ordering::Relaxed), 1024);
+        assert_eq!(
+            SC_FLAGS.load(Ordering::Relaxed),
+            state_flags::IS_PLAYING | state_flags::IS_SIDECHAIN_TARGET
+        );
+        assert_eq!(f32::from_bits(SD_TX.load(Ordering::Relaxed)), 7.5);
+        assert!((out[0] - 0.8).abs() < 0.02, "got {}", out[0]);
+
+        // Reconfigure to 5.1 (6ch) releases and recreates the mixer plugin, and runs non-stereo spatializer.
+        let cfg51 = MixerConfig {
+            speaker_mode: speaker_mode::MODE_5POINT1,
+            ..Default::default()
+        };
+        m.reconfigure(cfg51).unwrap();
+        assert_eq!(GAIN_RELEASES.load(Ordering::Relaxed), 1);
+        assert_eq!(GAIN_CREATES.load(Ordering::Relaxed), 2);
+
+        m.add_clip(3, Clip::new(1, 48000, vec![0.5; 48000]));
+        m.update_source(
+            3,
+            SourceParams {
+                clip: 3,
+                volume: 1.0,
+                spatial_blend: 1.0,
+                flags: source_flags::LOOP | source_flags::SPATIALIZE | source_flags::SPATIAL_STEREO,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            3,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        let mut out51 = vec![0.0f32; 1024 * 6];
+        for _ in 0..3 {
+            m.render(&mut out51, 6);
+        }
+        assert_eq!(SPAT_LAST_CH.load(Ordering::Relaxed), 6);
+        // Every channel 0..6 is tagged strictly increasing by UnitMultiSpat.
+        for c in 1..6 {
+            assert!(
+                out51[c] > out51[c - 1] && out51[c] > 0.01,
+                "expected channel {c} ({}) > channel {} ({})",
+                out51[c],
+                c - 1,
+                out51[c - 1]
+            );
+        }
     }
 }

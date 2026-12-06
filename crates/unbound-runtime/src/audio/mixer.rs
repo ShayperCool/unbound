@@ -752,6 +752,7 @@ fn effect_spec(d: &AudioFilterDescriptor) -> EffectSpec {
         flange: None,
         normalize: None,
         pitch_shifter: None,
+        native_plugin: None,
         chorus: (d.kind == filter_kind::CHORUS).then(|| super::chorus::ChorusSpec {
             dry: r[0].clamp(0.0, 1.0),
             wet1: r[1].clamp(0.0, 1.0),
@@ -1305,7 +1306,7 @@ impl Source {
             return;
         }
         let frames = config.buffer_size.max(1) as usize;
-        let plugin_len = frames * 2;
+        let plugin_len = frames * config.output_channels().max(2);
         if self.plugin_in.len() < plugin_len {
             self.plugin_in.resize(plugin_len, 0.0);
         }
@@ -1894,7 +1895,11 @@ impl Mixer {
     pub fn validate_configuration(&self, config: &MixerConfig) -> anyhow::Result<()> {
         for node in self.group_nodes.values() {
             for effect in &node.spec.effects {
-                effect.validate_in_group(config, node.spec.bypass)?;
+                effect.validate_in_group_with_plugins(
+                    config,
+                    node.spec.bypass,
+                    Some(&self.plugins),
+                )?;
             }
         }
         for source in self.sources.values() {
@@ -1932,7 +1937,7 @@ impl Mixer {
             node.last_active = self.frames;
             node.energy = 0.0;
             node.effects.clear();
-            node.update(node.spec.clone(), &config)?;
+            node.update(node.spec.clone(), &config, Some(&self.plugins))?;
         }
         self.listener_chain
             .reconfigure(config.sample_rate, config.buffer_size)?;
@@ -2116,6 +2121,21 @@ impl Mixer {
         let source = self.sources.get(&handle)?;
         let cached = *source.ambisonic_params.get(index as usize)?;
         (cached < f32::INFINITY).then_some(cached)
+    }
+
+    pub fn effect_get_float_buffer(
+        &mut self,
+        group_handle: u64,
+        effect_id: &str,
+        name: &str,
+        out: &mut [f32],
+    ) -> bool {
+        if let Some(node) = self.group_nodes.get_mut(&group_handle)
+            && let Some(effect) = node.effects.iter_mut().find(|e| e.spec.id == effect_id)
+        {
+            return effect.get_float_buffer(name, out);
+        }
+        false
     }
 
     // ------------------------------------------------------------------ clips
@@ -2495,7 +2515,11 @@ impl Mixer {
             "invalid AudioMixer suspension threshold"
         );
         for effect in &spec.effects {
-            effect.validate_in_group(&self.config, spec.bypass)?;
+            effect.validate_in_group_with_plugins(
+                &self.config,
+                spec.bypass,
+                Some(&self.plugins),
+            )?;
         }
         let mut parent = spec.parent;
         for _ in 0..=self.group_nodes.len() {
@@ -2536,7 +2560,7 @@ impl Mixer {
             last_active: self.frames,
             energy: 0.0,
         });
-        node.update(spec, &self.config)?;
+        node.update(spec, &self.config, Some(&self.plugins))?;
         self.warn_surround_reverb();
         for target in targets {
             for lane in &mut self.sidechain_lanes {
@@ -3705,6 +3729,7 @@ impl Mixer {
                 panning: s.panning,
                 pan: source.params.pan_stereo,
                 volume,
+                zero_quad_lfe: false,
             };
             let dsp_frames = config.buffer_size.max(1) as u64;
             source.completion_frontier = (t0 + n as u64).div_ceil(dsp_frames) * dsp_frames;
@@ -3873,7 +3898,7 @@ impl Mixer {
                                     .and_then(|v| clips.get(&v.clip))
                                     .map_or(0, |c| c.channels)
                                     .min(MAX_INPUT_CHANNELS);
-                                let ambi_out_ch = ambi_ch.max(layout);
+                                let ambi_out_ch = ambi_ch;
                                 let in_len = dsp_frames_usize * ambi_ch;
                                 let out_len = dsp_frames_usize * ambi_out_ch;
                                 if ambi_ch > 0 {
@@ -3955,22 +3980,53 @@ impl Mixer {
                                             } else {
                                                 s.audibility
                                             };
+                                        let ambi_inputs = Inputs {
+                                            mode: config.speaker_mode,
+                                            speakers,
+                                            panning: spatial::Panning::FLAT,
+                                            pan: 0.0,
+                                            volume: channel_vol,
+                                            zero_quad_lfe: true,
+                                        };
+                                        let (mat, entries) = ambi_inputs.matrix(ambi_out_ch);
+                                        let out_lanes = if ambi_out_ch > 0 {
+                                            entries / ambi_out_ch
+                                        } else {
+                                            0
+                                        };
                                         for f in 0..dsp_frames_usize {
                                             let base = f * ambi_out_ch;
-                                            input[f * 2] += source.ambi_out[base] * channel_vol;
-                                            input[f * 2 + 1] += if ambi_out_ch > 1 {
-                                                source.ambi_out[base + 1]
-                                            } else {
-                                                source.ambi_out[base]
-                                            } * channel_vol;
-                                            if pairs > 0 {
-                                                for c in 2..layout.min(ambi_out_ch) {
-                                                    let pair = (c - 2) / 2;
-                                                    let lane_idx =
-                                                        pair * length + f * 2 + ((c - 2) % 2);
-                                                    queue[lane_idx] +=
-                                                        source.ambi_out[base + c] * channel_vol;
+                                            if out_lanes >= 2 {
+                                                let mut l = 0.0f32;
+                                                let mut r = 0.0f32;
+                                                for i in 0..ambi_out_ch {
+                                                    let sample = source.ambi_out[base + i];
+                                                    l += sample * mat[i];
+                                                    r += sample * mat[ambi_out_ch + i];
                                                 }
+                                                input[f * 2] += l;
+                                                input[f * 2 + 1] += r;
+                                                if pairs > 0 {
+                                                    for c in 2..layout.min(out_lanes) {
+                                                        let mut acc = 0.0f32;
+                                                        let row = c * ambi_out_ch;
+                                                        for i in 0..ambi_out_ch {
+                                                            acc += source.ambi_out[base + i]
+                                                                * mat[row + i];
+                                                        }
+                                                        let pair = (c - 2) / 2;
+                                                        let lane_idx =
+                                                            pair * length + f * 2 + ((c - 2) % 2);
+                                                        queue[lane_idx] += acc;
+                                                    }
+                                                }
+                                            } else {
+                                                input[f * 2] += source.ambi_out[base] * channel_vol;
+                                                input[f * 2 + 1] += if ambi_out_ch > 1 {
+                                                    source.ambi_out[base + 1]
+                                                } else {
+                                                    source.ambi_out[base]
+                                                } * channel_vol;
                                             }
                                         }
                                     }
@@ -4000,26 +4056,37 @@ impl Mixer {
                                     }
                                 }
                             } else {
+                                let spat_post_input = has_spat
+                                    && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
+                                    && !bypass;
                                 let render_gains = if has_spat {
                                     let g = volume * source.spatializer_pre_attn;
-                                    let mono = std::f32::consts::FRAC_1_SQRT_2 * g;
-                                    let mut sg = VoiceGains::stereo(
-                                        [g, 0.0, 0.0, g],
-                                        Some([mono, 0.0, 0.0, mono]),
-                                        None,
-                                    );
+                                    let flat = spatial::Panning::FLAT;
+                                    let mut sg = if config.speaker_mode == speaker_mode::MONO {
+                                        let mg = spatial::MonoGains::new(0.0, &flat, true);
+                                        VoiceGains::mono_output(&mg, g)
+                                    } else if let Some(ref spk) = speakers {
+                                        let mut sur = spatial::surround(spk, 0.0, &flat, false);
+                                        if spat_post_input && let Some(lfe) = spk.lfe_channel() {
+                                            sur.mono[lfe * 2] = 0.0;
+                                        }
+                                        VoiceGains::surround(&sur, g, layout)
+                                    } else {
+                                        let mono = std::f32::consts::FRAC_1_SQRT_2 * g;
+                                        VoiceGains::stereo(
+                                            [g, 0.0, 0.0, g],
+                                            Some([mono, 0.0, 0.0, mono]),
+                                            None,
+                                        )
+                                    };
                                     sg.input_mode = gains.input_mode;
                                     sg.inputs = Inputs {
                                         mode: config.speaker_mode,
                                         speakers,
-                                        panning: spatial::Panning {
-                                            direction: None,
-                                            spread: 0.0,
-                                            blend: 0.0,
-                                            volume: source.spatializer_pre_attn,
-                                        },
+                                        panning: flat,
                                         pan: 0.0,
-                                        volume,
+                                        volume: g,
+                                        zero_quad_lfe: true,
                                     };
                                     sg
                                 } else {
@@ -4060,20 +4127,6 @@ impl Mixer {
                             {
                                 source.chain_tail = Some(block_t0 + 2 * dsp_frames);
                             }
-                            let spat_post = has_spat
-                                && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
-                                && !bypass;
-                            if has_spat && !spat_post && audible {
-                                run_source_spatializer(
-                                    source,
-                                    &mut input,
-                                    dsp_frames_usize,
-                                    eff_listener_matrix,
-                                    s.panning,
-                                    block_t0,
-                                    dsp_state_flags,
-                                );
-                            }
                             let frames = length / 2;
                             let mut queued = (pairs > 0).then(|| Lanes {
                                 samples: &mut queue[..],
@@ -4081,6 +4134,23 @@ impl Mixer {
                                 offset: 0,
                                 channels: layout - 2,
                             });
+                            let spat_post = has_spat
+                                && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
+                                && !bypass;
+                            if has_spat && !spat_post && audible {
+                                run_source_spatializer(
+                                    source,
+                                    &mut input,
+                                    queued.as_mut(),
+                                    dsp_frames_usize,
+                                    layout,
+                                    false,
+                                    eff_listener_matrix,
+                                    s.panning,
+                                    block_t0,
+                                    dsp_state_flags,
+                                );
+                            }
                             // Bypass keeps the voice on its dry route and supplies silence to
                             // the separate script return. A clipless script remains a generator.
                             // Unity 6000.0.71f1, tests/projects/audiodistortion scripted controls.
@@ -4156,7 +4226,10 @@ impl Mixer {
                                 run_source_spatializer(
                                     source,
                                     &mut input,
+                                    queued.as_mut(),
                                     dsp_frames_usize,
+                                    layout,
+                                    true,
                                     eff_listener_matrix,
                                     s.panning,
                                     block_t0,
@@ -4418,7 +4491,13 @@ impl Mixer {
                 }
             }
             node.rendered += n;
-            node.process_effects(n, &mut self.sidechains, &mut self.sidechain_lanes, muted);
+            node.process_effects(
+                n,
+                &mut self.sidechains,
+                &mut self.sidechain_lanes,
+                muted,
+                self.listener_matrix,
+            );
             if node.spec.muted {
                 node.buffer[..n * 2].fill(0.0);
                 for lane in &mut node.lanes {
@@ -4789,12 +4868,19 @@ fn voice_finishes_before(
     false
 }
 
-/// Runs a source's native spatializer DSP in-place on stereo `samples` (`frames * 2`),
-/// updating `UnityAudioSpatializerData` and applying any post-DSP distance attenuation.
+/// Runs a source's native spatializer DSP in-place across all `layout` channels (`front` and
+/// optional `extra` lanes), updating `UnityAudioSpatializerData`. When `spat_post` is true
+/// (`spatializePostEffects` active), distance attenuation (`spatializer_post_attn`) is applied
+/// between source effects and the spatializer input, matching the Unity 6000.0.71f1 Editor
+/// (`tests/projects/audionativedsp` `layout.*.spat_post_fx`).
+#[allow(clippy::too_many_arguments)]
 fn run_source_spatializer(
     source: &mut Source,
-    samples: &mut [f32],
+    front: &mut [f32],
+    mut extra: Option<&mut Lanes<'_>>,
     frames: usize,
+    layout: usize,
+    spat_post: bool,
     listener_matrix: [f32; 16],
     panning: spatial::Panning,
     block_t0: u64,
@@ -4803,14 +4889,43 @@ fn run_source_spatializer(
     let Some(spat_dsp) = source.spatializer_dsp.as_mut() else {
         return;
     };
-    let len = frames * 2;
+    let ch = layout.max(1);
+    let len = frames * ch;
     if source.plugin_in.len() < len {
         source.plugin_in.resize(len, 0.0);
     }
     if source.plugin_out.len() < len {
         source.plugin_out.resize(len, 0.0);
     }
-    source.plugin_in[..len].copy_from_slice(&samples[..len]);
+    let pre_scale = if spat_post {
+        source.spatializer_post_attn
+    } else {
+        1.0
+    };
+    if ch == 1 {
+        for f in 0..frames {
+            source.plugin_in[f] = (front[f * 2] + front[f * 2 + 1]) * 0.5 * pre_scale;
+        }
+    } else if ch == 2 {
+        if pre_scale == 1.0 {
+            source.plugin_in[..len].copy_from_slice(&front[..len]);
+        } else {
+            for (dst, &src) in source.plugin_in[..len].iter_mut().zip(&front[..len]) {
+                *dst = src * pre_scale;
+            }
+        }
+    } else {
+        let extra_view = extra.as_deref().map(|l| l.view());
+        for f in 0..frames {
+            let base = f * ch;
+            source.plugin_in[base] = front[f * 2] * pre_scale;
+            source.plugin_in[base + 1] = front[f * 2 + 1] * pre_scale;
+            for c in 2..ch {
+                source.plugin_in[base + c] =
+                    extra_view.map_or(0.0, |e| e.get(c - 2, f)) * pre_scale;
+            }
+        }
+    }
     source.plugin_out[..len].fill(0.0);
     if let Some(data) = spat_dsp.spatializer_data_mut() {
         data.listenermatrix = listener_matrix;
@@ -4826,17 +4941,29 @@ fn run_source_spatializer(
         &mut source.plugin_in[..len],
         &mut source.plugin_out[..len],
         frames as u32,
-        2,
-        2,
+        ch as i32,
+        ch as i32,
         block_t0,
         dsp_state_flags,
     ) {
-        let post = source.spatializer_post_attn;
-        if post == 1.0 {
-            samples[..len].copy_from_slice(&source.plugin_out[..len]);
+        if ch == 1 {
+            for f in 0..frames {
+                let v = source.plugin_out[f];
+                front[f * 2] = v;
+                front[f * 2 + 1] = v;
+            }
+        } else if ch == 2 {
+            front[..len].copy_from_slice(&source.plugin_out[..len]);
         } else {
-            for (dst, &src) in samples[..len].iter_mut().zip(&source.plugin_out[..len]) {
-                *dst = src * post;
+            for f in 0..frames {
+                let base = f * ch;
+                front[f * 2] = source.plugin_out[base];
+                front[f * 2 + 1] = source.plugin_out[base + 1];
+                if let Some(lanes) = extra.as_deref_mut() {
+                    for c in 2..ch {
+                        lanes.set(c - 2, f, source.plugin_out[base + c]);
+                    }
+                }
             }
         }
     }
@@ -5330,18 +5457,32 @@ struct Inputs {
     panning: spatial::Panning,
     pan: f32,
     volume: f32,
+    /// Native spatializer/ambisonic 4-channel paths leave LFE silent in 5.1/7.1
+    /// (`tests/projects/audionativedsp` `layout.mode5point1/mode7point1.spat_quad_pass`, `ambi`).
+    zero_quad_lfe: bool,
 }
 
 impl Inputs {
     fn matrix(&self, width: usize) -> (Matrix, usize) {
-        input_matrix(
+        let (mut mat, entries) = input_matrix(
             width,
             self.mode,
             self.speakers.as_ref(),
             &self.panning,
             self.pan,
             self.volume,
-        )
+        );
+        if self.zero_quad_lfe
+            && width == 4
+            && matches!(
+                self.mode,
+                speaker_mode::MODE_5POINT1 | speaker_mode::MODE_7POINT1
+            )
+            && entries >= 4 * width
+        {
+            mat[3 * width..4 * width].fill(0.0);
+        }
+        (mat, entries)
     }
 }
 

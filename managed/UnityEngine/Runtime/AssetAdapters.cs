@@ -92,6 +92,7 @@ namespace Unbound.Runtime
             Read<AudioMixer>((a, b, r) => a.ReadSerialized(b, r));
             Read<AudioMixerGroup>((a, b, r) => a.ReadSerialized(b, r));
             Clone<AudioMixerGroup>(a => a.CloneObject());
+            Read<UnityEditor.Audio.AudioMixerEffectController>((a, b, r) => a.ReadSerialized(b, r));
             Read<AudioMixerSnapshot>((a, b, r) => a.ReadSerialized(b, r));
             Clone<AudioMixerSnapshot>(a => a.CloneObject());
             Read<Avatar>((a, b, r) => a.ReadSerialized(b, r));
