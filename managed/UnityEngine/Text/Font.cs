@@ -18,33 +18,65 @@ namespace UnityEngine
         /// <summary>Raised when any dynamic font's texture is rebuilt: glyph uvs obtained before are stale.</summary>
         public static event Action<Font> textureRebuilt;
 
-        event FontTextureRebuildCallback m_FontTextureRebuildCallback;
+        sealed class FontState : Unbound.Runtime.ISharedAssetState
+        {
+            internal float m_FontSize;
+            internal float m_Ascent;
+            internal float m_Descent;
+            internal float m_LineSpacing;
+            internal string[] m_FontNames = Array.Empty<string>();
+            internal Material m_Material;
+            internal Texture m_Texture;
+            internal bool m_Dynamic;
+            internal bool m_ShouldRoundAdvanceValue = true;
+            internal int m_CharacterPadding = 1;
+            internal int m_CharacterSpacing;
+            internal int m_RenderingMode;
+            internal int m_AsciiStartOffset;
+            internal float m_Tracking = 1f;
+            internal readonly List<CharacterInfo> m_CharacterRects = new List<CharacterInfo>();
+            internal readonly List<Font> m_FallbackFonts = new List<Font>();
+            internal string[] m_FallbackGuids = Array.Empty<string>();
+            internal GlyphSource m_Source;
+            internal FontAtlas m_Atlas;
+            internal string m_ImportedGuid;
+            internal long m_UaEditorResourceId;
+            internal FontTextureRebuildCallback m_FontTextureRebuildCallback;
+        }
+        readonly FontState m_State = new FontState();
+
+        event FontTextureRebuildCallback m_FontTextureRebuildCallback
+        {
+            add => m_State.m_FontTextureRebuildCallback += value;
+            remove => m_State.m_FontTextureRebuildCallback -= value;
+        }
 
         // Serialized state, as Unity's Font keeps it: metrics at m_FontSize.
-        internal float m_FontSize;
-        internal float m_Ascent;
-        internal float m_Descent;
-        internal float m_LineSpacing;
-        internal string[] m_FontNames = Array.Empty<string>();
-        internal Material m_Material;
-        internal Texture m_Texture;
-        internal bool m_Dynamic;
-        internal bool m_ShouldRoundAdvanceValue = true;
-        internal int m_CharacterPadding = 1;
+        internal float m_FontSize { get => m_State.m_FontSize; set => m_State.m_FontSize = value; }
+        internal float m_Ascent { get => m_State.m_Ascent; set => m_State.m_Ascent = value; }
+        internal float m_Descent { get => m_State.m_Descent; set => m_State.m_Descent = value; }
+        internal float m_LineSpacing { get => m_State.m_LineSpacing; set => m_State.m_LineSpacing = value; }
+        internal string[] m_FontNames { get => m_State.m_FontNames; set => m_State.m_FontNames = value; }
+        internal Material m_Material { get => m_State.m_Material; set => m_State.m_Material = value; }
+        internal Texture m_Texture { get => m_State.m_Texture; set => m_State.m_Texture = value; }
+        internal bool m_Dynamic { get => m_State.m_Dynamic; set => m_State.m_Dynamic = value; }
+        internal bool m_ShouldRoundAdvanceValue { get => m_State.m_ShouldRoundAdvanceValue; set => m_State.m_ShouldRoundAdvanceValue = value; }
+        internal int m_CharacterPadding { get => m_State.m_CharacterPadding; set => m_State.m_CharacterPadding = value; }
         /// <summary>Texels kept free beside each glyph's cell in a dynamic font texture.</summary>
-        internal int m_CharacterSpacing;
+        internal int m_CharacterSpacing { get => m_State.m_CharacterSpacing; set => m_State.m_CharacterSpacing = value; }
         /// <summary>The importer's FontRenderingMode (Smooth 0, HintedSmooth, HintedRaster, OSDefault).</summary>
-        internal int m_RenderingMode;
-        internal int m_AsciiStartOffset;
-        internal float m_Tracking = 1f;
+        internal int m_RenderingMode { get => m_State.m_RenderingMode; set => m_State.m_RenderingMode = value; }
+        internal int m_AsciiStartOffset { get => m_State.m_AsciiStartOffset; set => m_State.m_AsciiStartOffset = value; }
+        internal float m_Tracking { get => m_State.m_Tracking; set => m_State.m_Tracking = value; }
         /// <summary>A custom font's characters (m_CharacterRects).</summary>
-        internal readonly List<CharacterInfo> m_CharacterRects = new List<CharacterInfo>();
-        internal readonly List<Font> m_FallbackFonts = new List<Font>();
-        internal string[] m_FallbackGuids = Array.Empty<string>();
+        internal List<CharacterInfo> m_CharacterRects => m_State.m_CharacterRects;
+        internal List<Font> m_FallbackFonts => m_State.m_FallbackFonts;
+        internal string[] m_FallbackGuids { get => m_State.m_FallbackGuids; set => m_State.m_FallbackGuids = value; }
 
         /// <summary>The face a dynamic font renders from; null for custom fonts.</summary>
-        internal GlyphSource m_Source;
-        FontAtlas m_Atlas;
+        internal GlyphSource m_Source { get => m_State.m_Source; set => m_State.m_Source = value; }
+        FontAtlas m_Atlas { get => m_State.m_Atlas; set => m_State.m_Atlas = value; }
+        internal string m_ImportedGuid { get => m_State.m_ImportedGuid; set => m_State.m_ImportedGuid = value; }
 
         public Font()
         {
@@ -144,8 +176,8 @@ namespace UnityEngine
         [Obsolete("Font.textureRebuildCallback has been deprecated. Use Font.textureRebuilt instead.")]
         public FontTextureRebuildCallback textureRebuildCallback
         {
-            get => m_FontTextureRebuildCallback;
-            set => m_FontTextureRebuildCallback = value;
+            get => m_State.m_FontTextureRebuildCallback;
+            set => m_State.m_FontTextureRebuildCallback = value;
         }
 
         public static Font CreateDynamicFontFromOSFont(string fontname, int size) => CreateDynamicFontFromOSFont(new[] { fontname }, size);
@@ -161,7 +193,7 @@ namespace UnityEngine
         internal static void InvokeTextureRebuilt_Internal(Font font)
         {
             textureRebuilt?.Invoke(font);
-            font.m_FontTextureRebuildCallback?.Invoke();
+            font.m_State.m_FontTextureRebuildCallback?.Invoke();
         }
 
         public static int GetMaxVertsForString(string str) => str.Length * 4 + 4;

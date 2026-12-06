@@ -87,21 +87,21 @@ namespace UnityEngine
         public static T GetBuiltinResource<T>(string path) where T : Object => (T)GetBuiltinResource(typeof(T), path);
 
         /// <summary>
-        /// As the Editor (measured, tests/projects/droppedparams unload.*): GameObjects, components
-        /// and asset bundles are refused with an error, as are objects that are not assets, and
-        /// null is ignored. An unloaded material reads its saved state again where it is referenced
-        /// (what was set from script is gone); an unloaded ScriptableObject is destroyed and the
-        /// next load reads a new one from its file. On 6000.0.71f1 the reloaded material has a new
-        /// wrapper of the same object, with shared values (tests/projects/materialalias); Compat
-        /// retains the previous unmeasured wrapper behavior for other releases. An unloaded custom render
-        /// texture asset stops updating and frees its GPU data (tests/projects/customrt).
-        /// Not measured, done as for materials (Scripting API 6000.0 UnloadUnusedAssets: assets other
-        /// than ScriptableObjects "are loaded back the next time one of its properties or methods
-        /// is used"): an imported Texture2D or AudioClip is imported again, a mesh reads its
-        /// document again and an imported TextAsset reads its file again at its next use, each
-        /// staying the same object with what scripts changed gone
-        /// (<see cref="AssetDatabaseRuntime.Unload"/>). Other kinds, and materials and
-        /// ScriptableObjects sharing their file, are not unloaded (warns).
+        /// As the Editor (measured, tests/projects/droppedparams unload.*,
+        /// tests/projects/materialalias, tests/projects/unloadassetkinds): GameObjects, components,
+        /// asset bundles, MonoScripts and settings/manager singletons are refused with an error, as
+        /// are objects that are not assets, and null is ignored. An unloaded ScriptableObject
+        /// (alone or in a shared asset file) is destroyed and forgotten from its file without
+        /// unloading siblings, keeping its stable instance ID so the next load reads a new object
+        /// from disk. An unloaded non-ScriptableObject asset (Material alone or in a shared file,
+        /// serialized or imported Texture2D, Cubemap, Texture2DArray, Texture3D, Sprite, Font,
+        /// Shader, ComputeShader, AnimationClip, AudioClip) reverts to its saved/imported state,
+        /// hides from FindObjectsOfTypeAll until reloaded, and on 6000.0.71f1 gives the next load a
+        /// new wrapper of the same object with shared values while keeping the old wrapper non-null
+        /// and aliased to the same underlying state. An unloaded custom render texture asset stops
+        /// updating and frees its GPU data (tests/projects/customrt). Meshes and TextAssets still
+        /// revert/free data unmeasured; Compat retains the previous unmeasured fallback behavior for
+        /// non-6000.0 release families.
         /// </summary>
         public static void UnloadAsset(Object assetToUnload)
         {
@@ -119,7 +119,8 @@ namespace UnityEngine
                 Debug.LogError("UnloadAsset can only be used on assets;");
                 return;
             }
-            if (assetToUnload is GameObject || assetToUnload is Component)
+            if (assetToUnload is GameObject || assetToUnload is Component
+                || (Compat.UnloadAssetKindsMeasured && IsDisallowedUnloadAsset(assetToUnload)))
             {
                 Debug.LogError(notIndividual);
                 return;
@@ -129,8 +130,17 @@ namespace UnityEngine
             if (assetToUnload is CustomRenderTexture crt) { crt.UnloadAsset(); return; }
             if (!Unbound.Runtime.AssetDatabaseRuntime.Unload(assetToUnload))
                 Unbound.Runtime.Stubs.Ignored("Resources.UnloadAsset(" + assetToUnload.GetType().Name + ")",
-                    "does not unload this kind of asset yet (materials and ScriptableObjects alone in their file, imported textures, audio clips and text assets, and meshes are)");
+                    "does not unload this kind of asset yet (materials, ScriptableObjects, textures, sprites, fonts, shaders, compute shaders, animation clips, audio clips, meshes and text assets are)");
         }
+
+        static bool IsDisallowedUnloadAsset(Object asset) =>
+            asset is UnityEditor.MonoScript
+            || asset is UnityEditor.EditorBuildSettings
+            || asset is UnityEditor.EditorSettings
+            || asset is UnityEditor.VersionControlSettings
+            || asset is UnityEngine.Rendering.GraphicsSettings
+            || asset is UnityEngine.QualitySettings
+            || asset is UnityEditor.PlayerSettings;
 
         /// <summary>
         /// Unloads the loaded assets the engine does not see in use
@@ -190,14 +200,15 @@ namespace UnityEngine
             return result;
         }
 
-        /// <summary>The objects without assets unloaded as unused (they are not loaded objects
-        /// until they are loaded again).</summary>
+        /// <summary>The objects without assets unloaded as unused or via Resources.UnloadAsset
+        /// (they are not loaded objects until they are loaded again).</summary>
         static List<Object> Loaded(List<Object> all)
         {
             List<Object> kept = null;
             for (int i = 0; i < all.Count; i++)
             {
-                bool unloaded = all[i] is TextAsset { Unloaded: true };
+                bool unloaded = all[i] is TextAsset { Unloaded: true }
+                    || (Compat.UnloadAssetKindsMeasured && all[i].IsAssetUnloaded);
                 if (unloaded && kept == null)
                 {
                     kept = new List<Object>(all.Count);

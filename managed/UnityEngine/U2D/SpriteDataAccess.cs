@@ -336,20 +336,20 @@ namespace UnityEngine
 {
     public sealed partial class Sprite
     {
-        internal SpriteBone[] m_Bones = Array.Empty<SpriteBone>();
+        internal SpriteBone[] m_Bones { get => m_State.m_Bones; set => m_State.m_Bones = value; }
         /// <summary>Per vertex skin weights (null when the sprite is not skinned).</summary>
-        internal BoneWeight[] m_BoneWeights;
-        internal Matrix4x4[] m_BindPoses = Array.Empty<Matrix4x4>();
+        internal BoneWeight[] m_BoneWeights { get => m_State.m_BoneWeights; set => m_State.m_BoneWeights = value; }
+        internal Matrix4x4[] m_BindPoses { get => m_State.m_BindPoses; set => m_State.m_BindPoses = value; }
         /// <summary>Per vertex normals, tangents and colours (null when the sprite has no such channel).</summary>
-        internal Vector3[] m_Normals;
-        internal Vector4[] m_Tangents;
-        internal Color32[] m_Colors;
+        internal Vector3[] m_Normals { get => m_State.m_Normals; set => m_State.m_Normals = value; }
+        internal Vector4[] m_Tangents { get => m_State.m_Tangents; set => m_State.m_Tangents = value; }
+        internal Color32[] m_Colors { get => m_State.m_Colors; set => m_State.m_Colors = value; }
         /// <summary>Texture coordinate channels 1 to 7 by channel (null when none is set; channel 0
         /// is m_UV).</summary>
-        internal Vector2[][] m_TexCoords;
+        internal Vector2[][] m_TexCoords { get => m_State.m_TexCoords; set => m_State.m_TexCoords = value; }
         /// <summary>The GUID of the sprite's Sprite Editor rect.</summary>
-        internal UnityEditor.GUID m_SpriteID;
-        SpriteMeshData m_MeshData;
+        internal UnityEditor.GUID m_SpriteID { get => m_State.m_SpriteID; set => m_State.m_SpriteID = value; }
+        SpriteMeshData m_MeshData { get => m_State.m_MeshData; set => m_State.m_MeshData = value; }
 
         /// <summary>The authored mesh and skin of an imported sprite: vertices in pixels from the
         /// rect's bottom-left, bones in pixels (the root's from the rect's bottom-left).</summary>
@@ -433,7 +433,7 @@ namespace UnityEngine
 
         /// <summary>Whether a script wrote the UVs through SetVertexAttribute: from then on they
         /// stay as written.</summary>
-        internal bool m_TexCoordsWritten;
+        internal bool m_TexCoordsWritten { get => m_State.m_TexCoordsWritten; set => m_State.m_TexCoordsWritten = value; }
 
         /// <summary>
         /// The UVs of the vertex positions: each position in pixels (times the pixels per unit,

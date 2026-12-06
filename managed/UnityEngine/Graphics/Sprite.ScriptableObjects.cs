@@ -9,7 +9,7 @@ namespace UnityEngine
     public sealed partial class Sprite
     {
         /// <summary>Null when none was ever added; a destroyed entry reads as null.</summary>
-        internal List<ScriptableObject> m_ScriptableObjects;
+        internal List<ScriptableObject> m_ScriptableObjects { get => m_State.m_ScriptableObjects; set => m_State.m_ScriptableObjects = value; }
 
         public uint GetScriptableObjectsCount() => (uint)(m_ScriptableObjects?.Count ?? 0);
 

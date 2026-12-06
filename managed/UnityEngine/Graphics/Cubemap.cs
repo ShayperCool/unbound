@@ -15,12 +15,39 @@ namespace UnityEngine
     [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(89)]
     public sealed partial class Cubemap : Texture
     {
-        TextureFormat m_Format = TextureFormat.RGBA32;
-        int m_MipCount = 1;
-        bool m_Readable = true;
+        sealed class CubemapState : Unbound.Runtime.ISharedAssetState
+        {
+            internal TextureFormat m_Format = TextureFormat.RGBA32;
+            internal int m_MipCount = 1;
+            internal bool m_Readable = true;
+            internal byte[] m_SerializedData;
+            internal bool m_Linear;
+            internal Color[][][] m_Pixels;
+            internal Color[][][] m_UnreadablePixels;
+            internal int m_UsageMode;
+            internal bool m_UsageSrgb;
+            internal string m_AssetGuid;
+            internal string m_ImportedFrom;
+            internal TextureFormat? m_SourceFormat;
+            internal byte[] m_SourceRaw;
+            internal string m_SourceGuid;
+            internal GCHandle m_SourceRawPin;
+            internal AtomicSafetyHandle m_SourceRawSafety;
+            internal byte[] m_Store;
+            internal int[] m_StoreOffsets;
+            internal GCHandle m_StorePin;
+            internal AtomicSafetyHandle m_StoreSafety;
+            internal int m_RequestedMipmapLevel;
+            internal bool m_LoadAllMips;
+        }
+        readonly CubemapState m_State = new CubemapState();
+
+        TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
+        int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
+        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
         /// <summary>A serialized cubemap's RGBA32 faces' first levels, one after the other, kept for
         /// the engine's own reading (<see cref="EngineFaces"/>).</summary>
-        byte[] m_SerializedData;
+        byte[] m_SerializedData { get => m_State.m_SerializedData; set => m_State.m_SerializedData = value; }
 
         /// <summary>The six faces' first levels of RGBA32 data holding each face's mip chain in turn;
         /// null when the data is shorter.</summary>
@@ -33,16 +60,17 @@ namespace UnityEngine
             for (int f = 0; f < 6; f++) Buffer.BlockCopy(data, f * chain, first, f * level, level);
             return first;
         }
-        internal bool m_Linear;
+        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
         /// <summary>Per face, per mip level: the pixels (readable cubemaps).</summary>
-        Color[][][] m_Pixels;
+        Color[][][] m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
         /// <summary>How its HDR radiance is stored as bytes (<see cref="HdrDecode"/>; 5 RGBM, 7
         /// double LDR, 0 none) and whether that data is sRGB.</summary>
-        internal int m_UsageMode;
-        internal bool m_UsageSrgb;
+        internal int m_UsageMode { get => m_State.m_UsageMode; set => m_State.m_UsageMode = value; }
+        internal bool m_UsageSrgb { get => m_State.m_UsageSrgb; set => m_State.m_UsageSrgb = value; }
         /// <summary>An imported cubemap whose faces the importer gives on first access (an unreadable
         /// one's on its first clone).</summary>
-        string m_AssetGuid;
+        string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
+        internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
 
         public Cubemap(int width, TextureFormat textureFormat, bool mipChain) : this(width, textureFormat, mipChain ? -1 : 1, false) { }
         public Cubemap(int width, TextureFormat textureFormat, bool mipChain, bool createUninitialized) : this(width, textureFormat, mipChain ? -1 : 1, createUninitialized) { }
@@ -107,17 +135,17 @@ namespace UnityEngine
 
         /// <summary>The block format a compressed import is stored in, which it reports; its pixels
         /// (<see cref="m_Format"/>) are what the blocks decode to.</summary>
-        internal TextureFormat? m_SourceFormat;
+        internal TextureFormat? m_SourceFormat { get => m_State.m_SourceFormat; set => m_State.m_SourceFormat = value; }
 
         public TextureFormat format => m_SourceFormat ?? m_Format;
 
         /// <summary>The import's blocks once views of them were handed out (or a clone's copy):
         /// each face's mip chain in turn, rows top-down as the faces' texels.</summary>
-        byte[] m_SourceRaw;
+        byte[] m_SourceRaw { get => m_State.m_SourceRaw; set => m_State.m_SourceRaw = value; }
         /// <summary>The import the blocks are read from (kept after the pixels are fetched).</summary>
-        string m_SourceGuid;
-        GCHandle m_SourceRawPin;
-        AtomicSafetyHandle m_SourceRawSafety;
+        string m_SourceGuid { get => m_State.m_SourceGuid; set => m_State.m_SourceGuid = value; }
+        GCHandle m_SourceRawPin { get => m_State.m_SourceRawPin; set => m_State.m_SourceRawPin = value; }
+        AtomicSafetyHandle m_SourceRawSafety { get => m_State.m_SourceRawSafety; set => m_State.m_SourceRawSafety = value; }
         public override bool isReadable => m_Readable;
         internal override int MipmapCount() => m_MipCount;
         public override TextureDimension dimension { get => TextureDimension.Cube; set => throw new NotImplementedException(); }
@@ -128,8 +156,8 @@ namespace UnityEngine
         internal bool isPreProcessed => false;
         public bool streamingMipmaps { get { Stubs.Ignored("Cubemap.streamingMipmaps", "is not read from the import settings: texture streaming is not simulated"); return false; } }
         public int streamingMipmapsPriority { get { Stubs.Ignored("Cubemap.streamingMipmapsPriority", "is not read from the import settings: texture streaming is not simulated"); return 0; } }
-        public int requestedMipmapLevel { get; set; }
-        internal bool loadAllMips { get; set; }
+        public int requestedMipmapLevel { get => m_State.m_RequestedMipmapLevel; set => m_State.m_RequestedMipmapLevel = value; }
+        internal bool loadAllMips { get => m_State.m_LoadAllMips; set => m_State.m_LoadAllMips = value; }
         public int desiredMipmapLevel { get { Stubs.Ignored("Cubemap.desiredMipmapLevel", "is not simulated: every mip of every texture is loaded"); return 0; } }
         public int loadingMipmapLevel { get { Stubs.Ignored("Cubemap.loadingMipmapLevel", "is not simulated: every mip of every texture is loaded"); return 0; } }
         public int loadedMipmapLevel { get { Stubs.Ignored("Cubemap.loadedMipmapLevel", "is not simulated: every mip of every texture is loaded"); return 0; } }
@@ -290,10 +318,10 @@ namespace UnityEngine
         /// cubemap's format, each with its mip chain in turn, rows as <c>GetPixels</c> returns them
         /// (tests/projects/texturearrays CubeStrip*.raw). It is then the cubemap's pixels: readers and
         /// writers go through it, until the cubemap loses its CPU copy.</summary>
-        byte[] m_Store;
-        int[] m_StoreOffsets;
-        GCHandle m_StorePin;
-        AtomicSafetyHandle m_StoreSafety;
+        byte[] m_Store { get => m_State.m_Store; set => m_State.m_Store = value; }
+        int[] m_StoreOffsets { get => m_State.m_StoreOffsets; set => m_State.m_StoreOffsets = value; }
+        GCHandle m_StorePin { get => m_State.m_StorePin; set => m_State.m_StorePin = value; }
+        AtomicSafetyHandle m_StoreSafety { get => m_State.m_StoreSafety; set => m_State.m_StoreSafety = value; }
 
         void CheckStoreRead() { if (m_Store != null) AtomicSafetyHandle.CheckReadAndThrow(m_StoreSafety); }
         void CheckStoreWrite() { if (m_Store != null) AtomicSafetyHandle.CheckWriteAndThrow(m_StoreSafety); }
@@ -468,7 +496,7 @@ namespace UnityEngine
 
         void ReleaseStore()
         {
-            TexturePixelStore.Release(ref m_StoreSafety, ref m_StorePin);
+            TexturePixelStore.Release(ref m_State.m_StoreSafety, ref m_State.m_StorePin);
             m_Store = null;
             m_StoreOffsets = null;
         }
@@ -613,16 +641,25 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>A cubemap in Unity's serialization (an AssetBundle's skybox reflection): six
-        /// images one after the other, each with its mip chain; RGBA32 (RGBM encoded when its
-        /// lightmap format is 5) goes straight to the renderer.</summary>
+        /// <summary>A cubemap in Unity's serialization (an AssetBundle's skybox reflection, or a
+        /// serialized .asset cubemap): six images one after the other, each with its mip chain;
+        /// RGBA32 (RGBM encoded when its lightmap format is 5) goes straight to the renderer, and
+        /// readable cubemaps keep their decoded faces on the CPU.</summary>
         internal unsafe void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            ReleaseStore();
+            TexturePixelStore.Release(ref m_State.m_SourceRawSafety, ref m_State.m_SourceRawPin);
+            m_SourceRaw = null;
+            m_SourceFormat = null;
+            m_SourceGuid = null;
+            m_AssetGuid = null;
+            m_ImportedFrom = null;
+            m_UnreadablePixels = null;
             m_Width = body.Int("m_Width");
             m_Height = body.Int("m_Height");
             m_Format = (TextureFormat)body.Int("m_TextureFormat", (int)TextureFormat.RGBA32);
             m_MipCount = Math.Max(1, body.Int("m_MipCount", 1));
-            m_Readable = false;
+            m_Readable = body.Bool("m_IsReadable");
             m_Pixels = null;
             m_UsageMode = body.Int("m_LightmapFormat");
             m_UsageSrgb = body.Int("m_ColorSpace", 1) == 1;
@@ -630,10 +667,9 @@ namespace UnityEngine
             var settings = body.Get("m_TextureSettings");
             if (settings != null)
             {
-                filterMode = (FilterMode)settings.Int("m_FilterMode", 1);
-                anisoLevel = settings.Int("m_Aniso", 1);
-                wrapModeU = (TextureWrapMode)settings.Int("m_WrapU");
-                wrapModeV = (TextureWrapMode)settings.Int("m_WrapV");
+                SetSamplerQuietly((FilterMode)settings.Int("m_FilterMode", 1), (TextureWrapMode)settings.Int("m_WrapU"),
+                    (TextureWrapMode)settings.Int("m_WrapV"), (TextureWrapMode)settings.Int("m_WrapW"),
+                    settings.Int("m_Aniso", 1), settings.Float("m_MipBias"));
             }
             if (m_Format != TextureFormat.RGBA32)
             {
@@ -646,6 +682,29 @@ namespace UnityEngine
             if (hex.Length == 0) hex = body.Str("image data");
             var data = hex.Length >= 2 ? Convert.FromHexString(hex.Length % 2 == 0 ? hex : hex.Substring(0, hex.Length - 1)) : Array.Empty<byte>();
             m_SerializedData = FirstLevels(data, m_Width, m_MipCount);
+            if (m_Readable && m_Width > 0)
+            {
+                int chain = 0;
+                for (int mip = 0; mip < m_MipCount; mip++) { int s = Math.Max(1, m_Width >> mip); chain += s * s * 4; }
+                if (data.Length >= chain * 6)
+                {
+                    const float scale = 1f / 255f;
+                    var faces = new Color[6][][];
+                    int at = 0;
+                    for (int f = 0; f < 6; f++)
+                    {
+                        faces[f] = new Color[m_MipCount][];
+                        for (int mip = 0; mip < m_MipCount; mip++)
+                        {
+                            int s = Math.Max(1, m_Width >> mip);
+                            var level = faces[f][mip] = new Color[s * s];
+                            for (int i = 0; i < level.Length; i++, at += 4)
+                                level[i] = new Color(data[at] * scale, data[at + 1] * scale, data[at + 2] * scale, data[at + 3] * scale);
+                        }
+                    }
+                    m_Pixels = faces;
+                }
+            }
             if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
             fixed (byte* p = data)
             {
@@ -707,26 +766,51 @@ namespace UnityEngine
         {
             Cubemap cube;
             using (ObjectRegistry.AsAssets())
-                cube = new Cubemap { IsPersistentAsset = true, m_Readable = info.Readable != 0 };
-            // An unreadable cubemap reads its faces from the importer for its clones only.
-            cube.m_AssetGuid = guid;
-            cube.m_NativeHandle = handle;
+                cube = new Cubemap { IsPersistentAsset = true };
             cube.m_Name = name;
-            cube.m_Width = cube.m_Height = info.Width;
-            cube.m_MipCount = Math.Max(1, info.MipCount);
-            cube.m_Linear = info.Srgb == 0 || info.Format == 2;
-            cube.m_Format = PixelFormats.ImportedFormat(info);
-            cube.m_SourceFormat = PixelFormats.ImportedBlockFormat(info);
-            if (cube.m_SourceFormat != null) cube.m_SourceGuid = guid;
-            cube.m_UsageMode = info.UsageMode;
-            cube.m_UsageSrgb = !cube.m_Linear;
-            cube.m_WrapModeW = (TextureWrapMode)info.WrapW;
-            cube.filterMode = (FilterMode)info.FilterMode;
-            cube.wrapModeU = (TextureWrapMode)info.WrapU;
-            cube.wrapModeV = (TextureWrapMode)info.WrapV;
-            cube.anisoLevel = info.AnisoLevel;
-            cube.ReadSamplerMetadata();
+            cube.m_NativeHandle = handle;
+            cube.ApplyImport(guid, info);
             return cube;
+        }
+
+        void ApplyImport(string guid, in ImportedTextureInfo info)
+        {
+            m_Readable = info.Readable != 0;
+            // An unreadable cubemap reads its faces from the importer for its clones only.
+            m_AssetGuid = guid;
+            m_ImportedFrom = guid;
+            m_Width = m_Height = info.Width;
+            m_MipCount = Math.Max(1, info.MipCount);
+            m_Linear = info.Srgb == 0 || info.Format == 2;
+            m_Format = PixelFormats.ImportedFormat(info);
+            m_SourceFormat = PixelFormats.ImportedBlockFormat(info);
+            m_SourceGuid = m_SourceFormat != null ? guid : null;
+            m_UsageMode = info.UsageMode;
+            m_UsageSrgb = !m_Linear;
+            m_WrapModeW = (TextureWrapMode)info.WrapW;
+            filterMode = (FilterMode)info.FilterMode;
+            wrapModeU = (TextureWrapMode)info.WrapU;
+            wrapModeV = (TextureWrapMode)info.WrapV;
+            anisoLevel = info.AnisoLevel;
+            ReadSamplerMetadata();
+        }
+
+        internal bool ReloadImported()
+        {
+            if (m_ImportedFrom == null) return false;
+            ulong handle = m_NativeHandle != 0 ? m_NativeHandle : RenderHandles.Next();
+            var (ok, info) = Texture2D.Reimport(handle, m_ImportedFrom);
+            if (!ok || info.Dimension != 4) return false;
+            ReleaseStore();
+            TexturePixelStore.Release(ref m_State.m_SourceRawSafety, ref m_State.m_SourceRawPin);
+            m_Pixels = null;
+            m_UnreadablePixels = null;
+            m_SerializedData = null;
+            m_SourceRaw = null;
+            m_NativeHandle = handle;
+            SetSamplerQuietly(filterMode, wrapModeU, wrapModeV, m_WrapModeW, anisoLevel, 0f);
+            ApplyImport(m_ImportedFrom, info);
+            return true;
         }
 
         /// <summary>A cubemap of a serialized file (the built-in default reflection), uploaded by
@@ -766,7 +850,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             ReleaseStore();
-            TexturePixelStore.Release(ref m_SourceRawSafety, ref m_SourceRawPin);
+            TexturePixelStore.Release(ref m_State.m_SourceRawSafety, ref m_State.m_SourceRawPin);
             m_SourceRaw = null;
             Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;

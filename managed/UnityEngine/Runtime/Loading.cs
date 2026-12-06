@@ -6,6 +6,11 @@ using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
 {
+    /// <summary>Marker for an asset's shared backing state container so reload wrappers alias the
+    /// same state and <see cref="AssetDatabaseRuntime.SwapContent"/> /
+    /// <see cref="AssetDatabaseRuntime.RemapReferences"/> operate on its fields in place.</summary>
+    internal interface ISharedAssetState { }
+
     /// <summary>The objects of one loaded file (scene, prefab or asset), by file id. References inside
     /// the file resolve here, others go to the asset database.</summary>
     internal sealed class LoadedFile : IReferenceResolver
@@ -13,6 +18,12 @@ namespace Unbound.Runtime
         internal string Path;
         internal string Guid;
         internal readonly Dictionary<long, Object> Objects = new Dictionary<long, Object>();
+        /// <summary>File IDs of individual ScriptableObjects unloaded from this shared file via
+        /// Resources.UnloadAsset, reloaded on demand without disturbing live siblings.</summary>
+        internal HashSet<long> UnloadedFileIds;
+        /// <summary>File ID of <see cref="MainObject"/>, kept when a shared-file main ScriptableObject
+        /// is unloaded individually so later loads restore <see cref="MainObject"/>.</summary>
+        internal long MainFileId;
         /// <summary>Objects of the source file that are no part of what it imports to (a Visual
         /// Effect Graph's resource and models): references find them, asset listings do not.</summary>
         internal HashSet<Object> SourceObjects;
@@ -35,7 +46,12 @@ namespace Unbound.Runtime
             if (reference.IsNull) return null;
             if (reference.IsLocal || string.Equals(reference.Guid, Guid, StringComparison.OrdinalIgnoreCase))
             {
-                if (!Objects.TryGetValue(reference.FileId, out var local)) return null;
+                if (!Objects.TryGetValue(reference.FileId, out var local))
+                {
+                    if (UnloadedFileIds != null && UnloadedFileIds.Contains(reference.FileId))
+                        return AssetDatabaseRuntime.ReloadUnloadedObject(this, reference.FileId);
+                    return null;
+                }
                 // Reached through its own file's reference, a missing script's object counts as
                 // loaded: a later load by itself does not say so (tests/projects/missingscripts
                 // 08.linked). Such objects are placeholders that compare equal to null.
@@ -804,7 +820,7 @@ namespace Unbound.Runtime
             return engine != null && typeof(Component).IsAssignableFrom(engine) ? engine : null;
         }
 
-        static Object CreateAsset(YDocument doc, string fileGuid, Kind kind)
+        internal static Object CreateAsset(YDocument doc, string fileGuid, Kind kind)
         {
             if (doc.ClassId == EngineTypes.MonoBehaviourId)
             {
@@ -871,7 +887,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static void ReadAsset(Object asset, YDocument doc, LoadedFile file)
+        internal static void ReadAsset(Object asset, YDocument doc, LoadedFile file)
         {
             if (asset is ScriptableObject)
                 new YamlReader(file).ReadScriptObject(asset, doc.Body);
@@ -1373,7 +1389,10 @@ namespace Unbound.Runtime
             if (s_Objects.TryGetValue((guid, fileId), out var cached) && !cached.m_Destroyed) return Reloaded(cached);
             var file = LoadFile(guid);
             if (file == null) return null;
-            return file.Objects.TryGetValue(fileId, out var obj) ? Reloaded(obj) : null;
+            if (file.Objects.TryGetValue(fileId, out var obj)) return Reloaded(obj);
+            if (file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(fileId))
+                return Reloaded(ReloadUnloadedObject(file, fileId));
+            return null;
         }
 
         /// <summary>The main object of an asset (Resources.Load, AssetDatabase.LoadAssetAtPath).</summary>
@@ -1383,6 +1402,9 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return null;
+            if (file.MainObject == null && file.MainFileId != 0
+                && file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(file.MainFileId))
+                ReloadUnloadedObject(file, file.MainFileId);
             if (file.MainObject != null && (expected == null || expected.IsInstanceOfType(file.MainObject)))
                 return file.MainObject;
             if (expected != null)
@@ -1394,6 +1416,14 @@ namespace Unbound.Runtime
                 }
                 foreach (var o in file.Objects.Values)
                     if (expected.IsInstanceOfType(o)) return o;
+                if (file.UnloadedFileIds is { Count: > 0 })
+                {
+                    foreach (var unloadedId in new List<long>(file.UnloadedFileIds))
+                    {
+                        var reloaded = ReloadUnloadedObject(file, unloadedId);
+                        if (reloaded != null && expected.IsInstanceOfType(reloaded)) return reloaded;
+                    }
+                }
             }
             return null;
         }
@@ -1407,6 +1437,9 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return Array.Empty<Object>();
+            if (file.UnloadedFileIds is { Count: > 0 })
+                foreach (var unloadedId in new List<long>(file.UnloadedFileIds))
+                    ReloadUnloadedObject(file, unloadedId);
             var list = new List<Object>();
             if (file.MainObject != null) list.Add(Reloaded(file.MainObject));
             foreach (var o in file.Objects.Values)
@@ -1515,7 +1548,8 @@ namespace Unbound.Runtime
             s_Files.TryGetValue(guid, out var f)
             && f != null
             && f.MainObject != null
-            && !(Compat.AssetDbHelpersMeasured && f.MainObject is TextAsset { Unloaded: true });
+            && !(Compat.AssetDbHelpersMeasured && f.MainObject is TextAsset { Unloaded: true })
+            && !(Compat.UnloadAssetKindsMeasured && f.MainObject.IsAssetUnloaded);
 
         /// <summary>The assets imported (or imported again) since Unbound started: an import of
         /// one of them is Play mode's, its messages Play mode's too; any other asset the Editor
@@ -1754,54 +1788,172 @@ namespace Unbound.Runtime
         }
 
         /// <summary>
-        /// Resources.UnloadAsset of a loaded asset. A material alone in its file reads it again in
-        /// place and gives later loads a new wrapper with the same identity and shared values
-        /// (6000.0.71f1, materialalias); a ScriptableObject alone in its file is destroyed and forgotten, so the
-        /// next load reads it again (both measured, tests/projects/droppedparams unload.*). An
-        /// imported Texture2D or AudioClip is imported again into its renderer or mixer handle, a
-        /// mesh read from a document (a model's, a mesh asset's) takes that document's data again,
-        /// and an imported TextAsset frees its bytes, read from its file at their next use: each
-        /// stays the same wrapper (unmeasured for these kinds). False for
-        /// what is not unloaded (other kinds, shared-file materials and ScriptableObjects).
+        /// Resources.UnloadAsset of a loaded asset. On 6000.0.71f1 (<see cref="Compat.UnloadAssetKindsMeasured"/>,
+        /// tests/projects/unloadassetkinds, tests/projects/materialalias, tests/projects/droppedparams):
+        /// ScriptableObjects (alone or sharing a file) are destroyed and removed from their file without
+        /// disturbing siblings, keeping their stable instance ID so later loads recreate them from disk;
+        /// non-ScriptableObject assets (Material alone or in a shared file, serialized or imported
+        /// Texture2D, Cubemap, Texture2DArray, Texture3D, CubemapArray, Sprite, Font, Shader,
+        /// ComputeShader, AnimationClip, AudioClip) revert their shared state from disk/import, hide
+        /// from FindObjectsOfTypeAll until reloaded, and give later loads a new wrapper aliasing the
+        /// same identity and state. Meshes and TextAssets retain their unmeasured reload/lazy-unload
+        /// paths; other release families retain the earlier unmeasured fallbacks.
         /// </summary>
         internal static bool Unload(Object asset)
         {
             string guid = null;
             long fileId = 0;
+            Object canonical = null;
             foreach (var pair in s_Objects)
-                if (pair.Value == asset) { (guid, fileId) = pair.Key; break; }
-            if (guid == null || !s_Files.TryGetValue(guid, out var file) || file == null) return false;
-            switch (asset)
+                if (pair.Value == asset) { (guid, fileId) = pair.Key; canonical = pair.Value; break; }
+            if (guid == null || canonical == null || !s_Files.TryGetValue(guid, out var file) || file == null) return false;
+            bool aloneInFile = file.Objects.Count == 1 && (file.UnloadedFileIds == null || file.UnloadedFileIds.Count == 0);
+            switch (canonical)
             {
-                case ScriptableObject when file.Objects.Count == 1:
+                case ScriptableObject when aloneInFile:
                     Invalidate(guid);
-                    var prevUnloading = s_UnloadingAsset;
-                    s_UnloadingAsset = asset;
-                    try { Object.DestroyImmediate(asset, true); }
-                    finally { s_UnloadingAsset = prevUnloading; }
+                    DestroyWhileUnloading(canonical);
                     return true;
-                // Only a material alone in its file: reading a shared file again would build
-                // and destroy fresh copies of its siblings (the reverted material would then
-                // reference destroyed textures), so such a material is not unloaded (warns).
-                case Material material when file.Objects.Count == 1:
+                case ScriptableObject when Compat.UnloadAssetKindsMeasured:
+                    if (ReferenceEquals(file.MainObject, canonical))
+                    {
+                        file.MainFileId = fileId;
+                        file.MainObject = null;
+                    }
+                    file.Objects.Remove(fileId);
+                    s_Objects.Remove((guid, fileId));
+                    (file.UnloadedFileIds ??= new HashSet<long>()).Add(fileId);
+                    DestroyWhileUnloading(canonical);
+                    return true;
+                // Only a material alone in its file on unmeasured releases: reading a shared file
+                // again would build and destroy fresh copies of its siblings. On 6000.0, shared-file
+                // materials read only their own document against the live file resolver.
+                case Material material when aloneInFile:
                     var saved = ReadAgain(guid, fileId) as Material;
                     if (saved == null) return false;
                     material.RevertTo(saved);
-                    if (Compat.MaterialReloadWrappersMeasured)
-                    {
-                        var wrapper = material.ReloadWrapper();
-                        s_Objects[(guid, fileId)] = wrapper;
-                        file.Objects[fileId] = wrapper;
-                        if (file.MainObject == material) file.MainObject = wrapper;
-                    }
-                    material.NotifyEngineObjectUnloadedOrDestroyed(destroyed: false);
+                    FinalizeUnloadWrapper(material, guid, fileId, file,
+                        createWrapper: Compat.MaterialReloadWrappersMeasured,
+                        hideUntilReload: Compat.UnloadAssetKindsMeasured);
+                    return true;
+                case Material material when Compat.UnloadAssetKindsMeasured:
+                    if (!ReloadMaterialDocument(material, guid, fileId, file)) return false;
+                    FinalizeUnloadWrapper(material, guid, fileId, file, createWrapper: true, hideUntilReload: true);
                     return true;
                 case Texture2D texture:
-                    return texture.ReloadImported();
+                    if (texture.IsImported)
+                    {
+                        if (!texture.ReloadImported()) return false;
+                        if (Compat.UnloadAssetKindsMeasured)
+                        {
+                            if (!string.IsNullOrEmpty(file.Path))
+                                texture.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                            texture.SetHideFlagsQuietly(HideFlags.NotEditable);
+                            FinalizeUnloadWrapper(texture, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                        }
+                        return true;
+                    }
+                    if (!Compat.UnloadAssetKindsMeasured) return false;
+                    if (!TryFindDocument(guid, fileId, file, 28, out var texDoc)) return false;
+                    texture.ReadSerialized(texDoc.Body, file);
+                    RestoreDocumentMetadata(texture, texDoc.Body, file);
+                    FinalizeUnloadWrapper(texture, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Cubemap cubemap when Compat.UnloadAssetKindsMeasured:
+                    if (cubemap.m_ImportedFrom != null)
+                    {
+                        if (!cubemap.ReloadImported()) return false;
+                        if (!string.IsNullOrEmpty(file.Path))
+                            cubemap.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                        cubemap.SetHideFlagsQuietly(Compat.AssetCloneResourcesMeasured ? HideFlags.NotEditable : HideFlags.None);
+                        FinalizeUnloadWrapper(cubemap, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                        return true;
+                    }
+                    if (!TryFindDocument(guid, fileId, file, 89, out var cubeDoc)) return false;
+                    cubemap.ReadSerialized(cubeDoc.Body, file);
+                    RestoreDocumentMetadata(cubemap, cubeDoc.Body, file);
+                    FinalizeUnloadWrapper(cubemap, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Texture2DArray array when Compat.UnloadAssetKindsMeasured:
+                    if (array.m_ImportedFrom != null)
+                    {
+                        if (!array.ReloadImported()) return false;
+                        if (!string.IsNullOrEmpty(file.Path))
+                            array.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                        array.SetHideFlagsQuietly(HideFlags.None);
+                        FinalizeUnloadWrapper(array, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                        return true;
+                    }
+                    if (!TryFindDocument(guid, fileId, file, 187, out var arrDoc)) return false;
+                    array.ReadSerialized(arrDoc.Body, file);
+                    RestoreDocumentMetadata(array, arrDoc.Body, file);
+                    FinalizeUnloadWrapper(array, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Texture3D volume when Compat.UnloadAssetKindsMeasured:
+                    if (volume.m_ImportedFrom != null)
+                    {
+                        if (!volume.ReloadImported()) return false;
+                        if (!string.IsNullOrEmpty(file.Path))
+                            volume.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                        volume.SetHideFlagsQuietly(HideFlags.None);
+                        FinalizeUnloadWrapper(volume, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                        return true;
+                    }
+                    if (!TryFindDocument(guid, fileId, file, 117, out var volDoc)) return false;
+                    volume.ReadSerialized(volDoc.Body, file);
+                    RestoreDocumentMetadata(volume, volDoc.Body, file);
+                    FinalizeUnloadWrapper(volume, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case CubemapArray cubeArray when Compat.UnloadAssetKindsMeasured:
+                    if (!TryFindDocument(guid, fileId, file, 188, out var cubeArrDoc)) return false;
+                    cubeArray.ReadSerialized(cubeArrDoc.Body, file);
+                    RestoreDocumentMetadata(cubeArray, cubeArrDoc.Body, file);
+                    FinalizeUnloadWrapper(cubeArray, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Sprite sprite when Compat.UnloadAssetKindsMeasured:
+                    if (!ReloadSprite(sprite, guid, fileId, file)) return false;
+                    FinalizeUnloadWrapper(sprite, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Font font when Compat.UnloadAssetKindsMeasured:
+                    if (!string.IsNullOrEmpty(font.m_ImportedGuid))
+                    {
+                        var fontName = !string.IsNullOrEmpty(file.Path)
+                            ? System.IO.Path.GetFileNameWithoutExtension(file.Path) : font.m_Name;
+                        if (!FontImporter.ReloadImported(font, fontName)) return false;
+                        FinalizeUnloadWrapper(font, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                        return true;
+                    }
+                    if (!TryFindDocument(guid, fileId, file, 128, out var fontDoc)) return false;
+                    font.ReadSerialized(fontDoc.Body, file);
+                    RestoreDocumentMetadata(font, fontDoc.Body, file);
+                    FinalizeUnloadWrapper(font, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case Shader shader when Compat.UnloadAssetKindsMeasured:
+                    if (!AssetImporters.ReloadShader(shader, guid)) return false;
+                    FinalizeUnloadWrapper(shader, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case ComputeShader compute when Compat.UnloadAssetKindsMeasured:
+                    var computeName = !string.IsNullOrEmpty(file.Path)
+                        ? System.IO.Path.GetFileNameWithoutExtension(file.Path) : compute.m_Name;
+                    if (!compute.ReloadImported(computeName)) return false;
+                    FinalizeUnloadWrapper(compute, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
+                case AnimationClip clip when Compat.UnloadAssetKindsMeasured:
+                    if (!ReloadAnimationClip(clip, guid, fileId, file)) return false;
+                    FinalizeUnloadWrapper(clip, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    return true;
                 case Mesh mesh:
                     return ReloadMesh(mesh, guid, fileId, file);
                 case AudioClip clip:
-                    return clip.ReloadImported();
+                    if (!clip.ReloadImported()) return false;
+                    if (Compat.UnloadAssetKindsMeasured)
+                    {
+                        if (!string.IsNullOrEmpty(file.Path))
+                            clip.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                        clip.SetHideFlagsQuietly(HideFlags.None);
+                        FinalizeUnloadWrapper(clip, guid, fileId, file, createWrapper: true, hideUntilReload: true);
+                    }
+                    return true;
                 case TextAsset text when UnloadsLazily(text):
                     if (!text.UnloadData()) return false;
                     if (Compat.AssetDbHelpersMeasured) text.Unloaded = true;
@@ -1809,6 +1961,177 @@ namespace Unbound.Runtime
                 default:
                     return false;
             }
+        }
+
+        static void DestroyWhileUnloading(Object asset)
+        {
+            var prevUnloading = s_UnloadingAsset;
+            s_UnloadingAsset = asset;
+            try { Object.DestroyImmediate(asset, true); }
+            finally { s_UnloadingAsset = prevUnloading; }
+        }
+
+        static void FinalizeUnloadWrapper(Object target, string guid, long fileId, LoadedFile file, bool createWrapper, bool hideUntilReload)
+        {
+            Object current = target;
+            if (createWrapper)
+            {
+                var wrapper = target.CreateReloadWrapper();
+                s_Objects[(guid, fileId)] = wrapper;
+                file.Objects[fileId] = wrapper;
+                if (file.MainObject == target) file.MainObject = wrapper;
+                if (target is Shader oldShader && wrapper is Shader newShader)
+                    Shader.ReplaceRegistered(oldShader, newShader);
+                current = wrapper;
+            }
+            if (hideUntilReload) current.IsAssetUnloaded = true;
+            target.NotifyEngineObjectUnloadedOrDestroyed(destroyed: false);
+        }
+
+        static bool TryFindDocument(string guid, long fileId, LoadedFile file, int expectedClassId, out YDocument document)
+        {
+            document = null;
+            if (file.UnknownFileIds) return false;
+            List<YDocument> docs;
+            try { docs = ReloadDocuments(guid); }
+            catch (Exception) { return false; }
+            if (docs == null) return false;
+            foreach (var doc in docs)
+                if (!doc.Stripped && doc.FileId == fileId) { document = doc; break; }
+            return document != null && (expectedClassId == 0 || document.ClassId == expectedClassId);
+        }
+
+        static void RestoreDocumentMetadata(Object target, YNode body, LoadedFile file)
+        {
+            string name = body.Str("m_Name");
+            if (string.IsNullOrEmpty(name) && target == file.MainObject && !string.IsNullOrEmpty(file.Path))
+                name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+            target.m_Name = name;
+            target.SetHideFlagsQuietly((HideFlags)body.Int("m_ObjectHideFlags"));
+        }
+
+        static bool ReloadMaterialDocument(Material material, string guid, long fileId, LoadedFile file)
+        {
+            if (!TryFindDocument(guid, fileId, file, 21, out var doc)) return false;
+            var saved = (Material)Activator.CreateInstance(typeof(Material), nonPublic: true);
+            RestoreDocumentMetadata(saved, doc.Body, file);
+            try
+            {
+                saved.ReadSerialized(doc.Body, file);
+                MaterialValidation.ValidateSingle(saved);
+                material.RevertTo(saved);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading material '{material.m_Name}' again: {e.Message}");
+                if (!saved.m_Destroyed) Object.DestroyImmediate(saved, true);
+                return false;
+            }
+        }
+
+        static bool ReloadSprite(Sprite sprite, string guid, long fileId, LoadedFile file)
+        {
+            if (file.Objects.TryGetValue(AssetImporters.Texture2DFileId, out var texObj)
+                && texObj is Texture2D importedTex && importedTex.IsImported)
+            {
+                var texName = !string.IsNullOrEmpty(file.Path)
+                    ? System.IO.Path.GetFileNameWithoutExtension(file.Path) : importedTex.m_Name;
+                List<(long FileId, Sprite Sprite)> imported;
+                try { imported = AssetImporters.ImportedSprites(importedTex, guid, texName); }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: reading sprite '{sprite.m_Name}' again: {e.Message}");
+                    return false;
+                }
+                Sprite matched = null;
+                foreach (var (id, fresh) in imported)
+                    if (id == fileId) { matched = fresh; break; }
+                if (matched == null)
+                {
+                    foreach (var (_, fresh) in imported) Object.DestroyImmediate(fresh, true);
+                    return false;
+                }
+                using (Unbound.Runtime.Log.PlayModeStep())
+                    UnityEngine.U2D.SpriteAtlasPacking.Apply(matched, guid, fileId);
+                string savedName = matched.m_Name;
+                var savedFlags = matched.HideFlagsNoThrow;
+                SwapContent(matched, sprite);
+                sprite.m_Name = savedName;
+                sprite.SetHideFlagsQuietly(savedFlags);
+                foreach (var (_, fresh) in imported) Object.DestroyImmediate(fresh, true);
+                return true;
+            }
+            if (!TryFindDocument(guid, fileId, file, 213, out var doc)) return false;
+            try
+            {
+                sprite.ReadSerialized(doc.Body, file);
+                RestoreDocumentMetadata(sprite, doc.Body, file);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading sprite '{sprite.m_Name}' again: {e.Message}");
+                return false;
+            }
+        }
+
+        static bool ReloadAnimationClip(AnimationClip clip, string guid, long fileId, LoadedFile file)
+        {
+            if (!TryFindDocument(guid, fileId, file, 74, out var doc)) return false;
+            AnimationClip saved;
+            ObjectConstruction.Loading = true;
+            try { saved = (AnimationClip)Activator.CreateInstance(typeof(AnimationClip), nonPublic: true); }
+            finally { ObjectConstruction.Loading = false; }
+            try
+            {
+                saved.ReadSerialized(doc.Body, file);
+                SwapContent(saved, clip);
+                RestoreDocumentMetadata(clip, doc.Body, file);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading animation clip '{clip.m_Name}' again: {e.Message}");
+                return false;
+            }
+            finally
+            {
+                if (!saved.m_Destroyed) Object.DestroyImmediate(saved, true);
+            }
+        }
+
+        /// <summary>Reloads a single individually-unloaded object (e.g. a ScriptableObject in a
+        /// shared asset file) from its document without touching live siblings.</summary>
+        internal static Object ReloadUnloadedObject(LoadedFile file, long fileId)
+        {
+            if (file == null || file.UnloadedFileIds == null || !file.UnloadedFileIds.Contains(fileId))
+                return file != null && file.Objects.TryGetValue(fileId, out var existing) ? existing : null;
+            if (!TryFindDocument(file.Guid, fileId, file, 0, out var doc)) return null;
+            Object obj;
+            using (ObjectRegistry.AsAssets())
+                obj = ObjectGraphBuilder.CreateAsset(doc, file.Guid, ObjectGraphBuilder.Kind.Asset);
+            if ((object)obj == null) return null;
+            obj.IsPersistentAsset = true;
+            obj.m_InNativeFile = true;
+            file.UnloadedFileIds.Remove(fileId);
+            file.Objects[fileId] = obj;
+            if (file.MainFileId == fileId) file.MainObject = obj;
+            if (string.IsNullOrEmpty(obj.m_Name) && ReferenceEquals(obj, file.MainObject)
+                && !string.IsNullOrEmpty(file.Path) && !(obj is UnityEditor.DefaultAsset))
+                obj.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+            RegisterObject(file.Guid, fileId, obj);
+            ObjectGraphBuilder.ReadAsset(obj, doc, file);
+            RecordFileRoles(file);
+            if (obj is ScriptableObject so)
+            {
+                UnityEditor.EditorUtility.LoadCallbacks(new[] { obj }, () =>
+                {
+                    so.RunCreationCallbacks();
+                    ScriptMessages.Validate(so);
+                });
+            }
+            return obj;
         }
 
         /// <summary>The documents of an asset file, read again (tests replace it).</summary>
@@ -1904,11 +2227,11 @@ namespace Unbound.Runtime
         static bool UnloadsLazily(TextAsset text) =>
             text.GetType() == typeof(TextAsset) || text is UnityEditorInternal.PackageManifest;
 
-        /// <summary>An asset obtained again is loaded again (an unused-unloaded text asset is listed
-        /// once more).</summary>
+        /// <summary>An asset obtained again is loaded again (an unloaded asset is listed once more).</summary>
         internal static Object Reloaded(Object asset)
         {
             if (asset is TextAsset text) text.Unloaded = false;
+            if (asset is not null && asset.IsAssetUnloaded) asset.IsAssetUnloaded = false;
             return asset;
         }
 
@@ -2465,18 +2788,27 @@ namespace Unbound.Runtime
             return null;
         }
 
-        /// <summary>The fields below Object of <paramref name="obj"/> that hold an object
-        /// <paramref name="map"/> replaces, given its replacement.</summary>
-        static void RemapReferences(Object obj, Func<Object, Object> map)
+        /// <summary>The fields below Object of <paramref name="obj"/> (including any
+        /// <see cref="ISharedAssetState"/> container) that hold an object <paramref name="map"/>
+        /// replaces, given its replacement.</summary>
+        static void RemapReferences(Object obj, Func<Object, Object> map) => RemapObjectFields(obj, map, typeof(Object));
+
+        static void RemapObjectFields(object target, Func<Object, Object> map, Type stopAt)
         {
-            for (var type = obj.GetType(); type != null && type != typeof(Object); type = type.BaseType)
+            for (var type = target.GetType(); type != null && type != stopAt; type = type.BaseType)
                 foreach (var field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
                     | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
                 {
+                    if (typeof(ISharedAssetState).IsAssignableFrom(field.FieldType))
+                    {
+                        var state = field.GetValue(target);
+                        if (state != null) RemapObjectFields(state, map, typeof(object));
+                        continue;
+                    }
                     if (field.IsInitOnly || !typeof(Object).IsAssignableFrom(field.FieldType)) continue;
-                    var value = (Object)field.GetValue(obj);
+                    var value = (Object)field.GetValue(target);
                     var mapped = map(value);
-                    if (!ReferenceEquals(mapped, value)) field.SetValue(obj, mapped);
+                    if (!ReferenceEquals(mapped, value)) field.SetValue(target, mapped);
                 }
         }
 
@@ -2514,13 +2846,32 @@ namespace Unbound.Runtime
             || o.GetType() == typeof(UnityEditor.DefaultAsset)
             || (Compat.ImporterReimportMeasured && (o.GetType() == typeof(Shader) || o.GetType() == typeof(ComputeShader)));
 
-        /// <summary>The fields a text asset's or a UI Toolkit document's own classes declare
-        /// (everything below Object, ScriptableObject's enabled state too, which both hold)
-        /// traded between a new import's copy and the loaded object, which then holds the new
-        /// content; the copy, destroyed next, takes the old one.</summary>
+        /// <summary>The fields below Object of <paramref name="kept"/> (and the fields of any
+        /// <see cref="ISharedAssetState"/> containers, swapped in place so alias wrappers stay
+        /// synchronized) traded between a new import's copy and the loaded object; the copy,
+        /// destroyed next, takes the old one.</summary>
         internal static void SwapContent(Object copy, Object kept)
         {
             for (var type = kept.GetType(); type != null && type != typeof(Object); type = type.BaseType)
+                foreach (var field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                {
+                    var keptValue = field.GetValue(kept);
+                    var copyValue = field.GetValue(copy);
+                    if (keptValue is ISharedAssetState && copyValue is ISharedAssetState && keptValue.GetType() == copyValue.GetType())
+                    {
+                        SwapStateFields(copyValue, keptValue);
+                        continue;
+                    }
+                    if (field.IsInitOnly) continue;
+                    field.SetValue(kept, copyValue);
+                    field.SetValue(copy, keptValue);
+                }
+        }
+
+        static void SwapStateFields(object copy, object kept)
+        {
+            for (var type = kept.GetType(); type != null && type != typeof(object); type = type.BaseType)
                 foreach (var field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
                     | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
                 {
@@ -2653,7 +3004,9 @@ namespace Unbound.Runtime
         static bool AssetExists(string guid, long fileId)
         {
             if (s_Files.TryGetValue(guid, out var file))
-                return file != null && file.Objects.TryGetValue(fileId, out var obj) && obj != null && !obj.m_Destroyed;
+                return file != null
+                    && ((file.Objects.TryGetValue(fileId, out var obj) && obj != null && !obj.m_Destroyed)
+                        || (file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(fileId)));
             if (AssetExistsOverride != null) return AssetExistsOverride(guid);
             return Native.IsReady && UnityEditor.AssetDatabase.Lists(guid);
         }

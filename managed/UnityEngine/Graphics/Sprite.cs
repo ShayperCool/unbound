@@ -9,35 +9,85 @@ namespace UnityEngine
     [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(213)]
     public sealed partial class Sprite : Object
     {
-        internal Texture2D m_Texture;
-        internal Rect m_Rect;
-        internal Vector2 m_Pivot;          // pixels from the rect's bottom-left
-        internal float m_PixelsPerUnit = 100f;
-        internal Vector4 m_Border;         // left, bottom, right, top (pixels)
-        internal SpriteMeshType m_MeshType = SpriteMeshType.Tight;
-        internal uint m_Extrude;
+        sealed class SpriteState : Unbound.Runtime.ISharedAssetState
+        {
+            internal Texture2D m_Texture;
+            internal Rect m_Rect;
+            internal Vector2 m_Pivot;
+            internal float m_PixelsPerUnit = 100f;
+            internal Vector4 m_Border;
+            internal SpriteMeshType m_MeshType = SpriteMeshType.Tight;
+            internal uint m_Extrude;
+            internal bool m_IsPolygon;
+            internal Vector2[] m_Vertices;
+            internal Vector2[] m_UV;
+            internal ushort[] m_Triangles;
+            internal Vector2[][] m_PhysicsShape;
+            internal Rect? m_TextureRect;
+            internal bool m_GeometryOverridden;
+            internal Mesh m_Mesh;
+            internal bool m_DrawnWithoutTexture;
+            internal Mesh m_ShapeMesh;
+            internal GeometryStorage m_ProfilerGeometryStorage;
+            internal int m_ProfilerIndexSlots;
+            internal (int Vertices, int Indices) m_ProfilerCameraGeometry;
+            internal SecondarySpriteTexture[] m_SecondaryTextures;
+            internal (string Name, string Guid)[] m_SecondaryGuids;
+            internal Dictionary<int, object> m_SecondaryProperties;
+            internal (string Texture, long FileId)? m_AtlasBinding;
+            internal Rect? m_AtlasRect;
+            internal SpritePackingMode m_PackingMode = SpritePackingMode.Tight;
+            internal SpritePackingRotation m_PackingRotation;
+            internal float m_AtlasScale = 1f;
+            internal Texture2D m_SourceTexture;
+            internal Vector2[][] m_FallbackOutline;
+            internal (string Name, string Guid)[] m_OwnSecondaryGuids;
+            internal SecondarySpriteTexture[] m_OwnSecondaryTextures;
+            internal bool m_SecondaryBound;
+            internal Vector2? m_SerializedTextureRectOffset;
+            internal List<ScriptableObject> m_ScriptableObjects;
+            internal UnityEngine.U2D.SpriteBone[] m_Bones = Array.Empty<UnityEngine.U2D.SpriteBone>();
+            internal BoneWeight[] m_BoneWeights;
+            internal Matrix4x4[] m_BindPoses = Array.Empty<Matrix4x4>();
+            internal Vector3[] m_Normals;
+            internal Vector4[] m_Tangents;
+            internal Color32[] m_Colors;
+            internal Vector2[][] m_TexCoords;
+            internal UnityEditor.GUID m_SpriteID;
+            internal UnityEngine.U2D.SpriteMeshData m_MeshData;
+            internal bool m_TexCoordsWritten;
+        }
+        readonly SpriteState m_State = new SpriteState();
+
+        internal Texture2D m_Texture { get => m_State.m_Texture; set => m_State.m_Texture = value; }
+        internal Rect m_Rect { get => m_State.m_Rect; set => m_State.m_Rect = value; }
+        internal Vector2 m_Pivot { get => m_State.m_Pivot; set => m_State.m_Pivot = value; }          // pixels from the rect's bottom-left
+        internal float m_PixelsPerUnit { get => m_State.m_PixelsPerUnit; set => m_State.m_PixelsPerUnit = value; }
+        internal Vector4 m_Border { get => m_State.m_Border; set => m_State.m_Border = value; }         // left, bottom, right, top (pixels)
+        internal SpriteMeshType m_MeshType { get => m_State.m_MeshType; set => m_State.m_MeshType = value; }
+        internal uint m_Extrude { get => m_State.m_Extrude; set => m_State.m_Extrude = value; }
         /// <summary>Polygon sprite mode: its outline is its mesh's boundary.</summary>
-        internal bool m_IsPolygon;
-        internal Vector2[] m_Vertices;
-        internal Vector2[] m_UV;
-        internal ushort[] m_Triangles;
+        internal bool m_IsPolygon { get => m_State.m_IsPolygon; set => m_State.m_IsPolygon = value; }
+        internal Vector2[] m_Vertices { get => m_State.m_Vertices; set => m_State.m_Vertices = value; }
+        internal Vector2[] m_UV { get => m_State.m_UV; set => m_State.m_UV = value; }
+        internal ushort[] m_Triangles { get => m_State.m_Triangles; set => m_State.m_Triangles = value; }
         /// <summary>The physics shapes in units from the pivot (made at import).</summary>
-        internal Vector2[][] m_PhysicsShape;
+        internal Vector2[][] m_PhysicsShape { get => m_State.m_PhysicsShape; set => m_State.m_PhysicsShape = value; }
         /// <summary>The traced bounds of a Tight mesh in texture pixels (else the rect).</summary>
-        internal Rect? m_TextureRect;
+        internal Rect? m_TextureRect { get => m_State.m_TextureRect; set => m_State.m_TextureRect = value; }
         /// <summary>OverrideGeometry replaced the mesh: the bounds follow its vertices.</summary>
-        bool m_GeometryOverridden;
-        internal Mesh m_Mesh;
+        bool m_GeometryOverridden { get => m_State.m_GeometryOverridden; set => m_State.m_GeometryOverridden = value; }
+        internal Mesh m_Mesh { get => m_State.m_Mesh; set => m_State.m_Mesh = value; }
         /// <summary>Made without a texture (vector sprites): drawn with its material alone. A
         /// sprite whose texture is missing is not drawn (measured: tests/projects/svgsprites,
         /// tests/projects/spriteassets).</summary>
-        internal bool m_DrawnWithoutTexture;
+        internal bool m_DrawnWithoutTexture { get => m_State.m_DrawnWithoutTexture; set => m_State.m_DrawnWithoutTexture = value; }
         /// <summary>The geometry the particle Shape module samples (see ParticleShapeMesh).</summary>
-        Mesh m_ShapeMesh;
+        Mesh m_ShapeMesh { get => m_State.m_ShapeMesh; set => m_State.m_ShapeMesh = value; }
         internal enum GeometryStorage : byte { Unmeasured, Created, Shared }
-        GeometryStorage m_ProfilerGeometryStorage;
-        int m_ProfilerIndexSlots;
-        (int Vertices, int Indices) m_ProfilerCameraGeometry;
+        GeometryStorage m_ProfilerGeometryStorage { get => m_State.m_ProfilerGeometryStorage; set => m_State.m_ProfilerGeometryStorage = value; }
+        int m_ProfilerIndexSlots { get => m_State.m_ProfilerIndexSlots; set => m_State.m_ProfilerIndexSlots = value; }
+        (int Vertices, int Indices) m_ProfilerCameraGeometry { get => m_State.m_ProfilerCameraGeometry; set => m_State.m_ProfilerCameraGeometry = value; }
         internal GeometryStorage ProfilerGeometryStorage => IsPersistentAsset
             ? GeometryStorage.Unmeasured : m_ProfilerGeometryStorage;
         internal int ProfilerVertexCount => m_Vertices.Length;
@@ -45,19 +95,19 @@ namespace UnityEngine
         internal (int Vertices, int Indices) ProfilerCameraGeometry => m_ProfilerCameraGeometry;
         internal void MarkGeometryStorageUnmeasured() => m_ProfilerGeometryStorage = GeometryStorage.Unmeasured;
         /// <summary>The secondary textures (an imported sprite's are loaded when first asked for).</summary>
-        SecondarySpriteTexture[] m_SecondaryTextures;
-        (string Name, string Guid)[] m_SecondaryGuids;
-        System.Collections.Generic.Dictionary<int, object> m_SecondaryProperties;
+        SecondarySpriteTexture[] m_SecondaryTextures { get => m_State.m_SecondaryTextures; set => m_State.m_SecondaryTextures = value; }
+        (string Name, string Guid)[] m_SecondaryGuids { get => m_State.m_SecondaryGuids; set => m_State.m_SecondaryGuids = value; }
+        System.Collections.Generic.Dictionary<int, object> m_SecondaryProperties { get => m_State.m_SecondaryProperties; set => m_State.m_SecondaryProperties = value; }
         /// <summary>The imported sprite's place in the Play-mode atlas set (its texture's GUID and
         /// file id), when a packed atlas holds it (see U2D/SpriteAtlasPacking.cs).</summary>
-        internal (string Texture, long FileId)? m_AtlasBinding;
+        internal (string Texture, long FileId)? m_AtlasBinding { get => m_State.m_AtlasBinding; set => m_State.m_AtlasBinding = value; }
         /// <summary>Drawn from a packed atlas's page: its texture rect there.</summary>
-        Rect? m_AtlasRect;
+        Rect? m_AtlasRect { get => m_State.m_AtlasRect; set => m_State.m_AtlasRect = value; }
         /// <summary>Tight outside any atlas, whatever the mesh type (matches the Unity 6000.0.71f1
         /// Editor, tests/projects/toolapis spriteCreate, generated and PSD sprites).</summary>
-        SpritePackingMode m_PackingMode = SpritePackingMode.Tight;
-        SpritePackingRotation m_PackingRotation;
-        float m_AtlasScale = 1f;
+        SpritePackingMode m_PackingMode { get => m_State.m_PackingMode; set => m_State.m_PackingMode = value; }
+        SpritePackingRotation m_PackingRotation { get => m_State.m_PackingRotation; set => m_State.m_PackingRotation = value; }
+        float m_AtlasScale { get => m_State.m_AtlasScale; set => m_State.m_AtlasScale = value; }
 
         Sprite() { }
 
@@ -65,9 +115,9 @@ namespace UnityEngine
         internal Object CloneObject()
         {
             var copy = new Sprite();
-            foreach (var field in typeof(Sprite).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+            foreach (var field in typeof(SpriteState).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
                          | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
-                field.SetValue(copy, field.GetValue(this));
+                field.SetValue(copy.m_State, field.GetValue(m_State));
             copy.m_Mesh = null;
             // The copy builds its own data access view: writing through it must not change this one.
             copy.m_MeshData = null;
@@ -124,10 +174,10 @@ namespace UnityEngine
 
         /// <summary>The texture an imported sprite was made from (its page replaces m_Texture when an
         /// atlas packs it); null for sprites made otherwise.</summary>
-        internal Texture2D m_SourceTexture;
+        internal Texture2D m_SourceTexture { get => m_State.m_SourceTexture; set => m_State.m_SourceTexture = value; }
         /// <summary>The outline colliders take when the sprite has no physics shape, once traced
         /// from an imported texture's import.</summary>
-        Vector2[][] m_FallbackOutline;
+        Vector2[][] m_FallbackOutline { get => m_State.m_FallbackOutline; set => m_State.m_FallbackOutline = value; }
 
         sealed class GeometryJson
         {
@@ -503,9 +553,9 @@ namespace UnityEngine
         }
 
         /// <summary>The sprite's own secondary textures, kept when an atlas page's replace them.</summary>
-        (string Name, string Guid)[] m_OwnSecondaryGuids;
-        SecondarySpriteTexture[] m_OwnSecondaryTextures;
-        bool m_SecondaryBound;
+        (string Name, string Guid)[] m_OwnSecondaryGuids { get => m_State.m_OwnSecondaryGuids; set => m_State.m_OwnSecondaryGuids = value; }
+        SecondarySpriteTexture[] m_OwnSecondaryTextures { get => m_State.m_OwnSecondaryTextures; set => m_State.m_OwnSecondaryTextures = value; }
+        bool m_SecondaryBound { get => m_State.m_SecondaryBound; set => m_State.m_SecondaryBound = value; }
 
         /// <summary>The sprite's secondary textures of the <paramref name="packed"/> properties
         /// replaced by its atlas page's secondary pages (<paramref name="pageOf"/>), the others its

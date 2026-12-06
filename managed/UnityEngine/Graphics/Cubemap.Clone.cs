@@ -8,7 +8,7 @@ namespace UnityEngine
         /// <summary>The CPU copy an unreadable cubemap retains (made unreadable by Apply, or
         /// imported without Read/Write and read from the importer on its first clone): scripts
         /// cannot read it, clones copy it, as Texture2D's retained storage.</summary>
-        internal Color[][][] m_UnreadablePixels;
+        internal Color[][][] m_UnreadablePixels { get => m_State.m_UnreadablePixels; set => m_State.m_UnreadablePixels = value; }
 
         /// <summary>
         /// A clone copies the size, format, color space, mip count, readability and sampler, and

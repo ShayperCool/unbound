@@ -202,7 +202,7 @@ namespace Unbound.Runtime
             {
                 // ScriptableObjects and other non-scene objects that are loaded.
                 foreach (var obj in All(type))
-                    if (!(obj is GameObject) && !(obj is Component))
+                    if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
                         result.Add(obj);
             }
             if (sorted) result.Sort((a, b) => a.m_InstanceID.CompareTo(b.m_InstanceID));

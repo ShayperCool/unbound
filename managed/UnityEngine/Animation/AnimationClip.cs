@@ -69,17 +69,86 @@ namespace UnityEngine
     [ClassId(74)]
     public sealed partial class AnimationClip : Motion
     {
-        internal List<ClipCurve> m_Curves = new List<ClipCurve>();
+        sealed class ClipState : Unbound.Runtime.ISharedAssetState
+        {
+            internal List<ClipCurve> m_Curves = new List<ClipCurve>();
+            internal List<ClipCurve> m_EditorCurves;
+            internal List<ClipObjectCurve> m_ObjectCurves = new List<ClipObjectCurve>();
+            internal List<AnimationEvent> m_Events = new List<AnimationEvent>();
+            internal bool m_EditorCurvesSynced;
+            internal bool m_LengthSynced;
+            internal float m_HeldLength;
+            internal int m_HeldLengthVersion = -1;
+            internal bool m_BindingsBuilt;
+            internal bool m_Compiled;
+            internal bool m_SerializedGenericRoot;
+            internal string m_UnwritableLoadedReason;
+            internal bool m_UnwritableLoadedCurveOnly;
+            internal float m_SampleRate = 60f;
+            internal float m_HumanKeyReduction;
+            internal HashSet<string> m_HumanTransformPaths;
+            internal int m_HumanPartsOff;
+            internal WrapMode m_WrapMode;
+            internal Bounds m_Bounds;
+            internal bool m_Legacy;
+            internal bool m_HasRange;
+            internal float m_StartTime;
+            internal float m_StopTime;
+            internal bool m_LoopTime;
+            internal float m_CycleOffset;
+            internal bool m_LoopBlend;
+            internal bool m_HasAdditiveReferencePose;
+            internal AnimationClip m_AdditiveReferencePoseClip;
+            internal float m_AdditiveReferencePoseTime;
+            internal bool m_Mirror;
+            internal float m_OrientationOffsetY;
+            internal float m_Level;
+            internal bool m_LoopBlendOrientation;
+            internal bool m_LoopBlendPositionY;
+            internal bool m_LoopBlendPositionXZ;
+            internal bool m_KeepOriginalOrientation;
+            internal bool m_KeepOriginalPositionY = true;
+            internal bool m_KeepOriginalPositionXZ;
+            internal bool m_HeightFromFeet;
+            internal int m_Version;
+            internal bool? m_GenericRoot;
+            internal float[] m_LoopStart;
+            internal float[] m_LoopStop;
+            internal int m_LoopVersion = -1;
+            internal int m_ParamCurvesVersion = -1;
+            internal HashSet<string> m_ParamCurveNames;
+            internal HashSet<uint> m_ParamCurveHashes;
+            internal int[] m_MotionCurves;
+            internal int m_MotionVersion = -1;
+            internal (Vector3, float, float) m_Stats;
+            internal int m_StatsVersion = -1;
+            internal (int Version, float Start, float Stop)? m_KeptSettingsRange;
+            internal Avatar m_HumanAvatar;
+            internal float m_TakeStart;
+            internal bool m_HumanConverted;
+            internal Unbound.Runtime.Humanoid.HumanClipMotion m_HumanClipMotion;
+            internal int m_HumanClipMotionVersion = -1;
+            internal bool[] m_HumanPresent;
+            internal ClipCurve[] m_HumanCurves;
+            internal float[] m_BodyValues;
+            internal bool m_HumanMirrored;
+            internal AnimationClip m_StateMirrored;
+            internal int m_StateMirroredVersion;
+            internal AnimationClip m_StateMirrorSource;
+        }
+        readonly ClipState m_State = new ClipState();
+
+        internal List<ClipCurve> m_Curves { get => m_State.m_Curves; set => m_State.m_Curves = value; }
         /// <summary>Authored editor curves in their own order (e.g. a single Euler axis from
         /// <c>m_EditorCurves</c> or <c>AnimationUtility.SetEditorCurve</c>). Null when the clip has
         /// no separate editor curve list.</summary>
-        internal List<ClipCurve> m_EditorCurves;
-        internal List<ClipObjectCurve> m_ObjectCurves = new List<ClipObjectCurve>();
-        internal List<AnimationEvent> m_Events = new List<AnimationEvent>();
+        internal List<ClipCurve> m_EditorCurves { get => m_State.m_EditorCurves; set => m_State.m_EditorCurves = value; }
+        internal List<ClipObjectCurve> m_ObjectCurves { get => m_State.m_ObjectCurves; set => m_State.m_ObjectCurves = value; }
+        internal List<AnimationEvent> m_Events { get => m_State.m_Events; set => m_State.m_Events = value; }
         /// <summary>Whether AnimationUtility.SetEditorCurve has been used on the clip: its file then
         /// lists its float curves as editor curves too (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/scenesave clip-assets Editor.anim, Materials.anim).</summary>
-        internal bool m_EditorCurvesSynced;
+        internal bool m_EditorCurvesSynced { get => m_State.m_EditorCurvesSynced; set => m_State.m_EditorCurvesSynced = value; }
         /// <summary>Whether the clip's curves have been synced (AnimationUtility.SyncEditorCurves,
         /// SetEditorCurve, SetObjectReferenceCurve and their plural forms, GameObjectRecorder.SaveToClip).
         /// Curves set without a sync after that (AnimationUtility.SetEditorCurveNoSync,
@@ -89,21 +158,21 @@ namespace UnityEngine
         /// that Unity's setters sync and its NoSync variants do not is its C#). Not measured: the
         /// object reference variant's held length, and that any other edit of the curves (a new
         /// <see cref="m_Version"/>, which ends the held length here) ends it in the Editor.</summary>
-        internal bool m_LengthSynced;
+        internal bool m_LengthSynced { get => m_State.m_LengthSynced; set => m_State.m_LengthSynced = value; }
         /// <summary>The length held since the first unsynced edit, while <see cref="m_Version"/> is
         /// <see cref="m_HeldLengthVersion"/>.</summary>
-        internal float m_HeldLength;
-        internal int m_HeldLengthVersion = -1;
+        internal float m_HeldLength { get => m_State.m_HeldLength; set => m_State.m_HeldLength = value; }
+        internal int m_HeldLengthVersion { get => m_State.m_HeldLengthVersion; set => m_State.m_HeldLengthVersion = value; }
         /// <summary>Whether an AnimationUtility edit (an editor or object reference curve, clip
         /// settings, events) has built the clip's binding table since it was made; SetCurve alone
         /// does not (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave clip-assets).</summary>
-        internal bool m_BindingsBuilt;
+        internal bool m_BindingsBuilt { get => m_State.m_BindingsBuilt; set => m_State.m_BindingsBuilt = value; }
         /// <summary>Whether the Editor has compiled the clip's curves for an Animator, which is what
         /// AnimationUtility.GetAnimationClipStats describes (<see cref="Compile"/>). A clip read from
         /// its file is; AnimationClip.SetCurve and ClearCurves leave it without, and a copy starts
         /// without (matches the Unity 6000.0.71f1 Editor, tests/projects/animatorapi
         /// <c>stats.setCurve*</c>, <c>stats.cleared*</c>, <c>stats.copy*</c>, <c>stats.legacy*</c>).</summary>
-        internal bool m_Compiled;
+        internal bool m_Compiled { get => m_State.m_Compiled; set => m_State.m_Compiled = value; }
 
         /// <summary>The Editor compiles the clip: an AnimationUtility edit (an editor or object
         /// reference curve, clip settings, events), an Animator taking it, its file read. A clip
@@ -117,57 +186,57 @@ namespace UnityEngine
         /// <summary>The serialized <c>m_HasGenericRootTransform</c> updated when the clip compiles
         /// (load from disk or AnimationUtility edit) and kept across SetCurve edits (matches the
         /// Unity 6000.0.71f1 Editor, tests/projects/scenesave native-saves, clip-assets).</summary>
-        internal bool m_SerializedGenericRoot;
+        internal bool m_SerializedGenericRoot { get => m_State.m_SerializedGenericRoot; set => m_State.m_SerializedGenericRoot = value; }
         /// <summary>Why a clip read from its file cannot be written back in place yet (compressed
         /// curves, Euler editor curves, motion float curves), or null.</summary>
-        internal string m_UnwritableLoadedReason;
-        internal bool m_UnwritableLoadedCurveOnly;
-        internal float m_SampleRate = 60f;
+        internal string m_UnwritableLoadedReason { get => m_State.m_UnwritableLoadedReason; set => m_State.m_UnwritableLoadedReason = value; }
+        internal bool m_UnwritableLoadedCurveOnly { get => m_State.m_UnwritableLoadedCurveOnly; set => m_State.m_UnwritableLoadedCurveOnly = value; }
+        internal float m_SampleRate { get => m_State.m_SampleRate; set => m_State.m_SampleRate = value; }
         /// <summary>A Humanoid model clip under a reducing animation compression: the error (a
         /// fraction) its converted curves are reduced with (<see cref="Unbound.Runtime.Humanoid.HumanClipReduction"/>);
         /// 0: the keys stay on every frame.</summary>
-        internal float m_HumanKeyReduction;
+        internal float m_HumanKeyReduction { get => m_State.m_HumanKeyReduction; set => m_State.m_HumanKeyReduction = value; }
         /// <summary>A Humanoid model clip: the paths of the transforms whose curves the clip keeps
         /// beside its muscle curves when they are not bones of the avatar's human skeleton (the
         /// ones the take animates and the clip's mask leaves on; none with mask type None,
         /// tests/projects/modelclips HumanTwist*). Null: every such curve stays (a clip not made
         /// by the model importer).</summary>
-        internal HashSet<string> m_HumanTransformPaths;
+        internal HashSet<string> m_HumanTransformPaths { get => m_State.m_HumanTransformPaths; set => m_State.m_HumanTransformPaths = value; }
         /// <summary>A Humanoid model clip: the parts of the humanoid body its body mask turns off,
         /// one bit per AvatarMaskBodyPart; the converted clip has no curves of them (the model
         /// importer's `m_UnboundHumanPartsOff`).</summary>
-        internal int m_HumanPartsOff;
-        internal WrapMode m_WrapMode;
-        internal Bounds m_Bounds;
-        internal bool m_Legacy;
+        internal int m_HumanPartsOff { get => m_State.m_HumanPartsOff; set => m_State.m_HumanPartsOff = value; }
+        internal WrapMode m_WrapMode { get => m_State.m_WrapMode; set => m_State.m_WrapMode = value; }
+        internal Bounds m_Bounds { get => m_State.m_Bounds; set => m_State.m_Bounds = value; }
+        internal bool m_Legacy { get => m_State.m_Legacy; set => m_State.m_Legacy = value; }
         /// <summary>The clip's range (m_AnimationClipSettings); without it the range is the curves'.</summary>
-        internal bool m_HasRange;
-        internal float m_StartTime;
-        internal float m_StopTime;
-        internal bool m_LoopTime;
-        internal float m_CycleOffset;
-        internal bool m_LoopBlend;
+        internal bool m_HasRange { get => m_State.m_HasRange; set => m_State.m_HasRange = value; }
+        internal float m_StartTime { get => m_State.m_StartTime; set => m_State.m_StartTime = value; }
+        internal float m_StopTime { get => m_State.m_StopTime; set => m_State.m_StopTime = value; }
+        internal bool m_LoopTime { get => m_State.m_LoopTime; set => m_State.m_LoopTime = value; }
+        internal float m_CycleOffset { get => m_State.m_CycleOffset; set => m_State.m_CycleOffset = value; }
+        internal bool m_LoopBlend { get => m_State.m_LoopBlend; set => m_State.m_LoopBlend = value; }
         /// <summary>The pose additive layers subtract (m_AdditiveReferencePose*): the reference clip
         /// at the reference time when set, else this clip's first frame.</summary>
-        internal bool m_HasAdditiveReferencePose;
-        internal AnimationClip m_AdditiveReferencePoseClip;
-        internal float m_AdditiveReferencePoseTime;
+        internal bool m_HasAdditiveReferencePose { get => m_State.m_HasAdditiveReferencePose; set => m_State.m_HasAdditiveReferencePose = value; }
+        internal AnimationClip m_AdditiveReferencePoseClip { get => m_State.m_AdditiveReferencePoseClip; set => m_State.m_AdditiveReferencePoseClip = value; }
+        internal float m_AdditiveReferencePoseTime { get => m_State.m_AdditiveReferencePoseTime; set => m_State.m_AdditiveReferencePoseTime = value; }
         /// <summary>Settings kept as they are (mirror has no effect on generic clips, measured in
         /// tests/projects/modelclips).</summary>
-        internal bool m_Mirror;
-        internal float m_OrientationOffsetY;
-        internal float m_Level;
-        internal bool m_LoopBlendOrientation;
-        internal bool m_LoopBlendPositionY;
-        internal bool m_LoopBlendPositionXZ;
-        internal bool m_KeepOriginalOrientation;
-        internal bool m_KeepOriginalPositionY = true;
-        internal bool m_KeepOriginalPositionXZ;
-        internal bool m_HeightFromFeet;
+        internal bool m_Mirror { get => m_State.m_Mirror; set => m_State.m_Mirror = value; }
+        internal float m_OrientationOffsetY { get => m_State.m_OrientationOffsetY; set => m_State.m_OrientationOffsetY = value; }
+        internal float m_Level { get => m_State.m_Level; set => m_State.m_Level = value; }
+        internal bool m_LoopBlendOrientation { get => m_State.m_LoopBlendOrientation; set => m_State.m_LoopBlendOrientation = value; }
+        internal bool m_LoopBlendPositionY { get => m_State.m_LoopBlendPositionY; set => m_State.m_LoopBlendPositionY = value; }
+        internal bool m_LoopBlendPositionXZ { get => m_State.m_LoopBlendPositionXZ; set => m_State.m_LoopBlendPositionXZ = value; }
+        internal bool m_KeepOriginalOrientation { get => m_State.m_KeepOriginalOrientation; set => m_State.m_KeepOriginalOrientation = value; }
+        internal bool m_KeepOriginalPositionY { get => m_State.m_KeepOriginalPositionY; set => m_State.m_KeepOriginalPositionY = value; }
+        internal bool m_KeepOriginalPositionXZ { get => m_State.m_KeepOriginalPositionXZ; set => m_State.m_KeepOriginalPositionXZ = value; }
+        internal bool m_HeightFromFeet { get => m_State.m_HeightFromFeet; set => m_State.m_HeightFromFeet = value; }
         /// <summary>Bumped when curves change, so bindings made from the old curves are redone.</summary>
-        internal int m_Version;
+        internal int m_Version { get => m_State.m_Version; set => m_State.m_Version = value; }
         /// <summary>The serialized m_HasGenericRootTransform (player data), else computed.</summary>
-        internal bool? m_GenericRoot;
+        internal bool? m_GenericRoot { get => m_State.m_GenericRoot; set => m_State.m_GenericRoot = value; }
 
         const float EmptyClipLength = 1f;
 
@@ -244,8 +313,9 @@ namespace UnityEngine
         /// <summary>Where the clip's time 0 is on its curves.</summary>
         internal float StartTime => m_HasRange ? m_StartTime : 0f;
 
-        float[] m_LoopStart, m_LoopStop;
-        int m_LoopVersion = -1;
+        float[] m_LoopStart { get => m_State.m_LoopStart; set => m_State.m_LoopStart = value; }
+        float[] m_LoopStop { get => m_State.m_LoopStop; set => m_State.m_LoopStop = value; }
+        int m_LoopVersion { get => m_State.m_LoopVersion; set => m_State.m_LoopVersion = value; }
 
         /// <summary>Loop pose (m_LoopBlend, with loop time): where the Animator samples the clip at
         /// a time, the phase (time from the start over the length) it corrects the values by, else
@@ -364,9 +434,9 @@ namespace UnityEngine
             return set;
         });
 
-        int m_ParamCurvesVersion = -1;
-        HashSet<string> m_ParamCurveNames;
-        HashSet<uint> m_ParamCurveHashes;
+        int m_ParamCurvesVersion { get => m_State.m_ParamCurvesVersion; set => m_State.m_ParamCurvesVersion = value; }
+        HashSet<string> m_ParamCurveNames { get => m_State.m_ParamCurveNames; set => m_State.m_ParamCurveNames = value; }
+        HashSet<uint> m_ParamCurveHashes { get => m_State.m_ParamCurveHashes; set => m_State.m_ParamCurveHashes = value; }
 
         /// <summary>Whether the clip has a root-path Animator curve matching <paramref name="name"/>
         /// (excluding humanoid muscle/body/goal curves; O(1) cached per <see cref="m_Version"/>,
@@ -443,8 +513,8 @@ namespace UnityEngine
             }
         }
 
-        int[] m_MotionCurves;
-        int m_MotionVersion = -1;
+        int[] m_MotionCurves { get => m_State.m_MotionCurves; set => m_State.m_MotionCurves = value; }
+        int m_MotionVersion { get => m_State.m_MotionVersion; set => m_State.m_MotionVersion = value; }
 
         /// <summary>The indices of the MotionT.x/y/z and MotionQ.x/y/z/w curves (on the root's
         /// Animator), or null when the clip has not all of them.</summary>
@@ -468,8 +538,8 @@ namespace UnityEngine
             return m_MotionCurves = found;
         }
 
-        (Vector3, float, float) m_Stats;
-        int m_StatsVersion = -1;
+        (Vector3, float, float) m_Stats { get => m_State.m_Stats; set => m_State.m_Stats = value; }
+        int m_StatsVersion { get => m_State.m_StatsVersion; set => m_State.m_StatsVersion = value; }
 
         /// <summary>Root motion statistics of a root node's motion (none without MotionT/MotionQ
         /// curves, root curves included): the motion over twenty equal parts of the clip, each in
@@ -633,7 +703,7 @@ namespace UnityEngine
 
         /// <summary>A range the clip settings keep after a change that does not update them (the
         /// clip's version then, its start and stop); any later change of the clip ends it.</summary>
-        (int Version, float Start, float Stop)? m_KeptSettingsRange;
+        (int Version, float Start, float Stop)? m_KeptSettingsRange { get => m_State.m_KeptSettingsRange; set => m_State.m_KeptSettingsRange = value; }
 
         /// <summary>The clip settings' start time (AnimationUtility.GetAnimationClipSettings).</summary>
         internal float SettingsStartTime => m_KeptSettingsRange is { } k && k.Version == m_Version ? k.Start : StartTime;

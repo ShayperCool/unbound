@@ -659,14 +659,29 @@ namespace UnityEngine
     [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(187)]
     public sealed partial class Texture2DArray : Texture
     {
-        TextureFormat m_Format;
-        internal bool m_Linear;
-        bool m_Readable = true;
-        LayeredPixels m_Pixels;
-        int m_Depth;
-        int m_MipCount = 1;
+        sealed class Texture2DArrayState : Unbound.Runtime.ISharedAssetState
+        {
+            internal TextureFormat m_Format;
+            internal bool m_Linear;
+            internal bool m_Readable = true;
+            internal LayeredPixels m_Pixels;
+            internal int m_Depth;
+            internal int m_MipCount = 1;
+            internal string m_AssetGuid;
+            internal string m_ImportedFrom;
+            internal bool m_IgnoreMipmapLimit = true;
+        }
+        readonly Texture2DArrayState m_State = new Texture2DArrayState();
+
+        TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
+        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
+        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
+        LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        int m_Depth { get => m_State.m_Depth; set => m_State.m_Depth = value; }
+        int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
         /// <summary>An imported texture whose CPU copy the importer gives on first access.</summary>
-        string m_AssetGuid;
+        string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
+        internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
 
         [Unbound.EditorFaithful("a constant in Unity too")]
         public static int allSlices => -1;
@@ -751,7 +766,7 @@ namespace UnityEngine
         /// <summary>A script's array ignores the quality level's mipmap limit (Unity's
         /// Texture2DArray C#: its constructors pass a default MipmapLimitDescriptor); an asset's
         /// flag is its file's or importer's.</summary>
-        bool m_IgnoreMipmapLimit = true;
+        bool m_IgnoreMipmapLimit { get => m_State.m_IgnoreMipmapLimit; set => m_State.m_IgnoreMipmapLimit = value; }
 
         /// <summary>Whether the quality level's mipmap limit leaves the array whole; only a readable
         /// array's flag can be set, as a Texture2D's (Unity's Texture2DArray C#).</summary>
@@ -884,6 +899,8 @@ namespace UnityEngine
         /// <summary>A Texture2DArray asset; as in Unity, an unreadable one keeps no CPU copy.</summary>
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_AssetGuid = null;
+            m_ImportedFrom = null;
             m_Width = body.Int("m_Width");
             m_Height = body.Int("m_Height");
             m_Depth = Math.Max(1, body.Int("m_Depth", 1));
@@ -914,30 +931,51 @@ namespace UnityEngine
             Texture2DArray texture;
             using (ObjectRegistry.AsAssets())
                 texture = new Texture2DArray { m_Name = name, IsPersistentAsset = true };
-            var (layers, mips, mipBias) = LayeredTextures.ImportedLayers(guid);
             texture.m_NativeHandle = handle;
-            texture.m_AssetGuid = guid;
-            texture.m_Width = info.Width;
-            texture.m_Height = info.Height;
-            texture.m_Depth = layers;
-            texture.m_MipCount = Math.Max(1, mips);
-            texture.m_Readable = info.Readable != 0;
-            texture.m_Linear = info.Srgb == 0 || info.Format == 2;
+            texture.ApplyImport(guid, info);
+            return texture;
+        }
+
+        void ApplyImport(string guid, in ImportedTextureInfo info)
+        {
+            var (layers, mips, mipBias) = LayeredTextures.ImportedLayers(guid);
+            m_AssetGuid = guid;
+            m_ImportedFrom = guid;
+            m_Width = info.Width;
+            m_Height = info.Height;
+            m_Depth = layers;
+            m_MipCount = Math.Max(1, mips);
+            m_Readable = info.Readable != 0;
+            m_FrozenMipmapLimit = -1;
+            m_Linear = info.Srgb == 0 || info.Format == 2;
             // HDR sources keep half floats, or float32 with an RGBAFloat override, as 2D textures do.
-            texture.m_Format = info.Format switch
+            m_Format = info.Format switch
             {
                 2 => TextureFormat.RGBAHalf,
                 9 => TextureFormat.RGBAFloat,
                 _ => TextureFormat.RGBA32,
             };
-            texture.SetSamplerQuietly((FilterMode)info.FilterMode, (TextureWrapMode)info.WrapU, (TextureWrapMode)info.WrapV,
+            SetSamplerQuietly((FilterMode)info.FilterMode, (TextureWrapMode)info.WrapU, (TextureWrapMode)info.WrapV,
                 (TextureWrapMode)info.WrapW, info.AnisoLevel, mipBias);
-            texture.ReadSamplerMetadata();
-            texture.m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
-            texture.m_MipmapLimitGroupLoaded = false;
-            texture.RegisterImportedMipmapLimitCandidate();
-            texture.SyncMipmapLimit();
-            return texture;
+            ReadSamplerMetadata();
+            m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
+            m_MipmapLimitGroupName = null;
+            m_MipmapLimitGroupLoaded = false;
+            RegisterImportedMipmapLimitCandidate();
+            SyncMipmapLimit();
+        }
+
+        internal bool ReloadImported()
+        {
+            if (m_ImportedFrom == null) return false;
+            ulong handle = m_NativeHandle != 0 ? m_NativeHandle : RenderHandles.Next();
+            var (ok, info) = Texture2D.Reimport(handle, m_ImportedFrom);
+            if (!ok || info.Dimension != 5) return false;
+            m_Pixels?.Release();
+            m_Pixels = null;
+            m_NativeHandle = handle;
+            ApplyImport(m_ImportedFrom, info);
+            return true;
         }
 
         internal override void OnEngineDestroy()
@@ -953,12 +991,23 @@ namespace UnityEngine
     [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(188)]
     public sealed partial class CubemapArray : Texture
     {
-        TextureFormat m_Format;
-        internal bool m_Linear;
-        bool m_Readable = true;
-        LayeredPixels m_Pixels;
-        int m_Count;
-        int m_MipCount = 1;
+        sealed class CubemapArrayState : Unbound.Runtime.ISharedAssetState
+        {
+            internal TextureFormat m_Format;
+            internal bool m_Linear;
+            internal bool m_Readable = true;
+            internal LayeredPixels m_Pixels;
+            internal int m_Count;
+            internal int m_MipCount = 1;
+        }
+        readonly CubemapArrayState m_State = new CubemapArrayState();
+
+        TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
+        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
+        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
+        LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        int m_Count { get => m_State.m_Count; set => m_State.m_Count = value; }
+        int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
 
         CubemapArray() { }
 
@@ -1121,14 +1170,28 @@ namespace UnityEngine
     [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(117)]
     public sealed partial class Texture3D : Texture
     {
-        TextureFormat m_Format;
-        internal bool m_Linear = true;
-        bool m_Readable = true;
-        LayeredPixels m_Pixels;
-        int m_Depth;
-        int m_MipCount = 1;
+        sealed class Texture3DState : Unbound.Runtime.ISharedAssetState
+        {
+            internal TextureFormat m_Format;
+            internal bool m_Linear = true;
+            internal bool m_Readable = true;
+            internal LayeredPixels m_Pixels;
+            internal int m_Depth;
+            internal int m_MipCount = 1;
+            internal string m_AssetGuid;
+            internal string m_ImportedFrom;
+        }
+        readonly Texture3DState m_State = new Texture3DState();
+
+        TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
+        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
+        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
+        LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        int m_Depth { get => m_State.m_Depth; set => m_State.m_Depth = value; }
+        int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
         /// <summary>An imported texture whose CPU copy the importer gives on first access.</summary>
-        string m_AssetGuid;
+        string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
+        internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
 
         public static Texture3D CreateExternalTexture(int width, int height, int depth, TextureFormat format, bool mipChain, IntPtr nativeTex)
         {
@@ -1302,6 +1365,8 @@ namespace UnityEngine
         /// <summary>A Texture3D asset: its levels one after another, each all its depth slices.</summary>
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_AssetGuid = null;
+            m_ImportedFrom = null;
             m_Width = body.Int("m_Width");
             m_Height = body.Int("m_Height");
             m_Depth = Math.Max(1, body.Int("m_Depth", 1));
@@ -1327,26 +1392,45 @@ namespace UnityEngine
             Texture3D texture;
             using (ObjectRegistry.AsAssets())
                 texture = new Texture3D { m_Name = name, IsPersistentAsset = true };
-            var (layers, mips, mipBias) = LayeredTextures.ImportedLayers(guid);
             texture.m_NativeHandle = handle;
-            texture.m_AssetGuid = guid;
-            texture.m_Width = info.Width;
-            texture.m_Height = info.Height;
-            texture.m_Depth = layers;
-            texture.m_MipCount = Math.Max(1, mips);
-            texture.m_Readable = info.Readable != 0;
-            texture.m_Linear = info.Srgb == 0 || info.Format == 2;
+            texture.ApplyImport(guid, info);
+            return texture;
+        }
+
+        void ApplyImport(string guid, in ImportedTextureInfo info)
+        {
+            var (layers, mips, mipBias) = LayeredTextures.ImportedLayers(guid);
+            m_AssetGuid = guid;
+            m_ImportedFrom = guid;
+            m_Width = info.Width;
+            m_Height = info.Height;
+            m_Depth = layers;
+            m_MipCount = Math.Max(1, mips);
+            m_Readable = info.Readable != 0;
+            m_Linear = info.Srgb == 0 || info.Format == 2;
             // HDR sources keep half floats, or float32 with an RGBAFloat override, as 2D textures do.
-            texture.m_Format = info.Format switch
+            m_Format = info.Format switch
             {
                 2 => TextureFormat.RGBAHalf,
                 9 => TextureFormat.RGBAFloat,
                 _ => TextureFormat.RGBA32,
             };
-            texture.SetSamplerQuietly((FilterMode)info.FilterMode, (TextureWrapMode)info.WrapU, (TextureWrapMode)info.WrapV,
+            SetSamplerQuietly((FilterMode)info.FilterMode, (TextureWrapMode)info.WrapU, (TextureWrapMode)info.WrapV,
                 (TextureWrapMode)info.WrapW, info.AnisoLevel, mipBias);
-            texture.ReadSamplerMetadata();
-            return texture;
+            ReadSamplerMetadata();
+        }
+
+        internal bool ReloadImported()
+        {
+            if (m_ImportedFrom == null) return false;
+            ulong handle = m_NativeHandle != 0 ? m_NativeHandle : RenderHandles.Next();
+            var (ok, info) = Texture2D.Reimport(handle, m_ImportedFrom);
+            if (!ok || info.Dimension != 3) return false;
+            m_Pixels?.Release();
+            m_Pixels = null;
+            m_NativeHandle = handle;
+            ApplyImport(m_ImportedFrom, info);
+            return true;
         }
 
         internal override void OnEngineDestroy()

@@ -44,11 +44,17 @@ namespace Unbound.Runtime
             foreach (var obj in file.Objects.Values)
             {
                 if (obj is not Material material || !(seen ??= new HashSet<Material>()).Add(material)) continue;
-                if (Compat.DeferredMaterialValidationMeasured)
-                    material.PendingEditorValidation = PendingValidation.Loaded;
-                else
-                    Validate(material, keepClean: true);
+                ValidateSingle(material);
             }
+        }
+
+        internal static void ValidateSingle(Material material)
+        {
+            if (material == null) return;
+            if (Compat.DeferredMaterialValidationMeasured)
+                material.PendingEditorValidation = PendingValidation.Loaded;
+            else
+                Validate(material, keepClean: true);
         }
 
         /// <summary>

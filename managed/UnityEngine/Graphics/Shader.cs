@@ -13,18 +13,57 @@ namespace UnityEngine
     [ClassId(48)]
     public sealed partial class Shader : Object
     {
-        internal int m_RenderQueue = 2000;
+        sealed class ShaderState : Unbound.Runtime.ISharedAssetState
+        {
+            internal int m_RenderQueue = 2000;
+            internal readonly Dictionary<string, Texture> m_DefaultTextures = new Dictionary<string, Texture>();
+            internal readonly Dictionary<string, Texture> m_NonModifiableTextures = new Dictionary<string, Texture>();
+            internal List<(string Name, ObjectRef Texture, bool NonModifiable)> m_ImporterTextures;
+            internal readonly List<ShaderPropertyInfo> m_Properties = new List<ShaderPropertyInfo>();
+            internal string m_CustomEditor;
+            internal readonly List<(string Editor, string Pipeline)> m_PipelineEditors = new List<(string, string)>();
+            internal string m_Fallback;
+            internal bool m_FallbackParsed;
+            internal bool? m_SourceInstancing;
+            internal bool? m_SourceTangentChannel;
+            internal int m_MaximumLOD = -1;
+            internal string m_SourceKey;
+            internal Unbound.Runtime.ShaderPassInfo m_PassInfo;
+            internal int m_PassInfoLod = int.MinValue;
+            internal int m_PassInfoGeneration = -1;
+            internal string m_PassInfoPipeline;
+            internal string m_PassInfoName;
+            internal bool m_QueueFromSource;
+            internal int m_QueueTried = -1;
+            internal bool m_Variant;
+            internal int? m_SelectedQueue;
+            internal bool m_SelectedQueueKept;
+            internal string m_SelectedQueueName;
+            internal string m_SelectedQueuePipeline;
+            internal int m_SelectedQueueEpoch;
+            internal Dictionary<int, ShaderPropertyInfo> m_ById;
+            internal int m_ByIdCount;
+            internal (long Keys, long Words, bool MixedWords)? m_ProfilerPropertyLayout;
+            internal int m_ProfilerLayoutVersion;
+            internal string m_AssetFile;
+            internal UnityEditor.ShaderMessage[] m_CachedMessages;
+            internal bool m_MessagesLoaded;
+            internal bool m_MessagesCleared;
+        }
+        readonly ShaderState m_State = new ShaderState();
+
+        internal int m_RenderQueue { get => m_State.m_RenderQueue; set => m_State.m_RenderQueue = value; }
         /// <summary>Default textures of texture properties (EditorMaterialUtility.SetShaderDefaults):
         /// new materials start with them.</summary>
-        internal readonly Dictionary<string, Texture> m_DefaultTextures = new Dictionary<string, Texture>();
+        internal Dictionary<string, Texture> m_DefaultTextures => m_State.m_DefaultTextures;
         /// <summary>Textures every material of the shader has under their names, whatever the
         /// material sets (EditorMaterialUtility.SetShaderNonModifiableDefaults, the ShaderImporter's
         /// nonModifiableTextures): <see cref="NonModifiableTexture"/>.</summary>
-        internal readonly Dictionary<string, Texture> m_NonModifiableTextures = new Dictionary<string, Texture>();
+        internal Dictionary<string, Texture> m_NonModifiableTextures => m_State.m_NonModifiableTextures;
         /// <summary>The ShaderImporter's defaultTextures and nonModifiableTextures of a project
         /// shader, as references its .meta holds, loaded into the dictionaries above when first
         /// needed (<see cref="ImportedTextures"/>).</summary>
-        internal List<(string Name, ObjectRef Texture, bool NonModifiable)> m_ImporterTextures;
+        internal List<(string Name, ObjectRef Texture, bool NonModifiable)> m_ImporterTextures { get => m_State.m_ImporterTextures; set => m_State.m_ImporterTextures = value; }
 
         /// <summary>The importer's textures loaded into <see cref="m_DefaultTextures"/> and
         /// <see cref="m_NonModifiableTextures"/> (the shader's own settings through the editor API
@@ -52,26 +91,26 @@ namespace UnityEngine
             ImportedTextures();
             return m_NonModifiableTextures.Count > 0 && m_NonModifiableTextures.TryGetValue(name, out var texture) && texture ? texture : null;
         }
-        internal readonly List<ShaderPropertyInfo> m_Properties = new List<ShaderPropertyInfo>();
+        internal List<ShaderPropertyInfo> m_Properties => m_State.m_Properties;
         /// <summary>The ShaderGUI class names the source gives: for any pipeline, and per pipeline
         /// asset type.</summary>
-        internal string m_CustomEditor;
-        internal readonly List<(string Editor, string Pipeline)> m_PipelineEditors = new List<(string, string)>();
+        internal string m_CustomEditor { get => m_State.m_CustomEditor; set => m_State.m_CustomEditor = value; }
+        internal List<(string Editor, string Pipeline)> m_PipelineEditors => m_State.m_PipelineEditors;
         /// <summary>The shader's top-level <c>Fallback "..."</c> shader name from ShaderLab source,
         /// or null when none / <c>Fallback Off</c>. <see cref="m_FallbackParsed"/> distinguishes
         /// parsed-as-none from never parsed from source.</summary>
-        internal string m_Fallback;
-        internal bool m_FallbackParsed;
+        internal string m_Fallback { get => m_State.m_Fallback; set => m_State.m_Fallback = value; }
+        internal bool m_FallbackParsed { get => m_State.m_FallbackParsed; set => m_State.m_FallbackParsed = value; }
         /// <summary>Whether an in-memory shader created from source declares GPU instancing (null: unknown or not created from source).</summary>
-        internal bool? m_SourceInstancing;
+        internal bool? m_SourceInstancing { get => m_State.m_SourceInstancing; set => m_State.m_SourceInstancing = value; }
         /// <summary>Whether an in-memory shader created from source declares a vertex TANGENT channel (null: not created from source).</summary>
-        internal bool? m_SourceTangentChannel;
+        internal bool? m_SourceTangentChannel { get => m_State.m_SourceTangentChannel; set => m_State.m_SourceTangentChannel = value; }
         /// <summary>Physical path of the imported <c>.shader</c> source file on disk (null for built-in or in-memory shaders).</summary>
-        internal string m_AssetFile;
+        internal string m_AssetFile { get => m_State.m_AssetFile; set => m_State.m_AssetFile = value; }
         /// <summary>Cached compiler messages for <see cref="UnityEditor.ShaderUtil"/> queries.</summary>
-        internal UnityEditor.ShaderMessage[] m_CachedMessages;
-        internal bool m_MessagesLoaded;
-        internal bool m_MessagesCleared;
+        internal UnityEditor.ShaderMessage[] m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
+        internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
+        internal bool m_MessagesCleared { get => m_State.m_MessagesCleared; set => m_State.m_MessagesCleared = value; }
 
         internal void ResetCachedMessages()
         {
@@ -142,7 +181,7 @@ namespace UnityEngine
                 }
             }
         }
-        int m_MaximumLOD = -1;
+        int m_MaximumLOD { get => m_State.m_MaximumLOD; set => m_State.m_MaximumLOD = value; }
 
         static readonly Dictionary<string, Shader> s_ByName = new Dictionary<string, Shader>();
         static readonly Dictionary<string, int> s_PropertyIds = new Dictionary<string, int>();
@@ -229,7 +268,7 @@ namespace UnityEngine
         /// GeneratedShaders; a project or package shader file, see <see cref="ContentKey"/>), so
         /// shaders of one name each draw with their own source; null for others (built-in
         /// shaders, shaders made from source alone), which the renderer knows by name.</summary>
-        internal string m_SourceKey;
+        internal string m_SourceKey { get => m_State.m_SourceKey; set => m_State.m_SourceKey = value; }
 
         /// <summary>The name the renderer finds the shader's source by (see <see cref="m_SourceKey"/>).</summary>
         internal string SourceName => m_SourceKey ?? m_Name;
@@ -281,9 +320,11 @@ namespace UnityEngine
             }
         }
 
-        Unbound.Runtime.ShaderPassInfo m_PassInfo;
-        int m_PassInfoLod = int.MinValue, m_PassInfoGeneration = -1;
-        string m_PassInfoPipeline, m_PassInfoName;
+        Unbound.Runtime.ShaderPassInfo m_PassInfo { get => m_State.m_PassInfo; set => m_State.m_PassInfo = value; }
+        int m_PassInfoLod { get => m_State.m_PassInfoLod; set => m_State.m_PassInfoLod = value; }
+        int m_PassInfoGeneration { get => m_State.m_PassInfoGeneration; set => m_State.m_PassInfoGeneration = value; }
+        string m_PassInfoPipeline { get => m_State.m_PassInfoPipeline; set => m_State.m_PassInfoPipeline = value; }
+        string m_PassInfoName { get => m_State.m_PassInfoName; set => m_State.m_PassInfoName = value; }
 
         /// <summary>The renderer's passes of the shader as drawn now (<see cref="Unbound.Runtime.ShaderPassInfo.Of"/>),
         /// kept while its name (<see cref="UnityEditor.ShaderUtil.UpdateShaderAsset(Shader, string)"/> may
@@ -385,20 +426,20 @@ namespace UnityEngine
         }
 
         /// <summary>The queue still comes from the renderer's reading of the source.</summary>
-        internal bool m_QueueFromSource;
-        int m_QueueTried = -1;
+        internal bool m_QueueFromSource { get => m_State.m_QueueFromSource; set => m_State.m_QueueFromSource = value; }
+        int m_QueueTried { get => m_State.m_QueueTried; set => m_State.m_QueueTried = value; }
         /// <summary>An engine variant of another shader (see <see cref="VertexLit"/>,
         /// <see cref="Replacement"/>): no declared shader, it keeps the queue it was made with.</summary>
-        internal bool m_Variant;
+        internal bool m_Variant { get => m_State.m_Variant; set => m_State.m_Variant = value; }
 
         // The selected SubShader's queue (null: unknown), for the inputs it was found under. A
         // declarations answer that is not transient does not change in the session (edits need a
         // restart), so only the name, the LOD limits and the pipeline invalidate it.
-        int? m_SelectedQueue;
-        bool m_SelectedQueueKept;
-        string m_SelectedQueueName;
-        string m_SelectedQueuePipeline;
-        int m_SelectedQueueEpoch;
+        int? m_SelectedQueue { get => m_State.m_SelectedQueue; set => m_State.m_SelectedQueue = value; }
+        bool m_SelectedQueueKept { get => m_State.m_SelectedQueueKept; set => m_State.m_SelectedQueueKept = value; }
+        string m_SelectedQueueName { get => m_State.m_SelectedQueueName; set => m_State.m_SelectedQueueName = value; }
+        string m_SelectedQueuePipeline { get => m_State.m_SelectedQueuePipeline; set => m_State.m_SelectedQueuePipeline = value; }
+        int m_SelectedQueueEpoch { get => m_State.m_SelectedQueueEpoch; set => m_State.m_SelectedQueueEpoch = value; }
 
         /// <summary>The queue of the declared selected SubShader, null when that selection is
         /// unknown (the getter then keeps its earlier answers).</summary>
@@ -585,13 +626,13 @@ namespace UnityEngine
         public static Shader Find(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
-            if (s_ByName.TryGetValue(name, out var cached) && cached) return cached;
+            if (s_ByName.TryGetValue(name, out var cached) && cached) return (Shader)AssetDatabaseRuntime.Reloaded(cached);
             // A built-in's name is Unity's; another hidden one may be the project's own (SoftMask's
             // `Hidden/UI/Default (SoftMaskable)`), whose queue and properties its file gives.
             var shader = BuiltinShaders.IsBuiltin(name)
                 ? BuiltinShaders.ByName(name)
                 : ProjectShaders.Find(name) ?? BuiltinShaders.ByName(name);
-            if (shader != null) s_ByName[name] = shader;
+            if (shader != null) s_ByName[name] = (Shader)AssetDatabaseRuntime.Reloaded(shader);
             return shader;
         }
 
@@ -600,6 +641,13 @@ namespace UnityEngine
             if (shader is not null && !string.IsNullOrEmpty(shader.m_Name)
                 && !(s_ByName.TryGetValue(shader.m_Name, out var existing) && existing))
                 s_ByName[shader.m_Name] = shader;
+        }
+
+        internal static void ReplaceRegistered(Shader previous, Shader replacement)
+        {
+            if (replacement is null || string.IsNullOrEmpty(replacement.m_Name)) return;
+            if (s_ByName.TryGetValue(replacement.m_Name, out var known) && ReferenceEquals(known, previous))
+                s_ByName[replacement.m_Name] = replacement;
         }
 
         /// <summary>Forgets a shader <see cref="Register"/> named (tests replace built-ins with stand-ins).</summary>
@@ -733,8 +781,8 @@ namespace UnityEngine
             return m_ById;
         }
 
-        Dictionary<int, ShaderPropertyInfo> m_ById;
-        int m_ByIdCount;
+        Dictionary<int, ShaderPropertyInfo> m_ById { get => m_State.m_ById; set => m_State.m_ById = value; }
+        int m_ByIdCount { get => m_State.m_ByIdCount; set => m_State.m_ByIdCount = value; }
 
         static readonly string[] s_TextureCompanionSuffixes = { "_ST", "_TexelSize", "_HDR" };
         internal static ReadOnlySpan<string> TextureCompanionSuffixes => s_TextureCompanionSuffixes;
@@ -758,8 +806,21 @@ namespace UnityEngine
             }
         }
 
-        internal (long Keys, long Words, bool MixedWords)? ProfilerPropertyLayout { get; private set; }
-        internal int ProfilerLayoutVersion { get; private set; }
+        internal (long Keys, long Words, bool MixedWords)? ProfilerPropertyLayout { get => m_State.m_ProfilerPropertyLayout; private set => m_State.m_ProfilerPropertyLayout = value; }
+        internal int ProfilerLayoutVersion { get => m_State.m_ProfilerLayoutVersion; private set => m_State.m_ProfilerLayoutVersion = value; }
+
+        internal void ResetRuntimeState()
+        {
+            if (m_MaximumLOD != -1)
+            {
+                m_MaximumLOD = -1;
+                s_LodEpoch++;
+            }
+            m_PassInfo = null;
+            m_PassInfoGeneration = -1;
+            m_SelectedQueue = null;
+            m_SelectedQueueKept = false;
+        }
 
         internal void PropertiesChanged(bool layoutKnown = false)
         {

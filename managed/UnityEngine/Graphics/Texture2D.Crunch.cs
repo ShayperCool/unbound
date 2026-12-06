@@ -9,9 +9,9 @@ namespace UnityEngine
     public sealed partial class Texture2D
     {
         bool SourceCrunch => m_SourceFormat is TextureFormat f && BlockFormats.IsCrunch(f);
-        byte[] m_CrunchBlocks;
-        ulong m_CrunchHash;
-        int m_CrunchArchiveLength = -1;
+        byte[] m_CrunchBlocks { get => m_State.m_CrunchBlocks; set => m_State.m_CrunchBlocks = value; }
+        ulong m_CrunchHash { get => m_State.m_CrunchHash; set => m_State.m_CrunchHash = value; }
+        int m_CrunchArchiveLength { get => m_State.m_CrunchArchiveLength; set => m_State.m_CrunchArchiveLength = value; }
 
         ReadOnlySpan<byte> CrunchArchive()
         {

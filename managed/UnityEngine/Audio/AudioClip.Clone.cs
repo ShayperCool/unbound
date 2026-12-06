@@ -21,7 +21,7 @@ namespace UnityEngine
             { Backend = backend; Handle = handle; Import = import; }
         }
 
-        SharedClipData m_SharedData;
+        SharedClipData m_SharedData { get => m_State.m_SharedData; set => m_State.m_SharedData = value; }
 
         internal Object CloneObject()
         {

@@ -143,29 +143,57 @@ namespace Unbound.Runtime
         /// SubShader's declared tag is not known.</summary>
         static LoadedFile ImportShader(AssetDatabaseRuntime.AssetInfo info)
         {
-            var bytes = System.IO.File.ReadAllBytes(info.File);
-            var source = new System.IO.StreamReader(new System.IO.MemoryStream(bytes), System.Text.Encoding.UTF8, true).ReadToEnd();
-            var declared = ShaderLab.Name(source);
-            var name = declared ?? System.IO.Path.GetFileNameWithoutExtension(info.Path);
             Shader shader;
             using (ObjectRegistry.AsAssets())
-                shader = Shader.Create(name, ShaderLab.Queue(source));
-            // The renderer knows a project shader by its content key: each file draws its own
-            // source when several declare one name (tests/projects/shadernames).
-            if (declared != null) shader.m_SourceKey = Shader.ContentKey(declared, bytes);
-            shader.m_AssetFile = info.File;
-            shader.m_Properties.Clear();
-            shader.m_Properties.AddRange(ShaderLab.Properties(source, out bool layoutKnown));
-            ShaderLab.Editors(source, shader);
-            shader.m_Fallback = ShaderLab.Fallback(source);
-            shader.m_FallbackParsed = true;
-            shader.PropertiesChanged(layoutKnown && declared != null);
+                shader = Shader.Create("", 2000);
+            ApplyShaderImport(shader, info);
             shader.IsPersistentAsset = true;
-            shader.m_ImporterTextures = ImporterTextures(info);
             Shader.Register(shader);
             var file = new LoadedFile { MainObject = shader };
             file.Objects[ShaderFileId] = shader;
             return file;
+        }
+
+        static void ApplyShaderImport(Shader shader, AssetDatabaseRuntime.AssetInfo info)
+        {
+            var bytes = System.IO.File.ReadAllBytes(info.File);
+            var source = new System.IO.StreamReader(new System.IO.MemoryStream(bytes), System.Text.Encoding.UTF8, true).ReadToEnd();
+            var declared = ShaderLab.Name(source);
+            var name = declared ?? System.IO.Path.GetFileNameWithoutExtension(info.Path);
+            shader.m_Name = name;
+            shader.m_RenderQueue = ShaderLab.Queue(source);
+            // The renderer knows a project shader by its content key: each file draws its own
+            // source when several declare one name (tests/projects/shadernames).
+            shader.m_SourceKey = declared != null ? Shader.ContentKey(declared, bytes) : null;
+            shader.m_AssetFile = info.File;
+            shader.m_Properties.Clear();
+            shader.m_Properties.AddRange(ShaderLab.Properties(source, out bool layoutKnown));
+            shader.m_CustomEditor = null;
+            shader.m_PipelineEditors.Clear();
+            ShaderLab.Editors(source, shader);
+            shader.m_Fallback = ShaderLab.Fallback(source);
+            shader.m_FallbackParsed = true;
+            shader.m_DefaultTextures.Clear();
+            shader.m_NonModifiableTextures.Clear();
+            shader.m_ImporterTextures = ImporterTextures(info);
+            shader.m_QueueFromSource = false;
+            shader.ResetCachedMessages();
+            shader.PropertiesChanged(layoutKnown && declared != null);
+        }
+
+        internal static bool ReloadShader(Shader shader, string guid)
+        {
+            AssetDatabaseRuntime.AssetInfo info;
+            try { info = AssetDatabaseRuntime.Info(guid); }
+            catch (Exception) { return false; }
+            if (info == null || string.IsNullOrEmpty(info.File) || !System.IO.File.Exists(info.File)) return false;
+            var oldName = shader.m_Name;
+            ApplyShaderImport(shader, info);
+            shader.ResetRuntimeState();
+            shader.SetHideFlagsQuietly(HideFlags.None);
+            if (!string.Equals(oldName, shader.m_Name, StringComparison.Ordinal))
+                Shader.Register(shader);
+            return true;
         }
 
         /// <summary>The textures a shader's .meta gives its materials: the ShaderImporter's

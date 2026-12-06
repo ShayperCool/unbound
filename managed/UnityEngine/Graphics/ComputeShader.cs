@@ -14,11 +14,24 @@ namespace UnityEngine
     [ClassId(72)]
     public sealed partial class ComputeShader : Object
     {
+        sealed class ComputeShaderState : Unbound.Runtime.ISharedAssetState
+        {
+            internal string m_File;
+            internal string[] m_Kernels = Array.Empty<string>();
+            internal readonly Dictionary<int, object> m_Values = new Dictionary<int, object>();
+            internal readonly Dictionary<(int Kernel, int Name), object> m_Bound = new Dictionary<(int, int), object>();
+            internal readonly HashSet<string> m_Keywords = new HashSet<string>();
+            internal readonly Dictionary<(int, string), (uint, uint, uint)> m_Threads = new Dictionary<(int, string), (uint, uint, uint)>();
+            internal UnityEditor.ShaderMessage[] m_CachedMessages;
+            internal bool m_MessagesLoaded;
+        }
+        readonly ComputeShaderState m_State = new ComputeShaderState();
+
         /// <summary>The file, as the engine's working directory sees it.</summary>
-        internal string m_File;
-        internal string[] m_Kernels = Array.Empty<string>();
-        internal UnityEditor.ShaderMessage[] m_CachedMessages;
-        internal bool m_MessagesLoaded;
+        internal string m_File { get => m_State.m_File; set => m_State.m_File = value; }
+        internal string[] m_Kernels { get => m_State.m_Kernels; set => m_State.m_Kernels = value; }
+        internal UnityEditor.ShaderMessage[] m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
+        internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
 
         internal void ResetCachedMessages()
         {
@@ -34,25 +47,45 @@ namespace UnityEngine
             m_Threads.Clear();
             ResetCachedMessages();
         }
-        readonly Dictionary<int, object> m_Values = new Dictionary<int, object>();
-        readonly Dictionary<(int Kernel, int Name), object> m_Bound = new Dictionary<(int, int), object>();
-        readonly HashSet<string> m_Keywords = new HashSet<string>();
-        readonly Dictionary<(int, string), (uint, uint, uint)> m_Threads = new Dictionary<(int, string), (uint, uint, uint)>();
+        Dictionary<int, object> m_Values => m_State.m_Values;
+        Dictionary<(int Kernel, int Name), object> m_Bound => m_State.m_Bound;
+        HashSet<string> m_Keywords => m_State.m_Keywords;
+        Dictionary<(int, string), (uint, uint, uint)> m_Threads => m_State.m_Threads;
 
         ComputeShader() { }
 
         static readonly Regex s_Kernel = new Regex(@"^[ \t]*#[ \t]*pragma[ \t]+kernel[ \t]+(\w+)", RegexOptions.Multiline);
+
+        static string[] ParseKernels(string source)
+        {
+            var kernels = new List<string>();
+            foreach (Match m in s_Kernel.Matches(source))
+                if (!kernels.Contains(m.Groups[1].Value)) kernels.Add(m.Groups[1].Value);
+            return kernels.ToArray();
+        }
 
         internal static ComputeShader FromFile(string file, string name, string source)
         {
             ComputeShader shader;
             using (ObjectRegistry.AsAssets())
                 shader = new ComputeShader { m_Name = name, m_File = file, IsPersistentAsset = true, hideFlags = HideFlags.NotEditable };
-            var kernels = new List<string>();
-            foreach (Match m in s_Kernel.Matches(source))
-                if (!kernels.Contains(m.Groups[1].Value)) kernels.Add(m.Groups[1].Value);
-            shader.m_Kernels = kernels.ToArray();
+            shader.m_Kernels = ParseKernels(source);
             return shader;
+        }
+
+        internal bool ReloadImported(string assetName)
+        {
+            if (string.IsNullOrEmpty(m_File) || !System.IO.File.Exists(m_File)) return false;
+            var source = System.IO.File.ReadAllText(m_File);
+            m_Kernels = ParseKernels(source);
+            m_Values.Clear();
+            m_Bound.Clear();
+            m_Keywords.Clear();
+            m_Threads.Clear();
+            ResetCachedMessages();
+            m_Name = assetName;
+            SetHideFlagsQuietly(HideFlags.NotEditable);
+            return true;
         }
 
         public int FindKernel(string name)

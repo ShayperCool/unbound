@@ -916,6 +916,14 @@ namespace Unbound.Runtime
         /// on Unity 6000.0.71f1. Other releases retain the unmeasured previous wrapper.</summary>
         internal static bool MaterialReloadWrappersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Resources.UnloadAsset across serialized and imported textures (Texture2D, Cubemap,
+        /// Texture2DArray, Texture3D), Sprite, Font, Shader, ComputeShader, AnimationClip, AudioClip,
+        /// shared-file assets, reload wrapper aliasing, unloaded FindObjectsOfTypeAll visibility, and
+        /// MonoScript / settings refusal, measured on Unity 6000.0.71f1
+        /// (tests/projects/unloadassetkinds). Other release families retain the earlier unmeasured
+        /// fallback behavior.</summary>
+        internal static bool UnloadAssetKindsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>The names a script sets on a material for which its shader has no property:
         /// listed by GetPropertyNames, arrays and texture scales among them, and dropped by a copy
         /// and a save (tests/projects/materialnames on Unity 6000.0.71f1). Other releases retain the

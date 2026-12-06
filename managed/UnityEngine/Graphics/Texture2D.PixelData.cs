@@ -14,13 +14,13 @@ namespace UnityEngine
         /// through a view are what the texture holds, until the texture is recreated, loses its
         /// CPU copy (its views stay valid over the bytes: <see cref="RetireStore"/>) or an engine
         /// path takes the cells back.</summary>
-        byte[] m_Store;
-        int[] m_StoreOffsets;
-        GCHandle m_StorePin;
-        AtomicSafetyHandle m_StoreSafety;
+        byte[] m_Store { get => m_State.m_Store; set => m_State.m_Store = value; }
+        int[] m_StoreOffsets { get => m_State.m_StoreOffsets; set => m_State.m_StoreOffsets = value; }
+        GCHandle m_StorePin { get => m_State.m_StorePin; set => m_State.m_StorePin = value; }
+        AtomicSafetyHandle m_StoreSafety { get => m_State.m_StoreSafety; set => m_State.m_StoreSafety = value; }
         /// <summary>The safety handle and pin of a store whose views outlive it (<see cref="RetireStore"/>).</summary>
-        AtomicSafetyHandle m_RetiredSafety;
-        GCHandle m_RetiredPin;
+        AtomicSafetyHandle m_RetiredSafety { get => m_State.m_RetiredSafety; set => m_State.m_RetiredSafety = value; }
+        GCHandle m_RetiredPin { get => m_State.m_RetiredPin; set => m_State.m_RetiredPin = value; }
 
         /// <summary>The stored bytes of a mip level (no copy, as in Unity).</summary>
         public unsafe NativeArray<T> GetPixelData<T>(int mipLevel) where T : struct
@@ -108,13 +108,13 @@ namespace UnityEngine
         void ReleaseStore()
         {
             ReleaseLiveStore();
-            TexturePixelStore.Release(ref m_RetiredSafety, ref m_RetiredPin);
+            TexturePixelStore.Release(ref m_State.m_RetiredSafety, ref m_State.m_RetiredPin);
         }
 
         /// <summary>Ends the store and its views; views kept by <see cref="RetireStore"/> stay.</summary>
         void ReleaseLiveStore()
         {
-            TexturePixelStore.Release(ref m_StoreSafety, ref m_StorePin);
+            TexturePixelStore.Release(ref m_State.m_StoreSafety, ref m_State.m_StorePin);
             m_Store = null;
             m_StoreOffsets = null;
         }
@@ -135,7 +135,7 @@ namespace UnityEngine
         {
             if (m_Store == null) return;
             TexturePixelStore.Complete(m_StoreSafety);
-            TexturePixelStore.Release(ref m_RetiredSafety, ref m_RetiredPin);
+            TexturePixelStore.Release(ref m_State.m_RetiredSafety, ref m_State.m_RetiredPin);
             m_RetiredSafety = m_StoreSafety;
             m_RetiredPin = m_StorePin;
             m_StoreSafety = default;

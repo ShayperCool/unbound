@@ -35,8 +35,8 @@ namespace UnityEngine
 
         /// <summary>While views of a block-compressed texture's blocks exist: per level, the hash
         /// of the blocks its pixel cells show.</summary>
-        ulong[] m_BlockCellHashes;
-        bool m_BlockCellsDirty;
+        ulong[] m_BlockCellHashes { get => m_State.m_BlockCellHashes; set => m_State.m_BlockCellHashes = value; }
+        bool m_BlockCellsDirty { get => m_State.m_BlockCellsDirty; set => m_State.m_BlockCellsDirty = value; }
 
         /// <summary>The pixel cells of a block-compressed texture are what its blocks decode to,
         /// as the Editor's pixel reads are (tests/projects/texturecompression write.*). The
