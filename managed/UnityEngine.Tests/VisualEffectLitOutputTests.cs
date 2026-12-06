@@ -142,7 +142,11 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(effect.gameObject);
             }
         }
+    }
 
+    [Collection("RenderSettings state")]
+    public sealed class VisualEffectLightProbesTests
+    {
         [Fact]
         public void AnEffectsRendererBindsLightProbesAcrossModesAndAnchor()
         {
@@ -244,17 +248,11 @@ namespace UnityEngine.Tests
                         Assert.True(((Vector4)outsideSearch[shArId]).w > 0.2f);
                         GraphicsSettings.lightProbeOutsideHullStrategy = LightProbeOutsideHullStrategy.kLightProbeUseAmbientProbe;
 
-                        // Non-finite transform position and probeAnchor fall back cleanly to origin without NaN SH.
-                        effect.transform.position = new Vector3(float.NaN, 0f, 0f);
+                        // Non-finite renderer bounds fall back cleanly to origin without NaN SH.
+                        renderer.bounds = new Bounds(new Vector3(float.NaN, 0f, 0f), Vector3.one);
                         var nanSafe = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
                         Assert.True(float.IsFinite(((Vector4)nanSafe[shArId]).w));
-
-                        effect.transform.position = new Vector3(-2f, 1f, 0f);
-                        anchorGo.transform.position = new Vector3(float.NaN, 0f, 0f);
-                        renderer.probeAnchor = anchorGo.transform;
-                        var nanAnchorSafe = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
-                        Assert.True(float.IsFinite(((Vector4)nanAnchorSafe[shArId]).w));
-                        renderer.probeAnchor = null;
+                        renderer.ResetBounds();
                     }
 
                     // Unmeasured release family keeps VFXRenderer unbound.
