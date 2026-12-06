@@ -1,0 +1,19 @@
+{
+  "commands": [
+    "python3 tests/projects/instancemultiplier/run.py check"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/CommandBuffer.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Graphics/GraphicsDraws.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/IndirectDraws.cs",
+    "managed/UnityEngine/Graphics/Procedural.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "tests/projects/nativegfx/",
+    "tests/projects/uitk/"
+  ]
+}
