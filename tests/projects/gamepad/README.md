@@ -90,3 +90,18 @@ Input System package (`SupportedDevices.md`: Pen on Linux = No): `penEventCount`
 returns `default(PenData)`, `ResetPenEvents`/`ClearLastPenContactEvent` are silent no-ops, all
 five enforce the main thread, and the virtual stylus produces no `Pen` or `Joystick` devices.
 Reference: `Reference/unity-6000.0.71f1/linux-pen.jsonl`.
+
+## macOS legacy pen input
+
+`macos_pen.py` records and checks macOS Unity 6000.0.71f1 behavior for legacy pen APIs
+(`Input.penEventCount`, `Input.GetPenEvent`, `Input.GetLastPenContactEvent`,
+`Input.ResetPenEvents`, `Input.ClearLastPenContactEvent`, `Input.stylusTouchSupported`,
+`Input.touchPressureSupported`), repeated calls after `ResetPenEvents`/`ClearLastPenContactEvent`,
+and main-thread enforcement on all seven APIs. On macOS Unity 6000.0.71f1 (two byte-identical
+windowed macOS Editor captures), legacy pen APIs deliver no events: `penEventCount` is 0,
+`GetPenEvent` throws `ArgumentException("Invalid pen event index.")` for any index (`-1`, `0`,
+`1`, `int.MaxValue`), `GetLastPenContactEvent` returns `default(PenData)`, `ResetPenEvents` and
+`ClearLastPenContactEvent` are silent no-ops, `stylusTouchSupported` and `touchPressureSupported`
+are `false`, and all seven enforce the main thread with `UnityException`. (Input System `Pen`
+device enumeration on macOS is separate from the legacy pen APIs and remains unmeasured.)
+Reference: `Reference/unity-6000.0.71f1/macos-pen.jsonl`.
