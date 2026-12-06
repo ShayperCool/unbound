@@ -69,8 +69,8 @@ namespace Unbound.Runtime
         internal int? CameraMemoryBytes { get; init; }
         internal int? MaterialMemoryBytes { get; init; }
         /// <summary>What a BatchRendererGroup procedural command of MeshTopology.Quads draws its
-        /// vertex ids as, the device having no quad primitive: a triangle list on Vulkan, points on
-        /// OpenGL Core (measured, Unity 6000.0.71f1 on the NVIDIA driver: tests/projects/brg
+        /// vertex ids as, the device having no quad primitive: a triangle list on Vulkan and Metal,
+        /// points on OpenGL Core (measured, Unity 6000.0.71f1: tests/projects/brg
         /// <c>procedural.c8</c>); null where unmeasured (such commands are warned about and not
         /// drawn).</summary>
         internal UnityEngine.MeshTopology? ProceduralQuads { get; init; }
@@ -362,6 +362,7 @@ namespace Unbound.Runtime
             Texture2DMemoryOverhead = (960, 960),
             CameraMemoryBytes = 4064,
             MaterialMemoryBytes = 1832,
+            ProceduralQuads = UnityEngine.MeshTopology.Triangles,
             MaxMsaaSamples = 4,
             DepthFetchInRenderPass = false,
             MaxTexture3DSize = 2048,
