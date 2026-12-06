@@ -23,11 +23,6 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
         internal ContactFlag Flags;
 
-        /// <summary>Unbound: this step the contact moves body A (B) not at all, its impulses still
-        /// computed with both bodies' masses (Collider2D force send and receive layers); set in the
-        /// pre-solve.</summary>
-        internal bool NoResponseA, NoResponseB;
-
         /// <summary>Unbound: whether BeginContact captured this contact under both colliders'
         /// <c>contactCaptureLayers</c> masks (tests/projects/contactcapturelayers2d).</summary>
         internal bool Captured;
@@ -76,7 +71,6 @@ namespace Unbound.Box2D.Dynamics.Contacts
         internal void Initialize(Fixture fixtureA, int indexA, Fixture fixtureB, int indexB)
         {
             Flags = ContactFlag.EnabledFlag;
-            NoResponseA = NoResponseB = false;
             Captured = false;
 
             FixtureA = fixtureA;
@@ -96,7 +90,6 @@ namespace Unbound.Box2D.Dynamics.Contacts
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal virtual void Reset()
         {
-            NoResponseA = NoResponseB = false;
             Captured = false;
             FixtureA = default;
             FixtureB = default;
