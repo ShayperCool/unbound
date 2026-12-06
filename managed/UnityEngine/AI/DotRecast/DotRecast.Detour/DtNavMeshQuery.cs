@@ -1621,6 +1621,19 @@ namespace DotRecast.Detour
         ///  @param[in]		maxStraightPath		The maximum number of points the straight path arrays can hold.  [Limit: > 0]
         ///  @param[in]		options				Query options. (see: #dtStraightPathOptions)
         /// @returns The status flags for the query.
+        /// Unbound: returns the moved surface owning a ground polygon, or null for unmoved surfaces
+        /// and off-mesh connections (which do not belong to a tile frame in Unity 6000.0.71f1).
+        DtSurface MovedGroundSurfaceOf(long polyRef)
+        {
+            if (m_nav.GetTileAndPolyByRef(polyRef, out var tile, out var poly).Failed()
+                || poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_GROUND)
+            {
+                return null;
+            }
+            var surface = tile.data.surface;
+            return surface != null && surface.moved ? surface : null;
+        }
+
         public virtual DtStatus FindStraightPath(RcVec3f startPos, RcVec3f endPos,
             Span<long> path, int pathSize,
             Span<DtStraightPath> straightPath, out int straightPathCount, int maxStraightPath,
@@ -1660,9 +1673,15 @@ namespace DotRecast.Detour
 
             if (pathSize > 1)
             {
-                RcVec3f portalApex = closestStartPos;
-                RcVec3f portalLeft = portalApex;
-                RcVec3f portalRight = portalApex;
+                // Unbound: Unity 6000.0.71f1 evaluates the funnel in the local frame of the current
+                // apex polygon's moved surface (world space on unmoved surfaces and off-mesh
+                // connections), transforming each newly emitted apex with the previous apex's
+                // surface before advancing the apex polygon (tests/projects/navpath place.links).
+                bool useApexFrame = m_nav.apexTileFunnelFrame;
+                DtSurface apexSurface = useApexFrame ? MovedGroundSurfaceOf(path[0]) : null;
+                RcVec3f portalApex = apexSurface != null ? apexSurface.ToLocal(closestStartPos) : closestStartPos;
+                RcVec3f portalLeft = closestStartPos;
+                RcVec3f portalRight = closestStartPos;
                 // Unbound: the funnel's sides as offsets from the apex (zero until a portal sets them).
                 RcVec3f leftSide = default;
                 RcVec3f rightSide = default;
@@ -1713,24 +1732,6 @@ namespace DotRecast.Detour
 
                             return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM | (straightPathCount >= maxStraightPath ? DtStatus.DT_BUFFER_TOO_SMALL : DtStatus.DT_STATUS_NOTHING);
                         }
-
-                        // If starting really close the portal, advance.
-                        if (i == 0)
-                        {
-                            var distSqr = DtUtils.DistancePtSegSqr2D(portalApex, left, right, out var t);
-                            if (distSqr < RcMath.Sqr(StartOnPortal))
-                            {
-                                // Unbound: a start at an off-mesh connection's start is that
-                                // connection's corner, so an agent standing there takes it (Unity's;
-                                // measured: tests/projects/navlinks startonlink).
-                                if (toType == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION && straightPathCount > 0)
-                                    straightPath[straightPathCount - 1] = new DtStraightPath(straightPath[straightPathCount - 1].pos,
-                                        DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION, path[i + 1]);
-                                // Unbound: the start stands for this portal's crossing.
-                                apexPoly = 1;
-                                continue;
-                            }
-                        }
                     }
                     else
                     {
@@ -1740,17 +1741,37 @@ namespace DotRecast.Detour
                         toType = DtPolyTypes.DT_POLYTYPE_GROUND;
                     }
 
+                    RcVec3f leftLocal = apexSurface != null ? apexSurface.ToLocal(left) : left;
+                    RcVec3f rightLocal = apexSurface != null ? apexSurface.ToLocal(right) : right;
+
+                    // If starting really close to the portal, advance.
+                    if (i == 0 && i + 1 < pathSize)
+                    {
+                        var distSqr = DtUtils.DistancePtSegSqr2D(portalApex, leftLocal, rightLocal, out var t);
+                        if (distSqr < RcMath.Sqr(StartOnPortal))
+                        {
+                            // Unbound: a start at an off-mesh connection's start is that
+                            // connection's corner, so an agent standing there takes it (Unity's;
+                            // measured: tests/projects/navlinks startonlink).
+                            if (toType == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION && straightPathCount > 0)
+                                straightPath[straightPathCount - 1] = new DtStraightPath(straightPath[straightPathCount - 1].pos,
+                                    DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION, path[i + 1]);
+                            // Unbound: the start stands for this portal's crossing.
+                            apexPoly = 1;
+                            continue;
+                        }
+                    }
+
                     // Unbound: Unity's funnel. The portal's ends as offsets from the apex (see
                     // FunnelOffset), in funnel order: a portal seen reversed from the apex has its
                     // offsets swapped but not its points, so a side that narrows to it, and a corner
                     // made there, take the point the portal gives on that side (navpath link.wide
                     // a3: a path leaving a wide link beyond its width turns at the far end of the
-                    // link's end; a ground portal seen reversed, behind the apex, is unmeasured);
-                    // a corner where the portal lies strictly beyond a side (a path
+                    // link's end); a corner where the portal lies strictly beyond a side (a path
                     // through a side's end exactly has none), tested on both sides before either
                     // narrows; a side narrows to a portal end on it or within it.
-                    var l = FunnelOffset(portalApex, left);
-                    var r = FunnelOffset(portalApex, right);
+                    var l = FunnelOffset(portalApex, leftLocal);
+                    var r = FunnelOffset(portalApex, rightLocal);
                     if (FunnelCross(l, r) < 0f)
                     {
                         (l, r) = (r, l);
@@ -1797,15 +1818,19 @@ namespace DotRecast.Detour
                             return stat;
                         }
 
-                        portalApex = corner;
-                        portalLeft = portalApex;
-                        portalRight = portalApex;
+                        portalApex = apexSurface != null ? apexSurface.ToLocal(corner) : corner;
+                        portalLeft = corner;
+                        portalRight = corner;
                         leftSide = default;
                         rightSide = default;
                         apexIndex = cornerIndex;
                         leftIndex = apexIndex;
                         rightIndex = apexIndex;
                         apexPoly = cornerIndex + 1;
+                        if (useApexFrame)
+                        {
+                            apexSurface = apexPoly < pathSize ? MovedGroundSurfaceOf(path[apexPoly]) : null;
+                        }
 
                         // Restart
                         i = apexIndex;
@@ -2471,6 +2496,8 @@ namespace DotRecast.Detour
             // it (ground polygons connect only within a surface, so the ray stays in it): a moved or
             // turned NavMesh stops it where it would where it was built, and its tile borders run
             // along x and z there (LinkContainsCrossing).
+            RcVec3f worldStartPos = startPos;
+            RcVec3f worldEndPos = endPos;
             DtSurface frame = tile.data.surface;
             if (frame != null && frame.moved)
             {
@@ -2486,6 +2513,9 @@ namespace DotRecast.Detour
             RcVec3f dir = RcVec3f.Subtract(endPos, startPos);
             hit.hitNormal = RcVec3f.Zero;
             float tStraight = 0f;
+            float costFrac = 0f;
+            bool useFractionalStraightCost = (options & DtRaycastOptions.UNBOUND_RAYCAST_STRAIGHT_COSTS) != 0
+                && m_nav.fractionalRaycastStraightCost;
 
             DtStatus status = DtStatus.DT_SUCCESS;
             nextTile = prevTile = tile;
@@ -2512,6 +2542,8 @@ namespace DotRecast.Detour
                 if (!intersects)
                 {
                     // Could not hit the polygon, keep the old t and report hit.
+                    if (useFractionalStraightCost)
+                        hit.pathCost = costFrac * RcVec3f.Distance(worldStartPos, worldEndPos);
                     hit.pathCount = n;
                     return DtStatus.DT_SUCCESS;
                 }
@@ -2541,8 +2573,15 @@ namespace DotRecast.Detour
                     float tEnd = Math.Min(hit.t, 1f);
                     if (tEnd > tStraight)
                     {
-                        hit.pathCost += filter.GetCost(RcVec.Mad(startPos, dir, tStraight), RcVec.Mad(startPos, dir, tEnd),
-                            curRef, tile, poly, curRef, tile, poly, curRef, tile, poly);
+                        if (useFractionalStraightCost)
+                        {
+                            costFrac += (tEnd - tStraight) * filter.GetAreaCost(poly.GetArea());
+                        }
+                        else
+                        {
+                            hit.pathCost += filter.GetCost(RcVec.Mad(startPos, dir, tStraight), RcVec.Mad(startPos, dir, tEnd),
+                                curRef, tile, poly, curRef, tile, poly, curRef, tile, poly);
+                        }
                         tStraight = tEnd;
                     }
                 }
@@ -2558,6 +2597,10 @@ namespace DotRecast.Detour
                     {
                         hit.pathCost += filter.GetCost(curPos, endPos, prevRef, prevTile, prevPoly, curRef, tile, poly,
                             curRef, tile, poly);
+                    }
+                    else if (useFractionalStraightCost)
+                    {
+                        hit.pathCost = costFrac * RcVec3f.Distance(worldStartPos, worldEndPos);
                     }
 
                     return status;
@@ -2639,6 +2682,8 @@ namespace DotRecast.Detour
                         hit.hitNormal = frame.ToWorldDirection(hit.hitNormal);
                     }
 
+                    if (useFractionalStraightCost)
+                        hit.pathCost = costFrac * RcVec3f.Distance(worldStartPos, worldEndPos);
                     hit.pathCount = n;
                     return status;
                 }
@@ -2656,6 +2701,8 @@ namespace DotRecast.Detour
                 // (Unity's: its hit and cost do not depend on how many polygons are recorded).
             }
 
+            if (useFractionalStraightCost)
+                hit.pathCost = costFrac * RcVec3f.Distance(worldStartPos, worldEndPos);
             hit.pathCount = n;
 
             return status;

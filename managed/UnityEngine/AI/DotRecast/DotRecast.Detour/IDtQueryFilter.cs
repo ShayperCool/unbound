@@ -28,5 +28,8 @@ namespace DotRecast.Detour
 
         float GetCost(RcVec3f pa, RcVec3f pb, long prevRef, DtMeshTile prevTile, DtPoly prevPoly, long curRef, DtMeshTile curTile,
             DtPoly curPoly, long nextRef, DtMeshTile nextTile, DtPoly nextPoly);
+
+        /// <summary>Unbound: per-area cost multiplier used by fractional straight-ray cost accumulation.</summary>
+        float GetAreaCost(int area);
     }
 }

@@ -118,6 +118,62 @@ namespace UnityEngine.Tests
             Assert.Equal(many[all.pathCount - 1], first.lastRef);
         }
 
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        public void FractionalStraightRaycastCostScalesFullRayLengthOnceOnMeasuredRelease(string release)
+        {
+            using var pinned = TestRelease.Pin(release);
+            // Rebuild a multi-tile uniform-cost floor under the pinned release so DtNavMesh picks up Compat.
+            var settings = NavMesh.GetSettingsByID(0);
+            settings.overrideTileSize = true;
+            settings.tileSize = 32;
+            var floor = NavMeshBuilder.BuildNavMeshData(settings, new List<NavMeshBuildSource>
+            {
+                Box(new Vector3(0f, -0.05f, 0f), new Vector3(30f, 0.1f, 30f), 0),
+                Box(new Vector3(0.037f, -0.05f, -2.447f), new Vector3(2f, 0.1f, 12f), Water),
+            }, new Bounds(Vector3.zero, new Vector3(34f, 4f, 34f)), Vector3.zero, Quaternion.identity);
+            var added = NavMesh.AddNavMeshData(floor);
+            try
+            {
+                NavMesh.RemoveNavMeshData(m_Data);
+                var surface = NavWorld.Get(0);
+                var uniformCosts = new float[32];
+                for (int i = 0; i < uniformCosts.Length; i++) uniformCosts[i] = 1f;
+                var filter = AreaFilter.Of(NavMesh.AllAreas, uniformCosts);
+                var from = new RcVec3f(-10.123f, 0.06666667f, -10.123f);
+                var to = new RcVec3f(10.456f, 0.06666667f, 10.456f);
+                Assert.True(NavMesh.Nearest(surface, NavMesh.V(from), new RcVec3f(1f, 1f, 1f), filter, out var start, out _));
+                var polyBuf = new long[64];
+                var hit = new DtRaycastHit { path = polyBuf, maxPath = polyBuf.Length };
+                Assert.True(surface.Query.Raycast(start, from, to, filter, DtRaycastOptions.UNBOUND_RAYCAST_STRAIGHT_COSTS, ref hit, 0).Succeeded());
+                Assert.True(hit.pathCount > 2);
+                float fullDist = RcVec3f.Distance(from, to);
+                if (Compat.NavMeshRaycastFractionalCostMeasured)
+                {
+                    // Fractional accumulation across uniform area cost 1 multiplies by fullDist once.
+                    Assert.Equal(fullDist, hit.pathCost);
+                }
+                else
+                {
+                    Assert.Equal(fullDist, hit.pathCost, 3);
+                }
+
+                // Mixed area cost control: raising Water cost to 4 increases the straight-ray cost
+                // proportionally to the fraction of the ray inside Water.
+                var waterCosts = (float[])uniformCosts.Clone();
+                waterCosts[Water] = 4f;
+                var waterFilter = AreaFilter.Of(NavMesh.AllAreas, waterCosts);
+                var waterHit = new DtRaycastHit { path = polyBuf, maxPath = polyBuf.Length };
+                Assert.True(surface.Query.Raycast(start, from, to, waterFilter, DtRaycastOptions.UNBOUND_RAYCAST_STRAIGHT_COSTS, ref waterHit, 0).Succeeded());
+                Assert.True(waterHit.pathCost > fullDist + 4f, $"expected water cost bump, got {waterHit.pathCost} vs {fullDist}");
+            }
+            finally
+            {
+                NavMesh.RemoveNavMeshData(added);
+            }
+        }
+
         /// <summary>A walker given the path round the water shortcuts across it when it costs it 1,
         /// keeps going round when the water costs it 10 (its own area cost weighs the straight way).
         /// The two start far apart, east of the strip (outside the probe's setup).</summary>

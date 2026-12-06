@@ -297,6 +297,8 @@ namespace Unbound.Runtime
                             exactStraightPathMerge = Compat.NavMeshStraightPathExactMergeMeasured,
                             projectPointLinkEnds = Compat.NavMeshPointLinkProjectionMeasured,
                             dotProductDetailHeight = Compat.NavMeshDotProductHeightMeasured,
+                            apexTileFunnelFrame = Compat.NavMeshStraightPathApexFrameMeasured,
+                            fractionalRaycastStraightCost = Compat.NavMeshRaycastFractionalCostMeasured,
                         },
                     };
                     surface.Mesh.Init(param, DtDetour.DT_VERTS_PER_POLYGON);
@@ -929,6 +931,8 @@ namespace Unbound.Runtime
         {
             return RcVec3f.Distance(pa, pb) * CostPerMetre(curTile, curPoly);
         }
+
+        public float GetAreaCost(int area) => Costs[area];
 
         /// <summary>A polygon's cost per metre: its area's; a link's cost modifier in place of its
         /// area's when that is zero or more (AI Navigation 2.0 manual, NavMeshLink Cost Modifier;
