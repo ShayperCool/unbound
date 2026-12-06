@@ -338,7 +338,13 @@ namespace UnityEditor
                 if (IsValidFolder(path))
                 {
                     if (Compat.AssetPostprocessorParityMeasured)
-                        AssetPostprocessing.PreprocessOnImport(path, guid);
+                    {
+                        string canonical = GUIDToAssetPath(guid);
+                        if (string.IsNullOrEmpty(canonical)) canonical = path;
+                        ImporterMeta.ClearNativeImportSettings(canonical);
+                        AssetImporter.Evict(canonical);
+                        AssetPostprocessing.PreprocessOnImport(canonical, guid);
+                    }
                 }
                 else if (!CompilesScripts(path))
                 {
@@ -346,15 +352,22 @@ namespace UnityEditor
                     bool unloaded = AssetDatabaseRuntime.LoadedOrNull(guid) == null;
                     string canonical = GUIDToAssetPath(guid);
                     if (string.IsNullOrEmpty(canonical)) canonical = path;
-                    if (Compat.AssetPostprocessorParityMeasured && NativeFormat(canonical)
-                        && (Kind(canonical) != "prefab" || !unloaded))
-                        AssetPostprocessing.PreprocessOnImport(canonical, guid);
                     if (!unloaded && Compat.PackageExtractCompressMeasured && Kind(canonical) == "model")
                         AssetImporter.Evict(canonical);
                     if (Compat.ImporterReimportMeasured)
                     {
                         ImporterMeta.ClearNativeImportSettings(canonical);
                         AssetImporter.Evict(canonical);
+                    }
+                    if (Compat.AssetPostprocessorParityMeasured && NativeFormat(canonical)
+                        && (Kind(canonical) != "prefab" || !unloaded))
+                    {
+                        if (!Compat.ImporterReimportMeasured)
+                        {
+                            ImporterMeta.ClearNativeImportSettings(canonical);
+                            AssetImporter.Evict(canonical);
+                        }
+                        AssetPostprocessing.PreprocessOnImport(canonical, guid);
                     }
                     if (!unloaded && Compat.PackageExtractCompressMeasured && IsModelImporterAsset(canonical))
                     {

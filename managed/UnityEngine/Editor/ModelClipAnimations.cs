@@ -34,7 +34,7 @@ namespace UnityEditor
         internal bool m_MaskSourceLoaded;
         AvatarMask m_MaskSource;
         AnimationEvent[] m_Events;
-        internal ObjectRef[] m_EventObjectRefs;
+        internal Dictionary<AnimationEvent, ObjectRef> m_UnresolvedEventRefs;
 
         public ModelImporterClipAnimation() { }
 
@@ -165,16 +165,15 @@ namespace UnityEditor
             if (item.Get("events") is { Kind: YKind.Seq } evSeq && evSeq.Items.Length > 0)
             {
                 var evs = new AnimationEvent[evSeq.Items.Length];
-                var refs = new ObjectRef[evSeq.Items.Length];
+                Dictionary<AnimationEvent, ObjectRef> unresolvedRefs = null;
                 for (int i = 0; i < evSeq.Items.Length; i++)
                 {
                     var e = evSeq.Items[i];
                     var objRef = e.Ref("objectReferenceParameter");
-                    refs[i] = objRef;
                     Object objParam = !objRef.IsNull && Native.IsReady
                         ? AssetDatabaseRuntime.Load(objRef.Guid, objRef.FileId, typeof(Object))
                         : null;
-                    evs[i] = new AnimationEvent
+                    var animEvent = new AnimationEvent
                     {
                         time = e.Float("time"),
                         functionName = e.Str("functionName"),
@@ -183,9 +182,15 @@ namespace UnityEditor
                         intParameter = e.Int("intParameter"),
                         objectReferenceParameter = objParam,
                     };
+                    evs[i] = animEvent;
+                    if (!objRef.IsNull && objParam == null)
+                    {
+                        unresolvedRefs ??= new Dictionary<AnimationEvent, ObjectRef>(ReferenceEqualityComparer.Instance);
+                        unresolvedRefs[animEvent] = objRef;
+                    }
                 }
                 clip.events = evs;
-                clip.m_EventObjectRefs = refs;
+                clip.m_UnresolvedEventRefs = unresolvedRefs;
             }
             if (item.Get("curves") is { Kind: YKind.Seq } curveSeq && curveSeq.Items.Length > 0)
             {
@@ -305,16 +310,18 @@ namespace UnityEditor
             SetFloat("additiveReferencePoseFrame", additiveReferencePoseFrame);
             if (m_Events != null && m_Events.Length > 0)
             {
-                var evItems = new YNode[m_Events.Length];
+                var evItems = new List<YNode>(m_Events.Length);
                 for (int i = 0; i < m_Events.Length; i++)
                 {
                     var e = m_Events[i];
+                    if (e == null) continue;
                     ObjectRef objRef = default;
                     if (e.objectReferenceParameter != null && AssetDatabaseRuntime.TryGetLocation(e.objectReferenceParameter, out var guid, out var fileId))
                         objRef = new ObjectRef(fileId, guid, 2);
-                    else if (e.objectReferenceParameter == null && m_EventObjectRefs != null && i < m_EventObjectRefs.Length)
-                        objRef = m_EventObjectRefs[i];
-                    evItems[i] = new YNode
+                    else if (e.objectReferenceParameter == null && m_UnresolvedEventRefs != null
+                        && m_UnresolvedEventRefs.TryGetValue(e, out var unresolvedRef))
+                        objRef = unresolvedRef;
+                    evItems.Add(new YNode
                     {
                         Kind = YKind.Map,
                         Keys = new[] { "time", "functionName", "data", "floatParameter", "intParameter", "messageOptions", "objectReferenceParameter" },
@@ -328,9 +335,9 @@ namespace UnityEditor
                             YNode.MakeScalar("0"),
                             RefNode(objRef),
                         },
-                    };
+                    });
                 }
-                Set("events", new YNode { Kind = YKind.Seq, Items = evItems });
+                Set("events", new YNode { Kind = YKind.Seq, Items = evItems.ToArray() });
             }
             else
             {
