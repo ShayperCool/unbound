@@ -323,7 +323,7 @@ namespace UnityEngine.Networking
             if (m_Disposed) throw new ObjectDisposedException(nameof(UnityWebRequest));
             if (m_Sent) throw new InvalidOperationException("UnityWebRequest has already been sent; cannot begin sending the request again");
             m_Sent = true;
-            m_Operation = new UnityWebRequestAsyncOperation { m_WebRequest = this };
+            m_Operation = AsyncOperation.Bind(new UnityWebRequestAsyncOperation { webRequest = this }, AsyncOperation.OperationCapabilities.None);
             m_Cancel = new CancellationTokenSource();
             // A handler with the response at hand (a cached AssetBundle) completes the request
             // without a transfer: no response code, nothing downloaded. It completes as a
@@ -792,17 +792,19 @@ namespace UnityEngine.Networking
     }
 
     /// <summary>Waits for a request: yield it in a coroutine or await it; webRequest is the request.</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class UnityWebRequestAsyncOperation : AsyncOperation
     {
-        internal UnityWebRequest m_WebRequest;
-
         public UnityWebRequestAsyncOperation() { }
 
-        public UnityWebRequest webRequest
+        UnityWebRequestAsyncOperation(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
         {
-            get => m_WebRequest;
-            internal set => m_WebRequest = value;
+            public static UnityWebRequestAsyncOperation ConvertToManaged(IntPtr ptr) => new UnityWebRequestAsyncOperation(ptr);
         }
+
+        public UnityWebRequest webRequest { get; internal set; }
     }
 
     /// <summary>Unity's URL and form encodings: escapes as lowercase %xx, spaces as '+'.</summary>

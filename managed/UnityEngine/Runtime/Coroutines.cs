@@ -15,10 +15,100 @@ namespace Unbound.Runtime
     /// turns false, checked when yielded and then each frame, in the next frame at the earliest. Routines stop when their behaviour is
     /// destroyed or its GameObject deactivated, not when the behaviour is disabled.
     /// </summary>
+    /// <summary>Runtime state for a started coroutine, referenced by <see cref="Coroutine.m_Ptr"/>.</summary>
+    internal sealed class CoroutineState
+    {
+        internal IntPtr Handle;
+        internal MonoBehaviour Owner;
+        internal string MethodName;
+        internal readonly Stack<IEnumerator> Stack = new Stack<IEnumerator>();
+        internal IEnumerator Root;
+        internal bool Done;
+        internal bool NativeAlive;
+        internal bool ManagedAlive;
+        internal CoroutineState Waiter;
+        object m_Waiting;
+        FrameTimedWait m_Timed;
+        int m_WaitFrame;
+
+        internal void Finish(bool resumeWaiter = false)
+        {
+            if (Done) return;
+            Done = true;
+            NativeAlive = false;
+            Stack.Clear();
+            m_Waiting = null;
+            Root = null;
+            Coroutines.OnNativeFinished(this);
+            var waiter = Waiter;
+            Waiter = null;
+            if (resumeWaiter && waiter != null && !waiter.Done)
+                Coroutines.Resume(waiter, this);
+        }
+
+        internal void Wait(object instruction)
+        {
+            m_WaitFrame = Time.frameCount;
+            switch (instruction)
+            {
+                case WaitForSeconds seconds:
+                    m_Waiting = instruction;
+                    m_Timed = FrameTimedWait.Start(seconds.m_Seconds);
+                    break;
+                case AsyncOperation operation when Compat.YieldWrapperMarshallingMeasured && operation.m_Ptr == IntPtr.Zero:
+                    // A bare AsyncOperation with zero m_Ptr waits one frame without throwing
+                    // (Unity 6000.0.71f1, tests/projects/yieldmarshalling).
+                    m_Waiting = null;
+                    break;
+                case AsyncOperation operation:
+                    m_Waiting = operation;
+                    if (!operation.isDone && (operation.WaiterInternal == null || operation.WaiterInternal.Done))
+                        operation.WaiterInternal = this;
+                    break;
+                case CoroutineState other:
+                    m_Waiting = other;
+                    if (Compat.YieldWrapperMarshallingMeasured && !other.Done && (other.Waiter == null || other.Waiter.Done))
+                        other.Waiter = this;
+                    break;
+                default:
+                    m_Waiting = instruction;
+                    break;
+            }
+        }
+
+        internal bool IsWaitingFor(object instruction) => ReferenceEquals(m_Waiting, instruction);
+
+        internal bool ReadyIn(Coroutines.Phase phase)
+        {
+            switch (m_Waiting)
+            {
+                case WaitForFixedUpdate _:
+                    return phase == Coroutines.Phase.FixedUpdate;
+                case WaitForEndOfFrame _:
+                    return phase == Coroutines.Phase.EndOfFrame;
+                case WaitForSeconds _:
+                    return phase == Coroutines.Phase.Update && m_Timed.IsOver;
+                case CoroutineState other:
+                    return phase == Coroutines.Phase.Update && other.Done;
+                case Coroutine otherHandle:
+                    return phase == Coroutines.Phase.Update && (Coroutines.Find(otherHandle.m_Ptr)?.Done ?? true);
+                case CustomYieldInstruction custom:
+                    if (phase != Coroutines.Phase.Update || Time.frameCount <= m_WaitFrame) return false;
+                    try { return !custom.keepWaiting; }
+                    catch (Exception e) { Debug.LogException(e, Owner); return true; }
+                case AsyncOperation operation:
+                    return phase == Coroutines.Phase.Update && operation.isDone;
+                default:
+                    // null and anything else: the next frame's Update phase.
+                    return phase == Coroutines.Phase.Update && Time.frameCount > m_WaitFrame;
+            }
+        }
+    }
+
     internal static class Coroutines
     {
-        // Runtime packing observed by tests/projects/yieldlayouts; the metadata exception
-        // retains the selected release's default-packing discrepancy.
+        // Runtime packing observed by tests/projects/yieldlayouts and tests/projects/yieldmarshalling;
+        // the metadata exceptions retain the selected release's default-packing discrepancy.
         internal const int YieldWrapperPacking = 8;
         internal enum Phase
         {
@@ -27,18 +117,60 @@ namespace Unbound.Runtime
             EndOfFrame,
         }
 
-        static readonly List<Coroutine> s_Running = new List<Coroutine>();
+        static readonly List<CoroutineState> s_Running = new List<CoroutineState>();
         // Reused by Run (the player loop's coroutine points, never nested).
-        static readonly List<Coroutine> s_Scan = new List<Coroutine>();
-        static readonly List<Coroutine> s_Due = new List<Coroutine>();
+        static readonly List<CoroutineState> s_Scan = new List<CoroutineState>();
+        static readonly List<CoroutineState> s_Due = new List<CoroutineState>();
+
+        static readonly object s_HandleLock = new object();
+        static readonly Dictionary<IntPtr, CoroutineState> s_ByPtr = new Dictionary<IntPtr, CoroutineState>();
+        static long s_NextHandle = 1;
+
+        internal static CoroutineState Find(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero) return null;
+            lock (s_HandleLock)
+                return s_ByPtr.TryGetValue(ptr, out var state) ? state : null;
+        }
+
+        internal static void Release(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero) return;
+            lock (s_HandleLock)
+            {
+                if (!s_ByPtr.TryGetValue(ptr, out var state)) return;
+                state.ManagedAlive = false;
+                if (!state.NativeAlive) s_ByPtr.Remove(ptr);
+            }
+        }
+
+        internal static void OnNativeFinished(CoroutineState state)
+        {
+            if (state.Handle == IntPtr.Zero) return;
+            lock (s_HandleLock)
+            {
+                if (!state.ManagedAlive) s_ByPtr.Remove(state.Handle);
+            }
+        }
 
         internal static Coroutine Start(MonoBehaviour owner, IEnumerator routine, string methodName)
         {
-            var c = new Coroutine { Owner = owner, MethodName = methodName, Root = routine };
-            c.Stack.Push(routine);
-            s_Running.Add(c);
-            Step(c);
-            return c;
+            var state = new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, NativeAlive = true };
+            state.Stack.Push(routine);
+            s_Running.Add(state);
+            Step(state);
+            if (state.Done)
+            {
+                s_Running.Remove(state);
+                return null;
+            }
+            lock (s_HandleLock)
+            {
+                state.Handle = new IntPtr(s_NextHandle++);
+                state.ManagedAlive = true;
+                s_ByPtr[state.Handle] = state;
+            }
+            return Coroutine.Create(state.Handle);
         }
 
         internal static void Stop(MonoBehaviour owner, IEnumerator routine)
@@ -50,7 +182,10 @@ namespace Unbound.Runtime
 
         internal static void Stop(MonoBehaviour owner, Coroutine routine)
         {
-            if (routine.Owner == (object)owner) routine.Finish();
+            var state = Find(routine.m_Ptr);
+            if (state == null) return;
+            if (Compat.YieldWrapperMarshallingMeasured || state.Owner == (object)owner)
+                state.Finish();
         }
 
         internal static void StopByName(MonoBehaviour owner, string methodName)
@@ -68,7 +203,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Advances the routine until it yields something to wait for, or ends.</summary>
-        static void Step(Coroutine c)
+        static void Step(CoroutineState c)
         {
             // Nested routines entered during this step: one that ends before ever waiting lets its
             // parent go on only in the next frame (measured: an IEnumerator that ends at once, a
@@ -100,7 +235,7 @@ namespace Unbound.Runtime
                     c.Stack.Pop();
                     if (c.Stack.Count == 0)
                     {
-                        c.Finish();
+                        c.Finish(resumeWaiter: Compat.YieldWrapperMarshallingMeasured);
                         return;
                     }
                     if (enteredNow != null && enteredNow.Contains(top))
@@ -125,6 +260,24 @@ namespace Unbound.Runtime
                     (enteredNow ??= new HashSet<IEnumerator>(ReferenceEqualityComparer.Instance)).Add(nested);
                     c.Stack.Push(nested);
                     continue;
+                }
+                if (current is Coroutine yieldedCoroutine)
+                {
+                    var target = Find(yieldedCoroutine.m_Ptr);
+                    if (Compat.YieldWrapperMarshallingMeasured)
+                    {
+                        if (yieldedCoroutine.m_Ptr == IntPtr.Zero)
+                        {
+                            c.Wait(null);
+                            return;
+                        }
+                        if (target == null || target.Done)
+                            continue;
+                        c.Wait(target);
+                        return;
+                    }
+                    c.Wait(target ?? (object)yieldedCoroutine);
+                    return;
                 }
                 c.Wait(current);
                 return;
@@ -157,11 +310,11 @@ namespace Unbound.Runtime
             s_Running.RemoveAll(s_IsDone);
         }
 
-        static readonly Predicate<Coroutine> s_IsDone = c => c.Done;
+        static readonly Predicate<CoroutineState> s_IsDone = c => c.Done;
 
         /// <summary>A routine waiting for <paramref name="operation"/> resumes now, as it completes
         /// (wherever in the frame that is), and then waits behind the routines already waiting.</summary>
-        internal static void Resume(Coroutine c, object operation)
+        internal static void Resume(CoroutineState c, object operation)
         {
             if (c.Done || !c.IsWaitingFor(operation)) return;
             Step(c);
@@ -169,7 +322,12 @@ namespace Unbound.Runtime
             if (!c.Done) s_Running.Add(c);
         }
 
-        internal static void Reset() => s_Running.Clear();
+        internal static void Reset()
+        {
+            s_Running.Clear();
+            lock (s_HandleLock)
+                s_ByPtr.Clear();
+        }
     }
 
     /// <summary>
@@ -321,64 +479,25 @@ namespace Unbound.Runtime
 
 namespace UnityEngine
 {
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public sealed partial class Coroutine : YieldInstruction
     {
-        internal MonoBehaviour Owner;
-        internal string MethodName;
-        internal readonly Stack<IEnumerator> Stack = new Stack<IEnumerator>();
-        internal IEnumerator Root;
-        internal bool Done;
-        object m_Waiting;
-        Unbound.Runtime.FrameTimedWait m_Timed;
-        int m_WaitFrame;
+        internal IntPtr m_Ptr;
 
-        internal Coroutine() { }
+        Coroutine() { }
 
-        internal void Finish()
+        internal static Coroutine Create(IntPtr ptr) => new Coroutine { m_Ptr = ptr };
+
+        ~Coroutine()
         {
-            Done = true;
-            Stack.Clear();
+            ReleaseCoroutine(m_Ptr);
         }
 
-        internal void Wait(object instruction)
-        {
-            m_Waiting = instruction;
-            m_WaitFrame = Time.frameCount;
-            switch (instruction)
-            {
-                case WaitForSeconds seconds:
-                    m_Timed = Unbound.Runtime.FrameTimedWait.Start(seconds.m_Seconds);
-                    break;
-                case AsyncOperation operation when !operation.isDone && (operation.m_Waiter == null || operation.m_Waiter.Done):
-                    operation.m_Waiter = this;
-                    break;
-            }
-        }
+        static void ReleaseCoroutine(IntPtr ptr) => Unbound.Runtime.Coroutines.Release(ptr);
 
-        internal bool IsWaitingFor(object instruction) => ReferenceEquals(m_Waiting, instruction);
-
-        internal bool ReadyIn(Unbound.Runtime.Coroutines.Phase phase)
+        internal static partial class BindingsMarshaller
         {
-            switch (m_Waiting)
-            {
-                case WaitForFixedUpdate _:
-                    return phase == Unbound.Runtime.Coroutines.Phase.FixedUpdate;
-                case WaitForEndOfFrame _:
-                    return phase == Unbound.Runtime.Coroutines.Phase.EndOfFrame;
-                case WaitForSeconds _:
-                    return phase == Unbound.Runtime.Coroutines.Phase.Update && m_Timed.IsOver;
-                case Coroutine other:
-                    return phase == Unbound.Runtime.Coroutines.Phase.Update && other.Done;
-                case CustomYieldInstruction custom:
-                    if (phase != Unbound.Runtime.Coroutines.Phase.Update || Time.frameCount <= m_WaitFrame) return false;
-                    try { return !custom.keepWaiting; }
-                    catch (Exception e) { Debug.LogException(e, Owner); return true; }
-                case AsyncOperation operation:
-                    return phase == Unbound.Runtime.Coroutines.Phase.Update && operation.isDone;
-                default:
-                    // null and anything else: the next frame's Update phase.
-                    return phase == Unbound.Runtime.Coroutines.Phase.Update && Time.frameCount > m_WaitFrame;
-            }
+            public static IntPtr ConvertToNative(Coroutine coroutine) => coroutine.m_Ptr;
         }
     }
 
@@ -421,9 +540,9 @@ namespace UnityEngine
 
     public partial class WaitForSecondsRealtime : CustomYieldInstruction
     {
-        float m_WaitUntilTime = -1f;
-
         public float waitTime { get; set; }
+
+        float m_WaitUntilTime = -1f;
 
         public override bool keepWaiting
         {
@@ -451,8 +570,27 @@ namespace UnityEngine
     public sealed partial class WaitUntil : CustomYieldInstruction
     {
         readonly Func<bool> m_Predicate;
+        readonly Action m_TimeoutCallback;
+        readonly WaitTimeoutMode m_TimeoutMode;
+        readonly double m_MaxExecutionTime = -1;
 
-        public override bool keepWaiting => !m_Predicate();
+        public override bool keepWaiting
+        {
+            get
+            {
+                if (m_MaxExecutionTime == -1)
+                    return !m_Predicate();
+                bool expired = Unbound.Runtime.Compat.YieldWrapperMarshallingMeasured
+                    ? GetTime() > m_MaxExecutionTime
+                    : GetTime() >= m_MaxExecutionTime;
+                if (expired)
+                {
+                    m_TimeoutCallback?.Invoke();
+                    return false;
+                }
+                return !m_Predicate();
+            }
+        }
 
         public WaitUntil(Func<bool> predicate)
         {
@@ -460,28 +598,67 @@ namespace UnityEngine
         }
 
         public WaitUntil(Func<bool> predicate, TimeSpan timeout, Action onTimeout, WaitTimeoutMode timeoutMode = WaitTimeoutMode.Realtime)
+            : this(predicate)
         {
-            var deadline = timeoutMode == WaitTimeoutMode.Realtime ? Time.realtimeSinceStartupAsDouble + timeout.TotalSeconds : Time.timeAsDouble + timeout.TotalSeconds;
-            m_Predicate = () =>
+            if (Unbound.Runtime.Compat.YieldWrapperMarshallingMeasured)
             {
-                if (predicate()) return true;
-                var now = timeoutMode == WaitTimeoutMode.Realtime ? Time.realtimeSinceStartupAsDouble : Time.timeAsDouble;
-                if (now >= deadline) { onTimeout?.Invoke(); return true; }
-                return false;
-            };
+                if (timeoutMode == WaitTimeoutMode.InGameTime && !Application.isPlaying)
+                    throw new ArgumentException("InGameTime mode is not supported in Editor in edit mode", nameof(timeoutMode));
+                if (timeout <= TimeSpan.Zero)
+                    throw new ArgumentException("Timeout must be greater than zero", nameof(timeout));
+                if (onTimeout == null)
+                    throw new ArgumentNullException(nameof(onTimeout), "Timeout callback must be specified");
+            }
+            m_TimeoutCallback = onTimeout;
+            m_TimeoutMode = timeoutMode;
+            m_MaxExecutionTime = GetTime() + timeout.TotalSeconds;
         }
+
+        double GetTime() => m_TimeoutMode == WaitTimeoutMode.InGameTime ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
     }
 
     public sealed partial class WaitWhile : CustomYieldInstruction
     {
         readonly Func<bool> m_Predicate;
+        readonly Action m_TimeoutCallback;
+        readonly WaitTimeoutMode m_TimeoutMode;
+        readonly double m_MaxExecutionTime = -1;
 
-        public override bool keepWaiting => m_Predicate();
+        public override bool keepWaiting
+        {
+            get
+            {
+                if (m_MaxExecutionTime == -1)
+                    return m_Predicate();
+                if (GetTime() > m_MaxExecutionTime)
+                {
+                    m_TimeoutCallback?.Invoke();
+                    return false;
+                }
+                return m_Predicate();
+            }
+        }
 
         public WaitWhile(Func<bool> predicate)
         {
             m_Predicate = predicate;
         }
+
+        public WaitWhile(Func<bool> predicate, TimeSpan timeout, Action onTimeout, WaitTimeoutMode timeoutMode = WaitTimeoutMode.Realtime)
+            : this(predicate)
+        {
+            if (timeoutMode == WaitTimeoutMode.InGameTime && !Application.isPlaying)
+                throw new ArgumentException("InGameTime mode is not supported in Editor in edit mode", nameof(timeoutMode));
+            if (timeout <= TimeSpan.Zero)
+                throw new ArgumentException("Timeout must be greater than zero", nameof(timeout));
+            if (onTimeout == null)
+                throw new ArgumentNullException(nameof(onTimeout), "Timeout callback must be specified");
+            m_TimeoutCallback = onTimeout;
+            m_TimeoutMode = timeoutMode;
+            m_MaxExecutionTime = GetTime() + timeout.TotalSeconds;
+        }
+
+        double GetTime() => m_TimeoutMode == WaitTimeoutMode.InGameTime ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
     }
 
 }

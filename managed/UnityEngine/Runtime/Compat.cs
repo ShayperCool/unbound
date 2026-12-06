@@ -167,6 +167,13 @@ namespace Unbound.Runtime
         // Build identity and versions saved through PlayerSettings (scenesave, build-identity).
         internal static bool ProjectBuildIdentityMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Yield wrapper marshalling and pointer ownership (Coroutine m_Ptr handle lifetime,
+        /// cross-behaviour StopCoroutine(Coroutine), immediate continuation on finished/stopped/completed
+        /// Coroutine yields, bare AsyncOperation one-frame yield, and WaitUntil/WaitWhile timeout
+        /// validation and expiry), measured on 6000.0.71f1 (tests/projects/yieldmarshalling). Other
+        /// release families retain the earlier coroutine and timeout fallbacks.</summary>
+        internal static bool YieldWrapperMarshallingMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>EditorSettings ETC texture compressor serialized offsets (+1 for Fast/Normal,
         /// +3 for Best) and preset helpers measured on 6000.0.71f1 (tests/projects/editorsettings
         /// es.etc.*). Other release families are unmeasured.</summary>

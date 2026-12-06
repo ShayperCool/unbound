@@ -23,27 +23,28 @@ namespace UnityEngine
     /// woken (Awake/OnEnable), then <see cref="AsyncOperation.completed"/>. Measured:
     /// tests/projects/instantiateasync.
     /// </summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class AsyncInstantiateOperation : AsyncOperation
     {
         internal Object[] m_Result;
-        internal readonly CancellationToken m_CancellationToken;
-        internal bool m_Cancelled;
-        /// <summary>Completed by its cancellation: awaiting it throws.</summary>
-        internal bool m_WasCancelled;
-        internal List<Instantiation.Prepared> m_Clones;
-        internal Transform m_Parent;
-        internal bool m_HasParent;
-        internal SceneHandle m_Scene;
-        internal bool m_WorldSpace;
-        internal Vector3[] m_Positions;
-        internal Quaternion[] m_Rotations;
+        CancellationToken m_CancellationToken;
 
         public AsyncInstantiateOperation() { }
 
-        protected AsyncInstantiateOperation(IntPtr ptr, CancellationToken cancellationToken)
+        protected AsyncInstantiateOperation(IntPtr ptr, CancellationToken cancellationToken) : base(ptr)
         {
             m_CancellationToken = cancellationToken;
         }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AsyncInstantiateOperation ConvertToManaged(IntPtr ptr) => new AsyncInstantiateOperation(ptr, CancellationToken.None);
+            public static IntPtr ConvertToNative(AsyncInstantiateOperation obj) => obj.m_Ptr;
+        }
+
+        internal CancellationToken CancellationTokenInternal => m_CancellationToken;
+
+        internal bool WasCancelledInternal => TryGetState<AsyncInstantiateState>()?.WasCancelled ?? false;
 
         internal static float IntegrationTimeMS { get; set; } = 2f;
 
@@ -51,20 +52,25 @@ namespace UnityEngine
         public Object[] Result => m_Result;
 
         /// <summary>True while the copies are ready but held by allowSceneActivation = false.</summary>
-        public bool IsWaitingForSceneActivation() { RequireOperation(); return !m_IsDone && !m_Cancelled && !allowSceneActivation; }
+        public bool IsWaitingForSceneActivation()
+        {
+            var state = RequireState();
+            bool cancelled = (state as AsyncInstantiateState)?.Cancelled ?? false;
+            return !state.IsDone && !cancelled && !allowSceneActivation;
+        }
 
         /// <summary>Integrates now, unless allowSceneActivation holds the operation.</summary>
         public void WaitForCompletion()
         {
-            RequireOperation();
-            if (!m_IsDone && allowSceneActivation) AsyncInstantiation.Integrate(this);
+            var state = RequireState();
+            if (!state.IsDone && allowSceneActivation) AsyncInstantiation.Integrate(this);
         }
 
         /// <summary>The operation completes with no result when it is next integrated.</summary>
         public void Cancel()
         {
-            RequireOperation();
-            if (!m_IsDone) m_Cancelled = true;
+            var state = RequireState();
+            if (!state.IsDone && state is AsyncInstantiateState inst) inst.Cancelled = true;
         }
 
         public static float GetIntegrationTimeMS() => IntegrationTimeMS;
@@ -83,6 +89,12 @@ namespace UnityEngine
     public partial class AsyncInstantiateOperation<T> : AsyncInstantiateOperation
     {
         internal AsyncInstantiateOperation(IntPtr ptr, CancellationToken cancellationToken) : base(ptr, cancellationToken) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AsyncInstantiateOperation<T> ConvertToManaged(IntPtr ptr) => new AsyncInstantiateOperation<T>(ptr, CancellationToken.None);
+            public static IntPtr ConvertToNative(AsyncInstantiateOperation<T> obj) => obj.m_Ptr;
+        }
 
         internal override Object[] CreateResultArray(int size) => (Object[])(object)new T[size];
 
@@ -120,7 +132,7 @@ namespace UnityEngine
                 if (Interlocked.Exchange(ref m_State.Consumed, 1) != 0)
                     throw new InvalidOperationException("Awaitable is in detached state");
                 m_Awaitable.GetAwaiter().GetResult();
-                if (m_Op.m_WasCancelled) throw new OperationCanceledException("Async operation canceled");
+                if (m_Op.WasCancelledInternal) throw new OperationCanceledException("Async operation canceled");
                 return m_Op.Result;
             }
         }
@@ -187,8 +199,9 @@ namespace UnityEngine
             if (count <= 0) throw new ArgumentException("Cannot call instantiate multiple with count less or equal to zero");
             if (original is ScriptableObject) throw new ArgumentException("Cannot call instantiate multiple for a ScriptableObject");
             ThrowIfNullArgument(original, "original");
-            var op = AsyncOperation.Bind(new AsyncInstantiateOperation<T>(IntPtr.Zero, cancellationToken), AsyncOperation.OperationCapabilities.SceneActivation);
-            AsyncInstantiation.Start(op, original, count, positions, rotations, parameters);
+            var state = new AsyncInstantiateState();
+            var op = AsyncOperation.BindState(new AsyncInstantiateOperation<T>(IntPtr.Zero, cancellationToken), state, AsyncOperation.OperationCapabilities.SceneActivation);
+            AsyncInstantiation.Start(op, state, original, count, positions, rotations, parameters);
             return op;
         }
 
@@ -214,6 +227,20 @@ namespace Unbound.Runtime
     using UnityEngine;
     using Object = UnityEngine.Object;
 
+    internal sealed class AsyncInstantiateState : AsyncOperationState
+    {
+        internal bool Cancelled;
+        /// <summary>Completed by its cancellation: awaiting it throws.</summary>
+        internal bool WasCancelled;
+        internal List<Instantiation.Prepared> Clones;
+        internal Transform Parent;
+        internal bool HasParent;
+        internal SceneHandle Scene;
+        internal bool WorldSpace;
+        internal Vector3[] Positions;
+        internal Quaternion[] Rotations;
+    }
+
     /// <summary>The pending InstantiateAsync operations, integrated in EarlyUpdate.UpdateAsyncInstantiate.</summary>
     internal static class AsyncInstantiation
     {
@@ -224,7 +251,7 @@ namespace Unbound.Runtime
             PlayerLoopDriver.Register(typeof(UnityEngine.PlayerLoop.EarlyUpdate.UpdateAsyncInstantiate), Run);
         }
 
-        internal static void Start(AsyncInstantiateOperation op, Object original, int count, ReadOnlySpan<Vector3> positions,
+        internal static void Start(AsyncInstantiateOperation op, AsyncInstantiateState state, Object original, int count, ReadOnlySpan<Vector3> positions,
             ReadOnlySpan<Quaternion> rotations, InstantiateParameters parameters)
         {
             var sourceGo = original as GameObject ?? (original as Component)?.m_GameObject;
@@ -233,18 +260,18 @@ namespace Unbound.Runtime
                 Debug.LogError("Cannot instantiate multiple objects that are not connected to GameObject, please use a loop over Instantiate");
                 throw new NullReferenceException();
             }
-            op.m_Parent = parameters.parent;
-            op.m_HasParent = (object)parameters.parent != null;
-            op.m_WorldSpace = parameters.worldSpace;
-            op.m_Scene = Instantiation.TargetScene(parameters.parent, parameters.scene);
-            op.m_Positions = positions.ToArray();
-            op.m_Rotations = rotations.ToArray();
-            op.m_Clones = new List<Instantiation.Prepared>(count);
+            state.Parent = parameters.parent;
+            state.HasParent = (object)parameters.parent != null;
+            state.WorldSpace = parameters.worldSpace;
+            state.Scene = Instantiation.TargetScene(parameters.parent, parameters.scene);
+            state.Positions = positions.ToArray();
+            state.Rotations = rotations.ToArray();
+            state.Clones = new List<Instantiation.Prepared>(count);
             for (int i = 0; i < count; i++)
-                op.m_Clones.Add(Instantiation.Prepare(original, sourceGo, op.m_Scene, " (Clone)"));
+                state.Clones.Add(Instantiation.Prepare(original, sourceGo, state.Scene, " (Clone)"));
             // The copies are ready: what is left is the integration.
-            op.m_Progress = 0.9f;
-            op.m_OnAllowActivation = () => Integrate(op);
+            state.Progress = 0.9f;
+            state.OnAllowActivation = () => Integrate(op);
             s_Pending.Add(op);
         }
 
@@ -256,7 +283,7 @@ namespace Unbound.Runtime
             var start = Stopwatch.GetTimestamp();
             foreach (var op in s_Pending.ToArray())
             {
-                if (op.m_IsDone || !op.allowSceneActivation) continue;
+                if (op.IsDoneInternal || !op.allowSceneActivation) continue;
                 Integrate(op);
                 if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= AsyncInstantiateOperation.IntegrationTimeMS) break;
             }
@@ -264,34 +291,35 @@ namespace Unbound.Runtime
 
         internal static void Integrate(AsyncInstantiateOperation op)
         {
-            if (op.m_IsDone || !s_Pending.Remove(op)) return;
-            var clones = op.m_Clones;
-            op.m_Clones = null;
-            op.m_OnAllowActivation = null;
+            var state = op.TryGetState<AsyncInstantiateState>();
+            if (state == null || state.IsDone || !s_Pending.Remove(op)) return;
+            var clones = state.Clones;
+            state.Clones = null;
+            state.OnAllowActivation = null;
             // A parent destroyed before the integration cancels it too.
-            if (op.m_Cancelled || op.m_CancellationToken.IsCancellationRequested || (op.m_HasParent && op.m_Parent == null))
+            if (state.Cancelled || op.CancellationTokenInternal.IsCancellationRequested || (state.HasParent && state.Parent == null))
             {
                 foreach (var clone in clones) Instantiation.Discard(clone);
-                op.m_WasCancelled = op.m_Cancelled || op.m_CancellationToken.IsCancellationRequested;
+                state.WasCancelled = state.Cancelled || op.CancellationTokenInternal.IsCancellationRequested;
                 op.Complete();
                 return;
             }
-            var parent = op.m_Parent;
-            var scene = parent != null ? parent.m_GameObject.m_Scene : op.m_Scene;
+            var parent = state.Parent;
+            var scene = parent != null ? parent.m_GameObject.m_Scene : state.Scene;
             if (parent == null && SceneRegistry.Get(scene) == null) scene = Instantiation.TargetScene(null, default);
             var result = op.CreateResultArray(clones.Count);
             for (int i = 0; i < clones.Count; i++)
             {
                 var clone = clones[i];
-                Vector3? position = op.m_Positions.Length > 0 ? op.m_Positions[i % op.m_Positions.Length] : (Vector3?)null;
-                Quaternion? rotation = op.m_Rotations.Length > 0 ? op.m_Rotations[i % op.m_Rotations.Length] : (Quaternion?)null;
-                if (parent != null && op.m_WorldSpace)
+                Vector3? position = state.Positions.Length > 0 ? state.Positions[i % state.Positions.Length] : (Vector3?)null;
+                Quaternion? rotation = state.Rotations.Length > 0 ? state.Rotations[i % state.Rotations.Length] : (Quaternion?)null;
+                if (parent != null && state.WorldSpace)
                 {
                     // World space keeps the world position and rotation but not the world scale.
                     position ??= clone.SourcePosition;
                     rotation ??= clone.SourceRotation;
                 }
-                Instantiation.Place(clone, parent, scene, false, !op.m_WorldSpace, position, rotation);
+                Instantiation.Place(clone, parent, scene, false, !state.WorldSpace, position, rotation);
                 result[i] = clone.Result;
             }
             Instantiation.Activate(clones);
