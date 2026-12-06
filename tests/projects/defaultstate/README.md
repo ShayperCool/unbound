@@ -1,5 +1,11 @@
 # Default state of implemented API types
 
+The Editor menus, events, and VersionControl slice adds 5 rows and 2 inventory entries for
+`UnityEditor.VersionControl.ChangeSets` (`class`, `Capacity`/`Count`/`Item` inherited from
+`List<ChangeSet>`) and `UnityEditor.VersionControl.ConfigField` (`no-public-parameterless-constructor`),
+appended before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`)
+that agree byte for byte; every earlier row and inventory entry is unchanged.
+
 The AssetPostprocessor parity slice adds 41 rows and 5 inventory entries for
 `UnityEditor.AssetImporters.CameraDescription` (`class`), `UnityEditor.AssetImporters.LightDescription`
 (`class`), `UnityEditor.ClipAnimationInfoCurve` (`struct`), `UnityEditor.ModelImporterClipAnimation`

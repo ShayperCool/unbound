@@ -1,0 +1,129 @@
+{"k":"menu.init.GameObject/Create Empty","v":"True:True"}
+{"k":"menu.init.GameObject/Create Empty Child","v":"True:True"}
+{"k":"menu.init.GameObject/Create Empty Parent","v":"True:False"}
+{"k":"menu.init.GameObject/3D Object/Cube","v":"True:True"}
+{"k":"menu.init.GameObject/3D Object/Sphere","v":"True:True"}
+{"k":"menu.init.GameObject/3D Object/Capsule","v":"True:True"}
+{"k":"menu.init.GameObject/3D Object/Cylinder","v":"True:True"}
+{"k":"menu.init.GameObject/3D Object/Plane","v":"True:True"}
+{"k":"menu.init.GameObject/3D Object/Quad","v":"True:True"}
+{"k":"menu.init.GameObject/Camera","v":"True:True"}
+{"k":"menu.init.GameObject/Light/Directional Light","v":"True:True"}
+{"k":"menu.init.GameObject/Light/Point Light","v":"True:True"}
+{"k":"menu.init.GameObject/Light/Spot Light","v":"True:True"}
+{"k":"menu.init.GameObject/Light/Area Light","v":"True:True"}
+{"k":"menu.init.Edit/Select All","v":"True:True"}
+{"k":"menu.init.Edit/Deselect All","v":"True:True"}
+{"k":"menu.init.Edit/Duplicate","v":"True:True"}
+{"k":"menu.init.Edit/Delete","v":"True:True"}
+{"k":"menu.init.Edit/Undo","v":"True:False"}
+{"k":"menu.init.Edit/Redo","v":"True:False"}
+{"k":"menu.init.Edit/Play","v":"True:True"}
+{"k":"menu.init.Edit/Pause","v":"True:True"}
+{"k":"menu.init.Edit/Step","v":"True:True"}
+{"k":"menu.init.Assets/Refresh","v":"True:True"}
+{"k":"menu.init.File/Save","v":"True:True"}
+{"k":"menu.init.File/Save Project","v":"True:True"}
+{"k":"menu.init.Unknown/NoSuchBuiltIn","v":"False:False"}
+{"k":"menu.go.empty1","v":"True:GameObject:True:0,0,0:Create GameObject"}
+{"k":"menu.go.empty2","v":"True:GameObject (1):Create GameObject (1)"}
+{"k":"menu.go.emptyChild","v":"True:GameObject:True:5:0,0,0"}
+{"k":"menu.go.emptyChildNoSel","v":"True:GameObject (2):True"}
+{"k":"menu.go.emptyParent.none","v":"False:False"}
+{"k":"menu.go.emptyParent.diffParent","v":"False:False"}
+{"k":"menu.go.emptyParent.siblings","v":"True:True"}
+{"k":"menu.go.3d.Cube","v":"True:Cube:Cube:True:BoxCollider"}
+{"k":"menu.go.3d.Sphere","v":"True:Sphere:Sphere:True:SphereCollider"}
+{"k":"menu.go.3d.Capsule","v":"True:Capsule:Capsule:True:CapsuleCollider"}
+{"k":"menu.go.3d.Cylinder","v":"True:Cylinder:Cylinder:True:CapsuleCollider"}
+{"k":"menu.go.3d.Plane","v":"True:Plane:Plane:True:MeshCollider"}
+{"k":"menu.go.3d.Quad","v":"True:Quad:Quad:True:MeshCollider"}
+{"k":"menu.go.camera","v":"True:Camera:True:True"}
+{"k":"menu.go.light.Directional Light","v":"True:Directional Light:Directional:None:50,330,0"}
+{"k":"menu.go.light.Point Light","v":"True:Point Light:Point:None:0,0,0"}
+{"k":"menu.go.light.Spot Light","v":"True:Spot Light:Spot:None:90,0,0"}
+{"k":"menu.go.light.Area Light","v":"True:Area Light:Rectangle:Soft:90,0,0"}
+{"k":"menu.edit.undoEmpty","v":"False:False:False:False"}
+{"k":"menu.edit.undoRedo","v":"True:True:0,0,0:True:True:7,8,9"}
+{"k":"menu.edit.keyWindowCmds","v":"True:False:True:1:True:0:True:True"}
+{"k":"menu.edit.pauseStep","v":"False:True:True:True:False:True:True:Paused,Unpaused,Paused,Unpaused"}
+{"k":"menu.assetsFile","v":"True:True:1:True"}
+{"k":"menu.override.static","v":"True:0:1:False"}
+{"k":"menu.override.dynamic","v":"True:0:1"}
+{"k":"menu.invalid.unknown","v":false}
+{"k":"menu.invalid.empty","v":false}
+{"k":"menu.invalid.null","v":"EX:NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"oce.createGO","v":"CreateGO:True:True|CreateGO:True:True"}
+{"k":"oce.clone","v":"True:True:False"}
+{"k":"oce.addComp","v":"Struct:True:True"}
+{"k":"oce.destroyComp","v":"Struct:True:True"}
+{"k":"oce.reparentToChild","v":"Parent:True:False->True:True"}
+{"k":"oce.childOrder","v":"ChildOrder:True:True"}
+{"k":"oce.reparentToRoot","v":"Parent:True:True->False:True"}
+{"k":"oce.rootOrder","v":"RootOrder:True:True"}
+{"k":"oce.moveScene","v":"Parent:True:False->False:False"}
+{"k":"oce.recordUnchanged","v":""}
+{"k":"oce.recordChanged","v":"GoProp:True:True"}
+{"k":"oce.performUndo","v":"GoProp:True:True"}
+{"k":"oce.performRedo","v":"GoProp:True:True"}
+{"k":"oce.completeUndo","v":"GoProp:True:True"}
+{"k":"oce.fullHierUndo","v":"StructHier:True:True"}
+{"k":"oce.createRuntimeSO","v":"CreateAsset:True:False:False"}
+{"k":"oce.modifyRuntimeSO","v":"AssetProp:True:False:False"}
+{"k":"oce.destroyRuntimeSO","v":"DestroyAsset:True:False:False"}
+{"k":"oce.createAsset","v":""}
+{"k":"oce.modifyAsset","v":"AssetProp:True:True:False"}
+{"k":"oce.deleteAsset","v":""}
+{"k":"oce.destroyChildGO","v":"DestroyGO:True:True:True"}
+{"k":"oce.destroyRootGO","v":"DestroyGO:True:False:True"}
+{"k":"oce.builder.count","v":11}
+{"k":"oce.builder.streamLen","v":"True:11"}
+{"k":"oce.builder.roundtrip","v":"True:True:True:True:True:True:True:True:True:True:True"}
+{"k":"oce.stream.wrongKind","v":"EX:InvalidOperationException:Asked for event kind CreateGameObjectHierarchy, but found ChangeScene instead."}
+{"k":"oce.stream.oobNeg","v":"EX:IndexOutOfRangeException:Index -1 is out of range of '11' Length."}
+{"k":"oce.stream.oobHigh","v":"EX:IndexOutOfRangeException:Index 11 is out of range of '11' Length."}
+{"k":"oce.stream.default","v":"False:0"}
+{"k":"conn.playmode.loopback","v":"False:0:False:False:0"}
+{"k":"conn.pc.blockTimeout","v":false}
+{"k":"conn.pc.blockEmpty","v":"EX:ArgumentException:Cant be Guid.Empty\nParameter name: messageId"}
+{"k":"conn.ec.callbacks","v":"1:42:Peer42:0:conn:42|msg:42:AA-BB-CC|disc:42"}
+{"k":"conn.pc.callbacks","v":"conn:7|msg:7:AA-BB-CC|disc:7"}
+{"k":"conn.native.defaults","v":"True:True"}
+{"k":"vcs.hasChangelistSupport","v":false}
+{"k":"vcs.configFields","v":0}
+{"k":"vcs.sel.empty","v":0}
+{"k":"vcs.sel.asset","v":"1:Assets/Scenes/Probe.unity"}
+{"k":"vcs.valid.add","v":false}
+{"k":"vcs.valid.submit","v":false}
+{"k":"vcs.valid.revert","v":"False:False"}
+{"k":"vcs.valid.lock","v":"False:False"}
+{"k":"vcs.valid.unlock","v":"False:False"}
+{"k":"vcs.valid.diff","v":false}
+{"k":"vcs.valid.resolve","v":false}
+{"k":"vcs.valid.deleteCS","v":false}
+{"k":"vcs.task.add","v":"False|2|0|0|-1|||Error:Cannot add files in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot add files in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.delete","v":"False|2|0|0|-1|||Error:Cannot delete files in offline mode. Please connect to the server or enable \"Work Offline\".\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot delete files in offline mode. Please connect to the server or enable \"Work Offline\".\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.move","v":"False|2|0|0|-1|||Error:Cannot rename/move files in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot rename/move files in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.lock","v":"EX:UnityException:Current VCS plugin does not support locking."}
+{"k":"vcs.task.unlock","v":"EX:UnityException:Current VCS plugin does not support locking."}
+{"k":"vcs.task.revert","v":"False|2|0|0|-1|||Error:Cannot revert files in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot revert files in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.submit","v":"False|2|0|0|-1|||Error:Cannot submit changesets in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot submit changesets in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.diffHead","v":"False|2|0|0|-1|||Error:Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.resolve","v":"False|2|0|0|-1|||Error:Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.merge","v":"False|2|0|0|-1|||Error:Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot diff files against head in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.changeSets","v":"False|2|0|0|-1|||Error:ChangeSets|logs=Error:Version Control: ChangeSets"}
+{"k":"vcs.task.changeSetDesc","v":"False|2|0|0|-1|||Error:ChangeSetDescription|logs=Error:Version Control: ChangeSetDescription"}
+{"k":"vcs.task.changeSetStatus","v":"False|2|0|0|-1|||Error:ChangeSetStatus|logs=Error:Version Control: ChangeSetStatus"}
+{"k":"vcs.task.changeSetMove","v":"False|2|0|0|-1|||Error:Cannot move changeset files in offline mode\nAssets/Scenes/Probe.unity|logs=Error:Version Control: Cannot move changeset files in offline mode\nAssets/Scenes/Probe.unity"}
+{"k":"vcs.task.deleteCS","v":"False|2|0|0|-1|||Error:Cannot delete changesets in offline mode|logs=Error:Version Control: Cannot delete changesets in offline mode"}
+{"k":"vcs.task.incoming","v":"False|2|0|0|-1|||Error:Incoming|logs=Error:Version Control: Incoming"}
+{"k":"vcs.task.incomingCS","v":"False|2|0|0|-1|||Error:IncomingChangeSetAssets|logs=Error:Version Control: IncomingChangeSetAssets"}
+{"k":"vcs.task.updateSettings","v":"True|1|0|0|-1||||logs="}
+{"k":"vcs.task.warnTask","v":"True|1|0|0|-1|||Warning:w-test|logs=Warning:Version Control: w-test"}
+{"k":"vcs.task.errTask","v":"False|2|0|0|-1|||Error:e-test|logs=Error:Version Control: e-test"}
+{"k":"vcs.task.props","v":"123:-1:-1:"}
+{"k":"vcs.task.disposed","v":"ok"}
+{"k":"vcs.presubmit.block","v":"True|1|0|0|-1|||Warning:User-created pre-submit callback has blocked this changeset submission.|logs=Warning:Version Control: User-created pre-submit callback has blocked this changeset submission.|calls=1"}
+{"k":"vcs.presubmit.throw","v":"False|2|0|0|-1|||Error:User-created pre-submit callback has raised an exception and this submission will be blocked. Exception Message: sub-boom|logs=Error:Version Control: User-created pre-submit callback has raised an exception and this submission will be blocked. Exception Message: sub-boom"}
+{"k":"vcs.changeset.ctors","v":":-1|my-desc:-1|my-desc:42|my-desc:42"}
+{"k":"complete","v":true}
