@@ -83,6 +83,8 @@ namespace UnityEngine
         {
             Update(input->ScreenWidth, input->ScreenHeight);
             WindowToRendering(ref input->MouseX, ref input->MouseY);
+            if (input->WarpApplied != 0)
+                WindowToRendering(ref input->WarpX, ref input->WarpY);
             input->ScreenWidth = s_Width;
             input->ScreenHeight = s_Height;
         }
@@ -665,15 +667,7 @@ namespace UnityEngine
         internal static Vector3 s_MousePosition;
         static Vector3 s_PreviousMouse;
         static Vector2 s_MouseDelta;
-        static bool s_WarpPending;
         static Vector2 s_Scroll;
-
-        /// <summary>Records that <c>Mouse.WarpCursorPosition</c> requested an OS warp for the
-        /// next frame on macOS 6000.0 so the warp jump does not become a synthetic mouse delta.</summary>
-        internal static void MarkCursorWarpPending() => s_WarpPending = true;
-
-        /// <summary>Clears any pending cursor-warp delta suppression (tests).</summary>
-        internal static void ResetCursorWarpForTests() => s_WarpPending = false;
         static string s_InputString = "";
         static bool s_AnyKeyDown;
         // Each name's entries: Unity reads them all (a key entry and a joystick entry of
@@ -764,12 +758,13 @@ namespace UnityEngine
                 s_Keys[i] = s_Held[i] || s_KeysDown[i];
                 if (s_KeysDown[i]) s_AnyKeyDown = true;
             }
-            bool warped = s_WarpPending;
-            s_WarpPending = false;
             s_PreviousMouse = s_MousePosition;
             // The native side reports pixels from the top-left; Unity counts from the bottom-left.
             s_MousePosition = new Vector3(input->MouseX, Screen.height - input->MouseY, 0f);
-            s_MouseDelta = Time.frameCount <= 1 || warped ? Vector2.zero : (Vector2)(s_MousePosition - s_PreviousMouse);
+            var deltaOrigin = input->WarpApplied != 0
+                ? new Vector3(input->WarpX, Screen.height - input->WarpY, 0f)
+                : s_PreviousMouse;
+            s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
             // A locked cursor stays put (or at the window's edge): the mouse's raw motion moves it.
             if (Cursor.lockState == CursorLockMode.Locked && input->RawMotion != 0)
                 s_MouseDelta = new Vector2(input->RawMotionX, -input->RawMotionY);

@@ -122,7 +122,8 @@ use std::ffi::c_void;
 /// 103: `unwrap_per_triangle_uv` (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
 /// 104: the `DefaultRenderingLayer` render command (pipeline-level default `unity_RenderingLayer`).
 /// 105: `video_audio_pull` (allocation-free pull of decoded video audio frames for `APIOnly`).
-pub const NATIVE_API_VERSION: u32 = 105;
+/// 106: host-confirmed cursor warp baseline (`warp_applied`, `warp_x`, `warp_y`) at the end of `FrameInput`.
+pub const NATIVE_API_VERSION: u32 = 106;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

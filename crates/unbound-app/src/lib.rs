@@ -94,6 +94,9 @@ pub struct AppOptions {
     /// Remote play: the session the window's frames go to and whose viewers' input joins the
     /// window's.
     pub remote: Option<Arc<unbound_remote::Session>>,
+    /// True when the project's Unity release family has measured macOS cursor-warp behaviour
+    /// (`MeasuredFamily::Unity6000_0`). Unmeasured families retain the prior in-window window path.
+    pub mac_warp_measured: bool,
 }
 
 impl Default for AppOptions {
@@ -108,6 +111,7 @@ impl Default for AppOptions {
             shader_roots: Vec::new(),
             shader_compiler: None,
             remote: None,
+            mac_warp_measured: false,
         }
     }
 }
@@ -134,6 +138,12 @@ struct Driver {
     cursor_images: CursorImages,
     /// Whether a warp outside the window was reported (once).
     warp_outside_warned: bool,
+    /// True when the project's Unity release family has measured macOS cursor-warp behaviour.
+    mac_warp_measured: bool,
+    /// Post-warp cursor position (window physical pixels from the top left) confirmed by the host
+    /// after applying a measured warp at the end of the previous frame; delivered once on the next
+    /// frame's `FrameInput` so input backends exclude the warp jump while keeping physical motion.
+    applied_warp: Option<Vec2>,
 }
 
 impl Driver {
@@ -266,6 +276,8 @@ pub fn run(
         cursor_released: false,
         cursor_images: CursorImages::default(),
         warp_outside_warned: false,
+        mac_warp_measured: options.mac_warp_measured,
+        applied_warp: None,
     });
     app.insert_resource(RunSettings {
         screenshot: options.screenshot.clone(),
@@ -441,20 +453,32 @@ fn drive(
             _ => {}
         }
     }
-    // On macOS, query AppKit directly every frame so the pointer tracks in-window, outside-window,
-    // post-warp (CGWarpMouseCursorPosition does not emit NSEvents), and locked-cursor warps
-    // accurately (matches the macOS Unity 6000.0.71f1 Editor, tests/projects/initialpointer and
-    // tests/projects/inputplatform macos_warp.py). Elsewhere, Bevy supplies the pointer while it is
-    // over the window and the last position stays otherwise.
+    // On measured macOS families (6000.0), query AppKit directly every frame so the pointer tracks
+    // in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit NSEvents), and
+    // locked-cursor warps accurately (matches the macOS Unity 6000.0.71f1 Editor,
+    // tests/projects/initialpointer and tests/projects/inputplatform macos_warp.py). Elsewhere,
+    // Bevy supplies the pointer while it is over the window and AppKit supplies the unlocked
+    // pointer outside the window (Q710).
     let mut pointer_known = true;
-    let host_position = handles
-        .single()
-        .ok()
-        .and_then(|handle| host_pointer::position(host_pointer::PointerWindow::of(handle)));
+    let host_position = if driver.mac_warp_measured {
+        handles
+            .single()
+            .ok()
+            .and_then(|handle| host_pointer::position(host_pointer::PointerWindow::of(handle)))
+    } else {
+        None
+    };
     if let Some((x, y)) = host_position {
         driver.mouse = Vec2::new(x as f32, y as f32);
     } else if let Some(position) = window.physical_cursor_position() {
         driver.mouse = position;
+    } else if !cursors
+        .single()
+        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked)
+        && let Ok(handle) = handles.single()
+        && let Some((x, y)) = host_pointer::position(host_pointer::PointerWindow::of(handle))
+    {
+        driver.mouse = Vec2::new(x as f32, y as f32);
     } else {
         pointer_known = false;
     }
@@ -501,6 +525,7 @@ fn drive(
         }
         driver.remote.key_events = events;
     }
+    let applied_warp = driver.applied_warp.take();
     let input = FrameInput {
         real_delta_time: dt,
         screen_width: window.physical_width() as i32,
@@ -525,6 +550,9 @@ fn drive(
         display_version: unbound_runtime::display::version(),
         ime_version: unbound_runtime::ime::version(),
         pointer_known: i32::from(pointer_known),
+        warp_applied: i32::from(applied_warp.is_some()),
+        warp_x: applied_warp.map_or(0.0, |p| p.x),
+        warp_y: applied_warp.map_or(0.0, |p| p.y),
         fixed_step: 0.0,
     };
     let keep_going = driver.inner.frame(&input);
@@ -566,10 +594,11 @@ fn drive(
                     .ok()
                     .map(host_pointer::PointerWindow::of)
                     .unwrap_or(host_pointer::PointerWindow::None);
-                warp_cursor(
+                driver.applied_warp = warp_cursor(
                     &mut window,
                     pointer_window,
                     warp,
+                    driver.mac_warp_measured,
                     &mut driver.warp_outside_warned,
                 );
             }
@@ -683,18 +712,51 @@ impl CursorImages {
 }
 
 /// `Mouse.WarpCursorPosition`: Unity's screen coordinates (window pixels from the bottom left).
-/// On macOS, warps directly through AppKit/CoreGraphics so coordinates outside the window and
-/// locked cursors are honored without re-associating mouse movement. Elsewhere, Bevy moves the
-/// system's cursor when the window's cursor position changes, only to a position inside the
-/// window; one outside is reported (once) and not applied.
+/// On measured macOS families (`mac_warp_measured && warp.mac_measured`), warps directly through
+/// AppKit/CoreGraphics so coordinates outside the window and locked cursors are honored without
+/// re-associating mouse movement, returning the host-confirmed post-warp position (window pixels
+/// from the top left) for the next frame's delta baseline. Elsewhere (Linux and unmeasured macOS
+/// release families), Bevy moves the system's cursor when the window's cursor position changes,
+/// only to a position inside the window; one outside is reported (once) and not applied.
 fn warp_cursor(
     window: &mut Window,
     pointer_window: host_pointer::PointerWindow,
-    [x, y]: [f64; 2],
+    warp: unbound_runtime::cursor::CursorWarp,
+    mac_warp_measured: bool,
     warned: &mut bool,
-) {
-    if host_pointer::warp(pointer_window, x, y).is_some() {
-        return;
+) -> Option<Vec2> {
+    warp_cursor_with(
+        window,
+        warp,
+        mac_warp_measured,
+        warned,
+        |x, y| host_pointer::warp(pointer_window, x, y),
+        || host_pointer::position(pointer_window),
+    )
+}
+
+fn warp_cursor_with(
+    window: &mut Window,
+    warp: unbound_runtime::cursor::CursorWarp,
+    mac_warp_measured: bool,
+    warned: &mut bool,
+    host_warp: impl FnOnce(f64, f64) -> Option<bool>,
+    host_position: impl FnOnce() -> Option<(f64, f64)>,
+) -> Option<Vec2> {
+    let [x, y] = warp.position;
+    if mac_warp_measured && warp.mac_measured {
+        match host_warp(x, y) {
+            Some(true) => {
+                let landed = host_position()
+                    .map(|(px, py)| Vec2::new(px as f32, py as f32))
+                    .unwrap_or_else(|| {
+                        Vec2::new(x as f32, (f64::from(window.physical_height()) - y) as f32)
+                    });
+                return Some(landed);
+            }
+            Some(false) => return None,
+            None => {}
+        }
     }
     let width = f64::from(window.physical_width());
     let height = f64::from(window.physical_height());
@@ -708,6 +770,7 @@ fn warp_cursor(
              Unbound moves the cursor only within the window, this warp and later ones outside it are ignored"
         );
     }
+    None
 }
 
 /// Unity's `CursorLockMode` as a grab mode.
@@ -928,5 +991,122 @@ mod cursor_image_tests {
             }
         }
         assert_eq!(assets.len(), 40);
+    }
+}
+
+#[cfg(test)]
+mod warp_cursor_tests {
+    use super::*;
+    use unbound_runtime::cursor::CursorWarp;
+
+    fn test_window() -> Window {
+        Window {
+            resolution: WindowResolution::new(640, 360).with_scale_factor_override(1.0),
+            ..default()
+        }
+    }
+
+    #[test]
+    fn unmeasured_family_uses_window_path_and_ignores_outside_warps() {
+        let mut window = test_window();
+        let mut warned = false;
+        let mut host_called = false;
+
+        // In-window warp goes through Bevy's window cursor position (top-left Y).
+        let applied = warp_cursor_with(
+            &mut window,
+            CursorWarp {
+                position: [120.0, 80.0],
+                mac_measured: true,
+            },
+            false,
+            &mut warned,
+            |_, _| {
+                host_called = true;
+                Some(true)
+            },
+            || Some((120.0, 280.0)),
+        );
+        assert!(applied.is_none());
+        assert!(!host_called);
+        assert!(!warned);
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(120.0, 280.0))
+        );
+
+        // Outside-window warp is ignored and warns once; window cursor position stays unchanged.
+        let applied_out = warp_cursor_with(
+            &mut window,
+            CursorWarp {
+                position: [-40.0, 80.0],
+                mac_measured: true,
+            },
+            false,
+            &mut warned,
+            |_, _| {
+                host_called = true;
+                Some(true)
+            },
+            || Some((-40.0, 280.0)),
+        );
+        assert!(applied_out.is_none());
+        assert!(!host_called);
+        assert!(warned);
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(120.0, 280.0))
+        );
+    }
+
+    #[test]
+    fn measured_macos_path_warps_outside_window_and_returns_host_baseline() {
+        let mut window = test_window();
+        let mut warned = false;
+        let mut warped_to = None;
+
+        let applied = warp_cursor_with(
+            &mut window,
+            CursorWarp {
+                position: [-40.0, 400.0],
+                mac_measured: true,
+            },
+            true,
+            &mut warned,
+            |x, y| {
+                warped_to = Some((x, y));
+                Some(true)
+            },
+            || Some((-40.0, -40.0)),
+        );
+        assert_eq!(warped_to, Some((-40.0, 400.0)));
+        assert_eq!(applied, Some(Vec2::new(-40.0, -40.0)));
+        assert!(!warned);
+        // Never touches Bevy's window cursor position (which would re-associate a locked cursor on macOS).
+        assert_eq!(window.physical_cursor_position(), None);
+    }
+
+    #[test]
+    fn host_returning_none_falls_back_to_window_path() {
+        let mut window = test_window();
+        let mut warned = false;
+
+        let applied = warp_cursor_with(
+            &mut window,
+            CursorWarp {
+                position: [200.0, 100.0],
+                mac_measured: true,
+            },
+            true,
+            &mut warned,
+            |_, _| None,
+            || None,
+        );
+        assert!(applied.is_none());
+        assert!(!warned);
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(200.0, 260.0))
+        );
     }
 }

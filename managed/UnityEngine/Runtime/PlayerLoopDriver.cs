@@ -47,6 +47,13 @@ namespace Unbound.Runtime
         /// no current position for it, whatever the reason (headless, a Linux window before the
         /// pointer moves or while it is outside, a locked cursor).</summary>
         internal int PointerKnown;
+        /// <summary>1 when the host applied a measured cursor warp after the previous frame;
+        /// <see cref="WarpX"/> and <see cref="WarpY"/> give the host-confirmed post-warp pointer
+        /// position in window pixels from the top left so input backends exclude the warp jump
+        /// while preserving subsequent physical mouse motion.</summary>
+        internal int WarpApplied;
+        internal float WarpX;
+        internal float WarpY;
     }
 
     /// <summary>A key press or release; <see cref="TextStart"/> and <see cref="TextLength"/> are

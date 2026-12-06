@@ -147,6 +147,12 @@ pub struct FrameInput {
     /// current position for it, whatever the reason (headless, a Linux window before the pointer
     /// moves or while it is outside, a locked cursor).
     pub pointer_known: i32,
+    /// 1 when the host applied a measured cursor warp after the previous frame; `warp_x` and
+    /// `warp_y` give the post-warp pointer position in window physical pixels from the top left so
+    /// input backends exclude the warp jump while preserving physical mouse motion since the warp.
+    pub warp_applied: i32,
+    pub warp_x: f32,
+    pub warp_y: f32,
 }
 
 /// A key press or release; the layout matches `KeyEvent` in the managed engine.
@@ -696,6 +702,9 @@ impl Game {
                 display_version: crate::display::version(),
                 ime_version: crate::ime::version(),
                 pointer_known: 0,
+                warp_applied: 0,
+                warp_x: 0.0,
+                warp_y: 0.0,
                 fixed_step: 0.0,
             };
             self.apply_changes();
@@ -727,10 +736,13 @@ mod tests {
     use super::FrameInput;
     #[test]
     fn frame_layout_matches_managed_cached_input_versions() {
-        assert_eq!(std::mem::size_of::<FrameInput>(), 128);
+        assert_eq!(std::mem::size_of::<FrameInput>(), 136);
         assert_eq!(std::mem::offset_of!(FrameInput, display_version), 96);
         assert_eq!(std::mem::offset_of!(FrameInput, ime_version), 104);
         assert_eq!(std::mem::offset_of!(FrameInput, fixed_step), 112);
         assert_eq!(std::mem::offset_of!(FrameInput, pointer_known), 120);
+        assert_eq!(std::mem::offset_of!(FrameInput, warp_applied), 124);
+        assert_eq!(std::mem::offset_of!(FrameInput, warp_x), 128);
+        assert_eq!(std::mem::offset_of!(FrameInput, warp_y), 132);
     }
 }
