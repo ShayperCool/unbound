@@ -1106,6 +1106,12 @@ namespace Unbound.Runtime
         /// Other releases keep the host's answers until measured.</summary>
         internal static bool MacEditorDisplayMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>macOS SystemInfo machine identity, hardware, Metal GPU identity/memory and
+        /// battery readings measured on the Unity 6000.0.71f1 macOS Editor
+        /// (tests/projects/macsysinfo). Other release families keep the unmeasured fallback
+        /// behaviour.</summary>
+        internal static bool MacSystemInfoMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
+
         // Standard sizes measured on a desktop larger than every size in the list. The smaller
         // captures establish that each dimension is filtered independently against the desktop.
         internal static readonly (int Width, int Height)[] EditorDisplaySizes =

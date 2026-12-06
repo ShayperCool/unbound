@@ -59,20 +59,30 @@ namespace UnityEngine
         static Unbound.Runtime.GraphicsDeviceProfile Device => Unbound.Runtime.GraphicsDeviceProfile.Current;
 
         /// <summary>Battery charge level in [0, 1] or -1 when unavailable, and battery status.
-        /// Measured on Linux without a battery (-1 and Full: tests/projects/appfacts). The Linux
-        /// Editor asks SDL for the power state; on a machine with a battery this follows SDL 2's
-        /// reader of <c>/sys/class/power_supply</c> (<see cref="ReadLinuxBattery"/>) and is not
-        /// measured in the Editor (no such machine was available; SDL asks UPower first where it
-        /// runs, which is not done here). On macOS, battery reading is not implemented yet and warns.</summary>
+        /// Measured on Linux without a battery (-1 and Full: tests/projects/appfacts) and on macOS
+        /// via IOKit power sources (tests/projects/macsysinfo, Compat.MacSystemInfoMeasured: -1 and
+        /// Unknown without an internal battery; Discharging, Full, Charging, NotCharging with one).
+        /// On Linux with a battery this follows SDL 2's reader of <c>/sys/class/power_supply</c>
+        /// (<see cref="ReadLinuxBattery"/>), unmeasured in the Editor.</summary>
         public static float batteryLevel => ReadBattery().Level;
         public static BatteryStatus batteryStatus => ReadBattery().Status;
 
         /// <summary>How long a battery reading is reused: the getters are read every frame by
-        /// some games, and each reading opens several files.</summary>
+        /// some games, and each reading queries the OS.</summary>
         const long BatteryReadingMilliseconds = 1000;
         static readonly object s_BatteryLock = new object();
         static (float Level, BatteryStatus Status) s_Battery;
         static long s_BatteryReadAt = long.MinValue;
+        static bool s_BatteryReadMeasured;
+
+        internal static void ResetBatteryCacheForTests()
+        {
+            lock (s_BatteryLock)
+            {
+                s_BatteryReadAt = long.MinValue;
+                s_BatteryReadMeasured = false;
+            }
+        }
 
         static (float Level, BatteryStatus Status) ReadBattery()
         {
@@ -91,8 +101,22 @@ namespace UnityEngine
                     return s_Battery;
                 }
             }
+            if (Compat.MacSystemInfoMeasured)
+            {
+                lock (s_BatteryLock)
+                {
+                    long now = Environment.TickCount64;
+                    if (s_BatteryReadAt == long.MinValue || !s_BatteryReadMeasured || now - s_BatteryReadAt >= BatteryReadingMilliseconds)
+                    {
+                        s_Battery = Unbound.Runtime.MachineIdentity.ReadMacBattery();
+                        s_BatteryReadAt = now;
+                        s_BatteryReadMeasured = true;
+                    }
+                    return s_Battery;
+                }
+            }
             if (OperatingSystem.IsMacOS())
-                Unbound.Runtime.Stubs.Ignored("SystemInfo.batteryLevel/batteryStatus", "do not read the battery on macOS yet: they answer -1 and Full");
+                Unbound.Runtime.Stubs.Ignored("SystemInfo.batteryLevel/batteryStatus", "do not read the battery on unmeasured macOS releases yet: they answer -1 and Full");
             return (-1f, BatteryStatus.Full);
         }
 
@@ -187,22 +211,30 @@ namespace UnityEngine
             return long.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value);
         }
 
-        /// <summary>As the Editor words it: <c>Mac OS X 15.3.1</c>, <c>Linux 7.0 Ubuntu 26.04 64bit</c>
-        /// (measured: tests/projects/appfacts).</summary>
-        public static string operatingSystem => OperatingSystem.IsMacOS()
-            ? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}"
-            : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
+        /// <summary>As the Editor words it: <c>Mac OS X 26.6.2</c> (NSProcessInfo on macOS,
+        /// tests/projects/macsysinfo), <c>Linux 7.0 Ubuntu 26.04 64bit</c> (measured:
+        /// tests/projects/appfacts).</summary>
+        public static string operatingSystem => Compat.MacSystemInfoMeasured
+            ? (Unbound.Runtime.MachineIdentity.MacHost?.OperatingSystem ?? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}")
+            : OperatingSystem.IsMacOS()
+                ? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}"
+                : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
         public static OperatingSystemFamily operatingSystemFamily =>
             OperatingSystem.IsMacOS() ? OperatingSystemFamily.MacOSX :
             OperatingSystem.IsWindows() ? OperatingSystemFamily.Windows : OperatingSystemFamily.Linux;
-        public static string processorType => s_Processor.Value;
-        public static string processorModel => s_Processor.Value;
-        /// <summary>/proc/cpuinfo's vendor_id (<c>AuthenticAMD</c>, <c>GenuineIntel</c>); on Apple
-        /// silicon <c>Apple</c> (the macOS Editor's answer on an Apple M2 Pro).</summary>
+        public static string processorType => Compat.MacSystemInfoMeasured
+            ? (Unbound.Runtime.MachineIdentity.MacHost?.ProcessorType ?? "<unknown>")
+            : s_Processor.Value;
+        public static string processorModel => processorType;
+        /// <summary>/proc/cpuinfo's vendor_id (<c>AuthenticAMD</c>, <c>GenuineIntel</c>); on macOS
+        /// classified from the CPU brand string (<c>Apple</c>, <c>Intel</c>, or <c>&lt;unknown&gt;</c>;
+        /// tests/projects/macsysinfo).</summary>
         public static string processorManufacturer
         {
             get
             {
+                if (Compat.MacSystemInfoMeasured)
+                    return Unbound.Runtime.MachineIdentity.MacHost?.ProcessorManufacturer ?? "<unknown>";
                 var vendor = OperatingSystem.IsLinux() ? Unbound.Runtime.MachineIdentity.CpuField("vendor_id")
                     : OperatingSystem.IsMacOS() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "Apple"
                     : null;
@@ -212,14 +244,14 @@ namespace UnityEngine
         }
 
         /// <summary>The first processor's clock when first asked, in whole MHz (/proc/cpuinfo's
-        /// "cpu MHz", which follows frequency scaling). On macOS, which reports no clock on Apple
-        /// silicon, the timebase frequency times the scheduler's clock rate (hw.tbfrequency 24 MHz
-        /// x kern.clockrate's hz 100): 2400, the macOS Editor's steady answer on an Apple M2 Pro
-        /// (the formula is our reading of that value).</summary>
+        /// "cpu MHz", which follows frequency scaling). On macOS (tests/projects/macsysinfo),
+        /// <c>hw.tbfrequency / 10000</c> (2400 on Apple silicon, 0 when unavailable).</summary>
         public static int processorFrequency
         {
             get
             {
+                if (Compat.MacSystemInfoMeasured)
+                    return Unbound.Runtime.MachineIdentity.MacHost?.ProcessorFrequency ?? 0;
                 if (s_AppleSiliconFrequency.Value is int apple) return apple;
                 var mhz = OperatingSystem.IsLinux() ? Unbound.Runtime.MachineIdentity.CpuField("cpu MHz") : null;
                 if (mhz != null && double.TryParse(mhz, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double value))
@@ -228,20 +260,50 @@ namespace UnityEngine
                 return 0;
             }
         }
-        /// <summary>Apple silicon's answer (see <see cref="processorFrequency"/>); null elsewhere,
-        /// an Intel Mac's included (unmeasured).</summary>
+        /// <summary>Apple silicon's fallback answer on unmeasured releases; null elsewhere.</summary>
         static readonly Lazy<int?> s_AppleSiliconFrequency = new Lazy<int?>(() =>
             OperatingSystem.IsMacOS() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
                 && Unbound.Runtime.MachineIdentity.MacSysctlInteger("hw.tbfrequency") is long timebase and > 0
                 && Unbound.Runtime.MachineIdentity.MacSysctlInteger("kern.clockrate") is long hz and > 0
                 ? (int)(timebase * hz / 1_000_000) : null);
-        public static int processorCount { get { MainThreadCheck.Check("GetProcessorCount"); return Unbound.Runtime.Jobs.JobSystem.ProcessorCount; } }
-        public static int systemMemorySize { get { MainThreadCheck.Check("GetPhysicalMemoryMB"); return s_MemoryMb.Value; } }
-        public static string deviceUniqueIdentifier => s_DeviceId.Value;
-        public static string deviceName => Environment.MachineName;
+        public static int processorCount
+        {
+            get
+            {
+                MainThreadCheck.Check("GetProcessorCount");
+                if (Compat.MacSystemInfoMeasured && Unbound.Runtime.MachineIdentity.MacHost is { ProcessorCount: > 0 } mac)
+                    return mac.ProcessorCount;
+                return Unbound.Runtime.Jobs.JobSystem.ProcessorCount;
+            }
+        }
+        public static int systemMemorySize
+        {
+            get
+            {
+                MainThreadCheck.Check("GetPhysicalMemoryMB");
+                if (Compat.MacSystemInfoMeasured && Unbound.Runtime.MachineIdentity.MacHost is { SystemMemoryMb: > 0 } mac)
+                    return mac.SystemMemoryMb;
+                return s_MemoryMb.Value;
+            }
+        }
+        public static string deviceUniqueIdentifier => Compat.MacSystemInfoMeasured
+            ? (Unbound.Runtime.MachineIdentity.MacHost?.DeviceUniqueIdentifier ?? "")
+            : s_DeviceId.Value;
+        public static string deviceName => Compat.MacSystemInfoMeasured
+            ? (Unbound.Runtime.MachineIdentity.MacHost?.DeviceName ?? Environment.MachineName)
+            : Environment.MachineName;
         /// <summary>"PC" on Linux (measured: tests/projects/appfacts); on macOS the hardware model
-        /// (hw.model, <c>Mac14,9</c>, as the macOS Editor answers).</summary>
-        public static string deviceModel { get { MainThreadCheck.Check("GetDeviceModel"); return s_DeviceModel.Value; } }
+        /// (hw.model, <c>Mac14,9</c>, tests/projects/macsysinfo).</summary>
+        public static string deviceModel
+        {
+            get
+            {
+                MainThreadCheck.Check("GetDeviceModel");
+                return Compat.MacSystemInfoMeasured
+                    ? (Unbound.Runtime.MachineIdentity.MacHost?.DeviceModel ?? "")
+                    : s_DeviceModel.Value;
+            }
+        }
         static readonly Lazy<string> s_DeviceModel = new Lazy<string>(() =>
             OperatingSystem.IsMacOS() ? Unbound.Runtime.MachineIdentity.MacSysctlString("hw.model") ?? "PC" : "PC");
         public static DeviceType deviceType => DeviceType.Desktop;

@@ -4,11 +4,11 @@ using System.Runtime.InteropServices;
 namespace Unbound.Runtime
 {
     /// <summary>The GPU as the macOS Editor's Metal device names it (tests/projects/urp CapsProbe
-    /// `device-metal.jsonl` on an Apple M2 Pro): the system default MTLDevice's name, the
-    /// vendor as the name's first word ("Apple"), the version "Metal", vendor and device ids 0,
+    /// `device-metal.jsonl`, tests/projects/macsysinfo on an Apple M2 Pro): the system default
+    /// MTLDevice's name, vendor "Apple", version "Metal", vendor and device ids 0,
     /// recommendedMaxWorkingSetSize in MiB as the memory and maxBufferLength as the largest
     /// graphics buffer (SystemInfo.maxGraphicsBufferSize: 9534832640 on an Apple M2 Pro with
-    /// 16 GB, two macOS Editor captures). Only Apple silicon is measured.</summary>
+    /// 16 GB, two macOS Editor captures).</summary>
     internal static class MetalIdentity
     {
         const string ObjC = "/usr/lib/libobjc.A.dylib";
@@ -28,6 +28,8 @@ namespace Unbound.Runtime
         /// <summary>The Metal device's identity, null (reported) when Metal cannot be read.</summary>
         internal static MachineIdentity.Gpu Read()
         {
+            if (Compat.MacSystemInfoMeasured && MachineIdentity.TryGetMacHostGpu(out var hostGpu))
+                return hostGpu;
             try
             {
                 var device = MTLCreateSystemDefaultDevice();
@@ -42,9 +44,9 @@ namespace Unbound.Runtime
                     return new MachineIdentity.Gpu
                     {
                         Name = name,
-                        Vendor = space > 0 ? name.Substring(0, space) : name,
+                        Vendor = Compat.MacSystemInfoMeasured ? "Apple" : (space > 0 ? name.Substring(0, space) : name),
                         Version = "Metal",
-                        MemoryMb = (int)(memory / (1024 * 1024)),
+                        MemoryMb = (int)(memory >> 20),
                         MaxBufferBytes = (long)maxBuffer,
                     };
                 }
