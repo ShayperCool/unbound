@@ -1068,29 +1068,70 @@ impl State {
         Ok(())
     }
 
-    /// The name and own tags of the pass a `UsePass "Shader/PASS"` names (pass names compare
-    /// case-insensitively): a project shader's, else a built-in shader's as Unity serialized it.
-    fn use_pass_meta(
+    /// All passes (name, own canonical tags, effective `LightMode`) a `UsePass "Shader/PASS"`
+    /// expands to from the first supported SubShader of `Shader` containing a match (resolving
+    /// chained `UsePass` entries within each SubShader before advancing).
+    fn use_pass_metas(
         &mut self,
         inputs: &Inputs,
         target: &str,
         depth: u32,
-    ) -> Result<(String, Vec<(String, String)>), Unknown> {
+    ) -> Result<Vec<(String, Vec<(String, String)>, Option<String>)>, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
         if let Some(lab) = self.project(inputs).get(shader).cloned() {
-            let found = lab
-                .supported_pass(pass)
-                .or_else(|| lab.declared_pass(pass))
-                .cloned()
-                .ok_or_else(unresolved)?;
+            for sub in lab.subshaders.iter().filter(|s| !s.unsupported) {
+                let mut matched = Vec::new();
+                for candidate in &sub.passes {
+                    if let Some(next) = &candidate.use_pass {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        if let Ok(expanded) = self.use_pass_metas(inputs, next, depth + 1) {
+                            for entry in expanded {
+                                if entry.0.eq_ignore_ascii_case(pass) {
+                                    matched.push(entry);
+                                }
+                            }
+                        }
+                    } else if candidate.name.eq_ignore_ascii_case(pass) {
+                        let effective_mode = candidate
+                            .states
+                            .tags
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+                            .map(|(_, v)| v.clone());
+                        matched.push((
+                            candidate.name.clone(),
+                            canonical_tags_for_rules(
+                                candidate.own_tags.iter(),
+                                inputs.rules.is_some(),
+                            ),
+                            effective_mode,
+                        ));
+                    }
+                }
+                if !matched.is_empty() {
+                    return Ok(matched);
+                }
+            }
+            let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
             return match &found.use_pass {
-                Some(next) if depth < 4 => self.use_pass_meta(inputs, next, depth + 1),
+                Some(next) if depth < 4 => self.use_pass_metas(inputs, next, depth + 1),
                 Some(_) => Err(unresolved()),
-                None => Ok((
-                    found.name.clone(),
-                    canonical_tags_for_rules(found.own_tags.iter(), inputs.rules.is_some()),
-                )),
+                None => {
+                    let effective_mode = found
+                        .states
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+                        .map(|(_, v)| v.clone());
+                    Ok(vec![(
+                        found.name.clone(),
+                        canonical_tags_for_rules(found.own_tags.iter(), inputs.rules.is_some()),
+                        effective_mode,
+                    )])
+                }
             };
         }
         let map = self.builtin(inputs).map_err(|u| {
@@ -1099,15 +1140,28 @@ impl State {
                 u.reason
             ))
         })?;
-        map.get(shader)
-            .and_then(|b| {
-                b.subshaders
-                    .iter()
-                    .flat_map(|s| s.passes.iter())
-                    .find(|p| p.name.eq_ignore_ascii_case(pass))
-            })
-            .map(|p| (p.name.clone(), p.tags.clone()))
-            .ok_or_else(unresolved)
+        let Some(b) = map.get(shader) else {
+            return Err(unresolved());
+        };
+        for sub in &b.subshaders {
+            let matched: Vec<_> = sub
+                .passes
+                .iter()
+                .filter(|p| p.name.eq_ignore_ascii_case(pass))
+                .map(|p| {
+                    let effective_mode = p
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+                        .map(|(_, v)| v.clone());
+                    (p.name.clone(), p.tags.clone(), effective_mode)
+                })
+                .collect();
+            if !matched.is_empty() {
+                return Ok(matched);
+            }
+        }
+        Err(unresolved())
     }
 
     /// The pass a `UsePass` names, with its program: a project shader's, else one of Unity's
@@ -1226,22 +1280,22 @@ impl State {
             .is_some_and(|lab| lab.drops_pass(name))
     }
 
-    /// Whether a runnable `UsePass` (including one targeting a built-in shader) resolves to a
-    /// `LightMode` dropped as a sibling of `dropped` under Unity 6000.0 rules.
+    /// Whether every pass a runnable `UsePass` (project or built-in) expands to has an effective
+    /// `LightMode` (including SubShader-inherited tags) dropped as a sibling of `dropped` under
+    /// Unity 6000.0 rules.
     fn use_pass_dropped_as_sibling(
         &mut self,
         inputs: &Inputs,
         target: &str,
         dropped: &[PassInfo],
     ) -> bool {
-        let Ok((_, tags)) = self.use_pass_meta(inputs, target, 0) else {
+        let Ok(entries) = self.use_pass_metas(inputs, target, 0) else {
             return false;
         };
-        let light_mode = tags
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
-            .map(|(_, v)| v.as_str());
-        unbound_app::shaderlab::pass_dropped_by_excluded_siblings(dropped, light_mode)
+        !entries.is_empty()
+            && entries.iter().all(|(_, _, mode)| {
+                unbound_app::shaderlab::pass_dropped_by_excluded_siblings(dropped, mode.as_deref())
+            })
     }
 
     /// A project shader's own SubShaders: tags and passes (names and own tags as Unity stores
@@ -1342,15 +1396,28 @@ impl State {
                     continue;
                 }
                 let is_grab = pass.grab.is_some();
-                let (name, tags) = if is_grab {
-                    (String::new(), one_tag("LightMode", "GrabPass"))
+                let expanded: Vec<(String, Vec<(String, String)>)> = if is_grab {
+                    vec![(String::new(), one_tag("LightMode", "GrabPass"))]
                 } else if let Some(target) = &pass.use_pass {
-                    self.use_pass_meta(inputs, target, 0)?
+                    let entries = self.use_pass_metas(inputs, target, 0)?;
+                    entries
+                        .into_iter()
+                        .filter(|(_, _, mode)| {
+                            include_unsupported
+                                || inputs.rules.is_none()
+                                || sub.dropped.is_empty()
+                                || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                    &sub.dropped,
+                                    mode.as_deref(),
+                                )
+                        })
+                        .map(|(n, t, _)| (n, t))
+                        .collect()
                 } else {
-                    (
+                    vec![(
                         pass.name.clone(),
                         canonical_tags_for_rules(pass.own_tags.iter(), inputs.rules.is_some()),
-                    )
+                    )]
                 };
                 let (choices, stage_keywords, stages, source_code) =
                     self.pass_program_metadata(inputs, pass);
@@ -1365,17 +1432,19 @@ impl State {
                     (None, None) => Some(false),
                     (Some(_), _) => None,
                 };
-                passes.push(pass_json(
-                    &name,
-                    &tags,
-                    choices,
-                    procedural,
-                    pass_instancing,
-                    is_grab,
-                    source_code.as_deref(),
-                    stages,
-                    stage_keywords,
-                ));
+                for (name, tags) in expanded {
+                    passes.push(pass_json(
+                        &name,
+                        &tags,
+                        choices.clone(),
+                        procedural,
+                        pass_instancing,
+                        is_grab,
+                        source_code.as_deref(),
+                        stages,
+                        stage_keywords.clone(),
+                    ));
+                }
             }
             out.push(json!({
                 "tags": tags_json(&canonical_tags_for_rules(sub.tags.iter(), inputs.rules.is_some())),
