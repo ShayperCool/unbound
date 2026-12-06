@@ -70,8 +70,18 @@ namespace UnityEngine.UIElements
 
         public void CloneTree(VisualElement target) => CloneTree(target, out _, out _);
 
-        public void CloneTree(VisualElement target, out int firstElementIndex, out int elementAddedCount) =>
-            CloneTree(target, UxmlCloneScope.Root(), out firstElementIndex, out elementAddedCount);
+        public void CloneTree(VisualElement target, out int firstElementIndex, out int elementAddedCount)
+        {
+            using (UxmlMultiColumn.FreshTemplateScope())
+                CloneTree(target, UxmlCloneScope.Root(), out firstElementIndex, out elementAddedCount);
+        }
+
+        internal TemplateContainer InstantiateDeclarative()
+        {
+            var container = new TemplateContainer(name, this);
+            CloneTree(container, UxmlCloneScope.Root(), out _, out _);
+            return container;
+        }
 
         /// <summary>Clones the document into <paramref name="target"/> with the overrides and slots of
         /// the template instances it is cloned for.</summary>
