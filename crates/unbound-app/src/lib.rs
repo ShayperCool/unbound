@@ -483,7 +483,7 @@ fn drive(
                 if ime_active && is_preedit && composition_changed {
                     let start = driver.text.len() as i32;
                     driver.key_events.push(KeyEvent {
-                        key: 0,
+                        key: KeyEvent::IME_COMPOSITION_KEY,
                         pressed: 1,
                         text_start: start,
                         text_length: 0,
