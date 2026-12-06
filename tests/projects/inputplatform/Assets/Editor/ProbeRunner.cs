@@ -83,6 +83,7 @@ public static class ProbeRunner
         if (output == null || Application.isBatchMode || unbound) return;
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1") return;
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP") == "1") return;
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP_HOST_VERIFY") == "1") return;
         if (SessionState.GetBool("InputPlatformProbe.finished", false))
         {
             if (!EditorApplication.isPlayingOrWillChangePlaymode)
