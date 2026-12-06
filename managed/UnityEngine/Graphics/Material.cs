@@ -1370,6 +1370,24 @@ namespace UnityEngine
                 ? "<Unnamed Pass " + pass.ToString(System.Globalization.CultureInfo.InvariantCulture) + ">"
                 : name;
 
+        static bool MatchesPassName(string name, int pass, bool formatUnnamed, string passName)
+        {
+            if (name.Length > 0)
+                return string.Equals(name, passName, StringComparison.OrdinalIgnoreCase);
+            if (!formatUnnamed)
+                return false;
+            const string prefix = "<Unnamed Pass ";
+            if (passName.Length <= prefix.Length + 1
+                || !passName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                || passName[passName.Length - 1] != '>')
+                return false;
+            var digits = passName.AsSpan(prefix.Length, passName.Length - prefix.Length - 1);
+            if (digits.Length > 1 && digits[0] == '0')
+                return false;
+            return int.TryParse(digits, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int parsed) && parsed == pass;
+        }
+
         /// <summary>A pass's name; empty out of range. On Unity 6000.0 an in-range unnamed pass
         /// formats as <c>&lt;Unnamed Pass N&gt;</c> (tests/projects/shadersubselection
         /// `excluded.ExclNoFall.passName0`), and when the renderer did not select a matching
@@ -1393,34 +1411,37 @@ namespace UnityEngine
         }
 
         /// <summary>The first pass of that name, compared case-insensitively as Unity does; -1
-        /// when there is none.</summary>
+        /// when there is none. On Unity 6000.0 an unnamed pass matches its formatted
+        /// <c>&lt;Unnamed Pass N&gt;</c> name as returned by <see cref="GetPassName"/>.</summary>
         public int FindPass(string passName)
         {
             if (string.IsNullOrEmpty(passName)) return -1;
+            bool measured = Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured;
             if (HiddenPassNames("Material.FindPass") is { } names)
             {
                 for (int i = 0; i < names.Count; i++)
-                    if (string.Equals(names[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
+                    if (MatchesPassName(names[i], i, measured, passName)) return i;
                 return -1;
             }
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
             if (info != null)
             {
-                if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && !info.Found
+                if (measured && !info.Found
                     && m_Shader?.ActivePassNames("Material.FindPass", allowRenderPipeline: true) is { } activeNames)
                 {
                     for (int i = 0; i < activeNames.Count; i++)
-                        if (string.Equals(activeNames[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
+                        if (MatchesPassName(activeNames[i], i, true, passName)) return i;
                     return -1;
                 }
+                bool formatUnnamed = measured && info.Found;
                 for (int i = 0; i < info.Passes.Count; i++)
-                    if (string.Equals(info.Passes[i].Name, passName, StringComparison.OrdinalIgnoreCase)) return i;
+                    if (MatchesPassName(info.Passes[i].Name, i, formatUnnamed, passName)) return i;
                 return -1;
             }
             if (m_Shader?.ActivePassNames("Material.FindPass", allowRenderPipeline: true) is { } declared)
             {
                 for (int i = 0; i < declared.Count; i++)
-                    if (string.Equals(declared[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
+                    if (MatchesPassName(declared[i], i, measured, passName)) return i;
             }
             return -1;
         }

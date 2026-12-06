@@ -449,6 +449,10 @@ namespace UnityEngine.Tests
                 Assert.Equal("<Unnamed Pass 1>", unsupMat.GetPassName(1));
                 Assert.Equal("", unsupMat.GetPassName(2));
                 Assert.Equal(-1, unsupMat.FindPass(""));
+                Assert.Equal(0, unsupMat.FindPass(unsupMat.GetPassName(0)));
+                Assert.Equal(1, unsupMat.FindPass("<unnamed pass 1>"));
+                Assert.Equal(-1, unsupMat.FindPass("<Unnamed Pass 00>"));
+                Assert.Equal(-1, unsupMat.FindPass("<Unnamed Pass 2>"));
                 Assert.Equal("DepthOnly", unsupported.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
 
                 // Control: isSupported reports false independently even if error-shader pass metadata is unknown.
