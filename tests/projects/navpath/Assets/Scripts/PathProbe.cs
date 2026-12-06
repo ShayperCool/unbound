@@ -192,9 +192,10 @@ public class PathProbe : MonoBehaviour
         Time.captureDeltaTime = 0.02f;
         yield return null;
         string profile = Environment.GetEnvironmentVariable("NAVPATH_PROBE_PROFILE");
-        // A dedicated profile runs its own scenario; the main profile runs no steer.* one.
+        // A dedicated profile runs its own scenario; the main profile runs no steer.* or funnel.* one.
         string dedicated = profile == "obstacle-separation" ? "steer.separation"
-            : profile == "obstacle-shapes" ? "steer.shapes" : null;
+            : profile == "obstacle-shapes" ? "steer.shapes"
+            : profile == "reversed-portal" ? "funnel.reversed" : null;
         foreach (var (name, body) in new (string, Func<IEnumerator>)[]
         {
             ("cost.pool", CostPool),
@@ -231,9 +232,10 @@ public class PathProbe : MonoBehaviour
             ("replan.none", ReplanNone),
             ("steer.separation", ObstacleSeparation),
             ("steer.shapes", ObstacleShapes),
+            ("funnel.reversed", FunnelReversed),
         })
         {
-            if ((dedicated == null ? name.StartsWith("steer.") : name != dedicated) || !name.StartsWith(Only)) continue;
+            if ((dedicated == null ? (name.StartsWith("steer.") || name.StartsWith("funnel.")) : name != dedicated) || !name.StartsWith(Only)) continue;
             ProbeLog.Begin(name);
             var steps = body();
             while (true)
@@ -2035,5 +2037,65 @@ public class PathProbe : MonoBehaviour
             NavMesh.RemoveNavMeshData(second);
             yield return null;
         }
+    }
+
+    /// <summary>Reversed ground-to-ground portals seen from the funnel's apex: (1) a wide link
+    /// onto a second floor whose corridor turns back across a narrow ground-to-ground portal
+    /// strictly inside the open funnel cone (discriminating offset-only swap from no swap and
+    /// full swap), plus an unreversed straight control and reverse crossings; (2) pure-ground
+    /// U-turns round a thin central wall.</summary>
+    IEnumerator FunnelReversed()
+    {
+        ClearAgents();
+        NavMesh.RemoveAllNavMeshData();
+        ResetCosts();
+        NavMesh.SetAreaCost(Mud, 1f);
+        yield return null;
+        ProbeLog.Value("release", Application.unityVersion);
+
+        var sourcesA = new List<NavMeshBuildSource>
+        {
+            Source(new Vector3(0.037f, -0.05f, -3.047f), new Vector3(12f, 0.1f, 6f), 0, 0f),
+        };
+        var sourcesB = new List<NavMeshBuildSource>
+        {
+            Source(new Vector3(0.037f, -0.05f, 4.953f), new Vector3(12f, 0.1f, 8f), 0, 0f),
+            Source(new Vector3(0.037f, -0.05f, 3.053f), new Vector3(1.6f, 0.1f, 1.4f), Mud, 0f),
+            Source(new Vector3(-3.337f, 0.5f, 3.253f), new Vector3(4.5f, 1f, 1.8f), Blocked, 0f),
+            Source(new Vector3(3.337f, 0.5f, 3.253f), new Vector3(4.5f, 1f, 1.8f), Blocked, 0f),
+        };
+        var settings = NavMesh.GetSettingsByID(0);
+        var dataA = NavMeshBuilder.BuildNavMeshData(settings, sourcesA, new Bounds(new Vector3(0f, 0f, -3f), new Vector3(16f, 6f, 10f)), Vector3.zero, Quaternion.identity);
+        var dataB = NavMeshBuilder.BuildNavMeshData(settings, sourcesB, new Bounds(new Vector3(0f, 0f, 5f), new Vector3(16f, 6f, 12f)), Vector3.zero, Quaternion.identity);
+        var instA = NavMesh.AddNavMeshData(dataA);
+        var instB = NavMesh.AddNavMeshData(dataB);
+        var link = Link(new Vector3(0f, 0f, -0.8f), new Vector3(0f, 0f, 5.2f), 0, 4f);
+        LogMesh();
+        yield return null;
+
+        Path("wide.south_right", new Vector3(0f, 0f, -2.5f), new Vector3(2.5f, 0f, 1.5f));
+        Path("wide.south_left", new Vector3(0f, 0f, -2.5f), new Vector3(-2.5f, 0f, 1.5f));
+        Path("wide.mid_right", new Vector3(0f, 0f, -2.5f), new Vector3(0.5f, 0f, 1.5f));
+        Path("wide.mid_left", new Vector3(0f, 0f, -2.5f), new Vector3(-0.5f, 0f, 1.5f));
+        Path("wide.off_start", new Vector3(-1.5f, 0f, -2.5f), new Vector3(2.5f, 0f, 1.5f));
+        Path("wide.straight_ctrl", new Vector3(0f, 0f, -2.5f), new Vector3(0.5f, 0f, 7.5f));
+        Path("wide.back_right", new Vector3(2.5f, 0f, 1.5f), new Vector3(0f, 0f, -2.5f));
+        Path("wide.back_left", new Vector3(-2.5f, 0f, 1.5f), new Vector3(0f, 0f, -2.5f));
+
+        NavMesh.RemoveLink(link);
+        NavMesh.RemoveNavMeshData(instB);
+        NavMesh.RemoveNavMeshData(instA);
+        yield return null;
+
+        var uturn = Level(8f, new Part(0f, -1f, 0.5f, 8f, Blocked), new Part(0f, 4.5f, 4f, 1.5f, Mud));
+        yield return null;
+
+        Path("uturn.right", new Vector3(-2.5f, 0f, -4f), new Vector3(2.5f, 0f, -4f));
+        Path("uturn.left", new Vector3(2.5f, 0f, -4f), new Vector3(-2.5f, 0f, -4f));
+        Path("uturn.tight", new Vector3(-1.5f, 0f, -3f), new Vector3(1.5f, 0f, -3f));
+
+        NavMesh.RemoveNavMeshData(uturn);
+        ResetCosts();
+        yield return null;
     }
 }

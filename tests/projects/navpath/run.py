@@ -22,8 +22,9 @@ there are no listed keys for this profile. Its currently failing scope is in REA
 The `--profile obstacle-separation` records close-range steering and capsule contact. It uses
 Reference/unity-<release>/obstacle-separation.json and compares all values at the same tolerance.
 The `--profile obstacle-shapes` records agents placed in and walking past boxes and lying or
-tilted capsules (Reference/unity-<release>/obstacle-shapes.json); all values except 68 box
-corner-contact values (listed below) are gated.
+tilted capsules (Reference/unity-<release>/obstacle-shapes.json); all 7290 values are gated.
+The `--profile reversed-portal` records paths crossing reversed ground-to-ground portals seen
+from the funnel apex (Reference/unity-<release>/reversed-portal.json); every value is gated.
 
 Listed, not gated (docs/COMPATIBILITY_GAPS.md, the path-cost row):
   hole.shapes two.p1.*    a straight line grazing a mesh vertex that the builders place about 2e-6
@@ -36,14 +37,6 @@ Listed, not gated (docs/COMPATIBILITY_GAPS.md, the path-cost row):
                           the vertex the cut piece starts at, which follows from where the built
                           NavMesh tile's polygon starts; Unity's starts at another corner in some
                           tiles (docs/COMPATIBILITY_GAPS.md, the carving row).
-  place.links m.p.ab, r30.p.ab, r30.w.ab, m.w.ba
-                          the route past a link's landing on the second NavMesh: Unity's bends at a
-                          tile corner there (moved or turned alike), Unbound's runs straight; over a
-                          wide end lying over two tiles, Unity's crosses the part over the other tile
-                          (docs/COMPATIBILITY_GAPS.md, the placed NavMesh data row);
-  link.wide gb1.2.cur.*   an agent reaching a wide link at a NavMesh edge has approach and crossing
-                          offsets differing by 16.7 and 4.6 cm in the current capture
-                          (docs/COMPATIBILITY_GAPS.md, the link rows).
   replan.topofar a.given, mask.given
                           retained listed keys, currently matching: the runtime raster-bounds
                           correction resolves both corner counts; all 1687 values match;
@@ -68,8 +61,14 @@ TOLERANCE = 1e-3
 FRAMES = 5000
 OBSTACLE_SEPARATION = 'obstacle-separation'
 OBSTACLE_SHAPES = 'obstacle-shapes'
+REVERSED_PORTAL = 'reversed-portal'
 # Profiles with their own scenario, reference file and strict comparison of every value.
-DEDICATED = (OBSTACLE_SEPARATION, OBSTACLE_SHAPES)
+DEDICATED = (OBSTACLE_SEPARATION, OBSTACLE_SHAPES, REVERSED_PORTAL)
+REVERSED_PORTAL_CASES = (
+    'wide.south_right', 'wide.south_left', 'wide.mid_right', 'wide.mid_left',
+    'wide.off_start', 'wide.straight_ctrl', 'wide.back_right', 'wide.back_left',
+    'uturn.right', 'uturn.left', 'uturn.tight',
+)
 SHAPES = ('box', 'boxlong', 'boxturn', 'boxscaled', 'boxtilt', 'caplying', 'captilt', 'captiltx',
           'boxbig', 'boxtilt1', 'boxtilt10', 'boxtiltx',
           'boxsunk', 'boxfloor', 'boxraised', 'boxfbx', 'boxfbxsunk', 'boxtilt001',
@@ -87,20 +86,8 @@ STEERED = tuple(shape for shape in SHAPES if shape not in ('boxscaled', 'captilt
 # Scenario -> key prefixes of the differences that are reported but not gated ('' = all of them).
 LISTED = {
     'hole.shapes': ('two.p1.',),
-    'link.wide': ('gb1.2.cur.start.z', 'gb1.2.cur.end.z', 'gb1.2.cur.at.z'),
     'carve.rules': ('poly.p47', 'poly.p51'),
-    'place.links': tuple(f'{path}.{part}' for path in ('m.p.ab', 'r30.p.ab', 'r30.w.ab', 'm.w.ba') for part in ('n', 'c')),
     'replan.topofar': ('a.given', 'mask.given'),
-    # Box corner contact where the closest point on the ray-intersected hull edge clamps to a
-    # vertex (t <= 0 or t >= 1): Unity 6000.0.71f1 pushes along -X (inward into the box in
-    # boxtilt*.s4 and oscillating in boxtiltx.s2), whereas Unbound pushes away from the corner
-    # vertex so agents are not driven into boxes (68 of 7290 values; README, Obstacle shapes).
-    'steer.shapes': (
-        'contact.boxtilt.s5.', 'contact.boxtilt1.s4.', 'contact.boxtilt10.s4.',
-        'contact.boxtiltx.s2.', 'contact.boxtilt001.s4.',
-        'steer.boxmovingsunk.f6', 'steer.boxmovingsunk.f7', 'steer.boxmovingsunk.f8',
-        'steer.boxcarvemovingsunk.f6', 'steer.boxcarvemovingsunk.f7', 'steer.boxcarvemovingsunk.f8',
-    ),
 }
 
 
@@ -161,7 +148,54 @@ def capture_problem(directory, args):
         return 'the Editor ran a different copy of the project'
     if args.profile == OBSTACLE_SHAPES:
         return obstacle_shapes_problem(directory/OUTPUT)
+    if args.profile == REVERSED_PORTAL:
+        return reversed_portal_problem(directory/OUTPUT)
     return obstacle_separation_problem(directory/OUTPUT)
+
+
+def reversed_portal_problem(path):
+    """The reversed-portal capture holds exactly its scenario's keys, every path complete and finite."""
+    def unique_object(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError('duplicate keys in the reversed-portal capture')
+        return record
+
+    try:
+        document = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    except (OSError, ValueError) as error:
+        return str(error)
+    if not isinstance(document, dict) or set(document) != {'funnel.reversed'}:
+        return 'expected the reversed-portal scenario'
+    records = document['funnel.reversed']
+    if not isinstance(records, dict) or records.get('release') != unity_version():
+        return 'wrong Unity release in the reversed-portal capture'
+    expected = {'release', 'mesh0.triangles', 'mesh0.vertices', 'mesh1.triangles', 'mesh1.vertices'}
+    for case in REVERSED_PORTAL_CASES:
+        expected.update((f'{case}.ok', f'{case}.status', f'{case}.n'))
+        count = records.get(f'{case}.n')
+        if type(count) is not int or count < 2:
+            return f'{case}.n is not an integer corner count >= 2'
+        for idx in range(count):
+            expected.update(f'{case}.c{idx}.{axis}' for axis in 'xyz')
+    if set(records) != expected:
+        return (f'missing reversed-portal keys {sorted(expected - records.keys())[:10]}, '
+                f'unexpected keys {sorted(records.keys() - expected)[:10]}')
+    for case in REVERSED_PORTAL_CASES:
+        if records[f'{case}.ok'] is not True or records[f'{case}.status'] != 'PathComplete':
+            return f'{case} did not record a complete path'
+        for idx in range(records[f'{case}.n']):
+            for axis in 'xyz':
+                key = f'{case}.c{idx}.{axis}'
+                value = records[key]
+                if type(value) not in (float, int) or not math.isfinite(value):
+                    return f'{key} is not a finite number'
+    for mesh in ('mesh0', 'mesh1'):
+        if type(records[f'{mesh}.triangles']) is not int or records[f'{mesh}.triangles'] <= 0:
+            return f'{mesh} has no NavMesh triangles'
+        if type(records[f'{mesh}.vertices']) is not str or not records[f'{mesh}.vertices']:
+            return f'{mesh} has no NavMesh vertices'
+    return None
 
 
 def obstacle_shapes_problem(path):
@@ -353,7 +387,7 @@ def main():
     parser.add_argument('command', choices=('editor', 'publish', 'unbound'))
     parser.add_argument('--label', default='current')
     parser.add_argument('--profile', choices=('main', 'layers', *DEDICATED), default='main',
-                        help='main regression set, stacked links, obstacle separation or obstacle shapes')
+                        help='main regression set, stacked links, obstacle separation, obstacle shapes or reversed portal')
     parser.add_argument('--scenario', default='')
     parser.add_argument('--details', type=int, default=6, help='detail limit for the main and layers profiles')
     args = parser.parse_args()
