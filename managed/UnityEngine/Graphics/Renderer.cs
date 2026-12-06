@@ -54,6 +54,9 @@ namespace UnityEngine
         /// <summary>The frame a camera's culling or a light's shadow casters last took it in.</summary>
         internal int m_RenderedFrame = -1;
         internal bool m_Registered;
+        internal int m_StreamingRendererIndex = -1;
+
+        internal virtual Mesh StreamingMesh => null;
 
         public Renderer() { }
 
@@ -89,6 +92,7 @@ namespace UnityEngine
             m_Registered = true;
             RenderRegistry.Renderers.Add(this);
             FrameBuilder.RegisterMotionRenderer(this);
+            TextureStreamingManager.AddRenderer(this);
             ObjectDispatch.ComponentAdded(this);
             Dirty();
         }
@@ -123,6 +127,7 @@ namespace UnityEngine
             m_Registered = false;
             RenderRegistry.Renderers.Remove(this);
             FrameBuilder.UnregisterMotionRenderer(this);
+            TextureStreamingManager.RemoveRenderer(this);
             SetVisible(false);
             Dirty();
         }
@@ -1039,6 +1044,17 @@ namespace UnityEngine
         internal Mesh RealtimeGIMesh() =>
             m_GameObject.GetComponent<MeshFilter>()?.m_Mesh is Mesh mesh ? Streamed(mesh) : null;
         public bool stitchLightmapSeams { get; set; } = Compat.DefaultConstructorStateMeasured;
+
+        internal override Mesh StreamingMesh
+        {
+            get
+            {
+                if (m_GameObject == null) return null;
+                if (TextMesh.Of(m_GameObject) is TextMesh text && text.RenderMesh() is Mesh generated) return generated;
+                var filter = m_GameObject.GetComponent<MeshFilter>();
+                return filter != null ? filter.m_Mesh : null;
+            }
+        }
 
         internal override Bounds GetLocalBounds()
         {

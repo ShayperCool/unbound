@@ -2894,10 +2894,42 @@ namespace UnityEngine
         public static ShadowmaskMode shadowmaskMode { get; set; } = ShadowmaskMode.DistanceShadowmask;
         // Mipmap streaming's settings of the active quality level (a script's value stays until
         // the next level is applied; tests/projects/mipstreaming).
-        public static bool streamingMipmapsActive { get; set; }
-        public static float streamingMipmapsMemoryBudget { get; set; } = 512f;
+        static bool s_StreamingMipmapsActive;
+        static float s_StreamingMipmapsMemoryBudget = 512f;
+        static int s_StreamingMipmapsMaxLevelReduction = 2;
+
+        public static bool streamingMipmapsActive
+        {
+            get => s_StreamingMipmapsActive;
+            set
+            {
+                s_StreamingMipmapsActive = value;
+                TextureStreamingManager.SetFeatureEnabled(value);
+            }
+        }
+
+        public static float streamingMipmapsMemoryBudget
+        {
+            get => s_StreamingMipmapsMemoryBudget;
+            set
+            {
+                s_StreamingMipmapsMemoryBudget = value;
+                TextureStreamingManager.SetMemoryBudget(value);
+            }
+        }
+
         public static int streamingMipmapsRenderersPerFrame { get; set; } = 512;
-        public static int streamingMipmapsMaxLevelReduction { get; set; } = 2;
+
+        public static int streamingMipmapsMaxLevelReduction
+        {
+            get => s_StreamingMipmapsMaxLevelReduction;
+            set
+            {
+                s_StreamingMipmapsMaxLevelReduction = value;
+                TextureStreamingManager.SetMaxLevelReduction(value);
+            }
+        }
+
         public static bool streamingMipmapsAddAllCameras { get; set; } = true;
         public static int streamingMipmapsMaxFileIORequests { get; set; } = 1024;
         public static float shadowNearPlaneOffset { get; set; } = 3f;

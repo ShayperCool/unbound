@@ -53,6 +53,9 @@ namespace UnityEngine
             internal bool m_StreamingRead, m_Streaming, m_StreamsLevels, m_StreamingCopy;
             internal int m_StreamingPriority;
             internal int m_RequestedMipmapLevel = -1, m_MinimumMipmapLevel = -1, m_LoadedMipmapLevel;
+            internal bool m_LoadAllMips;
+            internal int m_StreamingIndex = -1;
+            internal TextureStreamingManager.TrackingKind m_StreamingKind;
         }
         readonly Texture2DState m_State = new Texture2DState();
 
@@ -253,6 +256,7 @@ namespace UnityEngine
             {
                 InitBlocks(format);
                 if (constructor) RecordInitialAstcMemory(format, createUninitialized);
+                TextureStreamingManager.OnTextureCreatedOrChanged(this);
                 return;
             }
             // A new texture is grey (205,205,205,205) until written, as in Unity.
@@ -278,6 +282,7 @@ namespace UnityEngine
                 Log.Write(LogType.Warning, $"{Log.DiagnosticPrefix}Texture2D uses uncompressed fallback storage for '{requested}'.",
                     "", null);
             }
+            TextureStreamingManager.OnTextureCreatedOrChanged(this);
         }
 
         /// <summary>The texture <c>ScreenCapture.CaptureScreenshotAsTexture</c> returns for a size
@@ -364,6 +369,7 @@ namespace UnityEngine
                     throw new UnityException($"Failed to toggle ignoreMipmapLimit, Texture '{name}' is not readable. You can make the texture readable in the Texture Import Settings.");
                 m_IgnoreMipmapLimit = value;
                 SyncMipmapLimit();
+                TextureStreamingManager.OnTextureMipmapLimitChanged(this);
             }
         }
 
@@ -1175,6 +1181,7 @@ namespace UnityEngine
             m_MipmapLimitGroupLoaded = false;
             RegisterImportedMipmapLimitCandidate();
             SyncMipmapLimit();
+            TextureStreamingManager.OnTextureCreatedOrChanged(this);
         }
 
         /// <summary>
@@ -1370,6 +1377,7 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy()
         {
+            TextureStreamingManager.RemoveTexture(this);
             ReleaseStore();
             Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;

@@ -1730,15 +1730,6 @@ namespace UnityEngine
         internal bool isNativeTexture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.isNativeTexture"); return default; } }
         internal bool allowReadingInEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.allowReadingInEditor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.allowReadingInEditor"); } }
         internal global::UnityEngine.ColorSpace activeTextureColorSpace { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.activeTextureColorSpace"); return default; } }
-        public static ulong desiredTextureMemory { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.desiredTextureMemory"); return default; } }
-        public static ulong targetTextureMemory { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.targetTextureMemory"); return default; } }
-        public static ulong nonStreamingTextureMemory { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.nonStreamingTextureMemory"); return default; } }
-        public static ulong streamingMipmapUploadCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingMipmapUploadCount"); return default; } }
-        public static ulong streamingRendererCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingRendererCount"); return default; } }
-        public static ulong streamingTextureCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingTextureCount"); return default; } }
-        public static ulong nonStreamingTextureCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.nonStreamingTextureCount"); return default; } }
-        public static ulong streamingTexturePendingLoadCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingTexturePendingLoadCount"); return default; } }
-        public static ulong streamingTextureLoadingCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture.streamingTextureLoadingCount"); return default; } }
     }
     unsafe partial class Texture2D
     {
@@ -1753,7 +1744,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int dstMip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
         [global::Unbound.Stub] public void CopyPixels(global::UnityEngine.Texture src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight, int dstMip, int dstX, int dstY) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.CopyPixels"); }
-        internal bool loadAllMips { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.loadAllMips"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Texture2D.loadAllMips"); } }
     }
     unsafe partial class Texture2DArray
     {
