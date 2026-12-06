@@ -332,6 +332,9 @@ def read_candidate(path):
             errors.append(f'line {line_no}: malformed record {row!r}')
             continue
         key = row['k']
+        if not isinstance(key, str):
+            errors.append(f'line {line_no}: non-string key {key!r}')
+            continue
         if key in records:
             errors.append(f'{key}: duplicate record')
         records[key] = row['v']
@@ -495,21 +498,27 @@ def verify_host_capture(actual):
     return failures
 
 
-def evaluate_windowed_capture(reference, path):
+def evaluate_windowed_capture(reference, path, engine_exit=0, log_path=None):
+    failures = []
+    if engine_exit:
+        suffix = f', see {log_path}' if log_path is not None else ''
+        failures.append(f'windowed: engine exit {engine_exit}{suffix}')
     actual, read_errors = read_candidate(path)
-    if actual is None:
-        return None, read_errors
-    failures = [f'parity: {err}' for err in read_errors]
-    failures.extend(compare_windowed(reference, actual))
+    failures.extend(f'parity: {err}' for err in read_errors)
+    if actual is not None:
+        failures.extend(compare_windowed(reference, actual))
     return actual, failures
 
 
-def evaluate_host_capture(path, trace_log=None):
+def evaluate_host_capture(path, trace_log=None, engine_exit=0, log_path=None):
+    failures = []
+    if engine_exit:
+        suffix = f', see {log_path}' if log_path is not None else ''
+        failures.append(f'host-verify: engine exit {engine_exit}{suffix}')
     actual, read_errors = read_candidate(path)
-    if actual is None:
-        return None, read_errors
-    failures = [f'host-verify: {err}' for err in read_errors]
-    failures.extend(verify_host_capture(actual))
+    failures.extend(f'host-verify: {err}' for err in read_errors)
+    if actual is not None:
+        failures.extend(verify_host_capture(actual))
     if trace_log is not None:
         trace_path = Path(trace_log)
         if trace_path.is_file():
@@ -536,10 +545,7 @@ def run_engine(cli, mode_label='windowed', extra_env=None, trace_cg=False):
     command = [*launcher, 'timeout', '300', *exec_prefix, str(Path(cli).resolve()), 'run', '-p', str(project), '--no-watch', '--size', '640x360', '--frames', '1800']
     with (out / 'unbound.log').open('w') as log:
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
-    if result.returncode:
-        print(f'FAIL {mode_label}: engine exit {result.returncode}, see {out / "unbound.log"}')
-        return result.returncode, out, trace_log
-    return 0, out, trace_log
+    return result.returncode, out, trace_log
 
 
 def check(cli):
@@ -552,42 +558,30 @@ def check(cli):
     total_failures = 0
     try:
         rc, out, _ = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
-        if rc != 0:
-            total_failures += len(ref)
-        else:
-            actual, failures = evaluate_windowed_capture(ref, out / OUT)
-            if actual is None:
-                for failure in failures:
-                    print(f'FAIL {failure}')
-                total_failures += len(ref)
-            else:
-                for failure in failures:
-                    print(f'FAIL {failure}')
-                total_failures += len(failures)
-                print(f'[parity] {max(0, len(ref) - len(failures))}/{len(ref)} records match; {len(failures)} failures; {out}')
+        actual, failures = evaluate_windowed_capture(ref, out / OUT, engine_exit=rc, log_path=out / 'unbound.log')
+        for failure in failures:
+            print(f'FAIL {failure}')
+        counted_failures = len(ref) if actual is None else len(failures)
+        total_failures += counted_failures
+        print(f'[parity] {max(0, len(ref) - counted_failures)}/{len(ref)} records match; {counted_failures} failures; {out}')
 
         host_rc, host_out, trace_log = run_engine(
             cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'}, trace_cg=True
         )
         host_checks = 46
         total_records += host_checks
-        if host_rc != 0:
-            total_failures += host_checks
-        else:
-            host_actual, host_failures = evaluate_host_capture(host_out / OUT, trace_log=trace_log)
-            if host_actual is None:
-                for failure in host_failures:
-                    print(f'FAIL {failure}')
-                total_failures += host_checks
-            else:
-                for failure in host_failures:
-                    print(f'FAIL {failure}')
-                total_failures += len(host_failures)
-                scale = host_actual.get('hidpi.scale')
-                print(
-                    f'[host-verify scale={scale}] {max(0, host_checks - len(host_failures))}/{host_checks} checks match; '
-                    f'{len(host_failures)} failures; {host_out}'
-                )
+        host_actual, host_failures = evaluate_host_capture(
+            host_out / OUT, trace_log=trace_log, engine_exit=host_rc, log_path=host_out / 'unbound.log'
+        )
+        for failure in host_failures:
+            print(f'FAIL {failure}')
+        counted_host_failures = host_checks if host_actual is None else len(host_failures)
+        total_failures += counted_host_failures
+        scale = host_actual.get('hidpi.scale') if host_actual is not None else None
+        print(
+            f'[host-verify scale={scale}] {max(0, host_checks - counted_host_failures)}/{host_checks} checks match; '
+            f'{counted_host_failures} failures; {host_out}'
+        )
     finally:
         restore_macos_cursor(saved)
     print(f'{max(0, total_records - total_failures)}/{total_records} records match; {total_failures} failures')
