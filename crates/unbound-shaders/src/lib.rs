@@ -1318,11 +1318,18 @@ impl ShaderCompiler {
                         })
                 })
         };
-        let crashes = exponents::calls_frexp(&expanded)
-            || inout_parameters::splits(&expanded)
-            || buffer_members::has_rw_texture_member(&expanded);
+        let crashes = exponents::calls_frexp(&expanded) || inout_parameters::splits(&expanded);
+        let prefer_fixed = buffer_members::has_rw_texture_member(&expanded);
         let artifact = if crashes {
             compile_fixed()?
+        } else if prefer_fixed {
+            match compile_fixed() {
+                Ok(artifact) => artifact,
+                Err(fixed_err) => self
+                    .compiler
+                    .compile_into_spirv(source, kind, &name, entry, Some(&o))
+                    .map_err(|_| fixed_err)?,
+            }
         } else {
             match self
                 .compiler
