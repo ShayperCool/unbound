@@ -118,6 +118,13 @@ pub struct ResolvedMaterial {
     /// Every pass of the SubShader by index (`Material.SetPass`, `Graphics.Blit`, command
     /// buffers): `Err` says why one cannot draw.
     pub all: Vec<Result<ResolvedPass, String>>,
+    /// First device-supported SubShader (its `ShaderLab` and passes) when no SubShader matched
+    /// the active render pipeline or maximum LOD. Explicit-pass draws (`CommandBuffer.DrawMesh`,
+    /// `Graphics.Blit`, `Material.SetPass`) draw from this SubShader (with its own declared
+    /// property defaults) while camera/SRP render-path draws keep `passes` and `all` unchanged
+    /// (matches the Unity 6000.0.71f1 Editor, tests/projects/shadersubselection and
+    /// tests/projects/graphicsgaps).
+    pub explicit_all: Option<(Arc<ShaderLab>, Vec<Result<ResolvedPass, String>>)>,
 }
 
 impl ResolvedMaterial {
@@ -127,9 +134,14 @@ impl ResolvedMaterial {
             Some(PropertyValue::Texture { handle, .. }) => *handle,
             _ => 0,
         };
+        let prop = self.lab.property(name).or_else(|| {
+            self.explicit_all
+                .as_ref()
+                .and_then(|(lab, _)| lab.property(name))
+        });
         // Declared empty texture defaults use gray; a sampler without a ShaderLab property has
         // a distinct neutral placeholder (resources defaults.texels, builtinrp events probes).
-        let default = match self.lab.property(name) {
+        let default = match prop {
             Some(PropertyDefault::Texture(t)) if !t.is_empty() => t.as_str(),
             Some(PropertyDefault::Texture(_)) => "gray",
             _ => "unbound-unassigned",
@@ -148,6 +160,10 @@ impl ResolvedMaterial {
     /// (Shader.SetGlobalTexture; tests/projects/postprocessv2 `global.*`).
     pub fn declares(&self, name: &str) -> bool {
         self.lab.property(name).is_some()
+            || self
+                .explicit_all
+                .as_ref()
+                .is_some_and(|(lab, _)| lab.property(name).is_some())
     }
 }
 
@@ -183,6 +199,21 @@ impl Resolver {
                 return Some(lab);
             }
             current = format!("{}{}", lab.fallback?, suffix.as_deref()?);
+        }
+        None
+    }
+
+    /// The first device-supported SubShader of `name` (or its fallback chain), ignoring render
+    /// pipeline and maximum LOD. Returns `None` when the shader is unknown or no SubShader in its
+    /// fallback chain runs on this device.
+    fn first_supported_subshader(&mut self, name: &str) -> Option<ShaderLab> {
+        let mut current = crate::shaderlab::Selection::parse(name).0.to_string();
+        for _ in 0..8 {
+            if let Some(lab) = self.index.first_supported_subshader(&current) {
+                return Some(lab);
+            }
+            let lab = self.index.get(&current)?.clone();
+            current = lab.fallback?;
         }
         None
     }
@@ -240,14 +271,13 @@ impl Resolver {
     pub fn resolve(&mut self, material: &Material) -> ResolvedMaterial {
         let found = self.shader(&material.shader);
         let pipeline = self.index.pipeline().to_string();
-        let lab = match found {
-            Some(lab) => lab,
+        let (lab, explicit_fallback) = match found {
+            Some(lab) => (lab, None),
             None => {
                 let known = self.index.get(&material.shader).is_some();
                 let key = format!("{}@{pipeline}", material.shader);
-                let lod = crate::shaderlab::Selection::parse(&material.shader)
-                    .1
-                    .max_lod;
+                let selection = crate::shaderlab::Selection::parse(&material.shader).1;
+                let lod = selection.max_lod;
                 self.log_once(key, || {
                     if let (true, Some(lod)) = (known, lod) {
                         format!(
@@ -270,10 +300,20 @@ impl Resolver {
                         )
                     }
                 });
-                self.error_shader()
+                let explicit = if selection.tag.is_none() {
+                    self.first_supported_subshader(&material.shader)
+                } else {
+                    None
+                };
+                (self.error_shader(), explicit)
             }
         };
-        self.resolve_lab(material, lab)
+        let mut resolved = self.resolve_lab(material, lab);
+        if let Some(first) = explicit_fallback {
+            let explicit_passes = self.resolve_all_passes(material, &first);
+            resolved.explicit_all = Some((Arc::new(first), explicit_passes));
+        }
+        resolved
     }
 
     /// Resolve all source SubShaders and their fallback chain for global preparation.
@@ -307,13 +347,13 @@ impl Resolver {
         Ok(sources)
     }
 
-    fn resolve_lab(&mut self, material: &Material, lab: ShaderLab) -> ResolvedMaterial {
-        let props = Props {
-            material,
-            lab: &lab,
-        };
-        let all: Vec<Result<ResolvedPass, String>> = lab
-            .passes
+    fn resolve_all_passes(
+        &self,
+        material: &Material,
+        lab: &ShaderLab,
+    ) -> Vec<Result<ResolvedPass, String>> {
+        let props = Props { material, lab };
+        lab.passes
             .iter()
             .map(|pass| {
                 if let Some(name) = &pass.grab {
@@ -333,7 +373,7 @@ impl Resolver {
                         }),
                     });
                 }
-                let program = self.pass_program(&lab, pass)?;
+                let program = self.pass_program(lab, pass)?;
                 let (state, stencil_ref) = render_state(&props, pass);
                 Ok(ResolvedPass {
                     program,
@@ -342,7 +382,11 @@ impl Resolver {
                     grab: None,
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    fn resolve_lab(&mut self, material: &Material, lab: ShaderLab) -> ResolvedMaterial {
+        let all = self.resolve_all_passes(material, &lab);
         let mut passes = Vec::new();
         for index in lab.forward_passes() {
             let pass = &lab.passes[index];
@@ -367,6 +411,7 @@ impl Resolver {
             material: material.clone(),
             passes,
             all,
+            explicit_all: None,
         }
     }
 
@@ -957,5 +1002,43 @@ Fallback "Mobile/Particles/Additive"
         let missing = r.resolve(&material("Nope/Nothing", vec![]));
         assert_eq!(missing.shader, ERROR_SHADER_NAME);
         assert_eq!(missing.passes.len(), 1);
+        assert!(missing.explicit_all.is_none());
+    }
+
+    #[test]
+    fn explicit_pass_fallback_uses_first_supported_subshader_when_lod_or_pipeline_misses() {
+        let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
+        let srp_no_fb = r#"Shader "Probe/SrpOnly" {
+            SubShader { Tags { "RenderPipeline"="Alpha" } LOD 200 Pass { ColorMask R } }
+            SubShader { Tags { "RenderPipeline"="Beta" } LOD 100 Pass { ColorMask G } }
+            Fallback Off
+        }"#;
+        let all_excluded = format!(
+            r#"Shader "Probe/AllExcluded" {{
+                SubShader {{ Pass {{ HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #pragma exclude_renderers {renderer}
+                ENDHLSL }} }}
+                Fallback Off
+            }}"#
+        );
+        let mut r = Resolver::new(index(&[srp_no_fb, &all_excluded]));
+        // Built-in pipeline misses both Alpha and Beta: explicit_all falls back to SubShader 0.
+        let no_pipe = r.resolve(&material("Probe/SrpOnly", vec![]));
+        assert_eq!(no_pipe.shader, ERROR_SHADER_NAME);
+        let (exp_lab, exp) = no_pipe.explicit_all.expect("SubShader 0 explicit fallback");
+        assert_eq!(exp_lab.name, "Probe/SrpOnly");
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0].as_ref().unwrap().state.color_mask, 8);
+        // Negative LOD misses all SubShaders: explicit_all falls back to SubShader 0.
+        let neg_lod = r.resolve(&material("Probe/SrpOnly|lod=-2", vec![]));
+        assert!(neg_lod.explicit_all.is_some());
+        // Replacement tag does not fall back to SubShader 0.
+        let repl = r.resolve(&material("Probe/SrpOnly|tag=RenderType=Missing", vec![]));
+        assert!(repl.explicit_all.is_none());
+        // Device-excluded shader with no Fallback keeps error shader even for explicit passes.
+        let excl = r.resolve(&material("Probe/AllExcluded", vec![]));
+        assert!(excl.explicit_all.is_none());
     }
 }

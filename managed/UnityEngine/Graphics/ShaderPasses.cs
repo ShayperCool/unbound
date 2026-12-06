@@ -226,7 +226,8 @@ namespace UnityEngine
         /// </summary>
         internal List<string> ActivePassNames(string api, bool allowRenderPipeline = false)
         {
-            if (!allowRenderPipeline && globalRenderPipeline.Length != 0) return null;
+            if (!allowRenderPipeline && !Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && globalRenderPipeline.Length != 0)
+                return null;
             var sub = ActiveSubShader(api, "follows the renderer's pass list");
             if (sub == null) return null;
             foreach (var name in sub.PassNames)
@@ -346,7 +347,11 @@ namespace UnityEngine
             var d = Unbound.Runtime.ShaderDeclarations.Of(this);
             if (!d.SubShadersKnown || d.SubShaders.Count == 0) return -1;
             int limit = EffectiveLOD;
-            if (limit < 0) { SelectionUnknown(api, keeps, "under a negative maximum LOD", "it is not measured"); return -1; }
+            if (limit < 0 && !Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured)
+            {
+                SelectionUnknown(api, keeps, "under a negative maximum LOD", "it is not measured");
+                return -1;
+            }
             var pipeline = globalRenderPipeline;
             for (int i = 0; i < d.SubShaders.Count; i++)
             {
@@ -400,6 +405,13 @@ namespace UnityEngine
 
         public ShaderTagId FindPassTagValue(int passIndex, ShaderTagId tagName)
         {
+            if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured
+                && ActiveSubShader("Shader.FindPassTagValue", "follows the renderer's pass list") is { } activeSub)
+            {
+                if (passIndex < 0 || passIndex >= activeSub.Passes.Count) return ShaderTagId.none;
+                var value = Unbound.Runtime.ShaderDeclarations.Tag(activeSub.Passes[passIndex], tagName.name);
+                return value != null ? new ShaderTagId(value) : ShaderTagId.none;
+            }
             var info = Unbound.Runtime.ShaderPassInfo.Of(this);
             if (info != null)
             {

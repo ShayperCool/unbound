@@ -625,12 +625,92 @@ impl PassInfo {
     }
 }
 
+/// How excluding a pass (by `#pragma only_renderers` / `exclude_renderers`) affects the rest of
+/// its SubShader, matching the Unity 6000.0.71f1 Editor (tests/projects/shadersubselection
+/// `excluded.Mixed*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassDropRule {
+    /// Untagged (no `LightMode` tag) or `Vertex` / `VertexLM` / `VertexLMRGBM`: excluding this
+    /// pass rejects the entire SubShader.
+    RejectSubShader,
+    /// Built-in `LightMode`: excluding this pass also drops remaining passes sharing the same
+    /// `mode` bit or the same render `path` bit (for example `ForwardBase` and `ForwardAdd`).
+    DropModeAndPath { mode: u16, path: u8 },
+    /// Custom/SRP `LightMode` or `SRPDefaultUnlit`: excluding this pass drops only that pass.
+    DropPassOnly,
+}
+
+fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
+    let mode = pass
+        .states
+        .tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+        .map(|(_, v)| v.as_str());
+    let Some(mode) = mode else {
+        return PassDropRule::RejectSubShader;
+    };
+    if mode.eq_ignore_ascii_case("Vertex")
+        || mode.eq_ignore_ascii_case("VertexLM")
+        || mode.eq_ignore_ascii_case("VertexLMRGBM")
+    {
+        PassDropRule::RejectSubShader
+    } else if mode.eq_ignore_ascii_case("Always") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 0,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("ForwardBase") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 1,
+            path: 1 << 0,
+        }
+    } else if mode.eq_ignore_ascii_case("ForwardAdd") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 2,
+            path: 1 << 0,
+        }
+    } else if mode.eq_ignore_ascii_case("PrepassBase") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 3,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("PrepassFinal") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 4,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("ShadowCaster") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 5,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("Meta") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 6,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("Deferred") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 7,
+            path: 1 << 1,
+        }
+    } else if mode.eq_ignore_ascii_case("MotionVectors") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 8,
+            path: 1 << 2,
+        }
+    } else {
+        PassDropRule::DropPassOnly
+    }
+}
+
 /// How a SubShader is picked besides the render pipeline: a maximum LOD (`Shader.maximumLOD`,
 /// `Shader.globalMaximumLOD`) or a replacement tag. The managed side names such a selection by
 /// suffixes of the shader's name: `Name|lod=200`, `Name|tag=RenderType=Opaque`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
-    pub max_lod: Option<u32>,
+    pub max_lod: Option<i32>,
     pub tag: Option<(String, String)>,
     /// The Vertex Lit rendering path's pick (`Name|vertexlit`): the first SubShader with a pass
     /// it draws (`Vertex` or untagged), else the fallback's.
@@ -651,7 +731,9 @@ impl Selection {
             if let Some(lod) = part.strip_prefix("lod=") {
                 // Of two, the last one written counts.
                 selection.max_lod.get_or_insert(
-                    lod.parse::<i64>().unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
+                    lod.parse::<i64>()
+                        .unwrap_or(0)
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 );
             } else if let Some(tag) = part.strip_prefix("tag=")
                 && let Some((key, value)) = tag.split_once('=')
@@ -775,7 +857,9 @@ impl ShaderLab {
                 .any(|p| matches!(p.light_mode(), LightMode::Vertex | LightMode::Always));
         runs && vertex_lit
             && !sub.unsupported
-            && selection.max_lod.is_none_or(|max| sub.lod <= max)
+            && selection
+                .max_lod
+                .is_none_or(|max| (sub.lod as i64) <= (max as i64))
             && selection
                 .tag
                 .as_ref()
@@ -2088,11 +2172,50 @@ impl Parser<'_> {
                 pass
             })
             .collect();
-        (sub.passes, sub.dropped) = sub
-            .declared
-            .iter()
-            .cloned()
-            .partition(|pass| pass.runs_on(self.renderer));
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        let mut reject_all = false;
+        let mut dropped_modes: u16 = 0;
+        let mut dropped_paths: u8 = 0;
+        for pass in sub.declared.iter().cloned() {
+            if pass.runs_on(self.renderer) {
+                kept.push(pass);
+            } else {
+                match pass_drop_rule(&pass) {
+                    PassDropRule::RejectSubShader => reject_all = true,
+                    PassDropRule::DropModeAndPath { mode, path } => {
+                        dropped_modes |= mode;
+                        dropped_paths |= path;
+                    }
+                    PassDropRule::DropPassOnly => {}
+                }
+                dropped.push(pass);
+            }
+        }
+        if reject_all {
+            dropped.extend(kept.drain(..));
+        } else if dropped_modes != 0 || dropped_paths != 0 {
+            let mut still_kept = Vec::with_capacity(kept.len());
+            for pass in kept {
+                let drop_sibling = match pass_drop_rule(&pass) {
+                    PassDropRule::DropModeAndPath { mode, path } => {
+                        (mode & dropped_modes) != 0 || (path & dropped_paths) != 0
+                    }
+                    _ => false,
+                };
+                if drop_sibling {
+                    dropped.push(pass);
+                } else {
+                    still_kept.push(pass);
+                }
+            }
+            kept = still_kept;
+        }
+        if kept.len() == 1 && kept[0].grab.is_some() {
+            dropped.extend(kept.drain(..));
+        }
+        sub.passes = kept;
+        sub.dropped = dropped;
         sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
         for stage in sub.passes.iter().flat_map(PassInfo::unsupported_stages) {
             if !sub.unsupported_stages.contains(&stage) {
@@ -2565,6 +2688,33 @@ impl ShaderIndex {
         self.parsed.get(name).and_then(Option::as_ref)
     }
 
+    /// The shader's first device-supported SubShader ignoring `RenderPipeline` and `LOD`
+    /// (preferring one whose stages the renderer runs, as [`ShaderLab::renderer_pick`] does),
+    /// with `UsePass` resolved. Used for explicit-pass draws when no SubShader matched the
+    /// active pipeline or LOD limit (matching the Unity 6000.0.71f1 Editor,
+    /// tests/projects/shadersubselection `pipeline.*`/`negLod.*` and tests/projects/graphicsgaps
+    /// `select.lod10.drawn`).
+    pub fn first_supported_subshader(&mut self, name: &str) -> Option<ShaderLab> {
+        let base = Selection::parse(name).0;
+        let mut lab = self.get(base)?.clone();
+        let supported = || {
+            lab.subshaders
+                .iter()
+                .enumerate()
+                .filter(|(_, sub)| !sub.unsupported)
+        };
+        let picked = supported()
+            .find(|(_, sub)| !sub.uses_unsupported_stage())
+            .or_else(|| supported().next())
+            .map(|(i, _)| i)?;
+        let sub = &lab.subshaders[picked];
+        lab.has_subshader = true;
+        lab.tags = sub.tags.clone();
+        lab.passes = sub.passes.clone();
+        self.resolve_use_passes(&mut lab, 0);
+        Some(lab)
+    }
+
     /// All source SubShaders, independent of the current pipeline and maximum LOD.
     /// This cold path is used by global shader preparation; ordinary draws keep their selection.
     pub fn warmup_sources(&mut self, name: &str) -> Option<(Vec<ShaderLab>, Option<String>)> {
@@ -2870,10 +3020,10 @@ mod tests {
     #[test]
     fn a_pass_whose_program_excludes_the_device_is_dropped() {
         let source = "Shader \"R\" { SubShader { \
-            Pass { Name \"Forward\" HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
-            Pass { Name \"GBuffer\" HLSLPROGRAM\n#pragma exclude_renderers gles3 glcore\n#pragma vertex v\nENDHLSL } \
-            Pass { Name \"D3DOnly\" HLSLPROGRAM\n  #  pragma only_renderers d3d11 // tessellation\nENDHLSL } \
-            Pass { Name \"Comment\" HLSLPROGRAM\n// #pragma exclude_renderers glcore\nENDHLSL } } \
+            Pass { Name \"Forward\" Tags { \"LightMode\"=\"UniversalForward\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"GBuffer\" Tags { \"LightMode\"=\"UniversalGBuffer\" } HLSLPROGRAM\n#pragma exclude_renderers gles3 glcore\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"D3DOnly\" Tags { \"LightMode\"=\"CustomD3D\" } HLSLPROGRAM\n  #  pragma only_renderers d3d11 // tessellation\nENDHLSL } \
+            Pass { Name \"Comment\" Tags { \"LightMode\"=\"UniversalForward\" } HLSLPROGRAM\n// #pragma exclude_renderers glcore\nENDHLSL } } \
             SubShader { Pass { Name \"Fallback\" } } }";
         let names = |lab: &ShaderLab| {
             lab.passes
@@ -2915,6 +3065,86 @@ mod tests {
         assert_eq!(names(&lab), ["B"]);
         let lab = ShaderLab::parse_file_for(only, Path::new(""), "d3d11").unwrap();
         assert_eq!(names(&lab), ["A"]);
+    }
+
+    #[test]
+    fn mixed_pass_exclusion_rules_and_negative_lod_match_unity() {
+        let names = |lab: &ShaderLab| {
+            lab.passes
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // Untagged excluded pass rejects the entire SubShader.
+        let untagged = "Shader \"U\" { SubShader { \
+            Pass { Name \"DropUntagged\" HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"KeepCustom\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(untagged, Path::new(""), "glcore").unwrap();
+        assert!(lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Sub1"]);
+
+        // Vertex / VertexLM / VertexLMRGBM excluded pass rejects the entire SubShader.
+        for mode in ["Vertex", "VertexLM", "VertexLMRGBM"] {
+            let v = format!(
+                "Shader \"V\" {{ SubShader {{ \
+                Pass {{ Name \"DropV\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL }} \
+                Pass {{ Name \"KeepC\" Tags {{ \"LightMode\"=\"CustomMode\" }} HLSLPROGRAM\n#pragma vertex v\nENDHLSL }} }} \
+                SubShader {{ Pass {{ Name \"Sub1\" }} }} }}"
+            );
+            let lab = ShaderLab::parse_file_for(&v, Path::new(""), "glcore").unwrap();
+            assert!(lab.subshaders[0].unsupported, "{mode}");
+            assert_eq!(names(&lab), ["Sub1"], "{mode}");
+        }
+
+        // Excluded ForwardAdd also drops sibling ForwardBase in the same render path.
+        let fwd = "Shader \"F\" { SubShader { \
+            Pass { Name \"FwdBase\" Tags { \"LightMode\"=\"ForwardBase\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"FwdAdd\" Tags { \"LightMode\"=\"ForwardAdd\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(fwd, Path::new(""), "glcore").unwrap();
+        assert!(lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Sub1"]);
+
+        // Excluded ShadowCaster drops only ShadowCaster and keeps ForwardBase.
+        let shadow = "Shader \"S\" { SubShader { \
+            Pass { Name \"FwdBase\" Tags { \"LightMode\"=\"ForwardBase\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"Shadow\" Tags { \"LightMode\"=\"ShadowCaster\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(shadow, Path::new(""), "glcore").unwrap();
+        assert!(!lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["FwdBase"]);
+
+        // Excluded custom SRP LightMode drops only that pass, keeping siblings with the same mode.
+        let srp = "Shader \"C\" { SubShader { \
+            Pass { Name \"Drop0\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"Keep1\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"Keep2\" Tags { \"LightMode\"=\"OtherMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } }";
+        let lab = ShaderLab::parse_file_for(srp, Path::new(""), "glcore").unwrap();
+        assert!(!lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Keep1", "Keep2"]);
+
+        // Lone remaining GrabPass after dropping other passes makes the SubShader unsupported.
+        let grab = "Shader \"G\" { SubShader { \
+            GrabPass {} \
+            Pass { Name \"Drop0\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } } \
+            SubShader { Pass { Name \"Sub1\" } } }";
+        let lab = ShaderLab::parse_file_for(grab, Path::new(""), "glcore").unwrap();
+        assert!(lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Sub1"]);
+
+        // Negative LOD limits are preserved as signed i32 and reject LOD 0 SubShaders.
+        let (base, sel) = Selection::parse("Probe/Neg|lod=-2");
+        assert_eq!((base, sel.max_lod), ("Probe/Neg", Some(-2)));
+        let mut lod_lab = ShaderLab::parse(
+            "Shader \"Probe/Neg\" { SubShader { LOD 200 Pass { Name \"A\" } } SubShader { LOD 0 Pass { Name \"B\" } } }",
+        )
+        .unwrap();
+        lod_lab.select_with("", &sel);
+        assert!(!lod_lab.has_subshader);
+        lod_lab.select_with("", &Selection::parse("Probe/Neg|lod=0").1);
+        assert!(lod_lab.has_subshader);
+        assert_eq!(names(&lod_lab), ["B"]);
     }
 
     #[test]
@@ -3437,8 +3667,8 @@ Pass { Name "TAIL" }
         std::fs::write(
             dir.join("Source.shader"),
             format!(
-                "Shader \"Tests/Source\" {{ SubShader {{ Pass {{ Name \"KEPT\" }} \
-                 Pass {{ Name \"GONE\" HLSLPROGRAM\n#pragma exclude_renderers {renderer}\nENDHLSL }} }} }}"
+                "Shader \"Tests/Source\" {{ SubShader {{ Pass {{ Name \"KEPT\" Tags {{ \"LightMode\"=\"CustomKept\" }} }} \
+                 Pass {{ Name \"GONE\" Tags {{ \"LightMode\"=\"CustomGone\" }} HLSLPROGRAM\n#pragma exclude_renderers {renderer}\nENDHLSL }} }} }}"
             ),
         )
         .unwrap();

@@ -240,12 +240,23 @@ namespace UnityEngine
             return shader;
         }
 
-        [Unbound.EditorFaithful("the Editor's OpenGLCore device runs the desktop shaders projects ship (URP and post-processing ask before every effect); shaders without a desktop SubShader are not told apart yet")]
-        public bool isSupported => true;
+        /// <summary>Whether the shader has at least one device-supported SubShader (own or from its
+        /// Fallback chain) rather than falling back to the error shader (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/shadersubselection `excluded.*`). Unmeasured releases
+        /// keep true.</summary>
+        public bool isSupported
+        {
+            get
+            {
+                if (!Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured) return true;
+                var d = Unbound.Runtime.ShaderDeclarations.Of(this);
+                return !d.SubShadersKnown || d.Supported;
+            }
+        }
 
         /// <summary>The highest SubShader LOD this shader runs; -1 follows
         /// <see cref="globalMaximumLOD"/>, any other value replaces it (measured:
-        /// tests/projects/builtinrp lod.*).</summary>
+        /// tests/projects/builtinrp lod.*, tests/projects/shadersubselection negLod.*).</summary>
         public int maximumLOD
         {
             get => m_MaximumLOD;
@@ -260,8 +271,12 @@ namespace UnityEngine
         /// <summary>Counts changes of a maximum LOD: materials send their shader again.</summary>
         internal static int s_LodEpoch;
 
-        /// <summary>The LOD the shader's SubShaders are picked under (int.MaxValue: every one).</summary>
-        internal int EffectiveLOD => m_MaximumLOD >= 0 ? m_MaximumLOD : s_GlobalMaximumLOD;
+        /// <summary>The LOD the shader's SubShaders are picked under (int.MaxValue: every one;
+        /// on 6000.0 only -1 delegates to <see cref="globalMaximumLOD"/>, while other negative
+        /// values like -2 override it).</summary>
+        internal int EffectiveLOD => Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured
+            ? (m_MaximumLOD != -1 ? m_MaximumLOD : s_GlobalMaximumLOD)
+            : (m_MaximumLOD >= 0 ? m_MaximumLOD : s_GlobalMaximumLOD);
 
         /// <summary>The name the renderer knows the shader by when it has a source file: its
         /// ShaderLab name with its source's key (an importer's generated shader, see

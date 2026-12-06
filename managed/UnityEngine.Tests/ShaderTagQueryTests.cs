@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEngine.Rendering;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -311,9 +312,10 @@ namespace UnityEngine.Tests
             Assert.Equal("FORWARD", surfaceMaterial.GetPassName(1));
         }
 
-        /// <summary>A shader the renderer does not draw for another reason than its limit keeps
-        /// the renderer's answer; so does a hidden one whose declarations are unusable (unknown,
-        /// unnamed by an older host, or under a render pipeline, where nothing is warned about).</summary>
+        /// <summary>When declarations are known on Unity 6000.0, an undrawn shader (renderer
+        /// found=false) and a shader under a render pipeline answer pass names from the declared
+        /// active SubShader; unknown declarations, older hosts without pass names, and unmeasured
+        /// release families keep the renderer's answer.</summary>
         [Fact]
         public void UnknownConditionsKeepTheRenderersPassNames()
         {
@@ -322,7 +324,12 @@ namespace UnityEngine.Tests
             info.Passes.Add(("ERROR", new Dictionary<string, string>()));
             PassInfoCache()[(undrawn.DrawnName, Shader.globalRenderPipeline)] = info;
             m_Seeded.Add((undrawn.DrawnName, Shader.globalRenderPipeline));
-            Assert.Equal(new[] { -1, 0 }, new[] { "L0P0", "ERROR" }.Select(new Material(undrawn).FindPass));
+            if (Compat.ShaderSubShaderSelectionMeasured)
+                Assert.Equal(new[] { 0, -1 }, new[] { "L0P0", "ERROR" }.Select(new Material(undrawn).FindPass));
+            else
+                Assert.Equal(new[] { -1, 0 }, new[] { "L0P0", "ERROR" }.Select(new Material(undrawn).FindPass));
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.Equal(new[] { -1, 0 }, new[] { "L0P0", "ERROR" }.Select(new Material(undrawn).FindPass));
 
             Shader.globalMaximumLOD = 25;
             var unknown = Make(Sub("U0", 100, Named("U", 2)));
@@ -346,8 +353,21 @@ namespace UnityEngine.Tests
                 Shader.globalRenderPipeline = "UniversalPipeline";
                 SeedHidden(shader);
                 var underPipeline = new Material(shader);
-                Assert.Equal(-1, underPipeline.FindPass("P0P2"));
-                Assert.Equal("", underPipeline.GetPassName(0));
+                if (Compat.ShaderSubShaderSelectionMeasured)
+                {
+                    Assert.Equal(2, underPipeline.FindPass("P0P2"));
+                    Assert.Equal("P0P0", underPipeline.GetPassName(0));
+                }
+                else
+                {
+                    Assert.Equal(-1, underPipeline.FindPass("P0P2"));
+                    Assert.Equal("", underPipeline.GetPassName(0));
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Equal(-1, underPipeline.FindPass("P0P2"));
+                    Assert.Equal("", underPipeline.GetPassName(0));
+                }
                 Assert.Equal(0, Hits("Material.FindPass under a render pipeline"));
                 Assert.Equal(0, Hits("Material.GetPassName under a render pipeline"));
             }
@@ -355,6 +375,90 @@ namespace UnityEngine.Tests
             {
                 Shader.globalRenderPipeline = m_Pipeline;
                 length.SetValue(null, before);
+            }
+        }
+
+        /// <summary>First SubShader missing a tag followed by a later tagged SubShader,
+        /// case-insensitive tag lookup and override matching, negative LOD selection, SRP
+        /// pipeline selection, Shader.isSupported and unnamed pass formatting on 6000.0, with
+        /// unmeasured release controls (tests/projects/shadersubselection).</summary>
+        [Fact]
+        public void SubShaderSelectionMissingFirstTagNegativeLodAndSupportParity()
+        {
+            static string SubWith(int lod, (string K, string V)[] tags, (string Name, (string K, string V)[] Tags)[] passes)
+            {
+                var t = string.Join(",", tags.Select(p => "[\"" + p.K + "\",\"" + p.V + "\"]"));
+                var ps = string.Join(",", passes.Select(p =>
+                    "{\"name\":\"" + p.Name + "\",\"tags\":[" + string.Join(",", p.Tags.Select(pt => "[\"" + pt.K + "\",\"" + pt.V + "\"]")) + "]}"));
+                return "{\"tags\":[" + t + "],\"passes\":[" + ps + "],\"lod\":" + lod + ",\"runs\":true}";
+            }
+
+            var tagOrder = Make(
+                SubWith(300, new[] { ("SubId", "s0"), ("OnlyFirst", "first0") }, new[] { ("FirstPass", new[] { ("LIGHTMODE", "ALWAYS"), ("PassRole", "first") }) }),
+                SubWith(200, new[] { ("RenderPipeline", "Alpha"), ("SubId", "s1"), ("LaterTag", "fromSub1") }, new[] { ("AlphaPass", new[] { ("LIGHTMODE", "AlphaMode") }) }),
+                SubWith(100, new[] { ("SubId", "s2"), ("LaterTag", "fromSub2"), ("LowTag", "low2") }, new[] { ("LowPass", new[] { ("LIGHTMODE", "ALWAYS") }) }));
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var mat = new Material(tagOrder);
+                // First SubShader missing LaterTag, found in SubShader 1 when searchFallbacks is true.
+                Assert.Equal("def", mat.GetTag("LaterTag", false, "def"));
+                Assert.Equal("fromSub1", mat.GetTag("LaterTag", true, "def"));
+                Assert.Equal("fromSub1", mat.GetTag("latertag", true, "def"));
+                Assert.Equal("first0", mat.GetTag("onlyfirst", false, "def"));
+                // Override matches case-insensitively and clears cleanly.
+                mat.SetOverrideTag("LaterTag", "overridden");
+                Assert.Equal("overridden", mat.GetTag("latertag", false, "def"));
+                Assert.Equal("overridden", mat.GetTag("LaterTag", true, "def"));
+                mat.SetOverrideTag("latertag", "");
+                Assert.Equal("def", mat.GetTag("LaterTag", false, "def"));
+                Assert.Equal("fromSub1", mat.GetTag("LaterTag", true, "def"));
+
+                // Negative per-shader maximumLOD != -1 overrides globalMaximumLOD and selects SubShader 0.
+                var negLod = Make(
+                    SubWith(200, new[] { ("SubId", "lod200") }, new[] { ("Lod200_A", new[] { ("LIGHTMODE", "Lm200A") }), ("Lod200_B", Array.Empty<(string, string)>()) }),
+                    SubWith(0, new[] { ("SubId", "lod0") }, new[] { ("Lod0_A", new[] { ("LIGHTMODE", "Lm0A") }) }));
+                var negMat = new Material(negLod);
+                negLod.maximumLOD = 0;
+                Assert.Equal("lod0", negMat.GetTag("SubId", false, "def"));
+                Assert.Equal(1, negLod.passCount);
+                negLod.maximumLOD = -2;
+                Assert.Equal("lod200", negMat.GetTag("SubId", false, "def"));
+                Assert.Equal(2, negLod.passCount);
+                Assert.Equal("Lod200_A", negMat.GetPassName(0));
+                Assert.Equal("Lm200A", negLod.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
+                // Global negative LOD overridden by shader maximumLOD = 0.
+                Shader.globalMaximumLOD = -5;
+                negLod.maximumLOD = -1;
+                Assert.Equal("lod200", negMat.GetTag("SubId", false, "def"));
+                negLod.maximumLOD = 0;
+                Assert.Equal("lod0", negMat.GetTag("SubId", false, "def"));
+                negLod.maximumLOD = -1;
+                Shader.globalMaximumLOD = m_GlobalLod;
+
+                // Shader.isSupported reflects declared supported flag; unnamed pass formats as <Unnamed Pass N>.
+                var unsupported = ShaderUtil.CreateShaderAsset("Shader \"Tests/TagQuery/Unsupported" + (++s_Made) + "\" { SubShader { Pass { } } }");
+                m_Shaders[unsupported.name] =
+                    "{\"found\":true,\"builtin\":false,\"supported\":false,\"subshaders_known\":true,\"keywords_known\":true,\"transient\":false,\"reason\":\"\",\"subshaders\":["
+                    + SubWith(0, Array.Empty<(string, string)>(), new[] { ("", Array.Empty<(string, string)>()), ("", new[] { ("LIGHTMODE", "DepthOnly") }) })
+                    + "],\"keywords\":[]}";
+                Assert.False(unsupported.isSupported);
+                var unsupMat = new Material(unsupported);
+                Assert.Equal(2, unsupported.passCount);
+                Assert.Equal("<Unnamed Pass 0>", unsupMat.GetPassName(0));
+                Assert.Equal("<Unnamed Pass 1>", unsupMat.GetPassName(1));
+                Assert.Equal("", unsupMat.GetPassName(2));
+                Assert.Equal(-1, unsupMat.FindPass(""));
+                Assert.Equal("DepthOnly", unsupported.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
+            }
+
+            // Control on unmeasured release family: isSupported stays true, arbitrary tag names stay case-sensitive.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var mat = new Material(tagOrder);
+                Assert.Equal("def", mat.GetTag("onlyfirst", false, "def"));
+                Assert.Equal("first0", mat.GetTag("OnlyFirst", false, "def"));
+                Assert.True(tagOrder.isSupported);
             }
         }
     }

@@ -215,7 +215,8 @@ namespace UnityEngine
             internal readonly List<string> m_KeywordExtras = new List<string>();
             internal readonly HashSet<int> m_ScriptSet = new HashSet<int>();
             internal readonly HashSet<int> m_TextureNames = new HashSet<int>();
-            internal readonly Dictionary<string, string> m_Tags = new Dictionary<string, string>();
+            internal readonly Dictionary<string, string> m_Tags = new Dictionary<string, string>(
+                Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             internal ulong m_Handle;
             internal bool m_Dirty = true;
             internal bool m_EnableInstancing;
@@ -1364,16 +1365,30 @@ namespace UnityEngine
         List<string> HiddenPassNames(string api) =>
             m_Shader != null && m_Shader.IsLodHidden ? m_Shader.ActivePassNames(api) : null;
 
-        /// <summary>A pass's name; empty out of range.</summary>
+        static string FormatPassName(string name, int pass, bool formatUnnamed) =>
+            formatUnnamed && name.Length == 0
+                ? "<Unnamed Pass " + pass.ToString(System.Globalization.CultureInfo.InvariantCulture) + ">"
+                : name;
+
+        /// <summary>A pass's name; empty out of range. On Unity 6000.0 an in-range unnamed pass
+        /// formats as <c>&lt;Unnamed Pass N&gt;</c> (tests/projects/shadersubselection
+        /// `excluded.ExclNoFall.passName0`), and when the renderer did not select a matching
+        /// SubShader (for pipeline, LOD or device exclusion) pass names answer from the declared
+        /// active SubShader.</summary>
         public string GetPassName(int pass)
         {
+            bool measured = Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured;
             if (HiddenPassNames("Material.GetPassName") is { } names)
-                return pass >= 0 && pass < names.Count ? names[pass] : "";
+                return pass >= 0 && pass < names.Count ? FormatPassName(names[pass], pass, measured) : "";
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
             if (info != null)
-                return pass >= 0 && pass < info.Passes.Count ? info.Passes[pass].Name : "";
+            {
+                if (measured && !info.Found && m_Shader?.ActivePassNames("Material.GetPassName", allowRenderPipeline: true) is { } activeNames)
+                    return pass >= 0 && pass < activeNames.Count ? FormatPassName(activeNames[pass], pass, true) : "";
+                return pass >= 0 && pass < info.Passes.Count ? FormatPassName(info.Passes[pass].Name, pass, measured && info.Found) : "";
+            }
             if (m_Shader?.ActivePassNames("Material.GetPassName", allowRenderPipeline: true) is { } declared)
-                return pass >= 0 && pass < declared.Count ? declared[pass] : "";
+                return pass >= 0 && pass < declared.Count ? FormatPassName(declared[pass], pass, measured) : "";
             return "";
         }
 
@@ -1391,6 +1406,13 @@ namespace UnityEngine
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
             if (info != null)
             {
+                if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && !info.Found
+                    && m_Shader?.ActivePassNames("Material.FindPass", allowRenderPipeline: true) is { } activeNames)
+                {
+                    for (int i = 0; i < activeNames.Count; i++)
+                        if (string.Equals(activeNames[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
+                    return -1;
+                }
                 for (int i = 0; i < info.Passes.Count; i++)
                     if (string.Equals(info.Passes[i].Name, passName, StringComparison.OrdinalIgnoreCase)) return i;
                 return -1;

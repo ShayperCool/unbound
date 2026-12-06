@@ -233,7 +233,11 @@ namespace UnityEngine.Tests
             negative.maximumLOD = -1;
             Shader.globalMaximumLOD = -5;
             SeedRenderer(negative, 7);
-            Assert.Equal(7, negative.passCount);
+            // Measured on 6000.0 (tests/projects/shadersubselection negLod.*): negative limits fall
+            // back to SubShader 0; unmeasured release families keep the renderer's pass list.
+            Assert.Equal(Compat.ShaderSubShaderSelectionMeasured ? 3 : 7, negative.passCount);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.Equal(7, negative.passCount);
             Shader.globalMaximumLOD = m_GlobalLod;
 
             var space = Make(Sub(0, 3, " "), Sub(0, 2));
