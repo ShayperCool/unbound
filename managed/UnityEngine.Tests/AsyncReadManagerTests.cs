@@ -449,6 +449,105 @@ namespace UnityEngine.Tests
             Assert.Equal(6, Array.FindIndex(timings, timing => timing.cpuFrameTime >= 250));
         }
 
+        [Fact]
+        public void FrameTimingRingResolvesMetalGpuTimeAtMaturityWithoutRetroactiveMutation()
+        {
+            var gpuNs = new System.Collections.Generic.Dictionary<ulong, ulong>
+            {
+                [1] = 2_500_000UL,
+                [2] = 0UL, // incomplete on GPU when frame 6 starts -> stays 0
+                [3] = 18_750_000UL,
+            };
+            var ring = new FrameTimingRing(id => gpuNs.TryGetValue(id, out var ns) ? ns : 0UL);
+            var timings = new FrameTiming[8];
+            ulong t = 1_000_000;
+
+            // Frames 1..4: frames 1, 2, 3 have GPU frame IDs; frame 4 is unrendered (no GPU ID).
+            for (ulong f = 1; f <= 4; f++)
+            {
+                ring.BeginFrame(t, 0.5f, 0.75f);
+                ring.BeginRendering(t + 100);
+                ring.EndRendering(t + 400);
+                if (f <= 3) ring.MarkGpuFrameSubmitted(f);
+                ring.Present(t + 500, 1u, 0.5f, 0.75f);
+                t += 16_000_000;
+            }
+
+            // Frame 5 starts -> frame 1 matures.
+            ring.BeginFrame(t, 1f, 1f);
+            Assert.Equal(1u, ring.Latest(8, timings));
+            Assert.Equal(2.5, timings[0].gpuFrameTime, 9);
+            Assert.Equal(timings[0].cpuTimePresentCalled, timings[0].cpuTimeFrameComplete);
+            Assert.Equal(1u, timings[0].syncInterval);
+            Assert.Equal((0.5f, 0.75f), (timings[0].widthScale, timings[0].heightScale));
+            ring.Present(t + 500, 1u);
+            t += 16_000_000;
+
+            // Frame 6 starts -> frame 2 matures while incomplete (0 ms), then completes late.
+            ring.BeginFrame(t, 1f, 1f);
+            Assert.Equal(2u, ring.Latest(8, timings));
+            Assert.Equal(0.0, timings[0].gpuFrameTime, 9);
+            gpuNs[2] = 9_999_000UL; // late GPU completion must not mutate already-matured entry
+            ring.Present(t + 500, 1u);
+            t += 16_000_000;
+
+            // Frame 7 starts -> frame 3 matures (18.75 ms); frame 2 stays 0.0 ms.
+            ring.BeginFrame(t, 1f, 1f);
+            Assert.Equal(3u, ring.Latest(8, timings));
+            Assert.Equal(18.75, timings[0].gpuFrameTime, 9);
+            Assert.Equal(0.0, timings[1].gpuFrameTime, 9);
+            Assert.Equal(2.5, timings[2].gpuFrameTime, 9);
+            ring.Present(t + 500, 1u);
+            t += 16_000_000;
+
+            // Frame 8 starts -> frame 4 (no GPU frame ID) matures with 0.0 ms.
+            ring.BeginFrame(t, 1f, 1f);
+            Assert.Equal(4u, ring.Latest(8, timings));
+            Assert.Equal(0.0, timings[0].gpuFrameTime, 9);
+        }
+
+        [Fact]
+        public void MetalFrameTimingProfileFollowsReleaseFamilyGate()
+        {
+            var prevDevice = GraphicsDeviceProfile.Current;
+            var prevThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
+            try
+            {
+                GraphicsDeviceProfile.Select("Metal");
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.True(Compat.FrameTimingMetalMeasured);
+                    Assert.True(FrameTimings.UseMetal);
+                    Assert.Equal(999_999_999UL, FrameTimingManager.GetCpuTimerFrequency());
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetGpuTimerFrequency());
+                    Assert.Equal(MathF.Round((float)Screen.currentResolution.refreshRateRatio.value),
+                        FrameTimingManager.GetVSyncsPerSecond());
+                }
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.False(Compat.FrameTimingMetalMeasured);
+                    Assert.False(FrameTimings.UseMetal);
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetCpuTimerFrequency());
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetGpuTimerFrequency());
+                    Assert.Equal((float)Screen.currentResolution.refreshRateRatio.value,
+                        FrameTimingManager.GetVSyncsPerSecond());
+                }
+
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.False(FrameTimings.UseMetal);
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetCpuTimerFrequency());
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetGpuTimerFrequency());
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(prevDevice.Type.ToString(), prevThreading);
+            }
+        }
+
         static int s_UserJobRan;
 
         struct MarkJob : IJob

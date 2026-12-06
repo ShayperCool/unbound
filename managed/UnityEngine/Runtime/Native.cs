@@ -503,5 +503,21 @@ namespace Unbound.Runtime
 
         /// <summary>The audio entries (valid once <see cref="IsReady"/>).</summary>
         internal static ref readonly NativeApi Api => ref s_Api;
+
+        /// <summary>Latest 1-based <c>Command::EndFrame</c> sequence submitted to the render backend
+        /// (0 when unavailable).</summary>
+        internal static ulong GpuSubmittedFrameId()
+        {
+            var fn = s_Api.GpuSubmittedFrameId;
+            return s_Ready && fn != null ? fn() : 0;
+        }
+
+        /// <summary>Completed Metal GPU execution duration in nanoseconds for the rendered frame
+        /// with 1-based <paramref name="gpuFrameId"/>, or 0 when unavailable or incomplete.</summary>
+        internal static ulong GpuFrameTimeNs(ulong gpuFrameId)
+        {
+            var fn = s_Api.GpuFrameTimeNs;
+            return s_Ready && gpuFrameId != 0 && fn != null ? fn(gpuFrameId) : 0;
+        }
     }
 }
