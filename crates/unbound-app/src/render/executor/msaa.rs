@@ -231,7 +231,7 @@ impl UnityRenderer {
         for copy in copies {
             copy.encode(&mut encoder);
         }
-        self.queue.submit([encoder.finish()]);
+        self.submit_timed([encoder.finish()]);
     }
 
     pub(super) fn resolve_msaa(&mut self, handle: u64) -> Option<ResolveCopies> {

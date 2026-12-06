@@ -929,6 +929,15 @@ pub trait RenderBackend: Send + Sync {
     ) -> Result<(), String> {
         Err("native textures need the renderer".into())
     }
+    /// Monotonic 1-based count of `Command::EndFrame` submissions accepted by the render backend.
+    fn gpu_submitted_frame_id(&self) -> u64 {
+        0
+    }
+    /// Completed GPU execution duration in nanoseconds for the rendered frame with 1-based
+    /// `gpu_frame_id`, or `0` when unavailable or not yet completed on the GPU.
+    fn gpu_frame_time_ns(&self, _gpu_frame_id: u64) -> u64 {
+        0
+    }
     /// A compute kernel's thread group size: (file, kernel, keywords).
     fn kernel_threads(
         &self,

@@ -53,7 +53,7 @@ impl UnityRenderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         encode(&mut encoder, &buffer);
-        let index = self.queue.submit([encoder.finish()]);
+        let index = self.submit_timed([encoder.finish()]);
         let slice = buffer.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         if let Err(error) = self.device.poll(wgpu::PollType::Wait {

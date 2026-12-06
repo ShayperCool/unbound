@@ -5,6 +5,8 @@
 //! (`Presented`), which the render world shows.
 pub(super) mod compute;
 mod mesh_buffers;
+#[cfg(target_os = "macos")]
+pub(crate) mod metal_timing;
 #[path = "mipmaps.rs"]
 mod mipmaps;
 mod msaa;
@@ -1162,6 +1164,9 @@ pub struct UnityRenderer {
     /// The Metal device's plugin interface (`plugins_metal`).
     #[cfg(target_os = "macos")]
     metal_plugins: Option<plugins_metal::MetalPlugins>,
+    /// Metal hardware GPU frame timing (`metal_timing`).
+    #[cfg(target_os = "macos")]
+    metal_timing: Option<metal_timing::MetalFrameTiming>,
     /// The Editor's Metal encoder over the current target exists: something was drawn into it
     /// since it was set, or a plugin's encoder was left begun, and no plugin ended it since
     /// (`plugins_metal`).
@@ -1373,6 +1378,11 @@ impl UnityRenderer {
             metal_plugins: (unbound_runtime::graphics_device::get()
                 == unbound_compat::GraphicsDevice::Metal)
                 .then(|| plugins_metal::MetalPlugins::new(&device, &queue))
+                .flatten(),
+            #[cfg(target_os = "macos")]
+            metal_timing: (unbound_runtime::graphics_device::get()
+                == unbound_compat::GraphicsDevice::Metal)
+                .then(|| metal_timing::MetalFrameTiming::new(&device, &queue))
                 .flatten(),
             frames_completed: Default::default(),
             plugin_pass_open: false,
@@ -4330,6 +4340,8 @@ impl UnityRenderer {
         // Whether the last pass is still open for the current target.
         let mut open = false;
         let mut end_frame = false;
+        #[cfg(target_os = "macos")]
+        let mut end_frames_seen = 0usize;
         let mut draws = 0usize;
         // The position (`op_position`) where the ops into the depth target being drawn start.
         let mut depth_mark = self.encoded_ops;
@@ -4530,6 +4542,10 @@ impl UnityRenderer {
                         }
                         open = false;
                         end_frame = true;
+                        #[cfg(target_os = "macos")]
+                        {
+                            end_frames_seen += 1;
+                        }
                     }
                     Command::SetTarget {
                         color,
@@ -5392,6 +5408,14 @@ impl UnityRenderer {
             plugins_metal::commit_outside();
             // Scripts' encoders are over the screen of the latest frame or callback.
             self.publish_metal_screen();
+        }
+        #[cfg(target_os = "macos")]
+        if end_frames_seen > 0
+            && let Some(timing) = self.metal_timing.as_mut()
+        {
+            for _ in 0..end_frames_seen {
+                timing.end_frame();
+            }
         }
         #[cfg(target_os = "linux")]
         if end_frame && let Some(plugins) = self.vulkan_plugins.as_mut() {
@@ -7369,9 +7393,27 @@ impl UnityRenderer {
                 }
             }
         }
-        self.queue.submit([encoder.finish()]);
+        self.submit_timed([encoder.finish()]);
         // The next submission's argument copies run after this one's draws.
         self.indirect_args.used = 0;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_timing_ring(&self) -> Option<Arc<metal_timing::MetalGpuTimingRing>> {
+        self.metal_timing.as_ref().map(|t| t.ring())
+    }
+
+    /// Submits GPU work to `self.queue`, bracketing it with hardware Metal GPU timing markers on
+    /// macOS when `metal_timing` is active.
+    pub(super) fn submit_timed<I>(&mut self, commands: I) -> wgpu::SubmissionIndex
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+    {
+        #[cfg(target_os = "macos")]
+        if let Some(timing) = self.metal_timing.as_mut() {
+            return timing.submit_timed(&self.queue, commands);
+        }
+        self.queue.submit(commands)
     }
 
     /// The pixels of a rectangle of a texture (0: this frame's screen) after everything queued:
