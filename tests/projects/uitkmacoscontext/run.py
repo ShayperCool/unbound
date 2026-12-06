@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """UI Toolkit macOS contextual menu triggers and UXML <Columns>/<SortColumnDescriptions> probe."""
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -44,6 +45,19 @@ def main():
     if args.mode == 'publish':
         roots = [value_probe.run_root(PROBE, name).resolve() for name in args.labels]
         value_probe.verify_sealed_value_repeats(roots)
+        expected_version = value_probe.unity_version()
+        for root in roots:
+            values = {}
+            for line in (root/'capture'/value_probe.VALUES).read_text().splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    values[row['k']] = row['v']
+            actual_profile = values.get('probe.profile')
+            if actual_profile != args.profile:
+                raise SystemExit(f'{root}: captured profile {actual_profile!r} does not match --profile {args.profile!r}')
+            actual_version = values.get('probe.unityVersion')
+            if actual_version != expected_version:
+                raise SystemExit(f'{root}: captured Unity version {actual_version!r} does not match target release {expected_version!r}')
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
 
     # gate

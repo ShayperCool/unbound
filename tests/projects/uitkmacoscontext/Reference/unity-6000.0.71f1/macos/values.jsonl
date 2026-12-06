@@ -1,3 +1,5 @@
+{"k":"probe.profile","v":"macos"}
+{"k":"probe.unityVersion","v":"6000.0.71f1"}
 {"k":"cm.macos.isOsxPlatform","v":true}
 {"k":"cm.macos.activators","v":"RightMouse:None:0|LeftMouse:Control:0"}
 {"k":"cm.macos.runtime.rightDown.popCount","v":0}
