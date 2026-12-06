@@ -264,6 +264,102 @@ public class InputPlatformProbe : MonoBehaviour
         if (finished != null) finished(0); else EditorApplication.Exit(0);
     }
 
+    IEnumerator WarpStep(string name, Vector2 target)
+    {
+        Vector2 beforeLegacy = Input.mousePosition;
+        Vector2 beforeMouse = Mouse.current.position.ReadValue();
+        Mouse.current.WarpCursorPosition(target);
+        Add("warp." + name + ".immediate.legacySame", ((Vector2)Input.mousePosition == beforeLegacy) ? "true" : "false");
+        Add("warp." + name + ".immediate.mouseSame", (Mouse.current.position.ReadValue() == beforeMouse) ? "true" : "false");
+        Add("warp." + name + ".immediate.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".immediate.legacyDelta", V(Input.mousePositionDelta));
+        yield return null;
+        Add("warp." + name + ".next.legacy", V(Input.mousePosition));
+        Add("warp." + name + ".next.mouse", V(Mouse.current.position.ReadValue()));
+        Add("warp." + name + ".next.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".next.legacyDelta", V(Input.mousePositionDelta));
+        Add("warp." + name + ".next.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+        yield return null;
+        yield return null;
+        Add("warp." + name + ".settled.legacy", V(Input.mousePosition));
+        Add("warp." + name + ".settled.mouse", V(Mouse.current.position.ReadValue()));
+        Add("warp." + name + ".settled.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".settled.legacyDelta", V(Input.mousePositionDelta));
+        Add("warp." + name + ".settled.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+    }
+
+    IEnumerator RunMacWarp()
+    {
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        var prevBackground = InputSystem.settings.backgroundBehavior;
+        var prevEditorBehavior = InputSystem.settings.editorInputBehaviorInPlayMode;
+        Application.logMessageReceived += onLog;
+        try
+        {
+            InputSystem.settings.backgroundBehavior = InputSettings.BackgroundBehavior.IgnoreFocus;
+            InputSystem.settings.editorInputBehaviorInPlayMode = InputSettings.EditorInputBehaviorInPlayMode.AllDeviceInputAlwaysGoesToGameView;
+            if (Mouse.current != null && !Mouse.current.enabled)
+                InputSystem.EnableDevice(Mouse.current);
+            yield return null;
+            Add("screen", "[" + Screen.width + "," + Screen.height + "]");
+            Add("mousePresent", Mouse.current != null ? "true" : "false");
+            Add("legacyWarp", "[" + (typeof(Cursor).GetMethod("WarpCursorPosition") != null ? "true" : "false") + "," + (typeof(Input).GetMethod("WarpMousePosition") != null ? "true" : "false") + "]");
+            Add("lock.initial", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            if (Mouse.current != null)
+            {
+                yield return WarpStep("in1", new Vector2(120, 80));
+                yield return WarpStep("in2", new Vector2(240, 140));
+                yield return WarpStep("frac", new Vector2(180.4f, 110.6f));
+                yield return WarpStep("outNegX", new Vector2(-40, 80));
+                yield return WarpStep("outNegY", new Vector2(120, -30));
+                yield return WarpStep("outPosX", new Vector2(680, 140));
+                yield return WarpStep("outPosY", new Vector2(240, 400));
+                yield return WarpStep("backIn", new Vector2(160, 100));
+                yield return WarpStep("samePos", new Vector2(160, 100));
+
+                Cursor.lockState = CursorLockMode.Confined;
+                yield return null;
+                yield return null;
+                Add("confined.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+                yield return WarpStep("confinedIn", new Vector2(200, 120));
+                yield return WarpStep("confinedOut", new Vector2(680, 120));
+
+                Cursor.lockState = CursorLockMode.Locked;
+                yield return null;
+                yield return null;
+                Add("locked.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+                Add("locked.before.legacy", V(Input.mousePosition));
+                Add("locked.before.mouse", V(Mouse.current.position.ReadValue()));
+                Add("locked.before.delta", V(Mouse.current.delta.ReadValue()));
+                yield return WarpStep("lockedIn1", new Vector2(180, 90));
+                yield return WarpStep("lockedIn2", new Vector2(300, 170));
+                yield return WarpStep("lockedOut", new Vector2(-30, 90));
+
+                Cursor.lockState = CursorLockMode.None;
+                yield return null;
+                yield return null;
+                Add("unlocked.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+                yield return WarpStep("afterUnlock", new Vector2(150, 110));
+            }
+        }
+        finally
+        {
+            Cursor.lockState = CursorLockMode.None;
+            InputSystem.settings.backgroundBehavior = prevBackground;
+            InputSystem.settings.editorInputBehaviorInPlayMode = prevEditorBehavior;
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        Add("warp.logs", "[" + string.Join(",", escapedLogs) + "]");
+        Add("complete", "true");
+        if (finished != null) finished(0); else EditorApplication.Exit(0);
+    }
+
     IEnumerator Start()
     {
         directory = Environment.GetEnvironmentVariable("INPUTPLATFORM_OUT");
@@ -272,6 +368,11 @@ public class InputPlatformProbe : MonoBehaviour
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1")
         {
             yield return RunClipboardOnly();
+            yield break;
+        }
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP") == "1")
+        {
+            yield return RunMacWarp();
             yield break;
         }
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_ENGINE") == "1")
