@@ -180,6 +180,51 @@ namespace UnityEditor.VersionControl
         Offline = 2,
     }
 
+    public enum CompletionAction
+    {
+        UpdatePendingWindow = 1,
+        OnChangeContentsPendingWindow = 2,
+        OnIncomingPendingWindow = 3,
+        OnChangeSetsPendingWindow = 4,
+        OnGotLatestPendingWindow = 5,
+        OnSubmittedChangeWindow = 6,
+        OnAddedChangeWindow = 7,
+        OnCheckoutCompleted = 8,
+    }
+
+    [Flags]
+    [Obsolete("MergeMethod is no longer used.")]
+    public enum MergeMethod
+    {
+        MergeNone = 0,
+        MergeAll = 1,
+        [Obsolete("This member is no longer supported (UnityUpgradable) -> MergeNone", true)]
+        MergeNonConflicting = 2,
+    }
+
+    [Flags]
+    public enum ResolveMethod
+    {
+        UseMine = 1,
+        UseTheirs = 2,
+        UseMerged = 3,
+    }
+
+    [Flags]
+    public enum RevertMode
+    {
+        Normal = 0,
+        Unchanged = 1,
+        KeepModifications = 2,
+    }
+
+    // Declared here for Provider.GetActiveConfigFields; the rest of its members are generated.
+    [StructLayout(LayoutKind.Sequential)]
+    public partial class ConfigField
+    {
+        internal ConfigField() { }
+    }
+
     // Declared here for the members above; the rest of them are generated.
     [StructLayout(LayoutKind.Sequential)]
     public partial class Plugin
@@ -188,8 +233,8 @@ namespace UnityEditor.VersionControl
     }
 
     /// <summary>A change set: a new one has an empty description and the default id -1, as the
-    /// Unity 6000.0.71f1 Editor answers (tests/projects/defaultstate); its other constructors and
-    /// members are generated (the getters answer those defaults after them too).</summary>
+    /// Unity 6000.0.71f1 Editor answers (tests/projects/defaultstate,
+    /// tests/projects/editormenusevents vcs.changeset.ctors).</summary>
     [StructLayout(LayoutKind.Sequential)]
     public partial class ChangeSet
     {
@@ -197,9 +242,63 @@ namespace UnityEditor.VersionControl
 
         string m_Description = "", m_Id = defaultID;
 
+        public ChangeSet() { }
+
+        public ChangeSet(string description)
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor");
+                return;
+            }
+            m_Description = description ?? "";
+            m_Id = defaultID;
+        }
+
+        public ChangeSet(string description, string revision)
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor");
+                return;
+            }
+            m_Description = description ?? "";
+            m_Id = revision ?? defaultID;
+        }
+
+        public ChangeSet(ChangeSet other)
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.ctor");
+                return;
+            }
+            if (other != null)
+            {
+                m_Description = other.m_Description;
+                m_Id = other.m_Id;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public void Dispose()
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+                Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSet.Dispose");
+        }
+
         public string description => m_Description;
 
         public string id => m_Id;
+    }
+
+    public partial class ChangeSets : List<ChangeSet>
+    {
+        public ChangeSets()
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+                Stubs.NotImplemented("UnityEditor.VersionControl.ChangeSets.ctor");
+        }
     }
 
     public partial class AssetList : List<Asset>
@@ -285,6 +384,10 @@ namespace UnityEditor.VersionControl
         readonly int m_ResultCode;
         readonly Message[] m_Messages;
         readonly AssetList m_Assets = new AssetList();
+        readonly ChangeSets m_ChangeSets;
+        int m_UserIdentifier;
+
+        internal Task() : this(false, 2) { }
 
         /// <summary>A task that has run: done, with <paramref name="messages"/>.</summary>
         internal Task(bool success, int resultCode, params Message[] messages)
@@ -292,11 +395,26 @@ namespace UnityEditor.VersionControl
             m_Success = success;
             m_ResultCode = resultCode;
             m_Messages = messages ?? Array.Empty<Message>();
+            m_ChangeSets = Compat.EditorMenusEventsMeasured ? new ChangeSets() : null;
         }
 
         /// <summary>Done already: the provider runs nothing (no provider).</summary>
         [Unbound.EditorFaithful(VersionControlFacts.NoProvider)]
         public void Wait() { }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public void SetCompletionAction(CompletionAction action)
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+                Stubs.NotImplemented("UnityEditor.VersionControl.Task.SetCompletionAction");
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public void Dispose()
+        {
+            if (!Compat.EditorMenusEventsMeasured)
+                Stubs.NotImplemented("UnityEditor.VersionControl.Task.Dispose");
+        }
 
         public bool success => m_Success;
 
@@ -311,23 +429,119 @@ namespace UnityEditor.VersionControl
         public Message[] messages => m_Messages;
 
         public AssetList assetList => m_Assets;
+
+        public ChangeSets changeSets
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.changeSets");
+                    return default;
+                }
+                return m_ChangeSets;
+            }
+        }
+
+        public int userIdentifier
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.userIdentifier");
+                    return default;
+                }
+                return m_UserIdentifier;
+            }
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            set
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.userIdentifier");
+                    return;
+                }
+                m_UserIdentifier = value;
+            }
+        }
+
+        public int secondsSpent
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.secondsSpent");
+                    return default;
+                }
+                return -1;
+            }
+        }
+
+        public int progressPct
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.progressPct");
+                    return default;
+                }
+                return -1;
+            }
+        }
+
+        public string progressMessage
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get
+            {
+                if (!Compat.EditorMenusEventsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.VersionControl.Task.progressMessage");
+                    return default;
+                }
+                return "";
+            }
+        }
     }
 
     public partial class Provider
     {
         public delegate bool PreCheckoutCallback(AssetList list, ref string changesetID, ref string changesetDescription);
+        public delegate bool PreSubmitCallback(AssetList list, ref string changesetID, ref string changesetDescription);
 
         /// <summary>Kept, not run (<see cref="Checkout(AssetList, CheckoutMode)"/>).</summary>
         public static PreCheckoutCallback preCheckoutCallback;
+        public static PreSubmitCallback preSubmitCallback;
 
         /// <summary>The result code of a task the provider refuses (vcsqueries checkout.*, status.*).</summary>
         const int FailedResult = 2;
+        const int SuccessResult = 1;
+
+        static bool Measured(string member)
+        {
+            if (Compat.EditorMenusEventsMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.VersionControl.Provider." + member);
+            return false;
+        }
 
         public static bool enabled => NoProvider();
 
         public static bool isActive => NoProvider();
 
         public static bool requiresNetwork => NoProvider();
+
+        public static bool hasChangelistSupport
+        {
+            [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+            get => Measured(nameof(hasChangelistSupport)) && NoProvider();
+        }
 
         public static bool hasCheckoutSupport => NoProvider();
 
@@ -475,6 +689,219 @@ namespace UnityEditor.VersionControl
 
         public static Task GetLatest(Asset asset) => GetLatest(ListOf(asset));
 
+        // ------------------------------------------------------------------ remaining offline/no-provider operations
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static ConfigField[] GetActiveConfigFields()
+        {
+            if (!Measured(nameof(GetActiveConfigFields))) return Array.Empty<ConfigField>();
+            NoProvider();
+            return Array.Empty<ConfigField>();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static AssetList GetAssetListFromSelection()
+        {
+            if (!Measured(nameof(GetAssetListFromSelection))) return default;
+            NoProvider();
+            var list = new AssetList();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var obj in Selection.objects)
+            {
+                if (obj == null) continue;
+                var path = AssetDatabase.GetAssetPath(obj);
+                if (string.IsNullOrEmpty(path) || !seen.Add(path)) continue;
+                var asset = GetAssetByPath(path);
+                if (asset != null) list.Add(asset);
+            }
+            return list;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool AddIsValid(AssetList assets) => Measured(nameof(AddIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Add(AssetList assets, bool recursive) =>
+            Measured(nameof(Add)) ? RefusedText("Cannot add files in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Add(Asset asset, bool recursive) => Add(ListOf(asset), recursive);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Delete(string assetProjectPath) => Delete(ListOf(new[] { assetProjectPath }));
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Delete(AssetList assets) =>
+            Measured(nameof(Delete))
+                ? RefusedText("Cannot delete files in offline mode. Please connect to the server or enable \"Work Offline\".", Paths(assets, CheckoutMode.Asset))
+                : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Delete(Asset asset) => Delete(ListOf(asset));
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Move(string from, string to) =>
+            Measured(nameof(Move))
+                ? RefusedText("Cannot rename/move files in offline mode", string.IsNullOrEmpty(from) ? new List<string>() : new List<string> { from.Replace('\\', '/') })
+                : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool LockIsValid(AssetList assets) => Measured(nameof(LockIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool LockIsValid(Asset asset) => Measured(nameof(LockIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool UnlockIsValid(AssetList assets) => Measured(nameof(UnlockIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool UnlockIsValid(Asset asset) => Measured(nameof(UnlockIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Lock(AssetList assets, bool locked)
+        {
+            if (!Measured(nameof(Lock))) return default;
+            NoProvider();
+            throw new UnityException("Current VCS plugin does not support locking.");
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Lock(Asset asset, bool locked) => Lock(ListOf(asset), locked);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool RevertIsValid(AssetList assets, RevertMode mode) => Measured(nameof(RevertIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool RevertIsValid(Asset asset, RevertMode mode) => Measured(nameof(RevertIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Revert(AssetList assets, RevertMode mode) =>
+            Measured(nameof(Revert)) ? RefusedText("Cannot revert files in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Revert(Asset asset, RevertMode mode) => Revert(ListOf(asset), mode);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool SubmitIsValid(ChangeSet changeset, AssetList assets) => Measured(nameof(SubmitIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Submit(ChangeSet changeset, AssetList list, string description, bool saveOnly)
+        {
+            if (!Measured(nameof(Submit))) return default;
+            if (preSubmitCallback != null)
+            {
+                string cid = changeset != null ? changeset.id : ChangeSet.defaultID;
+                string cdesc = description ?? "";
+                bool proceed;
+                try
+                {
+                    proceed = preSubmitCallback(list, ref cid, ref cdesc);
+                }
+                catch (Exception ex)
+                {
+                    return Internal_ErrorTask("User-created pre-submit callback has raised an exception and this submission will be blocked. Exception Message: " + ex.Message);
+                }
+                if (!proceed)
+                    return Internal_WarningTask("User-created pre-submit callback has blocked this changeset submission.");
+            }
+            return RefusedText("Cannot submit changesets in offline mode", Paths(list, CheckoutMode.Asset));
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool DiffIsValid(AssetList assets) => Measured(nameof(DiffIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task DiffHead(AssetList assets, bool includingMetaFiles) =>
+            Measured(nameof(DiffHead)) ? RefusedText("Cannot diff files against head in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool ResolveIsValid(AssetList assets) => Measured(nameof(ResolveIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Resolve(AssetList assets, ResolveMethod resolveMethod) =>
+            Measured(nameof(Resolve)) ? RefusedText("Cannot diff files against head in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Merge(AssetList assets) =>
+            Measured(nameof(Merge)) ? RefusedText("Cannot diff files against head in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Obsolete("MergeMethod is no longer used.")]
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Merge(AssetList assets, MergeMethod method) => Merge(assets);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static bool DeleteChangeSetsIsValid(ChangeSets changesets) => Measured(nameof(DeleteChangeSetsIsValid)) && NoProvider();
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task DeleteChangeSets(ChangeSets changesets) =>
+            Measured(nameof(DeleteChangeSets)) ? RefusedText("Cannot delete changesets in offline mode", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSets() => Measured(nameof(ChangeSets)) ? RefusedText("ChangeSets", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetDescription(ChangeSet changeset) =>
+            Measured(nameof(ChangeSetDescription)) ? RefusedText("ChangeSetDescription", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetStatus(ChangeSet changeset) =>
+            Measured(nameof(ChangeSetStatus)) ? RefusedText("ChangeSetStatus", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetStatus(string changesetID) =>
+            Measured(nameof(ChangeSetStatus)) ? RefusedText("ChangeSetStatus", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetMove(AssetList assets, ChangeSet changeset) =>
+            Measured(nameof(ChangeSetMove)) ? RefusedText("Cannot move changeset files in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetMove(Asset asset, ChangeSet changeset) => ChangeSetMove(ListOf(asset), changeset);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetMove(AssetList assets, string changesetID) =>
+            Measured(nameof(ChangeSetMove)) ? RefusedText("Cannot move changeset files in offline mode", Paths(assets, CheckoutMode.Asset)) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task ChangeSetMove(Asset asset, string changesetID) => ChangeSetMove(ListOf(asset), changesetID);
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Incoming() => Measured(nameof(Incoming)) ? RefusedText("Incoming", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task IncomingChangeSetAssets(ChangeSet changeset) =>
+            Measured(nameof(IncomingChangeSetAssets)) ? RefusedText("IncomingChangeSetAssets", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task IncomingChangeSetAssets(string changesetID) =>
+            Measured(nameof(IncomingChangeSetAssets)) ? RefusedText("IncomingChangeSetAssets", null) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task UpdateSettings()
+        {
+            if (!Measured(nameof(UpdateSettings))) return default;
+            NoProvider();
+            return new Task(true, SuccessResult);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Internal_WarningTask(string message)
+        {
+            if (!Measured(nameof(Internal_WarningTask))) return default;
+            var msg = new Message(Message.Severity.Warning, message);
+            Debug.LogWarning("Version Control: " + msg.message);
+            return new Task(true, SuccessResult, msg);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMenusEventsFamily)]
+        public static Task Internal_ErrorTask(string message)
+        {
+            if (!Measured(nameof(Internal_ErrorTask))) return default;
+            var msg = new Message(Message.Severity.Error, message);
+            Debug.LogError("Version Control: " + msg.message);
+            return new Task(false, FailedResult, msg);
+        }
+
         static Task Silent()
         {
             NoProvider();
@@ -483,11 +910,14 @@ namespace UnityEditor.VersionControl
 
         /// <summary>A refused task's error, logged: "Cannot &lt;verb&gt; files in offline mode" and the
         /// paths, one a line (vcsqueries checkout.*, getlatest).</summary>
-        static Task Refused(string verb, List<string> paths)
+        static Task Refused(string verb, List<string> paths) =>
+            RefusedText("Cannot " + verb + " files in offline mode", paths);
+
+        static Task RefusedText(string header, List<string> paths)
         {
             NoProvider();
-            var message = new Message(Message.Severity.Error, "Cannot " + verb + " files in offline mode" + (paths.Count > 0 ? "\n" + string.Join("\n", paths) : ""));
-            // The Editor logs the refusal as it makes the task (vcsqueries checkout.*.logs).
+            var message = new Message(Message.Severity.Error, header + (paths != null && paths.Count > 0 ? "\n" + string.Join("\n", paths) : ""));
+            // The Editor logs the refusal as it makes the task (vcsqueries checkout.*.logs, editormenusevents vcs.task.*).
             Debug.LogError("Version Control: " + message.message);
             return new Task(false, FailedResult, message);
         }
