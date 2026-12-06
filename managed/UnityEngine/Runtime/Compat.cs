@@ -70,6 +70,16 @@ namespace Unbound.Runtime
         /// release families keep the prior unmeasured behavior.</summary>
         internal static bool MacImeMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Linux X11 6000.0.71f1 IME parity (tests/projects/linuxime):
+        /// main-thread enforcement on Input and GUIUtility IME accessors, silent unavailable
+        /// batchmode/headless and X11 composition/selection state without warnings, per-Repaint
+        /// GUIUtility.textFieldInput reset, and IMGUI/UI Toolkit text-field integration. Wayland
+        /// and other release families keep the prior unmeasured behavior.</summary>
+        internal static bool LinuxImeMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Whether IME accessors enforce main-thread checks (macOS and Linux 6000.0).</summary>
+        internal static bool ImeMainThreadChecked => MacImeMeasured || LinuxImeMeasured;
+
         /// <summary>macOS Metal 6000.0.71f1 SparseTexture 16 KiB tile shapes,
         /// SystemInfo.GetTiledRenderTargetStorageSize, and GraphicsBuffer.LockBufferForWrite
         /// live-mirror GetData and BeginWrite assertions (tests/projects/metalsparse,

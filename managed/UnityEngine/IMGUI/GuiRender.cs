@@ -937,16 +937,23 @@ namespace Unbound.Runtime
                 // order sorted by the depths the Layouts left, the higher first (measured:
                 // tests/projects/imguicontrolids order, L main, L second, R second, R main;
                 // tests/projects/guidepth repaints, layoutsAsUpdates).
-                foreach (var mb in s_Order)
+                // Clear GUIUtility.textFieldInput before Repaint and flush Auto IME requests once
+                // the pass finishes (matches Unity 6000.0.71f1, tests/projects/linuxime).
+                Input.BeginImguiRepaint();
+                try
                 {
-                    LoadRepaintMatrices();
-                    Layout(mb, repaint);
+                    foreach (var mb in s_Order)
+                    {
+                        LoadRepaintMatrices();
+                        Layout(mb, repaint);
+                    }
+                    foreach (var mb in RepaintOrder())
+                    {
+                        LoadRepaintMatrices();
+                        Call(mb, repaint);
+                    }
                 }
-                foreach (var mb in RepaintOrder())
-                {
-                    LoadRepaintMatrices();
-                    Call(mb, repaint);
-                }
+                finally { Input.EndImguiRepaint(); }
                 if (!s_AtlasRebuilt) break;
                 if (attempt == 0 && GuiRender.FlushedDuringAttempt)
                     Stubs.Ignored("OnGUI dynamic font atlas rebuild after an immediate draw in the same Repaint",

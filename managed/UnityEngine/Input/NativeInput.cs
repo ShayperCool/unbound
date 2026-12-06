@@ -663,6 +663,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < input->KeyEventCount; i++)
             {
                 var e = input->KeyEvents[i];
+                if (e.IsLegacyInputOverride) continue;
                 if (e.IsKeyboardConfiguration)
                 {
                     if (Compat.KeyboardConfigurationMeasured)
