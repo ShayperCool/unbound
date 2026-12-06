@@ -1458,6 +1458,9 @@ namespace UnityEngine.UIElements
             private set => m_State.SetSortDescriptions(value);
         }
 
+        internal void UaSetColumnsFromUxml(Columns value) => columns = value;
+        internal void UaSetSortColumnDescriptionsFromUxml(SortColumnDescriptions value) => sortColumnDescriptions = value;
+
         [global::System.@ObsoleteAttribute("sortingEnabled has been deprecated. Use sortingMode instead.", false)] public bool sortingEnabled
         {
             get => sortingMode == ColumnSortingMode.Custom;
@@ -1636,6 +1639,9 @@ namespace UnityEngine.UIElements
             get => m_State.sortDescriptions;
             private set => m_State.SetSortDescriptions(value);
         }
+
+        internal void UaSetColumnsFromUxml(Columns value) => columns = value;
+        internal void UaSetSortColumnDescriptionsFromUxml(SortColumnDescriptions value) => sortColumnDescriptions = value;
 
         [global::System.@ObsoleteAttribute("sortingEnabled has been deprecated. Use sortingMode instead.", false)] public bool sortingEnabled
         {

@@ -271,8 +271,7 @@ namespace UnityEngine.UIElements
     {
         readonly Action<ContextualMenuPopulateEvent> m_MenuBuilder;
 
-        internal static bool isOSXContextualMenuPlatform =>
-            Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer;
+        internal static bool isOSXContextualMenuPlatform => UIElementsUtility.isOSXContextualMenuPlatform;
 
         public ContextualMenuManipulator(Action<ContextualMenuPopulateEvent> menuBuilder)
         {
@@ -351,8 +350,9 @@ namespace UnityEditor.UIElements
     using UnityEngine.UIElements;
 
     /// <summary>Editor-panel contextual menu manager (matches Unity 6000.0.71f1 Editor,
-    /// tests/projects/uitkruntimecontrols cm.editor.*): triggers on right mouse release (or press /
-    /// Ctrl+left press on macOS) and Menu key release, and builds a GenericMenu when populated.</summary>
+    /// tests/projects/uitkruntimecontrols cm.editor.* and tests/projects/uitkmacoscontext macos
+    /// profile): triggers on right mouse release (or press / Ctrl+left press on macOS) and Menu
+    /// key release, and builds a GenericMenu when populated.</summary>
     internal partial class EditorContextualMenuManager : ContextualMenuManager
     {
         public override void DisplayMenuIfEventMatches(EventBase evt, IEventHandler eventHandler)
