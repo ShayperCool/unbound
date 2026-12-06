@@ -76,7 +76,11 @@ as its own.
 | `.vis` | precomputed visibility of directional lights: directions on up to 128 rings of latitude around +y (first direction and count per ring), and per direction and cluster the share of its points that see the sky that way, quantized to 1, 2, 4 or 8 bits, stored for groups of directions, each group run-length encoded (a byte n < 0x80 copies n bytes, 0x80 + n repeats the next byte n times) |
 | `.pos`, `.rpc.{ref,sse,neo}` | light probe positions and their transport |
 
-`ref`, `sse` and `neo` hold the same data laid out for different CPUs; Unbound reads `ref`.
+`ref`, `sse` and `neo` hold the same data laid out for different CPUs. Unbound reads `.rsc.sse`
+for the transport when present (matching the Unity 6000.0.71f1 x86_64 Editor, where per-texel
+weights are packed two per byte as squared 4-bit nibbles in `0..=225` and scaled by
+`1 / (65535 * 225)`), falling back to `.rsc.ref` (8-bit weights scaled by `1 / (65535 * 255)`);
+the input samples, cluster materials and probe transport are read from `.ref` / `.caw`.
 
 ## Runtime update
 
@@ -87,7 +91,8 @@ Room cases of tests/projects/realtimegi in its tests):
    light's distance falloff, its angular falloff (spot lights) and its color, scaled by intensity
    and `Light.bounceIntensity` before its conversion to linear (in projects without linear light
    intensity; with it, the built-in pipeline scales the linear color, tinted by the light's color
-   temperature, keeping the legacy falloff: tests/projects/realtimegi `--linear-intensity`). Each
+   temperature, keeping the legacy falloff, in both linear and gamma color spaces:
+   tests/projects/realtimegi `--linear-intensity` and `--linear-intensity --color-space gamma`). Each
    point's normal is three bytes b, each component b / 127 - 1 (so that axis normals are exact), not
    renormalized. The distance falloff is the built-in pipeline's legacy curve 1 / (1 + 25 x^2)
    (faded to 0 from x^2 = 0.64 to 1) over x = distance / range, sampled at the 16 table positions t
@@ -99,14 +104,14 @@ Room cases of tests/projects/realtimegi in its tests):
    37.1); s is tabulated at 31 equal steps of the cosine from the outer one to 1 and read at the
    step at or below the point's cosine, without interpolation. Point and spot lights are not
    shadowed in this input (the probe's lights have shadows enabled; `room-spot-behind` lights the
-   wall behind the block). A directional light lights a cluster's first n points in their stored
-   order, the others are in its shadow (also for a light without shadows,
-   `room-directional-noshadows`): n is the cluster's point count times its precomputed visibility
-   toward the light, rounded down, read at the four stored directions around the light's (latitude t
-   = acos(y) * (rings - 1) / pi between two rings, longitude atan2(z, -x) / 2 pi + 1/2 times each
-   ring's count between two of its directions, wrapping around), weighted bilinearly with byte
-   weights that add up to 255. The Editor's direct light per cluster matches this within 0.05%
-   (point) and 0.6% (spot); the directional cases' lightmaps match as the others do.
+   wall behind the block). A directional light scales every point of a cluster uniformly by the
+   cluster's precomputed visibility byte `floor(sum(v_k * w_k) / max_value)` divided by 255 (also
+   for a light without shadows, `room-directional-noshadows`), read at the four stored directions
+   around the light's (latitude t = acos(y) * (rings - 1) / pi between two rings, longitude
+   atan2(z, -x) / 2 pi + 1/2 times each ring's count between two of its directions, wrapping
+   around), weighted bilinearly with byte weights `w_k` that add up to 255. The Editor's direct
+   light per cluster matches this within 0.05% (point) and 0.6% (spot); the directional cases'
+   lightmaps match with zero values outside the comparator's tolerance.
 2. **Cluster radiance**: `albedo^2 * (direct + bounce) + emission`, with albedo the cluster's
    8-bit gamma-space albedo and emission linear (see [Material inputs](#material-inputs)).
 3. **Cluster tree**: each parent value is the 8-bit-weighted (/255) sum of its children.
@@ -286,22 +291,25 @@ tests/projects/realtimegi `roomdirectional-*`:
 A system whose blocks cannot be read keeps its lightmap and has no directionality: its scene is
 drawn as a non-directional one, with a warning.
 
-With these rules the engine's directionality differs from the Editor's by 0.2/255 on average; at
-most 3 of a case's 6760 values differ by more than 2.5/255 (by up to 4/255), as the lightmap's
-isolated texels do. Not measured: `LightmapSettings.lightmapsMode` changed by a script (Unbound
-follows the mode of each frame: a scene that becomes directional, also once again, solves every
-part of its lightmaps once more and draws an atlas with its directionality once every system of
-the atlas has, one that stops being directional draws without directionality), a directional scene of
-several systems or atlases (the probe's has one system), a renderer with a baked and a realtime
-lightmap of which only one has a direction (the other then reads a direction that leaves its
-light as it is: 1/2 in every channel), frames in which the directionality matters (none of the
-probe's materials has a normal map, so its frames show the lightmap alone), directionality
-under other render pipelines than the Universal one, and how the Universal Render Pipeline
-draws it (its sequence records no frames). In a gamma-space project and under the Universal
-Render Pipeline the textures follow the same rules (`--color-space gamma` and `--pipeline urp`,
-`roomdirectional-base`, `-moved` and `-dim` after their sequences: in gamma no value more than
-2.5/255 from the Editor's, 0.2/255 on average, and the frames 0.1 to 0.6/255 apart on average;
-under the pipeline 5 of `roomdirectional-base`'s values 3/255 off, none of the others').
+With these rules the engine's directionality differs from the Editor's by under 0.1/255 on
+average, with 0 of a case's 6760 values more than 2.5/255 off in `RoomDirectional`. Switching
+`LightmapSettings.lightmapsMode` at runtime (from `NonDirectional` to `CombinedDirectional` and
+back) and solving directionality across multiple interacting systems are measured in
+tests/projects/realtimegi `--edge` (`RoomSystems`: `roomsystems-dir-base`, `roomsystems-dir-moved`,
+`roomsystems-dir-off` at `updateThreshold = 0`: 0 values off, directionality mean `0.00000`,
+frames mean `0.01-0.02`). Unbound follows the mode of each frame: a scene that becomes directional
+solves every part of its lightmaps once more and draws an atlas with its directionality once every
+system of the atlas has, and one that stops being directional draws without directionality. Not
+measured: texel/block copies (warned if encountered), several directional atlases, a renderer with
+a baked and a realtime lightmap of which only one has a direction (the other then reads a direction
+that leaves its light as it is: 1/2 in every channel), frames in which the directionality matters
+(none of the probe's materials has a normal map, so its frames show the lightmap alone),
+directionality under other render pipelines than the Universal one, and how the Universal Render
+Pipeline draws it (its sequence records no frames). In a gamma-space project and under the
+Universal Render Pipeline (both linear and gamma) the textures follow the same rules
+(`--color-space gamma`, `--pipeline urp`, `--pipeline urp --color-space gamma`,
+`--linear-intensity`, `--linear-intensity --color-space gamma`: 0 directionality values more than
+2.5/255 off).
 
 ## Light probes
 
@@ -498,14 +506,17 @@ equals the Editor's):
 - The wireframe pass makes these textures depend on how the graphics device draws lines, in the
   Editor too: a capture of the probe on the Editor's Vulkan device differs from the OpenGL Core
   reference in one light probe's coefficients by about 13% in every scene (17 values outside the
-  comparator's tolerance; the lightmaps within the gate). Vulkan's lines leave the texel an edge
-  ends in unwritten where OpenGL's write it: drawn through Vulkan, the top right corner texel of
-  every chart of the probe's rooms stays black (42 of `Room`'s 2160 texels; no other texel
-  differs) and the clusters that read such a texel are darker. Unbound's OpenGL Core device is
-  drawn by wgpu's OpenGL backend and has those texels, as the reference does. On its Vulkan
-  device Unbound's textures lack them, and differ from the Editor's Vulkan capture as well (27
-  values reported against it); which texels the Editor's Vulkan device leaves out is not
-  measured.
+  comparator's tolerance; the lightmaps within the gate). Vulkan's diamond-exit line rasterization
+  leaves the endpoint texel at a chart's corner unwritten where OpenGL's writes it (42 of `Room`'s
+  2160 texels). Unbound's OpenGL Core device is drawn by wgpu's OpenGL backend and covers those
+  texels. On Vulkan (`GraphicsDeviceType.Vulkan`), Unbound draws triangle vertices first with
+  `PolygonMode::Point` before the filled and wireframe passes (`GIMaterialImages.Draw`), so
+  skipped corner texels are covered while interior and edge texels keep the filled and wireframe
+  pass output; running the full `tests/projects/realtimegi` linear sequence on Vulkan
+  (`--force-vulkan`) produces 0 failing state values, 0 failing gated lighting values, and 0
+  failing reported lighting values against the OpenGL Core reference (matching OpenGL Core).
+  Which corner texels the Editor's own Vulkan device drops (and how its Vulkan output differs from
+  its OpenGL Core reference) is not emulated.
 
 ## Realtime lightmap UVs
 
@@ -766,6 +777,18 @@ that fits the mask (the slab by its points, 0.08 against 0.43 m; the box by poin
 0.30 against 0.96 m), as the Editor's GI cache has them, vertex by vertex, for all four
 (`roomrounding-base`, `roomrounding-moved`).
 
+`RoomEdge` (tests/projects/realtimegi `--edge`: `roomedge-base`, `roomedge-moved`) tests
+automatic-chart edge cases: mirrored scales directly on a turned box and an asymmetric wedge
+(`MirrorX`, `MirrorWedge`), a mirrored turned parent with an odd-mirrored child (`MirrorChild`)
+and a double-mirrored child (`MirrorDouble`), `Max Angle` 90 and 120 degrees (`Roof90`,
+`Roof120`, `Box90`, `Box120`: at 120 degrees faces 110 degrees apart join into one chart where 89
+and 90 keep them apart; at 90 degrees perpendicular box faces join into two charts where 89 keeps
+six), `Scale In Lightmap 0` (both Preserve UVs off and on: `ScaleZeroAuto`, `ScaleZeroPreserved`),
+and a mesh without normals (`NoNormals`). The Editor's precompute excludes `ScaleZeroAuto`,
+`ScaleZeroPreserved` and `NoNormals` from realtime systems (`realtimeLightmapIndex == -1`), and
+Unbound's automatic charts cover the precomputed chart masks of all eight mirrored and wide-angle
+renderers (0 failing values, frames mean `0.01`).
+
 What Unbound cannot make as the Editor does is refused. Each refusal is a warning that names
 the renderer, and its system is then not drawn:
 
@@ -776,9 +799,12 @@ the renderer, and its system is then not drawn:
   renderer, say): which matrix the shared geometry was made of is not known.
 - A projected part whose normals cancel out (a closed part kept projected): on which side of
   its plane is not made.
-- A zero or mirrored scale anywhere up the hierarchy, a Scale In Lightmap of 0, a Max Angle of
-  a right angle or more and a mesh without normals: not measured. A renderer that shares a
-  geometry with one of these is refused with it.
+- A zero or non-finite scale anywhere up the hierarchy (in a scratch Editor bake, a cube with
+  `localScale = (0, 0.6, 0.6)` was placed in a system with a 1-block degenerate chart alongside
+  its two non-zero faces; singular transforms remain unmeasured), a `Max Angle` over 180 degrees
+  (or `NaN`), a `Scale In Lightmap` of 0 if a renderer appears in a system, and a mesh without
+  normals if present in a system. A renderer that shares a geometry with one of these is refused
+  with it.
 
 Not measured, and implemented as written above: scale under turned parents that skews it (the
 instance matrix carries the skew), meshes that mix triangles wound with and against their
@@ -1139,51 +1165,36 @@ renderer draws its atlas only under the index realtime GI gave it.
 
 ## Residuals
 
-Measured with tests/projects/realtimegi (the comparator allows 0.02 + 5%):
+Measured with tests/projects/realtimegi (Unity 6000.0.71f1, Linux NVIDIA GPU; the comparator
+allows 0.02 + 5%):
 
 - `DynamicGI.indirectScale` 0 draws black texels and so leaves the bounce at 0; a later scale
   converges again from there (unmeasured in the Editor).
-- Isolated texels: since a segment is solved again only when its inputs change by the update
-  threshold, input differences well below it decide which update last solved a segment, and so
-  move a few texels (2 to 6 values of about 5000 per case in the engine, up to about 10%). The
-  comparator gates the lightmaps with at most 0.5% of their values outside the
-  tolerance, each within 0.02 + 10%. What is left on the OpenGL Core device:
-  texel (45,34) of `Room`, 7 to 8% low from `room-bounce` on, and the texels next to the emissive
-  panel ((1,9), (1,12), (2,12), (4,12)), 1 to 4% off in `room-base`, 2 to 5% after
-  `DynamicGI.SetEmissive` and 6 to 11% in the later cases where little else lights them. With
-  the panel's emission set to black (the environment cases from `room-gradient` on) no value is
-  outside the tolerance, so the emitting panel's nearest texels are the open part, not the
-  update history alone. (Drawn through Vulkan the material textures lack each chart's last
-  corner texel, see [Material inputs](#material-inputs): `RoomScaled` and `RoomSystems` then
-  have isolated texels as well, and (0,11), (0,12), (0,28), (8,8), (32,33) in `Room`.)
-- A small bias: with every material texel written (`crates/unbound-gi`'s replay of the `Room`
-  cases) the solver's texels are 0.5% below the Editor's on average in the cases lit by the point
-  light (5% of them more than 2.5% below, 5% more than 1.4% above), 0.2 to 0.3% with the bright
-  ambient color, 0.1% with the gradient alone; the direct light matches within 0.05%, so the
-  bounce is the open part.
-- Several systems: the Editor's own converged lightmaps of `RoomSystems` differ between runs
-  (two states in six captures, 64 to 68 of 5070 values apart by at most 1%, each stable once
-  reached; tests/projects/realtimegi README). The reference holds the more frequent one; both are
-  well within the comparator's tolerance of Unbound's, which updates the systems in their order.
-- Directionality: at most 3 of a case's 6760 values more than 2.5/255 from the Editor's (up to
-  4/255), 0.2/255 on average (see [Directionality](#directionality)).
+- Lightmaps and light probes: reading packed transport weights (`.rsc.sse`), scaling
+  directional-light cluster visibility uniformly across each cluster's points, and covering chart
+  corner vertices on Vulkan with `PolygonMode::Point` resolve the earlier solver and device
+  residuals. The full linear sequence on both OpenGL Core and Vulkan (`--force-vulkan`),
+  `--color-space gamma`, `--pipeline urp`, `--pipeline urp --color-space gamma`,
+  `--linear-intensity`, `--linear-intensity --color-space gamma`, and `--edge` all produce 0
+  failing state values, 0 failing gated lighting values, and 0 failing reported lighting values
+  (the earlier 0.5% point-light bias, texel `(45,34)`, the emissive panel's nearest texels,
+  directional corner `(16,41)`, the `room-bounce` higher-band probe differences, and Vulkan's
+  missing chart corner texels are resolved).
+- Several systems: the Editor's own converged lightmaps of `RoomSystems` differ between runs at
+  the default `updateThreshold = 1` (two states in six captures, 64 to 68 of 5070 values apart by
+  at most 1%, each stable once reached; tests/projects/realtimegi README). The reference holds the
+  more frequent one; both are well within the comparator's tolerance of Unbound's, which updates
+  the systems in their order. At `updateThreshold = 0` (`--edge` `roomsystems-dir-*`), two
+  independent Editor captures are byte-identical and Unbound matches with 0 values off.
+- Directionality: 0 of a case's 6760 values more than 2.5/255 from the Editor's, under 0.1/255 on
+  average (see [Directionality](#directionality)).
 - Environment: with the environment as the only light the lightmaps differ from the Editor's by
   0.0004 to 0.001 on average for colors and gradients (at most 0.015), 0.001 for the sky (at
   most 0.008; 0.004 and 0.02 at ambient intensity 2, on values around 0.4) and 0.001 for a
   script's cube (the comparator's mean and largest difference).
-- Frames: the engine's differ from the Editor's by 0.4 of 255 on average over the cases (0.75
-  at most in a linear project, 0.77 in a gamma project's `room-directional`, where a spot or
-  directional light's shadow edge crosses a few pixels) and are gated on a mean of 2. (They were 3 to 21 off while a scene without a default reflection reflected
-  grey instead of the Editor's black cube, `end-reflection`.)
-- Light probes (reported, 5 values in the engine's run of a linear project, 6 in a gamma
-  project's, all in `room-bounce`): a probe's coefficients are sums of
-  large weights of both signs, so small differences of the values they read show in the small
-  higher-band ones. In `room-bounce`, the brightest case, higher-band coefficients of five of
-  the eight outer probes differ by up to about 0.5% of band 0 (in a gamma project six probes,
-  e.g. 0.277 against 0.446 at a band 0 of about 37): the bias above, cause open.
-  (Drawn through Vulkan, one coefficient of one probe in `RoomScaled` is 15% low, three
-  coefficients are off in `room-indirectscale` and three more probes in `room-bounce`: the
-  missing corner texels of the material textures.)
+- Frames: the engine's differ from the Editor's by 0.00 to 0.22 of 255 on average over the cases
+  and are gated on a mean of 2. (They were 3 to 21 off while a scene without a default reflection
+  reflected grey instead of the Editor's black cube, `end-reflection`.)
 
 ## Open
 
@@ -1193,10 +1204,9 @@ measure):
 
 - Automatic charts: which of the ways of taking the choices the precompute's rounding decides
   that the system's chart mask and clusters cannot tell apart the Editor took (the first is
-  drawn, with a warning), more than 256 such ways, a Max Angle of a right angle or more,
-  renderers sharing a geometry whose layouts differ by the matrix it is made of, a zero or
-  mirrored scale up the hierarchy, a Scale In Lightmap of 0 and meshes without normals
-  ([Automatic charts](#automatic-charts)).
+  drawn, with a warning), more than 256 such ways, renderers sharing a geometry whose layouts
+  differ by the matrix it is made of, a zero or non-finite scale up the hierarchy, and a
+  `Max Angle` over 180 degrees ([Automatic charts](#automatic-charts)).
 - Packing: what giving a region up changes for later charts, the count of the region open to
   the rows above every chart, the order of equal regions made by different placements, and the
   block-search limit ([Realtime lightmap UVs](#realtime-lightmap-uvs)).
@@ -1205,7 +1215,7 @@ measure):
   ([Lights of a render pipeline](#lights-of-a-render-pipeline)).
 - Scenes: light probes of additive loads, probe sets that cannot be read or placed, probes
   merged from several scenes, and systems that reference another scene's systems.
-- Directionality: texel copies, several directional systems, a lightmaps mode a script changes
+- Directionality: texel/block copies, several directional atlases, and normal-mapped frames
   ([Directionality](#directionality)).
 - Gamma-space projects: what the gamma sequence of the probe does not record (of the linear
   sequence's Room cases not `room-moved-next-frame`, `room-pointoff`, `room-spot-behind`,
@@ -1214,31 +1224,18 @@ measure):
   the baked light probes record (`room-lightprobes`), the cases without UpdateGIMaterials or
   UpdateEnvironment, the other skybox, environment-data and ambient-probe cases, nor the other
   scenes but the directional one's `roomdirectional-base`, `-moved` and `-dim`), a render
-  pipeline other than the Universal Render Pipeline in a gamma-space project, and a device other
-  than the NVIDIA OpenGL Core one both the Editor and Unbound ran on, and lights of linear
-  intensity in the built-in pipeline (`--linear-intensity` is recorded in a linear-space project;
-  a gamma-space one takes them alike, with a warning). The Universal Render
-  Pipeline's sequence in a gamma-space project (tests/projects/realtimegi `--pipeline urp
-  --color-space gamma`, two identical captures; lightmaps and values, no frames) gives the
-  Editor's lightmaps but for one value: no state value off, the spot cases 7 isolated values off
-  (the texels next to the emissive panel and (32,33), (41,34), (42,24); the light's intensity is
-  taken as a gamma value, so its lightmaps are about 40 times the linear project's and the
-  relative tolerance decides), and in `pipeline-directional` the corner texel (16,41) 0.0305
-  above the Editor's, against the comparator's bound for an isolated value of 0.0293 (0.02 + 10%;
-  in the linear project 0.0291 above against 0.0292, and in the built-in pipeline's
-  `room-directional` 0.032 above, within even the plain bound of 0.033). That corner is equally bright without
-  shadows and whichever of a cluster's points count as visible, so its texel's sampling is the
-  open part, as for the isolated texels below. Until then that set is recorded, not gated.
+  pipeline other than the Universal Render Pipeline in a gamma-space project, and frames under
+  URP in a gamma-space project (`--pipeline urp --color-space gamma` records and gates lightmaps,
+  directionality and values, 0 failing values).
 - Realtime lightmap indices of lighting data whose scene's Lighting Settings turn realtime GI
   off, and a script's index on a renderer of a scene with realtime GI that points at another
   system's atlas: unmeasured (Unbound draws without a realtime lightmap and warns).
-- Devices: drawn through Vulkan the material textures lack each chart's last corner texel, and
-  the Editor's own Vulkan capture differs from its OpenGL Core one; no rule covers both yet
-  ([Material inputs](#material-inputs)).
-- The solver's residuals, cause open (above): texels 0.5% below the Editor's on average in the
-  point-lit cases, higher-band coefficients of five of the eight outer probes of `room-bounce`
-  up to about 0.5% of band 0 apart, texel (45,34) 7 to 8% low and the emissive panel's nearest
-  texels; the direct light matches.
+- Devices: the Editor's own Vulkan capture drops corner texels differently from its OpenGL Core
+  reference (17 values off against it); Unbound covers all chart corners on both OpenGL Core and
+  Vulkan (0 failing values against the OpenGL Core reference on both) and does not emulate the
+  Editor's Vulkan corner drops ([Material inputs](#material-inputs)).
+- Phase 3 (from-scratch precompute): remaining cluster/transport differences against the Editor's
+  precompute (`--bake` gated at 4%, see [Unbound's precompute](#unbounds-precompute)).
 
 ## Unbound plan
 
