@@ -167,7 +167,7 @@ public class StreamCompletionProbe : MonoBehaviour
         }
 
         // 1b. Explicit UnloadAudioData on instantiated clones with shared references.
-        foreach (string name in new[] { "vorbis_4ch_cim", "pcm_4ch_cim", "pcm_long" })
+        foreach (string name in new[] { "vorbis_4ch_cim", "pcm_4ch_cim", "pcm_long", "pcm_48_below", "vorbis_short" })
         {
             var orig = Resources.Load<AudioClip>(name);
             orig.LoadAudioData();

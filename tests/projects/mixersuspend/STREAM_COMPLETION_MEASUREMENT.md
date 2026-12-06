@@ -1,7 +1,7 @@
 # Streamed AudioClip completion and buffer lifetime controls
 
 Unity 6000.0.71f1, Linux Editor, AudioRenderer, stereo 48000 Hz, 1024-frame DSP
-buffers. Two independent Editor captures agree bit for bit across all 200,192
+buffers. Two independent Editor captures agree bit for bit across all 200,202
 records (metadata, log strings and PCM samples). The engine-only gate is
 `stream_completion.py gate --release 6000.0.71f1`.
 

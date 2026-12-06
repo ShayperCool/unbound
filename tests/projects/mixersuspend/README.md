@@ -205,4 +205,4 @@ PCM completion clock profile (`stream_clocks.py`, 2,361,794 exact records).
 settled Vorbis/ADPCM/PCM completion, `< 0.5 s` / `>= 3`-channel stream-buffer
 boundary, automatic completion/one-shot/overlap release, seek restoration,
 script-streamed completion, and negative-pitch profile (`stream_completion.py`,
-200,192 exact records).
+200,202 exact records).

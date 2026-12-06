@@ -57,10 +57,11 @@ def verify(root, release, rate):
     print('Complete stream completion capture:', root, flush=True)
 
 
-def capture(args, do_verify=True):
+def capture(args, do_verify=True, check_exit=True):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     project = work/'project'
+    returncode = 0
     if args.mode == 'native':
         project_copy(FIXTURE, project, fresh=True, package_cache=False)
         for name, part in [('StreamCompletionProbe.cs', 'Scripts'), ('StreamCompletionRunner.cs', 'Editor')]:
@@ -82,14 +83,17 @@ def capture(args, do_verify=True):
                    UNBOUND_MANAGED_DIR=str(args.runtime/'managed'), LD_LIBRARY_PATH=str(args.runtime/'managed'),
                    UNBOUND_CACHE=str(work/'cache'))
         with (work/'engine.log').open('w') as log:
-            subprocess.run([str(Path.home()/'.cache/compat/with-heavy-job'), '--kind', 'engine-cpu', 'timeout', '600',
-                            str(args.runtime/'unbound'), 'run', '-p', str(project),
-                            '--scene', 'Assets/Scenes/StreamCompletion.unity',
-                            '--headless', '2000', '--no-watch', '--fixed-fps', '60'], env=env, stdout=log,
-                           stderr=subprocess.STDOUT, check=True)
+            proc = subprocess.run([str(Path.home()/'.cache/compat/with-heavy-job'), '--kind', 'engine-cpu', 'timeout', '600',
+                                   str(args.runtime/'unbound'), 'run', '-p', str(project),
+                                   '--scene', 'Assets/Scenes/StreamCompletion.unity',
+                                   '--headless', '2000', '--no-watch', '--fixed-fps', '60'], env=env, stdout=log,
+                                  stderr=subprocess.STDOUT, check=check_exit)
+            returncode = proc.returncode
     if do_verify:
         verify(work/'capture', args.release, args.rate)
-    pack(work/'capture')
+    if (work/'capture').exists():
+        pack(work/'capture')
+    return returncode
 
 
 def main():
@@ -126,11 +130,12 @@ def main():
                         '--release', args.release, '--out', str(work/'authored')], check=True)
         child = argparse.Namespace(mode='engine', work=work/'engine-48000', project=work/'authored',
                                    runtime=runtime, release=args.release, rate=48000)
-        capture(child, do_verify=False)
+        rc = capture(child, do_verify=False, check_exit=False)
+        (child.work/'capture').mkdir(parents=True, exist_ok=True)
         failed = compare(reference, child.work/'capture', work/'report-48000.jsonl.gz')
-        if failed == 0:
+        if rc == 0 and failed == 0:
             verify(child.work/'capture', args.release, 48000)
-        return bool(failed)
+        return bool(rc or failed)
     return 0
 
 
