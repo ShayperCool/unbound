@@ -153,6 +153,8 @@ pub fn importer_for(path: &Path, is_dir: bool) -> Option<NewImporter> {
         },
         // A program database beside a library: no importer claims it.
         "unity" | "pdb" => NewImporter::Default,
+        // Flat Mach-O `.bundle` files import with PluginImporter just like directory bundles.
+        "bundle" => NewImporter::Plugin,
         plugin if PLUGIN_FILE_EXTENSIONS.contains(&plugin) => NewImporter::Plugin,
         _ => return None,
     })
@@ -887,6 +889,11 @@ mod tests {
         assert_eq!(of("a.dll"), Some(NewImporter::Plugin));
         assert_eq!(of("A.DLL"), Some(NewImporter::Plugin));
         assert_eq!(of("libx.so"), Some(NewImporter::Plugin));
+        assert_eq!(of("AudioPluginFlat.bundle"), Some(NewImporter::Plugin));
+        assert_eq!(
+            importer_for(Path::new("AudioPluginDir.bundle"), true),
+            Some(NewImporter::Plugin)
+        );
         assert_eq!(of("a.cpp"), Some(NewImporter::Plugin));
         assert_eq!(of("a.pdb"), Some(NewImporter::Default));
         assert_eq!(of("a.winmd"), None);
