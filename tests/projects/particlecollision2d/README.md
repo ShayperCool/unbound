@@ -38,8 +38,8 @@ byte-identical Linux GPU Editor captures in `Reference/unity-6000.0.71f1/`). Tol
    Dynamic parent `Rigidbody2D` (`enableDynamicColliders` on/off, receiver routing to the body's
    GameObject while `colliderComponent` remains the `TilemapCollider2D`).
 9. **`tilemap/composite/*`**: 4 adjacent `Grid` tiles merged into `CompositeCollider2D`
-   (`Polygons` collapsing 4 tiles into 1 shape so `maxCollisionShapes = 1` catches all 4 particles;
-   `Outlines` counting outline edges).
+   (`Polygons` collapsing 4 tiles into 1 shape so `maxCollisionShapes = 1` catches all 6 top and
+   side particles; `Outlines` counting outline edges across `cap1`/`cap2`/`cap4`).
 10. **`tilemap/live_explicit/*`**: Live `Tilemap.SetTile` removal and addition followed by
     `ProcessTilemapChanges()` on both standalone and `CompositeCollider2D`-merged
     (`GenerationType.Synchronous`) tilemaps.
