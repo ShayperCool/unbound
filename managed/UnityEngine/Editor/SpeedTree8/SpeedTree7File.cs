@@ -79,6 +79,7 @@ namespace Unbound.SpeedTree
         {
             internal int Index;
             internal string[] Textures;
+            internal bool HasDetailLayer;
             internal bool HasBranchSeamBlending;
             internal GeometryKind Kind;
             internal int VertexStride;
@@ -480,6 +481,7 @@ namespace Unbound.SpeedTree
                     throw new FormatException($"SpeedTree 7 render state {index} texture slot {t} references string {sidx} of {strings.Length}");
                 textures[t] = strings[sidx];
             }
+            bool hasDetail = BinaryPrimitives.ReadUInt32LittleEndian(rs.Slice(124, 4)) != 0;
             bool hasSeam = BinaryPrimitives.ReadUInt32LittleEndian(rs.Slice(172, 4)) != 0;
             GeometryKind kind;
             if (isBillboard) kind = GeometryKind.Billboard;
@@ -524,6 +526,7 @@ namespace Unbound.SpeedTree
             {
                 Index = index,
                 Textures = textures,
+                HasDetailLayer = hasDetail,
                 HasBranchSeamBlending = hasSeam,
                 Kind = kind,
                 VertexStride = stride,
