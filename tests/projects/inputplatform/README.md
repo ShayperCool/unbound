@@ -45,13 +45,38 @@ Warp checks compare displacement, asynchronous state and agreement between legac
 input. They do not impose the Editor window's toolbar offset on an application window.
 The displacement tolerance is 0.001 pixels for the captured fit-scale rounding.
 
+## macOS NSPasteboard clipboard capture
+
+`macos_clipboard.py` records and checks macOS Unity 6000.0.71f1 `GUIUtility.systemCopyBuffer` and
+`EditorGUIUtility.systemCopyBuffer` against `NSPasteboard.generalPasteboard` in both windowed Play
+mode (`Reference/unity-6000.0.71f1/macos-clipboard/values.jsonl`) and `-batchmode -nographics`
+(`Reference/unity-6000.0.71f1/macos-clipboard-batch/values.jsonl`), each published from two
+byte-identical macOS Editor runs (and identical to each other).
+
+```
+python3 tests/projects/inputplatform/macos_clipboard.py record --release 6000.0.71f1 --label L
+python3 tests/projects/inputplatform/macos_clipboard.py publish --release 6000.0.71f1 L-1 L-2
+python3 tests/projects/inputplatform/macos_clipboard.py record --release 6000.0.71f1 --label L --batch
+python3 tests/projects/inputplatform/macos_clipboard.py publish --release 6000.0.71f1 L-1 L-2 --batch
+python3 tests/projects/inputplatform/macos_clipboard.py check --release 6000.0.71f1
+```
+
+`clipboard_control.py` uses AppKit `NSPasteboard` on macOS (`get`, `set`, `nontext` via
+`NSPasteboardTypePNG`, and `clear` via `clearContents`) and snapshots/restores the host pasteboard
+around every run. The macOS matrix covers empty string, `\n`/`\r\n`/`\r`/`\t`, Unicode (BMP and
+emoji), 1 MiB text, `null` (coerced to `""`), cross-property reads/writes between `GUIUtility` and
+`EditorGUIUtility`, external pasteboard reads/writes, non-text PNG (`""`), cleared pasteboard
+(`""`), off-main-thread `UnityException` checks for all four accessors, and zero warnings/errors.
+`macos_clipboard.py check` runs Unbound in both windowed and `--headless` modes on macOS and
+reports not applicable with 0 failures on other operating systems.
+
 ## Limits and follow-ups
 
 No configured input method was available, so composition is unsupported with a clear warning;
 committed text still travels through ordinary input events. There is no composition parity claim.
 Other releases keep the prior host-mode interpretation. Multiple monitors,
-physical-size DPI, native Wayland and macOS display metadata need their own captures.
-Clipboard transport uses arboard's X11/Wayland and NSPasteboard backends; Wayland/macOS
+physical-size DPI and native Wayland display metadata need their own captures.
+Clipboard transport uses arboard's X11/Wayland and NSPasteboard backends; Wayland
 clipboard behavior has not been measured here. The clipboard's host-error fallback stays
 explicitly diagnosed. A blocking X11 event connection invalidates the cache on RandR changes and desktop
 work-area properties. The work-area control changes the same output without recreating its
