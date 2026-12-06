@@ -113,6 +113,8 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         bool failed = false;
         try
         {
+            Put("probe.profile", profile);
+            Put("probe.unityVersion", Application.unityVersion);
             if (profile == "uxml") RecordUxmlColumns(root);
             else if (profile == "macos") RecordMacosContextualMenu(root);
             else throw new ArgumentException("Unknown profile: " + profile);
