@@ -248,7 +248,7 @@ impl GraphicsDevice {
     /// `UnityIndirect.cginc`'s `SHADER_API_VULKAN` helpers subtract `args.startInstance` in
     /// `GetIndirectInstanceID` while returning `svInstanceID` in `GetIndirectInstanceID_Base`),
     /// false on OpenGL Core (`gl_InstanceID` starts at 0) and Metal. Matches the Unity 6000.0.71f1
-    /// Editor on OpenGL Core and Vulkan (`tests/projects/renderindirectwrapw`).
+    /// Editor on OpenGL Core, Vulkan, and Metal (`tests/projects/renderindirectwrapw`).
     pub fn indirect_instance_id_from_start(self) -> bool {
         matches!(self, Self::Vulkan)
     }
