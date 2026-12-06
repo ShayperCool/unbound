@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Unbound.Runtime;
 
 namespace Unity.TLS.LowLevel
 {
@@ -7,11 +8,13 @@ namespace Unity.TLS.LowLevel
     /// The Unity TLS binding (what Unity Transport's TLS and DTLS layers call): its functions are
     /// Unbound's native library's (native/unbound_tls.c, over Mbed TLS 3.6, the library the
     /// binding is a layer over), its structures the binding's own (the native code checks their
-    /// sizes). Measured: tests/projects/unitytls.
+    /// sizes). Measured: tests/projects/unitytls, tests/projects/transporttls.
     /// </summary>
     internal static unsafe partial class Binding
     {
         const string Library = "unbound_physx";
+
+        [DllImport(Library)] static extern unitytls_client* unbound_tls_client_create(uint role, unitytls_client_config* config, int measured);
 
         [DllImport(Library)] public static extern uint unitytls_client_send_data(unitytls_client* clientInstance, byte* data, UIntPtr dataLen);
         [DllImport(Library)] public static extern uint unitytls_client_read_data(unitytls_client* clientInstance, byte* buffer, UIntPtr bufferLen, UIntPtr* bytesRead);
@@ -19,7 +22,8 @@ namespace Unity.TLS.LowLevel
         [DllImport(Library)] public static extern uint unitytls_client_get_ciphersuite(unitytls_client* clientInstance, int ndx);
         [DllImport(Library)] public static extern int unitytls_client_get_ciphersuite_cnt(unitytls_client* clientInstance);
         [DllImport(Library)] public static extern void unitytls_client_init_config(unitytls_client_config* config);
-        [DllImport(Library)] public static extern unitytls_client* unitytls_client_create(uint role, unitytls_client_config* config);
+        public static unitytls_client* unitytls_client_create(uint role, unitytls_client_config* config) =>
+            unbound_tls_client_create(role, config, Compat.UnityTlsMeasured ? 1 : 0);
         [DllImport(Library)] public static extern void unitytls_client_destroy(unitytls_client* clientInstance);
         [DllImport(Library)] public static extern int unitytls_client_init(unitytls_client* clientInstance);
         [DllImport(Library)] public static extern uint unitytls_client_handshake(unitytls_client* clientInstance);
