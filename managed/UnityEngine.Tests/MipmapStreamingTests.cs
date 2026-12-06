@@ -774,5 +774,53 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void BlockCompressedReinitializeToNoMipsEditorCompressAndStreamingControllerCloneStayConsistent()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var dxt = new Texture2D(64, 64, TextureFormat.DXT1, true);
+            dxt.SetStreaming(true, 1);
+            var uncompressed = Streaming(64, mips: true, priority: 0);
+            var cam = MakeCamera(new Vector3(0f, 0f, -5f));
+            GameObject camClone = null;
+            try
+            {
+                // Reinitializing a block-compressed streaming texture to 1 mip clears m_SourceMips
+                // before RefreshStreamingEligibility so m_StreamsLevels becomes false.
+                Assert.True(dxt.mipmapCount > 1);
+                Assert.Equal(8, dxt.minimumMipmapLevel);
+                Assert.True(dxt.Reinitialize(64, 64, TextureFormat.RGBA32, false));
+                Assert.Equal(1, dxt.mipmapCount);
+                Assert.Equal(-1, dxt.minimumMipmapLevel);
+                dxt.requestedMipmapLevel = 1;
+                Assert.Equal(-1, dxt.requestedMipmapLevel);
+
+                // EditorUtility.CompressTexture updates TextureStreamingManager memory accounting.
+                _ = Texture.streamingTextureCount;
+                StepStreamingFrame();
+                ulong totalBefore = Texture.totalTextureMemory;
+                UnityEditor.EditorUtility.CompressTexture(uncompressed, TextureFormat.Alpha8, UnityEditor.TextureCompressionQuality.Normal);
+                StepStreamingFrame();
+                ulong totalAfter = Texture.totalTextureMemory;
+                Assert.True(totalAfter < totalBefore);
+
+                // Object.Instantiate copies StreamingController.streamingMipmapBias via CopyFrom.
+                var ctrl = cam.gameObject.AddComponent<StreamingController>();
+                ctrl.streamingMipmapBias = 1.75f;
+                camClone = Object.Instantiate(cam.gameObject);
+                var clonedCtrl = camClone.GetComponent<StreamingController>();
+                Assert.NotNull(clonedCtrl);
+                Assert.Equal(1.75f, clonedCtrl.streamingMipmapBias);
+            }
+            finally
+            {
+                if (camClone != null) Object.DestroyImmediate(camClone);
+                DestroyCamera(cam);
+                Object.DestroyImmediate(uncompressed);
+                Object.DestroyImmediate(dxt);
+            }
+        }
     }
 }

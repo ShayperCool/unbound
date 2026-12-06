@@ -709,6 +709,7 @@ namespace UnityEngine
             s_Renderers[last].TextureCount = 0;
             s_Renderers[last].Active = false;
             s_RendererCount = last;
+            if (s_BatchInProgress && idx < s_RendererBatchCursor) s_BatchInProgress = false;
             if (s_RendererBatchCursor >= s_RendererCount) s_RendererBatchCursor = 0;
         }
 
