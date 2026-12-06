@@ -645,15 +645,21 @@ enum PassDropRule {
     DropPassOnly,
 }
 
-fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
+fn pass_light_mode(pass: &PassInfo) -> Option<&str> {
     // Unity inherits a SubShader's `LightMode` tag into untagged passes during exclusion
     // classification (tests/projects/shadersubselection `excluded.MixedSubTagConflict`).
-    let mode = pass
-        .states
+    pass.states
         .tags
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
-        .map(|(_, v)| v.as_str());
+        .map(|(_, v)| v.as_str())
+}
+
+fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
+    pass_drop_rule_for_mode(pass_light_mode(pass))
+}
+
+fn pass_drop_rule_for_mode(mode: Option<&str>) -> PassDropRule {
     let Some(mode) = mode else {
         return PassDropRule::RejectSubShader;
     };
@@ -709,6 +715,40 @@ fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
         }
     } else {
         PassDropRule::DropPassOnly
+    }
+}
+
+/// Whether a runnable pass with the given effective `LightMode` tag (`None` if untagged) is
+/// dropped as a sibling of any device-excluded pass in `dropped` under Unity 6000.0 rules
+/// (shared between `UsePass` resolution in rendering and declaration queries).
+pub fn pass_dropped_by_excluded_siblings(dropped: &[PassInfo], light_mode: Option<&str>) -> bool {
+    let mut reject_all = false;
+    let mut dropped_modes: u16 = 0;
+    let mut dropped_paths: u8 = 0;
+    for pass in dropped {
+        if pass.use_pass.is_some() {
+            continue;
+        }
+        match pass_drop_rule(pass) {
+            PassDropRule::RejectSubShader => reject_all = true,
+            PassDropRule::DropModeAndPath { mode, path } => {
+                dropped_modes |= mode;
+                dropped_paths |= path;
+            }
+            PassDropRule::DropPassOnly => {}
+        }
+    }
+    if reject_all {
+        return true;
+    }
+    if dropped_modes == 0 && dropped_paths == 0 {
+        return false;
+    }
+    match pass_drop_rule_for_mode(light_mode) {
+        PassDropRule::DropModeAndPath { mode, path } => {
+            (mode & dropped_modes) != 0 || (path & dropped_paths) != 0
+        }
+        _ => false,
     }
 }
 
@@ -2802,6 +2842,10 @@ impl ShaderIndex {
     /// The shader a name stands for, its SubShader picked under the active pipeline and the
     /// name's [`Selection`].
     fn load(&self, name: &str) -> Option<ShaderLab> {
+        self.load_at(name, 0)
+    }
+
+    fn load_at(&self, name: &str, depth: u32) -> Option<ShaderLab> {
         let (base, selection) = Selection::parse(name);
         // Unity still answers to the legacy shaders' old names (`Fallback "VertexLit"`).
         // A key no file has (a source changed since the scan) falls back to its plain name.
@@ -2818,12 +2862,97 @@ impl ShaderIndex {
         if lab.name != base && generated_base(base) == Some(lab.name.as_str()) {
             lab.name = base.to_string();
         }
+        if self.measured_selection() && depth <= 4 {
+            self.filter_use_pass_siblings(&mut lab, depth);
+        }
         lab.select_with(&self.pipeline, &selection);
         let device = unbound_runtime::graphics_device::get();
         if let Some(substitution) = lab.substitution(&self.pipeline, &selection, device) {
             warn_substitution_once(&substitution.message(&lab.name, Some(&self.pipeline), device));
         }
         Some(lab)
+    }
+
+    /// Drops runnable `UsePass` entries whose resolved target shares a dropped built-in
+    /// `LightMode` or render path with a device-excluded pass in the same SubShader (matches the
+    /// Unity 6000.0.71f1 Editor, tests/projects/shadersubselection `excluded.MixedPrepassUsePass`).
+    fn filter_use_pass_siblings(&self, lab: &mut ShaderLab, depth: u32) {
+        let mut drop_indices: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (sub_idx, sub) in lab.subshaders.iter().enumerate() {
+            if sub.dropped.is_empty() || sub.passes.iter().all(|p| p.use_pass.is_none()) {
+                continue;
+            }
+            let mut dropped_here = Vec::new();
+            for (pass_idx, pass) in sub.passes.iter().enumerate() {
+                let Some((shader, pass_name)) =
+                    pass.use_pass.as_deref().and_then(|t| t.rsplit_once('/'))
+                else {
+                    continue;
+                };
+                if let Some(light_mode) =
+                    self.resolve_use_pass_light_mode(lab, shader, pass_name, depth + 1)
+                    && pass_dropped_by_excluded_siblings(&sub.dropped, light_mode.as_deref())
+                {
+                    dropped_here.push(pass_idx);
+                }
+            }
+            if !dropped_here.is_empty() {
+                drop_indices.push((sub_idx, dropped_here));
+            }
+        }
+        for (sub_idx, dropped_here) in drop_indices {
+            let sub = &mut lab.subshaders[sub_idx];
+            let mut kept = Vec::with_capacity(sub.passes.len());
+            for (i, pass) in std::mem::take(&mut sub.passes).into_iter().enumerate() {
+                if dropped_here.contains(&i) {
+                    sub.dropped.push(pass);
+                } else {
+                    kept.push(pass);
+                }
+            }
+            if kept.len() == 1 && kept[0].grab.is_some() {
+                sub.dropped.extend(kept.drain(..));
+            }
+            sub.passes = kept;
+            sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
+            sub.unsupported_stages.clear();
+            for stage in sub.passes.iter().flat_map(PassInfo::unsupported_stages) {
+                if !sub.unsupported_stages.contains(&stage) {
+                    sub.unsupported_stages.push(stage);
+                }
+            }
+        }
+    }
+
+    fn resolve_use_pass_light_mode(
+        &self,
+        current: &ShaderLab,
+        shader: &str,
+        pass_name: &str,
+        depth: u32,
+    ) -> Option<Option<String>> {
+        if depth > 4 {
+            return None;
+        }
+        if shader == current.name {
+            let found = current
+                .subshaders
+                .iter()
+                .filter(|s| !s.unsupported)
+                .flat_map(|s| s.passes.iter())
+                .find(|p| p.name.eq_ignore_ascii_case(pass_name))?;
+            return Some(pass_light_mode(found).map(str::to_string));
+        }
+        let mut other = self.load_at(shader, depth)?;
+        if other.drops_pass(pass_name) {
+            return None;
+        }
+        self.resolve_use_passes(&mut other, depth);
+        let found = other
+            .passes
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pass_name))?;
+        Some(pass_light_mode(found).map(str::to_string))
     }
 
     /// Every SubShader substitution of the indexed shaders ([`ShaderLab::substitution`]) on
@@ -2901,7 +3030,7 @@ impl ShaderIndex {
                 .and_then(|t| t.rsplit_once('/'))
                 .map(|(shader, name)| (shader.to_string(), name.to_string()));
             if let Some((shader, pass_name)) = target
-                && let Some(mut other) = self.load(&shader)
+                && let Some(mut other) = self.load_at(&shader, depth + 1)
             {
                 if other.drops_pass(&pass_name) {
                     continue;
@@ -3812,6 +3941,46 @@ Pass { Name "TAIL" }
             .collect();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(names, ["KEPT"]);
+
+        // On Unity 6000.0, a runnable UsePass importing a pass with the same built-in LightMode as
+        // a device-excluded pass in the same SubShader is also dropped.
+        let dir2 =
+            std::env::temp_dir().join(format!("unbound-usepass-sibling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("Donor.shader"),
+            "Shader \"Tests/Donor\" { SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.join("Mixed.shader"),
+            format!(
+                "Shader \"Tests/MixedUp\" {{ SubShader {{ \
+                 Pass {{ Name \"DropPB\" Tags {{ \"LightMode\"=\"PrepassBase\" }} HLSLPROGRAM\n#pragma exclude_renderers {renderer}\nENDHLSL }} \
+                 UsePass \"Tests/Donor/PB\" \
+                 Pass {{ Name \"KeepPF\" Tags {{ \"LightMode\"=\"PrepassFinal\" }} }} }} }}"
+            ),
+        )
+        .unwrap();
+        let mut idx_meas = ShaderIndex::scan(std::slice::from_ref(&dir2));
+        let meas_names: Vec<String> = idx_meas
+            .get("Tests/MixedUp")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let mut idx_unm = ShaderIndex::scan_for(std::slice::from_ref(&dir2), None);
+        let unm_names: Vec<String> = idx_unm
+            .get("Tests/MixedUp")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        std::fs::remove_dir_all(&dir2).ok();
+        assert_eq!(meas_names, ["KeepPF"]);
+        assert_eq!(unm_names, ["PB", "KeepPF"]);
     }
 
     /// Every shader of a real project parses: `UNBOUND_TEST_PROJECT=<unity project> cargo test`.

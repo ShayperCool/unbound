@@ -1218,6 +1218,24 @@ impl State {
             .is_some_and(|lab| lab.drops_pass(name))
     }
 
+    /// Whether a runnable `UsePass` (including one targeting a built-in shader) resolves to a
+    /// `LightMode` dropped as a sibling of `dropped` under Unity 6000.0 rules.
+    fn use_pass_dropped_as_sibling(
+        &mut self,
+        inputs: &Inputs,
+        target: &str,
+        dropped: &[PassInfo],
+    ) -> bool {
+        let Ok((_, tags)) = self.use_pass_meta(inputs, target, 0) else {
+            return false;
+        };
+        let light_mode = tags
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+            .map(|(_, v)| v.as_str());
+        unbound_app::shaderlab::pass_dropped_by_excluded_siblings(dropped, light_mode)
+    }
+
     /// A project shader's own SubShaders: tags and passes (names and own tags as Unity stores
     /// them; a surface program stands for the passes Unity generates for it), their `LOD` and
     /// whether the device runs them (`runs`). The passes are the ones the device runs (a pass
@@ -1251,10 +1269,27 @@ impl State {
             let mut passes = Vec::new();
             let mut surface_done = false;
             let mut kept = Vec::new();
+            let mut dropped_use_pass_sibling = false;
             for pass in &sub.passes {
                 match &pass.use_pass {
                     Some(target) if self.use_pass_dropped(inputs, target) => {}
+                    Some(target)
+                        if !include_unsupported
+                            && inputs.rules.is_some()
+                            && !sub.dropped.is_empty()
+                            && self.use_pass_dropped_as_sibling(inputs, target, &sub.dropped) =>
+                    {
+                        dropped_use_pass_sibling = true;
+                    }
                     _ => kept.push(pass),
+                }
+            }
+            if !include_unsupported && dropped_use_pass_sibling {
+                if kept.len() == 1 && kept[0].grab.is_some() {
+                    kept.clear();
+                }
+                if kept.is_empty() {
+                    continue;
                 }
             }
             let mut runs = if sub.unsupported || (kept.is_empty() && !sub.passes.is_empty()) {
