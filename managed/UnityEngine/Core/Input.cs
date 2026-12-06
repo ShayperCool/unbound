@@ -770,14 +770,52 @@ namespace UnityEngine
                 s_MouseDelta = new Vector2(input->RawMotionX, -input->RawMotionY);
             s_Scroll = new Vector2(input->ScrollX, input->ScrollY);
             if (Trace.InputOn && s_KeysDown[(int)KeyCode.Mouse0]) Trace.Pointer(s_MousePosition);
-            // Return types "\r" (measured).
-            s_InputString = input->TextLength > 0 ? System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength) : "";
+            // Return types "\r" (measured). On macOS 6000.0, IME insertText commits reach IMGUI
+            // and the Input System without populating Input.inputString (tests/projects/macime).
+            s_InputString = ReadInputString(input);
             UpdateAxes();
             UpdateSimulatedTouch();
             GuiEvents.BeginFrame(input);
         }
 
         internal static void EndFrame() { }
+
+        static unsafe string ReadInputString(FrameInput* input)
+        {
+            if (input->TextLength <= 0 || input->Text == null) return "";
+            if (!Compat.MacImeMeasured || input->KeyEvents == null || input->KeyEventCount <= 0)
+                return System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength);
+            bool hasImeCommit = false;
+            for (int i = 0; i < input->KeyEventCount; i++)
+            {
+                var k = input->KeyEvents[i];
+                if (k.IsImeCommit && k.TextLength > 0) { hasImeCommit = true; break; }
+            }
+            if (!hasImeCommit)
+                return System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength);
+            int total = input->TextLength;
+            int cursor = 0;
+            System.Text.StringBuilder sb = null;
+            for (int i = 0; i < input->KeyEventCount; i++)
+            {
+                var k = input->KeyEvents[i];
+                if (!k.IsImeCommit || k.TextLength <= 0) continue;
+                int start = Math.Clamp(k.TextStart, 0, total);
+                int end = Math.Clamp(k.TextStart + k.TextLength, start, total);
+                if (start > cursor)
+                {
+                    sb ??= new System.Text.StringBuilder();
+                    sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, start - cursor));
+                }
+                if (end > cursor) cursor = end;
+            }
+            if (cursor < total)
+            {
+                if (sb == null) return System.Text.Encoding.UTF8.GetString(input->Text + cursor, total - cursor);
+                sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, total - cursor));
+            }
+            return sb == null ? "" : sb.ToString();
+        }
 
         static void Change(int key, bool down)
         {
@@ -1022,6 +1060,7 @@ namespace UnityEngine
         // (headless, a remote session) the answers stay "" and false, with one warning.
         static IMECompositionMode s_ImeCompositionMode = IMECompositionMode.Auto;
         static Vector2 s_CompositionCursorPos;
+        static bool s_TextFieldInput;
         static bool s_ImePolled;
         static int s_ImeFrame;
         static bool s_ImeHostFailed;
@@ -1039,14 +1078,21 @@ namespace UnityEngine
         internal static void UpdateImeVersion(ulong version) => s_ImeHostVersion = version;
 
         /// <summary>Unity: Auto (the default) enables IME input only while a text field is
-        /// selected, On enables it, Off disables it. A focused UI Toolkit text field sets On and its
-        /// blur sets Auto (tests/projects/textcommands); otherwise Unbound sees no text field
-        /// selection here, so Auto asks for the input method off, as with no text field selected
-        /// (Unbound's choice, unmeasured).</summary>
+        /// selected (<see cref="GUIUtility.textFieldInput"/>), On enables it, Off disables it. A
+        /// focused UI Toolkit text field sets On and its blur sets Auto (tests/projects/textcommands);
+        /// a focused IMGUI text field sets <c>GUIUtility.textFieldInput</c> during OnGUI.</summary>
         public static IMECompositionMode imeCompositionMode
         {
-            get => s_ImeCompositionMode;
-            set => SetImeCompositionMode(value, warn: true);
+            get
+            {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_imeCompositionMode");
+                return s_ImeCompositionMode;
+            }
+            set
+            {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("set_imeCompositionMode");
+                SetImeCompositionMode(value, warn: true);
+            }
         }
 
         /// <summary>The same mode as set by the engine's text fields (GUIUtility): no warning.</summary>
@@ -1057,17 +1103,31 @@ namespace UnityEngine
             SendImeRequest(warn);
         }
 
+        /// <summary>Whether a focused IMGUI text field requested text input in the current frame
+        /// (<see cref="GUIUtility.textFieldInput"/>); controls IME activation under
+        /// <see cref="IMECompositionMode.Auto"/>.</summary>
+        internal static bool TextFieldInput => s_TextFieldInput;
+
+        internal static void SetTextFieldInput(bool value)
+        {
+            if (s_TextFieldInput == value) return;
+            s_TextFieldInput = value;
+            if (s_ImeCompositionMode == IMECompositionMode.Auto)
+                SendImeRequest(warn: false);
+        }
+
         public static string compositionString
         {
             get
             {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_compositionString");
                 PollIme();
                 WarnIfImeUnavailable();
                 return s_Composition;
             }
         }
 
-        /// <summary>The IME composition for the engine's own polling (InputForUI): no warning.</summary>
+        /// <summary>The IME composition for the engine's own polling (InputForUI, Input System): no warning.</summary>
         internal static string CompositionString
         {
             get
@@ -1077,26 +1137,43 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>Whether the window system reports the input method enabled for the window
-        /// (Unbound's choice, unmeasured: Unity asks whether the user's keyboard is configured for
-        /// IME input; the window system reports it only while the input method is allowed).</summary>
+        /// <summary>Whether the user's keyboard input source is configured for IME input
+        /// (on macOS 6000.0, Carbon TIS input-source type != keyboard layout; elsewhere follows
+        /// host availability).</summary>
         public static bool imeIsSelected
         {
             get
             {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_imeIsSelected");
                 PollIme();
                 WarnIfImeUnavailable();
                 return s_ImeSelected;
             }
         }
 
-        /// <summary>Where the input method opens its windows. Unity does not document the
-        /// coordinate space: Unbound passes the value as window pixels from the top left, with no
-        /// flip (Unbound's choice, unmeasured).</summary>
+        /// <summary>The IME selection state for the engine's own polling (Input System): no warning.</summary>
+        internal static bool ImeSelectedInternal
+        {
+            get
+            {
+                PollIme();
+                return s_ImeSelected;
+            }
+        }
+
+        /// <summary>Where the input method opens its windows, in window pixels from the top left.</summary>
         public static Vector2 compositionCursorPos
         {
-            get => s_CompositionCursorPos;
-            set => SetCompositionCursorPos(value, warn: true);
+            get
+            {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_compositionCursorPos");
+                return s_CompositionCursorPos;
+            }
+            set
+            {
+                if (Compat.MacImeMeasured) MainThreadCheck.Check("set_compositionCursorPos");
+                SetCompositionCursorPos(value, warn: true);
+            }
         }
 
         /// <summary>The same position as set by the engine's text fields (GUIUtility): no warning.</summary>
@@ -1146,7 +1223,8 @@ namespace UnityEngine
         {
             if (!s_ImeHostFailed)
             {
-                bool enabled = s_ImeCompositionMode == IMECompositionMode.On;
+                bool enabled = s_ImeCompositionMode == IMECompositionMode.On
+                    || (s_ImeCompositionMode == IMECompositionMode.Auto && s_TextFieldInput);
                 string json = "{\"enabled\":" + (enabled ? "true" : "false") + ",\"position\":["
                     + ImeCoordinate(s_CompositionCursorPos.x) + "," + ImeCoordinate(s_CompositionCursorPos.y) + "]}";
                 try
@@ -1184,6 +1262,7 @@ namespace UnityEngine
         {
             s_ImeCompositionMode = IMECompositionMode.Auto;
             s_CompositionCursorPos = default;
+            s_TextFieldInput = false;
             s_ImePolled = false;
             s_ImeFrame = 0;
             s_ImeHostFailed = false;

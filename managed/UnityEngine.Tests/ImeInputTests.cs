@@ -193,6 +193,203 @@ namespace UnityEngine.Tests
             Assert.Contains("not connected", warnings[0]);
         }
 
+        [Fact]
+        public void AutoModeFollowsTextFieldInputWhileOnAndOffOverrideIt()
+        {
+            NextFrame();
+            Assert.Equal(IMECompositionMode.Auto, Input.imeCompositionMode);
+            Assert.False(GUIUtility.textFieldInput);
+
+            GUIUtility.textFieldInput = true;
+            Assert.True(GUIUtility.textFieldInput);
+            GUIUtility.textFieldInput = false;
+            Assert.False(GUIUtility.textFieldInput);
+
+            // On keeps IME enabled even when textFieldInput clears.
+            Input.imeCompositionMode = IMECompositionMode.On;
+            GUIUtility.textFieldInput = true;
+            GUIUtility.textFieldInput = false;
+
+            // Off keeps IME disabled even when textFieldInput is set.
+            Input.imeCompositionMode = IMECompositionMode.Off;
+            GUIUtility.textFieldInput = true;
+
+            // Returning to Auto while textFieldInput is true enables IME immediately.
+            Input.imeCompositionMode = IMECompositionMode.Auto;
+            Assert.Equal(new List<string>
+            {
+                "{\"enabled\":true,\"position\":[0,0]}",
+                "{\"enabled\":false,\"position\":[0,0]}",
+                "{\"enabled\":true,\"position\":[0,0]}",
+                "{\"enabled\":false,\"position\":[0,0]}",
+                "{\"enabled\":true,\"position\":[0,0]}",
+            }, Requests());
+            Assert.Empty(ImeWarnings());
+        }
+
+        [Fact]
+        public void ImguiTextFieldIntegratesWithImeUnderAutoMode()
+        {
+            NextFrame();
+            m_State = Available("", true);
+            var rect = new Rect(40, 60, 240, 30);
+            int id = 4242;
+            var content = new GUIContent("hello");
+            var font = new Font();
+            font.characterInfo = new[] { new CharacterInfo { index = 'か', advance = 12 } };
+            var style = new GUIStyle { font = font };
+
+            GUIClip.Begin(new Rect(0, 0, 640, 360));
+            try
+            {
+                GUIUtility.keyboardControl = id;
+                Event.current = new Event { type = EventType.Repaint };
+                GUI.DoTextField(rect, id, content, false, -1, style);
+                Assert.True(GUIUtility.textFieldInput);
+                Assert.Equal(IMECompositionMode.Auto, Input.imeCompositionMode);
+                Assert.True(Input.compositionCursorPos.x >= rect.x && Input.compositionCursorPos.y >= rect.y);
+
+                var editor = (TextEditor)GUIUtility.GetStateObject(typeof(TextEditor), id);
+                editor.cursorIndex = 1;
+                editor.selectIndex = 4;
+
+                // Composition start arrives with a zero-character KeyDown and replaces the selection.
+                NextFrame();
+                m_State = Available("か", true);
+                Event.current = new Event { type = EventType.KeyDown, keyCode = KeyCode.None, character = '\0' };
+                GUI.DoTextField(rect, id, content, false, -1, style);
+                Assert.Equal("ho", content.text);
+                Assert.Equal(EventType.Used, Event.current.type);
+
+                // Committed character inserts at the cursor once composition clears.
+                NextFrame();
+                m_State = Available("", true);
+                Event.current = new Event { type = EventType.KeyDown, keyCode = KeyCode.None, character = 'か' };
+                GUI.DoTextField(rect, id, content, false, -1, style);
+                Assert.Equal("hかo", content.text);
+            }
+            finally
+            {
+                GUIUtility.keyboardControl = 0;
+                Event.current = null;
+                GUIClip.End();
+            }
+        }
+
+        [Fact]
+        public void MainThreadCheckAppliesToInputImePropertiesOnMeasuredMacOsRelease()
+        {
+            if (!OperatingSystem.IsMacOS()) return;
+            var field = typeof(Unbound.Runtime.PlayerLoopDriver).GetField(
+                "s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var previous = field.GetValue(null);
+            field.SetValue(null, Environment.CurrentManagedThreadId);
+            static Exception OffThread(Action action)
+            {
+                Exception caught = null;
+                var t = new System.Threading.Thread(() => { try { action(); } catch (Exception e) { caught = e; } });
+                t.Start();
+                t.Join();
+                return caught;
+            }
+
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.IsType<UnityException>(OffThread(() => _ = Input.imeCompositionMode));
+                    Assert.IsType<UnityException>(OffThread(() => Input.imeCompositionMode = IMECompositionMode.Auto));
+                    Assert.IsType<UnityException>(OffThread(() => _ = Input.compositionString));
+                    Assert.IsType<UnityException>(OffThread(() => _ = Input.imeIsSelected));
+                    Assert.IsType<UnityException>(OffThread(() => _ = Input.compositionCursorPos));
+                    Assert.IsType<UnityException>(OffThread(() => Input.compositionCursorPos = Vector2.zero));
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Null(OffThread(() => _ = Input.imeCompositionMode));
+                    Assert.Null(OffThread(() => _ = Input.compositionCursorPos));
+                }
+            }
+            finally
+            {
+                field.SetValue(null, previous);
+            }
+        }
+
+        [Fact]
+        public unsafe void NativeInputHandlesImeCommandsOnMeasuredMacOsRelease()
+        {
+            if (!OperatingSystem.IsMacOS()) return;
+            using (TestRelease.Pin("6000.0.71f1"))
+            {
+                bool prevEnabled = Unbound.Runtime.NativeInput.Enabled;
+                Unbound.Runtime.NativeInput.Enabled = true;
+                try
+                {
+                    byte enableFlag = 1;
+                    long r1 = Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D454D, (IntPtr)(&enableFlag), 1);
+                    Assert.Equal(1L, r1);
+                    Assert.True(GUIUtility.textFieldInput);
+                    Assert.Equal(IMECompositionMode.Auto, Input.imeCompositionMode);
+
+                    enableFlag = 0;
+                    long r2 = Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D454D, (IntPtr)(&enableFlag), 1);
+                    Assert.Equal(1L, r2);
+                    Assert.False(GUIUtility.textFieldInput);
+
+                    Vector2 pos = new Vector2(77.5f, 88.25f);
+                    long r3 = Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D4550, (IntPtr)(&pos), sizeof(Vector2));
+                    Assert.Equal(1L, r3);
+                    Assert.Equal(pos, Input.compositionCursorPos);
+                }
+                finally
+                {
+                    Unbound.Runtime.NativeInput.Enabled = prevEnabled;
+                }
+            }
+        }
+
+        [Fact]
+        public unsafe void MacImeCommitExcludesLegacyInputStringWhileKeepingImguiEvents()
+        {
+            if (!OperatingSystem.IsMacOS()) return;
+            byte[] utf8 = System.Text.Encoding.UTF8.GetBytes("a漢字b");
+            int cjkStart = 1;
+            int cjkLen = System.Text.Encoding.UTF8.GetByteCount("漢字");
+            int bStart = cjkStart + cjkLen;
+            var events = new[]
+            {
+                new Unbound.Runtime.KeyEvent { Key = (int)KeyCode.A, Pressed = 1, TextStart = 0, TextLength = 1 },
+                new Unbound.Runtime.KeyEvent { Key = -2, Pressed = 1, TextStart = cjkStart, TextLength = cjkLen },
+                new Unbound.Runtime.KeyEvent { Key = (int)KeyCode.B, Pressed = 1, TextStart = bStart, TextLength = 1 },
+            };
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                fixed (byte* textPtr = utf8)
+                fixed (Unbound.Runtime.KeyEvent* eventPtr = events)
+                {
+                    var frame = new Unbound.Runtime.FrameInput
+                    {
+                        ScreenWidth = 640,
+                        ScreenHeight = 360,
+                        Text = textPtr,
+                        TextLength = utf8.Length,
+                        KeyEvents = eventPtr,
+                        KeyEventCount = events.Length,
+                    };
+                    Input.BeginFrame(&frame);
+                    Assert.Equal("ab", Input.inputString);
+                    var chars = new List<char>();
+                    foreach (var e in Unbound.Runtime.GuiEvents.Frame)
+                        if (e.type == EventType.KeyDown && e.character != '\0') chars.Add(e.character);
+                    Assert.Equal(new[] { 'a', '漢', '字', 'b' }, chars);
+                }
+            }
+        }
+
         /// <summary>Records every report other than a plain log and forwards each call unchanged.</summary>
         sealed class CaptureHandler : ILogHandler
         {

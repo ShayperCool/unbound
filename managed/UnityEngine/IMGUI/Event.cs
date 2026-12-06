@@ -496,7 +496,7 @@ namespace Unbound.Runtime
             {
                 var k = input->KeyEvents[i];
                 if (k.IsKeyboardConfiguration) continue;
-                var key = (KeyCode)k.Key;
+                var key = k.IsImeCommit ? KeyCode.None : (KeyCode)k.Key;
                 int button = k.Key - (int)KeyCode.Mouse0;
                 if (button >= 0 && button < 5)
                 {
@@ -519,6 +519,12 @@ namespace Unbound.Runtime
                     var down = Make(EventType.KeyDown, mouse, mods | KeyModifiers(key));
                     down.keyCode = key;
                     s_Frame.Add(down);
+                }
+                else if (k.TextLength == 0)
+                {
+                    // IME composition update notification (KeyDown with KeyCode.None and '\0'),
+                    // matching Unity 6000.0.71f1 on macOS so text fields update selection/preview.
+                    s_Frame.Add(Make(EventType.KeyDown, mouse, mods));
                 }
                 if (k.TextLength <= 0 || input->Text == null) continue;
                 // Characters typed with Control or Command held are shortcuts, not text.

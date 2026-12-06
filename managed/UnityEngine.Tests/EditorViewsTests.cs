@@ -301,6 +301,8 @@ namespace UnityEngine.Tests
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;
             Unbound.Runtime.Stubs.Forget("UnityEngine.GUIUtility.textFieldInput");
+            var prevTextFieldInput = GUIUtility.textFieldInput;
+            GUIUtility.textFieldInput = false;
             try
             {
                 var interests = new EventInterests();
@@ -323,12 +325,16 @@ namespace UnityEngine.Tests
                 Assert.True(interests.WantsLayoutPass(EventType.MouseDown));
                 Assert.True(interests.WantsLayoutPass(EventType.MouseLeaveWindow));
 
-                // KeyDown/KeyUp reads the still-stubbed GUIUtility.textFieldInput loudly and returns false.
+                // KeyDown/KeyUp follows GUIUtility.textFieldInput without stub warnings.
                 Assert.False(interests.WantsLayoutPass(EventType.KeyDown));
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEngine.GUIUtility.textFieldInput", StringComparison.Ordinal));
+                GUIUtility.textFieldInput = true;
+                Assert.True(interests.WantsLayoutPass(EventType.KeyDown));
+                Assert.True(interests.WantsLayoutPass(EventType.KeyUp));
+                Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEngine.GUIUtility.textFieldInput", StringComparison.Ordinal));
             }
             finally
             {
+                GUIUtility.textFieldInput = prevTextFieldInput;
                 Debug.unityLogger.logHandler = prevHandler;
             }
         }
