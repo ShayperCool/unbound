@@ -96,10 +96,22 @@ namespace UnityEditor
             Note(ObjectChangeKind.ChangeGameObjectOrComponentProperties, new ChangeGameObjectOrComponentPropertiesEventArgs(Id(handle), scene));
         }
 
-        static GUID AssetGuid(Object o)
+        internal static GUID AssetGuid(Object o)
         {
             var path = AssetDatabase.GetAssetPath(o);
             return string.IsNullOrEmpty(path) ? default : new GUID(AssetDatabase.AssetPathToGUID(path));
+        }
+
+        internal static void NoteCreatedAsset(int instanceId, GUID guid)
+        {
+            if (changesPublished == null) return;
+            Note(ObjectChangeKind.CreateAssetObject, new CreateAssetObjectEventArgs(guid, instanceId, default));
+        }
+
+        internal static void NoteDestroyedAsset(int instanceId, GUID guid)
+        {
+            if (changesPublished == null) return;
+            Note(ObjectChangeKind.DestroyAssetObject, new DestroyAssetObjectEventArgs(guid, instanceId, default));
         }
 
         /// <summary>Publishes the frame's changes (the Editor update).</summary>
@@ -178,14 +190,24 @@ namespace UnityEditor
         (ObjectChangeKind Kind, object Payload) Event(int eventIdx)
         {
             var events = Events;
-            if ((uint)eventIdx >= (uint)events.Count) throw new ArgumentOutOfRangeException(nameof(eventIdx));
+            if ((uint)eventIdx >= (uint)events.Count)
+            {
+                if (Compat.EditorMenusEventsMeasured)
+                    throw new IndexOutOfRangeException($"Index {eventIdx} is out of range of '{events.Count}' Length.");
+                throw new ArgumentOutOfRangeException(nameof(eventIdx));
+            }
             return events[eventIdx];
         }
 
         object Payload(int eventIdx, ObjectChangeKind kind)
         {
             var e = Event(eventIdx);
-            if (e.Kind != kind) throw new InvalidOperationException($"Event at index {eventIdx} is {e.Kind}, not {kind}");
+            if (e.Kind != kind)
+            {
+                if (Compat.EditorMenusEventsMeasured)
+                    throw new InvalidOperationException($"Asked for event kind {kind}, but found {e.Kind} instead.");
+                throw new InvalidOperationException($"Event at index {eventIdx} is {e.Kind}, not {kind}");
+            }
             return e.Payload;
         }
 
