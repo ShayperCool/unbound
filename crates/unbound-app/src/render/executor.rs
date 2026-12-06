@@ -452,6 +452,7 @@ const REPACK_TEXTURES_KEPT: usize = 4;
 #[derive(Clone)]
 struct RepackTexture {
     texture: wgpu::Texture,
+    native_packed: wgpu::MetalPackedFormat,
     target: wgpu::TextureView,
     alternate: Option<wgpu::TextureView>,
 }
@@ -756,16 +757,30 @@ enum CopyKind {
     Packed565,
     Packed5551,
     Packed4444,
+    /// Native Metal 16-bit packed conversion when copying between a packed `RenderTexture` and
+    /// an 8-bit `Texture2D` of the same declared format (or vice versa).
+    ToMetalB5g6r5,
+    ToMetalA1bgr5,
+    ToMetalAbgr4,
 }
 
 // The texture protocol supports 1, 2, 4 and 8 samples.
 const COPY_SAMPLE_CLASSES: usize = 4;
 
 impl CopyKind {
-    const COUNT: usize = 15;
+    const COUNT: usize = 18;
 
     fn index(self) -> usize {
         self as usize
+    }
+
+    fn native_packed(self) -> wgpu::MetalPackedFormat {
+        match self {
+            Self::ToMetalB5g6r5 => wgpu::MetalPackedFormat::B5g6r5Unorm,
+            Self::ToMetalA1bgr5 => wgpu::MetalPackedFormat::A1bgr5Unorm,
+            Self::ToMetalAbgr4 => wgpu::MetalPackedFormat::Abgr4Unorm,
+            _ => wgpu::MetalPackedFormat::None,
+        }
     }
 }
 
@@ -788,6 +803,7 @@ enum ChannelTransfer {
         srgb: bool,
         display: Option<FramebufferDisplay>,
         destination_format: wgpu::TextureFormat,
+        destination_packed: wgpu::MetalPackedFormat,
     },
 }
 
@@ -848,22 +864,34 @@ fn same_storage(a: wgpu::TextureFormat, b: wgpu::TextureFormat) -> bool {
     a.remove_srgb_suffix() == b.remove_srgb_suffix()
 }
 
-/// The handles of `GrabPass` and framebuffer fetch textures: one per name, 8-bit channel order
-/// and whether the source is multisampled, so a name grabbed from the blue-first screen and from
-/// RGBA8 targets, or fetched from multisampled and single-sampled targets, keeps a texture for
-/// each (copies between the two storages or sample counts are invalid) instead of remaking one
-/// at every switch. Handles count down from `handle::PLAIN_MAX`.
+/// The handles of `GrabPass` and framebuffer fetch textures: one per name, 8-bit channel order,
+/// native Metal packed format and whether the source is multisampled, so a name grabbed from
+/// different storages or sample counts keeps a texture for each instead of remaking one at every
+/// switch. Handles count down from `handle::PLAIN_MAX`.
 #[derive(Default)]
 struct GrabSlots {
-    by_name: HashMap<String, [Option<u64>; 4]>,
+    by_name: HashMap<String, [Option<u64>; 10]>,
     count: u64,
 }
 
 impl GrabSlots {
-    /// The handle of `name`'s texture for a source stored in `format` with `samples` samples.
-    fn handle(&mut self, name: &str, format: wgpu::TextureFormat, samples: u32) -> u64 {
-        let order = (format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm) as usize;
-        let slot = order + 2 * (samples > 1) as usize;
+    /// The handle of `name`'s texture for a source stored in `(format, packed)` with `samples` samples.
+    fn handle(
+        &mut self,
+        name: &str,
+        format: wgpu::TextureFormat,
+        packed: wgpu::MetalPackedFormat,
+        samples: u32,
+    ) -> u64 {
+        let storage = match packed {
+            wgpu::MetalPackedFormat::None => {
+                (format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm) as usize
+            }
+            wgpu::MetalPackedFormat::B5g6r5Unorm => 2,
+            wgpu::MetalPackedFormat::A1bgr5Unorm => 3,
+            wgpu::MetalPackedFormat::Abgr4Unorm => 4,
+        };
+        let slot = storage + 5 * (samples > 1) as usize;
         if let Some(handle) = self.by_name.get(name).and_then(|slots| slots[slot]) {
             return handle;
         }
@@ -1278,8 +1306,14 @@ pub struct UnityRenderer {
     /// [`Self::repack_texture`]'s textures and views, oldest first.
     repack_textures: Vec<RepackTexture>,
     framebuffer_resolve_layout: Option<wgpu::BindGroupLayout>,
-    framebuffer_resolve_pipelines:
-        HashMap<(wgpu::TextureFormat, FramebufferTransfer), wgpu::RenderPipeline>,
+    framebuffer_resolve_pipelines: HashMap<
+        (
+            wgpu::TextureFormat,
+            wgpu::MetalPackedFormat,
+            FramebufferTransfer,
+        ),
+        wgpu::RenderPipeline,
+    >,
     framebuffer_resolve_groups: Vec<(wgpu::TextureView, bool, wgpu::BindGroup)>,
     /// The pipelines (and their layouts) that copy a depth buffer into a float color texture:
     /// single-sample and multisampled.
@@ -3396,24 +3430,26 @@ impl UnityRenderer {
     fn repack_texture(
         &mut self,
         format: wgpu::TextureFormat,
+        native_packed: wgpu::MetalPackedFormat,
         size: wgpu::Extent3d,
         sampled: bool,
     ) -> RepackTexture {
         if let Some(entry) = self.repack_textures.iter().find(|entry| {
             entry.texture.format() == format
+                && entry.native_packed == native_packed
                 && entry.texture.size() == size
                 && entry.alternate.is_some() == sampled
         }) {
             return entry.clone();
         }
-        let alternate = sampled.then(|| {
+        let alternate = (sampled && native_packed == wgpu::MetalPackedFormat::None).then(|| {
             if format.is_srgb() {
                 format.remove_srgb_suffix()
             } else {
                 format.add_srgb_suffix()
             }
         });
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let desc = wgpu::TextureDescriptor {
             label: Some("unbound channel copy"),
             size,
             mip_level_count: 1,
@@ -3428,7 +3464,14 @@ impl UnityRenderer {
                     wgpu::TextureUsages::empty()
                 },
             view_formats: alternate.as_slice(),
-        });
+        };
+        let texture = if native_packed != wgpu::MetalPackedFormat::None {
+            self.device
+                .create_texture_metal_packed(&desc, native_packed)
+                .unwrap_or_else(|| self.device.create_texture(&desc))
+        } else {
+            self.device.create_texture(&desc)
+        };
         // A few shapes at a time (a resized screen leaves its old size behind).
         if self.repack_textures.len() >= REPACK_TEXTURES_KEPT {
             self.repack_textures.remove(0);
@@ -3442,6 +3485,7 @@ impl UnityRenderer {
                 })
             }),
             texture,
+            native_packed,
         };
         self.repack_textures.push(entry.clone());
         entry
@@ -3451,6 +3495,7 @@ impl UnityRenderer {
         &mut self,
         source: &wgpu::TextureView,
         format: wgpu::TextureFormat,
+        native_packed: wgpu::MetalPackedFormat,
         transfer: FramebufferTransfer,
     ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
         let resize = transfer == FramebufferTransfer::ResizeToDisplay;
@@ -3463,7 +3508,7 @@ impl UnityRenderer {
         };
         let pipeline = self
             .framebuffer_resolve_pipelines
-            .entry((format, transfer))
+            .entry((format, native_packed, transfer))
             .or_insert_with(|| {
                 let shader = match transfer {
                     FramebufferTransfer::LinearToDisplay => CHANNEL_COPY_WGSL.into(),
@@ -3490,7 +3535,13 @@ impl UnityRenderer {
                 };
                 let layouts = [Some(&layout), Some(&self.pipelines.draw_layout)];
                 let count = if resize { 2 } else { 1 };
-                Self::texture_copy_pipeline(&self.device, shader, format, &layouts[..count])
+                Self::texture_copy_pipeline(
+                    &self.device,
+                    shader,
+                    format,
+                    native_packed,
+                    &layouts[..count],
+                )
             })
             .clone();
         if let Some((_, _, group)) = self
@@ -3571,7 +3622,12 @@ impl UnityRenderer {
                 ),
             CopyKind::UintBits => BITS_COPY_WGSL.replace("SCALAR", "u32"),
             CopyKind::SintBits => BITS_COPY_WGSL.replace("SCALAR", "i32"),
-            CopyKind::ToR8 | CopyKind::ToRgba8 | CopyKind::ToBgra8 => CHANNEL_COPY_WGSL.into(),
+            CopyKind::ToR8
+            | CopyKind::ToRgba8
+            | CopyKind::ToBgra8
+            | CopyKind::ToMetalB5g6r5
+            | CopyKind::ToMetalA1bgr5
+            | CopyKind::ToMetalAbgr4 => CHANNEL_COPY_WGSL.into(),
             CopyKind::Rg8ToRgba8Srgb => {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rg, 0.0, 1.0);")
             }
@@ -3613,7 +3669,10 @@ impl UnityRenderer {
             CopyKind::UintBits => wgpu::TextureFormat::Rgba32Uint,
             CopyKind::SintBits => wgpu::TextureFormat::Rgba32Sint,
             CopyKind::ToR8 => wgpu::TextureFormat::R8Unorm,
-            CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
+            CopyKind::Rgba8SrgbToRg8
+            | CopyKind::ToMetalB5g6r5
+            | CopyKind::ToMetalA1bgr5
+            | CopyKind::ToMetalAbgr4 => wgpu::TextureFormat::Rg8Unorm,
             CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
             CopyKind::ToRgba8
             | CopyKind::SwapRedBlue
@@ -3627,7 +3686,13 @@ impl UnityRenderer {
             CopyKind::DepthMultisampled | CopyKind::Depth16Multisampled
         );
         let layout = Self::texture_copy_layout(device, multisampled);
-        let pipeline = Self::texture_copy_pipeline(device, source, target_format, &[Some(&layout)]);
+        let pipeline = Self::texture_copy_pipeline(
+            device,
+            source,
+            target_format,
+            kind.native_packed(),
+            &[Some(&layout)],
+        );
         let result = (pipeline, layout);
         self.depth_copy_pipelines[index] = Some(result.clone());
         result
@@ -3653,6 +3718,7 @@ impl UnityRenderer {
         device: &wgpu::Device,
         source: String,
         target_format: wgpu::TextureFormat,
+        native_packed: wgpu::MetalPackedFormat,
         layouts: &[Option<&wgpu::BindGroupLayout>],
     ) -> wgpu::RenderPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3664,7 +3730,7 @@ impl UnityRenderer {
             bind_group_layouts: layouts,
             immediate_size: 0,
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let desc = wgpu::RenderPipelineDescriptor {
             label: Some("unbound texture copy"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -3688,7 +3754,14 @@ impl UnityRenderer {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        })
+        };
+        if native_packed != wgpu::MetalPackedFormat::None {
+            device
+                .create_render_pipeline_metal_packed(&desc, &[native_packed])
+                .unwrap_or_else(|| device.create_render_pipeline(&desc))
+        } else {
+            device.create_render_pipeline(&desc)
+        }
     }
 
     /// A `CopyDepth`: the source's sampled depth and the destination's depth attachment (0: the
@@ -6566,7 +6639,9 @@ impl UnityRenderer {
             wgpu::TextureFormat::Rg8Unorm => texture_format::RG8_UNORM,
             f => resources::integer_code(f).unwrap_or(0),
         };
-        let handle = self.grabs.handle(name, source.format(), samples);
+        let handle = self
+            .grabs
+            .handle(name, source.format(), native_packed, samples);
         let fits = self.textures.get(&handle).is_some_and(|t| {
             t.width == width
                 && t.height == height
@@ -6576,6 +6651,12 @@ impl UnityRenderer {
         });
         if !fits {
             self.generation += 1;
+            let packed = match native_packed {
+                wgpu::MetalPackedFormat::B5g6r5Unorm => owned::PACKED_565,
+                wgpu::MetalPackedFormat::A1bgr5Unorm => owned::PACKED_5551,
+                wgpu::MetalPackedFormat::Abgr4Unorm => owned::PACKED_4444,
+                wgpu::MetalPackedFormat::None => 0,
+            };
             let texture = owned::Texture {
                 width: width as i32,
                 height: height as i32,
@@ -6588,7 +6669,7 @@ impl UnityRenderer {
                 wrap_v: 1,
                 wrap_w: 0,
                 aniso_level: 0,
-                render_target: samples > 1,
+                render_target: samples > 1 || packed != 0,
                 random_write: false,
                 auto_generate_mips: false,
                 defer_mips: false,
@@ -6602,7 +6683,7 @@ impl UnityRenderer {
                 logical: None,
                 screen_order: false,
                 blue_first: false,
-                packed: 0,
+                packed,
             };
             // A blue-first source (the screen on such a device) is grabbed into the same storage,
             // so the copy stays a copy of its texels. The texture is rewritten in place only in
@@ -6612,18 +6693,15 @@ impl UnityRenderer {
                 same_storage(t.texture.format(), stored) && t.native_packed == native_packed
             });
             let device = self.device.clone();
-            let mut gpu = resources::upload_texture_with(
+            let gpu = resources::upload_texture_with_packed(
                 &self.device,
                 &self.queue,
                 old,
                 &texture,
                 self.generation,
+                packed != 0,
                 &mut |desc| {
-                    if native_packed != wgpu::MetalPackedFormat::None {
-                        device
-                            .create_texture_metal_packed(desc, native_packed)
-                            .unwrap_or_else(|| device.create_texture(desc))
-                    } else if stored == wgpu::TextureFormat::Bgra8Unorm
+                    if stored == wgpu::TextureFormat::Bgra8Unorm
                         && desc.format == wgpu::TextureFormat::Rgba8Unorm
                     {
                         device.create_texture(&wgpu::TextureDescriptor {
@@ -6636,7 +6714,6 @@ impl UnityRenderer {
                     }
                 },
             );
-            gpu.native_packed = native_packed;
             self.textures.insert(handle, gpu);
         }
         let destination = match (samples > 1, &self.textures[&handle].msaa) {
@@ -6768,6 +6845,7 @@ impl UnityRenderer {
         let view = encoded_view.unwrap_or(raw).clone();
         let src = src.clone();
         let target = self.textures.get(&destination)?;
+        let destination_packed = target.native_packed;
         let dst = if retained {
             self.resolve_history.get(&target.texture)?.texture.clone()
         } else if target.samples == 1 {
@@ -6870,6 +6948,7 @@ impl UnityRenderer {
                     srgb,
                     display,
                     destination_format,
+                    destination_packed,
                 },
             }),
         })
@@ -6912,12 +6991,53 @@ impl UnityRenderer {
                 .get(&handle)
                 .map_or(wgpu::MetalPackedFormat::None, |t| t.native_packed)
         };
-        if native_packed(source) != native_packed(destination) {
-            self.warn_once(format!("copypacked-{source}-{destination}"), || {
-                "CopyTexture between differing native packed formats: skipped".into()
-            });
-            return None;
-        }
+        let src_packed = native_packed(source);
+        let dst_packed = native_packed(destination);
+        let packed_copy_kind = if src_packed != dst_packed {
+            match (
+                src_packed,
+                src.format().remove_srgb_suffix(),
+                dst_packed,
+                dst.format().remove_srgb_suffix(),
+            ) {
+                (
+                    wgpu::MetalPackedFormat::None,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::MetalPackedFormat::B5g6r5Unorm,
+                    _,
+                ) => Some(CopyKind::ToMetalB5g6r5),
+                (
+                    wgpu::MetalPackedFormat::None,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::MetalPackedFormat::A1bgr5Unorm,
+                    _,
+                ) => Some(CopyKind::ToMetalA1bgr5),
+                (
+                    wgpu::MetalPackedFormat::None,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+                    wgpu::MetalPackedFormat::Abgr4Unorm,
+                    _,
+                ) => Some(CopyKind::ToMetalAbgr4),
+                (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Rgba8Unorm)
+                    if src_packed != wgpu::MetalPackedFormat::None =>
+                {
+                    Some(CopyKind::ToRgba8)
+                }
+                (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Bgra8Unorm)
+                    if src_packed != wgpu::MetalPackedFormat::None =>
+                {
+                    Some(CopyKind::ToBgra8)
+                }
+                _ => {
+                    self.warn_once(format!("copypacked-{source}-{destination}"), || {
+                        "CopyTexture between differing native packed formats: skipped".into()
+                    });
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let opaque = |handle| {
             self.textures
                 .get(&handle)
@@ -6946,7 +7066,11 @@ impl UnityRenderer {
             && !screen_end(source)
             && !screen_end(destination)
             && blue_first(source) != blue_first(destination);
-        let rg8_srgb_kind = if self.conventions.rg8_srgb_copies_convert && self.color_space == 1 {
+        let rg8_srgb_kind = if self.conventions.rg8_srgb_copies_convert
+            && self.color_space == 1
+            && src_packed == wgpu::MetalPackedFormat::None
+            && dst_packed == wgpu::MetalPackedFormat::None
+        {
             let src_srgb = self
                 .textures
                 .get(&source)
@@ -6967,9 +7091,12 @@ impl UnityRenderer {
         } else {
             None
         };
-        let channel_kind = bytes_swap
-            .then(|| swapped_copy_kind(src.format(), dst.format()))
-            .flatten()
+        let channel_kind = packed_copy_kind
+            .or_else(|| {
+                bytes_swap
+                    .then(|| swapped_copy_kind(src.format(), dst.format()))
+                    .flatten()
+            })
             .or(rg8_srgb_kind)
             .or_else(|| channel_copy_kind(src.format(), dst.format(), screen_order))
             .filter(|_| {
@@ -7278,7 +7405,7 @@ impl UnityRenderer {
                 Op::Copy(c) => {
                     // Texels in another storage are drawn into a level of the destination's first.
                     let repacked = c.channels.as_ref().map(|channels| {
-                        let (pipeline, group, format) = match channels.transfer {
+                        let (pipeline, group, format, target_packed) = match channels.transfer {
                             ChannelTransfer::Storage(kind) => {
                                 let (pipeline, layout) =
                                     self.depth_copy_pipeline(kind, c.source.sample_count(), false);
@@ -7289,12 +7416,13 @@ impl UnityRenderer {
                                     CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
                                     _ => c.destination.format().remove_srgb_suffix(),
                                 };
-                                (pipeline, group, target_format)
+                                (pipeline, group, target_format, kind.native_packed())
                             }
                             ChannelTransfer::Framebuffer {
                                 srgb,
                                 display,
                                 destination_format,
+                                destination_packed,
                             } => {
                                 let repack;
                                 let view = if let Some(FramebufferDisplay {
@@ -7302,7 +7430,12 @@ impl UnityRenderer {
                                     resize_uniform,
                                 }) = display
                                 {
-                                    repack = self.repack_texture(format, channels.size, true);
+                                    repack = self.repack_texture(
+                                        format,
+                                        wgpu::MetalPackedFormat::None,
+                                        channels.size,
+                                        true,
+                                    );
                                     let transfer = if resize_uniform.is_some() {
                                         FramebufferTransfer::ResizeToDisplay
                                     } else {
@@ -7311,6 +7444,7 @@ impl UnityRenderer {
                                     let (pipeline, group) = self.framebuffer_copy_resources(
                                         &channels.source,
                                         format,
+                                        wgpu::MetalPackedFormat::None,
                                         transfer,
                                     );
                                     draw_channel_copy(
@@ -7332,12 +7466,14 @@ impl UnityRenderer {
                                 let (pipeline, group) = self.framebuffer_copy_resources(
                                     view,
                                     destination_format,
+                                    destination_packed,
                                     transfer,
                                 );
-                                (pipeline, group, destination_format)
+                                (pipeline, group, destination_format, destination_packed)
                             }
                         };
-                        let repacked = self.repack_texture(format, channels.size, false);
+                        let repacked =
+                            self.repack_texture(format, target_packed, channels.size, false);
                         draw_channel_copy(&mut encoder, &repacked.target, &pipeline, &group, None);
                         repacked.texture
                     });
@@ -8714,29 +8850,81 @@ mod tests {
         assert_eq!(first_vertex_binding(-2, true, 90), (-2, 0));
     }
 
-    /// A grab of the blue-first screen and one of an RGBA8 target of the same size do not share
-    /// a texture (copies between the two storages are invalid); alternating between them keeps
-    /// both. A multisampled target's fetch copy has its own as well.
+    /// A grab of the blue-first screen, an RGBA8 target, and each native 16-bit packed target of
+    /// the same size do not share a texture (copies between differing storages are invalid);
+    /// alternating between them keeps each. A multisampled target's fetch copy has its own as well.
     #[test]
     fn grabs_keep_their_source_storage() {
+        use wgpu::MetalPackedFormat as P;
         use wgpu::TextureFormat as F;
         let mut slots = GrabSlots::default();
         assert!(!slots.contains(handle::PLAIN_MAX));
-        let rgba = slots.handle("_GrabTexture", F::Rgba8Unorm, 1);
-        let bgra = slots.handle("_GrabTexture", F::Bgra8Unorm, 1);
-        let samples = slots.handle("_GrabTexture", F::Rgba8Unorm, 4);
-        assert!(rgba != bgra && samples != rgba && samples != bgra);
+        let rgba = slots.handle("_GrabTexture", F::Rgba8Unorm, P::None, 1);
+        let bgra = slots.handle("_GrabTexture", F::Bgra8Unorm, P::None, 1);
+        let samples = slots.handle("_GrabTexture", F::Rgba8Unorm, P::None, 4);
+        let p565 = slots.handle("_GrabTexture", F::Rg8Unorm, P::B5g6r5Unorm, 1);
+        let p5551 = slots.handle("_GrabTexture", F::Rg8Unorm, P::A1bgr5Unorm, 1);
+        let p4444 = slots.handle("_GrabTexture", F::Rg8Unorm, P::Abgr4Unorm, 1);
+        let p565_ms = slots.handle("_GrabTexture", F::Rg8Unorm, P::B5g6r5Unorm, 4);
+        let p5551_ms = slots.handle("_GrabTexture", F::Rg8Unorm, P::A1bgr5Unorm, 4);
+        let p4444_ms = slots.handle("_GrabTexture", F::Rg8Unorm, P::Abgr4Unorm, 4);
+        let all = [
+            rgba, bgra, samples, p565, p5551, p4444, p565_ms, p5551_ms, p4444_ms,
+        ];
+        assert_eq!(
+            all.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            all.len()
+        );
         for _ in 0..3 {
-            assert_eq!(slots.handle("_GrabTexture", F::Rgba8UnormSrgb, 1), rgba);
-            assert_eq!(slots.handle("_GrabTexture", F::Bgra8UnormSrgb, 1), bgra);
-            assert_eq!(slots.handle("_GrabTexture", F::Rgba8UnormSrgb, 4), samples);
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rgba8UnormSrgb, P::None, 1),
+                rgba
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Bgra8UnormSrgb, P::None, 1),
+                bgra
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rgba8UnormSrgb, P::None, 4),
+                samples
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rg8Unorm, P::B5g6r5Unorm, 1),
+                p565
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rg8Unorm, P::A1bgr5Unorm, 1),
+                p5551
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rg8Unorm, P::Abgr4Unorm, 1),
+                p4444
+            );
+            assert_eq!(
+                slots.handle("_GrabTexture", F::Rg8Unorm, P::B5g6r5Unorm, 4),
+                p565_ms
+            );
         }
         // Other storages share the red-first slot (`grab` remakes its texture: `same_storage`).
-        assert_eq!(slots.handle("_GrabTexture", F::Rgba16Float, 1), rgba);
-        assert_eq!(slots.handle("_GrabTexture", F::Rgba16Float, 2), samples);
-        let named = slots.handle("_Named", F::Rgba8Unorm, 1);
-        assert!(![rgba, bgra, samples].contains(&named));
-        assert!(slots.contains(rgba) && slots.contains(bgra) && slots.contains(named));
+        assert_eq!(
+            slots.handle("_GrabTexture", F::Rgba16Float, P::None, 1),
+            rgba
+        );
+        assert_eq!(
+            slots.handle("_GrabTexture", F::Rgba16Float, P::None, 2),
+            samples
+        );
+        let named = slots.handle("_Named", F::Rgba8Unorm, P::None, 1);
+        assert!(!all.contains(&named));
+        assert!(
+            slots.contains(rgba)
+                && slots.contains(bgra)
+                && slots.contains(p4444)
+                && slots.contains(named)
+        );
         assert!(!slots.contains(named - 1) && !slots.contains(0));
         assert!(same_storage(F::Bgra8Unorm, F::Bgra8UnormSrgb));
         assert!(same_storage(F::Rgba8UnormSrgb, F::Rgba8Unorm));
