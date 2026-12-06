@@ -403,23 +403,11 @@
   ]
  },
  "restored-trail-other-index": {
-  "reason": "SetTrails giving a particle the trail captured at its index when another particle left it (after SetParticles dropped particles, or with no SetParticles after the system moved on, api/rt/*/dropfirst, trailsonly, trailsfirst): the trail drawn right after the call ends at its oldest kept point in Unity, cut at the trail lifetime in Unbound, and with the ratio a carrier's trail moved to another index samples other points; particle counts, states and the trails of particles restored at their own index match.",
+  "reason": "SetTrails giving a particle the trail captured at its index with ratio < 1 after SetParticles dropped particles (api/rt/ratio/dropfirst/0..2): a carrier's trail moved to another index samples other points on subsequent steps; immediate dropfirst, trailsonly and trailsfirst bakes across all four modes match.",
   "keys": [
-   "api/rt/carrier/dropfirst/trailmesh",
-   "api/rt/carrier/trailsfirst/trailmesh",
-   "api/rt/carrier/trailsonly/trailmesh",
-   "api/rt/pp/dropfirst/trailmesh",
-   "api/rt/pp/trailsfirst/trailmesh",
-   "api/rt/pp/trailsonly/trailmesh",
    "api/rt/ratio/dropfirst/0/trailmesh",
    "api/rt/ratio/dropfirst/1/trailmesh",
-   "api/rt/ratio/dropfirst/2/trailmesh",
-   "api/rt/ratio/dropfirst/trailmesh",
-   "api/rt/ratio/trailsfirst/trailmesh",
-   "api/rt/ratio/trailsonly/trailmesh",
-   "api/rt/world/dropfirst/trailmesh",
-   "api/rt/world/trailsfirst/trailmesh",
-   "api/rt/world/trailsonly/trailmesh"
+   "api/rt/ratio/dropfirst/2/trailmesh"
   ]
  },
  "vertex-distance-tie": {

@@ -1209,6 +1209,54 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             DestroyImmediate(awayGo);
             DestroyImmediate(frontGo);
         }
+
+        // 2j. Velocity-aligned billboard under both perspective and orthographic cameras + sheared Hierarchy Local billboard
+        {
+            foreach (bool ortho in new[] { false, true })
+            {
+                var camGo = new GameObject("VelCam_" + ortho);
+                camGo.transform.position = new Vector3(0f, 1f, -10f);
+                camGo.transform.LookAt(Vector3.zero, Vector3.up);
+                var cam = camGo.AddComponent<Camera>();
+                cam.fieldOfView = 60f;
+                cam.aspect = 4f / 3f;
+                cam.orthographic = ortho;
+                cam.orthographicSize = 5f;
+
+                var ps = MakeSystem("bakemesh_vel_" + ortho, (s, r) =>
+                {
+                    var m = s.main; m.startRotation3D = true; m.startSize3D = true;
+                    r.renderMode = ParticleSystemRenderMode.Billboard;
+                    r.alignment = ParticleSystemRenderSpace.Velocity;
+                    r.pivot = new Vector3(0.25f, -0.5f, 0.4f);
+                });
+                ps.transform.localScale = new Vector3(2f, 1f, 0.5f);
+                Emit(ps, Vector3.zero, new Vector3(0.1f, 3f, 0.5f), rot3D: new Vector3(31f, 39f, 55f), size3D: new Vector3(1f, 2f, 0.5f), seed: 441u);
+                var mesh = new Mesh();
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mesh, cam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh("bakemesh.billVelocity." + (ortho ? "ortho" : "persp"), mesh, includeTangents: true);
+                DestroyImmediate(mesh);
+                DestroyImmediate(ps.gameObject);
+                DestroyImmediate(camGo);
+            }
+
+            var shearParent = new GameObject("ShearParent");
+            shearParent.transform.localScale = new Vector3(10f, 1f, 1f);
+            var psShear = MakeSystem("bakemesh_shear_local", (s, r) =>
+            {
+                var m = s.main; m.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                r.alignment = ParticleSystemRenderSpace.Local;
+            });
+            psShear.transform.SetParent(shearParent.transform, false);
+            psShear.transform.localRotation = Quaternion.Euler(0f, 0f, 45f);
+            Emit(psShear, Vector3.zero, Vector3.zero, size: 2f, seed: 442u);
+            var shearMesh = new Mesh();
+            psShear.GetComponent<ParticleSystemRenderer>().BakeMesh(shearMesh, m_MainCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+            RecordMesh("bakemesh.billHierarchyShear", shearMesh);
+            DestroyImmediate(shearMesh);
+            DestroyImmediate(shearParent);
+        }
     }
 
     // ------------------------------------------------------------------ 3. BakeTrailsMesh
@@ -1224,6 +1272,34 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             RecordString("baketrails.nullCam", CatchExceptionType(() => r.BakeTrailsMesh(mesh, (Camera)null)));
             DestroyImmediate(mesh);
             DestroyImmediate(ps.gameObject);
+        }
+
+        // 3a2. Lit trail moving along +Z under both perspective and orthographic projection (normals + tangents)
+        foreach (bool ortho in new[] { false, true })
+        {
+            var camGo = new GameObject("LitTrailCam_" + ortho);
+            camGo.transform.position = new Vector3(0f, 1f, -10f);
+            camGo.transform.LookAt(Vector3.zero, Vector3.up);
+            var cam = camGo.AddComponent<Camera>();
+            cam.fieldOfView = 60f;
+            cam.aspect = 4f / 3f;
+            cam.orthographic = ortho;
+            cam.orthographicSize = 5f;
+
+            var ps = MakeSystem("baketrails_litaxis_" + ortho, (s, r) =>
+            {
+                var t = s.trails; t.enabled = true; t.minVertexDistance = 0f;
+                t.generateLightingData = true;
+            });
+            Emit(ps, Vector3.zero, Vector3.forward, seed: 505u);
+            ps.Simulate(0.05f, false, false, false);
+            ps.Simulate(0.05f, false, false, false);
+            var mesh = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(mesh, cam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("baketrails.litAxis." + (ortho ? "ortho" : "persp"), mesh, includeTangents: true);
+            DestroyImmediate(mesh);
+            DestroyImmediate(ps.gameObject);
+            DestroyImmediate(camGo);
         }
 
         var parent = new GameObject("BakeTrailsParent");
