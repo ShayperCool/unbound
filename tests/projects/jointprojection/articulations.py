@@ -18,7 +18,9 @@ PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "
             "articulation-mass": "ARTICULATION_MASS_OUT",
             "articulation-batch": "ARTICULATION_BATCH_OUT",
             "articulation-invdyn": "ARTICULATION_INVDYN_OUT",
-            "articulation-layers-ccd": "ARTICULATION_LAYERS_CCD_OUT"}
+            "articulation-layers-ccd": "ARTICULATION_LAYERS_CCD_OUT",
+            "articulation-nonconvex": "ARTICULATION_NONCONVEX_OUT",
+            "articulation-topology": "ARTICULATION_TOPOLOGY_OUT"}
 
 
 def main():
