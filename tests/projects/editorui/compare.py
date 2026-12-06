@@ -11,9 +11,17 @@ EXPECTED = {
 }
 
 
-def load(directory):
+def load(directory, macos_overlay=False):
     rows = [json.loads(l) for l in open(os.path.join(directory, "editorui.jsonl")) if l.strip()]
-    return {r.get("name", r["case"]): r for r in rows}
+    out = {r.get("name", r["case"]): r for r in rows}
+    if macos_overlay and sys.platform == "darwin":
+        mac_path = os.path.join(directory, "unity-6000.0.71f1", "macos-dialog.jsonl")
+        if os.path.exists(mac_path):
+            for l in open(mac_path):
+                if l.strip():
+                    r = json.loads(l)
+                    out[r.get("name", r["case"])] = r
+    return out
 
 
 def same(a, b):
@@ -29,7 +37,7 @@ def same(a, b):
 
 
 def main():
-    ref, cand = load(sys.argv[1]), load(sys.argv[2])
+    ref, cand = load(sys.argv[1], macos_overlay=True), load(sys.argv[2])
     matched = differ = expected = 0
     for name, a in ref.items():
         b = cand.get(name)
