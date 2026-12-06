@@ -77,6 +77,11 @@ pub(crate) struct X11WarpOutcome {
     /// Window center `(width / 2, height / 2)` in window physical pixels from the top left.
     #[allow(dead_code)]
     pub(crate) center_in_window: (i32, i32),
+    /// Actual root-clamped window-relative coordinate where the locked re-centering warp landed
+    /// (equals `center_in_window` when the window center lies on-screen, or the nearest on-screen
+    /// root coordinate when the window is partially off-screen).
+    #[allow(dead_code)]
+    pub(crate) anchor_in_window: (i32, i32),
 }
 
 /// Moves the system pointer to Unity's window coordinates (`x`, `y` in physical pixels from the
@@ -251,11 +256,9 @@ fn x11_warp_impl(
         let (target_in_window, target_root) =
             clamp_x11_target_to_root(dst_in_window, window_root_origin, root_size);
         let center_in_window = x11_locked_center(window_width, window_height);
-        let (_, warp_root) = if locked {
-            clamp_x11_target_to_root(center_in_window, window_root_origin, root_size)
-        } else {
-            (target_in_window, target_root)
-        };
+        let (anchor_in_window, center_root) =
+            clamp_x11_target_to_root(center_in_window, window_root_origin, root_size);
+        let warp_root = if locked { center_root } else { target_root };
         conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, warp_root.0, warp_root.1)?;
         conn.flush()?;
         // Synchronize with the X server so the resulting MotionNotify/LeaveNotify reaches the
@@ -264,6 +267,7 @@ fn x11_warp_impl(
         Ok(X11WarpOutcome {
             target_in_window,
             center_in_window,
+            anchor_in_window,
         })
     })
 }
@@ -280,11 +284,12 @@ fn x11_recenter_impl(window_id: u32, window_width: u32, window_height: u32) -> O
         let origin = conn.translate_coordinates(window_id, root, 0, 0)?.reply()?;
         let window_root_origin = (i32::from(origin.dst_x), i32::from(origin.dst_y));
         let center = x11_locked_center(window_width, window_height);
-        let (_, center_root) = clamp_x11_target_to_root(center, window_root_origin, root_size);
+        let (clamped_center, center_root) =
+            clamp_x11_target_to_root(center, window_root_origin, root_size);
         conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, center_root.0, center_root.1)?;
         conn.flush()?;
         let _ = conn.query_pointer(window_id)?.reply()?;
-        Ok(center)
+        Ok(clamped_center)
     })
 }
 

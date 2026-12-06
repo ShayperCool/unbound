@@ -476,9 +476,19 @@ class ComparatorTests(unittest.TestCase):
         cand['warp.reenter.next.legacy'] = cand['warp.reenter.next.mouse'] = [200, 180]
         cand['warp.reenter.settled.legacy'] = cand['warp.reenter.settled.mouse'] = [200, 180]
         cand['sameFrameLock.next.mouse'] = [320, 180]
+        cand['sameFrameLock.next.x11'] = [600, 340]
+        cand['locked.centerX11'] = [600, 340]
+        cand['warp.preConfined.next.x11'] = cand['warp.preConfined.settled.x11'] = [400, 440]
+        cand['warp.preConfined.next.delta'] = [-1170, -50]
+        cand['warp.preConfined.next.legacyDelta'] = [-1170, -50]
+        cand['warp.preConfined.next.axis'] = [-117, -5]
+        cand['warp.preConfined.next.x11Delta'] = [-1170, 50]
+        cand['warp.confinedIn.next.x11'] = cand['warp.confinedIn.settled.x11'] = [480, 400]
+        cand['warp.confinedOutGV.next.x11'] = cand['warp.confinedOutGV.settled.x11'] = [960, 400]
         for k in ('lockedIn1', 'lockedIn2', 'lockedOut', 'lockedOutRoot'):
             cand[f'warp.{k}.next.legacy'] = cand[f'warp.{k}.next.mouse'] = [320, 180]
             cand[f'warp.{k}.settled.legacy'] = cand[f'warp.{k}.settled.mouse'] = [320, 180]
+            cand[f'warp.{k}.next.x11'] = cand[f'warp.{k}.settled.x11'] = [600, 340]
         cand['warp.lockedIn1.next.delta'] = [-140, -90]
         cand['warp.lockedIn1.next.legacyDelta'] = [-35, -22.5]
         cand['warp.lockedIn1.next.axis'] = [-3.5, -2.25]
@@ -488,27 +498,64 @@ class ComparatorTests(unittest.TestCase):
         cand['warp.lockedOut.next.delta'] = [-350, -90]
         cand['warp.lockedOut.next.legacyDelta'] = [-87.5, -22.5]
         cand['warp.lockedOut.next.axis'] = [-8.75, -2.25]
-        cand['warp.lockedOutRoot.next.delta'] = [-cand['locked.centerX11'][0], -90]
-        cand['warp.lockedOutRoot.next.legacyDelta'] = [-cand['locked.centerX11'][0] * 0.25, -22.5]
-        cand['warp.lockedOutRoot.next.axis'] = [-cand['locked.centerX11'][0] * 0.025, -2.25]
+        cand['warp.lockedOutRoot.next.delta'] = [-600, -90]
+        cand['warp.lockedOutRoot.next.legacyDelta'] = [-150, -22.5]
+        cand['warp.lockedOutRoot.next.axis'] = [-15, -2.25]
         cand['warp.afterUnlock.next.legacy'] = cand['warp.afterUnlock.next.mouse'] = [150, 110]
         cand['warp.afterUnlock.settled.legacy'] = cand['warp.afterUnlock.settled.mouse'] = [150, 110]
+        cand['warp.afterUnlock.next.x11'] = cand['warp.afterUnlock.settled.x11'] = [430, 410]
         cand['warp.afterUnlock.next.delta'] = [-170, -70]
         cand['warp.afterUnlock.next.legacyDelta'] = [-170, -70]
         cand['warp.afterUnlock.next.axis'] = [-17, -7]
+        cand['warp.afterUnlock.next.x11Delta'] = [-170, 70]
         self.assertEqual([], linux_warp.compare_windowed(ref, cand))
 
-        # Catch missing key, wrong locked scaling, wrong locked outside delta, and non-empty logs.
+        # Catch missing key, wrong locked scaling, wrong locked outside delta, non-empty logs,
+        # non-excluded geometry-independent keys (in1.delta, outWindow.x11Delta, preLock.delta),
+        # and malformed/NaN/None excluded fields (lockedOutRoot, lockedOut.legacy, afterUnlock.axis, preConfined.x11Delta).
         bad = copy.deepcopy(cand)
         del bad['lockedMotion1.next.delta']
+        bad['warp.in1.next.delta'] = [0, 0]
+        bad['warp.outWindow.next.x11Delta'] = [0, 0]
+        bad['warp.preLock.next.delta'] = [float('nan'), float('nan')]
         bad['warp.lockedIn1.next.legacyDelta'] = [-140, -90]
         bad['warp.lockedOut.next.delta'] = [-320, -90]
+        bad['warp.lockedOut.next.legacy'] = [999, 999]
+        bad['warp.lockedOutRoot.next.delta'] = [float('nan'), float('nan')]
+        bad['warp.lockedOutRoot.next.legacyDelta'] = None
+        bad['warp.afterUnlock.next.axis'] = [999, 999]
+        bad['warp.preConfined.next.x11Delta'] = [0, 0]
         bad['warp.logs'] = ['Warning: outside window']
         errors = linux_warp.compare_windowed(ref, bad)
-        self.assertTrue(any('lockedMotion1.next.delta' in e for e in errors), errors)
-        self.assertTrue(any('warp.lockedIn1.next.legacyDelta' in e for e in errors), errors)
-        self.assertTrue(any('lockedOut-lockedIn1' in e for e in errors), errors)
-        self.assertTrue(any('warp.logs' in e for e in errors), errors)
+        for needle in (
+            'lockedMotion1.next.delta',
+            'warp.in1.next.delta',
+            'warp.outWindow.next.x11Delta',
+            'warp.preLock.next.delta',
+            'warp.lockedIn1.next.legacyDelta',
+            'lockedOut-lockedIn1',
+            'warp.lockedOut.next.legacy',
+            'warp.lockedOutRoot.next.delta',
+            'warp.lockedOutRoot.next.legacyDelta',
+            'warp.afterUnlock.next.axis',
+            'warp.preConfined.next.x11Delta',
+            'warp.logs',
+        ):
+            self.assertTrue(any(needle in e for e in errors), (needle, errors))
+
+        # Also catch Y-only corruption on lockedOutRoot.next.delta.
+        bad_root_y = copy.deepcopy(cand)
+        bad_root_y['warp.lockedOutRoot.next.delta'] = [-600, 0]
+        root_y_errors = linux_warp.compare_windowed(ref, bad_root_y)
+        self.assertTrue(any('lockedOutRoot.next.delta' in e for e in root_y_errors), root_y_errors)
+
+        # Empty values.jsonl raises IndexError in compare.read(), which check() catches cleanly.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_path = Path(tmp) / 'values.jsonl'
+            empty_path.write_text('', encoding='utf-8')
+            with self.assertRaises((OSError, ValueError, KeyError, IndexError)):
+                read(empty_path)
 
     def test_linux_warp_standalone_verifier(self):
         import linux_warp
@@ -562,12 +609,15 @@ class ComparatorTests(unittest.TestCase):
             'standalone.lockedMotion.x11': [720, 380],
             'standalone.sameFrameUnlockOut.lock': 0,
             'standalone.sameFrameUnlockOut.x11': [360, 480],
+            'standalone.visible.initial': True,
+            'standalone.visible.whileLocked': True,
+            'standalone.visible.afterUnlockFalse': False,
             'standalone.logs': [],
             'complete': True,
         }
         failures, count = linux_warp.verify_standalone(good)
         self.assertEqual([], failures)
-        self.assertEqual(50, count)
+        self.assertEqual(53, count)
 
         bad = copy.deepcopy(good)
         bad['standalone.sameFrameUnlockOut.x11'] = [400, 480]  # clamped to window left edge!

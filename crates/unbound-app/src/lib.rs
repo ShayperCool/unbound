@@ -191,6 +191,12 @@ struct Driver {
     locked_warp_motion_seq: u64,
     /// True once a locked Linux X11 cursor has observed motion or a warp and centered in the view.
     linux_locked_engaged: bool,
+    /// Actual root-clamped window-relative anchor where the locked Linux X11 cursor was last
+    /// re-centered (prevents phantom deltas when a window's center lies off-screen).
+    linux_locked_anchor: Option<Vec2>,
+    /// Last physical window size observed while Linux X11 locked cursor was engaged, so a window
+    /// resize while locked re-centers without emitting phantom displacement.
+    linux_locked_size: Option<(u32, u32)>,
     /// Pending Linux X11 locked-warp delta (right and down in window pixels) to deliver on the next
     /// frame as raw motion while the locked cursor stays centered.
     pending_linux_locked_warp_delta: Option<Vec2>,
@@ -335,6 +341,8 @@ pub fn run(
         pending_locked_warp_jump: None,
         locked_warp_motion_seq: 0,
         linux_locked_engaged: false,
+        linux_locked_anchor: None,
+        linux_locked_size: None,
         pending_linux_locked_warp_delta: None,
         deferred_x11_warp: None,
     });
@@ -566,32 +574,34 @@ fn drive(
     // in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit NSEvents), and
     // locked-cursor warps accurately (matches the macOS Unity 6000.0.71f1 Editor,
     // tests/projects/initialpointer and tests/projects/inputplatform macos_warp.py). Elsewhere,
-    // Bevy supplies the pointer while it is over the window and AppKit supplies the unlocked
-    // pointer outside the window (Q710).
-    let mut pointer_known = true;
+    // Bevy supplies the pointer while it is over the window, measured Linux X11 also accepts
+    // unclamped `CursorMoved` events delivered during X11 drags outside the window, and AppKit
+    // supplies the unlocked pointer outside the window on unmeasured macOS (Q710).
+    let pointer_window = handles
+        .single()
+        .ok()
+        .map(host_pointer::PointerWindow::of)
+        .unwrap_or(host_pointer::PointerWindow::None);
+    let linux_x11_measured =
+        cfg!(target_os = "linux") && driver.linux_warp_measured && pointer_window.is_x11();
+    let cursor_locked = cursors
+        .single()
+        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked);
     let host_position = if driver.mac_warp_measured {
-        handles
-            .single()
-            .ok()
-            .and_then(|handle| host_pointer::position(host_pointer::PointerWindow::of(handle)))
+        host_pointer::position(pointer_window)
     } else {
         None
     };
-    if let Some((x, y)) = host_position {
-        driver.mouse = Vec2::new(x as f32, y as f32);
-    } else if let Some(position) = window.physical_cursor_position() {
-        driver.mouse = position;
-    } else if let Some(position) = last_cursor_moved {
-        driver.mouse = position;
-    } else if !cursors
-        .single()
-        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked)
-        && let Ok(handle) = handles.single()
-        && let Some((x, y)) = host_pointer::position(host_pointer::PointerWindow::of(handle))
-    {
-        driver.mouse = Vec2::new(x as f32, y as f32);
-    } else {
-        pointer_known = false;
+    let (resolved_mouse, pointer_known) = resolve_pointer_position(
+        host_position,
+        window.physical_cursor_position(),
+        last_cursor_moved,
+        linux_x11_measured,
+        cursor_locked,
+        || host_pointer::position(pointer_window),
+    );
+    if let Some(pos) = resolved_mouse {
+        driver.mouse = pos;
     }
     // The remote viewers' input joins the window's.
     let mut watched = false;
@@ -636,9 +646,6 @@ fn drive(
         }
         driver.remote.key_events = events;
     }
-    let cursor_locked = cursors
-        .single()
-        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked);
     let motion_seq = host_pointer::native_mouse_motion_count();
     let saw_native_motion = motion_seq != driver.locked_warp_motion_seq;
     driver.locked_warp_motion_seq = motion_seq;
@@ -648,44 +655,49 @@ fn drive(
         cursor_locked,
         &mut driver.pending_locked_warp_jump,
     );
-    let linux_x11_locked_active = cfg!(target_os = "linux")
-        && driver.linux_warp_measured
-        && cursor_locked
-        && handles
-            .single()
-            .ok()
-            .is_some_and(|handle| host_pointer::PointerWindow::of(handle).is_x11());
+    let linux_x11_locked_active = linux_x11_measured && cursor_locked;
     if linux_x11_locked_active {
-        let (cx, cy) =
-            host_pointer::x11_locked_center(window.physical_width(), window.physical_height());
+        let size = (window.physical_width(), window.physical_height());
+        let (cx, cy) = host_pointer::x11_locked_center(size.0, size.1);
         let center = Vec2::new(cx as f32, cy as f32);
-        // Under X11 `XGrabPointer` + root `XI_RawMotion`, X.Org delivers duplicate `XI_RawMotion`
-        // events (doubling `MouseMotion`). Measure locked motion from `CursorMoved` displacement
-        // around window center before re-centering (matches the Linux X11 Unity 6000.0.71f1
-        // Editor, `tests/projects/inputplatform` `linux_warp.py`).
-        let cursor_pos =
-            last_cursor_moved.map(|fallback| window.physical_cursor_position().unwrap_or(fallback));
-        let physical_motion = linux_x11_locked_motion(cursor_pos, center);
-        raw_motion = physical_motion;
+        let resized_while_locked = driver.linux_locked_engaged
+            && driver.linux_locked_size.is_some_and(|prev| prev != size);
+        if resized_while_locked {
+            if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+            }
+            driver.linux_locked_size = Some(size);
+            raw_motion = Vec2::ZERO;
+        } else {
+            let anchor = driver.linux_locked_anchor.unwrap_or(center);
+            // Under X11 `XGrabPointer` + root `XI_RawMotion`, X.Org delivers duplicate `XI_RawMotion`
+            // events (doubling `MouseMotion`). Measure locked motion from `CursorMoved` displacement
+            // around the landed re-center anchor before re-centering (matches the Linux X11 Unity
+            // 6000.0.71f1 Editor, `tests/projects/inputplatform` `linux_warp.py`).
+            let cursor_pos = last_cursor_moved
+                .map(|fallback| window.physical_cursor_position().unwrap_or(fallback));
+            let physical_motion = linux_x11_locked_motion(cursor_pos, anchor);
+            raw_motion = physical_motion;
+            if physical_motion != Vec2::ZERO {
+                driver.linux_locked_engaged = true;
+                driver.linux_locked_size = Some(size);
+                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                    driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                }
+            }
+        }
         if let Some(warp_delta) = driver.pending_linux_locked_warp_delta.take() {
             raw_motion += warp_delta;
             driver.linux_locked_engaged = true;
-        }
-        if physical_motion != Vec2::ZERO {
-            driver.linux_locked_engaged = true;
-            if let Ok(handle) = handles.single() {
-                host_pointer::x11_recenter(
-                    host_pointer::PointerWindow::of(handle),
-                    window.physical_width(),
-                    window.physical_height(),
-                );
-            }
+            driver.linux_locked_size = Some(size);
         }
         if driver.linux_locked_engaged {
             driver.mouse = center;
         }
     } else if !cursor_locked {
         driver.linux_locked_engaged = false;
+        driver.linux_locked_anchor = None;
+        driver.linux_locked_size = None;
         driver.pending_linux_locked_warp_delta = None;
     }
     let applied_warp = driver.applied_warp.take();
@@ -737,12 +749,6 @@ fn drive(
         }
     }
     if let Ok((entity, mut options)) = cursors.single_mut() {
-        let pointer_window = handles
-            .single()
-            .ok()
-            .map(host_pointer::PointerWindow::of)
-            .unwrap_or(host_pointer::PointerWindow::None);
-        let linux_x11_measured = driver.linux_warp_measured && pointer_window.is_x11();
         if let Some(mut cursor) = unbound_runtime::cursor::changed(&mut driver.cursor_seen) {
             let warp = cursor.warp.take();
             let was_locked = options.grab_mode == CursorGrabMode::Locked;
@@ -766,11 +772,14 @@ fn drive(
             if !locked {
                 driver.pending_locked_warp_jump = None;
                 driver.linux_locked_engaged = false;
+                driver.linux_locked_anchor = None;
+                driver.linux_locked_size = None;
                 driver.pending_linux_locked_warp_delta = None;
             }
             if let Some(warp) = warp
                 && let Ok(mut window) = windows.single_mut()
             {
+                let size = (window.physical_width(), window.physical_height());
                 match warp_cursor(
                     &mut window,
                     pointer_window,
@@ -802,27 +811,28 @@ fn drive(
                             }
                         }
                     }
-                    WarpAction::LinuxLockedDelta(delta) => {
+                    WarpAction::LinuxLockedDelta { delta, anchor } => {
                         let prev = driver.pending_linux_locked_warp_delta.unwrap_or(Vec2::ZERO);
                         driver.pending_linux_locked_warp_delta = Some(prev + delta);
                         driver.linux_locked_engaged = true;
+                        driver.linux_locked_anchor = Some(anchor);
+                        driver.linux_locked_size = Some(size);
                     }
                     WarpAction::LinuxDeferUnlock(deferred) => {
                         driver.deferred_x11_warp = Some(deferred);
                     }
                 }
-            } else if cfg!(target_os = "linux")
-                && linux_x11_measured
+            } else if linux_x11_measured
                 && locked
                 && !was_locked
                 && let Ok(window) = windows.single()
             {
-                host_pointer::x11_recenter(
-                    pointer_window,
-                    window.physical_width(),
-                    window.physical_height(),
-                );
+                let size = (window.physical_width(), window.physical_height());
+                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                    driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                }
                 driver.linux_locked_engaged = true;
+                driver.linux_locked_size = Some(size);
             }
         } else if let Some(cursor) = &driver.cursor
             && (cursor.lock != 0 || !cursor.visible)
@@ -835,23 +845,26 @@ fn drive(
                 driver.cursor_released = true;
                 driver.pending_locked_warp_jump = None;
                 driver.linux_locked_engaged = false;
+                driver.linux_locked_anchor = None;
+                driver.linux_locked_size = None;
                 driver.pending_linux_locked_warp_delta = None;
             } else if driver.cursor_released && buttons.just_pressed(MouseButton::Left) {
                 options.grab_mode =
                     grab_mode(cursor.lock, driver.mac_warp_measured, linux_x11_measured);
                 options.visible = cursor_visible(cursor, linux_x11_measured);
                 driver.cursor_released = false;
-                if cfg!(target_os = "linux")
-                    && linux_x11_measured
+                if linux_x11_measured
                     && options.grab_mode == CursorGrabMode::Locked
                     && let Ok(window) = windows.single()
                 {
-                    host_pointer::x11_recenter(
-                        pointer_window,
-                        window.physical_width(),
-                        window.physical_height(),
-                    );
+                    let size = (window.physical_width(), window.physical_height());
+                    if let Some((ax, ay)) =
+                        host_pointer::x11_recenter(pointer_window, size.0, size.1)
+                    {
+                        driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                    }
                     driver.linux_locked_engaged = true;
+                    driver.linux_locked_size = Some(size);
                 }
             }
         }
@@ -902,13 +915,11 @@ fn flush_deferred_x11_warp(mut driver: NonSendMut<Driver>) {
     }
 }
 
-/// Hardware cursor visibility: Unity hides the hardware cursor while `CursorLockMode.Locked` is
-/// active regardless of `Cursor.visible` (measured on Linux X11 6000.0).
-fn cursor_visible(
-    cursor: &unbound_runtime::cursor::CursorState,
-    linux_warp_measured: bool,
-) -> bool {
-    cursor.visible && !(cfg!(target_os = "linux") && linux_warp_measured && cursor.lock == 1)
+/// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
+/// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
+/// unmeasured releases and Wayland retain `cursor.visible`.
+fn cursor_visible(cursor: &unbound_runtime::cursor::CursorState, linux_x11_measured: bool) -> bool {
+    cursor.visible && !(cfg!(target_os = "linux") && linux_x11_measured && cursor.lock == 1)
 }
 
 /// The game's cursor on the window: Unity's lock modes as grab modes (X11 confines a locked
@@ -1001,12 +1012,39 @@ fn accumulate_locked_raw_motion(
     delta
 }
 
+/// Resolves the frame's pointer position and whether the host currently knows it:
+/// 1. Measured macOS live AppKit query (`host_position`),
+/// 2. Bevy's in-window `Window::physical_cursor_position()`,
+/// 3. On measured Linux X11 only, unclamped `CursorMoved` (e.g. X11 implicit button-grab drag
+///    outside the window where `Window::physical_cursor_position()` returns `None`),
+/// 4. Unlocked host fallback (`unlocked_host_position`, AppKit on unmeasured macOS, Q710).
+fn resolve_pointer_position(
+    host_position: Option<(f64, f64)>,
+    window_cursor: Option<Vec2>,
+    last_cursor_moved: Option<Vec2>,
+    linux_x11_measured: bool,
+    cursor_locked: bool,
+    unlocked_host_position: impl FnOnce() -> Option<(f64, f64)>,
+) -> (Option<Vec2>, bool) {
+    if let Some((x, y)) = host_position {
+        (Some(Vec2::new(x as f32, y as f32)), true)
+    } else if let Some(position) = window_cursor {
+        (Some(position), true)
+    } else if linux_x11_measured && let Some(position) = last_cursor_moved {
+        (Some(position), true)
+    } else if !cursor_locked && let Some((x, y)) = unlocked_host_position() {
+        (Some(Vec2::new(x as f32, y as f32)), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// Computes locked physical mouse motion on Linux X11 from the frame's last `CursorMoved` position
-/// relative to the window's locked center, returning `Vec2::ZERO` when no motion event arrived or
-/// when the event is the synthetic re-centering warp at `center`.
-fn linux_x11_locked_motion(cursor_moved: Option<Vec2>, center: Vec2) -> Vec2 {
+/// relative to the landed re-center anchor, returning `Vec2::ZERO` when no motion event arrived or
+/// when the event is the synthetic re-centering warp at `anchor`.
+fn linux_x11_locked_motion(cursor_moved: Option<Vec2>, anchor: Vec2) -> Vec2 {
     match cursor_moved {
-        Some(pos) => pos - center,
+        Some(pos) => pos - anchor,
         None => Vec2::ZERO,
     }
 }
@@ -1016,7 +1054,7 @@ fn linux_x11_locked_motion(cursor_moved: Option<Vec2>, center: Vec2) -> Vec2 {
 enum WarpAction {
     None,
     MacApplied(host_pointer::WarpOutcome),
-    LinuxLockedDelta(Vec2),
+    LinuxLockedDelta { delta: Vec2, anchor: Vec2 },
     LinuxDeferUnlock(DeferredX11Warp),
 }
 
@@ -1139,7 +1177,11 @@ fn warp_cursor_with(
                         (outcome.target_in_window.0 - origin.0) as f32,
                         (outcome.target_in_window.1 - origin.1) as f32,
                     );
-                    return WarpAction::LinuxLockedDelta(delta);
+                    let anchor = Vec2::new(
+                        outcome.anchor_in_window.0 as f32,
+                        outcome.anchor_in_window.1 as f32,
+                    );
+                    return WarpAction::LinuxLockedDelta { delta, anchor };
                 }
                 return WarpAction::None;
             }
@@ -1445,6 +1487,7 @@ mod warp_cursor_tests {
                 Some(Some(X11WarpOutcome {
                     target_in_window: (120, 280),
                     center_in_window: (320, 180),
+                    anchor_in_window: (320, 180),
                 }))
             },
         );
@@ -1484,6 +1527,7 @@ mod warp_cursor_tests {
                 Some(Some(X11WarpOutcome {
                     target_in_window: (-40, 280),
                     center_in_window: (320, 180),
+                    anchor_in_window: (320, 180),
                 }))
             },
         );
@@ -1567,6 +1611,7 @@ mod warp_cursor_tests {
                 Some(Some(X11WarpOutcome {
                     target_in_window: (-40, 280),
                     center_in_window: (320, 180),
+                    anchor_in_window: (320, 180),
                 }))
             },
         );
@@ -1597,15 +1642,20 @@ mod warp_cursor_tests {
                 Some(Some(X11WarpOutcome {
                     target_in_window: (220, 220),
                     center_in_window: (320, 180),
+                    anchor_in_window: (320, 180),
                 }))
             },
         );
         assert_eq!(
             same_frame_lock,
-            WarpAction::LinuxLockedDelta(Vec2::new(100.0, -60.0))
+            WarpAction::LinuxLockedDelta {
+                delta: Vec2::new(100.0, -60.0),
+                anchor: Vec2::new(320.0, 180.0),
+            }
         );
 
-        // Settled locked outside-window warp computes delta from window center (320, 180) to (-30, 270).
+        // Settled locked outside-window warp computes delta from window center (320, 180) to (-30, 270)
+        // and preserves the root-clamped anchor when the window center lies off-screen.
         let settled_locked = warp_cursor_with(
             &mut window,
             PointerWindow::None,
@@ -1627,12 +1677,16 @@ mod warp_cursor_tests {
                 Some(Some(X11WarpOutcome {
                     target_in_window: (-30, 270),
                     center_in_window: (320, 180),
+                    anchor_in_window: (100, 180),
                 }))
             },
         );
         assert_eq!(
             settled_locked,
-            WarpAction::LinuxLockedDelta(Vec2::new(-350.0, 90.0))
+            WarpAction::LinuxLockedDelta {
+                delta: Vec2::new(-350.0, 90.0),
+                anchor: Vec2::new(100.0, 180.0),
+            }
         );
         assert!(!warned);
 
@@ -1786,6 +1840,91 @@ mod warp_cursor_tests {
             linux_x11_locked_motion(Some(Vec2::new(593.0, 344.0)), center),
             Vec2::new(-7.0, 4.0)
         );
+        // Partially off-screen window whose center clamped to anchor (100, 180):
+        // synthetic re-center at anchor produces zero phantom motion, real motion measures from anchor.
+        let clamped_anchor = Vec2::new(100.0, 180.0);
+        assert_eq!(
+            linux_x11_locked_motion(Some(clamped_anchor), clamped_anchor),
+            Vec2::ZERO
+        );
+        assert_eq!(
+            linux_x11_locked_motion(Some(Vec2::new(115.0, 172.0)), clamped_anchor),
+            Vec2::new(15.0, -8.0)
+        );
+    }
+
+    #[test]
+    fn resolve_pointer_position_gates_unclamped_cursor_moved_to_measured_linux_x11() {
+        // Unmeasured macOS (CursorMoved inside then CursorLeft -> window_cursor=None):
+        // must fall through to AppKit unlocked host position instead of stale last_cursor_moved.
+        assert_eq!(
+            resolve_pointer_position(
+                None,
+                None,
+                Some(Vec2::new(639.0, 100.0)),
+                false,
+                false,
+                || Some((710.0, 100.0)),
+            ),
+            (Some(Vec2::new(710.0, 100.0)), true)
+        );
+        // Unmeasured Linux or Wayland (linux_x11_measured=false, no host fallback):
+        // ignores unclamped last_cursor_moved and keeps pointer_known=false.
+        assert_eq!(
+            resolve_pointer_position(
+                None,
+                None,
+                Some(Vec2::new(1550.0, 400.0)),
+                false,
+                false,
+                || None,
+            ),
+            (None, false)
+        );
+        // Measured Linux X11: honors unclamped last_cursor_moved during outside-window drag.
+        assert_eq!(
+            resolve_pointer_position(
+                None,
+                None,
+                Some(Vec2::new(1550.0, 400.0)),
+                true,
+                false,
+                || None,
+            ),
+            (Some(Vec2::new(1550.0, 400.0)), true)
+        );
+        // Measured macOS live host_position always takes priority.
+        assert_eq!(
+            resolve_pointer_position(
+                Some((-40.0, -40.0)),
+                Some(Vec2::new(100.0, 100.0)),
+                Some(Vec2::new(200.0, 200.0)),
+                false,
+                false,
+                || None,
+            ),
+            (Some(Vec2::new(-40.0, -40.0)), true)
+        );
+    }
+
+    #[test]
+    fn cursor_visible_hides_hardware_cursor_while_locked_on_measured_linux_x11() {
+        let mk = |visible, lock| unbound_runtime::cursor::CursorState {
+            visible,
+            lock,
+            image: None,
+            warp: None,
+        };
+        assert!(cursor_visible(&mk(true, 0), true));
+        assert!(!cursor_visible(&mk(false, 0), true));
+        assert!(cursor_visible(&mk(true, 2), true));
+        assert!(!cursor_visible(&mk(false, 1), true));
+        // Unmeasured releases / Wayland keep cursor.visible directly.
+        assert!(cursor_visible(&mk(true, 1), false));
+        #[cfg(target_os = "linux")]
+        assert!(!cursor_visible(&mk(true, 1), true));
+        #[cfg(not(target_os = "linux"))]
+        assert!(cursor_visible(&mk(true, 1), true));
     }
 
     #[test]

@@ -981,6 +981,7 @@ public class InputPlatformProbe : MonoBehaviour
             for (int i = 0; i < 4; i++) yield return null;
 
             Add("standalone.screen", "[" + Screen.width + "," + Screen.height + "]");
+            Add("standalone.visible.initial", Cursor.visible ? "true" : "false");
             Mouse.current.WarpCursorPosition(new Vector2(120, 80));
             yield return null;
             Add("standalone.in1.legacy", V(Input.mousePosition));
@@ -1055,14 +1056,19 @@ public class InputPlatformProbe : MonoBehaviour
             Add("standalone.lockedMotion.x11", V(ReadX11Mouse()));
 
             // Same-frame unlock + outside-window warp must NOT be clamped to window edge by X11 grab!
+            // Also verify Cursor.visible property stays true while locked and setting false persists on unlock.
+            Add("standalone.visible.whileLocked", Cursor.visible ? "true" : "false");
+            Cursor.visible = false;
             Cursor.lockState = CursorLockMode.None;
             Mouse.current.WarpCursorPosition(new Vector2(-40, 80));
             yield return null;
             Add("standalone.sameFrameUnlockOut.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
             Add("standalone.sameFrameUnlockOut.x11", V(ReadX11Mouse()));
+            Add("standalone.visible.afterUnlockFalse", Cursor.visible ? "true" : "false");
         }
         finally
         {
+            Cursor.visible = true;
             Cursor.lockState = CursorLockMode.None;
             Application.logMessageReceived -= onLog;
         }

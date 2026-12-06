@@ -113,20 +113,29 @@ def _vec_close(a, b, tol=1e-4):
     return _is_vec2(a) and _is_vec2(b) and all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+def _require_vec2(failures, label, source, key):
+    if key not in source:
+        return None
+    val = source[key]
+    if not _is_vec2(val):
+        failures.append(f'{label}: {key}: malformed vec2 {val!r}')
+        return None
+    return val
+
+
 def _geometry_dependent_keys():
-    """Keys whose absolute coordinates depend on Editor Game View toolbar/window origin
-    (still checked for presence, type, backend agreement, displacement, and invariants)."""
+    """Keys whose absolute values depend on Editor Game View toolbar/container origin.
+    Every key listed here is still strictly checked for presence, finite vec2 structure,
+    displacement/scaling invariants, and candidate exact values in compare_windowed()."""
     keys = {
         'sameFrameLock.next.mouse', 'sameFrameLock.next.x11', 'locked.centerX11',
-        # First-warp delta from initial click and unlock-to-first-warp delta depend on Editor's
-        # Game View toolbar/locked-root offset; checked via invariants below.
-        'warp.in1.next.delta', 'warp.in1.next.legacyDelta', 'warp.in1.next.axis', 'warp.in1.next.x11Delta',
-        'warp.outWindow.next.x11Delta',
-        'warp.reenter.next.delta', 'warp.reenter.next.legacyDelta', 'warp.reenter.next.axis', 'warp.reenter.next.x11Delta',
-        'warp.preConfined.next.delta', 'warp.preConfined.next.legacyDelta', 'warp.preConfined.next.axis', 'warp.preConfined.next.x11Delta',
-        'warp.confinedOutWindow.next.x11Delta',
-        'warp.preLock.next.delta', 'warp.preLock.next.legacyDelta', 'warp.preLock.next.axis', 'warp.preLock.next.x11Delta',
-        'warp.afterUnlock.next.delta', 'warp.afterUnlock.next.legacyDelta', 'warp.afterUnlock.next.axis', 'warp.afterUnlock.next.x11Delta',
+        # preConfined jumps from the absolute root drag target (1570, 390) back into the window;
+        # afterUnlock jumps from locked center (Editor container [700, 450] vs Unbound Game View
+        # [320, 180]) to (150, 110). Both are checked strictly by formula below.
+        'warp.preConfined.next.delta', 'warp.preConfined.next.legacyDelta',
+        'warp.preConfined.next.axis', 'warp.preConfined.next.x11Delta',
+        'warp.afterUnlock.next.delta', 'warp.afterUnlock.next.legacyDelta',
+        'warp.afterUnlock.next.axis', 'warp.afterUnlock.next.x11Delta',
     }
     for name in ALL_WARP_STEPS:
         for phase in ('next', 'settled'):
@@ -150,26 +159,24 @@ def compare_windowed(reference, candidate):
     # for every non-excluded key.
     failures = compare_fields(reference, candidate, excluded=excluded)
 
-    # 1. Verify legacy == mouse agreement, next == settled agreement, and vec2 validity on every
-    #    unlocked/confined step in both reference and candidate.
+    # 1. Verify finite vec2 validity, legacy == mouse agreement, and next == settled agreement on
+    #    every unlocked/confined step in both reference and candidate.
     for source_label, source in (('reference', reference), ('candidate', candidate)):
         for name in UNLOCKED_IN_STEPS + UNLOCKED_OUT_STEPS:
             for phase in ('next', 'settled'):
-                lk = f'warp.{name}.{phase}.legacy'
-                mk = f'warp.{name}.{phase}.mouse'
-                if lk in source and mk in source:
-                    if not _is_vec2(source[lk]) or not _is_vec2(source[mk]):
-                        failures.append(f'{source_label}: warp.{name}.{phase}: malformed position')
-                    elif source[lk] != source[mk]:
-                        failures.append(f'{source_label}: warp.{name}.{phase}: legacy {source[lk]} != mouse {source[mk]}')
-            for backend in ('legacy', 'mouse'):
-                nk = f'warp.{name}.next.{backend}'
-                sk = f'warp.{name}.settled.{backend}'
-                if nk in source and sk in source and source[nk] != source[sk]:
-                    failures.append(f'{source_label}: warp.{name}.{backend}: next {source[nk]} != settled {source[sk]}')
+                lv = _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.legacy')
+                mv = _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.mouse')
+                _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.x11')
+                if lv is not None and mv is not None and lv != mv:
+                    failures.append(f'{source_label}: warp.{name}.{phase}: legacy {lv} != mouse {mv}')
+            for backend in ('legacy', 'mouse', 'x11'):
+                nv = source.get(f'warp.{name}.next.{backend}')
+                sv = source.get(f'warp.{name}.settled.{backend}')
+                if _is_vec2(nv) and _is_vec2(sv) and nv != sv:
+                    failures.append(f'{source_label}: warp.{name}.{backend}: next {nv} != settled {sv}')
 
-    # 2. Verify exact step-to-step displacements (position, X11 OS cursor, and delta/axis) for
-    #    every unlocked/confined pair.
+    # 2. Verify exact step-to-step displacements (position and X11 OS cursor) for every
+    #    unlocked/confined pair.
     for source_label, source in (('reference', reference), ('candidate', candidate)):
         for prev_name, cur_name, expected in UNLOCKED_DISPLACEMENTS:
             p0 = source.get(f'warp.{prev_name}.settled.mouse')
@@ -186,46 +193,72 @@ def compare_windowed(reference, candidate):
                 if not _vec_close(got_x11, expected_x11):
                     failures.append(f'{source_label}: x11 displacement {prev_name}->{cur_name}: expected {expected_x11}, got {got_x11}')
 
-    # 3. Verify unlocked in-window re-entry and afterUnlock delta/axis consistency.
+    # 3. Verify geometry-dependent transition deltas (preConfined from root drag end [1570, 390],
+    #    afterUnlock from locked center) including finite vec2 checks on every excluded delta/axis/x11Delta.
     for source_label, source in (('reference', reference), ('candidate', candidate)):
-        for name in ('in1', 'reenter', 'preConfined', 'preLock'):
-            md = source.get(f'warp.{name}.next.delta')
-            ld = source.get(f'warp.{name}.next.legacyDelta')
-            ax = source.get(f'warp.{name}.next.axis')
-            if _is_vec2(md) and _is_vec2(ld) and not _vec_close(md, ld):
-                failures.append(f'{source_label}: warp.{name}.next: delta {md} != legacyDelta {ld}')
-            if _is_vec2(ld) and _is_vec2(ax) and not _vec_close(ax, [ld[0] * 0.1, ld[1] * 0.1]):
-                failures.append(f'{source_label}: warp.{name}.next: axis {ax} != 0.1 * legacyDelta {ld}')
-        # reenter jumps from frozen position (-45, y) to (200, 180) => delta.x == +245.
-        re_d = source.get('warp.reenter.next.delta')
-        if _is_vec2(re_d) and abs(re_d[0] - 245.0) > 1e-3:
-            failures.append(f'{source_label}: warp.reenter.next.delta.x expected 245, got {re_d[0]}')
+        pc_md = _require_vec2(failures, source_label, source, 'warp.preConfined.next.delta')
+        pc_ld = _require_vec2(failures, source_label, source, 'warp.preConfined.next.legacyDelta')
+        pc_ax = _require_vec2(failures, source_label, source, 'warp.preConfined.next.axis')
+        pc_xd = _require_vec2(failures, source_label, source, 'warp.preConfined.next.x11Delta')
+        pc_x11 = source.get('warp.preConfined.next.x11')
+        if pc_md is not None and pc_ld is not None and not _vec_close(pc_md, pc_ld):
+            failures.append(f'{source_label}: warp.preConfined.next: delta {pc_md} != legacyDelta {pc_ld}')
+        if pc_ld is not None and pc_ax is not None and not _vec_close(pc_ax, [pc_ld[0] * 0.1, pc_ld[1] * 0.1]):
+            failures.append(f'{source_label}: warp.preConfined.next: axis {pc_ax} != 0.1 * legacyDelta {pc_ld}')
+        if pc_md is not None and pc_xd is not None and not _vec_close(pc_xd, [pc_md[0], -pc_md[1]]):
+            failures.append(f'{source_label}: warp.preConfined.next: x11Delta {pc_xd} != [delta.x, -delta.y] {[pc_md[0], -pc_md[1]]}')
+        if pc_xd is not None and _is_vec2(pc_x11):
+            expected_pc_xd = [pc_x11[0] - 1570.0, pc_x11[1] - 390.0]
+            if not _vec_close(pc_xd, expected_pc_xd):
+                failures.append(f'{source_label}: warp.preConfined.next.x11Delta expected {expected_pc_xd}, got {pc_xd}')
 
-    # 4. Verify locked cursor invariants: mouse and X11 pinned at center, 0.25x legacy delta scaling,
-    #    0.1x axis scaling, exact relative displacements between locked warps (including outside-window
-    #    lockedOut), and X11 root-screen left-edge clamping on lockedOutRoot.
+        au_md = _require_vec2(failures, source_label, source, 'warp.afterUnlock.next.delta')
+        au_ld = _require_vec2(failures, source_label, source, 'warp.afterUnlock.next.legacyDelta')
+        au_ax = _require_vec2(failures, source_label, source, 'warp.afterUnlock.next.axis')
+        au_xd = _require_vec2(failures, source_label, source, 'warp.afterUnlock.next.x11Delta')
+        au_x11 = source.get('warp.afterUnlock.next.x11')
+        center_x11_au = source.get('locked.centerX11')
+        if au_ld is not None and au_ax is not None and not _vec_close(au_ax, [au_ld[0] * 0.1, au_ld[1] * 0.1]):
+            failures.append(f'{source_label}: warp.afterUnlock.next: axis {au_ax} != 0.1 * legacyDelta {au_ld}')
+        if au_md is not None and au_xd is not None and not _vec_close(au_xd, [au_md[0], -au_md[1]]):
+            failures.append(f'{source_label}: warp.afterUnlock.next: x11Delta {au_xd} != [delta.x, -delta.y] {[au_md[0], -au_md[1]]}')
+        if au_xd is not None and _is_vec2(au_x11) and _is_vec2(center_x11_au):
+            expected_au_xd = [au_x11[0] - center_x11_au[0], au_x11[1] - center_x11_au[1]]
+            if not _vec_close(au_xd, expected_au_xd):
+                failures.append(f'{source_label}: warp.afterUnlock.next.x11Delta expected {expected_au_xd}, got {au_xd}')
+
+    # 4. Verify locked cursor invariants: mouse, legacy, and X11 pinned consistently, 0.25x legacy
+    #    delta scaling, 0.1x axis scaling, exact relative displacements between locked warps
+    #    (including outside-window lockedOut), and X11 root-screen left-edge clamping on
+    #    lockedOutRoot (both X and Y components).
     for source_label, source in (('reference', reference), ('candidate', candidate)):
-        center_mouse = source.get('sameFrameLock.next.mouse')
-        center_x11 = source.get('locked.centerX11')
-        if not _is_vec2(center_mouse) or not _is_vec2(center_x11):
-            failures.append(f'{source_label}: malformed locked center {center_mouse!r} / {center_x11!r}')
-            continue
+        center_mouse = _require_vec2(failures, source_label, source, 'sameFrameLock.next.mouse')
+        center_x11_sf = _require_vec2(failures, source_label, source, 'sameFrameLock.next.x11')
+        center_x11 = _require_vec2(failures, source_label, source, 'locked.centerX11')
+        if center_x11_sf is not None and center_x11 is not None and center_x11_sf != center_x11:
+            failures.append(f'{source_label}: sameFrameLock.next.x11 {center_x11_sf} != locked.centerX11 {center_x11}')
+        # In the Editor reference, locked Input.mousePosition reports the GTK container center
+        # (center_x11); in Unbound it reports the Game View center (center_mouse == [320, 180]).
+        expected_locked_legacy = center_x11 if source_label == 'reference' else center_mouse
         for name in LOCKED_WARP_STEPS:
             for phase in ('next', 'settled'):
-                mp = source.get(f'warp.{name}.{phase}.mouse')
-                xp = source.get(f'warp.{name}.{phase}.x11')
-                if _is_vec2(mp) and mp != center_mouse:
+                lp = _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.legacy')
+                mp = _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.mouse')
+                xp = _require_vec2(failures, source_label, source, f'warp.{name}.{phase}.x11')
+                if lp is not None and expected_locked_legacy is not None and lp != expected_locked_legacy:
+                    failures.append(f'{source_label}: warp.{name}.{phase}.legacy {lp} != expected {expected_locked_legacy}')
+                if mp is not None and center_mouse is not None and mp != center_mouse:
                     failures.append(f'{source_label}: warp.{name}.{phase}.mouse {mp} != center {center_mouse}')
-                if _is_vec2(xp) and xp != center_x11:
+                if xp is not None and center_x11 is not None and xp != center_x11:
                     failures.append(f'{source_label}: warp.{name}.{phase}.x11 {xp} != center {center_x11}')
-            md = source.get(f'warp.{name}.next.delta')
-            ld = source.get(f'warp.{name}.next.legacyDelta')
-            ax = source.get(f'warp.{name}.next.axis')
-            if _is_vec2(md) and _is_vec2(ld):
+            md = _require_vec2(failures, source_label, source, f'warp.{name}.next.delta')
+            ld = _require_vec2(failures, source_label, source, f'warp.{name}.next.legacyDelta')
+            ax = _require_vec2(failures, source_label, source, f'warp.{name}.next.axis')
+            if md is not None and ld is not None:
                 expected_ld = [md[0] * 0.25, md[1] * 0.25]
                 if not _vec_close(ld, expected_ld):
                     failures.append(f'{source_label}: warp.{name}.next.legacyDelta expected 0.25*delta={expected_ld}, got {ld}')
-            if _is_vec2(ld) and _is_vec2(ax):
+            if ld is not None and ax is not None:
                 expected_ax = [ld[0] * 0.1, ld[1] * 0.1]
                 if not _vec_close(ax, expected_ax):
                     failures.append(f'{source_label}: warp.{name}.next.axis expected 0.1*legacyDelta={expected_ax}, got {ax}')
@@ -241,8 +274,10 @@ def compare_windowed(reference, candidate):
             diff = [dout[0] - d1[0], dout[1] - d1[1]]
             if not _vec_close(diff, [-210, 0]):
                 failures.append(f'{source_label}: lockedOut-lockedIn1 delta expected [-210, 0], got {diff}')
-        if _is_vec2(droot) and abs(droot[0] - (-center_x11[0])) > 1e-3:
-            failures.append(f'{source_label}: lockedOutRoot.next.delta.x expected {-center_x11[0]}, got {droot[0]}')
+        if _is_vec2(droot) and _is_vec2(d1) and center_x11 is not None:
+            expected_root = [-center_x11[0], d1[1]]
+            if not _vec_close(droot, expected_root):
+                failures.append(f'{source_label}: lockedOutRoot.next.delta expected {expected_root}, got {droot}')
 
     # 5. Candidate-specific exact Unbound checks: no toolbar offset (exact targets & center [320, 180]).
     exact_candidate = {
@@ -256,6 +291,10 @@ def compare_windowed(reference, candidate):
         'warp.outPosY.next.legacy': [240, 400],
         'warp.backIn.next.legacy': [160, 100],
         'warp.reenter.next.legacy': [200, 180],
+        'warp.preConfined.next.delta': [-1170, -50],
+        'warp.preConfined.next.legacyDelta': [-1170, -50],
+        'warp.preConfined.next.axis': [-117, -5],
+        'warp.preConfined.next.x11Delta': [-1170, 50],
         'sameFrameLock.next.mouse': [320, 180],
         'warp.lockedIn1.next.legacy': [320, 180],
         'warp.lockedIn1.next.delta': [-140, -90],
@@ -264,6 +303,8 @@ def compare_windowed(reference, candidate):
         'warp.afterUnlock.next.legacy': [150, 110],
         'warp.afterUnlock.next.delta': [-170, -70],
         'warp.afterUnlock.next.legacyDelta': [-170, -70],
+        'warp.afterUnlock.next.axis': [-17, -7],
+        'warp.afterUnlock.next.x11Delta': [-170, 70],
     }
     for key, expected in exact_candidate.items():
         if key in candidate and not _vec_close(candidate[key], expected):
@@ -323,6 +364,9 @@ def verify_standalone(actual):
         'standalone.lockedMotion.x11': [720, 380],
         'standalone.sameFrameUnlockOut.lock': 0,
         'standalone.sameFrameUnlockOut.x11': [360, 480],
+        'standalone.visible.initial': True,
+        'standalone.visible.whileLocked': True,
+        'standalone.visible.afterUnlockFalse': False,
         'standalone.logs': [],
         'complete': True,
     }
@@ -372,7 +416,7 @@ def check(cli):
         try:
             actual = read(out / OUT)
             failures.extend(compare_windowed(ref, actual))
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, IndexError) as error:
             failures.append(f'parity: invalid capture: {error}')
     elif rc == 0:
         failures.append(f'parity: missing {out / OUT}')
@@ -382,7 +426,7 @@ def check(cli):
     print(f'[parity] {max(0, len(ref) - len(failures))}/{len(ref)} records match; {len(failures)} failures; {out}')
 
     s_rc, s_out = run_engine(cli, size='640x360', mode_var='INPUTPLATFORM_LINUX_WARP_STANDALONE', mode_label='standalone')
-    standalone_total = 50
+    standalone_total = 53
     total_records += standalone_total
     s_failures = []
     if s_rc != 0:
@@ -393,7 +437,7 @@ def check(cli):
             v_failures, standalone_total = verify_standalone(s_actual)
             total_records = len(ref) + standalone_total
             s_failures.extend(v_failures)
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, IndexError) as error:
             s_failures.append(f'standalone: invalid capture: {error}')
     elif s_rc == 0:
         s_failures.append(f'standalone: missing {s_out / OUT}')
