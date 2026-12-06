@@ -38,6 +38,7 @@ namespace UnityEngine
         static LightmapData[] s_Lightmaps = Array.Empty<LightmapData>();
         static LightmapsMode s_Mode = LightmapsMode.CombinedDirectional;
         static LightProbes s_LightProbes;
+        static bool s_LightProbesOwnedByScene;
         static readonly Dictionary<int, LightProbes> s_SceneOverrides = new Dictionary<int, LightProbes>();
 
         public static LightmapData[] lightmaps
@@ -60,8 +61,8 @@ namespace UnityEngine
                     if (s_SceneOverrides.TryGetValue(handle, out var assigned)) return assigned;
                     if (LightProbes.TryGetSharedForScene(handle, out var shared)) return shared;
                     // Preserve direct test assignments or unregistered scene-handle loads that are
-                    // not bound to another registered scene.
-                    if (s_LightProbes != null && !LightProbes.IsOwnedByRegisteredScene(s_LightProbes)) return s_LightProbes;
+                    // not owned by a registered scene.
+                    if (s_LightProbes != null && !s_LightProbesOwnedByScene) return s_LightProbes;
                     return null;
                 }
                 return s_LightProbes;
@@ -69,6 +70,7 @@ namespace UnityEngine
             set
             {
                 s_LightProbes = value;
+                s_LightProbesOwnedByScene = false;
                 if (Compat.LightProbesRuntimeMeasured && SceneRegistry.Active is { } active)
                     s_SceneOverrides[active.Handle.Value] = value;
                 LightProbes.SetRenderProbes(value);
@@ -78,7 +80,11 @@ namespace UnityEngine
 
         /// <summary>A loaded scene's probes become the current ones: no lightProbesUpdated
         /// (measured: none after a scene load, tests/projects/lightprobes).</summary>
-        internal static void SetLightProbes(LightProbes probes) => s_LightProbes = probes;
+        internal static void SetLightProbes(LightProbes probes, bool ownedByRegisteredScene = false)
+        {
+            s_LightProbes = probes;
+            s_LightProbesOwnedByScene = ownedByRegisteredScene;
+        }
 
         internal static LightProbes FallbackLightProbes => s_LightProbes;
 
@@ -89,6 +95,7 @@ namespace UnityEngine
             s_Lightmaps = Array.Empty<LightmapData>();
             s_Mode = LightmapsMode.CombinedDirectional;
             s_LightProbes = null;
+            s_LightProbesOwnedByScene = false;
             s_SceneOverrides.Clear();
             LightProbes.ResetScenes();
         }

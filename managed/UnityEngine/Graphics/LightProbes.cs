@@ -797,16 +797,6 @@ namespace UnityEngine
         internal static bool TryGetSharedForScene(int scene, out LightProbes probes) =>
             s_Own.TryGetValue(scene, out probes);
 
-        internal static bool IsOwnedByRegisteredScene(LightProbes probes)
-        {
-            foreach (var entry in s_Own)
-            {
-                if (!ReferenceEquals(entry.Value, probes)) continue;
-                if (SceneRegistry.Get(new SceneHandle(entry.Key)) != null) return true;
-            }
-            return false;
-        }
-
         /// <summary>A scene's baked probes as its lighting data (<paramref name="lightingData"/>,
         /// the scene's m_LightingDataAsset) gives them: the object is made here, so the one
         /// <see cref="Kept"/> may drop has never been handed out (the production entry,
@@ -834,7 +824,7 @@ namespace UnityEngine
             if (LightmapSettings.FallbackLightProbes == null)
             {
                 s_RenderSet = probes.m_Self;
-                LightmapSettings.SetLightProbes(probes);
+                LightmapSettings.SetLightProbes(probes, ownedByRegisteredScene: SceneRegistry.Get(new SceneHandle(scene)) != null);
                 return;
             }
             if (Compat.LightProbesRuntimeMeasured && alreadyStaged) return;
@@ -987,7 +977,7 @@ namespace UnityEngine
             var staged = CollectStaged(deduplicate);
             if (staged.Count == 0)
             {
-                var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
+                var current = LightmapSettings.lightProbes;
                 return current != null ? current.m_Self : ProbeSet.Empty;
             }
             if (staged.Count == 1 && !staged[0].m_PositionsDirty)
@@ -1047,7 +1037,7 @@ namespace UnityEngine
             var staged = CollectStaged(deduplicateObjects: true);
             if (staged.Count == 0)
             {
-                var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
+                var current = LightmapSettings.lightProbes;
                 s_PendingAsync.Enqueue(Task.FromResult(current != null ? current.m_Self : ProbeSet.Empty));
                 return;
             }
@@ -1112,7 +1102,13 @@ namespace UnityEngine
             if (s_Instantiated.TryGetValue(scene.handle, out var existing)) return existing;
             if (!s_Own.TryGetValue(scene.handle, out var shared) || shared == null) return null;
             var clonedSet = shared.m_Self.CloneData();
-            var clone = new LightProbes { name = shared.name, m_Self = clonedSet, m_Set = clonedSet };
+            var clone = new LightProbes
+            {
+                name = shared.name,
+                m_Self = clonedSet,
+                m_Set = clonedSet,
+                m_PositionsDirty = shared.m_PositionsDirty,
+            };
             s_Instantiated[scene.handle] = clone;
             for (int i = 0; i < s_Scenes.Count; i++)
                 if (s_Scenes[i].Scene == scene.handle)
