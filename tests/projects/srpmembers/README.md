@@ -34,23 +34,28 @@ python3 tests/projects/srpmembers/run.py unbound --release 6000.0.71f1
 ```
 
 `editor` runs two independent windowed Editors on the GPU and compares them; `publish` writes
-`Reference/unity-6000.0.71f1.jsonl` when they are identical (modelroot's comparator).
+`Reference/unity-6000.0.71f1.jsonl` (OpenGL Core on Linux) or
+`Reference/unity-6000.0.71f1/metal.jsonl` (Metal on macOS arm64) when they are identical
+(modelroot's comparator).
 
-Measured (two identical captures, NVIDIA driver, OpenGL Core): every `SetRenderTarget` overload
-but `(rt, mipLevel)` throws `Exception: Setrendertarget is not allowed in this context` while the
-guard is set; a buffer that is only a vertex and/or index buffer is lockable by default; writes
-past `countWritten` are kept; an unlock with a negative count releases the array but leaves the
-lock open, and `GetData` leaves its array untouched while a lock is open; a depth sub-element
-samples as (d, 0, 0, 1) through a property block as through a material, and an element the
-texture lacks binds nothing and reads back as no texture; `new ShaderKeyword(name)` makes a valid
-global keyword; a `ShaderKeywordSet` made with `new` enables nothing and each of its operations
-logs two errors; tier 3; no OpenGL ES
-version for the Standalone target; tile storage is the format's block size times the samples,
-at most `int.MaxValue`; `DrawMeshInstanced` takes counts within the matrices only.
+Measured (two identical captures each: NVIDIA driver OpenGL Core, and Apple M2 Pro Metal): every
+`SetRenderTarget` overload but `(rt, mipLevel)` throws `Exception: Setrendertarget is not allowed in this context`
+while the guard is set; a buffer that is only a vertex and/or index buffer is lockable by default;
+writes past `countWritten` are kept; an unlock with a negative count releases the array but leaves
+the lock open; on OpenGL Core `GetData` leaves its array untouched while a lock is open, whereas on
+Metal `GetData` reads live uncommitted writes from the locked buffer and `LockBufferForWrite` logs
+`Assert: Calling BeginWrite before EndWrite` when already locked and
+`Assert: Assertion failed on expression: 'offset < bufLen'` for a zero-count lock at the end of the
+buffer; a depth sub-element samples as `(0.3, 0, 0, 1)` on OpenGL Core and `(0.7, 0.7, 0.7, 1)`
+(reversed-Z) on Metal through a property block as through a material, and an element the texture
+lacks binds nothing and reads back as no texture; `new ShaderKeyword(name)` makes a valid global
+keyword; a `ShaderKeywordSet` made with `new` enables nothing and each of its operations logs two
+errors; tier 3; no OpenGL ES version for the Standalone target; tile storage is the format's block
+size times the samples, at most `int.MaxValue` on OpenGL Core and `64` on Metal; `DrawMeshInstanced`
+takes counts within the matrices only.
 
-Not measured: other graphics devices (Vulkan, Metal) for the buffer reads during a lock, the
-tier and tile storage; the Android target's `minOpenGLESVersion`; rendering with a
-`LightProbeProxyVolume` through `DrawMeshInstanced`.
+Not measured: Vulkan for the buffer reads during a lock and the tier; the Android target's
+`minOpenGLESVersion`; rendering with a `LightProbeProxyVolume` through `DrawMeshInstanced`.
 
 Contracts: [CommandBuffer.ThrowOnSetRenderTarget](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Rendering.CommandBuffer-ThrowOnSetRenderTarget.html),
 [GraphicsBuffer.LockBufferForWrite](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/GraphicsBuffer.LockBufferForWrite.html),

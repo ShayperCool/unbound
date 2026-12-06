@@ -21,7 +21,7 @@ PROBE = Path(__file__).resolve().parent
 REPO = PROBE.parents[2]
 sys.path.insert(0, str(REPO / 'tests'))
 from editor_runner import EditorJob, run, run_parallel, summary, result_problem, vulkan_display_env  # noqa: E402
-from probe_paths import run_root  # noqa: E402
+from probe_paths import MACOS_ARM64, run_root  # noqa: E402
 
 REPEATS = ('native1', 'native2')
 COMPARE = PROBE.parent / 'modelroot/compare.py'
@@ -61,9 +61,13 @@ def capture_problem(directory):
 
 
 def job(project, out, release):
-    return EditorJob(project, out / 'editor.log', out, args=['-force-glcore'], private_display=False,
+    args = [] if MACOS_ARM64 else ['-force-glcore']
+    env = {'SRP_MEMBERS_OUT': str(out / 'values.jsonl')}
+    if not MACOS_ARM64:
+        env = {**vulkan_display_env(), **env}
+    return EditorJob(project, out / 'editor.log', out, args=args, private_display=False,
                      batch=False, graphics=True, timeout=900, label='srpmembers-' + out.name,
-                     env={**vulkan_display_env(), 'SRP_MEMBERS_OUT': str(out / 'values.jsonl')},
+                     env=env,
                      launch_inputs={'release': release, 'paths': {
                          'assets': str(project / 'Assets'), 'settings': str(project / 'ProjectSettings'),
                          'packages': str(project / 'Packages'), 'runner': str(PROBE / 'run.py'),
@@ -83,7 +87,7 @@ def main():
     os.environ['UNBOUND_PROBE_UNITY_VERSION'] = args.release
     work = run_root(PROBE, args.label)
     work.mkdir(parents=True, exist_ok=True)
-    reference = PROBE / 'Reference' / ('unity-' + args.release + '.jsonl')
+    reference = (PROBE / 'Reference' / f'unity-{args.release}' / 'metal.jsonl') if MACOS_ARM64 else (PROBE / 'Reference' / ('unity-' + args.release + '.jsonl'))
     if args.mode == 'editor':
         jobs = []
         for repeat in REPEATS:
@@ -104,7 +108,7 @@ def main():
         first, second = (work / r / 'values.jsonl' for r in REPEATS)
         if first.read_bytes() != second.read_bytes():
             raise SystemExit('the two captures differ')
-        reference.parent.mkdir(exist_ok=True)
+        reference.parent.mkdir(parents=True, exist_ok=True)
         with reference.open('xb') as stream:
             stream.write(first.read_bytes())
         return 0
