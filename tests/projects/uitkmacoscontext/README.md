@@ -12,9 +12,10 @@ Records and compares Unity 6000.0.71f1 Play-mode and Editor-panel behaviour for:
   duplicate UXML object children (first kept, import-time warning count and zero clone-time
   warnings, including `[UxmlElement]` alias subclasses even when shadowed by an unregistered
   `VisualElement` class), missing/empty/whitespace/wrong-type/self-referencing/dot-segment/
-  percent-encoded/case-insensitive-scheme/doubled-slash/hidden-file/root-query/unknown-GUID
-  (`project://database/...`, root-relative `/...`, relative `../...`, and stale-path-hint +
-  valid-GUID URLs) `header-template` and `cell-template` import-time vs clone-time diagnostics, mismatched children inside `<Columns>`, UXML objects
+  percent-encoded/case-insensitive-scheme/interior-and-boundary-slash/hidden-file/root-query/
+  stale-fileID/unknown-GUID/ambiguous-moved-renamed-GUID/path-only-fragment
+  (`project://database/...`, root-relative `/...`, relative `../...`, and full asset-reference
+  URLs) `header-template` and `cell-template` import-time vs clone-time diagnostics, mismatched children inside `<Columns>`, UXML objects
   under plain `VisualElement`, and runtime default sorting + cell creation from UXML.
 - `macos` profile (macOS arm64): press-time `ContextualMenuManipulator` and
   `EditorContextualMenuManager` triggers on macOS (`Application.platform == RuntimePlatform.OSXEditor`):
