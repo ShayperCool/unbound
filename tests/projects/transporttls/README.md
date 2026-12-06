@@ -38,9 +38,18 @@ For both `dtls` (`NetworkDriver.Create(settings)`) and `tls`
 Low-level `Unity.TLS.LowLevel.Binding` controls (`binding.*`):
 
 * `binding.<tls|dtls>.expired.*`: expired server certificate verification flag (`7/1`).
-* `binding.<tls|dtls>.mtls.wrongClientCn.*`: server-side client certificate CN mismatch (`7/4`).
+* `binding.tls.ioBeforeHandshake.*` / `binding.tls.ioAfterFail.*`: I/O before handshake sets
+  `UNITYTLS_INVALID_STATE` (`4/0`), whereas I/O after handshake failure preserves the existing
+  verification error (`7/1`).
+* `binding.<tls|dtls>.mtls.wrongClientCn.*`: server-side client certificate CN mismatch (`7/4`),
+  client state (`STATE_MESSAGING` with `INTERNAL_ERROR`), and subsequent `read_data` preserving
+  the error and returning `USER_READ_FAILED`.
 * `binding.<tls|dtls>.corruptRead.*`: post-handshake tampered ciphertext read (`USER_READ_FAILED`
-  with persisted `INTERNAL_ERROR` state on TLS; silent drop / `USER_WOULD_BLOCK` on DTLS).
+  with persisted `INTERNAL_ERROR` state across subsequent empty reads on TLS; silent drop /
+  `USER_WOULD_BLOCK` on DTLS).
+* `binding.tls.partialClientCert.*` / `binding.tls.partialClientKey.*`: client `init` skips
+  parsing `serverPEM` or `privateKeyPEM` unless both are provided.
+* `binding.tls.destroyClose.*`: `unitytls_client_destroy` sends 0 packets (no `close_notify`).
 * `binding.dtls.setCookieInfo.*`: `unitytls_client_set_cookie_info` return code on server (`1`) vs
   client (`0`).
 
