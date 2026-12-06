@@ -160,12 +160,17 @@ namespace Unbound.Runtime
             if (!go.ActiveInHierarchyNoThrow) return;
             using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
             CollectActive(go.m_Transform, components, includeRoot: true);
+            if (Compat.DestroyPhasesMeasured) go.m_IsActive = false;
             Deactivate(components);
-            if (!go.m_Destroyed && go.ActiveInHierarchyNoThrow)
+            if (!go.m_Destroyed)
             {
-                components.Clear();
-                CollectActive(go.m_Transform, components, includeRoot: true);
-                Activate(components);
+                if (Compat.DestroyPhasesMeasured) go.m_IsActive = true;
+                if (go.ActiveInHierarchyNoThrow)
+                {
+                    components.Clear();
+                    CollectActive(go.m_Transform, components, includeRoot: true);
+                    Activate(components);
+                }
             }
         }
 
