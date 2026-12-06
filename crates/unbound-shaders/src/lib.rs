@@ -38,7 +38,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 77;
+pub const FORMAT_VERSION: u32 = 78;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -1318,7 +1318,9 @@ impl ShaderCompiler {
                         })
                 })
         };
-        let crashes = exponents::calls_frexp(&expanded) || inout_parameters::splits(&expanded);
+        let crashes = exponents::calls_frexp(&expanded)
+            || inout_parameters::splits(&expanded)
+            || buffer_members::has_rw_texture_member(&expanded);
         let artifact = if crashes {
             compile_fixed()?
         } else {

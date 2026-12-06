@@ -1,16 +1,20 @@
-//! Buffer members of structs (`struct APVResources { StructuredBuffer<int> index; ... }`, URP's
-//! Adaptive Probe Volume resources): HLSL resolves a resource held in a struct statically to the
-//! global it was given, and glslang cannot hold a buffer in a struct at all ("could not create
-//! assignment"). A buffer member that every assignment in the program gives the same global buffer
-//! is that buffer: its declaration and assignments are dropped and its uses read the global. A
-//! member given several globals, or anything but a global, is left as it is, and glslang reports
-//! the program.
+//! Buffer and storage-texture (`RWTexture*`) members of structs (`struct APVResources {
+//! StructuredBuffer<int> index; ... }`, `struct APVResourcesRW { RWTexture3D<float4> L0_L1Rx; ... }`,
+//! URP's Adaptive Probe Volume resources): HLSL resolves a resource held in a struct statically to
+//! the global it was given, whereas glslang cannot hold a buffer in a struct at all ("could not
+//! create assignment") and flattens `RWTexture*` struct fields into storage-image function
+//! parameters whose format/access cannot be specialized per global. A buffer or storage-texture
+//! member that every assignment in the program gives the same global resource is that global: its
+//! declaration and assignments are dropped and its uses read the global. An unused buffer or
+//! storage-texture member (never assigned and never read) is also dropped so dead struct fields do
+//! not become storage-image parameters. A member given several globals, or anything but a global,
+//! is left as it is, and glslang or kernel fitting reports the program.
 use crate::{function_bodies, identifier_uses, is_ident_byte};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
-/// The buffer types glslang compiles as storage blocks (textures and typed `Buffer`s in structs are
-/// flattened by glslang itself).
+/// The buffer types glslang compiles as storage blocks (read-only textures and typed `Buffer`s in
+/// structs are flattened by glslang itself).
 const BUFFER_TYPES: &[&str] = &[
     "StructuredBuffer",
     "RWStructuredBuffer",
@@ -22,25 +26,57 @@ const BUFFER_TYPES: &[&str] = &[
     "RasterizerOrderedByteAddressBuffer",
 ];
 
-/// A buffer member of a top-level struct: the struct, the member and its declaration's range
-/// (through its `;`).
+/// Storage-texture types whose format/access depend on the bound global texture and therefore
+/// cannot be passed through function parameters after struct flattening.
+const RW_TEXTURE_TYPES: &[&str] = &[
+    "RWTexture1D",
+    "RWTexture1DArray",
+    "RWTexture2D",
+    "RWTexture2DArray",
+    "RWTexture3D",
+    "RasterizerOrderedTexture1D",
+    "RasterizerOrderedTexture1DArray",
+    "RasterizerOrderedTexture2D",
+    "RasterizerOrderedTexture2DArray",
+    "RasterizerOrderedTexture3D",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceKind {
+    Buffer,
+    RwTexture,
+}
+
+/// A buffer or storage-texture member of a top-level struct: the struct, the member, its kind and
+/// its declaration's range (through its `;`).
 struct Member {
     owner: String,
     name: String,
+    kind: ResourceKind,
     declaration: Range<usize>,
 }
 
-/// Whether a declaration (`StructuredBuffer < int > index`) has a buffer type; its name, the last
-/// identifier.
-fn buffer_declaration(text: &str) -> Option<String> {
-    let text = text.trim();
+/// Whether a declaration (`StructuredBuffer < int > index` or `RWTexture3D<float4> L0_L1Rx`) has a
+/// buffer or storage-texture type; its kind and name (the last identifier).
+fn resource_declaration(text: &str) -> Option<(ResourceKind, String)> {
+    let mut text = text.trim();
+    while let Some(rest) = text
+        .strip_prefix("globallycoherent")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        text = rest.trim_start();
+    }
     let first: String = text
         .chars()
         .take_while(|&c| is_ident_byte(c as u8))
         .collect();
-    if !BUFFER_TYPES.contains(&first.as_str()) {
+    let kind = if BUFFER_TYPES.contains(&first.as_str()) {
+        ResourceKind::Buffer
+    } else if RW_TEXTURE_TYPES.contains(&first.as_str()) {
+        ResourceKind::RwTexture
+    } else {
         return None;
-    }
+    };
     let name: String = text
         .chars()
         .rev()
@@ -50,7 +86,39 @@ fn buffer_declaration(text: &str) -> Option<String> {
         .into_iter()
         .rev()
         .collect();
-    (!name.is_empty() && name != first).then_some(name)
+    (!name.is_empty() && name != first).then_some((kind, name))
+}
+
+/// Top-level declarations of buffers and storage textures so a global referenced earlier in the
+/// file (e.g. a helper included before the compute file's `RWTexture*` declarations) can be hoisted
+/// above its first substituted use.
+struct GlobalDecl {
+    range: Range<usize>,
+    text: String,
+}
+
+/// Whether `source` declares any top-level struct with a storage-texture (`RWTexture*` /
+/// `RasterizerOrderedTexture*`) member: glslang accepts such structs by flattening them into
+/// storage-image function parameters, so programs with them compile through [`buffer_members`] at
+/// once instead of only on glslang error.
+pub(crate) fn has_rw_texture_member(source: &str) -> bool {
+    if !source.contains("RWTexture") && !source.contains("RasterizerOrderedTexture") {
+        return false;
+    }
+    for (_, body) in structs(source) {
+        let mut start = body.start;
+        for (offset, _) in source[body.clone()].match_indices(';') {
+            let end = body.start + offset + 1;
+            if matches!(
+                resource_declaration(&source[start..end - 1]),
+                Some((ResourceKind::RwTexture, _))
+            ) {
+                return true;
+            }
+            start = end;
+        }
+    }
+    false
 }
 
 /// The top-level `struct` bodies: each struct's name and the byte range inside its braces.
@@ -107,7 +175,8 @@ fn structs(source: &str) -> Vec<(String, Range<usize>)> {
     found
 }
 
-/// The names declared with type `owner` in `text` (`APVResources apvRes`, a parameter or a local).
+/// The names declared with type `owner` in `text` (`APVResources apvRes`, a parameter or a local,
+/// including comma-separated local lists such as `APVResources a, b;`).
 fn variables_of(text: &str, owner: &str) -> HashSet<String> {
     let mut names = HashSet::new();
     for at in identifier_uses(text, owner) {
@@ -121,7 +190,25 @@ fn variables_of(text: &str, owner: &str) -> HashSet<String> {
             .take_while(|&c| is_ident_byte(c as u8))
             .collect();
         if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
-            names.insert(name);
+            names.insert(name.clone());
+            let mut tail = trimmed[name.len()..].trim_start();
+            while let Some(after_comma) = tail.strip_prefix(',') {
+                let next = after_comma.trim_start();
+                let extra: String = next
+                    .chars()
+                    .take_while(|&c| is_ident_byte(c as u8))
+                    .collect();
+                if extra.is_empty() || extra.starts_with(|c: char| c.is_ascii_digit()) {
+                    break;
+                }
+                let after_extra = next[extra.len()..].trim_start();
+                if after_extra.starts_with([',', ';', '=']) {
+                    names.insert(extra);
+                    tail = after_extra;
+                } else {
+                    break;
+                }
+            }
         }
     }
     names
@@ -172,9 +259,13 @@ fn written_otherwise(text: &str, use_end: usize) -> bool {
     after.starts_with('=') && !after.starts_with("==") && assignment(text, use_end).is_none()
 }
 
-/// The program with every buffer member that is given one global buffer replaced by it.
+/// The program with every buffer or storage-texture struct member that is given one global
+/// resource replaced by it (and unused ones dropped).
 pub(crate) fn buffer_members(source: &str) -> String {
-    if !source.contains("Buffer") {
+    if !source.contains("Buffer")
+        && !source.contains("RWTexture")
+        && !source.contains("RasterizerOrderedTexture")
+    {
         return source.to_string();
     }
     let mut members = Vec::new();
@@ -182,10 +273,11 @@ pub(crate) fn buffer_members(source: &str) -> String {
         let mut start = body.start;
         for (offset, _) in source[body.clone()].match_indices(';') {
             let end = body.start + offset + 1;
-            if let Some(name) = buffer_declaration(&source[start..end - 1]) {
+            if let Some((kind, name)) = resource_declaration(&source[start..end - 1]) {
                 members.push(Member {
                     owner: owner.clone(),
                     name,
+                    kind,
                     declaration: start..end,
                 });
             }
@@ -196,8 +288,11 @@ pub(crate) fn buffer_members(source: &str) -> String {
         return source.to_string();
     }
     let functions = function_bodies(source);
-    // Top-level buffer declarations (outside struct bodies and functions).
-    let mut globals = HashSet::new();
+    // Top-level buffer and storage-texture declarations (outside struct bodies and functions).
+    let mut buffer_globals: std::collections::HashMap<String, GlobalDecl> =
+        std::collections::HashMap::new();
+    let mut rw_texture_globals: std::collections::HashMap<String, GlobalDecl> =
+        std::collections::HashMap::new();
     let mut statement_start = 0usize;
     let mut depth = 0usize;
     for (i, b) in source.bytes().enumerate() {
@@ -210,18 +305,39 @@ pub(crate) fn buffer_members(source: &str) -> String {
                 }
             }
             b';' if depth == 0 => {
-                let statement = &source[statement_start..i];
-                let statement = statement
+                let raw_statement = &source[statement_start..i];
+                let statement = raw_statement
                     .lines()
                     .filter(|l| !l.trim_start().starts_with('#'))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let statement = statement
-                    .trim_start()
-                    .trim_start_matches("uniform ")
-                    .to_string();
-                if let Some(name) = buffer_declaration(statement.split(':').next().unwrap_or("")) {
-                    globals.insert(name);
+                let trimmed = statement.trim();
+                let cleaned = trimmed.trim_start_matches("uniform ").to_string();
+                if let Some((kind, name)) =
+                    resource_declaration(cleaned.split(':').next().unwrap_or(""))
+                {
+                    // Find exact byte range of the non-preprocessor declaration text (through `;`).
+                    let decl_offset = raw_statement
+                        .split_inclusive('\n')
+                        .scan(statement_start, |pos, line| {
+                            let start = *pos;
+                            *pos += line.len();
+                            Some((start, line))
+                        })
+                        .find(|(_, line)| {
+                            let t = line.trim_start();
+                            !t.is_empty() && !t.starts_with('#')
+                        })
+                        .map(|(start, _)| start)
+                        .unwrap_or(statement_start);
+                    let decl = GlobalDecl {
+                        range: decl_offset..i + 1,
+                        text: format!("{trimmed};"),
+                    };
+                    match kind {
+                        ResourceKind::Buffer => buffer_globals.insert(name, decl),
+                        ResourceKind::RwTexture => rw_texture_globals.insert(name, decl),
+                    };
                 }
                 statement_start = i + 1;
             }
@@ -232,11 +348,14 @@ pub(crate) fn buffer_members(source: &str) -> String {
     // Scopes: each function (its header and body) with the names it declares of each struct.
     let scopes: Vec<Range<usize>> = functions.iter().map(|(h, b)| *h..b.end).collect();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut hoisted: std::collections::HashMap<String, (usize, Range<usize>, String)> =
+        std::collections::HashMap::new();
     let mut removed = HashSet::new();
     for member in &members {
         let mut assigned = BTreeSet::new();
         let mut writes = Vec::new();
         let mut reads = Vec::new();
+        let mut earliest_read_scope: Option<usize> = None;
         let mut unsupported = false;
         for scope in &scopes {
             let text = &source[scope.clone()];
@@ -251,16 +370,36 @@ pub(crate) fn buffer_members(source: &str) -> String {
                         unsupported = true;
                     } else {
                         reads.push(at..end);
+                        earliest_read_scope = Some(
+                            earliest_read_scope.map_or(scope.start, |prev| prev.min(scope.start)),
+                        );
                     }
                 }
             }
+        }
+        if !unsupported && assigned.is_empty() && reads.is_empty() {
+            edits.push((member.declaration.clone(), String::new()));
+            removed.insert(member.declaration.start);
+            continue;
         }
         let global = match (unsupported, assigned.len()) {
             (false, 1) => assigned.into_iter().next().unwrap(),
             _ => continue,
         };
-        if !globals.contains(&global) {
+        let matching_globals = match member.kind {
+            ResourceKind::Buffer => &buffer_globals,
+            ResourceKind::RwTexture => &rw_texture_globals,
+        };
+        let Some(decl) = matching_globals.get(&global) else {
             continue;
+        };
+        if let Some(use_pos) = earliest_read_scope
+            && use_pos < decl.range.start
+        {
+            hoisted
+                .entry(global.clone())
+                .and_modify(|(pos, _, _)| *pos = (*pos).min(use_pos))
+                .or_insert_with(|| (use_pos, decl.range.clone(), decl.text.clone()));
         }
         edits.push((member.declaration.clone(), String::new()));
         // A write becomes an empty statement, so a statement it was the body of keeps one.
@@ -270,6 +409,13 @@ pub(crate) fn buffer_members(source: &str) -> String {
     }
     if edits.is_empty() {
         return source.to_string();
+    }
+    let mut hoisted_list: Vec<_> = hoisted.into_values().collect();
+    // Deterministic order for globals hoisted to the same insertion point.
+    hoisted_list.sort_by_key(|(insert_at, orig_range, _)| (*insert_at, orig_range.start));
+    for (insert_at, orig_range, text) in hoisted_list {
+        edits.push((orig_range, String::new()));
+        edits.push((insert_at..insert_at, format!("\n{text}\n")));
     }
     // A struct left without members keeps one, as HLSL needs.
     for (_, body) in structs(source) {
@@ -397,5 +543,53 @@ mod tests {
     fn programs_without_buffer_members_are_unchanged() {
         let plain = "StructuredBuffer<float> _B;\nstruct R { float x; };\nfloat4 main() : SV_Position { return _B[0]; }";
         assert_eq!(buffer_members(plain), plain);
+    }
+
+    #[test]
+    fn rw_texture_struct_members_resolve_to_globals_and_drop_unused_fields() {
+        let src = "RWTexture3D<float4> _Out_L0;\n\
+            RWTexture3D<float4> _Out_L1;\n\
+            struct APVResourcesRW {\n\
+                RWTexture3D<float4> L0;\n\
+                RWTexture3D<float4> L1;\n\
+                RWTexture3D<float4> UnusedL2;\n\
+            };\n\
+            void Store(APVResourcesRW r, int3 loc, float4 v) {\n\
+                r.L0[loc].rgba = v;\n\
+                r.L1[loc].rgba = v;\n\
+            }\n\
+            [numthreads(4, 4, 4)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                APVResourcesRW outRes;\n\
+                outRes.L0 = _Out_L0;\n\
+                outRes.L1 = _Out_L1;\n\
+                Store(outRes, int3(id), float4(1, 2, 3, 4));\n\
+            }\n";
+        assert!(super::has_rw_texture_member(src));
+        let fixed = buffer_members(src);
+        assert!(
+            fixed.contains("struct APVResourcesRW { int unbound_no_members;"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("_Out_L0[loc].rgba = v;"), "{fixed}");
+        assert!(fixed.contains("_Out_L1[loc].rgba = v;"), "{fixed}");
+        assert!(!fixed.contains("UnusedL2"), "{fixed}");
+    }
+
+    #[test]
+    fn comma_separated_struct_locals_detect_multiple_global_assignments() {
+        let src = "RWTexture3D<float4> _A;\n\
+            RWTexture3D<float4> _B;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            void Write(S s, int3 p) { s.tex[p] = float4(1, 0, 0, 1); }\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S a, b;\n\
+                a.tex = _A;\n\
+                b.tex = _B;\n\
+                Write(a, int3(id));\n\
+                Write(b, int3(id));\n\
+            }\n";
+        assert_eq!(buffer_members(src), src);
     }
 }
