@@ -468,6 +468,11 @@ namespace UnityEngine
                     w1 = w0 + dir * (CacheSweepVoxels * voxel);
                 }
                 float radius = CollisionRadius(entry.lookupSize);
+                if (!float.IsFinite(w0.x) || !float.IsFinite(w0.y) || !float.IsFinite(w1.x) || !float.IsFinite(w1.y) || !float.IsFinite(radius))
+                {
+                    entry.missed = true;
+                    continue;
+                }
                 batch[batchCount++] = new Unbound.Runtime.Physics2DParticleQuery.BatchEntry
                 {
                     PendingIndex = k, W0 = w0, W1 = w1, Dir = dir, Radius = radius,

@@ -275,7 +275,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SystemWideAabbIncludesUnapproachedShapeBetweenParticlesAndSkipsFilteredShapes()
+        public void SystemWideAabbIncludesUnapproachedShapeBetweenParticles()
         {
             using (TestRelease.Pin(TestRelease.Measured))
             {
@@ -301,6 +301,9 @@ namespace UnityEngine.Tests
         {
             using (TestRelease.Pin(TestRelease.Measured))
             {
+                // Create valid FIRST so Box2D's DynamicTree visits dyn, otherLayer, and trig BEFORE valid.
+                var valid = Box(new Vector3(3f, 0f, 0f), new Vector2(2f, .2f));
+                valid.gameObject.layer = 8;
                 var trig = Box(new Vector3(-3f, 0f, 0f), new Vector2(2f, .2f));
                 trig.gameObject.layer = 8;
                 trig.isTrigger = true;
@@ -311,16 +314,54 @@ namespace UnityEngine.Tests
                 var rb = dyn.gameObject.AddComponent<Rigidbody2D>();
                 rb.bodyType = RigidbodyType2D.Dynamic;
                 rb.gravityScale = 0f;
-                var valid = Box(new Vector3(3f, 0f, 0f), new Vector2(2f, .2f));
-                valid.gameObject.layer = 8;
                 Physics2D.SyncTransforms();
 
-                var ps = Make(c => { c.maxCollisionShapes = 1; c.collidesWith = 1 << 8; c.enableDynamicColliders = false; });
-                var res = StepMany(ps, Drop(-3f, seed: 1), Drop(-1f, seed: 2), Drop(1f, seed: 3), Drop(3f, seed: 4));
-                Assert.True(res[0].velocity.y < 0f);
-                Assert.True(res[1].velocity.y < 0f);
-                Assert.True(res[2].velocity.y < 0f);
-                Assert.True(res[3].velocity.y > 0f);
+                // With enableDynamicColliders = false, none of trig/otherLayer/dyn consume the 1-shape cap,
+                // so traversal reaches valid and bounces particle 3.
+                var psOff = Make(c => { c.maxCollisionShapes = 1; c.collidesWith = 1 << 8; c.enableDynamicColliders = false; });
+                var resOff = StepMany(psOff, Drop(-3f, seed: 1), Drop(-1f, seed: 2), Drop(1f, seed: 3), Drop(3f, seed: 4));
+                Assert.True(resOff[0].velocity.y < 0f);
+                Assert.True(resOff[1].velocity.y < 0f);
+                Assert.True(resOff[2].velocity.y < 0f);
+                Assert.True(resOff[3].velocity.y > 0f);
+
+                // With enableDynamicColliders = true, dyn is visited before valid and consumes the 1-shape cap,
+                // so particle 2 bounces on dyn and particle 3 passes through valid.
+                var psOn = Make(c => { c.maxCollisionShapes = 1; c.collidesWith = 1 << 8; c.enableDynamicColliders = true; });
+                var resOn = StepMany(psOn, Drop(-3f, seed: 1), Drop(-1f, seed: 2), Drop(1f, seed: 3), Drop(3f, seed: 4));
+                Assert.True(resOn[0].velocity.y < 0f);
+                Assert.True(resOn[1].velocity.y < 0f);
+                Assert.True(resOn[2].velocity.y > 0f);
+                Assert.True(resOn[3].velocity.y < 0f);
+            }
+        }
+
+        [Fact]
+        public void NonFiniteParticleStateDoesNotCorruptSystemWideQueryForValidParticles()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Box(new Vector3(0f, 0f, 0f), new Vector2(2f, .2f));
+                Physics2D.SyncTransforms();
+
+                var nanPos = Drop(0f, seed: 1);
+                nanPos.position = new Vector3(float.NaN, 0.3f, 0f);
+                var infRadius = Drop(0f, seed: 2);
+                infRadius.startSize = float.PositiveInfinity;
+                var valid = Drop(0f, seed: 3);
+
+                var ps = Make(c => c.maxCollisionShapes = 4);
+                var res = StepMany(ps, nanPos, infRadius, valid);
+                Assert.True(res[2].velocity.y > 0f);
+
+                // Direct CollectShapes guard against NaN, infinite, and inverted AABBs.
+                var scratch = new Unbound.Runtime.Physics2DParticleQuery.Scratch();
+                Assert.Equal(0, Unbound.Runtime.Physics2DParticleQuery.CollectShapes(ps.gameObject,
+                    new Vector2(float.NaN, 0f), new Vector2(1f, 1f), ~0, true, 4, scratch));
+                Assert.Equal(0, Unbound.Runtime.Physics2DParticleQuery.CollectShapes(ps.gameObject,
+                    new Vector2(float.NegativeInfinity, 0f), new Vector2(float.PositiveInfinity, 1f), ~0, true, 4, scratch));
+                Assert.Equal(0, Unbound.Runtime.Physics2DParticleQuery.CollectShapes(ps.gameObject,
+                    new Vector2(2f, 0f), new Vector2(-2f, 1f), ~0, true, 4, scratch));
             }
         }
 

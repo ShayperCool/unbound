@@ -114,7 +114,10 @@ namespace Unbound.Runtime
             int maxShapes, Scratch s)
         {
             s.Candidates.Clear();
-            if (maxShapes <= 0) return 0;
+            if (maxShapes <= 0 || !float.IsFinite(lower.x) || !float.IsFinite(lower.y)
+                || !float.IsFinite(upper.x) || !float.IsFinite(upper.y)
+                || lower.x > upper.x || lower.y > upper.y)
+                return 0;
             W.PrepareQuery();
             var world = W.SpaceOf(owner).World;
             if (world == null) return 0;
@@ -151,7 +154,11 @@ namespace Unbound.Runtime
             point = impact = normal = default;
             collider = null;
             truncated = false;
-            if (!(radius > MinRadius) || maxShapes <= 0) return false;
+            if (!(radius > MinRadius) || !float.IsFinite(radius)
+                || !float.IsFinite(start.x) || !float.IsFinite(start.y)
+                || !float.IsFinite(end.x) || !float.IsFinite(end.y)
+                || maxShapes <= 0)
+                return false;
             W.PrepareQuery();
             var world = W.SpaceOf(owner).World;
             if (world == null) return false;
