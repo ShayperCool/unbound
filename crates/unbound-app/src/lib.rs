@@ -601,6 +601,7 @@ fn drive(
                     &cursor,
                     entity,
                     &mut options,
+                    driver.mac_warp_measured,
                     &mut images,
                     &mut driver.cursor_images,
                     &mut commands,
@@ -656,7 +657,7 @@ fn drive(
                 driver.cursor_released = true;
                 driver.pending_locked_warp_jump = None;
             } else if driver.cursor_released && buttons.just_pressed(MouseButton::Left) {
-                options.grab_mode = grab_mode(cursor.lock);
+                options.grab_mode = grab_mode(cursor.lock, driver.mac_warp_measured);
                 options.visible = cursor.visible;
                 driver.cursor_released = false;
             }
@@ -697,15 +698,17 @@ fn drive(
 
 /// The game's cursor on the window: Unity's lock modes as grab modes (X11 confines a locked
 /// cursor: its raw motion still reaches the game), the visibility, the image and its hotspot.
+#[allow(clippy::too_many_arguments)]
 fn apply_cursor(
     cursor: &unbound_runtime::cursor::CursorState,
     window: Entity,
     options: &mut CursorOptions,
+    mac_warp_measured: bool,
     images: &mut Assets<Image>,
     cursor_images: &mut CursorImages,
     commands: &mut Commands,
 ) {
-    options.grab_mode = grab_mode(cursor.lock);
+    options.grab_mode = grab_mode(cursor.lock, mac_warp_measured);
     options.visible = cursor.visible;
     let icon = match &cursor.image {
         None => CursorIcon::System(SystemCursorIcon::Default),
@@ -843,14 +846,22 @@ fn warp_cursor_with(
     None
 }
 
-/// Unity's `CursorLockMode` as a grab mode. On macOS, cursor confinement is unsupported
-/// (Unity 6000.0 `Cursor.lockState`), so `Confined` maps to `CursorGrabMode::None` rather
-/// than relying on `bevy_winit`'s platform fallback.
-fn grab_mode(lock: i32) -> CursorGrabMode {
+/// Unity's `CursorLockMode` as a grab mode. On measured macOS families (`mac_warp_measured`),
+/// cursor confinement is unsupported (Unity 6000.0 `Cursor.lockState`), so `Confined` maps to
+/// `CursorGrabMode::None` rather than relying on `bevy_winit`'s platform fallback; unmeasured
+/// releases and other platforms retain `CursorGrabMode::Confined`.
+fn grab_mode(lock: i32, mac_warp_measured: bool) -> CursorGrabMode {
     match lock {
         1 => CursorGrabMode::Locked,
-        #[cfg(not(target_os = "macos"))]
-        2 => CursorGrabMode::Confined,
+        2 => {
+            #[cfg(target_os = "macos")]
+            if mac_warp_measured {
+                return CursorGrabMode::None;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = mac_warp_measured;
+            CursorGrabMode::Confined
+        }
         _ => CursorGrabMode::None,
     }
 }
@@ -1272,12 +1283,16 @@ mod warp_cursor_tests {
     }
 
     #[test]
-    fn confined_grab_mode_matches_platform_support() {
-        assert_eq!(grab_mode(0), CursorGrabMode::None);
-        assert_eq!(grab_mode(1), CursorGrabMode::Locked);
+    fn confined_grab_mode_matches_platform_and_compat_support() {
+        assert_eq!(grab_mode(0, true), CursorGrabMode::None);
+        assert_eq!(grab_mode(1, true), CursorGrabMode::Locked);
+        assert_eq!(grab_mode(0, false), CursorGrabMode::None);
+        assert_eq!(grab_mode(1, false), CursorGrabMode::Locked);
+        // Unmeasured releases keep the existing Confined mapping everywhere.
+        assert_eq!(grab_mode(2, false), CursorGrabMode::Confined);
         #[cfg(target_os = "macos")]
-        assert_eq!(grab_mode(2), CursorGrabMode::None);
+        assert_eq!(grab_mode(2, true), CursorGrabMode::None);
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(grab_mode(2), CursorGrabMode::Confined);
+        assert_eq!(grab_mode(2, true), CursorGrabMode::Confined);
     }
 }

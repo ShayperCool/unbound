@@ -229,12 +229,19 @@ fn ensure_mouse_motion_monitor() {
             descriptor: &raw const DESCRIPTOR,
         };
 
+        #[repr(transparent)]
+        struct BlockPtr(*const c_void);
+
+        unsafe impl objc2::encode::Encode for BlockPtr {
+            const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Block;
+        }
+
         if let Some(event_class) = AnyClass::get(c"NSEvent") {
             let _: *mut AnyObject = unsafe {
                 msg_send![
                     event_class,
                     addLocalMonitorForEventsMatchingMask: MOTION_MASK,
-                    handler: (&raw const BLOCK).cast::<c_void>()
+                    handler: BlockPtr((&raw const BLOCK).cast::<c_void>())
                 ]
             };
         }
@@ -560,5 +567,14 @@ mod tests {
         );
         assert_eq!(err_disassoc, Err(-2));
         assert!(ops.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mouse_motion_monitor_installs_with_valid_objc_block_signature() {
+        // Exercises objc2's debug-build Objective-C type-encoding verification against AppKit's
+        // live `+[NSEvent addLocalMonitorForEventsMatchingMask:handler:]` method signature (`@?`).
+        super::ensure_mouse_motion_monitor();
+        let _ = super::native_mouse_motion_count();
     }
 }
