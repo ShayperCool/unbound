@@ -618,9 +618,8 @@ def recipes(release):
     R['droppedparams'] = guarded(jsonl('capture.jsonl'))
     R['spriteimport'] = guarded(jsonl('sprites.jsonl'))
     R['lightmapuvs'] = guarded(lambda runs: [single_ref(), f'{runs}/lightmapuvs.jsonl', '--uv2', '--expect',
-                                             'Cube,Multi,Pieces,Sphere,Ico,Barrel,Rock,Compound,Twins,Grid,TwoUV,Cylinder,'
+                                             'Cube,Multi,Pieces,Sphere,Ico,Barrel,Rock,Compound,Twins,Grid,TwoUV,Cylinder,Organic,'
                                              'BowTie,Doubled,Fin,FlatQuad,FlatTri,Flipped,Folded,Lines,Pinch,Slivers,SphereFin,WeldQuad,default',
-                                             '--recorded', 'Hard30/Organic,NoWeld/Organic',
                                              '--expect-variants', 'Calc,Default,Distort,Hard30,Manual,Off,Raw,RawOff,Repair,RepairOff,Names,'
                                              'OptPolygons,OptVertices,OldOptOff,OldOptOn,NoWeld,NoWeldOff,NoWeldRaw,NormImport,NormCalc,NormCalc30,NormCalc180,NormLegacy,NormUnweighted,'
                                              'NormArea,NormAngle,NormGroups,NormFromAngle,NormNoSplit,NormNone'])

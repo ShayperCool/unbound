@@ -73,9 +73,8 @@ larger ones (simplified first, segmented on the simplified copy and refined back
 charts that touch or overlap themselves, degenerate triangles and non-manifold edges and
 vertices. Cube, Multi, Pieces, Sphere, Ico, Barrel, Rock, Compound and Twins, plus Cylinder after
 n-gon triangulation, Grid and TwoUV match in every variant (vertex count and UV2 per corner), and
-so do the twelve Repair models. Organic matches in five of its six unwrap variants; in Hard30 four
-single-triangle charts of equal size are packed in each other's places (968 triangles, 12 corners
-differ by up to 0.034). Imported normals are normalized and attributes split with the measured
+so do the twelve Repair models, and Organic matches in all six unwrap variants (including Hard30,
+968 triangles). Imported normals are normalized and attributes split with the measured
 thresholds. The Torus (an OBJ file, its mesh named `default`) matches in every variant.
 
 ## Mesh optimization order
@@ -87,9 +86,8 @@ order alone reorders each sub-mesh's triangles and keeps the vertices, including
 triangle uses; vertex order alone keeps the triangles, renumbers the vertices in the order the
 triangles first use them and drops the unused point; everything does both. Unbound reproduces the
 order: every record of every variant matches the Editor in triangles, vertices, UV and UV2 by
-index, except Hard30/Organic (the packing tie above, passed to the gate as `--recorded`). The gate
-(`tools/agents/suite.py`) judges all of that for every variant; normals are compared by
-`compare_normals.py`.
+index (zero recorded residuals). The gate (`tools/agents/suite.py`) judges all of that for every
+variant; normals are compared by `compare_normals.py`.
 
 OldOptOff and OldOptOn hold Cylinder, Multi and FlatPoly with metas as Unity 2018 wrote them
 (`optimizeMeshForGPU` instead of the flags). The reference shows: with it off the meshes equal
@@ -103,9 +101,8 @@ NoWeld, NoWeldOff and NoWeldRaw hold Cube, Cylinder, Multi, Organic, Pieces, Two
 WeldTri), Slivers and Fin with `weldVertices` off: unwrapped with the defaults, not unwrapped, and
 not unwrapped with mesh optimization off. The reference shows (Unity 6000.0.71f1) that the
 meshes still get their UV2, a little different from the welded ones where points share a
-position. Unbound gives the unwrap every point as its own and matches 44 of the 45 records by
-index; in NoWeld/Organic two single-triangle charts of equal size are packed in each other's
-places (6 values 0.067 apart, passed to the gate as `--recorded`).
+position. Unbound gives the unwrap every point as its own and matches all 45 records by index
+(including NoWeld/Organic).
 
 ## Mesh and object names
 
