@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/shadersubselection/run.py gate"
+  ],
+  "summary": "shadersubselection.*: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Graphics/ShaderPasses.cs",
+    "managed/UnityEngine/Graphics/ShaderDeclarations.cs",
+    "managed/UnityEngine/Graphics/Material.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "crates/unbound/src/declarations.rs",
+    "crates/unbound-app/src/shaderlab.rs",
+    "crates/unbound-app/src/materials.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "tests/projects/shadersubselection/"
+  ]
+}
