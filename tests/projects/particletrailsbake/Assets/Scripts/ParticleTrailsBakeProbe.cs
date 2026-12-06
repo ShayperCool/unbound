@@ -1225,6 +1225,27 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             }
         }
 
+        // 2h2. Small nonzero Hierarchy scale (0.001, 0.0003) preserves unit normals and tangents on Local-aligned Mesh
+        foreach (var (sTag, sVal) in new[] { ("0001", 0.001f), ("00003", 0.0003f) })
+        {
+            var ps = MakeSystem("bakemesh_small_scale_" + sTag, (s, r) =>
+            {
+                var m = s.main;
+                m.simulationSpace = ParticleSystemSimulationSpace.Local;
+                m.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = m_Tetra;
+                r.alignment = ParticleSystemRenderSpace.Local;
+            });
+            ps.transform.localScale = new Vector3(sVal, sVal, sVal);
+            Emit(ps, Vector3.zero, Vector3.zero, size: 1f, seed: 422u);
+            var ms = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeMesh(ms, m_AltCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+            RecordMesh("bakemesh.smallScale.Local.Hierarchy." + sTag + ".rs", ms, includeTangents: true);
+            DestroyImmediate(ms);
+            DestroyImmediate(ps.gameObject);
+        }
+
         // 2i. VerticalBillboard & Billboard with camera pointing away (depth <= 0) vs facing camera
         {
             var awayGo = new GameObject("AwayCam");
@@ -1342,11 +1363,12 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
                 DestroyImmediate(ps.gameObject);
             }
 
-            // Small nonzero velocities and near-parallel +Z/-Z velocities preserve orientation (vs zero/exact-Z fallback)
+            // Small nonzero, overflow, and near-parallel +Z/-Z velocities (vs zero/exact-Z fallback)
             foreach (var (vTag, vel) in new[]
             {
                 ("smallY1e8", new Vector3(0f, 1e-8f, 0f)),
                 ("smallY1e6", new Vector3(0f, 1e-6f, 0f)),
+                ("overflow1e20", new Vector3(0f, 1e20f, 0f)),
                 ("nearZpos", new Vector3(1e-5f, 2e-5f, 1f)),
                 ("nearZneg", new Vector3(1e-5f, 2e-5f, -1f)),
                 ("exactZpos", new Vector3(0f, 0f, 1f)),
