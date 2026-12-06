@@ -53,6 +53,11 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 var pointCount = manifold.PointCount;
                 Debug.Assert(pointCount > 0);
 
+                bool noResponseA = (fixtureB.ForceSendLayers & fixtureA.LayerBit) == 0
+                    || (fixtureA.ForceReceiveLayers & fixtureB.LayerBit) == 0;
+                bool noResponseB = (fixtureA.ForceSendLayers & fixtureB.LayerBit) == 0
+                    || (fixtureB.ForceReceiveLayers & fixtureA.LayerBit) == 0;
+
                 ref var vc = ref velocityConstraints[i];
                 vc.Friction = contact.Friction;
                 vc.Restitution = contact.Restitution;
@@ -66,6 +71,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 vc.MotionMaskB = bodyB.MotionMask;
                 vc.InvIa = bodyA.InverseInertia;
                 vc.InvIb = bodyB.InverseInertia;
+                vc.NoResponseA = noResponseA;
+                vc.NoResponseB = noResponseB;
                 vc.ContactIndex = i;
                 vc.PointCount = pointCount;
                 vc.K.SetZero();
@@ -82,8 +89,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 pc.LocalCenterB = bodyB.Sweep.LocalCenter;
                 pc.InvIa = bodyA.InverseInertia;
                 pc.InvIb = bodyB.InverseInertia;
-                pc.NoResponseA = contact.NoResponseA;
-                pc.NoResponseB = contact.NoResponseB;
+                pc.NoResponseA = noResponseA;
+                pc.NoResponseB = noResponseB;
                 pc.LocalNormal = manifold.LocalNormal;
                 pc.LocalPoint = manifold.LocalPoint;
                 pc.PointCount = pointCount;
@@ -269,9 +276,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
                 // Unbound: a body the contact gives no force to (Collider2D force layers) keeps the
                 // effective masses above but takes none of the impulses.
-                var contact = _contacts[vc.ContactIndex];
-                if (contact.NoResponseA) { vc.InvMassA = 0f; vc.InvIa = 0f; }
-                if (contact.NoResponseB) { vc.InvMassB = 0f; vc.InvIb = 0f; }
+                if (vc.NoResponseA) { vc.InvMassA = 0f; vc.InvIa = 0f; }
+                if (vc.NoResponseB) { vc.InvMassB = 0f; vc.InvIb = 0f; }
             }
         }
 

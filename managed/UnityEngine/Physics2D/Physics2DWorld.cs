@@ -764,6 +764,9 @@ namespace Unbound.Runtime
                     IsSensor = c.m_IsTrigger,
                     UserData = c,
                 });
+                fixture.LayerBit = 1 << c.m_Layer;
+                fixture.ForceSendLayers = c.m_ForceSendLayers;
+                fixture.ForceReceiveLayers = c.m_ForceReceiveLayers;
                 c.m_Fixtures.Add(fixture);
             }
             s_ShapeBuffer.Clear();
@@ -815,6 +818,36 @@ namespace Unbound.Runtime
             foreach (var f in c.m_Fixtures) f.Refilter();
             var world = SpaceOf(c).World;
             if (world != null) world.HasNewContacts = true;
+        }
+
+        internal static void SyncForceMasks(Collider2D c)
+        {
+            int layerBit = 1 << (c.m_GameObject != null ? c.m_GameObject.m_Layer : 0);
+            var fixtures = c.m_Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                var f = fixtures[i];
+                f.LayerBit = layerBit;
+                f.ForceSendLayers = c.m_ForceSendLayers;
+                f.ForceReceiveLayers = c.m_ForceReceiveLayers;
+            }
+        }
+
+        /// <summary>Updates fixture force masks, refilters contacts, and on the measured release
+        /// wakes an attached non-static body (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/forcelayers2d runtime/sleep*).</summary>
+        internal static void RecalculateContacts(Collider2D c, bool refilterUnmeasured)
+        {
+            using (Enter(SpaceOf(c)))
+            {
+                if (s_World == null) return;
+                bool measured = Compat.Physics2DSimulationMeasured;
+                if (measured || refilterUnmeasured) FlushCurrent();
+                SyncForceMasks(c);
+                if (measured || refilterUnmeasured) Refilter(c);
+                if (measured && c.m_AttachedBody?.m_Body is { } rb && rb.BodyType != BodyType.StaticBody)
+                    rb.IsAwake = true;
+            }
         }
 
         /// <summary>Rebuilds contact capture state after <see cref="Collider2D.contactCaptureLayers"/>
@@ -916,6 +949,7 @@ namespace Unbound.Runtime
                 if (go.m_Layer != c.m_Layer)
                 {
                     c.m_Layer = go.m_Layer;
+                    SyncForceMasks(c);
                     if (s_MeasuredSimulation && c.m_AttachedBody?.m_Body is { } layerBody && layerBody.BodyType != BodyType.StaticBody)
                         layerBody.IsAwake = true;
                     Refilter(c);
@@ -1399,6 +1433,26 @@ namespace Unbound.Runtime
             // tests/projects/cookingforcesvideo effector.*.maskAincludeB).
             bool? effector = Physics2DEffectors.LayerDecision(a, b, layerA, layerB);
             if (effector == false) return false;
+            if (Compat.Physics2DSimulationMeasured && effector == null)
+            {
+                // Matches the Unity 6000.0.71f1 Editor (tests/projects/forcelayers2d
+                // interact/overridePriority*): each side applies its include/exclude masks
+                // over the layer collision matrix; any non-zero include or exclude mask counts
+                // as an override even when it names only unrelated layers, and equal priorities
+                // that disagree produce no contact.
+                int incA = a.m_IncludeLayers | (rbA != null ? rbA.m_IncludeLayers : 0);
+                int excA = a.m_ExcludeLayers | (rbA != null ? rbA.m_ExcludeLayers : 0);
+                int incB = b.m_IncludeLayers | (rbB != null ? rbB.m_IncludeLayers : 0);
+                int excB = b.m_ExcludeLayers | (rbB != null ? rbB.m_ExcludeLayers : 0);
+                bool allowA = (((Physics2D.GetLayerCollisionMask(layerA) | incA) & ~excA) & (1 << layerB)) != 0;
+                bool allowB = (((Physics2D.GetLayerCollisionMask(layerB) | incB) & ~excB) & (1 << layerA)) != 0;
+                if (allowA == allowB) return allowA;
+                bool hasA = (incA | excA) != 0;
+                bool hasB = (incB | excB) != 0;
+                if (hasA != hasB) return hasA ? allowA : allowB;
+                if (a.m_LayerOverridePriority == b.m_LayerOverridePriority) return false;
+                return a.m_LayerOverridePriority > b.m_LayerOverridePriority ? allowA : allowB;
+            }
             bool? decisionA = LayerDecision(a, rbA, layerB);
             bool? decisionB = LayerDecision(b, rbB, layerA);
             if (decisionA == null && decisionB == null) return effector ?? !Physics2D.GetIgnoreLayerCollision(layerA, layerB);
@@ -1588,30 +1642,12 @@ namespace Unbound.Runtime
                 pair.RemovalExit = s_Removing;
             }
 
-            /// <summary>Collider2D force layers (tests/projects/forcelayers2d, Unity 6000.0.71f1): a
-            /// body takes the contact's impulses only when the other collider sends to its
-            /// collider's layer and its own collider receives from the other's. The contact is solved
-            /// with both bodies' masses and stays, touching and reporting; a body that takes none is
-            /// not moved by it (a body falls through the ground; one circle stops against another
-            /// that takes none, its approach halving each solver iteration, or carries along one it
-            /// takes none from). ContactPoint2D's impulses are the solver's, growing while it pushes
-            /// in vain, as the Editor reports them (not those "that would have been applied" without
-            /// the layers, as the Scripting API says).</summary>
-            static void ApplyForceLayers(Contact contact, Collider2D a, Collider2D b)
-            {
-                int layerA = a.gameObject.layer, layerB = b.gameObject.layer;
-                contact.NoResponseA = (b.m_ForceSendLayers & (1 << layerA)) == 0 || (a.m_ForceReceiveLayers & (1 << layerB)) == 0;
-                contact.NoResponseB = (a.m_ForceSendLayers & (1 << layerB)) == 0 || (b.m_ForceReceiveLayers & (1 << layerA)) == 0;
-            }
-
             public void PreSolve(Contact contact, in Manifold oldManifold)
             {
                 using var scope = Enter(m_Owner);
-                contact.NoResponseA = contact.NoResponseB = false;
                 var a = contact.FixtureA.UserData as Collider2D;
                 var b = contact.FixtureB.UserData as Collider2D;
                 if (a == null || b == null) return;
-                ApplyForceLayers(contact, a, b);
                 // Match Unity 6000.0.71f1 (tests/projects/contactcapturelayers2d layerChange/slideOutOfCapture
                 // and slideIntoCapture): only contacts captured at BeginContact that still pass the current
                 // capture masks run PreSolve effectors or refresh ContactObservation; an already-captured

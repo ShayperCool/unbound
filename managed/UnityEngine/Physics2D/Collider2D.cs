@@ -406,6 +406,7 @@ namespace UnityEngine
             set
             {
                 m_ForceSendLayers = value;
+                if (m_Registered) W.RecalculateContacts(this, refilterUnmeasured: false);
             }
         }
 
@@ -415,6 +416,7 @@ namespace UnityEngine
             set
             {
                 m_ForceReceiveLayers = value;
+                if (m_Registered) W.RecalculateContacts(this, refilterUnmeasured: false);
             }
         }
 
@@ -443,8 +445,7 @@ namespace UnityEngine
         void RefilterIfRegistered()
         {
             if (!m_Registered) return;
-            W.Flush();
-            W.Refilter(this);
+            W.RecalculateContacts(this, refilterUnmeasured: true);
         }
 
         internal Rigidbody2D FindMaterialBody()

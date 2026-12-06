@@ -286,7 +286,7 @@ namespace UnityEngine
                     var points = new System.Numerics.Vector2[path.Length];
                     for (int i = 0; i < points.Length; i++) points[i] = measured ? W.ToB2(path[i]) : ToBody(toBody, path[i]);
                     if (points.Length < 3) { dropped++; continue; }
-                    var chain = new ChainShape();
+                    var chain = new ChainShape { OneSided = !measured };
                     chain.CreateLoop(points);
                     chain.Radius = B2Settings.PolygonRadius + radius;
                     shapes.Add(chain);

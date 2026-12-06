@@ -107,6 +107,11 @@ namespace Unbound.Box2D.Dynamics
         /// </summary>
         public object UserData { get; set; }
 
+        /// <summary>Unbound: collider layer bit and force send/receive masks read by the contact solver.</summary>
+        internal int LayerBit = 1;
+        internal int ForceSendLayers = -1;
+        internal int ForceReceiveLayers = -1;
+
         /// Get the type of the child shape. You can use this to down cast to the concrete shape.
         /// @return the shape type.
         public ShapeType ShapeType => Shape.ShapeType;
