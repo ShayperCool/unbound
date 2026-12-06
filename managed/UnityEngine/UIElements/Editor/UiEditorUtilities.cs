@@ -71,7 +71,7 @@ namespace UnityEngine.UIElements
                 var platform = Application.platform;
                 return platform == RuntimePlatform.OSXEditor
                     || platform == RuntimePlatform.OSXPlayer
-                    || s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+                    || (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && s_EnableOSXContextualMenuEventsOnNonOSXPlatforms);
             }
         }
 

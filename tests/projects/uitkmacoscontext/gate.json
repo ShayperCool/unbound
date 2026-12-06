@@ -7,6 +7,8 @@
     "managed/UnityEngine/UIElements/Controls/ContextualMenu.cs",
     "managed/UnityEngine/UIElements/Controls/MultiColumn.cs",
     "managed/UnityEngine/UIElements/Editor/UiEditorUtilities.cs",
+    "managed/UnityEngine/UIElements/StyleValues.cs",
+    "managed/UnityEngine/UIElements/Uxml/UxmlMultiColumn.cs",
     "managed/UnityEngine/UIElements/Uxml/VisualTreeAsset.cs",
     "managed/UnityEngine/Editor/EditorWindow.cs",
     "managed/UnityEngine/Runtime/Compat.cs",

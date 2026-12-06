@@ -45,6 +45,36 @@ namespace UnityEngine.Tests
             return probe.pressedButtons;
         }
 
+        sealed class RecordingLogHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+
+            public RecordingLogHandler(ILogHandler inner) => m_Inner = inner;
+
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                Entries.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+                m_Inner?.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(Exception exception, Object context)
+            {
+                Entries.Add((LogType.Exception, exception?.Message ?? string.Empty));
+                m_Inner?.LogException(exception, context);
+            }
+        }
+
+        static List<(LogType Type, string Message)> CaptureLogs(Action action)
+        {
+            var prev = Debug.unityLogger.logHandler;
+            var handler = new RecordingLogHandler(prev);
+            Debug.unityLogger.logHandler = handler;
+            try { action(); }
+            finally { Debug.unityLogger.logHandler = prev; }
+            return handler.Entries;
+        }
+
         static VisualTreeAsset ImportUxml(string name, string body, Dictionary<string, VisualTreeAsset> templates = null)
         {
             var asset = ScriptableObject.CreateInstance<VisualTreeAsset>();
@@ -82,6 +112,13 @@ namespace UnityEngine.Tests
             UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms();
             try
             {
+                bool nativeOsx = Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer;
+                if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && !nativeOsx)
+                {
+                    Assert.False(UIElementsUtility.isOSXContextualMenuPlatform);
+                    Assert.False(ContextualMenuManipulator.isOSXContextualMenuPlatform);
+                    return;
+                }
                 Assert.True(UIElementsUtility.isOSXContextualMenuPlatform);
                 Assert.True(ContextualMenuManipulator.isOSXContextualMenuPlatform);
 
@@ -356,7 +393,7 @@ namespace UnityEngine.Tests
             ", new Dictionary<string, VisualTreeAsset> { ["HdrTpl"] = hdrTpl, ["CellTpl"] = cellTpl });
 
             var root = new VisualElement();
-            vta.CloneTree(root);
+            var logs = CaptureLogs(() => vta.CloneTree(root));
 
             var mlv = root.Q<MultiColumnListView>("mlv");
             var mlvEmpty = root.Q<MultiColumnListView>("mlvEmpty");
@@ -373,6 +410,10 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, plain.childCount);
                 return;
             }
+
+            // Duplicate <Columns> and <SortColumnDescriptions> emit Unity's multiple-UxmlObjects warning.
+            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns"));
+            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions"));
 
             Assert.Equal(ColumnSortingMode.Default, mlv.sortingMode);
             Assert.NotNull(mlv.viewController);
@@ -478,9 +519,40 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void MissingColumnTemplateReferencesEmitDiagnostics()
+        {
+            if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) return;
+
+            var vta = ImportUxml("MissingColumnTemplates", @"
+                <ui:MultiColumnListView name=""mlv"">
+                    <ui:Columns>
+                        <ui:Column name=""missing"" header-template=""MissingHeader.uxml"" cell-template=""MissingCell.uxml"" />
+                        <ui:Column name=""empty"" header-template="""" cell-template=""   "" />
+                    </ui:Columns>
+                </ui:MultiColumnListView>");
+
+            var root = new VisualElement();
+            var logs = CaptureLogs(() => vta.CloneTree(root));
+
+            var mlv = root.Q<MultiColumnListView>("mlv");
+            Assert.Equal(2, mlv.columns.Count);
+            Assert.Null(mlv.columns[0].headerTemplate);
+            Assert.Null(mlv.columns[0].makeHeader);
+            Assert.Null(mlv.columns[0].cellTemplate);
+            Assert.Null(mlv.columns[0].makeCell);
+            Assert.Null(mlv.columns[1].headerTemplate);
+            Assert.Null(mlv.columns[1].cellTemplate);
+
+            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingHeader.uxml"));
+            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingCell.uxml"));
+            Assert.Equal(2, logs.Count(l => l.Type == LogType.Warning && l.Message.Contains("The specified URL is empty or invalid")));
+        }
+
+        [Fact]
         public void UnmeasuredReleaseFamilyRetainsLegacyBehavior()
         {
-            using (TestRelease.Unmeasured())
+            bool wasEnabled = UIElementsUtility.s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+            using (TestRelease.Pin(TestRelease.Unmeasured))
             {
                 var vta = ImportUxml("UnmeasuredCols", @"
                     <ui:MultiColumnListView name=""mlv"">
@@ -492,6 +564,46 @@ namespace UnityEngine.Tests
                 var mlv = root.Q<MultiColumnListView>("mlv");
                 Assert.Empty(mlv.columns);
                 Assert.Empty(mlv.sortColumnDescriptions);
+
+                // Under an unmeasured release family, the non-OSX override stays gated off and
+                // non-macOS panels retain release-time triggering.
+                UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms();
+                try
+                {
+                    bool nativeOsx = Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer;
+                    Assert.Equal(nativeOsx, UIElementsUtility.isOSXContextualMenuPlatform);
+                    if (!nativeOsx)
+                    {
+                        var mgr = new RecordingMenuManager();
+                        using var panel = new Panel(null, ContextType.Editor, EventDispatcher.CreateDefault(), null)
+                        {
+                            contextualMenuManager = mgr
+                        };
+                        var el = new VisualElement();
+                        panel.visualTree.Add(el);
+                        el.AddManipulator(new ContextualMenuManipulator(e => e.menu.AppendAction("A", null)));
+
+                        using (var dn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(5, 5), 1)))
+                        {
+                            dn.target = el;
+                            el.SendEvent(dn);
+                            Assert.False(dn.isPropagationStopped);
+                        }
+                        Assert.Empty(mgr.Shown);
+
+                        using (var up = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(5, 5), 1)))
+                        {
+                            up.target = el;
+                            el.SendEvent(up);
+                            Assert.True(up.isPropagationStopped);
+                        }
+                        Assert.Equal(new[] { "1:PointerUpEvent" }, mgr.Shown);
+                    }
+                }
+                finally
+                {
+                    if (!wasEnabled) UIElementsUtility.ResetOSXContextualMenuEventsOnNonOSXPlatforms();
+                }
             }
         }
     }
