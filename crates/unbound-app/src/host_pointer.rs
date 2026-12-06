@@ -153,6 +153,94 @@ pub(crate) fn appkit_screen_to_quartz(
     (screen_x, main_display_height - screen_y)
 }
 
+/// Number of native mouse-motion events (`MouseMoved` / `*MouseDragged`) observed by AppKit
+/// on macOS, including events whose `deltaX`/`deltaY` are both zero (which winit drops before
+/// emitting `DeviceEvent::MouseMotion`). Returns `0` on platforms that do not install a monitor.
+pub(crate) fn native_mouse_motion_count() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        NATIVE_MOUSE_MOTION_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "macos")]
+static NATIVE_MOUSE_MOTION_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn ensure_mouse_motion_monitor() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use std::ffi::{c_char, c_void};
+    use std::sync::Once;
+
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // NSEventTypeMouseMoved (5) | LeftMouseDragged (6) | RightMouseDragged (7) |
+        // OtherMouseDragged (27) — the exact event types winit forwards as MouseMotion.
+        const MOTION_MASK: u64 = (1u64 << 5) | (1u64 << 6) | (1u64 << 7) | (1u64 << 27);
+        const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+        const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
+
+        #[repr(C)]
+        struct BlockDescriptor {
+            reserved: usize,
+            size: usize,
+            signature: *const c_char,
+        }
+        unsafe impl Sync for BlockDescriptor {}
+
+        #[repr(C)]
+        struct GlobalBlock {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(*mut c_void, *mut AnyObject) -> *mut AnyObject,
+            descriptor: *const BlockDescriptor,
+        }
+        unsafe impl Sync for GlobalBlock {}
+
+        unsafe extern "C" {
+            static _NSConcreteGlobalBlock: c_void;
+        }
+
+        unsafe extern "C" fn on_mouse_motion(
+            _block: *mut c_void,
+            event: *mut AnyObject,
+        ) -> *mut AnyObject {
+            NATIVE_MOUSE_MOTION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            event
+        }
+
+        static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+            reserved: 0,
+            size: std::mem::size_of::<GlobalBlock>(),
+            signature: c"@16@?0@8".as_ptr(),
+        };
+        static BLOCK: GlobalBlock = GlobalBlock {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+            reserved: 0,
+            invoke: on_mouse_motion,
+            descriptor: &raw const DESCRIPTOR,
+        };
+
+        if let Some(event_class) = AnyClass::get(c"NSEvent") {
+            let _: *mut AnyObject = unsafe {
+                msg_send![
+                    event_class,
+                    addLocalMonitorForEventsMatchingMask: MOTION_MASK,
+                    handler: (&raw const BLOCK).cast::<c_void>()
+                ]
+            };
+        }
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn appkit_warp(
     view: *mut std::ffi::c_void,
@@ -164,6 +252,8 @@ fn appkit_warp(
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    ensure_mouse_motion_monitor();
 
     #[repr(C)]
     #[derive(Clone, Copy)]

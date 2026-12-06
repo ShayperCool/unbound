@@ -145,9 +145,12 @@ struct Driver {
     /// frame's `FrameInput` so input backends exclude the warp jump while keeping physical motion.
     applied_warp: Option<Vec2>,
     /// Cumulative Quartz display-point jump `(new_qx - old_qx, new_qy - old_qy)` from locked macOS
-    /// warps since the last raw mouse motion event; subtracted once from the first non-zero locked
-    /// raw motion delta so Quartz's warp-induced delta jump is excluded while keeping real motion.
+    /// warps since the last raw mouse motion event; subtracted once from the first locked motion
+    /// event frame so Quartz's warp-induced delta jump is excluded while keeping real motion.
     pending_locked_warp_jump: Option<Vec2>,
+    /// Native AppKit mouse-motion event counter snapshot taken on the last frame or locked warp,
+    /// used to detect single zero-delta native motion events dropped by winit before Bevy sees them.
+    locked_warp_motion_seq: u64,
 }
 
 impl Driver {
@@ -283,6 +286,7 @@ pub fn run(
         mac_warp_measured: options.mac_warp_measured,
         applied_warp: None,
         pending_locked_warp_jump: None,
+        locked_warp_motion_seq: 0,
     });
     app.insert_resource(RunSettings {
         screenshot: options.screenshot.clone(),
@@ -533,8 +537,12 @@ fn drive(
     let cursor_locked = cursors
         .single()
         .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked);
+    let motion_seq = host_pointer::native_mouse_motion_count();
+    let saw_native_motion = motion_seq != driver.locked_warp_motion_seq;
+    driver.locked_warp_motion_seq = motion_seq;
     let raw_motion = accumulate_locked_raw_motion(
         mouse_motion.read().map(|event| event.delta),
+        saw_native_motion,
         cursor_locked,
         &mut driver.pending_locked_warp_jump,
     );
@@ -631,6 +639,8 @@ fn drive(
                         if jump != Vec2::ZERO {
                             let prev = driver.pending_locked_warp_jump.unwrap_or(Vec2::ZERO);
                             driver.pending_locked_warp_jump = Some(prev + jump);
+                            driver.locked_warp_motion_seq =
+                                host_pointer::native_mouse_motion_count();
                         }
                     }
                 }
@@ -746,15 +756,18 @@ impl CursorImages {
 }
 
 /// Sums a frame's raw mouse-motion events and removes a macOS Quartz warp-induced displacement
-/// once when at least one motion event arrives while locked (including frames whose events sum
-/// to zero), preserving any genuine physical mouse motion in the frame.
+/// once when at least one motion event arrives while locked — whether reported via Bevy's
+/// `MouseMotion` stream (including multi-event zero-sum frames) or observed directly on macOS
+/// AppKit via `saw_native_motion` (a single zero-delta `NSEvent` dropped by winit) — preserving
+/// any genuine physical mouse motion in the frame.
 fn accumulate_locked_raw_motion(
     events: impl IntoIterator<Item = Vec2>,
+    saw_native_motion: bool,
     locked: bool,
     pending_warp_jump: &mut Option<Vec2>,
 ) -> Vec2 {
     let mut delta = Vec2::ZERO;
-    let mut saw_event = false;
+    let mut saw_event = saw_native_motion;
     for event_delta in events {
         delta += event_delta;
         saw_event = true;
@@ -1191,26 +1204,27 @@ mod warp_cursor_tests {
     }
 
     #[test]
-    fn locked_raw_motion_subtracts_quartz_warp_jump_once_including_zero_sum_frames() {
+    fn locked_raw_motion_subtracts_quartz_warp_jump_once_including_zero_sum_and_zero_delta_events()
+    {
         let mut pending = Some(Vec2::new(120.0, -15.0));
 
         // Frame with no motion events keeps pending jump until a host motion event arrives.
         assert_eq!(
-            accumulate_locked_raw_motion(std::iter::empty(), true, &mut pending),
+            accumulate_locked_raw_motion(std::iter::empty(), false, true, &mut pending),
             Vec2::ZERO
         );
         assert_eq!(pending, Some(Vec2::new(120.0, -15.0)));
 
         // First motion event carries warp jump (120, -15) + physical motion (12, -7) = (132, -22).
         assert_eq!(
-            accumulate_locked_raw_motion([Vec2::new(132.0, -22.0)], true, &mut pending),
+            accumulate_locked_raw_motion([Vec2::new(132.0, -22.0)], true, true, &mut pending),
             Vec2::new(12.0, -7.0)
         );
         assert_eq!(pending, None);
 
         // Subsequent motion events pass through unchanged.
         assert_eq!(
-            accumulate_locked_raw_motion([Vec2::new(5.0, -3.0)], true, &mut pending),
+            accumulate_locked_raw_motion([Vec2::new(5.0, -3.0)], true, true, &mut pending),
             Vec2::new(5.0, -3.0)
         );
 
@@ -1222,20 +1236,36 @@ mod warp_cursor_tests {
             accumulate_locked_raw_motion(
                 [Vec2::new(132.0, 0.0), Vec2::new(-132.0, 0.0)],
                 true,
+                true,
                 &mut pending,
             ),
             Vec2::new(-120.0, 0.0)
         );
         assert_eq!(pending, None);
         assert_eq!(
-            accumulate_locked_raw_motion([Vec2::new(5.0, -3.0)], true, &mut pending),
+            accumulate_locked_raw_motion([Vec2::new(5.0, -3.0)], true, true, &mut pending),
             Vec2::new(5.0, -3.0)
+        );
+
+        // Single zero-delta native NSEvent (physical motion cancelled the warp jump inside one
+        // event, so winit dropped DeviceEvent::MouseMotion and Bevy received zero events, while
+        // the AppKit monitor observed the native event): consumes pending jump and reports the
+        // true physical motion (-120, 15), leaving the next movement untouched.
+        pending = Some(Vec2::new(120.0, -15.0));
+        assert_eq!(
+            accumulate_locked_raw_motion(std::iter::empty(), true, true, &mut pending),
+            Vec2::new(-120.0, 15.0)
+        );
+        assert_eq!(pending, None);
+        assert_eq!(
+            accumulate_locked_raw_motion([Vec2::new(7.0, -4.0)], true, true, &mut pending),
+            Vec2::new(7.0, -4.0)
         );
 
         // Unlocking clears any unconsumed pending warp jump.
         pending = Some(Vec2::new(50.0, 40.0));
         assert_eq!(
-            accumulate_locked_raw_motion([Vec2::new(4.0, 2.0)], false, &mut pending),
+            accumulate_locked_raw_motion([Vec2::new(4.0, 2.0)], true, false, &mut pending),
             Vec2::new(4.0, 2.0)
         );
         assert_eq!(pending, None);
