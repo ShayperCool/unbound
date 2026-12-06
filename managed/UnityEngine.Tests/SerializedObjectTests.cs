@@ -155,7 +155,7 @@ namespace UnityEngine.Tests
             Assert.Equal("data", second.name);
             Assert.Equal("Element 1", second.displayName);
             Assert.Equal(2, second.intValue);
-            Assert.Equal(2, second.depth);
+            Assert.Equal(Unbound.Runtime.Compat.SerializedPropertyArrayMeasured ? 1 : 2, second.depth);
             Assert.Equal(3, serialized.FindProperty("numbers.Array.data[2]").intValue);
             Assert.Equal(1, numbers.FindPropertyRelative("Array.data[0]").intValue);
             Assert.Null(numbers.GetArrayElementAtIndex(3));
@@ -264,12 +264,27 @@ namespace UnityEngine.Tests
             var it = serialized.GetIterator();
             Assert.Equal(-1, it.depth);
             while (it.Next(true)) all.Add(it.propertyPath);
-            Assert.Equal(new[]
-            {
-                "m_ObjectHideFlags", "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset", "m_GameObject",
-                "m_Enabled", "m_EditorHideFlags", "m_Script", "m_Name", "m_EditorClassIdentifier",
-                "a", "v", "v.x", "v.y", "list", "list.Array", "list.Array.size", "list.Array.data[0]",
-            }, all);
+            var expectedAll = Unbound.Runtime.Compat.SerializedPropertyArrayMeasured
+                ? new[]
+                {
+                    "m_ObjectHideFlags",
+                    "m_CorrespondingSourceObject", "m_CorrespondingSourceObject.m_FileID", "m_CorrespondingSourceObject.m_PathID",
+                    "m_PrefabInstance", "m_PrefabInstance.m_FileID", "m_PrefabInstance.m_PathID",
+                    "m_PrefabAsset", "m_PrefabAsset.m_FileID", "m_PrefabAsset.m_PathID",
+                    "m_GameObject", "m_GameObject.m_FileID", "m_GameObject.m_PathID",
+                    "m_Enabled", "m_EditorHideFlags",
+                    "m_Script", "m_Script.m_FileID", "m_Script.m_PathID",
+                    "m_Name", "m_Name.Array", "m_Name.Array.size",
+                    "m_EditorClassIdentifier", "m_EditorClassIdentifier.Array", "m_EditorClassIdentifier.Array.size",
+                    "a", "v", "v.x", "v.y", "list", "list.Array", "list.Array.size", "list.Array.data[0]",
+                }
+                : new[]
+                {
+                    "m_ObjectHideFlags", "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset", "m_GameObject",
+                    "m_Enabled", "m_EditorHideFlags", "m_Script", "m_Name", "m_EditorClassIdentifier",
+                    "a", "v", "v.x", "v.y", "list", "list.Array", "list.Array.size", "list.Array.data[0]",
+                };
+            Assert.Equal(expectedAll, all);
 
             var top = new List<string>();
             it = serialized.GetIterator();

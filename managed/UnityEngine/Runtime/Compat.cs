@@ -218,6 +218,13 @@ namespace Unbound.Runtime
         // (tests/projects/importerserialized). Elsewhere it reflects over the managed importer.
         internal static bool ImporterTypeTreesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>SerializedProperty .Array container depth/visibility, ArraySize type name,
+        /// arrayElementType across field/.Array/.Array.size, C# primitive type names, string UTF-8
+        /// char array children, PPtr hidden file/path ID children, hidden array propagation, and
+        /// built-in array fields measured on 6000.0.71f1 (tests/projects/serializedarray). Other
+        /// release families keep the previous behaviour.</summary>
+        internal static bool SerializedPropertyArrayMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Tracker module AudioClip (.mod/.xm/.s3m/.it) lifecycle and download diagnostics
         /// measured on 6000.0.71f1 (tests/projects/audiotracker): synchronous load with warning on
         /// loadInBackground, CompressedInMemory GetData/SetData rejection, compressed download
