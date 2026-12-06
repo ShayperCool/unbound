@@ -1,0 +1,63 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <Template name="HdrTpl" src="HeaderCell.uxml" />
+    <Template name="CellTpl" src="RowCell.uxml" />
+    <ui:MultiColumnListView name="mlvFull" sorting-mode="Default" sorting-enabled="false">
+        <ui:Columns primary-column-name="colB" stretch-mode="Grow" reorderable="false" resizable="false" resize-preview="true">
+            <ui:Column name="colA" title="Title A" width="120px" min-width="50px" max-width="300px" stretchable="true" sortable="false" resizable="false" optional="false" visible="true" binding-path="propA" />
+            <ui:Column name="colB" title="Title B" width="25%" min-width="10%" max-width="60%" visible="false" header-template="HdrTpl" cell-template="CellTpl" />
+            <ui:Column name="colC" title="Default Col" />
+            <ui:Column name="colBareNum" width="80" min-width="auto" max-width="none" />
+            <ui:Column name="colInvalid" width="bad" min-width="bad" max-width="bad" visible="bad" sortable="bad" optional="bad" resizable="bad" stretchable="bad" />
+            <ui:Column name="colUrlTpl" header-template="project://database/Assets/Resources/HeaderCell.uxml" cell-template="project://database/Assets/Resources/RowCell.uxml" />
+        </ui:Columns>
+        <ui:SortColumnDescriptions>
+            <ui:SortColumnDescription column-name="colA" direction="Descending" />
+            <ui:SortColumnDescription column-index="1" direction="Ascending" />
+            <ui:SortColumnDescription />
+            <ui:SortColumnDescription column-index="bad" direction="invalid" />
+            <ui:SortColumnDescription column-name="colB" direction="descending" />
+        </ui:SortColumnDescriptions>
+    </ui:MultiColumnListView>
+    <ui:MultiColumnListView name="mlvSortRun" sorting-mode="Default">
+        <ui:Columns primary-column-name="sKey">
+            <ui:Column name="sKey" title="Key" width="100px" cell-template="CellTpl" />
+            <ui:Column name="sVal" title="Val" width="100px" />
+        </ui:Columns>
+        <ui:SortColumnDescriptions>
+            <ui:SortColumnDescription column-name="sKey" direction="Descending" />
+        </ui:SortColumnDescriptions>
+    </ui:MultiColumnListView>
+    <ui:MultiColumnListView name="mlvEmptyCols" sorting-enabled="true">
+        <ui:Columns stretch-mode="grow" />
+    </ui:MultiColumnListView>
+    <ui:MultiColumnListView name="mlvDupObjects">
+        <ui:Columns primary-column-name="first" stretch-mode="invalid">
+            <ui:Column name="first" title="First" width="90px" />
+            <ui:SortColumnDescription column-name="ignoredInsideCols" />
+        </ui:Columns>
+        <ui:Columns primary-column-name="second">
+            <ui:Column name="second" title="Second" />
+        </ui:Columns>
+        <ui:SortColumnDescriptions>
+            <ui:SortColumnDescription column-name="first" direction="Descending" />
+        </ui:SortColumnDescriptions>
+        <ui:SortColumnDescriptions>
+            <ui:SortColumnDescription column-name="second" direction="Ascending" />
+        </ui:SortColumnDescriptions>
+    </ui:MultiColumnListView>
+    <ui:MultiColumnListView name="mlvNoObjects" />
+    <ui:MultiColumnTreeView name="mtvFull" sorting-mode="Default">
+        <ui:Columns primary-column-name="tName" stretch-mode="GrowAndFill" reorderable="true" resizable="true" resize-preview="false">
+            <ui:Column name="tName" title="Node" width="140px" min-width="60px" />
+            <ui:Column name="tVal" title="Value" width="40%" stretchable="true" cell-template="CellTpl" />
+        </ui:Columns>
+        <ui:SortColumnDescriptions>
+            <ui:SortColumnDescription column-name="tName" direction="Descending" />
+        </ui:SortColumnDescriptions>
+    </ui:MultiColumnTreeView>
+    <ui:VisualElement name="veWithCols">
+        <ui:Columns>
+            <ui:Column name="ignored" />
+        </ui:Columns>
+    </ui:VisualElement>
+</ui:UXML>
