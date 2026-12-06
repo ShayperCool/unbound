@@ -1,6 +1,8 @@
 using System;
 using System.Linq;
 using Unbound.Runtime;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 using Xunit;
 using Object = UnityEngine.Object;
 
@@ -603,6 +605,195 @@ namespace UnityEngine.Tests
             {
                 Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(info2d));
                 Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(infoCube));
+            }
+        }
+
+        [Fact]
+        public void PublicTextureFormatsMapToMeasuredGraphicsFormatsAndSwizzles()
+        {
+            using (TestRelease.Pin("6000.0.71f1"))
+            {
+                Assert.Equal((GraphicsFormat)54, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.Alpha8, false));
+                Assert.Equal((GraphicsFormat)54, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.Alpha8, true));
+                Assert.Equal((GraphicsFormat)88, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ARGB32, false));
+                Assert.Equal((GraphicsFormat)87, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ARGB32, true));
+                Assert.Equal(GraphicsFormat.YUV2, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.YUY2, false));
+                Assert.Equal(GraphicsFormat.YUV2, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.YUY2, true));
+                Assert.Equal(GraphicsFormat.RGBA_DXT1_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.DXT1Crunched, false));
+                Assert.Equal(GraphicsFormat.RGBA_DXT1_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.DXT1Crunched, true));
+                Assert.Equal(GraphicsFormat.RGBA_DXT5_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.DXT5Crunched, false));
+                Assert.Equal(GraphicsFormat.RGBA_DXT5_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.DXT5Crunched, true));
+                Assert.Equal(GraphicsFormat.RGB_ETC_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC_RGB4, false));
+                Assert.Equal(GraphicsFormat.RGB_ETC2_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC_RGB4, true));
+                Assert.Equal(GraphicsFormat.RGB_ETC_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC_RGB4Crunched, false));
+                Assert.Equal(GraphicsFormat.RGB_ETC2_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC_RGB4Crunched, true));
+                Assert.Equal(GraphicsFormat.RGBA_ETC2_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC2_RGBA8Crunched, false));
+                Assert.Equal(GraphicsFormat.RGBA_ETC2_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ETC2_RGBA8Crunched, true));
+                Assert.Equal(GraphicsFormat.RGB_PVRTC_2Bpp_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.PVRTC_RGB2, false));
+                Assert.Equal(GraphicsFormat.RGB_PVRTC_2Bpp_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.PVRTC_RGB2, true));
+                Assert.Equal(GraphicsFormat.RGBA_PVRTC_4Bpp_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.PVRTC_RGBA4, false));
+                Assert.Equal(GraphicsFormat.RGBA_PVRTC_4Bpp_SRGB, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.PVRTC_RGBA4, true));
+
+                // Reverse lookup preserves canonical formats and supports unnamed Alpha8 / ARGB32.
+                Assert.Equal(TextureFormat.Alpha8, GraphicsFormatUtility.GetTextureFormat((GraphicsFormat)54));
+                Assert.Equal(TextureFormat.ARGB32, GraphicsFormatUtility.GetTextureFormat((GraphicsFormat)88));
+                Assert.Equal(TextureFormat.ARGB32, GraphicsFormatUtility.GetTextureFormat((GraphicsFormat)87));
+                Assert.Equal(TextureFormat.BGRA32, GraphicsFormatUtility.GetTextureFormat(GraphicsFormat.B8G8R8A8_UNorm));
+                Assert.Equal(TextureFormat.DXT1, GraphicsFormatUtility.GetTextureFormat(GraphicsFormat.RGBA_DXT1_UNorm));
+                Assert.Equal(TextureFormat.ETC2_RGB, GraphicsFormatUtility.GetTextureFormat(GraphicsFormat.RGB_ETC2_SRGB));
+                Assert.Equal(TextureFormat.ETC2_RGBA8, GraphicsFormatUtility.GetTextureFormat(GraphicsFormat.RGBA_ETC2_SRGB));
+
+                // Unnamed Alpha8 / ARGB32 metadata, linear/sRGB pair and swizzles.
+                Assert.Equal(1u, GraphicsFormatUtility.GetBlockSize((GraphicsFormat)54));
+                Assert.Equal(4u, GraphicsFormatUtility.GetBlockSize((GraphicsFormat)88));
+                Assert.Equal((GraphicsFormat)87, GraphicsFormatUtility.GetSRGBFormat((GraphicsFormat)88));
+                Assert.Equal((GraphicsFormat)88, GraphicsFormatUtility.GetLinearFormat((GraphicsFormat)87));
+                Assert.Equal(FormatSwizzle.FormatSwizzle0, GraphicsFormatUtility.GetSwizzleR(TextureFormat.Alpha8));
+                Assert.Equal(FormatSwizzle.FormatSwizzleR, GraphicsFormatUtility.GetSwizzleA(TextureFormat.Alpha8));
+                Assert.Equal(FormatSwizzle.FormatSwizzleA, GraphicsFormatUtility.GetSwizzleR(TextureFormat.ARGB32));
+                Assert.Equal(FormatSwizzle.FormatSwizzleR, GraphicsFormatUtility.GetSwizzleG(TextureFormat.ARGB32));
+                Assert.Equal(FormatSwizzle.FormatSwizzleG, GraphicsFormatUtility.GetSwizzleB(TextureFormat.ARGB32));
+                Assert.Equal(FormatSwizzle.FormatSwizzleB, GraphicsFormatUtility.GetSwizzleA(TextureFormat.ARGB32));
+
+                // SystemInfo.SupportsTextureFormat keeps YUY2 unsupported and Alpha8/ARGB32 supported.
+                Assert.False(SystemInfo.SupportsTextureFormat(TextureFormat.YUY2));
+                Assert.True(SystemInfo.SupportsTextureFormat(TextureFormat.Alpha8));
+                Assert.True(SystemInfo.SupportsTextureFormat(TextureFormat.ARGB32));
+
+                // RenderTextureFormat.R8 / RG16 keep linear GraphicsFormats for Default read-write;
+                // explicit RenderTextureReadWrite.sRGB in Linear color space promotes to R8_SRGB /
+                // R8G8_SRGB and falls back to R8G8B8A8_SRGB on OpenGLCore/Vulkan.
+                Assert.Equal(GraphicsFormat.R8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.R8, true));
+                Assert.Equal(GraphicsFormat.R8G8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.RG16, true));
+                Assert.Equal(GraphicsFormat.R8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.R8, false));
+                Assert.Equal(GraphicsFormat.R8G8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.RG16, false));
+                var previousSpace = QualitySettings.activeColorSpace;
+                var previousDevice = GraphicsDeviceProfile.Current;
+                try
+                {
+                    GraphicsDeviceProfile.Select("OpenGLCore");
+                    QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                    var r8Default = new RenderTexture(2, 1, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Default) { hideFlags = HideFlags.HideAndDontSave };
+                    var rg16Default = new RenderTexture(2, 1, 0, RenderTextureFormat.RG16, RenderTextureReadWrite.Default) { hideFlags = HideFlags.HideAndDontSave };
+                    var r8Srgb = new RenderTexture(2, 1, 0, RenderTextureFormat.R8, RenderTextureReadWrite.sRGB) { hideFlags = HideFlags.HideAndDontSave };
+                    var rg16Srgb = new RenderTexture(2, 1, 0, RenderTextureFormat.RG16, RenderTextureReadWrite.sRGB) { hideFlags = HideFlags.HideAndDontSave };
+                    try
+                    {
+                        Assert.Equal(GraphicsFormat.R8_UNorm, r8Default.graphicsFormat);
+                        Assert.Equal(GraphicsFormat.R8G8_UNorm, rg16Default.graphicsFormat);
+                        Assert.Equal(GraphicsFormat.R8G8B8A8_SRGB, r8Srgb.graphicsFormat);
+                        Assert.Equal(GraphicsFormat.R8G8B8A8_SRGB, rg16Srgb.graphicsFormat);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(r8Default);
+                        Object.DestroyImmediate(rg16Default);
+                        Object.DestroyImmediate(r8Srgb);
+                        Object.DestroyImmediate(rg16Srgb);
+                    }
+                }
+                finally
+                {
+                    QualitySettings.s_ColorSpace = previousSpace;
+                    GraphicsDeviceProfile.Select(previousDevice.Type.ToString());
+                }
+            }
+
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                // Unmeasured release families keep the earlier fallback table.
+                Assert.Equal(GraphicsFormat.R8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.Alpha8, false));
+                Assert.Equal(GraphicsFormat.B8G8R8A8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.ARGB32, false));
+                Assert.Equal(GraphicsFormat.None, GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.YUY2, false));
+                Assert.Equal(GraphicsFormat.R8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.R8, true));
+                Assert.Equal(GraphicsFormat.R8G8_UNorm, GraphicsFormatUtility.GetGraphicsFormat(RenderTextureFormat.RG16, true));
+            }
+        }
+
+        [Fact]
+        public void SamplesBlueOneFollowsDeviceR8G8SrgbSupport()
+        {
+            var previous = GraphicsDeviceProfile.Current;
+            try
+            {
+                var grey = new[] { new Color32(205, 205, 205, 205) };
+                var dst = new byte[4];
+
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                Assert.True(PixelFormats.SamplesBlueOne(TextureFormat.RG16, 0));
+                Assert.False(PixelFormats.SamplesBlueOne(TextureFormat.RG16, 1));
+                Assert.False(PixelFormats.SamplesBlueOne(TextureFormat.R8, 0));
+                PixelFormats.GpuRgbaFallbackTexels(TextureFormat.RG16, 0, grey, dst);
+                Assert.Equal(new byte[] { 205, 205, 255, 255 }, dst);
+                PixelFormats.GpuRgbaFallbackTexels(TextureFormat.R8, 0, grey, dst);
+                Assert.Equal(new byte[] { 205, 0, 0, 255 }, dst);
+
+                GraphicsDeviceProfile.Select("Vulkan");
+                Assert.True(PixelFormats.SamplesBlueOne(TextureFormat.RG16, 0));
+                PixelFormats.GpuRgbaFallbackTexels(TextureFormat.RG16, 0, grey, dst);
+                Assert.Equal(new byte[] { 205, 205, 255, 255 }, dst);
+
+                // Metal natively supports R8G8_SRGB sampling, so blue stays zero.
+                GraphicsDeviceProfile.Select("Metal");
+                Assert.False(PixelFormats.SamplesBlueOne(TextureFormat.RG16, 0));
+                PixelFormats.GpuRgbaFallbackTexels(TextureFormat.RG16, 0, grey, dst);
+                Assert.Equal(new byte[] { 205, 205, 0, 255 }, dst);
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previous.Type.ToString());
+            }
+        }
+
+        [Fact]
+        public void Texture2DArraySupportsRg16PixelDataRoundTrip()
+        {
+            var array = new Texture2DArray(2, 1, 2, TextureFormat.RG16, false, false) { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                var layer0 = new byte[] { 0x40, 0x80, 0xC0, 0x20 };
+                var layer1 = new byte[] { 0x80, 0xF0, 0x20, 0x60 };
+                array.SetPixelData(layer0, 0, 0);
+                array.SetPixelData(layer1, 0, 1);
+                Assert.Equal(layer0, array.GetPixelData<byte>(0, 0).ToArray());
+                Assert.Equal(layer1, array.GetPixelData<byte>(0, 1).ToArray());
+            }
+            finally { Object.DestroyImmediate(array); }
+        }
+
+        [Fact]
+        public void CopyBlocksAllowsWholeCopyBetweenAstcFallbackAndRgba8()
+        {
+            var previous = GraphicsDeviceProfile.Current;
+            try
+            {
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                var astc = new Texture2D(8, 8, TextureFormat.ASTC_4x4, false, true) { hideFlags = HideFlags.HideAndDontSave };
+                var rgba = new Texture2D(8, 8, TextureFormat.RGBA32, false, true) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    int gpuCopies = 0;
+                    Texture2D.CopyBlocks(astc, 0, 0, 0, -1, -1, rgba, 0, 0, 0, () => gpuCopies++);
+                    Assert.Equal(1, gpuCopies);
+
+                    // Region copies still go through block validation and do not copy across incompatible formats.
+                    Texture2D.CopyBlocks(astc, 0, 0, 0, 4, 4, rgba, 0, 0, 0, () => gpuCopies++);
+                    Assert.Equal(1, gpuCopies);
+
+                    // On a device with native ASTC sampling (Metal), ASTC stays compressed and does not copy to RGBA32.
+                    GraphicsDeviceProfile.Select("Metal");
+                    Texture2D.CopyBlocks(astc, 0, 0, 0, -1, -1, rgba, 0, 0, 0, () => gpuCopies++);
+                    Assert.Equal(1, gpuCopies);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(astc);
+                    Object.DestroyImmediate(rgba);
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previous.Type.ToString());
             }
         }
     }

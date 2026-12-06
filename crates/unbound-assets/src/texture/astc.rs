@@ -403,9 +403,15 @@ mod tests {
             BlockFormat::Astc8x8,
         ] {
             let side = format.footprint();
+            // Invalid LDR ASTC blocks decode to opaque white (Unity 6000.0.71f1,
+            // tests/projects/texturecompression AndroidASTC write.*).
             assert_eq!(
                 decode(&[167; 16], side, side, format),
-                [255, 0, 255, 255].repeat((side * side) as usize)
+                [255, 255, 255, 255].repeat((side * side) as usize)
+            );
+            assert_eq!(
+                decode(&[0; 16], side, side, format),
+                [255, 255, 255, 255].repeat((side * side) as usize)
             );
             let mut seed = 31u64;
             for _ in 0..4096 {
@@ -445,7 +451,7 @@ mod tests {
             assert!(
                 decode(&encoded, 13, 9, format)
                     .chunks_exact(4)
-                    .any(|p| p != [255, 0, 255, 255])
+                    .any(|p| p != [255, 255, 255, 255])
             );
         }
     }

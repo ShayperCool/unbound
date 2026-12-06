@@ -1630,7 +1630,9 @@ impl Importer for TextureImporter {
     // 60: BC1/BC3 blocks whose projected endpoints collapse to one RGB565 value encode the
     //     truncated block mean via the solid-colour table.
     // 61: 24-bit truecolor TGAs with nonzero attribute bits decode as opaque RGB.
-    const VERSION: u32 = 62;
+    // 63: Android HDR RGBM uses ties-to-even byte rounding, BC6H byte reads decode through
+    //     bcdec_rs, and invalid LDR ASTC blocks decode to opaque white.
+    const VERSION: u32 = 63;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).

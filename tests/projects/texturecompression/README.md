@@ -45,20 +45,28 @@ exact values, exact compressed blocks and visually close values are separate mea
 
 | Profile | Exact values / total | Listed residual values |
 |---|---:|---:|
-| Gamma | 8573 / 8663 | 90 |
-| Linear | 8555 / 8663 | 108 |
-| AndroidGamma | 7965 / 8663 | 698 |
-| AndroidLinear | 7952 / 8663 | 711 |
-| AndroidETC2 | 7920 / 8663 | 743 |
-| AndroidASTC | 8303 / 8663 | 360 |
+| Gamma | 8600 / 8663 | 63 |
+| Linear | 8582 / 8663 | 81 |
+| AndroidGamma | 7971 / 8663 | 692 |
+| AndroidLinear | 7958 / 8663 | 705 |
+| AndroidETC2 | 7926 / 8663 | 737 |
+| AndroidASTC | 8316 / 8663 | 347 |
+
+Cache v63 closes 55 further residuals across all six profiles: Android HDR RGBM encoding uses
+round-to-nearest-even (closing all 24 `HdrBC6HQ100`/`HdrBC6HQ49` residuals across the four Android
+profiles), BC6H byte decoding delegates to the float BC6H decoder (`bcdec_rs`) before clamping and
+truncating to bytes (closing all 24 `HdrBC6H*.pixels6` residuals across Gamma and Linear), invalid
+LDR U8 ASTC blocks decode to opaque white (closing 6 `write.*` residuals in `AndroidASTC`), and
+whole-texture GPU copies between an ASTC LDR RGBA8 fallback texture and an uncompressed RGBA8
+texture execute on the GPU while leaving CPU blocks untouched (closing `copy.dxt1torgba32.gpu` in
+`AndroidASTC`).
 
 Since Q836 Android imports produce `EAC_R`, `EAC_RG`, `ETC2_RGBA1`, and uncompressed Automatic 2D
 Default HDR RGBM (`HdrBC6HQ100`, `HdrBC6HQ49`) using Unbound's independent encoders and 11-bit
 UNorm16 GPU decoding for EAC (cache v59), closing 144 listed residuals across the four Android
 profiles (39 each in AndroidGamma/AndroidLinear/AndroidETC2 and 27 in AndroidASTC; before Q836:
-7926/7913/7881/8276 exact values after the float-text fix). Non-exact compressed blocks and the
-1/255 level-0 half-step RGBM boundary on `HdrBC6HQ100`/`HdrBC6HQ49` remain counted as listed
-residuals.
+7926/7913/7881/8276 exact values after the float-text fix). Non-exact compressed blocks remain
+counted as listed residuals.
 
 Since Q479 BC6H blocks decode to floats for CPU reads: a BC6H import's pixels are what its blocks
 decode to (cache v46), a texel read from blocks decodes to floats, and `GetPixels32` truncates
