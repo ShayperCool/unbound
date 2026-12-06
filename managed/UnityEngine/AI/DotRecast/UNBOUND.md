@@ -86,21 +86,31 @@ Altered (marked `Unbound:` in the sources):
 
 - crowd separation and collisions as Unity's: a push of 1.4·(1 − (d/2.5r)²) from more important
   neighbours (half from equals), overlaps resolved by the less important agent alone (half each
-  between equals);
-- off-mesh links as Unity's (`tests/projects/navlinks`): the crossing goes from its start on the
-  NavMesh to the link's own end point (`DtNavMesh.GetOffMeshConnectionPolyEndPoints` also gives
-  the connection's own end), taking half the time its 3D length takes at full speed, and plans
-  along the link at full speed once past the first 15%; the update that ends it carries the agent
-  on past the end at the crossing's velocity for the rest of the update, onto the landing
-  polygon, and the agent leaves at full speed in the direction it moved from the link's end; a
-  straight path starting at a connection's start marks that start as the connection's corner (an
-  agent standing there takes it); an agent reaching a link another agent is on
-  (`DtCrowd.tryEnterConnection`) plans to stand, without avoidance, until it is free;
+  between equals); for 3D box obstacles on 6000.0 (`Compat.NavMeshObstacleShapesMeasured`,
+  `tests/projects/navpath --profile obstacle-shapes`), 2D convex-hull edge contact preserves the
+  clamped endpoint penetration depth while resolving clamped-endpoint contacts along the X axis,
+  normalized via reciprocal multiplication (`1f / len`);
+- off-mesh links as Unity's (`tests/projects/navlinks`, `tests/projects/navpath link.wide`): the
+  crossing goes from its start on the NavMesh (taken from the path's link-entry corner on 6000.0,
+  `DtCrowdConfig.linkEntryFromPathCorner` / `Compat.NavMeshLinkEntryCornerMeasured`) to the link's
+  own end point (`DtNavMesh.GetOffMeshConnectionPolyEndPoints` also gives the connection's own end),
+  taking half the time its 3D length takes at full speed, and plans along the link at full speed once
+  past the first 15%; the update that ends it carries the agent on past the end at the crossing's
+  velocity for the rest of the update, onto the landing polygon, and the agent leaves at full speed
+  in the direction it moved from the link's end; a straight path starting at a connection's start
+  marks that start as the connection's corner (an agent standing there takes it); an agent reaching
+  a link another agent is on (`DtCrowd.tryEnterConnection`) plans to stand, without avoidance, until
+  it is free;
 - `DtOffMeshConnection.costModifier` holds a link's cost modifier, which the engine's query filter
   uses per metre in place of the link's area cost when it is zero or more (navlinks `costhigh`);
 - `FindStraightPath` uses Unity's funnel (`tests/projects/navpath`, navcost route sweeps): the portal
   ends are offsets from the apex with components within 1e-4 counted as zero, put in funnel order
-  (a portal seen reversed has its offsets swapped, not its points: navpath `link.wide` a3);
+  (a portal seen reversed has its offsets swapped, not its points: navpath `link.wide` a3 and
+  `--profile reversed-portal` for reversed ground-to-ground portals); on 6000.0
+  (`DtNavMesh.apexTileFunnelFrame` / `Compat.NavMeshStraightPathApexFrameMeasured`, navpath
+  `place.links`), the funnel evaluates portal offsets in the current apex ground polygon's moved
+  surface frame (and world space on unmoved surfaces and off-mesh connections), updating the active
+  frame after emitting each new apex;
   a corner is made only where the portal lies strictly beyond a side (a path through a portal end
   exactly has none), both sides are tested before either narrows, and a side narrows to an end on
   it or within it; off-mesh connection ends are added where the segment to the next corner
@@ -127,8 +137,11 @@ Altered (marked `Unbound:` in the sources):
   which `NavMesh.Raycast` reports as `NavMeshHit.mask`.
 - `DtNavMeshQuery.Raycast` goes on when its polygon list is full (reported as
   `DT_BUFFER_TOO_SMALL`), records the last polygon it crossed (`DtRaycastHit.lastRef`), and with
-  `UNBOUND_RAYCAST_STRAIGHT_COSTS` weighs the straight ray: each polygon's part of it, up to where
-  it stops, times its cost per metre (Unity's);
+  `UNBOUND_RAYCAST_STRAIGHT_COSTS` weighs the straight ray: on 6000.0
+  (`DtNavMesh.fractionalRaycastStraightCost` / `Compat.NavMeshRaycastFractionalCostMeasured`,
+  `tests/projects/avoidance` `corners`), it accumulates `(tEnd - tStart) * areaCost` over the
+  ray's polygons and scales once by full ray length at exit (other releases retain per-segment
+  cost sums);
 - agents shorten their corridor as Unity's (`tests/projects/navpath` `replan.*`, `place.moved`
   walk): at every update, after finding their corners, a shortcut towards the only corner or
   towards the second when its straight way costs at least 1 and less than the way through the

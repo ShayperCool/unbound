@@ -24,6 +24,7 @@ agree on the mesh (`meshN.vertices` is logged for every level to show it).
 | `place.links` | a 9 m link and a 2 m wide link from a NavMesh of 5.33 m tiles to a copy of it 5 m away, moved, or moved and turned 30 degrees: paths both ways, SamplePosition at the end, an agent crossing |
 | `place.adjacent` | one floor built as two NavMeshes whose bounds meet at a tile edge: whether paths, rays and an agent cross from one to the other, and where each ends past its bounds |
 | `sync.updatePosition` | `updatePosition` turned off while the transform (in Update or LateUpdate), `nextPosition` or a walking agent moves, then on again (and a move right after); transforms moved by script with it on, in Update and LateUpdate: the transform and `nextPosition` right after, in LateUpdate and in the next frames |
+| `funnel.reversed` (`--profile reversed-portal`) | paths crossing a wide link onto a second floor and turning back through a narrow ground-to-ground portal strictly inside the open funnel cone (discriminating offset-only swap from no swap and full swap), an unreversed straight control, reverse crossings, and pure-ground U-turns round a thin central wall |
 
     python3 tests/projects/navpath/run.py editor  --label L              # two Editor captures
     python3 tests/projects/navpath/run.py publish --label L              # both equal: the reference
@@ -79,9 +80,9 @@ Measured (Unity 6000.0.71f1, `Reference/unity-6000.0.71f1.json`):
   alone.
 
 Listed, not gated (`run.py` header): `two.p1`, a line grazing a vertex: the builders place that vertex
-about 2e-6 apart, on either side of the line; where an agent reaching a wide link at the edge of the NavMesh under its start
-crosses it (gb1.2.cur.*); the route past a link's landing (`place.links` m.p.ab, r30.p.ab, r30.w.ab,
-m.w.ba).
+about 2e-6 apart, on either side of the line; `carve.rules` `poly.p47`/`poly.p51` (polygon fan merge tie
+from tile starting vertex). `link.wide` (167/167) and `place.links` (163/163) now match completely and
+are gated.
 
 Q376's runtime raster-bounds correction resolves both initial `replan.topofar` corner-count
 failures: `a.given` and `mask.given` are now 7 in both engines. All 1687 values match the
@@ -146,14 +147,10 @@ are a box above the agent (`boxabove`) and boxes spanning the agent's height exa
 `boxlong`, `boxturn`, `boxscaled`, `boxbig`, `steer.boxmoving`), their bottom a float step above
 the agent's feet and their top at its head: agents walk through those because box clipping keeps
 corners and edge intersections strictly inside `(0, agent.height)`. The same box 0.1 m lower, or
-turned as an FBX root, is avoided. Unbound now reproduces box clipping, 2D convex-hull contact,
-and padded moving segments in velocity sampling for both boxes and capsules; 7222 of 7290 values
-in `obstacle-shapes` are gated and matching. The remaining 68 listed values (`contact.boxtilt.s5`,
-`contact.boxtilt1.s4`, `contact.boxtilt10.s4`, `contact.boxtiltx.s2`, `contact.boxtilt001.s4`,
-`steer.boxmovingsunk.f60..f80`, `steer.boxcarvemovingsunk.f60..f80`) occur where the closest point
-on the ray-intersected hull edge clamps to an endpoint (`t <= 0` or `t >= 1`): Unity 6000.0.71f1
-pushes the agent along `-X` (inward into the box in `boxtilt*.s4` and oscillating in `boxtiltx.s2`),
-whereas Unbound pushes away from the corner vertex so agents are not driven inward.
+turned as an FBX root, is avoided. Unbound reproduces box clipping, 2D convex-hull contact (including
+clamped-endpoint X-axis contact direction and reciprocal contact normalization), and padded moving
+segments in velocity sampling for both boxes and capsules; all 7290 of 7290 values in
+`obstacle-shapes` are gated and matching.
 
 A lying or tilted capsule clips its shaft against the agent's height span with the horizontal cap
 margin `(1 - |axis.y|) * radius`, keeping full radius while the shaft overlaps the agent's height
@@ -165,12 +162,33 @@ the unclipped far endpoint when it still lies within `radius` of the agent's hei
 the half-diagonal of its horizontal extents without a vertical pre-cull (`caprank`, `caprankyaw`,
 `caprankoverhead`). Walking past a lying or tilted capsule adds its clipped endpoints as circles
 and its shaft as a padded moving segment to velocity sampling. Unbound matches every capsule value
-and 7222 of 7290 total values in `obstacle-shapes` (all except the 68 box corner-contact values
-listed above).
+and all 7290 of 7290 total values in `obstacle-shapes`.
 
     UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 python3 tests/projects/navpath/run.py editor --profile obstacle-shapes --label L
     UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 python3 tests/projects/navpath/run.py publish --profile obstacle-shapes --label L
     UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 UNBOUND=<binary> python3 tests/projects/navpath/run.py unbound --profile obstacle-shapes --label L
+
+### Reversed ground portals
+
+The `reversed-portal` profile (scenario `funnel.reversed`, reference
+`Reference/unity-6000.0.71f1/reversed-portal.json`, two byte-identical Linux GPU Editor captures,
+224 values, every value gated) records paths that cross reversed ground-to-ground portals seen from
+the funnel apex:
+
+- Two floors connected by a 4 m wide `NavMeshLinkData` where the path enters the second floor and
+  turns back (`-Z`) through a narrow ground-to-ground portal strictly inside the open funnel cone
+  (`wide.south_right`, `wide.south_left`, `wide.mid_right`, `wide.mid_left`), discriminating
+  Unity's offset-only portal swap from both no-swap and full offset+point swap, alongside
+  `wide.off_start`, an unreversed straight control (`wide.straight_ctrl`), and reverse crossings
+  (`wide.back_right`, `wide.back_left`).
+- Pure-ground U-turns round a thin central wall with a cost strip across the turn (`uturn.right`,
+  `uturn.left`, `uturn.tight`).
+
+All 224 values match Unity 6000.0.71f1.
+
+    UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 python3 tests/projects/navpath/run.py editor --profile reversed-portal --label L
+    UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 python3 tests/projects/navpath/run.py publish --profile reversed-portal --label L
+    UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 UNBOUND=<binary> python3 tests/projects/navpath/run.py unbound --profile reversed-portal --label L
 
 The `layers` diagnostic profile records stacked data separately from the main regression
 reference. Run it with an explicit release and keep its failing output for the follow-up:
