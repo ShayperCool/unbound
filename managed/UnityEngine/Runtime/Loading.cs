@@ -3088,7 +3088,7 @@ namespace Unbound.Runtime
                 if (loaded?.MainObject != null && !loaded.MainObject.m_Destroyed)
                     return loaded.MainObject.GetInstanceID();
                 if (loaded != null && loaded.MainFileId != 0
-                    && s_AssetIds.TryGetValue((guid, loaded.MainFileId), out int unloadedMainId))
+                    && s_AssetIds.TryGetValue((loaded.Guid ?? guid, loaded.MainFileId), out int unloadedMainId))
                     return unloadedMainId;
                 return 0;
             }

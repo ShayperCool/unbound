@@ -742,7 +742,8 @@ Font:
                     Assert.Equal(Color.red, reloadedTex.GetPixel(0, 0));
                     reloadedTex.filterMode = FilterMode.Trilinear;
                     Assert.Equal(FilterMode.Trilinear, tex.filterMode);
-                    // Per-wrapper registration flag is independent on reload wrappers.
+                    // Per-wrapper registration flag is independent on reload wrappers (cleared by ReadSerialized + OnReloadWrapperCreated).
+                    Assert.False(reloadedTex.m_RegisteredGrouped);
                     reloadedTex.SetMipmapLimitGroupInternal("UI");
                     Assert.True(reloadedTex.m_RegisteredGrouped);
 
