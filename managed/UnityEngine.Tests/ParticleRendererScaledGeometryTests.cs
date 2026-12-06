@@ -543,17 +543,55 @@ namespace UnityEngine.Tests
                 Emit(ps, Vector3.zero, Vector3.zero, 1f);
                 var cam = camGo.AddComponent<Camera>();
 
-                // At (1e-13, 1, 0.5), X falls below 1e-6 of max axis and zeroes out -> (0, -0.6, -0.8).
+                // At (1e-13, 1, 0.5) and (5e-7, 1, 0.5), X falls below the singular cutoff -> (0, -0.6, -0.8).
                 ps.transform.localScale = new Vector3(1e-13f, 1f, 0.5f);
                 r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
                 AssertNear(new Vector3(0f, -0.6f, -0.8f), baked.normals[0], 1e-3f);
                 AssertNear(new Vector3(0f, 0.6f, 0.8f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
 
-                // At (1e15, 1, 0.5), Y/Z fall below 1e-6 of X and X's inverse (1e-15) drops below 1e-30 sqr -> zero.
+                ps.transform.localScale = new Vector3(5e-7f, 1f, 0.5f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(new Vector3(0f, -0.6f, -0.8f), baked.normals[0], 1e-3f);
+
+                // At (7e-7, 1, 0.5), X stays above the singular cutoff -> (1, 0, 0).
+                ps.transform.localScale = new Vector3(7e-7f, 1f, 0.5f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(Vector3.right, baked.normals[0], 1e-3f);
+                AssertNear(Vector3.right, new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+
+                // At (1e15, 1, 0.5), Y/Z drop below the singular cutoff and X's inverse (1e-15) drops below 1e-30 sqr -> zero.
                 ps.transform.localScale = new Vector3(1e15f, 1f, 0.5f);
                 r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
                 AssertNear(Vector3.zero, baked.normals[0], 1e-5f);
                 AssertNear(Vector3.zero, new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-5f);
+
+                // Rotated child under collapsed or near-collapsed parent preserves pseudoinverse rotation and scale.
+                var parent = new GameObject("collapsed-parent");
+                try
+                {
+                    ps.transform.SetParent(parent.transform, false);
+                    ps.transform.localRotation = Quaternion.Euler(15f, 30f, -25f);
+                    ps.transform.localScale = Vector3.one;
+
+                    foreach (float px in new[] { 0f, 1e-8f })
+                    {
+                        parent.transform.localScale = new Vector3(px, 1f, 0.5f);
+                        r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                        AssertNear(new Vector3(0f, -0.3902f, -0.9207f), baked.normals[0], 1e-3f);
+                        AssertNear(new Vector3(0f, 0.6139f, 0.7894f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+                    }
+
+                    parent.transform.localScale = new Vector3(0f, 1f, 0.5f);
+                    ps.transform.localScale = new Vector3(2f, 0.5f, 3f);
+                    r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                    AssertNear(new Vector3(0f, -0.7810f, -0.6245f), baked.normals[0], 1e-3f);
+                    AssertNear(new Vector3(0f, -0.4021f, 0.9156f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+                }
+                finally
+                {
+                    ps.transform.SetParent(null, false);
+                    Object.DestroyImmediate(parent);
+                }
             }
             finally
             {
