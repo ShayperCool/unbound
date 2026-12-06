@@ -138,26 +138,52 @@ namespace UnityEngine.Tests
         [Fact]
         public void DisplayDialogComplexValidatesOnMeasuredFamilyAndSkipsOnUnmeasured()
         {
-            using (TestRelease.Pin(TestRelease.Measured))
-            using (var logs = new RecordedLogs())
+            const string suffix = "\nThis should not be called in batch mode.";
+            var engineLogs = new List<string>();
+            Application.LogCallback onEngineLog = (msg, _, type) => engineLogs.Add(type + ":" + msg);
+            Application.logMessageReceived += onEngineLog;
+            try
             {
-                Assert.Equal(1, EditorUtility.DisplayDialogComplex("Title", "Message", "OK", "Cancel", "Alt"));
-                Assert.Equal(1, EditorUtility.DisplayDialogComplex("Title", "", "", "Cancel", ""));
-                Assert.Equal(1, EditorUtility.DisplayDialogComplex("", "Message", "", "", "Alt"));
-                Assert.Equal(
-                    "All three 'ok', 'cancel' and 'alt' strings are null or empty",
-                    Assert.Throws<ArgumentException>(() => EditorUtility.DisplayDialogComplex("Title", "Message", "", null, "")).Message);
-                Assert.Equal(
-                    "Both 'title' and 'message' strings are null or empty",
-                    Assert.Throws<ArgumentException>(() => EditorUtility.DisplayDialogComplex("", null, "OK", "", "")).Message);
-                Assert.Empty(logs.Logged);
-            }
+                using (TestRelease.Pin(TestRelease.Measured))
+                using (var logs = new RecordedLogs())
+                {
+                    Assert.Equal(1, EditorUtility.DisplayDialogComplex("Title", "Message", "OK", "Cancel", "Alt"));
+                    Assert.Equal(1, EditorUtility.DisplayDialogComplex("Title", "", "", "Cancel", ""));
+                    Assert.Equal(1, EditorUtility.DisplayDialogComplex("", "Message", "", "", "Alt"));
+                    Assert.Equal(
+                        "All three 'ok', 'cancel' and 'alt' strings are null or empty",
+                        Assert.Throws<ArgumentException>(() => EditorUtility.DisplayDialogComplex("Title", "Message", "", null, "")).Message);
+                    Assert.Equal(
+                        "Both 'title' and 'message' strings are null or empty",
+                        Assert.Throws<ArgumentException>(() => EditorUtility.DisplayDialogComplex("", null, "OK", "", "")).Message);
+                    Assert.Empty(logs.Logged);
+                    if (OperatingSystem.IsMacOS())
+                    {
+                        Assert.Equal(new[]
+                        {
+                            "Assert:Cancelling DisplayDialog: Title Message" + suffix,
+                            "Assert:Cancelling DisplayDialog: Title " + suffix,
+                            "Assert:Cancelling DisplayDialog:  Message" + suffix,
+                        }, engineLogs);
+                    }
+                    else
+                    {
+                        Assert.Empty(engineLogs);
+                    }
+                }
 
-            using (TestRelease.Pin(TestRelease.Unmeasured))
-            using (var logs = new RecordedLogs())
+                engineLogs.Clear();
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                using (var logs = new RecordedLogs())
+                {
+                    Assert.Equal(1, EditorUtility.DisplayDialogComplex("", "", "", "", ""));
+                    Assert.Empty(logs.Logged);
+                    Assert.Empty(engineLogs);
+                }
+            }
+            finally
             {
-                Assert.Equal(1, EditorUtility.DisplayDialogComplex("", "", "", "", ""));
-                Assert.Empty(logs.Logged);
+                Application.logMessageReceived -= onEngineLog;
             }
         }
 
@@ -291,6 +317,156 @@ namespace UnityEngine.Tests
                 int before = StubHits("UnityEditorInternal.InternalEditorUtility.IsMobilePlatform");
                 Assert.False(InternalEditorUtility.IsMobilePlatform(BuildTarget.Android));
                 Assert.Equal(before + 1, StubHits("UnityEditorInternal.InternalEditorUtility.IsMobilePlatform"));
+            }
+        }
+
+        [Fact]
+        public void EditorPrefsAndSessionStateNullKeysMatchMeasured6000AndFallbackOnUnmeasured()
+        {
+            const string kNullVal = "unbound.test.nullval";
+            const string kCross = "unbound.test.session.cross";
+            using var prefs = new IsolatedEditorPrefs("unbound-nullkeys-");
+            var updatedKeys = new List<string>();
+            EditorPrefs.ValueWasUpdated handler = key => updatedKeys.Add(key);
+
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    EditorPrefs.onValueWasUpdated += handler;
+                    try
+                    {
+                        EditorPrefs.DeleteKey(null);
+                        Assert.False(EditorPrefs.HasKey(null));
+                        Assert.Equal(0, EditorPrefs.GetInt(null));
+                        Assert.Equal(42, EditorPrefs.GetInt(null, 42));
+                        Assert.Equal(0f, EditorPrefs.GetFloat(null));
+                        Assert.Equal(3.5f, EditorPrefs.GetFloat(null, 3.5f));
+                        Assert.False(EditorPrefs.GetBool(null));
+                        Assert.True(EditorPrefs.GetBool(null, true));
+                        Assert.Equal("", EditorPrefs.GetString(null));
+                        Assert.Equal("def", EditorPrefs.GetString(null, "def"));
+                        Assert.Equal("", EditorPrefs.GetString(null, null));
+                        Assert.Equal("", EditorPrefs.GetString(kNullVal, null));
+
+                        EditorPrefs.SetInt(null, 123);
+                        Assert.True(EditorPrefs.HasKey(null));
+                        Assert.True(EditorPrefs.HasKey(""));
+                        Assert.Equal(123, EditorPrefs.GetInt(null, -1));
+                        Assert.Equal(123, EditorPrefs.GetInt("", -1));
+                        Assert.Equal(new string[] { null }, updatedKeys);
+
+                        EditorPrefs.DeleteKey(null);
+                        Assert.False(EditorPrefs.HasKey(null));
+                        Assert.False(EditorPrefs.HasKey(""));
+
+                        updatedKeys.Clear();
+                        EditorPrefs.SetFloat(null, 2.5f);
+                        Assert.Equal(2.5f, EditorPrefs.GetFloat("", -1f));
+                        EditorPrefs.SetBool(null, true);
+                        Assert.True(EditorPrefs.GetBool("", false));
+                        EditorPrefs.SetString(null, "hello");
+                        Assert.Equal("hello", EditorPrefs.GetString("", "x"));
+                        EditorPrefs.SetString(null, null);
+                        Assert.Equal("", EditorPrefs.GetString(null, "x"));
+                        Assert.Equal(new string[] { null, null, null, null }, updatedKeys);
+                        EditorPrefs.DeleteKey(null);
+
+                        EditorPrefs.SetInt("", 77);
+                        Assert.True(EditorPrefs.HasKey(null));
+                        Assert.Equal(77, EditorPrefs.GetInt(null, -1));
+                        EditorPrefs.DeleteKey("");
+                    }
+                    finally
+                    {
+                        EditorPrefs.onValueWasUpdated -= handler;
+                    }
+
+                    // SessionState null keys alias "" and each value type has its own store.
+                    SessionState.EraseBool(null);
+                    SessionState.EraseInt(null);
+                    SessionState.EraseFloat(null);
+                    SessionState.EraseString(null);
+                    SessionState.EraseVector3(null);
+                    SessionState.EraseIntArray(null);
+
+                    Assert.True(SessionState.GetBool(null, true));
+                    Assert.Equal(42, SessionState.GetInt(null, 42));
+                    Assert.Equal(3.5f, SessionState.GetFloat(null, 3.5f));
+                    Assert.Equal("def", SessionState.GetString(null, "def"));
+                    Assert.Equal("", SessionState.GetString(null, null));
+                    Assert.Equal(new Vector3(1, 2, 3), SessionState.GetVector3(null, new Vector3(1, 2, 3)));
+                    Assert.Equal(new[] { 7, 8 }, SessionState.GetIntArray(null, new[] { 7, 8 }));
+                    Assert.Null(SessionState.GetIntArray(null, null));
+
+                    SessionState.SetBool(null, true);
+                    Assert.True(SessionState.GetBool(null, false));
+                    Assert.True(SessionState.GetBool("", false));
+                    SessionState.EraseBool(null);
+                    Assert.False(SessionState.GetBool("", false));
+
+                    SessionState.SetInt(null, 123);
+                    Assert.Equal(123, SessionState.GetInt("", -1));
+                    SessionState.EraseInt(null);
+                    Assert.Equal(-1, SessionState.GetInt("", -1));
+
+                    SessionState.SetFloat(null, 2.5f);
+                    Assert.Equal(2.5f, SessionState.GetFloat("", -1f));
+                    SessionState.EraseFloat(null);
+
+                    SessionState.SetString(null, "hello");
+                    Assert.Equal("hello", SessionState.GetString("", "x"));
+                    SessionState.SetString(null, null);
+                    Assert.Equal("", SessionState.GetString(null, "x"));
+                    SessionState.EraseString(null);
+
+                    SessionState.SetVector3(null, new Vector3(4, 5, 6));
+                    Assert.Equal(new Vector3(4, 5, 6), SessionState.GetVector3("", Vector3.zero));
+                    SessionState.EraseVector3(null);
+
+                    SessionState.SetIntArray(null, new[] { 10, 20 });
+                    Assert.Equal(new[] { 10, 20 }, SessionState.GetIntArray("", null));
+                    SessionState.SetIntArray(null, null);
+                    Assert.Empty(SessionState.GetIntArray(null, new[] { 9 }));
+                    SessionState.EraseIntArray(null);
+
+                    SessionState.SetInt(kCross, 99);
+                    SessionState.SetString(kCross, "str");
+                    Assert.Equal(99, SessionState.GetInt(kCross, -1));
+                    Assert.Equal("str", SessionState.GetString(kCross, "def"));
+                    SessionState.EraseInt(kCross);
+                    Assert.Equal(-1, SessionState.GetInt(kCross, -1));
+                    Assert.Equal("str", SessionState.GetString(kCross, "def"));
+                    SessionState.EraseString(kCross);
+                }
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Throws<ArgumentNullException>(() => EditorPrefs.HasKey(null));
+                    Assert.Throws<ArgumentNullException>(() => EditorPrefs.SetInt(null, 1));
+                    Assert.Throws<ArgumentNullException>(() => EditorPrefs.GetInt(null, 0));
+                    Assert.Throws<ArgumentNullException>(() => EditorPrefs.DeleteKey(null));
+                    Assert.Null(EditorPrefs.GetString(kNullVal, null));
+
+                    SessionState.EraseInt("");
+                    SessionState.SetInt(null, 55);
+                    Assert.Equal(42, SessionState.GetInt(null, 42));
+                    Assert.Equal(-1, SessionState.GetInt("", -1));
+                }
+            }
+            finally
+            {
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    SessionState.EraseBool("");
+                    SessionState.EraseInt("");
+                    SessionState.EraseFloat("");
+                    SessionState.EraseString("");
+                    SessionState.EraseVector3("");
+                    SessionState.EraseIntArray("");
+                    SessionState.EraseInt(kCross);
+                    SessionState.EraseString(kCross);
+                }
             }
         }
     }
