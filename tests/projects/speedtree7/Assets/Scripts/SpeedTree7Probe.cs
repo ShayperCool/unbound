@@ -71,7 +71,16 @@ public sealed class SpeedTree7Probe : MonoBehaviour
             DumpCallbacks(dir, trees);
             Rec("find/GameObject", string.Join(",", AssetDatabase.FindAssets("t:GameObject", new[] { "Assets/Trees" })
                 .Select(AssetDatabase.GUIDToAssetPath).OrderBy(p => p, StringComparer.Ordinal)));
-            DumpScene();
+            if (s_Synthetic)
+            {
+                Rec("find/DefaultAsset", string.Join(",", AssetDatabase.FindAssets("t:DefaultAsset", new[] { "Assets/Trees/synth" })
+                    .Select(AssetDatabase.GUIDToAssetPath).Where(p => p.EndsWith(".spm", StringComparison.Ordinal)).OrderBy(p => p, StringComparer.Ordinal)));
+                DumpSyntheticReimport();
+            }
+            else
+            {
+                DumpScene();
+            }
             m_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
             if (string.IsNullOrEmpty(dir)) Debug.Log(m_Out.ToString());
             else
@@ -130,7 +139,7 @@ public sealed class SpeedTree7Probe : MonoBehaviour
                 Rec(t + "/importer/" + name, value);
             }
         Rec(t + "/main", main == null ? "null" : main.GetType().Name + " " + main.name);
-        if (s_Fresh) Meta(t + "/meta", path);
+        if (s_Fresh || s_Synthetic) Meta(t + "/meta", path);
         Rec(t + "/mainType", Value(AssetDatabase.GetMainAssetTypeAtPath(path)));
         Rec(t + "/prefabType", main == null ? "null" : PrefabUtility.GetPrefabAssetType(main).ToString());
         var all = AssetDatabase.LoadAllAssetsAtPath(path);
@@ -240,6 +249,9 @@ public sealed class SpeedTree7Probe : MonoBehaviour
                     Rec(p + "/CapsuleCollider", F(s.radius) + " height " + F(s.height) + " direction " + s.direction + " center " + V(s.center)
                         + " trigger " + s.isTrigger + " enabled " + s.enabled);
                     break;
+                case BoxCollider s:
+                    Rec(p + "/BoxCollider", V(s.size) + " center " + V(s.center) + " trigger " + s.isTrigger + " enabled " + s.enabled);
+                    break;
                 case Transform _:
                     break;
                 default:
@@ -314,7 +326,55 @@ public sealed class SpeedTree7Probe : MonoBehaviour
         }
     }
 
-    static readonly bool s_Fresh = File.Exists("SpeedTree7Profile.txt");
+    static readonly string s_Profile = File.Exists("SpeedTree7Profile.txt") ? File.ReadAllText("SpeedTree7Profile.txt").Trim() : "";
+    static readonly bool s_Fresh = s_Profile == "fresh";
+    static readonly bool s_Synthetic = s_Profile == "synthetic";
+
+    void DumpSyntheticReimport()
+    {
+        const string path = "Assets/Trees/synth/SynthReimport.spm";
+        var imp = AssetImporter.GetAtPath(path) as SpeedTreeImporter;
+        if (imp == null) { Rec("reimport/importer", "null"); return; }
+        imp.scaleFactor = 2.0f;
+        imp.LODHeights = new[] { 0.6f, 0.3f, 0.05f };
+        imp.enableSettingOverride = new[] { true, false, true };
+        imp.castShadows = new[] { false, true, false };
+        imp.receiveShadows = new[] { false, true, false };
+        imp.useLightProbes = new[] { false, true, false };
+        imp.reflectionProbeUsages = new[] { ReflectionProbeUsage.Off, ReflectionProbeUsage.Simple, ReflectionProbeUsage.Off };
+        imp.enableBump = new[] { false, true, false };
+        imp.enableHue = new[] { true, false, true };
+        imp.enableSubsurface = new[] { false, true, false };
+        imp.windQualities = new[] { 1, 3, 0 };
+        imp.userData = "reimported-v7";
+        try { imp.LODHeights = null; Rec("reimport/nullArray", "ok"); }
+        catch (Exception e) { Rec("reimport/nullArray", e.GetType().Name + ": " + e.Message); }
+        try { imp.windQualities = new[] { 1 }; Rec("reimport/shortArray", "ok"); }
+        catch (Exception e) { Rec("reimport/shortArray", e.GetType().Name + ": " + e.Message); }
+        imp.SaveAndReimport();
+        DumpTreeWithPrefix("reimport/SynthReimport.spm", path);
+    }
+
+    void DumpTreeWithPrefix(string prefix, string path)
+    {
+        var main = AssetDatabase.LoadMainAssetAtPath(path);
+        var importer = AssetImporter.GetAtPath(path);
+        Rec(prefix + "/importer", importer == null ? "null" : importer.GetType().FullName);
+        if (importer != null)
+        {
+            foreach (var name in Settings)
+            {
+                var p = importer.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                string value;
+                try { value = p == null ? "missing" : Value(p.GetValue(importer)); }
+                catch (Exception e) { value = "throws " + (e.InnerException ?? e).GetType().Name; }
+                Rec(prefix + "/importer/" + name, value);
+            }
+            Rec(prefix + "/importer/userData", importer.userData ?? "");
+        }
+        Meta(prefix + "/meta", path);
+        if (main is GameObject root) Hierarchy(prefix, root.transform);
+    }
 
     static IEnumerable<string> Installed()
     {
@@ -360,7 +420,7 @@ public sealed class SpeedTree7Probe : MonoBehaviour
         Rec(t, importer.textureType + " srgb " + importer.sRGBTexture + " alpha " + importer.alphaSource
             + " transparency " + importer.alphaIsTransparency + " mips " + importer.mipmapEnabled + " wrap " + importer.wrapMode
             + " filter " + importer.filterMode + " max " + importer.maxTextureSize + " readable " + importer.isReadable);
-        if (s_Fresh) Meta(t + "/metafile", path);
+        if (s_Fresh || s_Synthetic) Meta(t + "/metafile", path);
     }
 
     void DumpCallbacks(string dir, string[] trees)
