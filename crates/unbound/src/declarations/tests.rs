@@ -1478,14 +1478,28 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
 
     // Unmeasured release family (`rules = None`): directly verify use_pass_metas and
     // use_pass_programs preserve single-pass lookup without duplicate expansion.
-    let unm_inputs = inputs(
+    scratch2.write(
+        "BuiltinSrc/DupBuiltinBoth.shader",
+        "Shader \"Tests/BuiltinDupBoth\" { SubShader { \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } HLSLPROGRAM\n#pragma multi_compile _ KW_BI_BOTH_FIRST\n#pragma vertex vert\nENDHLSL } \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } HLSLPROGRAM\n#pragma multi_compile _ KW_BI_BOTH_SECOND\n#pragma vertex vert\nENDHLSL } } }",
+    );
+    let unm_bi_src_root = scratch2.0.join("BuiltinSrc");
+    let unm_bi_cg = scratch2.0.join("CGIncludes");
+    let mut unm_inputs = inputs(
         &scratch2,
-        scratch2.0.join("CGIncludes"),
+        unm_bi_cg.clone(),
         data2,
         None,
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     );
+    unm_inputs.builtin_sources = Arc::new(move || {
+        Ok(BuiltinSources {
+            cg_includes: unm_bi_cg.clone(),
+            shader_roots: vec![unm_bi_src_root.clone()],
+        })
+    });
     let mut unm_state = State::default();
     unm_state.builtin = Some((Arc::new(map_bi), seen_bi));
     let unm_proj_metas = unm_state
@@ -1513,11 +1527,35 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
         unm_chain_metas[0].effective_mode.as_deref(),
         Some("FromSub1")
     );
+    let unm_chain_progs = unm_state
+        .use_pass_programs(&unm_inputs, "Tests/ChainMidDecl/CH", 0)
+        .unwrap();
+    assert_eq!(unm_chain_progs.len(), 1);
+    assert!(
+        unm_chain_progs[0]
+            .program
+            .as_ref()
+            .unwrap()
+            .code
+            .contains("KW_CHAIN_SUB1")
+    );
     let unm_bi_metas = unm_state
         .use_pass_metas(&unm_inputs, "Tests/BuiltinDup/DUP", 0)
         .unwrap();
     assert_eq!(unm_bi_metas.len(), 1);
     assert_eq!(unm_bi_metas[0].effective_mode.as_deref(), Some("First"));
+    let unm_bi_progs = unm_state
+        .use_pass_programs(&unm_inputs, "Tests/BuiltinDupBoth/DUP", 0)
+        .unwrap();
+    assert_eq!(unm_bi_progs.len(), 1);
+    assert!(
+        unm_bi_progs[0]
+            .program
+            .as_ref()
+            .unwrap()
+            .code
+            .contains("KW_BI_BOTH_FIRST")
+    );
 }
 
 #[test]
