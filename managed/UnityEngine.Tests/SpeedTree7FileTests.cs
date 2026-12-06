@@ -670,6 +670,7 @@ namespace UnityEngine.Tests
             feet.Reimported();
             Assert.Equal(0.3048f, feet.scaleFactor);
             Assert.Equal(4, feet.selectedWindQuality);
+            Assert.Equal(4, feet.ImportLevels()[0].WindQuality);
         }
 
         [Fact]

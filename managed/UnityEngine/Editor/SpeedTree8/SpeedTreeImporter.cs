@@ -27,12 +27,13 @@ namespace UnityEditor
         float F(string path, float fallback = 0f) => MetaSettings.Float(m_Settings, path, fallback);
         bool B(string path, bool fallback = false) => MetaSettings.Bool(m_Settings, path, fallback);
         int I(string path, int fallback = 0) => MetaSettings.Int(m_Settings, path, fallback);
-        void SetF(string path, float value) { MetaSettings.SetFloat(m_Settings, path, value); Changed(); }
-        void SetB(string path, bool value) { MetaSettings.SetBool(m_Settings, path, value); Changed(); }
-        void SetI(string path, int value) { MetaSettings.SetInt(m_Settings, path, value); Changed(); }
+        void SetF(string path, float value) { if (m_Settings == null) return; MetaSettings.SetFloat(m_Settings, path, value); Changed(); }
+        void SetB(string path, bool value) { if (m_Settings == null) return; MetaSettings.SetBool(m_Settings, path, value); Changed(); }
+        void SetI(string path, int value) { if (m_Settings == null) return; MetaSettings.SetInt(m_Settings, path, value); Changed(); }
 
         void SetC(string path, Color value)
         {
+            if (m_Settings == null) return;
             MetaSettings.SetFloat(m_Settings, path + ".r", value.r);
             MetaSettings.SetFloat(m_Settings, path + ".g", value.g);
             MetaSettings.SetFloat(m_Settings, path + ".b", value.b);

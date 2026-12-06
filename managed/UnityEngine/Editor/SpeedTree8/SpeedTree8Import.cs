@@ -51,23 +51,29 @@ namespace Unbound.SpeedTree
                 return SpeedTree7Imports.Import(info);
             if (!(AssetImporter.GetAtPath(info.Path) is SpeedTreeImporter importer))
                 throw new InvalidOperationException($"{info.Path}: its .meta names no SpeedTreeImporter");
-            var tree = Read(info.Path);
-            var import = Pass(info, importer, tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path));
-            var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
-            if (ColourMapsTransparent(import.ColourMapPaths(), replaced))
+            try
             {
-                // The remapped materials stay; the made ones are made again.
+                var tree = Read(info.Path);
+                var import = Pass(info, importer, tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path));
+                var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
+                if (ColourMapsTransparent(import.ColourMapPaths(), replaced))
+                {
+                    // The remapped materials stay; the made ones are made again.
+                    Repoint(import.MaterialsUsed(), replaced);
+                    import.Discard();
+                    import = Pass(info, importer, tree, skipPreprocess: false);
+                }
+                importer.m_HasImported = true;
+                var file = import.File();
+                replaced.Clear();
+                ExtraMapsLinear(import.MaterialsUsed(), replaced);
                 Repoint(import.MaterialsUsed(), replaced);
-                import.Discard();
-                import = Pass(info, importer, tree, skipPreprocess: false);
+                return file;
             }
-            importer.m_HasImported = true;
-            importer.ClearTransientAssignments();
-            var file = import.File();
-            replaced.Clear();
-            ExtraMapsLinear(import.MaterialsUsed(), replaced);
-            Repoint(import.MaterialsUsed(), replaced);
-            return file;
+            finally
+            {
+                importer.ClearTransientAssignments();
+            }
         }
 
         /// <summary>One pass of the import, with its own postprocessors.</summary>
@@ -86,6 +92,7 @@ namespace Unbound.SpeedTree
                 }
                 if (Compat.SpeedTreeImporterEditsMeasured)
                     AssetPostprocessing.PersistImporterEdits(info.Path, info.Guid, importer, warnIfLoaded: false);
+                importer.ClearTransientAssignments();
                 var import = new Builder(importer, tree, info.Path);
                 import.Build();
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))

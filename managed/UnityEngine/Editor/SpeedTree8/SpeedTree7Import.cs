@@ -45,23 +45,26 @@ namespace Unbound.SpeedTree
         {
             if (!(AssetImporter.GetAtPath(info.Path) is SpeedTreeImporter importer))
                 throw new InvalidOperationException($"{info.Path}: its .meta names no SpeedTreeImporter");
-            SpeedTree7File tree = null;
-            var import = Pass(info, importer, ref tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path), out var corrupt);
-            if (corrupt != null)
+            try
+            {
+                SpeedTree7File tree = null;
+                var import = Pass(info, importer, ref tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path), out var corrupt);
+                if (corrupt != null)
+                    return corrupt;
+                var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
+                if (ColourMapsWithAlphaTransparent(import.ColourMapPaths(), replaced))
+                {
+                    SpeedTree8Imports.Repoint(import.MaterialsUsed(), replaced);
+                    import.Discard();
+                    import = Pass(info, importer, ref tree, skipPreprocess: false, out _);
+                }
+                importer.m_HasImported = true;
+                return import.File();
+            }
+            finally
             {
                 importer.ClearTransientAssignments();
-                return corrupt;
             }
-            var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
-            if (ColourMapsWithAlphaTransparent(import.ColourMapPaths(), replaced))
-            {
-                SpeedTree8Imports.Repoint(import.MaterialsUsed(), replaced);
-                import.Discard();
-                import = Pass(info, importer, ref tree, skipPreprocess: false, out _);
-            }
-            importer.m_HasImported = true;
-            importer.ClearTransientAssignments();
-            return import.File();
         }
 
         static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, ref SpeedTree7File tree, bool skipPreprocess, out LoadedFile corrupt)
@@ -80,6 +83,7 @@ namespace Unbound.SpeedTree
                 }
                 if (Compat.SpeedTreeImporterEditsMeasured)
                     AssetPostprocessing.PersistImporterEdits(info.Path, info.Guid, importer, warnIfLoaded: false);
+                importer.ClearTransientAssignments();
                 if (tree == null)
                 {
                     if (!TryRead(info.Path, out tree, out string error))
