@@ -177,6 +177,10 @@ impl KeyEvent {
         text_start: 0,
         text_length: 0,
     };
+
+    /// Committed IME text whose bytes sit in `FrameInput::text` for IMGUI and the Input System
+    /// without joining `Input.inputString` (measured on macOS 6000.0).
+    pub const IME_COMMIT_KEY: i32 = -2;
 }
 
 type StartFn = unsafe extern "system" fn(*const native_api::NativeApi, *const u8, i32) -> i32;
