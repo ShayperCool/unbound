@@ -1,0 +1,498 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Unbound.UIElements;
+using UnityEngine.UIElements;
+using Xunit;
+
+// macOS press-time ContextualMenuManipulator / EditorContextualMenuManager triggers and UXML
+// <Columns>/<SortColumnDescriptions> instantiation.
+// Sources:
+//   [doc]      Unity 6000.0 Manual "MultiColumnListView", "MultiColumnTreeView"; Scripting API
+//              ContextualMenuManipulator, ContextualMenuManager, Columns, Column,
+//              SortColumnDescriptions, SortColumnDescription;
+//   [measured] tests/projects/uitkmacoscontext (Unity 6000.0.71f1 Editor, uxml & macos profiles).
+namespace UnityEngine.Tests
+{
+    [Collection("UXML custom controls")]
+    public class UitkMacosContextAndUxmlColumnsTests
+    {
+        sealed class ProbeEditorWindow : UnityEditor.EditorWindow { }
+
+        sealed class RecordingMenuManager : ContextualMenuManager
+        {
+            public readonly List<string> Shown = new List<string>();
+
+            public override void DisplayMenuIfEventMatches(EventBase evt, IEventHandler eventHandler) { }
+
+            protected internal override void DoDisplayMenu(DropdownMenu menu, EventBase triggerEvent) =>
+                Shown.Add($"{menu.Count}:{triggerEvent?.GetType().Name}");
+        }
+
+        static Event Mouse(EventType type, Vector2 pos, int button = 0, EventModifiers mods = EventModifiers.None) =>
+            new Event
+            {
+                type = type,
+                button = button,
+                mousePosition = pos,
+                modifiers = mods,
+                clickCount = type == EventType.MouseDown ? 1 : 0,
+            };
+
+        static int CurrentPressedButtons()
+        {
+            using var probe = PointerMoveEvent.GetPooled(Mouse(EventType.MouseMove, Vector2.zero));
+            return probe.pressedButtons;
+        }
+
+        static VisualTreeAsset ImportUxml(string name, string body, Dictionary<string, VisualTreeAsset> templates = null)
+        {
+            var asset = ScriptableObject.CreateInstance<VisualTreeAsset>();
+            asset.name = name;
+            UxmlImporter.Import($"Assets/UI/{name}.uxml", "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\">\n" + body + "\n</ui:UXML>", asset);
+            if (templates != null)
+            {
+                foreach (var kv in templates)
+                    asset.m_UaTemplates[kv.Key] = kv.Value;
+            }
+            return asset;
+        }
+
+        [Fact]
+        public void LengthParseStringMatchesUnity6000Rules()
+        {
+            Assert.Equal(new Length(120f, LengthUnit.Pixel), Length.ParseString("120px"));
+            Assert.Equal(new Length(25f, LengthUnit.Percent), Length.ParseString("25%"));
+            Assert.Equal(new Length(80f, LengthUnit.Pixel), Length.ParseString("80"));
+            Assert.Equal(new Length(12.5f, LengthUnit.Percent), Length.ParseString(" 12.5% "));
+            Assert.Equal(Length.Auto(), Length.ParseString("auto"));
+            Assert.Equal(Length.Auto(), Length.ParseString("AUTO"));
+            Assert.Equal(Length.None(), Length.ParseString("none"));
+            Assert.Equal(default(Length), Length.ParseString("bad"));
+            Assert.Equal(default(Length), Length.ParseString("-10px"));
+            Assert.Equal(default(Length), Length.ParseString(""));
+            Assert.Equal(default(Length), Length.ParseString("   "));
+            Assert.Equal(new Length(35f, LengthUnit.Pixel), Length.ParseString("bad", new Length(35f, LengthUnit.Pixel)));
+        }
+
+        [Fact]
+        public void OsxContextualMenuPressTriggersSuppressReleaseAndReleaseButtons()
+        {
+            bool wasEnabled = UIElementsUtility.s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+            UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms();
+            try
+            {
+                Assert.True(UIElementsUtility.isOSXContextualMenuPlatform);
+                Assert.True(ContextualMenuManipulator.isOSXContextualMenuPlatform);
+
+                var manip = new ContextualMenuManipulator(_ => { });
+                Assert.Equal(2, manip.activators.Count);
+                Assert.Equal(MouseButton.RightMouse, manip.activators[0].button);
+                Assert.Equal(EventModifiers.None, manip.activators[0].modifiers);
+                Assert.Equal(MouseButton.LeftMouse, manip.activators[1].button);
+                Assert.Equal(EventModifiers.Control, manip.activators[1].modifiers);
+
+                var mgr = new RecordingMenuManager();
+                using var panel = new Panel(null, ContextType.Editor, EventDispatcher.CreateDefault(), null)
+                {
+                    contextualMenuManager = mgr
+                };
+                var parent = new VisualElement();
+                var child = new VisualElement { focusable = true };
+                parent.Add(child);
+                panel.visualTree.Add(parent);
+
+                var log = new List<string>();
+                child.AddManipulator(new ContextualMenuManipulator(e =>
+                {
+                    log.Add($"child:{e.button}:{e.modifiers}:{e.triggerEvent?.GetType().Name}");
+                    e.menu.AppendAction("Item", null);
+                }));
+                parent.AddManipulator(new ContextualMenuManipulator(e => log.Add($"parent:{e.button}")));
+
+                // Right PointerDown triggers immediately, stops propagation, and releases button 1.
+                using (var dn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(15, 25), 1)))
+                {
+                    dn.target = child;
+                    child.SendEvent(dn);
+                    Assert.True(dn.isPropagationStopped);
+                    Assert.Equal(0, CurrentPressedButtons());
+                }
+                Assert.Equal(new[] { "child:1:None:PointerDownEvent", "parent:1" }, log);
+                Assert.Equal(new[] { "1:PointerDownEvent" }, mgr.Shown);
+
+                // Matching Right PointerUp is suppressed.
+                log.Clear();
+                mgr.Shown.Clear();
+                using (var up = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(15, 25), 1)))
+                {
+                    up.target = child;
+                    child.SendEvent(up);
+                    Assert.False(up.isPropagationStopped);
+                }
+                Assert.Empty(log);
+                Assert.Empty(mgr.Shown);
+
+                // Plain Left PointerDown resets displayMenuHandledOSX; unmatched Right PointerUp fires.
+                using (var lDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(15, 25), 0)))
+                {
+                    lDn.target = child;
+                    child.SendEvent(lDn);
+                    Assert.False(lDn.isPropagationStopped);
+                }
+                using (var lUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(15, 25), 0)))
+                {
+                    lUp.target = child;
+                    child.SendEvent(lUp);
+                }
+                using (var unmatchedUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(15, 25), 1)))
+                {
+                    unmatchedUp.target = child;
+                    child.SendEvent(unmatchedUp);
+                    Assert.True(unmatchedUp.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "child:1:None:PointerUpEvent", "parent:1" }, log);
+
+                // Ctrl+Left PointerDown fires, releases button 0, and suppresses matching Ctrl+Left PointerUp.
+                log.Clear();
+                using (var cDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(20, 30), 0, EventModifiers.Control)))
+                {
+                    cDn.target = child;
+                    child.SendEvent(cDn);
+                    Assert.True(cDn.isPropagationStopped);
+                    Assert.Equal(0, CurrentPressedButtons());
+                }
+                Assert.Equal(new[] { "child:0:Control:PointerDownEvent", "parent:0" }, log);
+
+                log.Clear();
+                using (var cUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(20, 30), 0, EventModifiers.Control)))
+                {
+                    cUp.target = child;
+                    child.SendEvent(cUp);
+                    Assert.False(cUp.isPropagationStopped);
+                }
+                Assert.Empty(log);
+
+                // Negative modifier controls do not trigger.
+                foreach (var (btn, mods) in new[]
+                {
+                    (0, EventModifiers.Shift),
+                    (0, EventModifiers.Control | EventModifiers.Shift),
+                    (0, EventModifiers.Command),
+                    (1, EventModifiers.Shift),
+                    (2, EventModifiers.None),
+                })
+                {
+                    log.Clear();
+                    using (var negDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(8, 9), btn, mods)))
+                    {
+                        negDn.target = child;
+                        child.SendEvent(negDn);
+                        Assert.False(negDn.isPropagationStopped);
+                    }
+                    using (var negUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(8, 9), btn, mods)))
+                    {
+                        negUp.target = child;
+                        child.SendEvent(negUp);
+                    }
+                    Assert.Empty(log);
+                }
+
+                // PointerMoveEvent carrying right press fires; matching move-up is suppressed.
+                log.Clear();
+                using (var mDn = PointerMoveEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(7, 8), 1)))
+                {
+                    mDn.target = child;
+                    child.SendEvent(mDn);
+                    Assert.True(mDn.isPropagationStopped);
+                    Assert.Equal(0, CurrentPressedButtons());
+                }
+                Assert.Equal(new[] { "child:1:None:PointerMoveEvent", "parent:1" }, log);
+
+                log.Clear();
+                using (var mUp = PointerMoveEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(7, 8), 1)))
+                {
+                    mUp.target = child;
+                    child.SendEvent(mUp);
+                    Assert.False(mUp.isPropagationStopped);
+                }
+                Assert.Empty(log);
+            }
+            finally
+            {
+                if (!wasEnabled) UIElementsUtility.ResetOSXContextualMenuEventsOnNonOSXPlatforms();
+            }
+        }
+
+        [Fact]
+        public void EditorContextualMenuManagerDisplayMenuIfEventMatchesOnOsx()
+        {
+            if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) return;
+
+            bool wasEnabled = UIElementsUtility.s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
+            UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms();
+            var win = ScriptableObject.CreateInstance<ProbeEditorWindow>();
+            try
+            {
+                win.Show();
+                var edMgr = win.rootVisualElement.panel.contextualMenuManager;
+                Assert.NotNull(edMgr);
+                var target = new VisualElement { focusable = true };
+                win.rootVisualElement.Add(target);
+                var log = new List<string>();
+                target.AddManipulator(new ContextualMenuManipulator(e =>
+                    log.Add($"{e.button}:{e.modifiers}:{e.triggerEvent?.GetType().Name}")));
+
+                using (var rDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(4, 5), 1)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(rDn, target);
+                    Assert.True(rDn.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "1:None:PointerDownEvent" }, log);
+
+                log.Clear();
+                using (var cDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(4, 5), 0, EventModifiers.Control)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(cDn, target);
+                    Assert.True(cDn.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "0:Control:PointerDownEvent" }, log);
+
+                // PointerUpEvent does not match DisplayMenuIfEventMatches on macOS.
+                log.Clear();
+                using (var rUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(4, 5), 1)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(rUp, target);
+                    Assert.False(rUp.isPropagationStopped);
+                }
+                Assert.Empty(log);
+
+                // Ctrl+Shift+Left PointerDownEvent does not match exact Control check.
+                log.Clear();
+                using (var csDn = PointerDownEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(4, 5), 0, EventModifiers.Control | EventModifiers.Shift)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(csDn, target);
+                    Assert.False(csDn.isPropagationStopped);
+                }
+                using (var csUp = PointerUpEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(4, 5), 0))) { }
+                Assert.Empty(log);
+
+                // PointerMoveEvent with isPointerDown matches; isPointerUp does not.
+                log.Clear();
+                using (var mDn = PointerMoveEvent.GetPooled(Mouse(EventType.MouseDown, new Vector2(4, 5), 1)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(mDn, target);
+                    Assert.True(mDn.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "1:None:PointerMoveEvent" }, log);
+
+                log.Clear();
+                using (var mUp = PointerMoveEvent.GetPooled(Mouse(EventType.MouseUp, new Vector2(4, 5), 1)))
+                {
+                    edMgr.DisplayMenuIfEventMatches(mUp, target);
+                    Assert.False(mUp.isPropagationStopped);
+                }
+                Assert.Empty(log);
+
+                // Menu key still matches on macOS.
+                log.Clear();
+                using (var kMenu = KeyUpEvent.GetPooled('\0', KeyCode.Menu, EventModifiers.None))
+                {
+                    edMgr.DisplayMenuIfEventMatches(kMenu, target);
+                    Assert.True(kMenu.isPropagationStopped);
+                }
+                Assert.Equal(new[] { "0:None:KeyUpEvent" }, log);
+            }
+            finally
+            {
+                win.Close();
+                if (!wasEnabled) UIElementsUtility.ResetOSXContextualMenuEventsOnNonOSXPlatforms();
+            }
+        }
+
+        [Fact]
+        public void UxmlColumnsAndSortColumnDescriptionsInstantiateOnMeasuredRelease()
+        {
+            var hdrTpl = ImportUxml("HdrTpl", "<ui:Label name=\"hdrLabel\" text=\"CustomHdr\" />");
+            var cellTpl = ImportUxml("CellTpl", "<ui:Label name=\"cellLabel\" text=\"CustomCell\" />");
+            var vta = ImportUxml("ColumnsTest", @"
+                <ui:MultiColumnListView name=""mlv"" sorting-mode=""Default"" sorting-enabled=""false"">
+                    <ui:Columns primary-column-name=""colB"" stretch-mode=""Grow"" reorderable=""false"" resizable=""false"" resize-preview=""true"">
+                        <ui:Column name=""colA"" title=""Title A"" width=""120px"" min-width=""50px"" max-width=""300px"" stretchable=""true"" sortable=""false"" resizable=""false"" optional=""false"" visible=""true"" binding-path=""propA"" />
+                        <ui:Column name=""colB"" title=""Title B"" width=""25%"" min-width=""10%"" max-width=""60%"" visible=""false"" header-template=""HdrTpl"" cell-template=""CellTpl"" />
+                        <ui:Column name=""colDefault"" />
+                        <ui:Column name=""colAuto"" width=""80"" min-width=""auto"" max-width=""none"" />
+                        <ui:Column name=""colBad"" width=""bad"" min-width=""bad"" max-width=""bad"" visible=""bad"" sortable=""bad"" optional=""bad"" resizable=""bad"" stretchable=""bad"" />
+                        <ui:SortColumnDescription column-name=""ignoredInsideCols"" />
+                    </ui:Columns>
+                    <ui:Columns primary-column-name=""secondIgnored"">
+                        <ui:Column name=""ignored"" />
+                    </ui:Columns>
+                    <ui:SortColumnDescriptions>
+                        <ui:SortColumnDescription column-name=""colDefault"" direction=""Descending"" />
+                        <ui:SortColumnDescription column-index=""1"" direction=""ascending"" />
+                        <ui:SortColumnDescription />
+                        <ui:SortColumnDescription column-index=""bad"" direction=""invalid"" />
+                    </ui:SortColumnDescriptions>
+                    <ui:SortColumnDescriptions>
+                        <ui:SortColumnDescription column-name=""secondIgnored"" />
+                    </ui:SortColumnDescriptions>
+                </ui:MultiColumnListView>
+                <ui:MultiColumnListView name=""mlvEmpty"" sorting-enabled=""true"">
+                    <ui:Columns stretch-mode=""grow"" />
+                </ui:MultiColumnListView>
+                <ui:MultiColumnTreeView name=""mtv"" sorting-mode=""Default"">
+                    <ui:Columns primary-column-name=""tName"">
+                        <ui:Column name=""tName"" title=""Node"" width=""140px"" />
+                        <ui:Column name=""tVal"" title=""Val"" width=""40%"" cell-template=""CellTpl"" />
+                    </ui:Columns>
+                    <ui:SortColumnDescriptions>
+                        <ui:SortColumnDescription column-name=""tName"" direction=""Descending"" />
+                    </ui:SortColumnDescriptions>
+                </ui:MultiColumnTreeView>
+                <ui:VisualElement name=""plain"">
+                    <ui:Columns><ui:Column name=""x"" /></ui:Columns>
+                </ui:VisualElement>
+            ", new Dictionary<string, VisualTreeAsset> { ["HdrTpl"] = hdrTpl, ["CellTpl"] = cellTpl });
+
+            var root = new VisualElement();
+            vta.CloneTree(root);
+
+            var mlv = root.Q<MultiColumnListView>("mlv");
+            var mlvEmpty = root.Q<MultiColumnListView>("mlvEmpty");
+            var mtv = root.Q<MultiColumnTreeView>("mtv");
+            var plain = root.Q<VisualElement>("plain");
+
+            if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                // Unmeasured release families retain prior behavior (UXML object children skipped).
+                Assert.Empty(mlv.columns);
+                Assert.Empty(mlv.sortColumnDescriptions);
+                Assert.Empty(mtv.columns);
+                Assert.Empty(mtv.sortColumnDescriptions);
+                Assert.Equal(0, plain.childCount);
+                return;
+            }
+
+            Assert.Equal(ColumnSortingMode.Default, mlv.sortingMode);
+            Assert.NotNull(mlv.viewController);
+            Assert.Equal("colB", mlv.columns.primaryColumnName);
+            Assert.Equal(Columns.StretchMode.Grow, mlv.columns.stretchMode);
+            Assert.False(mlv.columns.reorderable);
+            Assert.False(mlv.columns.resizable);
+            Assert.True(mlv.columns.resizePreview);
+            Assert.Equal(5, mlv.columns.Count);
+
+            var colA = mlv.columns[0];
+            Assert.Equal("colA", colA.name);
+            Assert.Equal("Title A", colA.title);
+            Assert.Equal(new Length(120f, LengthUnit.Pixel), colA.width);
+            Assert.Equal(new Length(50f, LengthUnit.Pixel), colA.minWidth);
+            Assert.Equal(new Length(300f, LengthUnit.Pixel), colA.maxWidth);
+            Assert.True(colA.stretchable);
+            Assert.False(colA.sortable);
+            Assert.False(colA.resizable);
+            Assert.False(colA.optional);
+            Assert.True(colA.visible);
+            Assert.Equal("propA", colA.bindingPath);
+
+            var colB = mlv.columns[1];
+            Assert.Equal(Length.Percent(25f), colB.width);
+            Assert.Equal(Length.Percent(10f), colB.minWidth);
+            Assert.Equal(Length.Percent(60f), colB.maxWidth);
+            Assert.False(colB.visible);
+            Assert.Same(hdrTpl, colB.headerTemplate);
+            Assert.Same(cellTpl, colB.cellTemplate);
+            Assert.NotNull(colB.makeHeader);
+            Assert.NotNull(colB.makeCell);
+            Assert.Equal("CustomHdr", colB.makeHeader().Q<Label>("hdrLabel")?.text);
+            Assert.Equal("CustomCell", colB.makeCell().Q<Label>("cellLabel")?.text);
+
+            var colDefault = mlv.columns[2];
+            Assert.Equal(new Length(0f, LengthUnit.Pixel), colDefault.width);
+            Assert.Equal(new Length(35f, LengthUnit.Pixel), colDefault.minWidth);
+            Assert.Equal(new Length(8388608f, LengthUnit.Pixel), colDefault.maxWidth);
+            Assert.True(colDefault.visible);
+            Assert.True(colDefault.sortable);
+            Assert.True(colDefault.optional);
+            Assert.True(colDefault.resizable);
+            Assert.False(colDefault.stretchable);
+            Assert.Null(colDefault.makeHeader);
+            Assert.Null(colDefault.makeCell);
+
+            var colAuto = mlv.columns[3];
+            Assert.Equal(new Length(80f, LengthUnit.Pixel), colAuto.width);
+            Assert.True(colAuto.minWidth.IsAuto());
+            Assert.True(colAuto.maxWidth.IsNone());
+
+            var colBad = mlv.columns[4];
+            Assert.Equal(new Length(0f, LengthUnit.Pixel), colBad.width);
+            Assert.Equal(new Length(0f, LengthUnit.Pixel), colBad.minWidth);
+            Assert.Equal(new Length(0f, LengthUnit.Pixel), colBad.maxWidth);
+            Assert.False(colBad.visible);
+            Assert.False(colBad.sortable);
+            Assert.False(colBad.optional);
+            Assert.False(colBad.resizable);
+            Assert.False(colBad.stretchable);
+
+            Assert.Equal(4, mlv.sortColumnDescriptions.Count);
+            Assert.Equal("colDefault", mlv.sortColumnDescriptions[0].columnName);
+            Assert.Equal(-1, mlv.sortColumnDescriptions[0].columnIndex);
+            Assert.Equal(SortDirection.Descending, mlv.sortColumnDescriptions[0].direction);
+            Assert.Null(mlv.sortColumnDescriptions[1].columnName);
+            Assert.Equal(1, mlv.sortColumnDescriptions[1].columnIndex);
+            Assert.Equal(SortDirection.Ascending, mlv.sortColumnDescriptions[1].direction);
+            Assert.Null(mlv.sortColumnDescriptions[2].columnName);
+            Assert.Equal(-1, mlv.sortColumnDescriptions[2].columnIndex);
+            Assert.Equal(SortDirection.Ascending, mlv.sortColumnDescriptions[2].direction);
+            Assert.Equal(0, mlv.sortColumnDescriptions[3].columnIndex);
+            Assert.Equal(SortDirection.Ascending, mlv.sortColumnDescriptions[3].direction);
+
+            // Runtime default sorting works directly from UXML-declared columns & sort descriptions.
+            var items = new List<string> { "Alpha", "Charlie", "Bravo" };
+            colDefault.comparison = (a, b) => string.CompareOrdinal(items[a], items[b]);
+            mlv.itemsSource = items;
+            mlv.Rebuild();
+            Assert.Equal(new[] { "Charlie", "Bravo", "Alpha" },
+                Enumerable.Range(0, 3).Select(i => (string)mlv.viewController.GetItemForIndex(i)));
+
+            // Empty <Columns> with deprecated sorting-enabled="true" and case-insensitive stretch-mode.
+            Assert.Equal(ColumnSortingMode.Custom, mlvEmpty.sortingMode);
+            Assert.Null(mlvEmpty.viewController);
+            Assert.Empty(mlvEmpty.columns);
+            Assert.Equal(Columns.StretchMode.Grow, mlvEmpty.columns.stretchMode);
+
+            // MultiColumnTreeView.
+            Assert.Equal(ColumnSortingMode.Default, mtv.sortingMode);
+            Assert.NotNull(mtv.viewController);
+            Assert.Equal("tName", mtv.columns.primaryColumnName);
+            Assert.Equal(2, mtv.columns.Count);
+            Assert.Same(cellTpl, mtv.columns["tVal"].cellTemplate);
+            Assert.NotNull(mtv.columns["tVal"].makeCell);
+            Assert.Single(mtv.sortColumnDescriptions);
+            Assert.Equal("tName", mtv.sortColumnDescriptions[0].columnName);
+            Assert.Equal(SortDirection.Descending, mtv.sortColumnDescriptions[0].direction);
+
+            // Plain VisualElement ignores <Columns> child cleanly.
+            Assert.Equal(0, plain.childCount);
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseFamilyRetainsLegacyBehavior()
+        {
+            using (TestRelease.Unmeasured())
+            {
+                var vta = ImportUxml("UnmeasuredCols", @"
+                    <ui:MultiColumnListView name=""mlv"">
+                        <ui:Columns><ui:Column name=""c"" /></ui:Columns>
+                        <ui:SortColumnDescriptions><ui:SortColumnDescription column-name=""c"" /></ui:SortColumnDescriptions>
+                    </ui:MultiColumnListView>");
+                var root = new VisualElement();
+                vta.CloneTree(root);
+                var mlv = root.Q<MultiColumnListView>("mlv");
+                Assert.Empty(mlv.columns);
+                Assert.Empty(mlv.sortColumnDescriptions);
+            }
+        }
+    }
+}
