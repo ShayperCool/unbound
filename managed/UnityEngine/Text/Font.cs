@@ -359,6 +359,11 @@ namespace UnityEngine
         /// <summary>A custom font (.fontsettings) or a font serialized in an asset file.</summary>
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_Source = null;
+            m_Atlas = null;
+            m_ImportedGuid = null;
+            m_FallbackFonts.Clear();
+            m_FallbackGuids = Array.Empty<string>();
             m_LineSpacing = body.Float("m_LineSpacing");
             m_FontSize = body.Float("m_FontSize", 16f);
             m_Ascent = body.Float("m_Ascent");

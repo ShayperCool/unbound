@@ -135,6 +135,7 @@ namespace UnityEngine
 
         static bool IsDisallowedUnloadAsset(Object asset) =>
             asset is UnityEditor.MonoScript
+            || Unbound.Runtime.SettingsAssets.IsSettings(asset)
             || asset is UnityEditor.EditorBuildSettings
             || asset is UnityEditor.EditorSettings
             || asset is UnityEditor.VersionControlSettings

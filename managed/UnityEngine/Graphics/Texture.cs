@@ -40,8 +40,6 @@ namespace UnityEngine
             internal int m_FrozenMipmapLimit = -1;
             internal string m_MipmapLimitGroupName;
             internal bool m_MipmapLimitGroupLoaded;
-            internal bool m_RegisteredGrouped;
-            internal bool m_RegisteredImportedCandidate;
             internal int m_SentMipmapLimit;
             internal bool m_SentMipmapLimitFixed;
             internal ulong m_SentMipmapLimitHandle;
@@ -208,10 +206,20 @@ namespace UnityEngine
 
         internal string m_MipmapLimitGroupName { get => m_BaseState.m_MipmapLimitGroupName; set => m_BaseState.m_MipmapLimitGroupName = value; }
         internal bool m_MipmapLimitGroupLoaded { get => m_BaseState.m_MipmapLimitGroupLoaded; set => m_BaseState.m_MipmapLimitGroupLoaded = value; }
-        internal bool m_RegisteredGrouped { get => m_BaseState.m_RegisteredGrouped; set => m_BaseState.m_RegisteredGrouped = value; }
-        internal bool m_RegisteredImportedCandidate { get => m_BaseState.m_RegisteredImportedCandidate; set => m_BaseState.m_RegisteredImportedCandidate = value; }
+        // Registration flags stay per-wrapper because s_GroupedTextures and s_ImportedMipmapTextures
+        // hold WeakReference<Texture> entries targeting individual managed wrappers.
+        internal bool m_RegisteredGrouped;
+        internal bool m_RegisteredImportedCandidate;
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_GroupedTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_ImportedMipmapTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
+
+        internal void OnReloadWrapperCreated()
+        {
+            m_RegisteredGrouped = false;
+            m_RegisteredImportedCandidate = false;
+            if (!string.IsNullOrEmpty(m_MipmapLimitGroupName)) RegisterGroupedTexture(this);
+            if (!m_MipmapLimitGroupLoaded && !string.IsNullOrEmpty(ImportedAssetGuid)) RegisterImportedMipmapLimitCandidate();
+        }
 
         internal virtual string ImportedAssetGuid => null;
 
