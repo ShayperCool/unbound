@@ -73,8 +73,6 @@ namespace UnityEngine.UIElements
         public void CloneTree(VisualElement target, out int firstElementIndex, out int elementAddedCount) =>
             CloneTree(target, UxmlCloneScope.Root(), out firstElementIndex, out elementAddedCount);
 
-        [ThreadStatic] static HashSet<VisualTreeAsset> s_ActiveClones;
-
         /// <summary>Clones the document into <paramref name="target"/> with the overrides and slots of
         /// the template instances it is cloned for.</summary>
         internal void CloneTree(VisualElement target, UxmlCloneScope scope, out int firstElementIndex, out int elementAddedCount)
@@ -83,24 +81,15 @@ namespace UnityEngine.UIElements
             firstElementIndex = target.childCount;
             elementAddedCount = 0;
             if (m_UaRoot == null) return;
-            var active = s_ActiveClones ??= new HashSet<VisualTreeAsset>(ReferenceEqualityComparer.Instance);
-            if (!active.Add(this)) return;
-            try
+            UxmlBuilder.ApplyClassesAndSheets(m_UaRoot, target);
+            foreach (var child in m_UaRoot.Children)
             {
-                UxmlBuilder.ApplyClassesAndSheets(m_UaRoot, target);
-                foreach (var child in m_UaRoot.Children)
-                {
-                    if (UxmlBuilder.IsBindings(child)) continue;
-                    var element = UxmlBuilder.Create(this, child, target as TemplateContainer, target, scope);
-                    if (element == null) continue;
-                    element.visualTreeAssetSource = this;
-                    target.hierarchy.Add(element);
-                    elementAddedCount++;
-                }
-            }
-            finally
-            {
-                active.Remove(this);
+                if (UxmlBuilder.IsBindings(child)) continue;
+                var element = UxmlBuilder.Create(this, child, target as TemplateContainer, target, scope);
+                if (element == null) continue;
+                element.visualTreeAssetSource = this;
+                target.hierarchy.Add(element);
+                elementAddedCount++;
             }
         }
     }
