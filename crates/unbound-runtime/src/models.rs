@@ -17,6 +17,7 @@ use unbound_yaml::{Document, Guid, Map, Value};
 
 const GAME_OBJECT: i32 = 1;
 const TRANSFORM: i32 = 4;
+const CAMERA: i32 = 20;
 const MATERIAL: i32 = 21;
 const MESH_RENDERER: i32 = 23;
 const MESH_FILTER: i32 = 33;
@@ -24,6 +25,7 @@ const MESH: i32 = 43;
 const MESH_COLLIDER: i32 = 64;
 const ANIMATOR: i32 = 95;
 const AVATAR: i32 = 90;
+const LIGHT: i32 = 108;
 const ANIMATION: i32 = 111;
 const ANIMATION_CLIP: i32 = 74;
 const SKINNED_MESH_RENDERER: i32 = 137;
@@ -63,11 +65,24 @@ fn external(file_id: i64, guid: &str, kind: i32) -> Value {
     ])
 }
 
+fn vec2(v: [f32; 2]) -> Value {
+    map(vec![("x", scalar(v[0])), ("y", scalar(v[1]))])
+}
+
 fn vec3(v: [f32; 3]) -> Value {
     map(vec![
         ("x", scalar(v[0])),
         ("y", scalar(v[1])),
         ("z", scalar(v[2])),
+    ])
+}
+
+fn color(v: [f32; 4]) -> Value {
+    map(vec![
+        ("r", scalar(v[0])),
+        ("g", scalar(v[1])),
+        ("b", scalar(v[2])),
+        ("a", scalar(v[3])),
     ])
 }
 
@@ -353,6 +368,51 @@ pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) ->
                     ));
                 }
             }
+        }
+        if let Some(camera) = &node.camera {
+            components.push(local(camera.file_id.id));
+            docs.push(doc(
+                CAMERA,
+                camera.file_id.id,
+                "Camera",
+                map(vec![
+                    ("m_GameObject", local(go)),
+                    ("m_Enabled", scalar(1)),
+                    ("m_ClearFlags", scalar(1)),
+                    (
+                        "m_projectionMatrixMode",
+                        scalar(if camera.use_physical_properties { 2 } else { 1 }),
+                    ),
+                    ("m_GateFitMode", scalar(camera.gate_fit)),
+                    ("m_FocalLength", scalar(camera.focal_length)),
+                    ("m_SensorSize", vec2(camera.sensor_size)),
+                    ("m_LensShift", vec2(camera.lens_shift)),
+                    ("m_FocusDistance", scalar(camera.focus_distance)),
+                    ("near clip plane", scalar(camera.near_clip_plane)),
+                    ("far clip plane", scalar(camera.far_clip_plane)),
+                    ("field of view", scalar(camera.field_of_view)),
+                    ("orthographic", scalar(i32::from(camera.orthographic))),
+                    ("orthographic size", scalar(camera.orthographic_size)),
+                ]),
+            ));
+        }
+        if let Some(light) = &node.light {
+            components.push(local(light.file_id.id));
+            docs.push(doc(
+                LIGHT,
+                light.file_id.id,
+                "Light",
+                map(vec![
+                    ("m_GameObject", local(go)),
+                    ("m_Enabled", scalar(1)),
+                    ("m_Type", scalar(light.light_type)),
+                    ("m_Color", color(light.color)),
+                    ("m_Intensity", scalar(light.intensity)),
+                    ("m_Range", scalar(light.range)),
+                    ("m_SpotAngle", scalar(light.spot_angle)),
+                    ("m_Shadows", map(vec![("m_Type", scalar(light.shadows))])),
+                ]),
+            ));
         }
         if index == 0
             && let Some(animator) = model.animator
@@ -1472,6 +1532,8 @@ mod tests {
             scale: 1.0,
             warnings: Vec::new(),
             user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
             root_node_name: None,
             file_id_table: Default::default(),
             read_error: None,

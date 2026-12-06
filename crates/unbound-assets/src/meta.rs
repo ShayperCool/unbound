@@ -22,6 +22,7 @@ use unbound_yaml::Value;
 pub mod class {
     pub const GAME_OBJECT: i32 = 1;
     pub const TRANSFORM: i32 = 4;
+    pub const CAMERA: i32 = 20;
     pub const MATERIAL: i32 = 21;
     pub const MESH_RENDERER: i32 = 23;
     pub const TEXTURE_2D: i32 = 28;
@@ -31,6 +32,7 @@ pub mod class {
     pub const ANIMATION_CLIP: i32 = 74;
     pub const AVATAR: i32 = 90;
     pub const ANIMATOR: i32 = 95;
+    pub const LIGHT: i32 = 108;
     pub const SKINNED_MESH_RENDERER: i32 = 137;
     pub const LOD_GROUP: i32 = 205;
     pub const SPRITE: i32 = 213;
