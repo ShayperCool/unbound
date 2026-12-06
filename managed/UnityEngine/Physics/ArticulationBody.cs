@@ -44,11 +44,16 @@ namespace UnityEngine
         internal PhysicsWorld.ArticulationTree m_Tree;
         internal bool m_MassDirty;
         internal ArticulationBody m_ParentBody;
-        internal int m_Index;
+        internal int m_Index = -1;
         internal ulong m_Link;
+        internal ulong m_LinkOrder;
+        internal ArticulationBody m_BuiltAnchorParent;
+        Vector3 m_BuiltParentAnchorPosition;
+        Quaternion m_BuiltParentAnchorRotation;
         internal Vector3 m_PreStepVelocity;
         internal bool m_Changed, m_SimulationSettingsDirty;
         bool m_JointFramesDirty;
+        bool m_JointConfigDirty;
 
         public ArticulationBody() { }
 
@@ -56,12 +61,46 @@ namespace UnityEngine
             registeredOnly: m_Space != null);
 
         public bool isRoot => Parent == null;
-        public int index { get { PhysicsWorld.Flush(); return m_Index; } }
-        public int dofCount => isRoot ? 0 : CountDofs();
+        public int index
+        {
+            get
+            {
+                if (m_Space == null) return Compat.ArticulationPhysicsMeasured ? -1 : 0;
+                PhysicsWorld.FlushArticulation(this);
+                return m_Link != 0 ? m_Index : -1;
+            }
+        }
+        public int dofCount
+        {
+            get
+            {
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    if (m_Space == null) return 0;
+                    PhysicsWorld.FlushArticulation(this);
+                    if (m_Link == 0 || m_ParentBody == null) return 0;
+                    return CountDofs();
+                }
+                return isRoot ? 0 : CountDofs();
+            }
+        }
         public ArticulationJointType jointType
         {
             get => (ArticulationJointType)m_Settings.JointType;
-            set { if ((int)value != m_Settings.JointType && AllowStructuralChange()) { m_Settings.JointType = (int)value; Changed(); } }
+            set
+            {
+                if ((int)value == m_Settings.JointType) return;
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    m_Settings.JointType = (int)value;
+                    JointConfigChanged();
+                }
+                else if (AllowStructuralChange())
+                {
+                    m_Settings.JointType = (int)value;
+                    Changed();
+                }
+            }
         }
         public bool immovable
         {
@@ -206,12 +245,12 @@ namespace UnityEngine
         public Vector3 parentAnchorPosition
         {
             get => m_Settings.ParentAnchorPosition;
-            set { if (!m_MatchAnchors && !value.Equals(parentAnchorPosition)) { m_Settings.ParentAnchorPosition = value; JointFramesChanged(); } }
+            set { if (!m_MatchAnchors && !value.Equals(parentAnchorPosition)) { m_Settings.ParentAnchorPosition = value; m_BuiltAnchorParent = null; JointFramesChanged(); } }
         }
         public Quaternion parentAnchorRotation
         {
             get => m_Settings.ParentAnchorRotation;
-            set { value = value.normalized; if (!m_MatchAnchors && !value.Equals(parentAnchorRotation)) { m_Settings.ParentAnchorRotation = value; JointFramesChanged(); } }
+            set { value = value.normalized; if (!m_MatchAnchors && !value.Equals(parentAnchorRotation)) { m_Settings.ParentAnchorRotation = value; m_BuiltAnchorParent = null; JointFramesChanged(); } }
         }
         public bool matchAnchors
         {
@@ -234,7 +273,14 @@ namespace UnityEngine
 
         void SetMotion(int axis, ArticulationDofLock motion, [CallerMemberName] string property = null)
         {
-            if (GetMotion(axis) == motion || !AllowStructuralChange(property)) return;
+            if (GetMotion(axis) == motion) return;
+            if (Compat.ArticulationPhysicsMeasured)
+            {
+                StoreMotion(axis, motion);
+                JointConfigChanged();
+                return;
+            }
+            if (!AllowStructuralChange(property)) return;
             StoreMotion(axis, motion);
             Changed();
         }
@@ -245,7 +291,7 @@ namespace UnityEngine
             m_Settings.Motions = (m_Settings.Motions & ~(3u << shift)) | (((uint)motion & 3u) << shift);
         }
 
-        uint ActiveAxes()
+        internal uint ActiveAxes()
         {
             switch (jointType)
             {
@@ -253,9 +299,23 @@ namespace UnityEngine
                     for (int axis = 3; axis <= 5; axis++)
                         if (GetMotion(axis) != ArticulationDofLock.LockedMotion)
                             return m_Settings.Motions & (3u << (axis * 2));
-                    return 0;
-                case ArticulationJointType.RevoluteJoint: return m_Settings.Motions & 3;
-                case ArticulationJointType.SphericalJoint: return m_Settings.Motions & 63;
+                    // Matches Unity 6000.0.71f1: a PrismaticJoint with all linear axes locked
+                    // falls back to free motion on X (tests/projects/jointprojection articulation-topology alllocked/*).
+                    return Compat.ArticulationPhysicsMeasured ? ((uint)ArticulationDofLock.FreeMotion << (3 * 2)) : 0u;
+                case ArticulationJointType.RevoluteJoint:
+                {
+                    uint twist = m_Settings.Motions & 3u;
+                    // Matches Unity 6000.0.71f1: a RevoluteJoint with twistLock == LockedMotion
+                    // falls back to free twist motion (articulation-topology alllocked/*).
+                    return twist != 0 ? twist : (Compat.ArticulationPhysicsMeasured ? (uint)ArticulationDofLock.FreeMotion : 0u);
+                }
+                case ArticulationJointType.SphericalJoint:
+                {
+                    uint rot = m_Settings.Motions & 63u;
+                    // Matches Unity 6000.0.71f1: a SphericalJoint with all 3 rotational axes locked
+                    // falls back to free motion on all 3 axes (articulation-topology alllocked/*).
+                    return rot != 0 ? rot : (Compat.ArticulationPhysicsMeasured ? 0x2Au : 0u);
+                }
                 default: return 0;
             }
         }
@@ -273,15 +333,32 @@ namespace UnityEngine
         public int GetDofStartIndices(List<int> dofStartIndices)
         {
             ArgumentNullException.ThrowIfNull(dofStartIndices);
-            PhysicsWorld.Flush();
+            if (Compat.ArticulationPhysicsMeasured)
+            {
+                if (m_Space == null)
+                {
+                    dofStartIndices.Clear();
+                    return 0;
+                }
+                PhysicsWorld.FlushArticulation(this);
+            }
+            else
+            {
+                PhysicsWorld.Flush();
+            }
             dofStartIndices.Clear();
             return PhysicsWorld.ArticulationDofStarts(this, dofStartIndices);
         }
 
         void UpdateAnchors()
         {
+            m_BuiltAnchorParent = null;
             if (m_Space == null) return;
-            if (m_MatchAnchors && Parent is { } parent) MatchParentAnchors(ref m_Settings, parent);
+            if (m_MatchAnchors && Parent is { } parent)
+            {
+                MatchParentAnchors(ref m_Settings, parent);
+                RecordBuiltParentAnchor(parent, m_Settings.ParentAnchorPosition, m_Settings.ParentAnchorRotation);
+            }
             JointFramesChanged();
         }
 
@@ -289,7 +366,15 @@ namespace UnityEngine
         {
             if (!m_MatchAnchors || parent == null) return;
             MatchParentAnchors(ref m_Settings, parent);
+            RecordBuiltParentAnchor(parent, m_Settings.ParentAnchorPosition, m_Settings.ParentAnchorRotation);
             JointFramesChanged();
+        }
+
+        void RecordBuiltParentAnchor(ArticulationBody parent, Vector3 position, Quaternion rotation)
+        {
+            m_BuiltAnchorParent = parent;
+            m_BuiltParentAnchorPosition = position;
+            m_BuiltParentAnchorRotation = rotation;
         }
 
         void MatchParentAnchors(ref B3.ArticulationLinkDef settings, ArticulationBody parent)
@@ -310,8 +395,31 @@ namespace UnityEngine
             {
                 // Initial construction aligns the physics frames without overwriting the public
                 // anchor fields. An explicit match or anchor edit also updates those fields.
-                if (m_MatchAnchors) MatchParentAnchors(ref def, parent);
+                // When a sibling topology edit rebuilds the tree, links whose parent did not
+                // change retain their previously built parent anchor frame (matches Unity 6000.0.71f1,
+                // articulation-topology reparent/same-tree-*).
+                if (m_MatchAnchors)
+                {
+                    if (Compat.ArticulationPhysicsMeasured && ReferenceEquals(m_BuiltAnchorParent, parent))
+                    {
+                        def.ParentAnchorPosition = m_BuiltParentAnchorPosition;
+                        def.ParentAnchorRotation = m_BuiltParentAnchorRotation;
+                    }
+                    else
+                    {
+                        MatchParentAnchors(ref def, parent);
+                        RecordBuiltParentAnchor(parent, def.ParentAnchorPosition, def.ParentAnchorRotation);
+                    }
+                }
+                else
+                {
+                    m_BuiltAnchorParent = null;
+                }
                 ScaleJointOffsets(ref def, parent);
+            }
+            else
+            {
+                m_BuiltAnchorParent = null;
             }
             PopulateLinkDrives(ref def);
             PopulateLinkLimits(ref def);
@@ -329,6 +437,14 @@ namespace UnityEngine
         {
             if (m_Link == 0) return;
             m_JointFramesDirty = true;
+            SimulationSettingsChanged();
+        }
+
+        void JointConfigChanged()
+        {
+            if (m_Space == null) return;
+            if (m_Link == 0) return;
+            m_JointConfigDirty = true;
             SimulationSettingsChanged();
         }
 
@@ -369,10 +485,12 @@ namespace UnityEngine
         {
             // A new link starts with the current definition. Pending updates were for its predecessor.
             m_Link = link;
+            if (link == 0) m_Index = -1;
             m_InitialMassPending = link != 0;
             m_MassDirty = false;
             m_MassScalarDirty = false;
             m_JointFramesDirty = false;
+            m_JointConfigDirty = false;
             m_DrivesDirty = false;
             m_SimulationSettingsDirty = false;
         }
@@ -381,8 +499,10 @@ namespace UnityEngine
         {
             m_SimulationSettingsDirty = false;
             bool updateFrames = m_JointFramesDirty;
+            bool updateJointConfig = m_JointConfigDirty;
             bool updateDrives = m_DrivesDirty;
             m_JointFramesDirty = false;
+            m_JointConfigDirty = false;
             m_DrivesDirty = false;
             if (m_Link == 0) return;
             B3.ua3_articulation_link_settings(m_Link, linearDamping, angularDamping, jointFriction, m_Settings.UseGravity,
@@ -394,7 +514,8 @@ namespace UnityEngine
                 B3.ua3_articulation_joint_frames(m_Link, frames.ParentAnchorPosition, frames.ParentAnchorRotation,
                     frames.ChildAnchorPosition, frames.ChildAnchorRotation);
             }
-            if (updateDrives && m_ParentBody != null) ApplyDriveSettings();
+            if (updateJointConfig && m_ParentBody != null) ApplyJointConfig();
+            else if (updateDrives && m_ParentBody != null) ApplyDriveSettings();
         }
 
         internal void Changed()

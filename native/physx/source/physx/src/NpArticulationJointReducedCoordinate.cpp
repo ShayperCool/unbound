@@ -69,6 +69,7 @@ namespace physx
 		NP_WRITE_CHECK(getOwnerScene());
 		PX_CHECK_AND_RETURN(jointType != PxArticulationJointType::eUNDEFINED, "PxArticulationJointReducedCoordinate::setJointType valid joint type(ePRISMATIC, eREVOLUTE, eSPHERICAL, eFIX) need to be set");
 		mImpl.getScbArticulationJoint().setJointType(jointType);
+		reinterpret_cast<PxArticulationImpl*>(getChild().getArticulation().getImpl())->increaseCacheVersion();
 	}
 	PxArticulationJointType::Enum NpArticulationJointReducedCoordinate::getJointType() const
 	{

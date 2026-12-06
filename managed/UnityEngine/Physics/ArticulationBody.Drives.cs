@@ -265,6 +265,18 @@ namespace UnityEngine
             def.MaxJointVelocity = m_MaxJointVelocity;
         }
 
+        unsafe void ApplyJointConfig()
+        {
+            if (m_Link == 0 || m_ParentBody == null) return;
+            B3.ArticulationDriveDef* drives = stackalloc B3.ArticulationDriveDef[3];
+            drives[0] = ToNativeDrive(m_XDrive);
+            drives[1] = ToNativeDrive(m_YDrive);
+            drives[2] = ToNativeDrive(m_ZDrive);
+            uint motions = ActiveAxes();
+            int joint = motions == 0 ? (int)ArticulationJointType.FixedJoint : m_Settings.JointType;
+            B3.ua3_articulation_joint_configure(m_Link, joint, motions, drives, m_MaxJointVelocity, jointFriction);
+        }
+
         unsafe void ApplyDriveSettings()
         {
             if (m_Link == 0 || m_ParentBody == null) return;

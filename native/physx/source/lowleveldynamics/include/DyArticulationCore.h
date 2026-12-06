@@ -68,7 +68,8 @@ namespace physx
 				eTARGETVELOCITY = 1 << 3,
 				eLIMIT = 1 << 4,
 				eDRIVE = 1 << 5,
-				eALL = eMOTION | ePOSE | eTARGETPOSE | eTARGETVELOCITY
+				eJOINT_TYPE = 1 << 6,
+				eALL = eMOTION | ePOSE | eTARGETPOSE | eTARGETVELOCITY | eJOINT_TYPE
 			};
 		};
 
