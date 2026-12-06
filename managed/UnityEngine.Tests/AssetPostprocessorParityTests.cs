@@ -421,5 +421,23 @@ namespace UnityEngine.Tests
                 try { System.IO.Directory.Delete(tmp, true); } catch (Exception) { }
             }
         }
+
+        [Fact]
+        public void BareModelImporterClipAnimationMatchesUnityDefaultsAndSerializesSafely()
+        {
+            var clip = new ModelImporterClipAnimation();
+            Assert.Null(clip.name);
+            Assert.Null(clip.takeName);
+            Assert.False(clip.keepOriginalPositionY);
+            Assert.Equal(ClipAnimationMaskType.None, clip.maskType);
+            Assert.Null(clip.curves);
+            Assert.Throws<ArgumentNullException>(() => _ = clip.events);
+
+            var node = clip.ToNode();
+            Assert.Equal("0", node.Get("keepOriginalPositionY")?.Scalar);
+            Assert.Equal("3", node.Get("maskType")?.Scalar);
+            Assert.Empty(node.Get("events")?.Items ?? Array.Empty<YNode>());
+            Assert.Empty(node.Get("curves")?.Items ?? Array.Empty<YNode>());
+        }
     }
 }

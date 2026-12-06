@@ -1,5 +1,13 @@
 # Default state of implemented API types
 
+The AssetPostprocessor parity slice adds 41 rows and 5 inventory entries for
+`UnityEditor.AssetImporters.CameraDescription` (`class`), `UnityEditor.AssetImporters.LightDescription`
+(`class`), `UnityEditor.ClipAnimationInfoCurve` (`struct`), `UnityEditor.ModelImporterClipAnimation`
+(`class`), and `UnityEditorInternal.PackageManifestImporter` (`class`), appended before the completion
+row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every
+earlier row and inventory entry is unchanged, and the two text-asset identity rows record their shifted
+implementation values (`-25166` and `-25192`).
+
 The texture mipmap streaming slice adds 22 rows and 1 inventory entry for `UnityEngine.StreamingController`
 (`@factory` `component`, inherited `Behaviour`/`Component`/`Object` properties, and `streamingMipmapBias`
 `0`), appended before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`)
