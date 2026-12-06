@@ -1643,6 +1643,15 @@ namespace Unbound.Runtime
         /// the resulting out-of-bounds indices. Regular ribbon rendering is unaffected.</summary>
         internal static bool ParticleRibbonBakeRejectsMultipleStrips => Major >= 6000;
 
+        /// <summary>2D World particle collision collects up to maxCollisionShapes overlapping 2D
+        /// shapes once per collision pass across the combined XY AABB of the pass's particles (or
+        /// querying window at Medium/Low quality) and tests each particle against that shared
+        /// shape set (measured on Unity 6000.0.71f1, tests/projects/particlerender
+        /// collide/rules/2d/maxshapes and tests/projects/particlecollision2d). Other release
+        /// families keep per-particle queries and report when a frame sees more than
+        /// maxCollisionShapes shapes.</summary>
+        internal static bool ParticleCollision2DSystemShapesMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>6000.0.71f1 has no serialized PCM switch and ignores an injected m_EnablePCM
         /// (measured by physicsscenesettings). Older settings documents expose this legacy switch;
         /// their selectable SAT path is documented, but not yet measured by this fixture.</summary>

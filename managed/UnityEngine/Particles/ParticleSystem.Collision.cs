@@ -104,13 +104,15 @@ namespace UnityEngine
             internal int colliderId;
             internal float dt, speedModifier, ageBefore;
             internal bool existing, birthSubs, birthsInFinalStep;
-            /// <summary>A cache lookup waiting for the end of the pass (see DefersCacheLookup), and
-            /// whether it then met nothing.</summary>
-            internal bool lookup, missed;
+            /// <summary>A cache lookup waiting for the end of the pass (see DefersCacheLookup),
+            /// a 2D World collision entry resolved as one pass-wide batch (see ResolveBatch2D),
+            /// and whether the particle then met nothing.</summary>
+            internal bool lookup, query2D, missed;
         }
 
         PendingCollision[] m_PendingCollisions = new PendingCollision[8];
         int m_PendingCollisionCount, m_CollisionHits;
+        bool m_HasPending2D;
         float[] m_CollisionDraws = new float[12];
         /// <summary>The slot of the particle being integrated within a collision pass, or -1 when
         /// its collision is answered at once (a pass of its own).</summary>
@@ -190,8 +192,23 @@ namespace UnityEngine
         bool Collide(ref Particle p, Vector3 size, Vector3 velocity, float dt, float speedModifier, in StepContext c, out bool deferred)
         {
             deferred = false;
-            if (dt >= MinCollisionStep && DefersCacheLookup(m_IntegrateSlot) && System.Runtime.CompilerServices.Unsafe.AreSame(ref p, ref m_Particles[m_IntegrateSlot])
-                && (m_PendingCollisionCount == 0 || m_PendingCollisions[m_PendingCollisionCount - 1].slot != m_IntegrateSlot))
+            bool inPass = m_IntegrateSlot >= 0 && System.Runtime.CompilerServices.Unsafe.AreSame(ref p, ref m_Particles[m_IntegrateSlot])
+                && (m_PendingCollisionCount == 0 || m_PendingCollisions[m_PendingCollisionCount - 1].slot != m_IntegrateSlot);
+            var C = m_Collision;
+            if (inPass && dt >= MinCollisionStep && Compat.ParticleCollision2DSystemShapesMeasured
+                && C.type == ParticleSystemCollisionType.World && C.mode == ParticleSystemCollisionMode.Collision2D)
+            {
+                if (m_PendingCollisionCount == m_PendingCollisions.Length) System.Array.Resize(ref m_PendingCollisions, m_PendingCollisionCount * 2);
+                m_PendingCollisions[m_PendingCollisionCount++] = new PendingCollision
+                {
+                    slot = m_IntegrateSlot, query2D = true, velocity = velocity, end = p.m_Position, dt = dt, speedModifier = speedModifier,
+                    lookupSize = size,
+                };
+                m_HasPending2D = true;
+                deferred = true;
+                return true;
+            }
+            if (inPass && dt >= MinCollisionStep && DefersCacheLookup(m_IntegrateSlot))
             {
                 if (m_PendingCollisionCount == m_PendingCollisions.Length) System.Array.Resize(ref m_PendingCollisions, m_PendingCollisionCount * 2);
                 m_PendingCollisions[m_PendingCollisionCount++] = new PendingCollision
@@ -204,12 +221,10 @@ namespace UnityEngine
             }
             if (!DetectCollision(ref p, size, velocity, dt, c, out var h)) return true;
             h.speedModifier = speedModifier;
-            var C = m_Collision;
             // Inside a pass only the particle of the slot being integrated queues its hit; one
             // emitted meanwhile (a sub-emitter cycle back to this system, also into that slot of a
             // full ring buffer) answers it at once.
-            if (m_IntegrateSlot >= 0 && System.Runtime.CompilerServices.Unsafe.AreSame(ref p, ref m_Particles[m_IntegrateSlot])
-                && (m_PendingCollisionCount == 0 || m_PendingCollisions[m_PendingCollisionCount - 1].slot != m_IntegrateSlot))
+            if (inPass)
             {
                 m_CollisionHits++;
                 if (!CollisionDrawsRandom)
@@ -270,6 +285,9 @@ namespace UnityEngine
             m_CollisionHits = 0;
             int pending = m_PendingCollisionCount;
             m_PendingCollisionCount = 0;
+            bool hasPending2D = m_HasPending2D;
+            m_HasPending2D = false;
+            if (hasPending2D) ResolveBatch2D(pending, c, ref hits);
             // Lookups the pass's window could serve come now (Unbound's choice, unmeasured: their
             // random draws follow the hits in slot order, and the Trigger module and Birth
             // sub-emitters of those particles run after the pass, after later slots').
@@ -399,6 +417,122 @@ namespace UnityEngine
         }
 
         readonly Unbound.Runtime.Physics2DParticleQuery.Scratch m_Query2D = new Unbound.Runtime.Physics2DParticleQuery.Scratch();
+
+        /// <summary>Resolves all queued 2D World collision entries of the current collision pass as
+        /// one system-wide AABB query capped at <c>maxCollisionShapes</c> (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/particlerender collide/rules/2d/maxshapes and
+        /// tests/projects/particlecollision2d). At Medium and Low quality only the querying window
+        /// participates in the shape query and writes found planes into the voxel cache, after which
+        /// non-querying entries resolve from that cache.</summary>
+        void ResolveBatch2D(int pending, in StepContext c, ref int hits)
+        {
+            var C = m_Collision;
+            bool cached = UsesCollisionCache;
+            int maxShapes = C.maxCollisionShapes;
+            m_Query2D.EnsureBatchCapacity(pending);
+            var batch = m_Query2D.Batch;
+            int batchCount = 0;
+            float minX = float.PositiveInfinity, minY = float.PositiveInfinity;
+            float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity;
+            float maxRadius = 0f;
+            float voxel = cached ? CacheVoxel : 0f;
+
+            for (int k = 0; k < pending; k++)
+            {
+                ref var entry = ref m_PendingCollisions[k];
+                if (!entry.query2D) continue;
+                entry.query2D = false;
+                if (cached && !QueriesInPass(entry.slot))
+                {
+                    entry.lookup = true;
+                    continue;
+                }
+                if (maxShapes <= 0)
+                {
+                    entry.missed = true;
+                    continue;
+                }
+                var w1 = c.SimToWorld.MultiplyPoint3x4(entry.end);
+                var w0 = c.SimToWorld.MultiplyPoint3x4(entry.end - entry.velocity * entry.dt);
+                Vector3 dir = default;
+                if (cached)
+                {
+                    var move = w1 - w0;
+                    float length = move.magnitude;
+                    if (!(length > MinSweepLength))
+                    {
+                        entry.missed = true;
+                        continue;
+                    }
+                    dir = move / length;
+                    w1 = w0 + dir * (CacheSweepVoxels * voxel);
+                }
+                float radius = CollisionRadius(entry.lookupSize);
+                batch[batchCount++] = new Unbound.Runtime.Physics2DParticleQuery.BatchEntry
+                {
+                    PendingIndex = k, W0 = w0, W1 = w1, Dir = dir, Radius = radius,
+                };
+                if (w0.x < minX) minX = w0.x;
+                if (w1.x < minX) minX = w1.x;
+                if (w0.y < minY) minY = w0.y;
+                if (w1.y < minY) minY = w1.y;
+                if (w0.x > maxX) maxX = w0.x;
+                if (w1.x > maxX) maxX = w1.x;
+                if (w0.y > maxY) maxY = w0.y;
+                if (w1.y > maxY) maxY = w1.y;
+                if (radius > maxRadius) maxRadius = radius;
+            }
+            if (batchCount == 0) return;
+
+            int collected = Unbound.Runtime.Physics2DParticleQuery.CollectShapes(m_GameObject,
+                new Vector2(minX - maxRadius, minY - maxRadius), new Vector2(maxX + maxRadius, maxY + maxRadius),
+                C.collidesWith, MeetsDynamicColliders, maxShapes, m_Query2D);
+            if (collected == 0)
+            {
+                for (int i = 0; i < batchCount; i++) m_PendingCollisions[batch[i].PendingIndex].missed = true;
+                return;
+            }
+
+            for (int i = 0; i < batchCount; i++)
+            {
+                ref readonly var item = ref batch[i];
+                ref var entry = ref m_PendingCollisions[item.PendingIndex];
+                if (!Unbound.Runtime.Physics2DParticleQuery.ContactFromCandidates(
+                        new Vector2(item.W0.x, item.W0.y), new Vector2(item.W1.x, item.W1.y), item.Radius, m_Query2D,
+                        out var point, out var impact, out var n, out var hit))
+                {
+                    entry.missed = true;
+                    continue;
+                }
+                var worldContact = new Vector3(point.x, point.y, item.W0.z);
+                var worldNormal = new Vector3(n.x, n.y, 0f);
+                if (C.colliderForce > 0f)
+                    ApplyColliderForce2D(hit.attachedRigidbody, new Vector2(item.W1.x - item.W0.x, item.W1.y - item.W0.y), impact, n, item.Radius, entry.dt);
+                var simContact = c.WorldToSimMatrix.MultiplyPoint3x4(worldContact);
+                var simNormal = c.WorldToSimMatrix.MultiplyVector(worldNormal).normalized;
+                if (cached)
+                {
+                    var plane = new CachedPlane { point = simContact, normal = simNormal, collider = hit };
+                    m_PlaneCache[KeyOf(item.W0, item.Dir, voxel)] = plane;
+                    if (!CrossesPlane(plane, entry.end, entry.velocity, entry.dt, out entry.contact, out entry.normal, out var crossedHit))
+                    {
+                        entry.missed = true;
+                        continue;
+                    }
+                    entry.other = CollisionReceiver(crossedHit);
+                    entry.colliderId = crossedHit != null ? crossedHit.GetInstanceID() : 0;
+                    hits++;
+                }
+                else
+                {
+                    entry.contact = simContact;
+                    entry.normal = simNormal;
+                    entry.other = CollisionReceiver(hit);
+                    entry.colliderId = hit != null ? hit.GetInstanceID() : 0;
+                    hits++;
+                }
+            }
+        }
 
         /// <summary>A particle's step against 2D colliders (Collision2D; see <see cref="Query2D"/>).</summary>
         bool WorldContact2D(Vector3 end, Vector3 velocity, float radius, float dt, in StepContext c, out Vector3 contact, out Vector3 normal, out Collider2D hit)

@@ -12,18 +12,23 @@ using W = Unbound.Runtime.Physics2DWorld;
 namespace Unbound.Runtime
 {
     /// <summary>
-    /// Where a particle meets the 2D colliders in a step, for the Collision module's World type in
+    /// Where particles meet 2D colliders in a step, for the Collision module's World type in
     /// Collision2D mode (matches the Unity 6000.0.71f1 Editor, tests/projects/particlerender
-    /// collide/world2d/*). The particle is a circle of its collision radius moving in the XY plane
-    /// from where its step started to where it ended; colliders count at any depth.
+    /// collide/world2d/*, collide/rules/2d/maxshapes, and tests/projects/particlecollision2d).
+    /// Each particle is a circle of its collision radius moving in the XY plane from where its
+    /// step started to where it ended; colliders count at any depth.
     /// <list type="bullet">
-    /// <item>Candidates: the shapes whose bounds overlap the bounds of the swept circle, except
-    /// triggers, shapes of other layers than the module's collidesWith and, unless
-    /// enableDynamicColliders, shapes of Dynamic bodies.</item>
-    /// <item>For each candidate in turn, Box2D's time of impact of the circle's movement against the
-    /// shape at rest (the shape's skin included, its target separation computed with a fixed linear
-    /// slop of 0.005), searched only up to the earliest impact found so far; an impact that is
-    /// not later than that one becomes the latest candidate contact.</item>
+    /// <item>Candidates: collected once per collision pass across the combined XY AABB of the
+    /// pass's particles (or querying window at Medium/Low quality) via <see cref="CollectShapes"/>,
+    /// skipping triggers, shapes of other layers than the module's collidesWith and, unless
+    /// enableDynamicColliders, shapes of Dynamic bodies, stopping as soon as maxCollisionShapes
+    /// matching shapes have been collected.</item>
+    /// <item>For each particle against those candidates (<see cref="ContactFromCandidates"/>),
+    /// each candidate whose proxy AABB overlaps the particle's swept circle takes Box2D's time of
+    /// impact of the circle's movement against the shape at rest (the shape's skin included, its
+    /// target separation computed with a fixed linear slop of 0.005), searched only up to the
+    /// earliest impact found so far; an impact that is not later than that one becomes the latest
+    /// candidate contact.</item>
     /// <item>From the latest candidate back, the first that Box2D's contact manifold confirms (the
     /// circle at its time of impact against the shape) is the hit: its normal points out of the
     /// shape, and a circle deeper in the shape than the contact's linear slop is pushed out along
@@ -31,7 +36,7 @@ namespace Unbound.Runtime
     /// (as Box2D's position correction). A particle that starts inside a shape meets it at once
     /// and is pushed out that way.</item>
     /// </list>
-    /// The query allocates nothing once its lists have grown.
+    /// The query allocates nothing once its lists and scratch arrays have grown.
     /// </summary>
     internal static class Physics2DParticleQuery
     {
@@ -45,20 +50,38 @@ namespace Unbound.Runtime
         /// epsilon times ten).</summary>
         const float PushSeparation = 1.1920929e-6f;
 
+        /// <summary>One particle sweep queued for a system-wide 2D collision pass.</summary>
+        internal struct BatchEntry
+        {
+            internal int PendingIndex;
+            internal Vector3 W0;
+            internal Vector3 W1;
+            internal Vector3 Dir;
+            internal float Radius;
+        }
+
         /// <summary>The reusable state of a system's queries.</summary>
         internal sealed class Scratch : IQueryCallback
         {
-            internal readonly List<(Fixture Fixture, int Child)> Candidates = new List<(Fixture, int)>();
+            internal readonly List<(Fixture Fixture, int Child, AABB Bounds)> Candidates = new List<(Fixture, int, AABB)>();
             internal readonly List<(Fixture Fixture, int Child, float Time)> Impacts = new List<(Fixture, int, float)>();
             internal readonly CircleShape Circle = new CircleShape();
             internal readonly EdgeShape ChainEdge = new EdgeShape();
+            internal BatchEntry[] Batch = System.Array.Empty<BatchEntry>();
             internal int LayerMask, MaxShapes;
-            internal bool DynamicColliders, Truncated;
+            internal bool DynamicColliders, SystemMode, Truncated;
             /// <summary>The shapes the system's particles have found in the frame of
-            /// <see cref="Frame"/>: Unity takes at most maxCollisionShapes of them for the whole
-            /// system, Unbound tells when there are more.</summary>
+            /// <see cref="Frame"/> for unmeasured release families (per-particle fallback).</summary>
             internal readonly HashSet<(Fixture, int)> FrameShapes = new HashSet<(Fixture, int)>();
             internal int Frame = -1;
+
+            internal void EnsureBatchCapacity(int needed)
+            {
+                if (Batch.Length >= needed) return;
+                int size = Batch.Length == 0 ? 16 : Batch.Length;
+                while (size < needed) size *= 2;
+                Batch = new BatchEntry[size];
+            }
 
             public bool QueryCallback(Fixture fixture, int childIndex)
             {
@@ -67,26 +90,61 @@ namespace Unbound.Runtime
                 if (fixture.UserData is not Collider2D collider || collider.m_Destroyed) return true;
                 var go = collider.m_GameObject;
                 if (go == null || (LayerMask & (1 << go.layer)) == 0) return true;
+                var bounds = fixture.Proxies[childIndex].AABB;
+                if (SystemMode)
+                {
+                    Candidates.Add((fixture, childIndex, bounds));
+                    return Candidates.Count < MaxShapes;
+                }
                 if (Candidates.Count >= MaxShapes)
                 {
                     Truncated = true;
                     return false;
                 }
-                Candidates.Add((fixture, childIndex));
+                Candidates.Add((fixture, childIndex, bounds));
                 if (FrameShapes.Add((fixture, childIndex)) && FrameShapes.Count > MaxShapes) Truncated = true;
                 return true;
             }
         }
 
-        /// <summary>The hit of a particle's circle of <paramref name="radius"/> moving from
-        /// <paramref name="start"/> to <paramref name="end"/> (world XY) in the physics scene of
-        /// <paramref name="owner"/> (see the class comment): where the circle's center is at the
-        /// contact, where it was at the time of impact before the push out
-        /// (<paramref name="impact"/>), the normal out of the shape hit, and its collider.
-        /// <paramref name="truncated"/> tells that the system's particles have found more than
-        /// <paramref name="maxShapes"/> shapes in the frame: Unity searches only the first
-        /// maxCollisionShapes shapes near all of the system's particles (collide/rules/2d/maxshapes),
-        /// which Unbound does not reproduce.</summary>
+        /// <summary>Collects up to <paramref name="maxShapes"/> 2D fixture proxies overlapping the
+        /// world-space XY AABB [<paramref name="lower"/>, <paramref name="upper"/>] in the physics
+        /// scene of <paramref name="owner"/> into <see cref="Scratch.Candidates"/>.</summary>
+        internal static int CollectShapes(GameObject owner, Vector2 lower, Vector2 upper, int layerMask, bool dynamicColliders,
+            int maxShapes, Scratch s)
+        {
+            s.Candidates.Clear();
+            if (maxShapes <= 0) return 0;
+            W.PrepareQuery();
+            var world = W.SpaceOf(owner).World;
+            if (world == null) return 0;
+            s.LayerMask = layerMask;
+            s.MaxShapes = maxShapes;
+            s.DynamicColliders = dynamicColliders;
+            s.SystemMode = true;
+            s.Truncated = false;
+            world.QueryAABB(s, new AABB(W.ToB2(lower), W.ToB2(upper)));
+            return s.Candidates.Count;
+        }
+
+        /// <summary>Finds the earliest confirmed contact of a particle circle of
+        /// <paramref name="radius"/> moving from <paramref name="start"/> to <paramref name="end"/>
+        /// against the shapes currently in <see cref="Scratch.Candidates"/>.</summary>
+        internal static bool ContactFromCandidates(Vector2 start, Vector2 end, float radius, Scratch s,
+            out Vector2 point, out Vector2 impact, out Vector2 normal, out Collider2D collider)
+        {
+            point = impact = normal = default;
+            collider = null;
+            if (!(radius > MinRadius) || s.Candidates.Count == 0) return false;
+            var a = W.ToB2(start);
+            var b = W.ToB2(end);
+            return TestCandidates(a, b, B2.Min(a, b), B2.Max(a, b), radius, s, out point, out impact, out normal, out collider);
+        }
+
+        /// <summary>Per-particle query fallback for unmeasured release families and standalone unit
+        /// tests: queries the physics scene for one particle's swept circle and tests its
+        /// candidates, reporting <paramref name="truncated"/> if the frame saw more than
+        /// <paramref name="maxShapes"/> shapes.</summary>
         internal static bool Contact(GameObject owner, Vector2 start, Vector2 end, float radius, int layerMask, bool dynamicColliders,
             int maxShapes, Scratch s, out Vector2 point, out Vector2 impact, out Vector2 normal, out Collider2D collider, out bool truncated)
         {
@@ -103,7 +161,6 @@ namespace Unbound.Runtime
             var lower = B2.Min(a, b);
             var upper = B2.Max(a, b);
             s.Candidates.Clear();
-            s.Impacts.Clear();
             if (s.Frame != Time.frameCount)
             {
                 s.Frame = Time.frameCount;
@@ -112,10 +169,20 @@ namespace Unbound.Runtime
             s.LayerMask = layerMask;
             s.MaxShapes = maxShapes;
             s.DynamicColliders = dynamicColliders;
+            s.SystemMode = false;
             s.Truncated = false;
             world.QueryAABB(s, new AABB(lower - new B2(radius), upper + new B2(radius)));
             truncated = s.Truncated;
             if (s.Candidates.Count == 0) return false;
+            return TestCandidates(a, b, lower, upper, radius, s, out point, out impact, out normal, out collider);
+        }
+
+        static bool TestCandidates(B2 a, B2 b, B2 lower, B2 upper, float radius, Scratch s,
+            out Vector2 point, out Vector2 impact, out Vector2 normal, out Collider2D collider)
+        {
+            point = impact = normal = default;
+            collider = null;
+            s.Impacts.Clear();
 
             var circle = s.Circle;
             circle.Position = B2.Zero;
@@ -126,11 +193,13 @@ namespace Unbound.Runtime
                 Tmax = 1f,
             };
             input.ProxyA.Set(circle, 0);
-            foreach (var (fixture, child) in s.Candidates)
+            float minX = lower.X - radius, minY = lower.Y - radius;
+            float maxX = upper.X + radius, maxY = upper.Y + radius;
+            for (int i = 0; i < s.Candidates.Count; i++)
             {
-                var bounds = fixture.Proxies[child].AABB;
-                if (!((lower.X - radius) - bounds.UpperBound.X <= 0f && (lower.Y - radius) - bounds.UpperBound.Y <= 0f
-                      && bounds.LowerBound.X - (upper.X + radius) <= 0f && bounds.LowerBound.Y - (upper.Y + radius) <= 0f))
+                var (fixture, child, bounds) = s.Candidates[i];
+                if (!(minX - bounds.UpperBound.X <= 0f && minY - bounds.UpperBound.Y <= 0f
+                      && bounds.LowerBound.X - maxX <= 0f && bounds.LowerBound.Y - maxY <= 0f))
                     continue;
                 var body = fixture.Body;
                 input.ProxyB.Set(fixture.Shape, child);
