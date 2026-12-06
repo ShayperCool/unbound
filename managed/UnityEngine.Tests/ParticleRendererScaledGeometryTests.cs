@@ -513,6 +513,58 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ExtremeAnisotropicHierarchyScaleMatchesUnityNormalsAndTangentsOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            mesh.normals = new[]
+            {
+                new Vector3(0.9618f, -0.2278f, -0.1519f),
+                new Vector3(-0.2327f, 0.9695f, -0.0776f),
+                new Vector3(-0.1519f, -0.0776f, 0.9854f),
+                new Vector3(-0.71f, -0.5f, -0.5f).normalized,
+            };
+            mesh.tangents = new[]
+            {
+                new Vector4(0.2738f, 0.8003f, 0.5335f, 1f),
+                new Vector4(0f, 0f, 1f, -1f),
+                new Vector4(1f, 0f, 0f, 1f),
+                new Vector4(0f, 1f, 0f, -1f),
+            };
+            var ps = Make(s => { var m = s.main; m.simulationSpace = ParticleSystemSimulationSpace.Local; m.scalingMode = ParticleSystemScalingMode.Hierarchy; });
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                r.alignment = ParticleSystemRenderSpace.Local;
+                Emit(ps, Vector3.zero, Vector3.zero, 1f);
+                var cam = camGo.AddComponent<Camera>();
+
+                // At (1e-13, 1, 0.5), X falls below 1e-6 of max axis and zeroes out -> (0, -0.6, -0.8).
+                ps.transform.localScale = new Vector3(1e-13f, 1f, 0.5f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(new Vector3(0f, -0.6f, -0.8f), baked.normals[0], 1e-3f);
+                AssertNear(new Vector3(0f, 0.6f, 0.8f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+
+                // At (1e15, 1, 0.5), Y/Z fall below 1e-6 of X and X's inverse (1e-15) drops below 1e-30 sqr -> zero.
+                ps.transform.localScale = new Vector3(1e15f, 1f, 0.5f);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(Vector3.zero, baked.normals[0], 1e-5f);
+                AssertNear(Vector3.zero, new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-5f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
         public void BillboardBehindPerspectiveCameraIsNotCollapsedByScreenClampOn6000()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
