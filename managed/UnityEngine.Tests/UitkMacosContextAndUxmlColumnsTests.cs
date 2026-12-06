@@ -14,6 +14,8 @@ using Xunit;
 //   [measured] tests/projects/uitkmacoscontext (Unity 6000.0.71f1 Editor, uxml & macos profiles).
 namespace UnityEngine.Tests
 {
+    public class CustomAliasMlv : VisualElement { }
+
     [UxmlElement("CustomAliasMlv")]
     public partial class TestAliasMultiColumnView : MultiColumnListView { }
 
@@ -573,22 +575,28 @@ namespace UnityEngine.Tests
             Assert.Equal(2, dupSortImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions")));
             Assert.Empty(dupSortCloneLogs);
 
-            // Self-referencing header-template / cell-template imports and clones silently without recursing.
+            // Self-referencing header-template / cell-template (including dot segments in project and
+            // root-relative URLs) imports and clones silently without recursing.
             VisualTreeAsset selfVta = null;
             var selfImportLogs = CaptureLogs(() => selfVta = ImportUxml("SelfTemplateRef", @"
                 <ui:MultiColumnListView name=""mlv"">
                     <ui:Columns>
                         <ui:Column name=""self"" header-template=""SelfTemplateRef.uxml"" cell-template=""project://database/Assets/UI/SelfTemplateRef.uxml"" />
+                        <ui:Column name=""selfDot"" header-template=""project://database/Assets/UI/../UI/SelfTemplateRef.uxml"" cell-template=""/Assets/./UI/SelfTemplateRef.uxml"" />
                     </ui:Columns>
                 </ui:MultiColumnListView>"));
             var selfRoot = new VisualElement();
             var selfCloneLogs = CaptureLogs(() => selfVta.CloneTree(selfRoot));
             var selfMlv = selfRoot.Q<MultiColumnListView>("mlv");
-            Assert.Single(selfMlv.columns);
+            Assert.Equal(2, selfMlv.columns.Count);
             Assert.Null(selfMlv.columns[0].headerTemplate);
             Assert.Null(selfMlv.columns[0].makeHeader);
             Assert.Null(selfMlv.columns[0].cellTemplate);
             Assert.Null(selfMlv.columns[0].makeCell);
+            Assert.Null(selfMlv.columns[1].headerTemplate);
+            Assert.Null(selfMlv.columns[1].makeHeader);
+            Assert.Null(selfMlv.columns[1].cellTemplate);
+            Assert.Null(selfMlv.columns[1].makeCell);
             Assert.Empty(selfImportLogs);
             Assert.Empty(selfCloneLogs);
 

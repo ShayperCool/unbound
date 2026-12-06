@@ -600,12 +600,12 @@ namespace Unbound.UIElements
             return found;
         }
 
-        /// <summary>The VisualElement type a tag names, including custom [UxmlElement] aliases.</summary>
+        /// <summary>The VisualElement type a tag names, sharing built-in and [UxmlElement]
+        /// precedence with cloning.</summary>
         internal static Type ResolveElementType(UxmlNode node)
         {
-            var type = ResolveType(node);
-            if (type != null) return type;
-            return UxmlTypeIndex.FindCustomName(QualifiedName(node), out _);
+            var source = Resolve(node, out var type, out _, out _);
+            return source == ElementSource.BuiltIn || source == ElementSource.UxmlElement ? type : null;
         }
 
         static readonly Dictionary<string, Type> s_ObjectTypes = new Dictionary<string, Type>(StringComparer.Ordinal);

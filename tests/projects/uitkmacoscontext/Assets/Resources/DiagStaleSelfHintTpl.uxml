@@ -1,0 +1,5 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:MultiColumnListView name="m">
+        <ui:Columns><ui:Column name="c" header-template="project://database/Assets/Resources/DiagStaleSelfHintTpl.uxml?guid=7a11b2c3d4e54f6a890123456789ab03" /></ui:Columns>
+    </ui:MultiColumnListView>
+</ui:UXML>
