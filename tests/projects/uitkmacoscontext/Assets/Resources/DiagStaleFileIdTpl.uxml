@@ -1,0 +1,7 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:MultiColumnListView name="m">
+        <ui:Columns>
+            <ui:Column name="c0" header-template="project://database/Assets/Resources/HeaderCell.uxml?fileID=123&amp;guid=7a11b2c3d4e54f6a890123456789ab03&amp;type=3" cell-template="project://database/Assets/Resources/RowCell.uxml?fileID=0&amp;guid=7a11b2c3d4e54f6a890123456789ab03&amp;type=3" />
+        </ui:Columns>
+    </ui:MultiColumnListView>
+</ui:UXML>

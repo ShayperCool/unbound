@@ -172,6 +172,46 @@
 {"k":"uxml.diag.DiagHiddenTpl.cols","v":1}
 {"k":"uxml.diag.DiagHiddenTpl.sorts","v":0}
 {"k":"uxml.diag.DiagHiddenTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagStaleFileIdTpl.loaded","v":true}
+{"k":"uxml.diag.DiagStaleFileIdTpl.importLogCount","v":1}
+{"k":"uxml.diag.DiagStaleFileIdTpl.importLogs","v":"Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml'. Update the URL 'project://database/Assets/Resources/RowCell.uxml?fileID=0&guid=7a11b2c3d4e54f6a890123456789ab03&type=3' to remove this warning."}
+{"k":"uxml.diag.DiagStaleFileIdTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagStaleFileIdTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagStaleFileIdTpl.cols","v":1}
+{"k":"uxml.diag.DiagStaleFileIdTpl.sorts","v":0}
+{"k":"uxml.diag.DiagStaleFileIdTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.loaded","v":true}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.importLogCount","v":1}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.importLogs","v":"Warning:(4,14): Semantic - The specified URI does not exist in the current project : Could not resolve asset with GUID '99999999999999999999999999999999' and file ID '9197481963319205126' from URL 'project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&guid=99999999999999999999999999999999&type=3'. Using asset path 'Assets/Resources/HeaderCell.uxml' instead. Update the URL to remove this warning."}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.cols","v":1}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.sorts","v":0}
+{"k":"uxml.diag.DiagUnknownGuidValidHintTpl.col0","v":"ht=<null>|ct=HeaderCell|mh=False|mc=True"}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.loaded","v":true}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.importLogCount","v":2}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.importLogs","v":"Warning:(4,14): Semantic - The specified URI does not exist in the current project : Ambiguous asset reference detected. Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml', which is also valid asset path. Update the URL 'project://database/Assets/Resources/RowCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3' to remove this warning. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' was moved from 'Assets/Resources/MovedHeader.uxml' to 'Assets/Resources/HeaderCell.uxml'. Update the URL 'project://database/Assets/Resources/MovedHeader.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3' to remove this warning."}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.cols","v":1}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.sorts","v":0}
+{"k":"uxml.diag.DiagValidGuidWarningsTpl.col0","v":"ht=HeaderCell|ct=HeaderCell|mh=True|mc=True"}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.loaded","v":true}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.importLogCount","v":2}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.importLogs","v":"Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' and file ID '9197481963319205126' was renamed from 'OldName' to 'HeaderCell'. Update the URL 'project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3#OldName' to remove this warning. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : Assets/Resources/"}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.cols","v":1}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.sorts","v":0}
+{"k":"uxml.diag.DiagRenamedFragAndFolderTpl.col0","v":"ht=HeaderCell|ct=<null>|mh=True|mc=False"}
+{"k":"uxml.diag.DiagLeadingSlashTpl.loaded","v":true}
+{"k":"uxml.diag.DiagLeadingSlashTpl.importLogCount","v":3}
+{"k":"uxml.diag.DiagLeadingSlashTpl.importLogs","v":"Warning:Invalid AssetDatabase path: /Assets/Resources/RowCell.uxml. Use path relative to the project folder. | Warning:Invalid AssetDatabase path: /Assets/Resources/RowCell.uxml. Use path relative to the project folder. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : /Assets/Resources/RowCell.uxml"}
+{"k":"uxml.diag.DiagLeadingSlashTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagLeadingSlashTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagLeadingSlashTpl.cols","v":1}
+{"k":"uxml.diag.DiagLeadingSlashTpl.sorts","v":0}
+{"k":"uxml.diag.DiagLeadingSlashTpl.col0","v":"ht=<null>|ct=RowCell|mh=False|mc=True"}
 {"k":"uxml.diag.DiagAliasDupCols.loaded","v":true}
 {"k":"uxml.diag.DiagAliasDupCols.importLogCount","v":2}
 {"k":"uxml.diag.DiagAliasDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}
