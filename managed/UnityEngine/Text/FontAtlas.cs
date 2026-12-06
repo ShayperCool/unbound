@@ -964,12 +964,23 @@ namespace Unbound.Runtime
             font.m_Dynamic = settings.TextureCase == -2;
         }
 
-        internal static bool ReloadImported(Font font, string assetName)
+        internal static bool ReloadImported(Font font, string assetName, LoadedFile file)
         {
             if (string.IsNullOrEmpty(font.m_ImportedGuid)) return false;
             var source = NativeGlyphSource.Open(new { guid = font.m_ImportedGuid });
             if (source == null) return false;
-            ApplyImport(font, source, assetName);
+            font.m_CharacterRects.Clear();
+            Material subMat = file != null && file.Objects.TryGetValue(MaterialFileId, out var matObj) && matObj is Material m && !m.m_Destroyed ? m : null;
+            Texture subTex = file != null && file.Objects.TryGetValue(TextureFileId, out var texObj) && texObj is Texture t && !t.m_Destroyed ? t : null;
+            font.m_Material = subMat;
+            font.m_Texture = subTex;
+            using (ObjectRegistry.AsAssets())
+                ApplyImport(font, source, assetName);
+            if (file != null)
+            {
+                if (subMat == null && font.m_Material != null) file.Objects[MaterialFileId] = font.m_Material;
+                if (subTex == null && font.m_Texture != null) file.Objects[TextureFileId] = font.m_Texture;
+            }
             font.SetHideFlagsQuietly(HideFlags.None);
             return true;
         }

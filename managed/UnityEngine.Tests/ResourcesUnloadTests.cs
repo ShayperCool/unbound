@@ -270,35 +270,41 @@ namespace Unbound.Tests
         public void SharedFileAssetsUnloadIndividuallyOnMeasuredRelease()
         {
             const string guid = "fedcba9876543210fedcba9876543299";
+            const string scriptGuid = "fedcba9876543210fedcba9876543297";
             const string path = "Assets/Resources/SharedBundleTest.asset";
-            const string yaml = @"%YAML 1.1
+            string yaml = $@"%YAML 1.1
 %TAG !u! tag:unity3d.com,2011:
 --- !u!114 &11400000
 MonoBehaviour:
   m_ObjectHideFlags: 0
   m_Name: SharedBundleTest
-  m_Script: {fileID: 0}
+  m_Script: {{fileID: 11500000, guid: {scriptGuid}, type: 3}}
   value: 10
 --- !u!114 &11400001
 MonoBehaviour:
   m_ObjectHideFlags: 0
   m_Name: SharedSub
-  m_Script: {fileID: 0}
+  m_Script: {{fileID: 11500000, guid: {scriptGuid}, type: 3}}
   value: 20
 --- !u!21 &2100000
 Material:
   serializedVersion: 8
   m_ObjectHideFlags: 0
   m_Name: SharedMat
-  m_Shader: {fileID: 0}
+  m_Shader: {{fileID: 0}}
   m_SavedProperties:
     serializedVersion: 3
     m_TexEnvs: []
     m_Ints: []
     m_Floats: []
     m_Colors:
-    - _Color: {r: 1, g: 0, b: 0, a: 1}
+    - _Color: {{r: 1, g: 0, b: 0, a: 1}}
 ";
+            var scriptsByGuid = (Dictionary<string, System.Type>)typeof(GameDomain)
+                .GetField("s_ScriptsByGuid", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                .GetValue(null);
+            scriptsByGuid[scriptGuid] = typeof(SharedBundleNode);
+
             var main = ScriptableObject.CreateInstance<SharedBundleNode>();
             main.name = "SharedBundleTest";
             main.value = 10;
@@ -358,21 +364,46 @@ Material:
                     Assert.False(IsFoundInAll(typeof(SharedBundleNode), subId));
                     Assert.True(main != null && main.value == 111);
                     Assert.True(reloadedMat != null && reloadedMat.color == Color.cyan);
+                    Assert.True(file.UnloadedObjects.ContainsKey(11400001L));
 
-                    // Reload sub ScriptableObject individually: since m_Script is {fileID: 0} in synthetic YAML,
-                    // verify fileId 11400001 is removed from live objects and recorded in UnloadedFileIds.
-                    Assert.Contains(11400001L, file.UnloadedFileIds);
+                    // Reload sub ScriptableObject individually via ReloadUnloadedObject.
+                    reloadedSub = AssetDatabaseRuntime.Load(guid, 11400001, typeof(SharedBundleNode)) as SharedBundleNode;
+                    Assert.NotNull(reloadedSub);
+                    Assert.Equal(subId, reloadedSub.GetInstanceID());
+                    Assert.NotSame(sub, reloadedSub);
+                    Assert.Equal(20, reloadedSub.value);
+                    Assert.Equal(111, main.value);
 
-                    // Unload main ScriptableObject without disturbing Material.
+                    // Unload main ScriptableObject without disturbing siblings.
                     Assert.Empty(Errors(() => Resources.UnloadAsset(main)));
                     Assert.True(main == null);
                     Assert.False(IsFoundInAll(typeof(SharedBundleNode), mainId));
                     Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+                    Assert.True(reloadedSub != null && reloadedSub.value == 20);
                     Assert.True(reloadedMat != null && reloadedMat.color == Color.cyan);
+
+                    // Main instance ID stays resolvable while unloaded without loading the main object.
+                    Assert.Equal(mainId, AssetDatabaseRuntime.GetOrReserveMainInstanceId(guid));
+                    Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+
+                    // Requesting a sibling Material via LoadMain must not reload the unloaded main ScriptableObject.
+                    var matLookup = AssetDatabaseRuntime.LoadMain(guid, typeof(Material)) as Material;
+                    Assert.Same(reloadedMat, matLookup);
+                    Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+                    Assert.True(file.UnloadedObjects.ContainsKey(11400000L));
+
+                    // Reloading the main ScriptableObject restores its persistent ID and saved value.
+                    reloadedMain = AssetDatabaseRuntime.LoadMain(guid, typeof(SharedBundleNode)) as SharedBundleNode;
+                    Assert.NotNull(reloadedMain);
+                    Assert.Equal(mainId, reloadedMain.GetInstanceID());
+                    Assert.NotSame(main, reloadedMain);
+                    Assert.Equal(10, reloadedMain.value);
+                    Assert.True(AssetDatabaseRuntime.IsMainLoaded(guid));
                 }
             }
             finally
             {
+                scriptsByGuid.Remove(scriptGuid);
                 AssetDatabaseRuntime.ReloadDocuments = prevReload;
                 AssetDatabaseRuntime.AssetExistsOverride = prevExists;
                 AssetDatabaseRuntime.Invalidate(guid);

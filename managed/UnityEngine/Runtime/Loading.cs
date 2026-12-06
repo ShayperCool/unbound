@@ -18,9 +18,9 @@ namespace Unbound.Runtime
         internal string Path;
         internal string Guid;
         internal readonly Dictionary<long, Object> Objects = new Dictionary<long, Object>();
-        /// <summary>File IDs of individual ScriptableObjects unloaded from this shared file via
-        /// Resources.UnloadAsset, reloaded on demand without disturbing live siblings.</summary>
-        internal HashSet<long> UnloadedFileIds;
+        /// <summary>File IDs and runtime types of individual ScriptableObjects unloaded from this
+        /// shared file via Resources.UnloadAsset, reloaded on demand without disturbing live siblings.</summary>
+        internal Dictionary<long, Type> UnloadedObjects;
         /// <summary>File ID of <see cref="MainObject"/>, kept when a shared-file main ScriptableObject
         /// is unloaded individually so later loads restore <see cref="MainObject"/>.</summary>
         internal long MainFileId;
@@ -48,7 +48,7 @@ namespace Unbound.Runtime
             {
                 if (!Objects.TryGetValue(reference.FileId, out var local))
                 {
-                    if (UnloadedFileIds != null && UnloadedFileIds.Contains(reference.FileId))
+                    if (UnloadedObjects != null && UnloadedObjects.ContainsKey(reference.FileId))
                         return AssetDatabaseRuntime.ReloadUnloadedObject(this, reference.FileId);
                     return null;
                 }
@@ -1390,7 +1390,7 @@ namespace Unbound.Runtime
             var file = LoadFile(guid);
             if (file == null) return null;
             if (file.Objects.TryGetValue(fileId, out var obj)) return Reloaded(obj);
-            if (file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(fileId))
+            if (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId))
                 return Reloaded(ReloadUnloadedObject(file, fileId));
             return null;
         }
@@ -1403,7 +1403,9 @@ namespace Unbound.Runtime
             var file = LoadFile(guid);
             if (file == null) return null;
             if (file.MainObject == null && file.MainFileId != 0
-                && file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(file.MainFileId))
+                && file.UnloadedObjects != null
+                && file.UnloadedObjects.TryGetValue(file.MainFileId, out var mainType)
+                && (expected == null || expected.IsAssignableFrom(mainType)))
                 ReloadUnloadedObject(file, file.MainFileId);
             if (file.MainObject != null && (expected == null || expected.IsInstanceOfType(file.MainObject)))
                 return file.MainObject;
@@ -1416,12 +1418,19 @@ namespace Unbound.Runtime
                 }
                 foreach (var o in file.Objects.Values)
                     if (expected.IsInstanceOfType(o)) return o;
-                if (file.UnloadedFileIds is { Count: > 0 })
+                if (file.UnloadedObjects is { Count: > 0 })
                 {
-                    foreach (var unloadedId in new List<long>(file.UnloadedFileIds))
+                    List<long> matching = null;
+                    foreach (var pair in file.UnloadedObjects)
+                        if (expected.IsAssignableFrom(pair.Value))
+                            (matching ??= new List<long>()).Add(pair.Key);
+                    if (matching != null)
                     {
-                        var reloaded = ReloadUnloadedObject(file, unloadedId);
-                        if (reloaded != null && expected.IsInstanceOfType(reloaded)) return reloaded;
+                        foreach (var unloadedId in matching)
+                        {
+                            var reloaded = ReloadUnloadedObject(file, unloadedId);
+                            if (reloaded != null && expected.IsInstanceOfType(reloaded)) return reloaded;
+                        }
                     }
                 }
             }
@@ -1437,8 +1446,8 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return Array.Empty<Object>();
-            if (file.UnloadedFileIds is { Count: > 0 })
-                foreach (var unloadedId in new List<long>(file.UnloadedFileIds))
+            if (file.UnloadedObjects is { Count: > 0 })
+                foreach (var unloadedId in new List<long>(file.UnloadedObjects.Keys))
                     ReloadUnloadedObject(file, unloadedId);
             var list = new List<Object>();
             if (file.MainObject != null) list.Add(Reloaded(file.MainObject));
@@ -1807,7 +1816,7 @@ namespace Unbound.Runtime
             foreach (var pair in s_Objects)
                 if (pair.Value == asset) { (guid, fileId) = pair.Key; canonical = pair.Value; break; }
             if (guid == null || canonical == null || !s_Files.TryGetValue(guid, out var file) || file == null) return false;
-            bool aloneInFile = file.Objects.Count == 1 && (file.UnloadedFileIds == null || file.UnloadedFileIds.Count == 0);
+            bool aloneInFile = file.Objects.Count == 1 && (file.UnloadedObjects == null || file.UnloadedObjects.Count == 0);
             switch (canonical)
             {
                 case ScriptableObject when aloneInFile:
@@ -1822,7 +1831,7 @@ namespace Unbound.Runtime
                     }
                     file.Objects.Remove(fileId);
                     s_Objects.Remove((guid, fileId));
-                    (file.UnloadedFileIds ??= new HashSet<long>()).Add(fileId);
+                    (file.UnloadedObjects ??= new Dictionary<long, Type>())[fileId] = canonical.GetType();
                     DestroyWhileUnloading(canonical);
                     return true;
                 // Only a material alone in its file on unmeasured releases: reading a shared file
@@ -1919,7 +1928,7 @@ namespace Unbound.Runtime
                     {
                         var fontName = !string.IsNullOrEmpty(file.Path)
                             ? System.IO.Path.GetFileNameWithoutExtension(file.Path) : font.m_Name;
-                        if (!FontImporter.ReloadImported(font, fontName)) return false;
+                        if (!FontImporter.ReloadImported(font, fontName, file)) return false;
                         FinalizeUnloadWrapper(font, guid, fileId, file, createWrapper: true, hideUntilReload: true);
                         return true;
                     }
@@ -1982,6 +1991,8 @@ namespace Unbound.Runtime
                 if (file.MainObject == target) file.MainObject = wrapper;
                 if (target is Shader oldShader && wrapper is Shader newShader)
                     Shader.ReplaceRegistered(oldShader, newShader);
+                if (wrapper is Texture newTexture)
+                    newTexture.OnReloadWrapperCreated();
                 current = wrapper;
             }
             if (hideUntilReload) current.IsAssetUnloaded = true;
@@ -2063,9 +2074,14 @@ namespace Unbound.Runtime
                 return true;
             }
             if (!TryFindDocument(guid, fileId, file, 213, out var doc)) return false;
+            Sprite saved;
+            ObjectConstruction.Loading = true;
+            try { saved = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true); }
+            finally { ObjectConstruction.Loading = false; }
             try
             {
-                sprite.ReadSerialized(doc.Body, file);
+                saved.ReadSerialized(doc.Body, file);
+                SwapContent(saved, sprite);
                 RestoreDocumentMetadata(sprite, doc.Body, file);
                 return true;
             }
@@ -2073,6 +2089,10 @@ namespace Unbound.Runtime
             {
                 Debug.LogWarning($"Unbound: reading sprite '{sprite.m_Name}' again: {e.Message}");
                 return false;
+            }
+            finally
+            {
+                if (!saved.m_Destroyed) Object.DestroyImmediate(saved, true);
             }
         }
 
@@ -2083,10 +2103,12 @@ namespace Unbound.Runtime
             ObjectConstruction.Loading = true;
             try { saved = (AnimationClip)Activator.CreateInstance(typeof(AnimationClip), nonPublic: true); }
             finally { ObjectConstruction.Loading = false; }
+            int previousVersion = clip.m_Version;
             try
             {
                 saved.ReadSerialized(doc.Body, file);
                 SwapContent(saved, clip);
+                clip.m_Version = Math.Max(previousVersion, clip.m_Version) + 1;
                 RestoreDocumentMetadata(clip, doc.Body, file);
                 return true;
             }
@@ -2105,7 +2127,7 @@ namespace Unbound.Runtime
         /// shared asset file) from its document without touching live siblings.</summary>
         internal static Object ReloadUnloadedObject(LoadedFile file, long fileId)
         {
-            if (file == null || file.UnloadedFileIds == null || !file.UnloadedFileIds.Contains(fileId))
+            if (file == null || file.UnloadedObjects == null || !file.UnloadedObjects.ContainsKey(fileId))
                 return file != null && file.Objects.TryGetValue(fileId, out var existing) ? existing : null;
             if (!TryFindDocument(file.Guid, fileId, file, 0, out var doc)) return null;
             Object obj;
@@ -2114,7 +2136,7 @@ namespace Unbound.Runtime
             if ((object)obj == null) return null;
             obj.IsPersistentAsset = true;
             obj.m_InNativeFile = true;
-            file.UnloadedFileIds.Remove(fileId);
+            file.UnloadedObjects.Remove(fileId);
             file.Objects[fileId] = obj;
             if (file.MainFileId == fileId) file.MainObject = obj;
             if (string.IsNullOrEmpty(obj.m_Name) && ReferenceEquals(obj, file.MainObject)
@@ -3006,7 +3028,7 @@ namespace Unbound.Runtime
             if (s_Files.TryGetValue(guid, out var file))
                 return file != null
                     && ((file.Objects.TryGetValue(fileId, out var obj) && obj != null && !obj.m_Destroyed)
-                        || (file.UnloadedFileIds != null && file.UnloadedFileIds.Contains(fileId)));
+                        || (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId)));
             if (AssetExistsOverride != null) return AssetExistsOverride(guid);
             return Native.IsReady && UnityEditor.AssetDatabase.Lists(guid);
         }
@@ -3062,7 +3084,14 @@ namespace Unbound.Runtime
         {
             if (string.IsNullOrEmpty(guid)) return 0;
             if (s_Files.TryGetValue(guid, out var loaded))
-                return loaded?.MainObject != null && !loaded.MainObject.m_Destroyed ? loaded.MainObject.GetInstanceID() : 0;
+            {
+                if (loaded?.MainObject != null && !loaded.MainObject.m_Destroyed)
+                    return loaded.MainObject.GetInstanceID();
+                if (loaded != null && loaded.MainFileId != 0
+                    && s_AssetIds.TryGetValue((guid, loaded.MainFileId), out int unloadedMainId))
+                    return unloadedMainId;
+                return 0;
+            }
             AssetInfo info;
             try { info = Info(guid); }
             catch (Exception) { return 0; }

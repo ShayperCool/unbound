@@ -632,18 +632,70 @@ AnimationClip:
   m_WrapMode: 0
 ";
 
+        const string SerializedCubemapArrayYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!188 &18800000
+CubemapArray:
+  m_ObjectHideFlags: 0
+  m_Name: SerCubeArr
+  serializedVersion: 3
+  m_Width: 1
+  m_CubemapCount: 1
+  m_Format: 4
+  m_MipCount: 1
+  m_IsReadable: 1
+  m_TextureSettings:
+    serializedVersion: 2
+    m_FilterMode: 1
+    m_Aniso: 1
+    m_MipBias: 0
+    m_WrapU: 1
+    m_WrapV: 1
+    m_WrapW: 1
+  m_ColorSpace: 1
+";
+
+        const string SerializedFontYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!128 &12800000
+Font:
+  m_ObjectHideFlags: 0
+  m_Name: SerFont
+  m_LineSpacing: 20
+  m_FontSize: 16
+  m_Ascent: 12
+  m_Descent: -4
+  m_FontNames:
+  - Arial
+  m_CharacterRects: []
+";
+
         [Fact]
         public void SerializedTextureCubemapAndClipUnloadAndAliasOnMeasuredRelease()
         {
             const string texGuid = "c0de0000000000000000000000000021";
             const string cubeGuid = "c0de0000000000000000000000000022";
             const string clipGuid = "c0de0000000000000000000000000023";
+            const string spriteGuid = "c0de0000000000000000000000000024";
+            const string cubeArrGuid = "c0de0000000000000000000000000025";
+            const string fontGuid = "c0de0000000000000000000000000026";
+            var spriteYaml = File.ReadAllText(Path.Combine(System.AppContext.BaseDirectory, "SpriteFixtures", "Rectangle.asset"));
+            List<YDocument> ParseSpriteDocs() => UnityYamlText.Parse(spriteYaml)
+                .Select(d => new YDocument { ClassId = d.ClassId, FileId = d.FileId, TypeName = d.ClassName, Body = d.Body.ToNode() }).ToList();
+            var spriteDocs = ParseSpriteDocs();
+            var spriteTexGuid = spriteDocs[0].Body.Get("m_RD").Ref("texture").Guid;
+            var spriteTex = new Texture2D(64, 64) { name = "SpriteTex", IsPersistentAsset = true };
+            Loaded(spriteTexGuid, "Assets/ImportedSpriteTex.png", 2800000, spriteTex);
+
             var prevReload = AssetDatabaseRuntime.ReloadDocuments;
             AssetDatabaseRuntime.ReloadDocuments = g => g switch
             {
                 texGuid => UnityYaml.Parse(SerializedTexture2DYaml),
                 cubeGuid => UnityYaml.Parse(SerializedCubemapYaml),
                 clipGuid => UnityYaml.Parse(SerializedAnimationClipYaml),
+                spriteGuid => ParseSpriteDocs(),
+                cubeArrGuid => UnityYaml.Parse(SerializedCubemapArrayYaml),
+                fontGuid => UnityYaml.Parse(SerializedFontYaml),
                 _ => null
             };
             var tex = new Texture2D(1, 1) { name = "SerTex", IsPersistentAsset = true };
@@ -657,11 +709,26 @@ AnimationClip:
             var clip = new AnimationClip { name = "SerClip", IsPersistentAsset = true };
             var clipFile = Loaded(clipGuid, "Assets/Resources/SerClip.anim", 7400000, clip);
             clip.ReadSerialized(UnityYaml.Parse(SerializedAnimationClipYaml)[0].Body, clipFile);
+
+            var sprite = (Sprite)System.Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            sprite.IsPersistentAsset = true;
+            var spriteFile = Loaded(spriteGuid, "Assets/Resources/SerSprite.asset", spriteDocs[0].FileId, sprite);
+            sprite.ReadSerialized(spriteDocs[0].Body, spriteFile);
+
+            var cubeArr = (CubemapArray)System.Activator.CreateInstance(typeof(CubemapArray), nonPublic: true);
+            cubeArr.IsPersistentAsset = true;
+            var cubeArrFile = Loaded(cubeArrGuid, "Assets/Resources/SerCubeArr.asset", 18800000, cubeArr);
+            cubeArr.ReadSerialized(UnityYaml.Parse(SerializedCubemapArrayYaml)[0].Body, cubeArrFile);
+
+            var font = new Font { name = "SerFont", IsPersistentAsset = true };
+            var fontFile = Loaded(fontGuid, "Assets/Resources/SerFont.fontsettings", 12800000, font);
+            font.ReadSerialized(UnityYaml.Parse(SerializedFontYaml)[0].Body, fontFile);
             try
             {
                 using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
                 {
-                    // Serialized Texture2D
+                    // Serialized Texture2D (also checks grouped mipmap wrapper re-registration).
+                    tex.SetMipmapLimitGroupInternal("UI");
                     tex.filterMode = FilterMode.Point;
                     tex.SetPixel(0, 0, Color.magenta);
                     tex.Apply(false, false);
@@ -675,6 +742,9 @@ AnimationClip:
                     Assert.Equal(Color.red, reloadedTex.GetPixel(0, 0));
                     reloadedTex.filterMode = FilterMode.Trilinear;
                     Assert.Equal(FilterMode.Trilinear, tex.filterMode);
+                    // Per-wrapper registration flag is independent on reload wrappers.
+                    reloadedTex.SetMipmapLimitGroupInternal("UI");
+                    Assert.True(reloadedTex.m_RegisteredGrouped);
 
                     // Serialized Cubemap
                     cube.filterMode = FilterMode.Point;
@@ -691,9 +761,25 @@ AnimationClip:
                     reloadedCube.filterMode = FilterMode.Trilinear;
                     Assert.Equal(FilterMode.Trilinear, cube.filterMode);
 
-                    // Serialized AnimationClip
+                    // Serialized CubemapArray
+                    cubeArr.name = "MutCubeArr";
+                    cubeArr.filterMode = FilterMode.Point;
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(cubeArr)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(CubemapArray)), o => o.GetInstanceID() == cubeArr.GetInstanceID());
+                    var reloadedCubeArr = AssetDatabaseRuntime.Load(cubeArrGuid, 18800000, typeof(CubemapArray)) as CubemapArray;
+                    Assert.NotNull(reloadedCubeArr);
+                    Assert.NotSame(cubeArr, reloadedCubeArr);
+                    Assert.True(cubeArr == reloadedCubeArr);
+                    Assert.Equal("SerCubeArr", reloadedCubeArr.name);
+                    Assert.Equal(FilterMode.Bilinear, reloadedCubeArr.filterMode);
+                    reloadedCubeArr.filterMode = FilterMode.Trilinear;
+                    Assert.Equal(FilterMode.Trilinear, cubeArr.filterMode);
+
+                    // Serialized AnimationClip (m_Version advances monotonically so Animator bindings invalidate)
                     clip.name = "MutClip";
                     clip.frameRate = 99f;
+                    clip.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 5f));
+                    int versionBeforeUnload = clip.m_Version;
                     Assert.Empty(Errors(() => Resources.UnloadAsset(clip)));
                     Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(AnimationClip)), o => o.GetInstanceID() == clip.GetInstanceID());
                     var reloadedClip = AssetDatabaseRuntime.Load(clipGuid, 7400000, typeof(AnimationClip)) as AnimationClip;
@@ -702,8 +788,36 @@ AnimationClip:
                     Assert.True(clip == reloadedClip);
                     Assert.Equal("SerClip", reloadedClip.name);
                     Assert.Equal(30f, reloadedClip.frameRate);
+                    Assert.True(reloadedClip.m_Version > versionBeforeUnload);
                     reloadedClip.frameRate = 45f;
                     Assert.Equal(45f, clip.frameRate);
+
+                    // Serialized Sprite (runtime OverrideGeometry flag is cleared on reload)
+                    sprite.OverrideGeometry(new[] { new Vector2(0, 0), new Vector2(2, 0), new Vector2(0, 2) }, new ushort[] { 0, 1, 2 });
+                    Assert.Equal(3, sprite.vertices.Length);
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(sprite)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(Sprite)), o => o.GetInstanceID() == sprite.GetInstanceID());
+                    var reloadedSprite = AssetDatabaseRuntime.Load(spriteGuid, spriteDocs[0].FileId, typeof(Sprite)) as Sprite;
+                    Assert.NotNull(reloadedSprite);
+                    Assert.NotSame(sprite, reloadedSprite);
+                    Assert.True(sprite == reloadedSprite);
+                    Assert.Equal(4, reloadedSprite.vertices.Length);
+                    Assert.Equal(4, sprite.vertices.Length);
+
+                    // Serialized Font (clears runtime characterInfo / fallback overrides)
+                    font.name = "MutFont";
+                    font.characterInfo = new[] { new CharacterInfo { index = 'A' } };
+                    Assert.Single(font.characterInfo);
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(font)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(Font)), o => o.GetInstanceID() == font.GetInstanceID());
+                    var reloadedFont = AssetDatabaseRuntime.Load(fontGuid, 12800000, typeof(Font)) as Font;
+                    Assert.NotNull(reloadedFont);
+                    Assert.NotSame(font, reloadedFont);
+                    Assert.True(font == reloadedFont);
+                    Assert.Equal("SerFont", reloadedFont.name);
+                    Assert.Empty(reloadedFont.characterInfo);
+                    reloadedFont.name = "AliasFont";
+                    Assert.Equal("AliasFont", font.name);
                 }
 
                 // Control: unmeasured release refuses serialized Cubemap / AnimationClip without unloading.
@@ -719,10 +833,14 @@ AnimationClip:
             finally
             {
                 AssetDatabaseRuntime.ReloadDocuments = prevReload;
-                foreach (var g in new[] { texGuid, cubeGuid, clipGuid }) AssetDatabaseRuntime.Invalidate(g);
+                foreach (var g in new[] { texGuid, cubeGuid, clipGuid, spriteGuid, spriteTexGuid, cubeArrGuid, fontGuid }) AssetDatabaseRuntime.Invalidate(g);
                 Object.DestroyImmediate(tex, true);
                 Object.DestroyImmediate(cube, true);
                 Object.DestroyImmediate(clip, true);
+                Object.DestroyImmediate(sprite, true);
+                Object.DestroyImmediate(spriteTex, true);
+                Object.DestroyImmediate(cubeArr, true);
+                Object.DestroyImmediate(font, true);
             }
         }
 
