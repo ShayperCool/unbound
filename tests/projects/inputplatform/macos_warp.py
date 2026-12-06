@@ -133,14 +133,17 @@ def compare_windowed(reference, candidate):
         for phase in ('next', 'settled')
         for backend in ('legacy', 'mouse')
     }
+    # compare_fields already reports missing/extra keys for every key (including excluded ones).
     failures = compare_fields(reference, candidate, excluded=frozenset(fractional_keys))
-    for key in sorted(fractional_keys):
-        if key not in reference or key not in candidate:
-            failures.append(f'{key}: missing from {"reference" if key not in reference else "candidate"}')
-    if failures:
-        return failures
 
     for name in sorted(FRACTIONAL_STEPS):
+        step_keys = [
+            f'warp.{name}.{phase}.{backend}'
+            for phase in ('next', 'settled')
+            for backend in ('legacy', 'mouse')
+        ]
+        if any(k not in reference or k not in candidate for k in step_keys):
+            continue
         for source_label, source in (('reference', reference), ('candidate', candidate)):
             for phase in ('next', 'settled'):
                 leg = source[f'warp.{name}.{phase}.legacy']
@@ -159,21 +162,90 @@ def compare_windowed(reference, candidate):
     return failures
 
 
-def run_engine(cli):
-    out = run_root(P, f'macos-warp-check-{time.time_ns()}')
+def verify_host_capture(actual):
+    """Verify live macOS backingScaleFactor, host OS cursor point displacement, and locked motion."""
+    failures = []
+    required = [
+        'hidpi.available', 'hidpi.scale', 'hidpi.screen',
+        'hidpi.in1.next.legacy', 'hidpi.in1.next.mouse', 'hidpi.in1.next.delta', 'hidpi.in1.next.legacyDelta', 'hidpi.in1.hostPoints',
+        'hidpi.in2.next.legacy', 'hidpi.in2.next.mouse', 'hidpi.in2.next.delta', 'hidpi.in2.next.legacyDelta', 'hidpi.in2.hostPoints',
+        'hidpi.outNegX.next.legacy', 'hidpi.outNegX.next.mouse', 'hidpi.outNegX.next.delta', 'hidpi.outNegX.next.legacyDelta', 'hidpi.outNegX.hostPoints',
+        'lockedMotion.warped.legacy', 'lockedMotion.warped.mouse', 'lockedMotion.warped.delta', 'lockedMotion.warped.legacyDelta', 'lockedMotion.warped.lock',
+        'lockedMotion.after.lock', 'lockedMotion.after.legacy', 'lockedMotion.after.mouse', 'lockedMotion.after.delta', 'lockedMotion.after.legacyDelta',
+        'hostVerify.logs',
+    ]
+    for key in required:
+        if key not in actual:
+            failures.append(f'host-verify: {key}: missing')
+    if failures:
+        return failures
+
+    scale = actual['hidpi.scale']
+    if not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+        failures.append(f'host-verify: invalid hidpi.scale {scale!r}')
+        return failures
+    if actual['hidpi.available'] and scale < 2.0:
+        failures.append(f'host-verify: HiDPI screen attached but window backingScaleFactor stayed {scale}')
+
+    targets = {'in1': [120, 80], 'in2': [240, 140], 'outNegX': [-40, 80]}
+    for name, expected in targets.items():
+        for backend in ('legacy', 'mouse'):
+            got = actual[f'hidpi.{name}.next.{backend}']
+            if got != expected:
+                failures.append(f'host-verify: hidpi.{name}.next.{backend}: expected {expected}, got {got}')
+        for dkey in ('delta', 'legacyDelta'):
+            got = actual[f'hidpi.{name}.next.{dkey}']
+            if got != [0, 0]:
+                failures.append(f'host-verify: hidpi.{name}.next.{dkey}: expected [0, 0], got {got}')
+
+    # Actual host OS cursor displacement in AppKit points must scale by 1 / backingScaleFactor.
+    for prev_name, next_name in (('in1', 'in2'), ('in2', 'outNegX')):
+        expected_pts = [(b - a) / scale for a, b in zip(targets[prev_name], targets[next_name])]
+        got_pts = [b - a for a, b in zip(actual[f'hidpi.{prev_name}.hostPoints'], actual[f'hidpi.{next_name}.hostPoints'])]
+        if len(got_pts) != 2 or any(not math.isfinite(g) or abs(g - e) > 0.5 for g, e in zip(got_pts, expected_pts)):
+            failures.append(
+                f'host-verify: hostPoints displacement {prev_name}->{next_name} at scale {scale}: '
+                f'expected {expected_pts}, got {got_pts}'
+            )
+
+    if actual['lockedMotion.warped.lock'] != 1:
+        failures.append(f'host-verify: lockedMotion.warped.lock expected 1, got {actual["lockedMotion.warped.lock"]}')
+    for backend in ('legacy', 'mouse'):
+        if actual[f'lockedMotion.warped.{backend}'] != [200, 110]:
+            failures.append(f'host-verify: lockedMotion.warped.{backend} expected [200, 110], got {actual[f"lockedMotion.warped.{backend}"]}')
+    for dkey in ('delta', 'legacyDelta'):
+        if actual[f'lockedMotion.warped.{dkey}'] != [0, 0]:
+            failures.append(f'host-verify: lockedMotion.warped.{dkey} expected [0, 0], got {actual[f"lockedMotion.warped.{dkey}"]}')
+
+    if actual['lockedMotion.after.lock'] != 1:
+        failures.append(f'host-verify: lockedMotion.after.lock expected 1, got {actual["lockedMotion.after.lock"]}')
+    for backend in ('legacy', 'mouse'):
+        if actual[f'lockedMotion.after.{backend}'] != [200, 110]:
+            failures.append(f'host-verify: lockedMotion.after.{backend} expected [200, 110], got {actual[f"lockedMotion.after.{backend}"]}')
+    for dkey in ('delta', 'legacyDelta'):
+        if actual[f'lockedMotion.after.{dkey}'] != [12, 7]:
+            failures.append(f'host-verify: lockedMotion.after.{dkey} expected [12, 7], got {actual[f"lockedMotion.after.{dkey}"]}')
+    if actual['hostVerify.logs'] != []:
+        failures.append(f'host-verify: unexpected logs {actual["hostVerify.logs"]!r}')
+    return failures
+
+
+def run_engine(cli, mode_label='windowed', extra_env=None):
+    out = run_root(P, f'macos-warp-check-{mode_label}-{time.time_ns()}')
     out.mkdir(parents=True, exist_ok=True)
     project = project_copy(P, out / 'project', package_cache=True)
     launcher = [str(LAUNCHER), '--kind', 'engine-gpu'] if LAUNCHER.is_file() else []
     command = [*launcher, 'timeout', '300', str(Path(cli).resolve()), 'run', '-p', str(project), '--no-watch', '--size', '640x360', '--frames', '1800']
+    env = {**os.environ, 'INPUTPLATFORM_OUT': str(out), **(extra_env or {'INPUTPLATFORM_MAC_WARP': '1'})}
     with (out / 'unbound.log').open('w') as log:
-        result = subprocess.run(command, env=env_for(out), stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
+        result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
     if result.returncode:
-        print(f'FAIL windowed: engine exit {result.returncode}, see {out / "unbound.log"}')
+        print(f'FAIL {mode_label}: engine exit {result.returncode}, see {out / "unbound.log"}')
         return None, out
     try:
         return read(out / OUT), out
     except (OSError, ValueError, KeyError) as error:
-        print(f'FAIL windowed: invalid capture: {error} ({out})')
+        print(f'FAIL {mode_label}: invalid capture: {error} ({out})')
         return None, out
 
 
@@ -183,18 +255,38 @@ def check(cli):
         return 0
     ref = read(reference_path())
     saved = save_macos_cursor()
+    total_records = len(ref)
+    total_failures = 0
     try:
-        actual, out = run_engine(cli)
+        actual, out = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
         if actual is None:
-            print(f'0/{len(ref)} records match; {len(ref)} failures')
-            return 1
-        failures = compare_windowed(ref, actual)
-        for failure in failures:
-            print(f'FAIL {failure}')
-        print(f'{len(ref) - len(failures)}/{len(ref)} records match; {len(failures)} failures; {out}')
-        return int(bool(failures))
+            total_failures += len(ref)
+        else:
+            failures = compare_windowed(ref, actual)
+            for failure in failures:
+                print(f'FAIL {failure}')
+            total_failures += len(failures)
+            print(f'[parity] {len(ref) - len(failures)}/{len(ref)} records match; {len(failures)} failures; {out}')
+
+        host_actual, host_out = run_engine(cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'})
+        host_checks = 29
+        total_records += host_checks
+        if host_actual is None:
+            total_failures += host_checks
+        else:
+            host_failures = verify_host_capture(host_actual)
+            for failure in host_failures:
+                print(f'FAIL {failure}')
+            total_failures += len(host_failures)
+            scale = host_actual.get('hidpi.scale')
+            print(
+                f'[host-verify scale={scale}] {host_checks - len(host_failures)}/{host_checks} checks match; '
+                f'{len(host_failures)} failures; {host_out}'
+            )
     finally:
         restore_macos_cursor(saved)
+    print(f'{total_records - total_failures}/{total_records} records match; {total_failures} failures')
+    return int(bool(total_failures))
 
 
 def main():

@@ -119,6 +119,21 @@ class ComparatorTests(unittest.TestCase):
         cand_bad_frac['warp.frac.settled.mouse'] = [180, 113]
         self.assertTrue(macos_warp.compare_windowed(ref, cand_bad_frac))
 
+        # Simultaneous integer and fractional mismatches are both reported (no short-circuiting).
+        cand_both = copy.deepcopy(cand_bad_frac)
+        cand_both['warp.in1.next.legacy'] = [121, 80]
+        both_errors = macos_warp.compare_windowed(ref, cand_both)
+        self.assertEqual(2, len(both_errors))
+        self.assertTrue(any('warp.in1.next.legacy' in e for e in both_errors))
+        self.assertTrue(any('warp.frac:' in e for e in both_errors))
+
+        # Each missing fractional key is reported exactly once.
+        cand_missing_frac = copy.deepcopy(ref)
+        del cand_missing_frac['warp.frac.next.legacy']
+        missing_errors = macos_warp.compare_windowed(ref, cand_missing_frac)
+        self.assertEqual(1, len(missing_errors))
+        self.assertIn('warp.frac.next.legacy', missing_errors[0])
+
         cand_bad = copy.deepcopy(ref)
         cand_bad['warp.outNegX.next.legacy'] = [0, 80]
         cand_bad['warp.lockedIn1.next.delta'] = [10, 0]
@@ -128,6 +143,71 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(any('warp.outNegX.next.legacy' in e for e in errors))
         self.assertTrue(any('warp.lockedIn1.next.delta' in e for e in errors))
         self.assertTrue(any('warp.afterUnlock.settled.mouse' in e for e in errors))
+
+        # Simultaneous integer and fractional mismatches must both be reported, and a missing
+        # fractional key must be reported once (not duplicated).
+        cand_both = copy.deepcopy(ref)
+        cand_both['warp.in1.next.legacy'] = [0, 0]
+        cand_both['warp.frac.next.legacy'] = [180, 115]
+        cand_both['warp.frac.next.mouse'] = [180, 115]
+        cand_both['warp.frac.settled.legacy'] = [180, 115]
+        cand_both['warp.frac.settled.mouse'] = [180, 115]
+        both_errors = macos_warp.compare_windowed(ref, cand_both)
+        self.assertEqual(2, len(both_errors))
+        self.assertTrue(any('warp.in1.next.legacy' in e for e in both_errors))
+        self.assertTrue(any('warp.frac' in e for e in both_errors))
+
+        cand_missing_frac = copy.deepcopy(ref)
+        del cand_missing_frac['warp.frac.next.legacy']
+        missing_errors = macos_warp.compare_windowed(ref, cand_missing_frac)
+        self.assertEqual(1, len(missing_errors))
+        self.assertIn('warp.frac.next.legacy', missing_errors[0])
+
+    def test_macos_warp_host_verify_checks_hidpi_scale_and_locked_motion(self):
+        import macos_warp
+
+        good = {
+            'hidpi.available': True,
+            'hidpi.scale': 2.0,
+            'hidpi.screen': [1280, 720],
+            'hidpi.in1.next.legacy': [120, 80],
+            'hidpi.in1.next.mouse': [120, 80],
+            'hidpi.in1.next.delta': [0, 0],
+            'hidpi.in1.next.legacyDelta': [0, 0],
+            'hidpi.in1.hostPoints': [-1372, 120],
+            'hidpi.in2.next.legacy': [240, 140],
+            'hidpi.in2.next.mouse': [240, 140],
+            'hidpi.in2.next.delta': [0, 0],
+            'hidpi.in2.next.legacyDelta': [0, 0],
+            'hidpi.in2.hostPoints': [-1312, 150],
+            'hidpi.outNegX.next.legacy': [-40, 80],
+            'hidpi.outNegX.next.mouse': [-40, 80],
+            'hidpi.outNegX.next.delta': [0, 0],
+            'hidpi.outNegX.next.legacyDelta': [0, 0],
+            'hidpi.outNegX.hostPoints': [-1452, 120],
+            'lockedMotion.warped.legacy': [200, 110],
+            'lockedMotion.warped.mouse': [200, 110],
+            'lockedMotion.warped.delta': [0, 0],
+            'lockedMotion.warped.legacyDelta': [0, 0],
+            'lockedMotion.warped.lock': 1,
+            'lockedMotion.after.lock': 1,
+            'lockedMotion.after.legacy': [200, 110],
+            'lockedMotion.after.mouse': [200, 110],
+            'lockedMotion.after.delta': [12, 7],
+            'lockedMotion.after.legacyDelta': [12, 7],
+            'hostVerify.logs': [],
+        }
+        self.assertEqual([], macos_warp.verify_host_capture(good))
+
+        # Hard-coded 1.0 scale at AppKit call site doubles host point displacement -> fails.
+        bad_scale = copy.deepcopy(good)
+        bad_scale['hidpi.in2.hostPoints'] = [-1252, 180]
+        self.assertTrue(any('hostPoints' in e for e in macos_warp.verify_host_capture(bad_scale)))
+
+        # Re-associated or dropped locked motion fails.
+        bad_locked = copy.deepcopy(good)
+        bad_locked['lockedMotion.after.delta'] = [0, 0]
+        self.assertTrue(any('lockedMotion.after.delta' in e for e in macos_warp.verify_host_capture(bad_locked)))
 
 
 if __name__ == '__main__':

@@ -88,15 +88,18 @@ python3 tests/projects/inputplatform/macos_warp.py check --release 6000.0.71f1
 ```
 
 `macos_warp.py` saves the host macOS pointer position before each run and restores it (and
-mouse-cursor association) in `finally`. The probe covers asynchronous timing (immediate same-frame
-reads remain unchanged; the next frame and settled frames report the target in both
+mouse-cursor association) in `finally`. The parity capture covers asynchronous timing (immediate
+same-frame reads remain unchanged; the next frame and settled frames report the target in both
 `Input.mousePosition` and `Mouse.current.position` with `[0, 0]` in both `Mouse.current.delta` and
 `Input.mousePositionDelta`), in-window targets, fractional coordinates (`(180.4, 110.6)`),
 outside-window targets on all four sides (`(-40, 80)`, `(120, -30)`, `(680, 140)`, `(240, 400)`),
 returning inside the window, repeated same-position warps, `CursorLockMode.Confined` (in-window
 and outside-window), `CursorLockMode.Locked` (in-window and outside-window, preserving lock state),
-post-unlock warps, and zero warnings/errors. `macos_warp.py check` runs windowed on macOS and
-reports not applicable with 0 failures on other operating systems.
+post-unlock warps, and zero warnings/errors. `macos_warp.py check` runs both the parity capture
+and a live macOS host verification pass (251 total checks: moving onto a 2x Retina display when
+attached to verify `backingScaleFactor >= 2` and actual host AppKit cursor displacement in points,
+plus injecting `CGEvent` mouse motion after a locked warp to verify delta delivery while locked) on
+macOS, and reports not applicable with 0 failures on other operating systems.
 
 ## Limits and follow-ups
 
