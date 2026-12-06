@@ -14,7 +14,7 @@ namespace UnityEngine.Tests
     /// or index arrays, while transparently hydrating full CPU geometry on any required CPU read,
     /// clone, edit, or engine access (physics, skinning, MeshData, list index getters, Edit mode).
     /// </summary>
-    [Collection("Serial")]
+    [Collection("Frames")]
     public class DeferredModelMeshTests
     {
         static string Floats(params float[] values) =>
@@ -236,10 +236,11 @@ namespace UnityEngine.Tests
             var fixture = JsonDocument.Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "Fixtures", "model-mesh-upload.json"))).RootElement;
             object previousApi = s_NativeApi.GetValue(null), previousReady = s_NativeReady.GetValue(null);
             var api = new NativeApi { Version = NativeApi.CurrentVersion, UploadMesh = &CaptureUpload, ReleaseMesh = &NoRelease, SubmitCommands = &NoSubmit };
-            Native.Initialize(&api);
-            var mesh = new Mesh { name = "Prop" };
+            Mesh mesh = null;
             try
             {
+                Native.Initialize(&api);
+                mesh = new Mesh { name = "Prop" };
                 s_Uploaded = null;
                 mesh.FillFromModel(fixture.GetProperty("mesh"));
                 mesh.Sync();
@@ -251,9 +252,9 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                UnityEngine.Object.DestroyImmediate(mesh);
-                s_NativeApi.SetValue(null, previousApi);
+                if (mesh != null) UnityEngine.Object.DestroyImmediate(mesh);
                 s_NativeReady.SetValue(null, previousReady);
+                s_NativeApi.SetValue(null, previousApi);
             }
         }
 

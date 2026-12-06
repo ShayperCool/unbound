@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
     /// installed object, the malformed answers and the shader declarations are mechanism
     /// stand-ins (unit extrapolations), not claims about Unity.
     /// </summary>
+    [Collection("Frames")]
     public unsafe class BuiltinMaterialQueueTests : IDisposable
     {
         const string Extra = BuiltinShaders.ExtraGuid;
@@ -111,8 +112,8 @@ namespace UnityEngine.Tests
             ShaderDeclarations.s_CallForTests = null;
             ShaderDeclarations.s_FrameForTests = null;
             ShaderDeclarations.ResetForTests();
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
             s_Records.Clear();
             s_Calls.Clear();
         }

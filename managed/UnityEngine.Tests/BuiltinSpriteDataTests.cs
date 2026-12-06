@@ -33,6 +33,7 @@ namespace UnityEngine.Tests
     /// here). The malformed and unsupported records are mechanism stand-ins, not claims about
     /// Unity.
     /// </summary>
+    [Collection("Frames")]
     public unsafe class BuiltinSpriteDataTests : IDisposable
     {
         const string Extra = BuiltinShaders.ExtraGuid;
@@ -121,15 +122,23 @@ namespace UnityEngine.Tests
                 // The drawn textures of the other built-in sprites upload their pixels.
                 UploadTexture = &Upload,
             };
-            Native.Initialize(&api);
-            // The release profile's table rows of the built-in UI objects (data/profiles/builtin-6000.0.json).
-            foreach (var (name, row) in s_Installed)
+            try
             {
-                Register(row.Texture, name, 28);
-                Register(row.Sprite, name, 213);
+                Native.Initialize(&api);
+                // The release profile's table rows of the built-in UI objects (data/profiles/builtin-6000.0.json).
+                foreach (var (name, row) in s_Installed)
+                {
+                    Register(row.Texture, name, 28);
+                    Register(row.Sprite, name, 213);
+                }
+                Register(10910, "InputFieldBackground", 28);
+                Register(10911, "InputFieldBackground", 213);
             }
-            Register(10910, "InputFieldBackground", 28);
-            Register(10911, "InputFieldBackground", 213);
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
@@ -154,8 +163,8 @@ namespace UnityEngine.Tests
                     BuiltinObjects.ExtraClasses.Remove(r.Id);
                 }
             }
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
             s_Answers.Clear();
             s_Calls.Clear();
         }

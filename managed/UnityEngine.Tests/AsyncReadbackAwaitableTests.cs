@@ -33,8 +33,8 @@ namespace UnityEngine.Tests
             NextFrame();
             NextFrame();
             GfxStream.Flush();
-            Api.SetValue(null, previousApi);
             Ready.SetValue(null, previousReady);
+            Api.SetValue(null, previousApi);
         }
 
         [UnmanagedCallersOnly]

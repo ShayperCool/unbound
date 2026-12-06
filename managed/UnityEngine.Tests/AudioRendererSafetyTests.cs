@@ -11,6 +11,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public unsafe class AudioRendererSafetyTests : IDisposable
     {
         static readonly FieldInfo Api = typeof(Native).GetField("s_Api", BindingFlags.Static | BindingFlags.NonPublic);
@@ -27,21 +28,29 @@ namespace UnityEngine.Tests
             previousApi = Api.GetValue(null);
             previousReady = Ready.GetValue(null);
             previousMainThread = MainThread.GetValue(null);
-            MainThread.SetValue(null, Environment.CurrentManagedThreadId);
-            var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, FreeBuffer = &Free };
-            Native.Initialize(&api);
-            calls = sinkRequests = responseMode = 0;
-            duringRender = null;
-            resetOk = true;
-            Assert.True(AudioRenderer.Start());
+            try
+            {
+                MainThread.SetValue(null, Environment.CurrentManagedThreadId);
+                var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, FreeBuffer = &Free };
+                Native.Initialize(&api);
+                calls = sinkRequests = responseMode = 0;
+                duringRender = null;
+                resetOk = true;
+                Assert.True(AudioRenderer.Start());
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
         {
             MainThreadCheck.t_InAudioCallback = false;
-            AudioRenderer.Stop();
-            Api.SetValue(null, previousApi);
+            try { AudioRenderer.Stop(); } catch { }
             Ready.SetValue(null, previousReady);
+            Api.SetValue(null, previousApi);
             MainThread.SetValue(null, previousMainThread);
             duringRender = null;
         }
