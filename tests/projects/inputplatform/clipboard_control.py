@@ -2,6 +2,7 @@
 """External clipboard/display helper for the inputplatform probe (Linux X11 and macOS NSPasteboard)."""
 import ctypes
 import ctypes.util
+import os
 import subprocess
 import sys
 
@@ -40,6 +41,13 @@ def _macos_from_nsstr(msg, obj):
     if not ptr:
         return None
     return ctypes.string_at(ptr, length)
+
+
+def get_macos_clipboard_change_count():
+    """Return NSPasteboard.generalPasteboard.changeCount as an integer."""
+    objc, _, msg = _macos_runtime()
+    pb = msg(objc.objc_getClass(b'NSPasteboard'), b'generalPasteboard')
+    return int(msg(pb, b'changeCount', ctypes.c_long))
 
 
 def save_macos_clipboard():
@@ -93,6 +101,14 @@ def restore_macos_clipboard(saved):
     msg(pb, b'writeObjects:', ctypes.c_bool, (ctypes.c_void_p,), arr)
 
 
+def _record_macos_change_count(msg, pb):
+    path = os.environ.get('INPUTPLATFORM_CHANGE_COUNT_FILE')
+    if path:
+        count = int(msg(pb, b'changeCount', ctypes.c_long))
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(f'{count}\n')
+
+
 def _run_macos(mode):
     objc, appkit, msg = _macos_runtime()
     pb = msg(objc.objc_getClass(b'NSPasteboard'), b'generalPasteboard')
@@ -105,6 +121,7 @@ def _run_macos(mode):
             sys.stdout.buffer.write(data)
     elif mode == 'clear':
         msg(pb, b'clearContents', ctypes.c_long)
+        _record_macos_change_count(msg, pb)
     elif mode == 'nontext':
         msg(pb, b'clearContents', ctypes.c_long)
         raw = b'\x89PNG\r\n\x1a\n'
@@ -113,6 +130,7 @@ def _run_macos(mode):
                    (ctypes.c_char_p, ctypes.c_ulong), raw, len(raw))
         if not msg(pb, b'setData:forType:', ctypes.c_bool, (ctypes.c_void_p, ctypes.c_void_p), data, png_type):
             raise RuntimeError('NSPasteboard setData:forType: failed for PNG')
+        _record_macos_change_count(msg, pb)
     elif mode == 'set':
         value = sys.stdin.buffer.read()
         msg(pb, b'clearContents', ctypes.c_long)
@@ -122,6 +140,7 @@ def _run_macos(mode):
                 raise RuntimeError('NSPasteboard setString:forType: failed')
         finally:
             msg(text, b'release', None)
+        _record_macos_change_count(msg, pb)
     else:
         raise SystemExit(f'unsupported macOS clipboard_control mode: {mode}')
 
