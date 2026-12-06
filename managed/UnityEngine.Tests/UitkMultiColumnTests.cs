@@ -245,8 +245,16 @@ namespace UnityEngine.Tests
             asset.CloneTree(root);
             var view = root.Q<MultiColumnListView>("m");
             Assert.NotNull(view);
-            Assert.Equal(0, view.columns.Count);
-            Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key.StartsWith("UXML object <Columns>", StringComparison.Ordinal));
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured)
+            {
+                Assert.Single(view.columns);
+                Assert.Equal("a", view.columns[0].name);
+            }
+            else
+            {
+                Assert.Empty(view.columns);
+                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key.StartsWith("UXML object <Columns>", StringComparison.Ordinal));
+            }
             // A type that is neither an element nor a UXML object stays an unknown tag.
             var other = ScriptableObject.CreateInstance<VisualTreeAsset>();
             other.name = "UitkMultiColumnProbeOther";
