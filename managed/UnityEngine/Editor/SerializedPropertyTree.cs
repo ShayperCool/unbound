@@ -1342,6 +1342,13 @@ namespace Unbound.Runtime
                 node.Value = fresh.Value;
                 node.TypeName = fresh.TypeName;
             }
+            if (node.Kind == SerializedNodeKind.Array && node.ElementTypeName != null)
+            {
+                var container = node.ArrayContainer;
+                if (container != null)
+                    for (int i = 1; i < container.Children.Count; i++)
+                        container.Children[i].TypeName = node.ElementTypeName;
+            }
             if (Compat.SerializedPropertyArrayMeasured && node.Hidden) PropagateHidden(node);
             MarkReplaced(node);
             node.EditPath = null;
@@ -1382,6 +1389,11 @@ namespace Unbound.Runtime
             RePath(target, target.Path);
             MarkReplaced(target);
             target.EditPath = null;
+            if (target.Kind == SerializedNodeKind.ArrayContainer && target.Parent?.Kind == SerializedNodeKind.Array)
+            {
+                MarkReplaced(target.Parent);
+                target.Parent.EditPath = null;
+            }
             return true;
         }
 

@@ -230,14 +230,26 @@ namespace UnityEngine.Tests
             Assert.True(visFromArr.NextVisible(true));
             Assert.Equal("emptyStr", visFromArr.propertyPath);
 
-            // Writing stringValue rebuilds .Array children and applies cleanly as an atomic leaf.
+            // Writing stringValue rebuilds .Array children, refreshes held relative handles, and applies cleanly.
             var ascii = so.FindProperty("ascii");
+            var heldArr = ascii.FindPropertyRelative("Array");
+            var heldSize = ascii.FindPropertyRelative("Array.size");
+            var heldD0 = ascii.FindPropertyRelative("Array.data[0]");
+            var heldD1 = ascii.FindPropertyRelative("Array.data[1]");
             ascii.stringValue = "XYZ";
             Assert.Equal(3, ascii.arraySize);
-            Assert.Equal(3, ascii.FindPropertyRelative("Array.size").intValue);
+            Assert.Equal(3, heldArr.arraySize);
+            Assert.Equal(3, heldSize.intValue);
+            Assert.Equal(88, heldD0.intValue);
+            Assert.Equal(89, heldD1.intValue);
             Assert.Equal(90, ascii.FindPropertyRelative("Array.data[2]").intValue);
+            ascii.stringValue = "A";
+            Assert.Equal(1, heldArr.arraySize);
+            Assert.Equal(1, heldSize.intValue);
+            Assert.Equal(65, heldD0.intValue);
+            Assert.Throws<InvalidOperationException>(() => heldD1.intValue);
             Assert.True(so.ApplyModifiedProperties());
-            Assert.Equal("XYZ", target.ascii);
+            Assert.Equal("A", target.ascii);
         }
 
         [Fact]
@@ -368,6 +380,86 @@ namespace UnityEngine.Tests
             Assert.Equal("vector", so.FindProperty("structs").type);
             Assert.False(so.FindProperty("ascii").hasChildren);
             Assert.Null(so.FindProperty("ascii.Array"));
+        }
+
+        sealed class LogCapture : ILogHandler, IDisposable
+        {
+            readonly ILogHandler m_Previous;
+            public readonly List<string> Lines = new List<string>();
+            public LogCapture()
+            {
+                m_Previous = Debug.unityLogger.logHandler;
+                Debug.unityLogger.logHandler = this;
+            }
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                Lines.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+            }
+            public void LogException(Exception exception, Object context) => Lines.Add(exception.ToString());
+            public void Dispose() => Debug.unityLogger.logHandler = m_Previous;
+        }
+
+        [Fact]
+        public void IsFixedBufferSuppressesStubWarningOnMeasuredReleaseAndRetainsItOnUnmeasured()
+        {
+            const string key = "SerializedProperty.isFixedBuffer";
+            var target = CreateTarget();
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Unbound.Runtime.Stubs.Forget(key);
+                using var logs = new LogCapture();
+                var so = new SerializedObject(target);
+                Assert.False(so.FindProperty("ints").isFixedBuffer);
+                Assert.False(so.FindProperty("ints.Array").isFixedBuffer);
+                Assert.DoesNotContain(logs.Lines, l => l.Contains(key));
+            }
+
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Unbound.Runtime.Stubs.Forget(key);
+                using var logs = new LogCapture();
+                var so = new SerializedObject(target);
+                Assert.False(so.FindProperty("ints").isFixedBuffer);
+                Assert.Contains(logs.Lines, l => l.Contains(key));
+                Unbound.Runtime.Stubs.Forget(key);
+            }
+        }
+
+        [Fact]
+        public void BoxedArrayAssignPreservesNativeElementTypeAndCopyFromArrayContainerApplies()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("BoxedMr");
+            var shader = Shader.Create("Sprites/Default", 3000);
+            var mat = new Material(shader) { name = "Mat" };
+            var mr = go.AddComponent<MeshRenderer>();
+            try
+            {
+                var soMr = new SerializedObject(mr);
+                var mats = soMr.FindProperty("m_Materials");
+                mats.boxedValue = new[] { mat };
+                Assert.Equal("PPtr<Material>", mats.GetArrayElementAtIndex(0).type);
+                Assert.True(soMr.ApplyModifiedPropertiesWithoutUndo());
+                Assert.Single(mr.sharedMaterials);
+                Assert.Same(mat, mr.sharedMaterials[0]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(mat);
+            }
+
+            // CopyFromSerializedProperty on an .Array container of the same length marks the array dirty and applies.
+            var src = CreateTarget();
+            src.ints = new[] { 77, 88 };
+            var dst = CreateTarget();
+            dst.ints = new[] { 10, 20 };
+            var soSrc = new SerializedObject(src);
+            var soDst = new SerializedObject(dst);
+            soDst.CopyFromSerializedProperty(soSrc.FindProperty("ints.Array"));
+            Assert.True(soDst.ApplyModifiedPropertiesWithoutUndo());
+            Assert.Equal(new[] { 77, 88 }, dst.ints);
         }
     }
 }

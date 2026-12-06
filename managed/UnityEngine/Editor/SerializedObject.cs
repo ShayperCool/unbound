@@ -307,7 +307,10 @@ namespace UnityEditor
             {
                 own.Value = SerializedTree.CopyLeaf(values[0], own.Shape);
                 if (own.Shape == Shape.String && (own.TypeTree || Compat.SerializedPropertyArrayMeasured))
+                {
                     SerializedTree.PopulateStringChars(own, own.TypeTree);
+                    InvalidateNodes();
+                }
             }
             m_OtherRoots = null;
             m_IsDifferentCacheDirty = true;
@@ -1068,7 +1071,9 @@ namespace UnityEditor
         void Write(SerializedNode node, object value)
         {
             bool force = m_SerializedObject.isEditingMultipleObjects && hasMultipleDifferentValues;
-            if (SerializedTree.SetValue(node, value, force)) Changed(structural: node.Kind == SerializedNodeKind.ArraySize);
+            bool structural = node.Kind == SerializedNodeKind.ArraySize
+                || (node.Shape == Shape.String && (node.TypeTree || Compat.SerializedPropertyArrayMeasured));
+            if (SerializedTree.SetValue(node, value, force)) Changed(structural: structural);
         }
 
         static bool IsIntegral(SerializedNode n) =>
