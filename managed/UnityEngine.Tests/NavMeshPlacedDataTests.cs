@@ -277,5 +277,53 @@ namespace UnityEngine.Tests
             Assert.True(NavMesh.Raycast(new Vector3(0f, 0f, 1f), new Vector3(-6f, 0f, 1f), out hit, NavMesh.AllAreas));
             Assert.Equal(-25f / 6f, hit.position.x, 3);
         }
+
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        public void StraightPathAcrossLinkOntoMovedRotatedSurfaceUsesApexSurfaceFrameOnMeasuredRelease(string release)
+        {
+            // Control outside place.links: copy moved to (22, 0, -4) and turned 45 degrees.
+            using var pinned = TestRelease.Pin(release);
+            var data = NavMeshBuilder.BuildNavMeshData(SmallTiles(), new List<NavMeshBuildSource>
+            {
+                Box(new Vector3(0.037f, -0.05f, 0.053f), new Vector3(16f, 0.1f, 16f), 0),
+            }, new Bounds(Vector3.zero, new Vector3(20f, 10f, 20f)), Vector3.zero, Quaternion.identity);
+            var pos = new Vector3(22f, 0f, -4f);
+            var rot = Quaternion.Euler(0f, 45f, 0f);
+            Vector3 B(float x, float z) => pos + rot * new Vector3(x, 0f, z);
+            m_Data.Add(NavMesh.AddNavMeshData(data));
+            m_Data.Add(NavMesh.AddNavMeshData(data, pos, rot));
+
+            var link = NavMesh.AddLink(new NavMeshLinkData
+            {
+                startPosition = new Vector3(7.3f, 0f, 1.5f),
+                endPosition = B(-7.3f, -1.5f),
+                width = 0f,
+                bidirectional = true,
+                costModifier = -1f,
+            });
+            try
+            {
+                var path = new NavMeshPath();
+                Assert.True(NavMesh.CalculatePath(new Vector3(-6f, 0f, 1.5f), B(5f, 1.5f), NavMesh.AllAreas, path));
+                Assert.Equal(NavMeshPathStatus.PathComplete, path.status);
+                if (Unbound.Runtime.Compat.NavMeshStraightPathApexFrameMeasured)
+                {
+                    // Transitioning from the off-mesh link (world frame) onto the moved/rotated
+                    // surface bends the funnel at an intermediate tile corner before the goal.
+                    Assert.True(path.corners.Length > 4, $"expected apex-frame bend (>4 corners), got {path.corners.Length}");
+                }
+                else
+                {
+                    // Unmeasured release families keep the world-space funnel (start, link start, link end, goal).
+                    Assert.Equal(4, path.corners.Length);
+                }
+            }
+            finally
+            {
+                NavMesh.RemoveLink(link);
+            }
+        }
     }
 }

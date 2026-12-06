@@ -20,5 +20,7 @@ namespace DotRecast.Detour
         {
             return 0;
         }
+
+        public float GetAreaCost(int area) => 0f;
     }
 }

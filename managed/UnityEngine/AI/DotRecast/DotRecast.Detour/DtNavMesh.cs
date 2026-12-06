@@ -53,6 +53,10 @@ namespace DotRecast.Detour
         /// <summary>Unbound: bind point links to the chosen polygon's detail triangles.</summary>
         public bool projectPointLinkEnds;
         public bool dotProductDetailHeight;
+        /// <summary>Unbound: run the straight-path funnel in the apex ground polygon's surface frame.</summary>
+        public bool apexTileFunnelFrame;
+        /// <summary>Unbound: accumulate straight-ray costs as fractional area-cost sum times total ray length.</summary>
+        public bool fractionalRaycastStraightCost;
 
         /// Unbound: the surfaces (NavMesh data instances), in order of their ids, and how many
         /// tiles belong to none.

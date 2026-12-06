@@ -92,6 +92,8 @@ namespace DotRecast.Detour
             return RcVec3f.Distance(pa, pb) * m_areaCost[curPoly.GetArea()];
         }
 
+        public float GetAreaCost(int area) => m_areaCost[area];
+
         public int GetIncludeFlags()
         {
             return m_includeFlags;

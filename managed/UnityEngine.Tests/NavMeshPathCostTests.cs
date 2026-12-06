@@ -192,5 +192,191 @@ namespace UnityEngine.Tests
             Assert.Equal(0, AgentSystem.CarvingRoutePrefixLength(mesh, new[] { replaced + 2, current }, removed));
             Assert.Equal(0, AgentSystem.CarvingRoutePrefixLength(mesh, new[] { replaced, replaced + 1 }, removed));
         }
+
+        sealed class PortalProbeQuery : DtNavMeshQuery
+        {
+            public PortalProbeQuery(DtNavMesh nav) : base(nav) { }
+            public DtStatus Portal(long from, long to, out RcVec3f left, out RcVec3f right, out int fromType, out int toType)
+                => GetPortalPoints(from, to, out left, out right, out fromType, out toType);
+        }
+
+        /// <summary>Reproduces Unity's funnel with a selectable reversed-portal policy so tests can
+        /// verify that a real ground-to-ground corridor triggers FunnelCross(l, r) &lt; 0 and that
+        /// swapping (l, r) without swapping (left, right) changes the emitted corners.</summary>
+        static (int ReversedGroundPortals, List<RcVec3f> Corners) TraceGroundFunnel(
+            DtNavMesh nav, RcVec3f startPos, RcVec3f endPos, long[] path, int count, int mode)
+        {
+            var query = new PortalProbeQuery(nav);
+            // mode 0 = Unity (swap offsets l/r only), mode 1 = no swap, mode 2 = swap both offsets and points
+            static float Cross(RcVec3f a, RcVec3f b) => a.Z * b.X - a.X * b.Z;
+            static RcVec3f Offset(RcVec3f apex, RcVec3f p)
+            {
+                float x = p.X - apex.X, y = p.Y - apex.Y, z = p.Z - apex.Z;
+                if (MathF.Abs(x) <= 1e-4f) x = 0f;
+                if (MathF.Abs(y) <= 1e-4f) y = 0f;
+                if (MathF.Abs(z) <= 1e-4f) z = 0f;
+                return new RcVec3f(x, y, z);
+            }
+            var corners = new List<RcVec3f> { startPos };
+            var apex = startPos;
+            var portalLeft = startPos;
+            var portalRight = startPos;
+            RcVec3f leftSide = default, rightSide = default;
+            int apexIndex = 0, leftIndex = 0, rightIndex = 0;
+            int reversed = 0;
+            for (int i = 0; i < count; i++)
+            {
+                RcVec3f left, right;
+                bool ground = false;
+                if (i + 1 < count)
+                {
+                    Assert.True(query.Portal(path[i], path[i + 1], out left, out right, out int ft, out int tt).Succeeded());
+                    ground = ft == DtPolyTypes.DT_POLYTYPE_GROUND && tt == DtPolyTypes.DT_POLYTYPE_GROUND;
+                    if (i == 0 && DtUtils.DistancePtSegSqr2D(apex, left, right, out _) < 0.002f * 0.002f) continue;
+                }
+                else
+                {
+                    left = right = endPos;
+                }
+                var l = Offset(apex, left);
+                var r = Offset(apex, right);
+                if (Cross(l, r) < 0f)
+                {
+                    if (ground)
+                    {
+                        reversed++;
+                        if (mode == 0) (l, r) = (r, l);
+                        else if (mode == 2) { (l, r) = (r, l); (left, right) = (right, left); }
+                    }
+                    else
+                    {
+                        (l, r) = (r, l);
+                    }
+                }
+                bool beyondLeft = Cross(leftSide, r) < 0f;
+                if (beyondLeft || Cross(rightSide, l) > 0f)
+                {
+                    var corner = beyondLeft ? portalLeft : portalRight;
+                    int ci = beyondLeft ? leftIndex : rightIndex;
+                    if (corners.Count == 0 || !corners[^1].Equals(corner)) corners.Add(corner);
+                    apex = portalLeft = portalRight = corner;
+                    leftSide = rightSide = default;
+                    apexIndex = leftIndex = rightIndex = ci;
+                    i = apexIndex;
+                    continue;
+                }
+                if (Cross(leftSide, l) >= 0f) { leftSide = l; portalLeft = left; leftIndex = i; }
+                if (Cross(rightSide, r) <= 0f) { rightSide = r; portalRight = right; rightIndex = i; }
+            }
+            if (corners.Count == 0 || !corners[^1].Equals(endPos)) corners.Add(endPos);
+            return (reversed, corners);
+        }
+
+        static bool SameCorners(List<RcVec3f> a, List<RcVec3f> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                if (RcVec3f.Distance(a[i], b[i]) > 1e-4f) return false;
+            return true;
+        }
+
+        [Fact]
+        public void ReversedGroundPortalControlTriggersAndDiscriminatesFunnelRule()
+        {
+            // Two floors connected by a 4 m wide link: start A=(0,0,-2) on floor A crosses the wide
+            // link onto floor B at z=4.0, then turns back (-Z) across a ground-to-ground portal on
+            // floor B (e.g. a tile/cost boundary at z=3.5) heading to B=(+3,0,2) or (-3,0,2).
+            // Because the wide link keeps the funnel open with apex at A, the ground-to-ground
+            // portal on floor B is seen reversed (FunnelCross(l, r) < 0) strictly inside the funnel,
+            // discriminating Unity's offset-only swap from both no-swap and full offset+point swap!
+            var sourcesA = new List<NavMeshBuildSource>
+            {
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, size = new Vector3(12f, 0.1f, 6f), transform = Matrix4x4.TRS(new Vector3(0.037f, -0.05f, -3.047f), Quaternion.identity, Vector3.one), area = 0 },
+            };
+            var sourcesB = new List<NavMeshBuildSource>
+            {
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, size = new Vector3(12f, 0.1f, 8f), transform = Matrix4x4.TRS(new Vector3(0.037f, -0.05f, 4.953f), Quaternion.identity, Vector3.one), area = 0 },
+                // Narrow Mud strip at z ≈ 3.2 forces a ground-to-ground portal strictly inside the
+                // wide link's funnel cone when heading -Z into the open southern pocket (z ≈ 1.5).
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, size = new Vector3(1.6f, 0.1f, 1.4f), transform = Matrix4x4.TRS(new Vector3(0.037f, -0.05f, 3.053f), Quaternion.identity, Vector3.one), area = 4 },
+                // Block sides of z in [2.3, 4.1] so the path enters floor B at z=5.2 and must pass
+                // southward through the narrow ground-to-ground portal before fanning out to z=1.5.
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, size = new Vector3(4.5f, 1f, 1.8f), transform = Matrix4x4.TRS(new Vector3(-3.337f, 0.5f, 3.253f), Quaternion.identity, Vector3.one), area = 1 },
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, size = new Vector3(4.5f, 1f, 1.8f), transform = Matrix4x4.TRS(new Vector3(3.337f, 0.5f, 3.253f), Quaternion.identity, Vector3.one), area = 1 },
+            };
+            var dataA = NavMeshBuilder.BuildNavMeshData(NavMesh.GetSettingsByID(0), sourcesA,
+                new Bounds(new Vector3(0f, 0f, -3f), new Vector3(16f, 6f, 10f)), Vector3.zero, Quaternion.identity);
+            var dataB = NavMeshBuilder.BuildNavMeshData(NavMesh.GetSettingsByID(0), sourcesB,
+                new Bounds(new Vector3(0f, 0f, 5f), new Vector3(16f, 6f, 12f)), Vector3.zero, Quaternion.identity);
+            var instA = NavMesh.AddNavMeshData(dataA);
+            var instB = NavMesh.AddNavMeshData(dataB);
+            var link = NavMesh.AddLink(new NavMeshLinkData
+            {
+                startPosition = new Vector3(0f, 0f, -0.8f),
+                endPosition = new Vector3(0f, 0f, 5.2f),
+                width = 4f,
+                costModifier = -1f,
+                bidirectional = true,
+                area = 0,
+                agentTypeID = 0,
+            });
+            try
+            {
+                var surface = System.Linq.Enumerable.First(NavWorld.Surfaces);
+                var costs = new float[32];
+                Array.Fill(costs, 1f);
+                var filter = AreaFilter.Of(NavMesh.AllAreas, costs);
+                var discriminating = new[]
+                {
+                    ("south_right", new Vector3(0f, 0f, -2.5f), new Vector3(2.5f, 0f, 1.5f)),
+                    ("south_left", new Vector3(0f, 0f, -2.5f), new Vector3(-2.5f, 0f, 1.5f)),
+                    ("mid_right", new Vector3(0f, 0f, -2.5f), new Vector3(0.5f, 0f, 1.5f)),
+                    ("mid_left", new Vector3(0f, 0f, -2.5f), new Vector3(-0.5f, 0f, 1.5f)),
+                };
+                foreach (var (_, a, b) in discriminating)
+                {
+                    Assert.True(surface.Query.FindNearestPoly(NavMesh.V(a), new RcVec3f(1f, 1f, 1f), filter, out long sr, out var sp, out _).Succeeded());
+                    Assert.True(surface.Query.FindNearestPoly(NavMesh.V(b), new RcVec3f(1f, 1f, 1f), filter, out long er, out var ep, out _).Succeeded());
+                    var polyPath = new long[128];
+                    Assert.True(surface.Query.FindPath(sr, er, sp, ep, filter, polyPath, out int pc, polyPath.Length).Succeeded());
+                    var m0 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 0);
+                    var m1 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 1);
+                    var m2 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 2);
+                    Assert.True(m0.ReversedGroundPortals >= 1);
+                    Assert.False(SameCorners(m0.Corners, m1.Corners));
+                    Assert.False(SameCorners(m0.Corners, m2.Corners));
+                    Assert.False(SameCorners(m1.Corners, m2.Corners));
+
+                    // Verify live CalculatePath emits the offset-only-swap ground corner (at x ≈ 0, z ≈ 3.83)
+                    // rather than the unswapped link-end detour or the full-swap (±0.5, z ≈ 3.83) corner.
+                    var path = new NavMeshPath();
+                    Assert.True(NavMesh.CalculatePath(a, b, NavMesh.AllAreas, path));
+                    Assert.Equal(NavMeshPathStatus.PathComplete, path.status);
+                    Assert.Contains(path.corners, c => MathF.Abs(c.z - 3.833f) < 0.05f && MathF.Abs(c.x) < 0.05f);
+                }
+
+                // Unreversed straight control: never reverses a ground portal and all three policies agree.
+                {
+                    var a = new Vector3(0f, 0f, -2.5f);
+                    var b = new Vector3(0.5f, 0f, 7.5f);
+                    Assert.True(surface.Query.FindNearestPoly(NavMesh.V(a), new RcVec3f(1f, 1f, 1f), filter, out long sr, out var sp, out _).Succeeded());
+                    Assert.True(surface.Query.FindNearestPoly(NavMesh.V(b), new RcVec3f(1f, 1f, 1f), filter, out long er, out var ep, out _).Succeeded());
+                    var polyPath = new long[128];
+                    Assert.True(surface.Query.FindPath(sr, er, sp, ep, filter, polyPath, out int pc, polyPath.Length).Succeeded());
+                    var m0 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 0);
+                    var m1 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 1);
+                    var m2 = TraceGroundFunnel(surface.Mesh, sp, ep, polyPath, pc, 2);
+                    Assert.Equal(0, m0.ReversedGroundPortals);
+                    Assert.True(SameCorners(m0.Corners, m1.Corners));
+                    Assert.True(SameCorners(m0.Corners, m2.Corners));
+                }
+            }
+            finally
+            {
+                NavMesh.RemoveLink(link);
+                NavMesh.RemoveNavMeshData(instB);
+                NavMesh.RemoveNavMeshData(instA);
+            }
+        }
     }
 }
