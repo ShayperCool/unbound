@@ -1,5 +1,11 @@
 # Default state of implemented API types
 
+The texture mipmap streaming slice adds 22 rows and 1 inventory entry for `UnityEngine.StreamingController`
+(`@factory` `component`, inherited `Behaviour`/`Component`/`Object` properties, and `streamingMipmapBias`
+`0`), appended before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`)
+that agree byte for byte; every earlier row and inventory entry is unchanged, and the two text-asset
+identity rows record their shifted implementation values (`-25150` and `-25176`).
+
 The native audio DSP plugin slice adds two `@factory` rows and two inventory entries for
 `UnityEditor.Audio.AudioMixerEffectPlugin` (`class`) and `UnityEditor.IAudioEffectPlugin`
 (`abstract`), appended before the completion row from two independent Linux GPU Editor captures

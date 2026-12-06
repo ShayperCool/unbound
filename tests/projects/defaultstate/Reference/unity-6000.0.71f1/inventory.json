@@ -9421,6 +9421,12 @@
       "type": "UnityEngine.StaticBatchingUtility"
     },
     {
+      "category": "component",
+      "module": "UnityEngine.StreamingModule",
+      "status": "candidate",
+      "type": "UnityEngine.StreamingController"
+    },
+    {
       "category": "class",
       "module": "UnityEngine.SubsystemsModule",
       "status": "static",
