@@ -238,7 +238,6 @@ namespace UnityEngine
             if (mipCount > fullMips) throw new UnityException("Failed to create texture because its mip count exceeds its dimensions.");
             if (constructor) m_ScriptTextureStorage = true;
             m_MipCount = mipCount <= 0 ? fullMips : mipCount;
-            RefreshStreamingEligibility();
             m_Linear = linear;
             m_IsReadable = true;
             m_FrozenMipmapLimit = -1;
@@ -249,6 +248,7 @@ namespace UnityEngine
             m_SourceFormat = null;
             m_SourceMips = 0;
             m_SourceRaw = null;
+            RefreshStreamingEligibility();
             ResetCrunch();
             m_BlockCellHashes = null;
             m_BlockCellsDirty = false;

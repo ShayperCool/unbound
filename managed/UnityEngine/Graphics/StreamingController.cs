@@ -100,6 +100,13 @@ namespace UnityEngine
             }
         }
 
+        internal override void CopyFrom(Component source, Func<Object, Object> remap)
+        {
+            base.CopyFrom(source, remap);
+            if (source is StreamingController other)
+                m_StreamingMipmapBias = other.m_StreamingMipmapBias;
+        }
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             base.ReadSerialized(body, resolver);
