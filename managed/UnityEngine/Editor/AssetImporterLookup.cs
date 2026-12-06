@@ -57,6 +57,7 @@ namespace UnityEditor
             path = path.Replace('\\', '/');
             if (s_Importing.TryGetValue(path, out var importing)) return importing;
             if (s_ByPath.TryGetValue(path, out var cached)) return cached;
+            if (!Native.IsReady) return null;
             var guid = AssetDatabase.AssetPathToGUID(path);
             AssetImporter importer = null;
             if (!string.IsNullOrEmpty(guid))
@@ -122,6 +123,11 @@ namespace UnityEditor
                 var own = AssetDatabase.ImporterOf(path);
                 typeName = own == null || own == "ScriptedImporter" ? "DefaultImporter" : own;
             }
+            else if (Compat.AssetPostprocessorParityMeasured && typeName == "TextScriptImporter"
+                && AssetDatabase.ImporterOf(path) == "ShaderIncludeImporter")
+            {
+                typeName = "ShaderIncludeImporter";
+            }
             return FromMeta(path, guid, typeName, settings[0].Body);
         }
 
@@ -142,7 +148,8 @@ namespace UnityEditor
                     var type = typeof(AssetImporter).Assembly.GetType("UnityEditor." + typeName)
                         ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.AssetImporters." + typeName)
                         ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.U2D." + typeName)
-                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.VFX." + typeName);
+                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.VFX." + typeName)
+                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditorInternal." + typeName);
                     importer = type != null && typeof(AssetImporter).IsAssignableFrom(type) && !type.IsAbstract
                         ? (AssetImporter)ObjectConstruction.CreateWithBacking(type)
                         : (AssetImporter)ObjectConstruction.CreateWithBacking(typeof(AssetImporter));
@@ -212,6 +219,7 @@ namespace UnityEditor
         internal virtual void ClearModifiedState()
         {
             m_SettingsChanged = false;
+            m_UserDataChanged = false;
             m_BundleFieldsChanged = false;
             EditorUtility.ClearDirty(this);
         }
