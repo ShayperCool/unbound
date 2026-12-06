@@ -1,0 +1,67 @@
+{"k":"taghandle.default","v":"str=Untagged|eqU=True|cmpU=True|cmpA=False"}
+{"k":"taghandle.builtins","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController"}
+{"k":"taghandle.get.missing","v":"result=throws UnityException:Tag: NoSuchTag is not defined.|logs=<none>"}
+{"k":"taghandle.get.empty","v":"result=throws ArgumentException:Tag: tag name is null or empty.|logs=<none>"}
+{"k":"taghandle.get.null","v":"result=throws ArgumentException:Tag: tag name is null or empty.|logs=<none>"}
+{"k":"taghandle.worker.get","v":"result=throws UnityException:ExtractTagThrowing can only be called from the main thread.\\nConstructors and field initializers will be executed from the loading thread when loading a scene.\\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function.|logs=<none>"}
+{"k":"taghandle.worker.toString","v":"result=throws UnityException:TagToString can only be called from the main thread.\\nConstructors and field initializers will be executed from the loading thread when loading a scene.\\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function.|logs=<none>"}
+{"k":"taghandle.worker.compare","v":"result=throws UnityException:CompareTagHandle_Internal can only be called from the main thread.\\nConstructors and field initializers will be executed from the loading thread when loading a scene.\\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function.|logs=<none>"}
+{"k":"taghandle.destroyed.cmpA","v":"result=throws MissingReferenceException:The object of type 'UnityEngine.GameObject' has been destroyed but you are still trying to access it.\\nYour script should either check if it is null or you should not destroy the object.|logs=<none>"}
+{"k":"taghandle.destroyed.cmpDef","v":"result=throws MissingReferenceException:The object of type 'UnityEngine.GameObject' has been destroyed but you are still trying to access it.\\nYour script should either check if it is null or you should not destroy the object.|logs=<none>"}
+{"k":"taghandle.afterRemoveBeta.strings","v":"Untagged|Alpha||Gamma|Delta"}
+{"k":"taghandle.afterRemoveBeta.goTags","v":"Alpha|Undefined|Gamma|Delta"}
+{"k":"taghandle.afterRemoveBeta.goB.cmpHB","v":"result=True|logs=<none>"}
+{"k":"taghandle.afterRemoveBeta.goB.trCmpHB","v":"result=True|logs=<none>"}
+{"k":"taghandle.afterRemoveBeta.goB.cmpOthers","v":"hA=False|hC=False|hU=False|def=False"}
+{"k":"taghandle.afterRemoveBeta.neighbors","v":"A_hA=True|A_hB=False|C_hC=True|C_hB=False|U_hB=False"}
+{"k":"taghandle.afterRemoveBeta.getBeta","v":"result=throws UnityException:Tag: Beta is not defined.|logs=<none>"}
+{"k":"taghandle.afterRemoveBeta.getGamma","v":"eq=True|cmp=True"}
+{"k":"readd.diffTag","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Gamma|Delta|Epsilon|hB=|hE=Epsilon|hBEqE=False|goB=Undefined|cmpStrE=False|cmpHE=False|cmpHB=True|findE=<null>"}
+{"k":"readd.betaAfterDiff","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Gamma|Delta|Epsilon|Beta|hB=|hB2=Beta|hBEqB2=False|goB=Undefined|cmpStrB=False|cmpHB=True|cmpHB2=False|findB=<null>"}
+{"k":"readd.same.removed","v":"goC=Undefined|goG2=Undefined|hG1=|cmpH1=True"}
+{"k":"readd.same.afterAdd","v":"goC=Undefined|goG2=Undefined|hG1=|hG2=Gamma|eq=False|cmpStr=False|cmpH1=True|cmpH2=False|find=<null>"}
+{"k":"readd.same.afterAssign","v":"goC=Gamma|goG2=Undefined|cmpStr=True|cmpH1=False|cmpH2=True|find=RestGoC"}
+{"k":"readd.builtin.removed","v":"goP=Undefined|hP=|cmpHP=True|getP=result=throws UnityException:Tag: Player is not defined.|logs=<none>"}
+{"k":"readd.builtin.afterSave","v":"goP=Player|hP=Player|hP2=Player|eq=True|cmpHP=True|cmpStr=True"}
+{"k":"readd.saveCompact","v":"go=T0,T2,Undefined|h=T0,T2,|h0Eq=True|h1Eq2a=True|cmp2old=True|cmp2new=False|findT2=RestGo1"}
+{"k":"readd.afterSaveAddT3","v":"go2=T3|h2=T3|h2Eq3=True|cmpStr=True|findT3=RestGo2"}
+{"k":"readd.removeLastThenAdd","v":"go2=T4|h3=T4|h3Eq4=True|cmp4=True"}
+{"k":"readd.removeAllThenAdd","v":"go0=T5|h0=T5|h0Eq5=True|cmp5=True"}
+{"k":"editorprefs.clean.hasNull","v":"result=False|logs=<none>"}
+{"k":"editorprefs.clean.getInt1","v":"result=0|logs=<none>"}
+{"k":"editorprefs.clean.getInt2","v":"result=42|logs=<none>"}
+{"k":"editorprefs.clean.getFloat1","v":"result=0|logs=<none>"}
+{"k":"editorprefs.clean.getFloat2","v":"result=3.5|logs=<none>"}
+{"k":"editorprefs.clean.getBool1","v":"result=False|logs=<none>"}
+{"k":"editorprefs.clean.getBool2","v":"result=True|logs=<none>"}
+{"k":"editorprefs.clean.getStr1","v":"result=|logs=<none>"}
+{"k":"editorprefs.clean.getStr2","v":"result=def|logs=<none>"}
+{"k":"editorprefs.clean.getStrNullDef","v":"result=|logs=<none>"}
+{"k":"editorprefs.clean.deleteNull","v":"result=ok|logs=<none>"}
+{"k":"editorprefs.setInt.null","v":"result=hasNull=True|hasEmpty=True|gNull=123|gEmpty=123|afterNull=False|afterEmpty=False|logs=<none>|ev=<null>"}
+{"k":"editorprefs.setFloat.null","v":"result=hasNull=True|hasEmpty=True|gNull=2.5|gEmpty=2.5|logs=<none>|ev=<null>"}
+{"k":"editorprefs.setBool.null","v":"result=hasNull=True|hasEmpty=True|gNull=True|gEmpty=True|logs=<none>|ev=<null>"}
+{"k":"editorprefs.setString.null","v":"result=hasNull=True|hasEmpty=True|gNull=hello|gEmpty=hello|logs=<none>|ev=<null>"}
+{"k":"editorprefs.setString.nullNull","v":"result=has=True|v=|len=0|logs=<none>|ev=<null>"}
+{"k":"editorprefs.setString.keyNullVal","v":"result=has=True|v=|len=0|miss=|missLen=0|logs=<none>"}
+{"k":"editorprefs.setEmpty.readNull","v":"result=hasNull=True|gNull=77|logs=<none>"}
+{"k":"sessionstate.clean.getBoolT","v":"result=True|logs=<none>"}
+{"k":"sessionstate.clean.getBoolF","v":"result=False|logs=<none>"}
+{"k":"sessionstate.clean.getInt","v":"result=42|logs=<none>"}
+{"k":"sessionstate.clean.getFloat","v":"result=3.5|logs=<none>"}
+{"k":"sessionstate.clean.getStr","v":"result=def|logs=<none>"}
+{"k":"sessionstate.clean.getStrNullDef","v":"result=|logs=<none>"}
+{"k":"sessionstate.clean.getVec3","v":"result=(1.00, 2.00, 3.00)|logs=<none>"}
+{"k":"sessionstate.clean.getIntArr","v":"result=7,8|logs=<none>"}
+{"k":"sessionstate.clean.getIntArrNull","v":"result=<null>|logs=<none>"}
+{"k":"sessionstate.clean.eraseAll","v":"result=ok|logs=<none>"}
+{"k":"sessionstate.roundtrip.bool","v":"result=gn=True|ge=True|after=False|logs=<none>"}
+{"k":"sessionstate.roundtrip.int","v":"result=gn=123|ge=123|after=-1|logs=<none>"}
+{"k":"sessionstate.roundtrip.float","v":"result=gn=2.5|ge=2.5|after=-1|logs=<none>"}
+{"k":"sessionstate.roundtrip.string","v":"result=gn=hello|ge=hello|after=x|logs=<none>"}
+{"k":"sessionstate.roundtrip.stringNullVal","v":"result=gn=|len=0|logs=<none>"}
+{"k":"sessionstate.roundtrip.vec3","v":"result=gn=(4.00, 5.00, 6.00)|ge=(4.00, 5.00, 6.00)|after=(0.00, 0.00, 0.00)|logs=<none>"}
+{"k":"sessionstate.roundtrip.intArr","v":"result=gn=10,20|ge=10,20|after=9|logs=<none>"}
+{"k":"sessionstate.roundtrip.intArrNullVal","v":"result=[]|logs=<none>"}
+{"k":"sessionstate.crossType","v":"result=i=99|s=str|i2=-1|s2=str|logs=<none>"}
+{"k":"complete","v":true}

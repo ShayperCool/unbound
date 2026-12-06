@@ -19,7 +19,8 @@ BASE = [(PROBE.parent / 'imguiskin', ('Assets/Scenes', 'Assets/Editor')),
         (PROBE.parent / 'analyticssession', ('ProjectSettings', 'Packages'))]
 EDIT_VAR = 'EDITOR_DIALOGS_TAGS_OUT'
 CYCLE_VAR = 'EDITOR_REMOVE_TAG_CYCLE_OUT'
-PROFILES = ('edit', 'cycle')
+REST_VAR = 'EDITOR_DIALOGS_TAGS_REST_OUT'
+PROFILES = ('edit', 'cycle', 'rest')
 EDIT_ENTRY = (
     'using UnityEditor;\n'
     'public static class EditorDialogsTagsEntry {\n'
@@ -27,17 +28,30 @@ EDIT_ENTRY = (
     '    static void Boot() => EditorApplication.delayCall += () => { try { EditorDialogsTagsProbe.Record(); } finally { EditorApplication.Exit(0); } };\n'
     '}\n'
 )
+REST_ENTRY = (
+    'using UnityEditor;\n'
+    'public static class EditorDialogsTagsRestEntry {\n'
+    '    [InitializeOnLoadMethod]\n'
+    '    static void Boot() => EditorApplication.delayCall += () => { try { EditorDialogsTagsRestProbe.Record(); } finally { EditorApplication.Exit(0); } };\n'
+    '}\n'
+)
+
+
+def reference_profile(profile):
+    return 'edit-macos' if profile == 'edit' and sys.platform == 'darwin' else profile
 
 
 def record(profile, label):
-    if profile == 'edit':
+    if profile in ('edit', 'rest'):
         out = run_root(PROBE, label)
         project = value_probe.assemble(PROBE, out, BASE)
         capture = out / 'capture'
         capture.mkdir(parents=True)
+        method = 'EditorDialogsTagsProbe.RecordAndExit' if profile == 'edit' else 'EditorDialogsTagsRestProbe.RecordAndExit'
+        env_var = EDIT_VAR if profile == 'edit' else REST_VAR
         job = editor_runner.EditorJob(project, out / 'editor.log', out,
-                                      ['-executeMethod', 'EditorDialogsTagsProbe.RecordAndExit'],
-                                      batch=True, graphics=False, env={EDIT_VAR: str(capture)},
+                                      ['-executeMethod', method],
+                                      batch=True, graphics=False, env={env_var: str(capture)},
                                       timeout=600, label=f'editordialogstags-{profile}-{label}')
         print(editor_runner.summary(editor_runner.run(job)))
         problem = editor_runner.result_problem(out, gpu=False) or editor_runner.jsonl_complete()(capture)
@@ -67,7 +81,7 @@ def publish(profile, labels):
         print('published', target)
     for capture, root in zip(captures, roots):
         (capture / editor_runner.RESULT).write_bytes((root / editor_runner.RESULT).read_bytes())
-    return editor_runner.publish(captures, value_probe.reference_dir(PROBE, profile=profile),
+    return editor_runner.publish(captures, value_probe.reference_dir(PROBE, profile=reference_profile(profile)),
                                  names, write, complete=[editor_runner.jsonl_complete()], gpu=False)
 
 
@@ -84,6 +98,11 @@ def gate_profile(profile, label):
         cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
                '--results', str(out / 'results.xml')]
         env[EDIT_VAR] = str(capture)
+    elif profile == 'rest':
+        (project / 'Assets/Editor/EditorDialogsTagsRestEntry.cs').write_text(REST_ENTRY)
+        cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
+               '--results', str(out / 'results.xml')]
+        env[REST_VAR] = str(capture)
     else:
         cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
                '--results', str(out / 'results.xml')]
@@ -93,7 +112,7 @@ def gate_profile(profile, label):
         cmd = [str(value_probe.LAUNCHER), '--kind', 'engine-cpu', 'timeout', '300', *cmd]
     with (out / 'engine.log').open('w') as log:
         code = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
-    expected = value_probe.read_values(value_probe.reference_dir(PROBE, profile=profile) / value_probe.VALUES)
+    expected = value_probe.read_values(value_probe.reference_dir(PROBE, profile=reference_profile(profile)) / value_probe.VALUES)
     try:
         actual = value_probe.read_values(capture / value_probe.VALUES)
     except (OSError, ValueError) as error:
