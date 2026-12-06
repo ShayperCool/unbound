@@ -1,7 +1,7 @@
 import copy
 from pathlib import Path
 import unittest
-from compare import read, compare
+from compare import read, compare, compare_fields
 
 
 class ComparatorTests(unittest.TestCase):
@@ -39,6 +39,19 @@ class ComparatorTests(unittest.TestCase):
         self.candidate['warp.240.legacy'] = [float('nan'), float('nan')]
         self.candidate['warp.240.mouse'] = self.candidate['warp.240.legacy']
         self.assertTrue(compare(self.reference, self.candidate))
+
+    def test_macos_clipboard_references_match_and_catch_differences(self):
+        ref_dir = Path(__file__).parent/'Reference/unity-6000.0.71f1'
+        windowed = read(ref_dir/'macos-clipboard/values.jsonl')
+        batch = read(ref_dir/'macos-clipboard-batch/values.jsonl')
+        self.assertEqual([], compare_fields(windowed, batch))
+        mutated = copy.deepcopy(windowed)
+        mutated['clipboard.clear'] = 'stale'
+        del mutated['clipboard.nontext']
+        errors = compare_fields(windowed, mutated)
+        self.assertEqual(2, len(errors))
+        self.assertTrue(any('clipboard.clear' in e for e in errors))
+        self.assertTrue(any('clipboard.nontext' in e for e in errors))
 
 
 if __name__ == '__main__':

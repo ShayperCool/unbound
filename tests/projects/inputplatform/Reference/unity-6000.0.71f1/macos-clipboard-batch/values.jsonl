@@ -1,0 +1,31 @@
+{"k":"clipboard.set.0","v":true}
+{"k":"clipboard.0","v":[true,0,true]}
+{"k":"clipboard.externalRead.0","v":true}
+{"k":"clipboard.set.1","v":true}
+{"k":"clipboard.1","v":[true,16,true]}
+{"k":"clipboard.externalRead.1","v":true}
+{"k":"clipboard.set.2","v":true}
+{"k":"clipboard.2","v":[true,9,true]}
+{"k":"clipboard.externalRead.2","v":true}
+{"k":"clipboard.set.3","v":true}
+{"k":"clipboard.3","v":[true,11,true]}
+{"k":"clipboard.externalRead.3","v":true}
+{"k":"clipboard.set.4","v":true}
+{"k":"clipboard.4","v":[true,1048576,true]}
+{"k":"clipboard.externalRead.4","v":true}
+{"k":"clipboard.set.5","v":true}
+{"k":"clipboard.5","v":[false,0,true]}
+{"k":"clipboard.externalRead.5","v":true}
+{"k":"clipboard.editorSetter","v":"editor setter"}
+{"k":"clipboard.editorSetter.externalRead","v":true}
+{"k":"clipboard.external","v":"external \u4e16\u754c \ud83d\ude00\u000d\u000aline2"}
+{"k":"clipboard.external.editorGetter","v":"external \u4e16\u754c \ud83d\ude00\u000d\u000aline2"}
+{"k":"clipboard.nontext","v":""}
+{"k":"clipboard.clear","v":""}
+{"k":"clipboard.empty","v":""}
+{"k":"thread.clipboard.get","v":"UnityException: get_systemCopyBuffer can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.clipboard.set","v":"UnityException: set_systemCopyBuffer can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.editorClipboard.get","v":"UnityException: get_systemCopyBuffer can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.editorClipboard.set","v":"UnityException: set_systemCopyBuffer can only be called from the main thread.\u000aConstructors and field initializers will be executed from the loading thread when loading a scene.\u000aDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"clipboard.logs","v":[]}
+{"k":"complete","v":true}
