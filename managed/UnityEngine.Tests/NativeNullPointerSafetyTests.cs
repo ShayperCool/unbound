@@ -152,7 +152,17 @@ namespace UnityEngine.Tests
             NativePlugins.EndFrame();
             NativePlugins.Shutdown();
             Assert.NotEqual(IntPtr.Zero, NativePlugins.TexturePointer(1, false));
-            NativePlugins.SyncWithRenderThread();
+            var prevDevice = GraphicsDeviceProfile.Current.Type.ToString();
+            var prevMode = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
+            try
+            {
+                GraphicsDeviceProfile.Select("Vulkan", "MultiThreaded");
+                NativePlugins.SyncWithRenderThread();
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(prevDevice, prevMode);
+            }
 
             var ext = Texture2D.CreateExternalTexture(4, 4, TextureFormat.RGBA32, false, false, (IntPtr)0x1234);
             try { Assert.NotEqual(0UL, ext.EnsureExternalUploaded()); }
@@ -163,8 +173,11 @@ namespace UnityEngine.Tests
             {
                 mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
                 mesh.triangles = new[] { 0, 1, 2 };
-                var uvs = UnityEditor.Unwrapping.GeneratePerTriangleUV(mesh);
-                Assert.Equal(3, uvs.Length);
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    var uvs = UnityEditor.Unwrapping.GeneratePerTriangleUV(mesh);
+                    Assert.Equal(3, uvs.Length);
+                }
             }
             finally { UnityEngine.Object.DestroyImmediate(mesh); }
 
