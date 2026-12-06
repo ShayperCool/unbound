@@ -266,7 +266,7 @@ namespace UnityEngine
                 {
                     int first = ParticleFirst[k];
                     int next = k + 1 < ParticleCount ? ParticleFirst[k + 1] : VertexCount;
-                    if (!mesh && next - first == 4)
+                    if (!(Compat.ParticleTrailsAndBakeMeasured && mesh) && next - first == 4)
                     {
                         foreach (int local in s_QuadParticleIndices) { into[at++] = local; into[at++] = k; }
                         continue;
