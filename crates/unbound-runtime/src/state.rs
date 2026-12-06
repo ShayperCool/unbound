@@ -2350,8 +2350,35 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             struct Request {
                 name: Option<String>,
             }
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ParamWire<'a> {
+                name: &'a str,
+                description: &'a str,
+                units: &'a str,
+                display_scale_bits: u32,
+                display_exponent_bits: u32,
+                min_range_bits: u32,
+                max_range_bits: u32,
+                default_value_bits: u32,
+            }
             let r: Request = serde_json::from_str(request)?;
-            Ok(json!(s.audio.mixer_effect_params(r.name.as_deref().unwrap_or(""))).to_string())
+            let params = s.audio.mixer_effect_params(r.name.as_deref().unwrap_or(""));
+            let wire: Option<Vec<ParamWire<'_>>> = params.as_ref().map(|defs| {
+                defs.iter()
+                    .map(|p| ParamWire {
+                        name: &p.name,
+                        description: &p.description,
+                        units: &p.units,
+                        display_scale_bits: p.display_scale.to_bits(),
+                        display_exponent_bits: p.display_exponent.to_bits(),
+                        min_range_bits: p.min_range.to_bits(),
+                        max_range_bits: p.max_range.to_bits(),
+                        default_value_bits: p.default_value.to_bits(),
+                    })
+                    .collect()
+            });
+            Ok(json!(wire).to_string())
         }
         "audio-mixer-effect-sidechain" => {
             #[derive(Deserialize)]
@@ -2363,24 +2390,6 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .audio
                 .mixer_effect_can_be_sidechain_target(r.name.as_deref().unwrap_or(""));
             Ok(json!({ "ok": ok }).to_string())
-        }
-        "audio-mixer-effect-float-buffer" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Request {
-                group: u64,
-                effect_id: String,
-                name: String,
-                num_samples: usize,
-            }
-            let r: Request = serde_json::from_str(request)?;
-            let (ok, data) = s.audio.mixer_effect_get_float_buffer(
-                r.group,
-                &r.effect_id,
-                &r.name,
-                r.num_samples.min(1 << 20),
-            );
-            Ok(json!({ "ok": ok, "data": data }).to_string())
         }
         // The PluginImporter section the Editor writes into a plug-in's `.meta` that has no
         // platform settings when it writes the file again; "" when the `.meta` has them.

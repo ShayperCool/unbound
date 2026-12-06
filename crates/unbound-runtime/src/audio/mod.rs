@@ -713,18 +713,15 @@ impl Engine {
         self.mixer().plugins.effect_can_be_sidechain_target(name)
     }
 
-    pub fn mixer_effect_get_float_buffer(
+    pub fn mixer_effect_get_float_buffer_into(
         &self,
         group_handle: u64,
         effect_id: &str,
         name: &str,
-        num_samples: usize,
-    ) -> (bool, Vec<f32>) {
-        let mut out = vec![0.0f32; num_samples];
-        let ok = self
-            .mixer()
-            .effect_get_float_buffer(group_handle, effect_id, name, &mut out);
-        (ok, out)
+        out: &mut [f32],
+    ) -> bool {
+        self.mixer()
+            .effect_get_float_buffer(group_handle, effect_id, name, out)
     }
 
     pub fn dsp_time(&self) -> f64 {

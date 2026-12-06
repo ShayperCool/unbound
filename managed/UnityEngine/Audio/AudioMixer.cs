@@ -34,7 +34,7 @@ namespace UnityEngine.Audio
         internal readonly List<AudioMixerGroup> m_Groups = new List<AudioMixerGroup>();
         readonly Dictionary<AudioMixerEffectController, AudioMixerGroup> m_EffectGroups = new Dictionary<AudioMixerEffectController, AudioMixerGroup>();
         bool m_Built;
-        readonly HashSet<string> m_PendingClears = new HashSet<string>(StringComparer.Ordinal);
+        internal readonly HashSet<string> m_PendingClears = new HashSet<string>(StringComparer.Ordinal);
         readonly Dictionary<string, float> m_SubmittedOverrides = new Dictionary<string, float>(StringComparer.Ordinal);
         Dictionary<string, float> m_InstantTarget;
         HashSet<string> m_TimedSidechainParameters = new HashSet<string>();
@@ -606,9 +606,9 @@ namespace UnityEngine.Audio
                     throw new NotSupportedException("AudioMixer " + effect.m_EffectName + " Cutoff freq " + simpleCutoff + " is outside the Editor's range 10 to 22000");
                 // A send's target registers its group, which may have no source of its own.
                 var target = effect.m_EffectName == "Send" ? effect.m_SendTarget : null;
-                var targetGroup = target != null && AudioBackend.Current.MixerEffectCanBeSidechainTarget(target.m_EffectName)
-                    ? m_Mixer?.FindEffectGroup(target)
-                    : null;
+                bool targetIsSidechain = target != null && (target.IsReceive() || target.IsDuckVolume()
+                    || (Compat.AudioSpatializerPluginsMeasured && AudioBackend.Current.MixerEffectCanBeSidechainTarget(target.m_EffectName)));
+                var targetGroup = targetIsSidechain ? m_Mixer?.FindEffectGroup(target) : null;
                 if (targetGroup != null) _ = targetGroup.Handle;
                 if (!bypass && effect.m_EnableWetMix && !wetAllowed)
                     throw new NotSupportedException("AudioMixer wet mixing is unsupported for effect '" + effect.m_EffectName + "' in group '" + Path + "'");

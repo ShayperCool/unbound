@@ -508,6 +508,7 @@ namespace UnityEditor.Audio
             var guid = m_Effect.Parameter(name);
             if (guid == null) return false;
             m_Controller.Build();
+            m_Controller.m_PendingClears.Remove(guid);
             m_Controller.m_Overrides[guid] = value;
             return true;
         }
@@ -545,6 +546,12 @@ namespace UnityEditor.Audio
         /// (<c>tests/projects/audionativedsp</c> <c>getfloatbuf.plugin_*</c>).</summary>
         public override bool GetFloatBuffer(string name, out float[] data, int numsamples)
         {
+            if (!Compat.AudioSpatializerPluginsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatBuffer");
+                data = new float[Math.Max(0, numsamples)];
+                return false;
+            }
             if (m_Effect == null)
             {
                 data = new float[Math.Max(0, numsamples)];

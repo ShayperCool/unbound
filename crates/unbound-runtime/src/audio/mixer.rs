@@ -1712,6 +1712,18 @@ pub struct Mixer {
     listener_output_wanted: bool,
     mix: Vec<f32>,
     source_buffer: Vec<f32>,
+    /// True when any mixer group owns a native AudioMixer DSP plugin; renders full
+    /// `config.buffer_size` blocks so native plugins run synchronously with zero block latency.
+    has_native_mixer_plugin: bool,
+    dsp_mix: Vec<f32>,
+    dsp_mix_extra: Vec<f32>,
+    dsp_listener_bypass: Vec<f32>,
+    dsp_listener_bypass_extra: Vec<f32>,
+    dsp_zone_input: Vec<f32>,
+    dsp_zone_extra: Vec<f32>,
+    dsp_queue_pos: usize,
+    dsp_queue_len: usize,
+    dsp_deferred: DeferredListenerReturn,
 }
 
 /// Children before their parents, and a group with a Send before the group of its target unit;
@@ -1878,6 +1890,72 @@ impl Mixer {
             listener_output_wanted: false,
             mix: vec![0.0; BLOCK * 2],
             source_buffer: vec![0.0; BLOCK * 2],
+            has_native_mixer_plugin: false,
+            dsp_mix: Vec::new(),
+            dsp_mix_extra: Vec::new(),
+            dsp_listener_bypass: Vec::new(),
+            dsp_listener_bypass_extra: Vec::new(),
+            dsp_zone_input: Vec::new(),
+            dsp_zone_extra: Vec::new(),
+            dsp_queue_pos: 0,
+            dsp_queue_len: 0,
+            dsp_deferred: DeferredListenerReturn::default(),
+        }
+    }
+
+    fn group_buffer_frames(&self) -> usize {
+        if self.has_native_mixer_plugin {
+            (self.config.buffer_size as usize).max(BLOCK)
+        } else {
+            BLOCK
+        }
+    }
+
+    /// Pre-allocates whole-DSP-block staging buffers on the control thread whenever any mixer
+    /// group holds a native AudioMixer DSP plugin, so audio rendering performs zero allocations.
+    fn ensure_dsp_buffers(&mut self) {
+        self.has_native_mixer_plugin = self.group_nodes.values().any(GroupNode::has_native_plugin);
+        if !self.has_native_mixer_plugin {
+            self.dsp_queue_pos = 0;
+            self.dsp_queue_len = 0;
+            self.dsp_deferred = DeferredListenerReturn::default();
+            return;
+        }
+        let cap = (self.config.buffer_size as usize).max(BLOCK);
+        let front = cap * 2;
+        let extra = MAX_EXTRA_PAIRS * front;
+        for buf in [
+            &mut self.dsp_mix,
+            &mut self.dsp_listener_bypass,
+            &mut self.dsp_zone_input,
+        ] {
+            if buf.len() < front {
+                buf.resize(front, 0.0);
+            }
+        }
+        for buf in [
+            &mut self.dsp_mix_extra,
+            &mut self.dsp_listener_bypass_extra,
+            &mut self.dsp_zone_extra,
+        ] {
+            if buf.len() < extra {
+                buf.resize(extra, 0.0);
+            }
+        }
+        for node in self.group_nodes.values_mut() {
+            node.ensure_buffer_frames(cap);
+        }
+        for sc in self.sidechains.values_mut() {
+            if sc.len() < front {
+                sc.resize(front, 0.0);
+            }
+        }
+        for lane in &mut self.sidechain_lanes {
+            for sc in lane.values_mut() {
+                if sc.len() < front {
+                    sc.resize(front, 0.0);
+                }
+            }
         }
     }
 
@@ -1931,6 +2009,9 @@ impl Mixer {
             buffer.fill(0.0);
         }
         self.frames = frame_of(seconds, config.sample_rate);
+        self.dsp_queue_pos = 0;
+        self.dsp_queue_len = 0;
+        self.dsp_deferred = DeferredListenerReturn::default();
         for node in self.group_nodes.values_mut() {
             node.rendered = 0;
             node.suspended = false;
@@ -1939,6 +2020,7 @@ impl Mixer {
             node.effects.clear();
             node.update(node.spec.clone(), &config, Some(&self.plugins))?;
         }
+        self.ensure_dsp_buffers();
         self.listener_chain
             .reconfigure(config.sample_rate, config.buffer_size)?;
         self.listener_lanes.clear();
@@ -2549,12 +2631,13 @@ impl Mixer {
             .iter()
             .filter_map(|e| e.send_target.clone())
             .collect();
+        let group_buf_len = self.group_buffer_frames() * 2;
         let node = self.group_nodes.entry(handle).or_insert_with(|| GroupNode {
             spec: spec.clone(),
             rendered: 0,
             input_fade: false,
             effects: Vec::new(),
-            buffer: vec![0.0; BLOCK * 2],
+            buffer: vec![0.0; group_buf_len],
             lanes: Vec::new(),
             suspended: false,
             last_active: self.frames,
@@ -2565,13 +2648,14 @@ impl Mixer {
         for target in targets {
             for lane in &mut self.sidechain_lanes {
                 lane.entry(target.clone())
-                    .or_insert_with(|| vec![0.0; BLOCK * 2]);
+                    .or_insert_with(|| vec![0.0; group_buf_len]);
             }
             self.sidechains
                 .entry(target)
-                .or_insert_with(|| vec![0.0; BLOCK * 2]);
+                .or_insert_with(|| vec![0.0; group_buf_len]);
         }
         self.group_order = order;
+        self.ensure_dsp_buffers();
         self.active_roots.reserve(
             self.group_nodes
                 .len()
@@ -3345,11 +3429,95 @@ impl Mixer {
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let frames = out.len() / channels;
+        let mono = self.config.speaker_mode == speaker_mode::MONO;
+        if self.has_native_mixer_plugin {
+            let mut done = 0;
+            while done < frames {
+                if self.dsp_queue_pos >= self.dsp_queue_len {
+                    self.render_whole_dsp_block();
+                }
+                let take = (frames - done).min(self.dsp_queue_len - self.dsp_queue_pos);
+                let pos = self.dsp_queue_pos;
+                let stride = self.dsp_queue_len * 2;
+                let extra = (self.config.extra_pairs() > 0).then(|| Extra {
+                    samples: &self.dsp_mix_extra[pos * 2..],
+                    stride,
+                    channels: self.config.output_channels() - 2,
+                });
+                spread(
+                    &self.dsp_mix[pos * 2..(pos + take) * 2],
+                    extra,
+                    &mut out[done * channels..(done + take) * channels],
+                    mono,
+                );
+                if self.dsp_deferred.bypass || self.dsp_deferred.zone {
+                    let mut sub_done = 0;
+                    while sub_done < take {
+                        let sub = (take - sub_done).min(BLOCK);
+                        let p = pos + sub_done;
+                        self.mix[..sub * 2].fill(0.0);
+                        self.mix_extra.fill(0.0);
+                        let pairs = self.config.extra_pairs();
+                        if self.dsp_deferred.bypass {
+                            for (m, b) in self.mix[..sub * 2]
+                                .iter_mut()
+                                .zip(&self.dsp_listener_bypass[p * 2..(p + sub) * 2])
+                            {
+                                *m += *b;
+                            }
+                            for pair in 0..pairs {
+                                let dst = &mut self.mix_extra
+                                    [pair * BLOCK * 2..pair * BLOCK * 2 + sub * 2];
+                                let src = &self.dsp_listener_bypass_extra
+                                    [pair * stride + p * 2..pair * stride + (p + sub) * 2];
+                                for (m, b) in dst.iter_mut().zip(src) {
+                                    *m += *b;
+                                }
+                            }
+                        }
+                        if self.dsp_deferred.zone {
+                            for (m, b) in self.mix[..sub * 2]
+                                .iter_mut()
+                                .zip(&self.dsp_zone_input[p * 2..(p + sub) * 2])
+                            {
+                                *m += *b;
+                            }
+                            for pair in 0..pairs {
+                                let dst = &mut self.mix_extra
+                                    [pair * BLOCK * 2..pair * BLOCK * 2 + sub * 2];
+                                let src = &self.dsp_zone_extra
+                                    [pair * stride + p * 2..pair * stride + (p + sub) * 2];
+                                for (m, b) in dst.iter_mut().zip(src) {
+                                    *m += *b;
+                                }
+                            }
+                        }
+                        let extra = (pairs > 0).then(|| Extra {
+                            samples: &self.mix_extra,
+                            stride: BLOCK * 2,
+                            channels: self.config.output_channels() - 2,
+                        });
+                        spread(
+                            &self.mix[..sub * 2],
+                            extra,
+                            &mut self.capture_listener_return
+                                [(done + sub_done) * channels..(done + sub_done + sub) * channels],
+                            mono,
+                        );
+                        self.capture_listener_return_used = true;
+                        sub_done += sub;
+                    }
+                }
+                self.dsp_queue_pos += take;
+                self.frames += take as u64;
+                done += take;
+            }
+            return;
+        }
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(BLOCK);
             let deferred = self.render_block(n);
-            let mono = self.config.speaker_mode == speaker_mode::MONO;
             let extra = (self.config.extra_pairs() > 0).then(|| Extra {
                 samples: &self.mix_extra,
                 stride: BLOCK * 2,
@@ -3436,6 +3604,19 @@ impl Mixer {
 
     /// Advances the clock by `frames` without an output device.
     pub fn advance(&mut self, frames: usize) {
+        if self.has_native_mixer_plugin {
+            let mut done = 0;
+            while done < frames {
+                if self.dsp_queue_pos >= self.dsp_queue_len {
+                    self.render_whole_dsp_block();
+                }
+                let take = (frames - done).min(self.dsp_queue_len - self.dsp_queue_pos);
+                self.dsp_queue_pos += take;
+                self.frames += take as u64;
+                done += take;
+            }
+            return;
+        }
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(BLOCK);
@@ -3478,16 +3659,146 @@ impl Mixer {
         );
     }
 
-    fn render_block(&mut self, n: usize) -> DeferredListenerReturn {
-        let t0 = self.frames;
-        let out_rate = self.config.sample_rate.max(1);
-        let callback = self.callback;
-        let listener = self.listener;
-        let listener_volume = self.listener_volume;
-        let listener_paused = self.listener_paused;
+    /// Renders one complete `config.buffer_size`-frame DSP block through all sources, the full
+    /// AudioMixer group graph (running native mixer DSP plugins synchronously with zero block
+    /// latency), and the listener/zone pipeline, leaving the output ready to drain in `dsp_mix`.
+    fn render_whole_dsp_block(&mut self) {
+        let dsp = (self.config.buffer_size as usize).max(1);
+        let stride = dsp * 2;
+        let pairs = self.config.extra_pairs();
+        let block_t0 = self.frames;
         let has_listener = self.has_listener;
-        let config = self.config;
-        let speakers = self.speakers;
+        let callback = self.callback;
+        self.activate_and_wake_mixers();
+        let need_mix = !self.catching_up
+            && (!self.discard_output
+                || self.listener_filter
+                || !self.listener_chain.filters.is_empty()
+                || self.listener_output_wanted
+                || !self.group_nodes.is_empty());
+        let listener_components = !self.listener_chain.filters.is_empty();
+        let script_active = self.listener_filter && has_listener && callback.is_some();
+        let measured_script_route = self.surround_effects && script_active;
+        let measured_listener_pipeline =
+            self.listener_chain_measured && script_active && listener_components;
+        let listener_effects = listener_components || measured_script_route;
+        let zone_on = self.zone.is_some() && need_mix;
+
+        self.dsp_mix[..dsp * 2].fill(0.0);
+        if listener_effects {
+            self.dsp_listener_bypass[..dsp * 2].fill(0.0);
+        }
+        if zone_on {
+            self.dsp_zone_input[..dsp * 2].fill(0.0);
+        }
+        for node in self.group_nodes.values_mut() {
+            node.buffer[..dsp * 2].fill(0.0);
+            for lane in &mut node.lanes {
+                lane.buffer[..dsp * 2].fill(0.0);
+            }
+        }
+        for sidechain in self.sidechains.values_mut() {
+            sidechain[..dsp * 2].fill(0.0);
+        }
+        for (pair, sidechains) in self.sidechain_lanes.iter_mut().enumerate().take(pairs) {
+            sidechains.values_mut().for_each(|s| s[..dsp * 2].fill(0.0));
+            let range = pair * stride..pair * stride + dsp * 2;
+            self.dsp_mix_extra[range.clone()].fill(0.0);
+            if listener_effects {
+                self.dsp_listener_bypass_extra[range.clone()].fill(0.0);
+            }
+            if zone_on {
+                self.dsp_zone_extra[range].fill(0.0);
+            }
+        }
+
+        let mut listener_bypass_used = false;
+        let mut off = 0;
+        while off < dsp {
+            let sub = (dsp - off).min(BLOCK);
+            listener_bypass_used |= self.render_sources_range(
+                sub,
+                block_t0 + off as u64,
+                off,
+                stride,
+                true,
+                need_mix,
+                listener_effects,
+                zone_on,
+            );
+            off += sub;
+        }
+
+        let mut deferred = DeferredListenerReturn::default();
+        if !self.catching_up {
+            #[cfg(test)]
+            if need_mix {
+                self.mixed_frames += dsp as u64;
+            }
+            self.render_groups_range(dsp, block_t0, true, stride);
+            let mut off = 0;
+            while off < dsp {
+                let sub = (dsp - off).min(BLOCK);
+                let src_base = off * 2;
+                let src_end = src_base + sub * 2;
+                self.mix[..sub * 2].copy_from_slice(&self.dsp_mix[src_base..src_end]);
+                if listener_effects {
+                    self.listener_bypass[..sub * 2]
+                        .copy_from_slice(&self.dsp_listener_bypass[src_base..src_end]);
+                }
+                if zone_on {
+                    self.zone_input[..sub * 2]
+                        .copy_from_slice(&self.dsp_zone_input[src_base..src_end]);
+                }
+                for pair in 0..pairs {
+                    let b_range = pair * BLOCK * 2..pair * BLOCK * 2 + sub * 2;
+                    let d_range = pair * stride + src_base..pair * stride + src_end;
+                    self.mix_extra[b_range.clone()]
+                        .copy_from_slice(&self.dsp_mix_extra[d_range.clone()]);
+                    if listener_effects {
+                        self.listener_bypass_extra[b_range.clone()]
+                            .copy_from_slice(&self.dsp_listener_bypass_extra[d_range.clone()]);
+                    }
+                    if zone_on {
+                        self.zone_extra[b_range].copy_from_slice(&self.dsp_zone_extra[d_range]);
+                    }
+                }
+                let sub_def = self.render_listener_block(
+                    sub,
+                    pairs,
+                    has_listener,
+                    listener_components,
+                    script_active,
+                    measured_script_route,
+                    measured_listener_pipeline,
+                    zone_on,
+                    listener_bypass_used,
+                );
+                deferred.bypass |= sub_def.bypass;
+                deferred.zone |= sub_def.zone;
+                self.dsp_mix[src_base..src_end].copy_from_slice(&self.mix[..sub * 2]);
+                if sub_def.zone {
+                    self.dsp_zone_input[src_base..src_end]
+                        .copy_from_slice(&self.zone_input[..sub * 2]);
+                }
+                for pair in 0..pairs {
+                    let b_range = pair * BLOCK * 2..pair * BLOCK * 2 + sub * 2;
+                    let d_range = pair * stride + src_base..pair * stride + src_end;
+                    self.dsp_mix_extra[d_range.clone()]
+                        .copy_from_slice(&self.mix_extra[b_range.clone()]);
+                    if sub_def.zone {
+                        self.dsp_zone_extra[d_range].copy_from_slice(&self.zone_extra[b_range]);
+                    }
+                }
+                off += sub;
+            }
+        }
+        self.dsp_queue_pos = 0;
+        self.dsp_queue_len = dsp;
+        self.dsp_deferred = deferred;
+    }
+
+    fn activate_and_wake_mixers(&mut self) {
         // A graph first participates when a routed source starts, including a pending
         // voice. Merely loading it or registering a sink does not process its DSP.
         for source in self.sources.values().filter(|s| s.active()) {
@@ -3513,6 +3824,14 @@ impl Mixer {
                 node.last_active = self.frames;
             }
         }
+    }
+
+    fn render_block(&mut self, n: usize) -> DeferredListenerReturn {
+        let t0 = self.frames;
+        let callback = self.callback;
+        let has_listener = self.has_listener;
+        let pairs = self.config.extra_pairs();
+        self.activate_and_wake_mixers();
         let need_mix = !self.catching_up
             && (!self.discard_output
                 || self.listener_filter
@@ -3529,12 +3848,82 @@ impl Mixer {
         for sidechain in self.sidechains.values_mut() {
             sidechain[..n * 2].fill(0.0);
         }
-        let pairs = config.extra_pairs();
         for (pair, sidechains) in self.sidechain_lanes.iter_mut().enumerate().take(pairs) {
             sidechains.values_mut().for_each(|s| s[..n * 2].fill(0.0));
             self.mix_extra[pair * BLOCK * 2..pair * BLOCK * 2 + n * 2].fill(0.0);
             self.listener_bypass_extra[pair * BLOCK * 2..pair * BLOCK * 2 + n * 2].fill(0.0);
         }
+
+        let listener_components = !self.listener_chain.filters.is_empty();
+        let script_active = self.listener_filter && has_listener && callback.is_some();
+        let measured_script_route = self.surround_effects && script_active;
+        let measured_listener_pipeline =
+            self.listener_chain_measured && script_active && listener_components;
+        let listener_effects = listener_components || measured_script_route;
+        if listener_effects {
+            self.listener_bypass[..n * 2].fill(0.0);
+        }
+        let zone_on = self.zone.is_some() && need_mix;
+        if zone_on {
+            self.zone_input[..n * 2].fill(0.0);
+            self.zone_extra.fill(0.0);
+        }
+        let listener_bypass_used = self.render_sources_range(
+            n,
+            t0,
+            0,
+            BLOCK * 2,
+            false,
+            need_mix,
+            listener_effects,
+            zone_on,
+        );
+        if self.catching_up {
+            // The graph holds still while sources catch up (Mixer::advance_virtual).
+            self.frames += n as u64;
+            return DeferredListenerReturn::default();
+        }
+        #[cfg(test)]
+        if need_mix {
+            self.mixed_frames += n as u64;
+        }
+        self.render_groups_range(n, t0, false, BLOCK * 2);
+        let deferred = self.render_listener_block(
+            n,
+            pairs,
+            has_listener,
+            listener_components,
+            script_active,
+            measured_script_route,
+            measured_listener_pipeline,
+            zone_on,
+            listener_bypass_used,
+        );
+        self.frames += n as u64;
+        deferred
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sources_range(
+        &mut self,
+        n: usize,
+        t0: u64,
+        dst_offset: usize,
+        dst_stride: usize,
+        into_dsp: bool,
+        need_mix: bool,
+        listener_effects: bool,
+        zone_on: bool,
+    ) -> bool {
+        let out_rate = self.config.sample_rate.max(1);
+        let callback = self.callback;
+        let listener = self.listener;
+        let listener_volume = self.listener_volume;
+        let listener_paused = self.listener_paused;
+        let has_listener = self.has_listener;
+        let config = self.config;
+        let speakers = self.speakers;
+        let pairs = config.extra_pairs();
 
         // Spatialize, then decide which voices are real: the most important `real_voices`.
         let playing = &mut self.voice_priority;
@@ -3590,22 +3979,8 @@ impl Mixer {
             }
         }
 
-        let listener_components = !self.listener_chain.filters.is_empty();
-        let script_active = self.listener_filter && has_listener && callback.is_some();
-        let measured_script_route = self.surround_effects && script_active;
-        let measured_listener_pipeline =
-            self.listener_chain_measured && script_active && listener_components;
-        let listener_effects = listener_components || measured_script_route;
         let mut listener_bypass_used = false;
-        if listener_effects {
-            self.listener_bypass[..n * 2].fill(0.0);
-        }
-        let zone_on = self.zone.is_some() && need_mix;
         let zone_id = self.zone.as_ref().map_or(0, |zone| zone.id);
-        if zone_on {
-            self.zone_input[..n * 2].fill(0.0);
-            self.zone_extra.fill(0.0);
-        }
         let multichannel_voices = self.output_rules.multichannel_voices;
         let listener_matrix = self.listener_matrix;
         let Self {
@@ -3614,16 +3989,36 @@ impl Mixer {
             groups,
             group_nodes,
             mix,
+            dsp_mix,
             source_buffer,
             listener_bypass,
+            dsp_listener_bypass,
             zone_input,
+            dsp_zone_input,
             zone_extra,
+            dsp_zone_extra,
             surround_effects,
             mix_extra,
+            dsp_mix_extra,
             listener_bypass_extra,
+            dsp_listener_bypass_extra,
             source_extra,
             ..
         } = self;
+        let mix = if into_dsp { dsp_mix } else { mix };
+        let mix_extra = if into_dsp { dsp_mix_extra } else { mix_extra };
+        let listener_bypass = if into_dsp {
+            dsp_listener_bypass
+        } else {
+            listener_bypass
+        };
+        let listener_bypass_extra = if into_dsp {
+            dsp_listener_bypass_extra
+        } else {
+            listener_bypass_extra
+        };
+        let zone_input = if into_dsp { dsp_zone_input } else { zone_input };
+        let zone_extra = if into_dsp { dsp_zone_extra } else { zone_extra };
         for (&handle, source) in sources.iter_mut() {
             let flags = source.params.flags;
             let filter = flags & source_flags::FILTER != 0;
@@ -4056,9 +4451,6 @@ impl Mixer {
                                     }
                                 }
                             } else {
-                                let spat_post_input = has_spat
-                                    && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
-                                    && !bypass;
                                 let render_gains = if has_spat {
                                     let g = volume * source.spatializer_pre_attn;
                                     let flat = spatial::Panning::FLAT;
@@ -4066,10 +4458,7 @@ impl Mixer {
                                         let mg = spatial::MonoGains::new(0.0, &flat, true);
                                         VoiceGains::mono_output(&mg, g)
                                     } else if let Some(ref spk) = speakers {
-                                        let mut sur = spatial::surround(spk, 0.0, &flat, false);
-                                        if spat_post_input && let Some(lfe) = spk.lfe_channel() {
-                                            sur.mono[lfe * 2] = 0.0;
-                                        }
+                                        let sur = spatial::surround(spk, 0.0, &flat, false);
                                         VoiceGains::surround(&sur, g, layout)
                                     } else {
                                         let mono = std::f32::consts::FRAC_1_SQRT_2 * g;
@@ -4306,11 +4695,11 @@ impl Mixer {
                     && source.chain_tail.is_some_and(|end| rem_t0 < end);
                 let mut zone_send = ZoneSend {
                     return_id: zone_id,
-                    samples: &mut zone_input[start * 2..n * 2],
+                    samples: &mut zone_input[(dst_offset + start) * 2..(dst_offset + n) * 2],
                     extra: (*surround_effects && pairs > 0).then(|| Lanes {
                         samples: zone_extra,
-                        stride: BLOCK * 2,
-                        offset: start * 2,
+                        stride: dst_stride,
+                        offset: (dst_offset + start) * 2,
                         channels: layout - 2,
                     }),
                     gain: source.params.reverb_zone_mix,
@@ -4389,7 +4778,8 @@ impl Mixer {
             };
             if zone_on && send > 0.0 && send_frames > 0 {
                 let send_samples = send_frames * 2;
-                for (z, b) in zone_input[..send_samples]
+                let dst_base = dst_offset * 2;
+                for (z, b) in zone_input[dst_base..dst_base + send_samples]
                     .iter_mut()
                     .zip(buffer[..send_samples].iter())
                 {
@@ -4397,8 +4787,8 @@ impl Mixer {
                 }
                 if *surround_effects && let Some(lanes) = lanes.as_mut() {
                     for pair in 0..pairs {
-                        let target =
-                            &mut zone_extra[pair * BLOCK * 2..pair * BLOCK * 2 + send_samples];
+                        let target = &mut zone_extra[pair * dst_stride + dst_base
+                            ..pair * dst_stride + dst_base + send_samples];
                         for (z, b) in target.iter_mut().zip(lanes.pair(pair, send_frames).iter()) {
                             *z += *b * send;
                         }
@@ -4410,18 +4800,20 @@ impl Mixer {
                 // routing joins the final mix and cannot skip the listener's shared chain.
                 let bypass_listener =
                     listener_effects && flags & source_flags::BYPASS_LISTENER_EFFECTS != 0;
+                let dst_base = dst_offset * 2;
+                let dst_end = dst_base + n * 2;
                 let unrouted = if bypass_listener {
-                    &mut listener_bypass[..n * 2]
+                    &mut listener_bypass[dst_base..dst_end]
                 } else {
-                    &mut mix[..n * 2]
+                    &mut mix[dst_base..dst_end]
                 };
                 let mut node = group_nodes.get_mut(&source.params.group);
                 listener_bypass_used |= bypass_listener && node.is_none();
                 if let Some(lanes) = lanes.as_mut() {
                     for pair in 0..pairs {
-                        let range = pair * BLOCK * 2..pair * BLOCK * 2 + n * 2;
+                        let range = pair * dst_stride + dst_base..pair * dst_stride + dst_end;
                         let to = if let Some(node) = node.as_deref_mut() {
-                            &mut node.lanes[pair].buffer[..n * 2]
+                            &mut node.lanes[pair].buffer[dst_base..dst_end]
                         } else if bypass_listener {
                             &mut listener_bypass_extra[range]
                         } else {
@@ -4432,21 +4824,18 @@ impl Mixer {
                         }
                     }
                 }
-                let target = node.map_or(unrouted, |node| &mut node.buffer[..n * 2]);
+                let target = node.map_or(unrouted, |node| &mut node.buffer[dst_base..dst_end]);
                 for (m, b) in target.iter_mut().zip(buffer.iter()) {
                     *m += *b;
                 }
             }
         }
-        if self.catching_up {
-            // The graph holds still while sources catch up (Mixer::advance_virtual).
-            self.frames += n as u64;
-            return DeferredListenerReturn::default();
-        }
-        #[cfg(test)]
-        if need_mix {
-            self.mixed_frames += n as u64;
-        }
+        listener_bypass_used
+    }
+
+    fn render_groups_range(&mut self, n: usize, t0: u64, into_dsp: bool, dst_stride: usize) {
+        let config = self.config;
+        let callback = self.callback;
         for &handle in &self.group_order {
             let root = self.group_nodes[&handle].spec.mixer;
             if self
@@ -4577,17 +4966,27 @@ impl Mixer {
             let buffer = std::mem::take(&mut node.buffer);
             let lanes = std::mem::take(&mut node.lanes);
             let mut parent_node = self.group_nodes.get_mut(&parent);
+            let mix_dst = if into_dsp {
+                &mut self.dsp_mix
+            } else {
+                &mut self.mix
+            };
+            let mix_extra_dst = if into_dsp {
+                &mut self.dsp_mix_extra
+            } else {
+                &mut self.mix_extra
+            };
             for (pair, lane) in lanes.iter().enumerate() {
                 let to = match parent_node.as_deref_mut() {
                     Some(parent) => &mut parent.lanes[pair].buffer[..n * 2],
-                    None => &mut self.mix_extra[pair * BLOCK * 2..pair * BLOCK * 2 + n * 2],
+                    None => &mut mix_extra_dst[pair * dst_stride..pair * dst_stride + n * 2],
                 };
                 for (m, b) in to.iter_mut().zip(lane.buffer.iter()) {
                     *m += *b;
                 }
             }
             let target =
-                parent_node.map_or(&mut self.mix[..n * 2], |node| &mut node.buffer[..n * 2]);
+                parent_node.map_or(&mut mix_dst[..n * 2], |node| &mut node.buffer[..n * 2]);
             for (m, b) in target.iter_mut().zip(buffer.iter()) {
                 *m += *b;
             }
@@ -4595,6 +4994,23 @@ impl Mixer {
             node.buffer = buffer;
             node.lanes = lanes;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_listener_block(
+        &mut self,
+        n: usize,
+        pairs: usize,
+        has_listener: bool,
+        listener_components: bool,
+        script_active: bool,
+        measured_script_route: bool,
+        measured_listener_pipeline: bool,
+        zone_on: bool,
+        listener_bypass_used: bool,
+    ) -> DeferredListenerReturn {
+        let config = self.config;
+        let callback = self.callback;
         // The measured return joins after listener components and scripts (audiopitch listener-scripts).
         // Other profiles retain the previous placement until their graph is measured.
         let zone_after_listener = self.zone.as_ref().is_some_and(|zone| zone.measured_startup);
@@ -4678,7 +5094,6 @@ impl Mixer {
         if !self.capture_listener_batch {
             self.listener_output.push(&self.mix[..n * 2]);
         }
-        self.frames += n as u64;
         deferred
     }
 }
@@ -4937,6 +5352,9 @@ fn run_source_spatializer(
         data.min_distance = source.params.min_distance;
         data.max_distance = source.params.max_distance;
     }
+    // Matches Unity 6000.0.71f1 (`tests/projects/audionativedsp` `layout.*.spat_fixed2ch`):
+    // `UnityAudioEffectDefinition::channels` is ignored and the plugin receives the full output
+    // speaker layout channel count.
     if spat_dsp.process(
         &mut source.plugin_in[..len],
         &mut source.plugin_out[..len],

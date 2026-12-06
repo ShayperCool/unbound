@@ -122,7 +122,7 @@ impl EffectKind {
     /// only while active; Send and Receive use the placement rule below.
     pub(crate) fn fades_in_when_bypassed(self) -> bool {
         use EffectKind::*;
-        matches!(self, Echo | SfxReverb | DuckVolume | NativePlugin) || self.bypass_keeps_state()
+        matches!(self, Echo | SfxReverb | DuckVolume) || self.bypass_keeps_state()
     }
     /// Routing units following Attenuation retain the group input fade. Before it, they
     /// do not request a fade (tests/projects/mixerduck, startup placement controls).
@@ -1084,8 +1084,6 @@ struct NativePluginRuntime {
     applied_params: Vec<f32>,
     in_buf: Vec<f32>,
     out_buf: Vec<f32>,
-    filled: usize,
-    has_output: bool,
     dsp_tick: u64,
     dsp_frames: usize,
     channels: usize,
@@ -1113,8 +1111,6 @@ impl NativePluginRuntime {
             applied_params,
             in_buf: vec![0.0; dsp_frames * channels],
             out_buf: vec![0.0; dsp_frames * channels],
-            filled: 0,
-            has_output: false,
             dsp_tick: 0,
             dsp_frames,
             channels,
@@ -1154,8 +1150,6 @@ impl NativePluginRuntime {
         self.instance.clear_sidechain();
         self.in_buf.fill(0.0);
         self.out_buf.fill(0.0);
-        self.filled = 0;
-        self.has_output = false;
         self.dsp_tick = 0;
     }
 }
@@ -1632,8 +1626,12 @@ impl Effect {
             ))
     }
 
-    /// Runs a native AudioMixer DSP plugin over every channel of the output layout, staging whole
-    /// `config.buffer_size`-frame blocks without audio-thread allocations.
+    /// Runs a native AudioMixer DSP plugin synchronously over every channel of the output layout
+    /// with zero extra block latency and zero audio-thread allocations.
+    ///
+    /// Matches Unity 6000.0.71f1 (`tests/projects/audionativedsp` `layout.*.mixer_fixed2ch`):
+    /// `UnityAudioEffectDefinition::channels` is ignored and both `inchannels` and `outchannels`
+    /// receive the output layout's channel count.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn process_native_plugin(
         &mut self,
@@ -1650,9 +1648,6 @@ impl Effect {
             return;
         };
         if bypass || self.spec.bypass {
-            rt.filled = 0;
-            rt.has_output = false;
-            rt.out_buf.fill(0.0);
             rt.instance.clear_sidechain();
             return;
         }
@@ -1668,46 +1663,27 @@ impl Effect {
         }
         let mut done = 0;
         while done < n {
-            let take = (n - done).min(rt.dsp_frames - rt.filled);
-            let dst_base = rt.filled;
+            let take = (n - done).min(rt.dsp_frames);
+            let samples = take * ch;
             for f in 0..take {
                 let src_f = done + f;
-                let dst_f = dst_base + f;
-                let base = dst_f * ch;
+                let base = f * ch;
                 if ch == 1 {
                     rt.in_buf[base] = (front[src_f * 2] + front[src_f * 2 + 1]) * 0.5;
-                    let out = if rt.has_output { rt.out_buf[base] } else { 0.0 };
-                    front[src_f * 2] = out;
-                    front[src_f * 2 + 1] = out;
                 } else {
                     rt.in_buf[base] = front[src_f * 2];
                     rt.in_buf[base + 1] = front[src_f * 2 + 1];
-                    front[src_f * 2] = if rt.has_output { rt.out_buf[base] } else { 0.0 };
-                    front[src_f * 2 + 1] = if rt.has_output {
-                        rt.out_buf[base + 1]
-                    } else {
-                        0.0
-                    };
                     for c in 2..ch {
                         let pair = (c - 2) / 2;
                         let lane_pos = src_f * 2 + (c - 2) % 2;
-                        if let Some(lane) = extra.get_mut(pair) {
-                            rt.in_buf[base + c] = lane[lane_pos];
-                            lane[lane_pos] = if rt.has_output {
-                                rt.out_buf[base + c]
-                            } else {
-                                0.0
-                            };
-                        } else {
-                            rt.in_buf[base + c] = 0.0;
-                        }
+                        rt.in_buf[base + c] = extra.get(pair).map_or(0.0, |lane| lane[lane_pos]);
                     }
                 }
             }
             if let Some(sc_buf) = rt.instance.sidechain_buffer_mut() {
                 for f in 0..take {
                     let src_f = done + f;
-                    let base = (dst_base + f) * ch;
+                    let base = f * ch;
                     if ch == 1 {
                         sc_buf[base] =
                             front_sc.map_or(0.0, |s| (s[src_f * 2] + s[src_f * 2 + 1]) * 0.5);
@@ -1727,53 +1703,67 @@ impl Effect {
                     }
                 }
             }
-            rt.filled += take;
-            done += take;
-            if rt.filled == rt.dsp_frames {
-                if let Some(sd) = rt.instance.spatializer_data_mut() {
-                    sd.listenermatrix = listener_matrix;
-                }
-                let skip = live && wet == Some(0.0);
-                if skip {
-                    rt.out_buf.copy_from_slice(&rt.in_buf);
-                    rt.instance.clear_sidechain();
-                } else {
-                    rt.out_buf.fill(0.0);
-                    let ok = rt.instance.process(
-                        &mut rt.in_buf,
-                        &mut rt.out_buf,
-                        rt.dsp_frames as u32,
-                        ch as i32,
-                        ch as i32,
-                        rt.dsp_tick,
-                        plugin::state_flags::IS_PLAYING,
-                    );
-                    if !ok {
-                        rt.out_buf.copy_from_slice(&rt.in_buf);
-                    }
-                    rt.dsp_tick = rt.dsp_tick.saturating_add(rt.dsp_frames as u64);
-                }
-                if wet.is_some() {
-                    let mut mix = SlotMix {
-                        level: wet,
-                        measured: self.spec.slot_wet_measured,
-                        live,
-                        audible: self.spec.mix_audible,
-                        age: self.frames as usize,
-                        period: self.buffer,
-                        channels: Some(ch),
-                        wet: &mut self.wet_ramp,
-                        dry: &mut self.dry_ramp,
-                    };
-                    for frame in 0..rt.dsp_frames {
-                        let range = frame * ch..(frame + 1) * ch;
-                        mix.finish(&mut rt.out_buf[range.clone()], &rt.in_buf[range], frame);
-                    }
-                }
-                self.frames = self.frames.saturating_add(rt.dsp_frames as u64);
-                rt.filled = 0;
-                rt.has_output = true;
+            if let Some(sd) = rt.instance.spatializer_data_mut() {
+                sd.listenermatrix = listener_matrix;
             }
+            let skip = live && wet == Some(0.0);
+            if skip {
+                rt.out_buf[..samples].copy_from_slice(&rt.in_buf[..samples]);
+                rt.instance.clear_sidechain();
+            } else {
+                rt.out_buf[..samples].fill(0.0);
+                let ok = rt.instance.process(
+                    &mut rt.in_buf[..samples],
+                    &mut rt.out_buf[..samples],
+                    take as u32,
+                    ch as i32,
+                    ch as i32,
+                    rt.dsp_tick,
+                    plugin::state_flags::IS_PLAYING,
+                );
+                if !ok {
+                    rt.out_buf[..samples].copy_from_slice(&rt.in_buf[..samples]);
+                }
+                rt.dsp_tick = rt.dsp_tick.saturating_add(take as u64);
+            }
+            if wet.is_some() {
+                let mut mix = SlotMix {
+                    level: wet,
+                    measured: self.spec.slot_wet_measured,
+                    live,
+                    audible: self.spec.mix_audible,
+                    age: self.frames as usize,
+                    period: self.buffer,
+                    channels: Some(ch),
+                    wet: &mut self.wet_ramp,
+                    dry: &mut self.dry_ramp,
+                };
+                for frame in 0..take {
+                    let range = frame * ch..(frame + 1) * ch;
+                    mix.finish(&mut rt.out_buf[range.clone()], &rt.in_buf[range], frame);
+                }
+            }
+            for f in 0..take {
+                let dst_f = done + f;
+                let base = f * ch;
+                if ch == 1 {
+                    let out = rt.out_buf[base];
+                    front[dst_f * 2] = out;
+                    front[dst_f * 2 + 1] = out;
+                } else {
+                    front[dst_f * 2] = rt.out_buf[base];
+                    front[dst_f * 2 + 1] = rt.out_buf[base + 1];
+                    for c in 2..ch {
+                        let pair = (c - 2) / 2;
+                        let lane_pos = dst_f * 2 + (c - 2) % 2;
+                        if let Some(lane) = extra.get_mut(pair) {
+                            lane[lane_pos] = rt.out_buf[base + c];
+                        }
+                    }
+                }
+            }
+            self.frames = self.frames.saturating_add(take as u64);
+            done += take;
         }
     }
     /// A linked effect ([`Effect::links_channels`]) on every channel of a layout wider than
@@ -2221,6 +2211,24 @@ impl GroupNode {
 }
 
 impl GroupNode {
+    pub fn has_native_plugin(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|e| e.kind() == Some(EffectKind::NativePlugin))
+    }
+
+    pub fn ensure_buffer_frames(&mut self, frames: usize) {
+        let len = frames * 2;
+        if self.buffer.len() < len {
+            self.buffer.resize(len, 0.0);
+        }
+        for lane in &mut self.lanes {
+            if lane.buffer.len() < len {
+                lane.buffer.resize(len, 0.0);
+            }
+        }
+    }
+
     /// The group's effects on its front pair and its extra pairs for `n` frames. Linked
     /// effects run once over every channel; every other effect runs on each pair with that
     /// pair's own instance. `sidechain_lanes` are the extra pairs' sidechain blocks.
