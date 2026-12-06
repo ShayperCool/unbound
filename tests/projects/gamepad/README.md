@@ -97,11 +97,12 @@ Reference: `Reference/unity-6000.0.71f1/linux-pen.jsonl`.
 (`Input.penEventCount`, `Input.GetPenEvent`, `Input.GetLastPenContactEvent`,
 `Input.ResetPenEvents`, `Input.ClearLastPenContactEvent`, `Input.stylusTouchSupported`,
 `Input.touchPressureSupported`), main-thread enforcement on all seven APIs, live synthetic Cocoa
-tablet press/drag/release events (`NSEvent` with `NSEventSubtypeTabletPoint`, pressure, and tilt
-dispatched via `NSApplication.sendEvent:` to the active `NSWindow`), and repeated calls after
+tablet press/drag/release events (timestamped `NSEvent` with `NSEventSubtypeTabletPoint`,
+`windowNumber` targeting the Game view / window, pressure, and tilt, verified via positive
+`downReceived` / `upReceived` receipt on both the Editor and Unbound), and repeated calls after
 `ResetPenEvents`/`ClearLastPenContactEvent`. On macOS Unity 6000.0.71f1 (two byte-identical
-windowed macOS Editor captures), legacy pen APIs deliver no events even during and after tablet
-contact and release: `penEventCount` is 0, `GetPenEvent` throws
+windowed macOS Editor captures), legacy pen APIs deliver no events even during and after received
+tablet contact and release: `penEventCount` is 0, `GetPenEvent` throws
 `ArgumentException("Invalid pen event index.")` for any index (`-1`, `0`, `1`, `int.MaxValue`),
 `GetLastPenContactEvent` returns `default(PenData)`, `ResetPenEvents` and
 `ClearLastPenContactEvent` are silent no-ops, `stylusTouchSupported` and `touchPressureSupported`
