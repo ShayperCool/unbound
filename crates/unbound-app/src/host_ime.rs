@@ -202,13 +202,13 @@ pub(crate) fn discard_marked_text(_window: ImeWindow) {}
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn finish_external_commit(_window: ImeWindow) {}
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
-    use super::macos;
+    use super::*;
 
     #[test]
-    fn carbon_tis_query_does_not_crash() {
-        // Smoke-test Carbon TIS linkage and null-safe querying on macOS.
-        let _ = macos::is_ime_selected();
+    fn none_window_helpers_are_safe_noops() {
+        discard_marked_text(ImeWindow::None);
+        finish_external_commit(ImeWindow::None);
     }
 }

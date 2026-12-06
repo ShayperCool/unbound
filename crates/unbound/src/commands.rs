@@ -1551,8 +1551,8 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0);
         if ime_supported {
             // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
-            // warnings.
-            unbound_runtime::ime::attach(true);
+            // warnings, with no windowed IME backend attached.
+            unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
         game.run_headless(u32::MAX, width, height);
@@ -1732,8 +1732,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0)
         {
             // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
-            // warnings.
-            unbound_runtime::ime::attach(true);
+            // warnings, with no windowed IME backend attached.
+            unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
         if run.watch {
