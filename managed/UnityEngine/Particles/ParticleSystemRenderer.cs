@@ -1904,23 +1904,9 @@ namespace UnityEngine
                         ? Matrix4x4.Rotate(orientation) * Matrix4x4.Scale(emitterScale) * Matrix4x4.Rotate(rotation) * Matrix4x4.Scale(size)
                         : Matrix4x4.Scale(emitterScale) * Matrix4x4.Rotate(orientation * rotation) * Matrix4x4.Scale(size);
                 if (n == 0) return linear;
-                Matrix4x4 normalMatrix;
-                if (Compat.ParticleTrailsAndBakeMeasured)
-                {
-                    // Zero-scale axes invert to zero per component instead of collapsing the whole
-                    // cofactor matrix (6000.0.71f1, tests/projects/particletrailsbake bakemesh.singular.*).
-                    var invPart = Matrix4x4.Rotate(rotation) * Matrix4x4.Scale(SafeInverse(size));
-                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.Local)
-                    {
-                        Matrix4x4 invLocal;
-                        if (hierarchyLocal)
-                            invLocal = InverseTransposeLocalFrame(localFrame, systemRotation, emitterScale);
-                        else invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
-                        normalMatrix = invLocal * invPart;
-                    }
-                    else normalMatrix = Matrix4x4.Rotate(orientation) * Matrix4x4.Scale(SafeInverse(emitterScale)) * invPart;
-                }
-                else normalMatrix = CofactorMatrix(linear, out _);
+                Matrix4x4 normalMatrix = Compat.ParticleTrailsAndBakeMeasured
+                    ? PseudoInverseTranspose3x3(linear)
+                    : CofactorMatrix(linear, out _);
                 var origin = position;
                 if (Compat.ParticleTrailsAndBakeMeasured && r.m_Pivot != Vector3.zero)
                 {
@@ -1969,57 +1955,107 @@ namespace UnityEngine
                 return sqr > 1e-30f && float.IsFinite(sqr) ? v / Mathf.Sqrt(sqr) : Vector3.zero;
             }
 
-            static Vector3 SafeInverse(Vector3 v)
+            /// <summary>Moore-Penrose pseudoinverse transpose of <paramref name="m"/>'s 3x3 linear
+            /// part via Jacobi eigendecomposition of <c>M^T M</c> in double precision (zero heap
+            /// allocations). Rescales by the max entry to stay in range across extreme uniform
+            /// scales, preserves mirroring sign, and suppresses singular values below 5.5e-7 of
+            /// the largest singular value (measured on Unity 6000.0.71f1,
+            /// tests/projects/particletrailsbake bakemesh.smallScale.*, bakemesh.singular.*).</summary>
+            static Matrix4x4 PseudoInverseTranspose3x3(Matrix4x4 m)
             {
-                float threshold = Mathf.Max(Mathf.Abs(v.x), Mathf.Max(Mathf.Abs(v.y), Mathf.Abs(v.z))) * 1e-6f;
-                return new Vector3(
-                    Mathf.Abs(v.x) > 0f && Mathf.Abs(v.x) >= threshold ? 1f / v.x : 0f,
-                    Mathf.Abs(v.y) > 0f && Mathf.Abs(v.y) >= threshold ? 1f / v.y : 0f,
-                    Mathf.Abs(v.z) > 0f && Mathf.Abs(v.z) >= threshold ? 1f / v.z : 0f);
-            }
-
-            static float ColumnLength(Matrix4x4 m, int col)
-            {
-                float x = m[0, col], y = m[1, col], z = m[2, col];
-                float max = Mathf.Max(Mathf.Abs(x), Mathf.Max(Mathf.Abs(y), Mathf.Abs(z)));
-                if (!(max > 0f) || !float.IsFinite(max)) return max;
-                x /= max; y /= max; z /= max;
-                return max * Mathf.Sqrt(x * x + y * y + z * z);
-            }
-
-            /// <summary>Inverse-transpose of a hierarchy frame's 3x3 linear part for 6000.0 mesh
-            /// normals/tangents: rescales by max column length to stay in float32 range across
-            /// extreme uniform scales, and drops axes below 1e-6 of the largest axis (matching
-            /// Unity 6000.0.71f1, tests/projects/particletrailsbake bakemesh.smallScale.*).</summary>
-            static Matrix4x4 InverseTransposeLocalFrame(Matrix4x4 localFrame, Quaternion systemRotation, Vector3 emitterScale)
-            {
-                float l0 = ColumnLength(localFrame, 0);
-                float l1 = ColumnLength(localFrame, 1);
-                float l2 = ColumnLength(localFrame, 2);
-                float lMax = Mathf.Max(l0, Mathf.Max(l1, l2));
-                if (lMax > 0f && float.IsFinite(lMax))
+                const double SingularValueRelTol = 5.5e-7;
+                Span<double> mu = stackalloc double[9];
+                double mMax = 0d;
+                for (int r = 0; r < 3; r++)
                 {
-                    float threshold = lMax * 1e-6f;
-                    if (l0 >= threshold && l1 >= threshold && l2 >= threshold)
+                    for (int c = 0; c < 3; c++)
                     {
-                        var unit = Matrix4x4.identity;
-                        float invMax = 1f / lMax;
-                        for (int r = 0; r < 3; r++)
-                            for (int c = 0; c < 3; c++)
-                                unit[r, c] = localFrame[r, c] * invMax;
-                        var invUnit = CofactorMatrix(unit, out float detUnit);
-                        float absDet = Mathf.Abs(detUnit);
-                        if (absDet > 1e-18f && float.IsFinite(absDet))
-                        {
-                            float invDet = 1f / absDet;
-                            for (int r = 0; r < 3; r++)
-                                for (int c = 0; c < 3; c++)
-                                    invUnit[r, c] = (invUnit[r, c] * invDet) * invMax;
-                            return invUnit;
-                        }
+                        double v = m[r, c];
+                        mu[r * 3 + c] = v;
+                        double av = Math.Abs(v);
+                        if (av > mMax) mMax = av;
                     }
                 }
-                return Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
+                if (!(mMax > 0d) || !double.IsFinite(mMax)) return Matrix4x4.zero;
+                double invMax = 1d / mMax;
+                for (int i = 0; i < 9; i++) mu[i] *= invMax;
+
+                // Symmetric A = Mu^T * Mu
+                Span<double> a = stackalloc double[9];
+                for (int i = 0; i < 3; i++)
+                {
+                    for (int j = i; j < 3; j++)
+                    {
+                        double sum = mu[i] * mu[j] + mu[3 + i] * mu[3 + j] + mu[6 + i] * mu[6 + j];
+                        a[i * 3 + j] = a[j * 3 + i] = sum;
+                    }
+                }
+                Span<double> vec = stackalloc double[9];
+                vec[0] = vec[4] = vec[8] = 1d;
+                for (int iter = 0; iter < 12; iter++)
+                {
+                    int p = 0, q = 1;
+                    double best = Math.Abs(a[1]);
+                    double a02 = Math.Abs(a[2]);
+                    if (a02 > best) { best = a02; p = 0; q = 2; }
+                    double a12 = Math.Abs(a[5]);
+                    if (a12 > best) { best = a12; p = 1; q = 2; }
+                    double apq = a[p * 3 + q];
+                    double app = a[p * 3 + p], aqq = a[q * 3 + q];
+                    if (best <= 1e-15d * (Math.Abs(app) + Math.Abs(aqq))) break;
+                    double tau = (aqq - app) / (2d * apq);
+                    double t = tau >= 0d
+                        ? 1d / (tau + Math.Sqrt(1d + tau * tau))
+                        : -1d / (-tau + Math.Sqrt(1d + tau * tau));
+                    double c = 1d / Math.Sqrt(1d + t * t);
+                    double s = t * c;
+                    a[p * 3 + p] = app - t * apq;
+                    a[q * 3 + q] = aqq + t * apq;
+                    a[p * 3 + q] = a[q * 3 + p] = 0d;
+                    int r = 3 - p - q;
+                    double arp = a[r * 3 + p], arq = a[r * 3 + q];
+                    a[r * 3 + p] = a[p * 3 + r] = c * arp - s * arq;
+                    a[r * 3 + q] = a[q * 3 + r] = s * arp + c * arq;
+                    for (int row = 0; row < 3; row++)
+                    {
+                        double vp = vec[row * 3 + p], vq = vec[row * 3 + q];
+                        vec[row * 3 + p] = c * vp - s * vq;
+                        vec[row * 3 + q] = s * vp + c * vq;
+                    }
+                }
+
+                // Columns b_k = Mu * v_k have ||b_k|| = sigma_k; (Mu^+)^T = sum_{sigma_k > tol} (b_k * v_k^T) / sigma_k^2.
+                Span<double> b = stackalloc double[9];
+                Span<double> sig2 = stackalloc double[3];
+                double maxSig2 = 0d;
+                for (int k = 0; k < 3; k++)
+                {
+                    double vx = vec[k], vy = vec[3 + k], vz = vec[6 + k];
+                    double bx = mu[0] * vx + mu[1] * vy + mu[2] * vz;
+                    double by = mu[3] * vx + mu[4] * vy + mu[5] * vz;
+                    double bz = mu[6] * vx + mu[7] * vy + mu[8] * vz;
+                    b[k] = bx; b[3 + k] = by; b[6 + k] = bz;
+                    double s2 = bx * bx + by * by + bz * bz;
+                    sig2[k] = s2;
+                    if (s2 > maxSig2) maxSig2 = s2;
+                }
+                if (!(maxSig2 > 0d)) return Matrix4x4.zero;
+                double thr2 = maxSig2 * (SingularValueRelTol * SingularValueRelTol);
+                var result = Matrix4x4.identity;
+                result.m00 = result.m01 = result.m02 = 0f;
+                result.m10 = result.m11 = result.m12 = 0f;
+                result.m20 = result.m21 = result.m22 = 0f;
+                for (int k = 0; k < 3; k++)
+                {
+                    if (!(sig2[k] > thr2)) continue;
+                    double w = invMax / sig2[k];
+                    double bx = b[k] * w, by = b[3 + k] * w, bz = b[6 + k] * w;
+                    double vx = vec[k], vy = vec[3 + k], vz = vec[6 + k];
+                    result.m00 += (float)(bx * vx); result.m01 += (float)(bx * vy); result.m02 += (float)(bx * vz);
+                    result.m10 += (float)(by * vx); result.m11 += (float)(by * vy); result.m12 += (float)(by * vz);
+                    result.m20 += (float)(bz * vx); result.m21 += (float)(bz * vy); result.m22 += (float)(bz * vz);
+                }
+                return result;
             }
 
             /// <summary>The cofactor matrix of <paramref name="m"/>'s linear part: its inverse
