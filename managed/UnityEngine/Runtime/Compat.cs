@@ -2132,6 +2132,14 @@ namespace Unbound.Runtime
         /// behaviour.</summary>
         internal static bool FrameTimingMetalMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="Unity.TLS.LowLevel.Binding"/> handshake step tracking, failure reset
+        /// and re-entry, server-side peer hostname verification in mutual TLS, post-handshake
+        /// read/write error-state persistence, and <c>unitytls_client_set_cookie_info</c> return
+        /// codes measured on Unity 6000.0.71f1 (<c>tests/projects/unitytls</c>,
+        /// <c>tests/projects/transporttls</c>). Other release families keep the earlier unmeasured
+        /// binding behaviour.</summary>
+        internal static bool UnityTlsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

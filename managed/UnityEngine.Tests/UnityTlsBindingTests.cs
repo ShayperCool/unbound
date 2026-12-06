@@ -48,6 +48,65 @@ rgMiFhQPNKDNMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJKj
 Yw9/lfUAAH9G6yFFq+MFu8nHlfYVqEI0zigLYuz7AiBnnIeyviQS8FEZzYeAi6gB
 5MDaH1S8yAr9uKkiD5uxtw==
 -----END CERTIFICATE-----";
+        const string TransportCaPem = @"-----BEGIN CERTIFICATE-----
+MIIBkDCCATagAwIBAgIUPHhg4/Vh59lizyOvvLvKlugJxvcwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaVW5ib3VuZCBUcmFuc3BvcnQgUHJvYmUgQ0EwIBcNMjUwMTAx
+MDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMCUxIzAhBgNVBAMMGlVuYm91bmQgVHJh
+bnNwb3J0IFByb2JlIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiv2u06Rw
+9XhO19LkpLLOhwMXMvYOqi5OT7rbjwY+pH80DHxOsMzxdMOYfOaMswdM1ec/yT+F
+tjdPhGeNM/ycRKNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw
+HQYDVR0OBBYEFGlpBvzc9PA0Tn/sHdHyPrGbVmuSMAoGCCqGSM49BAMCA0gAMEUC
+IALvktA3sUD6B2zW+k0a9A6ecluXJoHVoPBKoPw8eBQPAiEAtG4vkjmVJykGK80X
+lF47vsBS+eDRpd6k4OOUBz6Up6Y=
+-----END CERTIFICATE-----";
+        const string TransportServerPem = @"-----BEGIN CERTIFICATE-----
+MIIBoTCCAUagAwIBAgIUEyVeQenXxLRN8OhhEZmo1zWi7EAwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaVW5ib3VuZCBUcmFuc3BvcnQgUHJvYmUgQ0EwIBcNMjUwMTAx
+MDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZ
+MBMGByqGSM49AgEGCCqGSM49AwEHA0IABO5wcokc3Mvl7bv1GGPK3/ggbnXn/TcA
+MHcVGFOGvuipztW0F5W/j6yXKtcxGXqKQSjf43Yix5kb+TLuugcBvPSjYzBhMAkG
+A1UdEwQCMAAwFAYDVR0RBA0wC4IJbG9jYWxob3N0MB0GA1UdDgQWBBQPzxVhcIzy
+UFyySy5L1tJKeegpTjAfBgNVHSMEGDAWgBRpaQb83PTwNE5/7B3R8j6xm1ZrkjAK
+BggqhkjOPQQDAgNJADBGAiEA/eRW4EnLxCtjA9XSVl8pU6RKbrlz5R5VYNq3Sufa
+oMUCIQCQcewMHAkb7RLV9iJmZRKMudLaauv9FadJ+RBYnvDCKg==
+-----END CERTIFICATE-----";
+        const string TransportServerKey = @"-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIIPS60Yz1vD+L0ZA/ftLNmuWDNqzpafmDHHo1q25HuEEoAoGCCqGSM49
+AwEHoUQDQgAE7nByiRzcy+Xtu/UYY8rf+CBudef9NwAwdxUYU4a+6KnO1bQXlb+P
+rJcq1zEZeopBKN/jdiLHmRv5Mu66BwG89A==
+-----END EC PRIVATE KEY-----";
+        const string TransportClientPem = @"-----BEGIN CERTIFICATE-----
+MIIBpTCCAUygAwIBAgIUEyVeQenXxLRN8OhhEZmo1zWi7EEwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaVW5ib3VuZCBUcmFuc3BvcnQgUHJvYmUgQ0EwIBcNMjUwMTAx
+MDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBcxFTATBgNVBAMMDHByb2JlLWNsaWVu
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHJ3setnLxXOgubD6r4I71wy0HuI
+wgCcqvTa4x8HHC8EyRlRKJPrGiVO5nVVp1U6cq95Wut2Asfh+fh/GtlkfnajZjBk
+MAkGA1UdEwQCMAAwFwYDVR0RBBAwDoIMcHJvYmUtY2xpZW50MB0GA1UdDgQWBBT9
+TVxscCEEB9ysIrTqwr6qEQkssDAfBgNVHSMEGDAWgBRpaQb83PTwNE5/7B3R8j6x
+m1ZrkjAKBggqhkjOPQQDAgNHADBEAiBCUh6t+tPb7PAwuWu9IrUWj8wJbLtSl9lZ
+w5iwOx5nQwIgcRE4XUZfS/CHc8njcLI4CUnEr6bAIL0Aj2+ssGRMdxs=
+-----END CERTIFICATE-----";
+        const string TransportClientKey = @"-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDjWy9Q2YIdUm/xwxERJa98HATtNnqnOnuDNOqPThYlcoAoGCCqGSM49
+AwEHoUQDQgAEcnex62cvFc6C5sPqvgjvXDLQe4jCAJyq9NrjHwccLwTJGVEok+sa
+JU7mdVWnVTpyr3la63YCx+H5+H8a2WR+dg==
+-----END EC PRIVATE KEY-----";
+        const string ExpiredServerPem = @"-----BEGIN CERTIFICATE-----
+MIIBnTCCAUSgAwIBAgIUEyVeQenXxLRN8OhhEZmo1zWi7EIwCgYIKoZIzj0EAwIw
+JTEjMCEGA1UEAwwaVW5ib3VuZCBUcmFuc3BvcnQgUHJvYmUgQ0EwHhcNMjAwMTAx
+MDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAASr7Au/T0i2HC8PkArBZJ9zOA2K7ubxAX2n
+iXs+wt5BDt/nSbM0WoXPA4rZHTZtlfFHvEU1jci5qxBWwGiNP/XYo2MwYTAJBgNV
+HRMEAjAAMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAdBgNVHQ4EFgQUHpOIN3yfxxwi
+MXOcB9wgXuc9RvIwHwYDVR0jBBgwFoAUaWkG/Nz08DROf+wd0fI+sZtWa5IwCgYI
+KoZIzj0EAwIDRwAwRAIgHi6QrSLnYIPiJbDIl+b3X6VBrnIhMP73Bqqq6JCzMh4C
+IEMqesuAdDRbcx2QRptbnAWrz3wfme2CMgVWsHYVpwVL
+-----END CERTIFICATE-----";
+        const string ExpiredServerKey = @"-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIFRzbaGCyVQouGBvUuDpR67En/FYNwEc/zuwcE3XjCSroAoGCCqGSM49
+AwEHoUQDQgAEq+wLv09IthwvD5AKwWSfczgNiu7m8QF9p4l7PsLeQQ7f50mzNFqF
+zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
+-----END EC PRIVATE KEY-----";
 
         static readonly Dictionary<long, Queue<byte[]>> s_Inbound = new();
 
@@ -253,6 +312,237 @@ Yw9/lfUAAH9G6yFFq+MFu8nHlfYVqEI0zigLYuz7AiBnnIeyviQS8FEZzYeAi6gB
                 Assert.Equal((uint)Binding.UNITYTLS_INVALID_ARGUMENT, Binding.unitytls_client_get_errorsState(server, &detail));
                 Assert.Equal((uint)Binding.UNITYTLS_USER_WRITE_FAILED, Binding.unitytls_client_send_data(server, null, UIntPtr.Zero));
             }, serverCertificate: false);
+        }
+
+        [Fact]
+        public void DatagramNullUserKeepsClientHelloStepUnderMeasuredRelease()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Scenario(1, CaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    client->config->transportUserData = IntPtr.Zero;
+                    Assert.Equal((uint)Binding.UNITYTLS_SSL_ERROR, Binding.unitytls_client_handshake(client));
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                    Assert.Equal((uint)Binding.UNITYTLS_SSL_HANDSHAKE_CLIENT_HELLO, Binding.unitytls_client_get_handshake_state(client));
+                });
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Scenario(1, CaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    client->config->transportUserData = IntPtr.Zero;
+                    Assert.Equal((uint)Binding.UNITYTLS_SSL_ERROR, Binding.unitytls_client_handshake(client));
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                    Assert.Equal((uint)Binding.UNITYTLS_SSL_HANDSHAKE_SERVER_HELLO, Binding.unitytls_client_get_handshake_state(client));
+                });
+            }
+        }
+
+        [Fact]
+        public void HandshakeFailureResetsAndAllowsReentryUnderMeasuredRelease()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Scenario(1, OtherCaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    var server = (Binding.unitytls_client*)s;
+                    Handshake(client, server);
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                    // Re-entering handshake on a failed client resets back to Handshake and clears error state.
+                    uint reentered = Binding.unitytls_client_handshake(client);
+                    ulong detail;
+                    Assert.Equal((uint)Binding.UNITYTLS_USER_WOULD_BLOCK, reentered);
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Handshake, Binding.unitytls_client_get_state(client));
+                    Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, Binding.unitytls_client_get_errorsState(client, &detail));
+                });
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Scenario(1, OtherCaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    var server = (Binding.unitytls_client*)s;
+                    Handshake(client, server);
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                    Assert.Equal((uint)Binding.UNITYTLS_INVALID_STATE, Binding.unitytls_client_handshake(client));
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                });
+            }
+        }
+
+        [Theory]
+        [InlineData(0u)]
+        [InlineData(1u)]
+        public void MutualTlsVerifiesClientHostnameUnderMeasuredRelease(uint protocol)
+        {
+            void RunMutual(string serverExpectedClientCn, bool expectSuccess, bool expectClientMessagingWithError)
+            {
+                var serverConfig = Config(protocol, 20);
+                var clientConfig = Config(protocol, 21);
+                serverConfig->serverPEM = Ref(TransportServerPem);
+                serverConfig->privateKeyPEM = Ref(TransportServerKey);
+                serverConfig->caPEM = Ref(TransportCaPem);
+                serverConfig->clientAuth = (uint)Binding.UnityTLSClientAuth_Required;
+                serverConfig->hostname = Text(serverExpectedClientCn);
+                clientConfig->caPEM = Ref(TransportCaPem);
+                clientConfig->serverPEM = Ref(TransportClientPem);
+                clientConfig->privateKeyPEM = Ref(TransportClientKey);
+                clientConfig->hostname = Text("localhost");
+                var server = Binding.unitytls_client_create(Binding.UnityTLSRole_Server, serverConfig);
+                var client = Binding.unitytls_client_create(Binding.UnityTLSRole_Client, clientConfig);
+                try
+                {
+                    Assert.Equal(0, Binding.unitytls_client_init(server));
+                    Assert.Equal(0, Binding.unitytls_client_init(client));
+                    Handshake(client, server);
+                    ulong serverDetail, clientDetail;
+                    uint serverErr = Binding.unitytls_client_get_errorsState(server, &serverDetail);
+                    uint clientErr = Binding.unitytls_client_get_errorsState(client, &clientDetail);
+                    if (expectSuccess)
+                    {
+                        Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(server));
+                        Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(client));
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, serverErr);
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, clientErr);
+                    }
+                    else
+                    {
+                        Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(server));
+                        Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, serverErr);
+                        Assert.Equal(4ul, serverDetail);
+                        if (expectClientMessagingWithError)
+                        {
+                            Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(client));
+                            Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, clientErr);
+                            Assert.NotEqual(0ul, clientDetail);
+                        }
+                    }
+                }
+                finally
+                {
+                    Binding.unitytls_client_destroy(client);
+                    Binding.unitytls_client_destroy(server);
+                    Marshal.FreeHGlobal((IntPtr)serverConfig);
+                    Marshal.FreeHGlobal((IntPtr)clientConfig);
+                    foreach (var pin in pins) pin.Free();
+                    pins.Clear();
+                }
+            }
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                RunMutual("probe-client", expectSuccess: true, expectClientMessagingWithError: false);
+                RunMutual("other-client", expectSuccess: false, expectClientMessagingWithError: true);
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                // Unmeasured family does not enforce server-side client hostname verification.
+                RunMutual("other-client", expectSuccess: true, expectClientMessagingWithError: false);
+            }
+        }
+
+        [Fact]
+        public void CorruptStreamReadPersistsErrorStateUnderMeasuredRelease()
+        {
+            void Run(bool expectPersistedError)
+            {
+                Scenario(0, CaPem, "localhost", (c, s) =>
+                {
+                    var client = (Binding.unitytls_client*)c;
+                    var server = (Binding.unitytls_client*)s;
+                    Handshake(client, server);
+                    var msg = Encoding.ASCII.GetBytes("tampered payload");
+                    fixed (byte* mp = msg)
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, Binding.unitytls_client_send_data(client, mp, (UIntPtr)msg.Length));
+                    var wire = s_Inbound[2].Dequeue();
+                    wire[^1] ^= 0xFF;
+                    s_Inbound[2].Enqueue(wire);
+                    var buf = new byte[64];
+                    UIntPtr read;
+                    fixed (byte* bp = buf)
+                        Assert.Equal((uint)Binding.UNITYTLS_USER_READ_FAILED, Binding.unitytls_client_read_data(server, bp, (UIntPtr)buf.Length, &read));
+                    Assert.Equal(UIntPtr.Zero, read);
+                    Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(server));
+                    ulong detail;
+                    uint err = Binding.unitytls_client_get_errorsState(server, &detail);
+                    if (expectPersistedError)
+                    {
+                        Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, err);
+                        Assert.NotEqual(0ul, detail);
+                    }
+                    else
+                    {
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, err);
+                    }
+                });
+            }
+
+            using (TestRelease.Pin(TestRelease.Measured)) Run(expectPersistedError: true);
+            using (TestRelease.Pin(TestRelease.Unmeasured)) Run(expectPersistedError: false);
+        }
+
+        [Fact]
+        public void SetCookieInfoReturnsOneForServerAndZeroForClientUnderMeasuredRelease()
+        {
+            var peer = Encoding.ASCII.GetBytes("127.0.0.1:4242");
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Scenario(1, CaPem, "localhost", (c, s) =>
+                {
+                    fixed (byte* p = peer)
+                    {
+                        Assert.Equal(1u, Binding.unitytls_client_set_cookie_info((Binding.unitytls_client*)s, p, peer.Length));
+                        Assert.Equal(0u, Binding.unitytls_client_set_cookie_info((Binding.unitytls_client*)c, p, peer.Length));
+                    }
+                });
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Scenario(1, CaPem, "localhost", (c, s) =>
+                {
+                    fixed (byte* p = peer)
+                    {
+                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, Binding.unitytls_client_set_cookie_info((Binding.unitytls_client*)s, p, peer.Length));
+                        Assert.Equal((uint)Binding.UNITYTLS_INVALID_ARGUMENT, Binding.unitytls_client_set_cookie_info((Binding.unitytls_client*)c, p, peer.Length));
+                    }
+                });
+            }
+        }
+
+        [Fact]
+        public void ExpiredServerCertificateFailsWithExpiredFlag()
+        {
+            var serverConfig = Config(0, 30);
+            var clientConfig = Config(0, 31);
+            serverConfig->serverPEM = Ref(ExpiredServerPem);
+            serverConfig->privateKeyPEM = Ref(ExpiredServerKey);
+            clientConfig->caPEM = Ref(TransportCaPem);
+            clientConfig->hostname = Text("localhost");
+            var server = Binding.unitytls_client_create(Binding.UnityTLSRole_Server, serverConfig);
+            var client = Binding.unitytls_client_create(Binding.UnityTLSRole_Client, clientConfig);
+            try
+            {
+                Assert.Equal(0, Binding.unitytls_client_init(server));
+                Assert.Equal(0, Binding.unitytls_client_init(client));
+                Handshake(client, server);
+                ulong detail;
+                Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &detail));
+                Assert.Equal(1ul, detail);
+            }
+            finally
+            {
+                Binding.unitytls_client_destroy(client);
+                Binding.unitytls_client_destroy(server);
+                Marshal.FreeHGlobal((IntPtr)serverConfig);
+                Marshal.FreeHGlobal((IntPtr)clientConfig);
+                foreach (var pin in pins) pin.Free();
+                pins.Clear();
+            }
         }
     }
 }

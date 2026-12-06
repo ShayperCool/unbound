@@ -36,6 +36,7 @@ enum {
     UNITYTLS_INVALID_STATE = 4,
     UNITYTLS_OUT_OF_MEMORY = 6,
     UNITYTLS_INTERNAL_ERROR = 7,
+    UNITYTLS_STREAM_CLOSED = 10,
     UNITYTLS_SSL_ERROR = 13,
     UNITYTLS_USER_WOULD_BLOCK = 1048577,
     UNITYTLS_USER_READ_FAILED = 1048580,
@@ -105,12 +106,14 @@ typedef struct {
     mbedtls_ctr_drbg_context drbg;
     mbedtls_timing_delay_context timer;
     int *suites; // the client's added cipher suites when init ran (Mbed TLS keeps the pointer)
+    int closed;  // non-zero after receiving peer close_notify
 } tls_context;
 
 // The client's own records (its `internalCtx`).
 typedef struct {
     int *suites; // added cipher suites, 0-terminated as Mbed TLS takes them
     int suite_count;
+    int measured; // non-zero for Unity 6000.0 measured binding semantics
     uint32_t error_code;
     uint64_t error_detail;
 } client_records;
@@ -126,6 +129,22 @@ static void fail(unitytls_client *client, uint32_t code, uint64_t detail) {
     records(client)->error_detail = detail;
 }
 
+static void clear_error(client_records *own) {
+    own->error_code = UNITYTLS_SUCCESS;
+    own->error_detail = 0;
+}
+
+static void record_io_error(client_records *own, tls_context *tls, int ret) {
+    if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+        tls->closed = 1;
+        own->error_code = UNITYTLS_STREAM_CLOSED;
+        own->error_detail = 0;
+    } else {
+        own->error_code = UNITYTLS_INTERNAL_ERROR;
+        own->error_detail = (uint64_t)(int64_t)ret;
+    }
+}
+
 UNITYTLS_API void unitytls_client_init_config(unitytls_client_config *config) {
     memset(config, 0, sizeof(*config));
     config->clientAuth = 1;
@@ -137,7 +156,7 @@ UNITYTLS_API void unitytls_client_init_config(unitytls_client_config *config) {
     config->ssl_handshake_timeout_max = 60000;
 }
 
-UNITYTLS_API unitytls_client *unitytls_client_create(uint32_t role, unitytls_client_config *config) {
+UNITYTLS_API unitytls_client *unbound_tls_client_create(uint32_t role, unitytls_client_config *config, int measured) {
     unitytls_client *client = calloc(1, sizeof(unitytls_client));
     client_records *own = calloc(1, sizeof(client_records));
     if (client == NULL || own == NULL) {
@@ -145,11 +164,16 @@ UNITYTLS_API unitytls_client *unitytls_client_create(uint32_t role, unitytls_cli
         free(own);
         return NULL;
     }
+    own->measured = measured != 0;
     client->role = role;
     client->state = STATE_NONE;
     client->config = config;
     client->internalCtx = own;
     return client;
+}
+
+UNITYTLS_API unitytls_client *unitytls_client_create(uint32_t role, unitytls_client_config *config) {
+    return unbound_tls_client_create(role, config, 1);
 }
 
 // A transport without user data fails without its callbacks being called (measured: the first
@@ -282,12 +306,14 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
 
     int ret = mbedtls_ctr_drbg_seed(&tls->drbg, mbedtls_entropy_func, &tls->entropy, NULL, 0);
     if (ret != 0) return init_failed(client, tls, UNITYTLS_INTERNAL_ERROR, ret);
+    client_records *own = records(client);
     // Certificates and keys that do not parse: their Mbed TLS error.
     if (has(config->caPEM) && (ret = parse_certificates(&tls->ca, config->caPEM)) != 0)
         return init_failed(client, tls, UNITYTLS_INVALID_FORMAT, ret);
-    if (has(config->serverPEM) && (ret = parse_certificates(&tls->own, config->serverPEM)) != 0)
+    int load_own = server || !own->measured || (has(config->serverPEM) && has(config->privateKeyPEM));
+    if (load_own && has(config->serverPEM) && (ret = parse_certificates(&tls->own, config->serverPEM)) != 0)
         return init_failed(client, tls, UNITYTLS_INVALID_FORMAT, ret);
-    if (has(config->privateKeyPEM) && (ret = parse_key(&tls->key, config->privateKeyPEM, &tls->drbg)) != 0)
+    if (load_own && has(config->privateKeyPEM) && (ret = parse_key(&tls->key, config->privateKeyPEM, &tls->drbg)) != 0)
         return init_failed(client, tls, UNITYTLS_INVALID_FORMAT, ret);
 
     int datagram = config->transportProtocol == PROTOCOL_DATAGRAM;
@@ -320,14 +346,13 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
     } else {
         mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca, NULL);
     }
-    if (has(config->serverPEM) && (ret = mbedtls_ssl_conf_own_cert(&tls->conf, &tls->own, &tls->key)) != 0)
+    if (load_own && has(config->serverPEM) && (ret = mbedtls_ssl_conf_own_cert(&tls->conf, &tls->own, &tls->key)) != 0)
         return init_failed(client, tls, UNITYTLS_INTERNAL_ERROR, ret);
     if (has(config->psk) &&
         (ret = mbedtls_ssl_conf_psk(&tls->conf, config->psk.dataPtr, config->psk.dataLen,
                                     has(config->pskIdentity) ? config->pskIdentity.dataPtr : (const unsigned char *)"",
                                     has(config->pskIdentity) ? config->pskIdentity.dataLen : 0)) != 0)
         return init_failed(client, tls, UNITYTLS_INVALID_ARGUMENT, ret);
-    client_records *own = records(client);
     if (own->suite_count > 0) {
         tls->suites = malloc(sizeof(int) * (size_t)(own->suite_count + 1));
         if (tls->suites == NULL) return init_failed(client, tls, UNITYTLS_OUT_OF_MEMORY, 0);
@@ -346,10 +371,18 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
     mbedtls_ssl_conf_read_timeout(&tls->conf, config->ssl_read_timeout_ms);
     if ((ret = mbedtls_ssl_setup(&tls->ssl, &tls->conf)) != 0)
         return init_failed(client, tls, UNITYTLS_INTERNAL_ERROR, ret);
-    // The server's name is checked against the host name; without one it is not (unmeasured: the
-    // Editor's answer varies between runs), which Mbed TLS asks to be said explicitly.
-    if (!server && (ret = mbedtls_ssl_set_hostname(&tls->ssl, config->hostname)) != 0)
-        return init_failed(client, tls, UNITYTLS_INVALID_ARGUMENT, ret);
+    // The peer's name is checked against the host name: clients check the server's name (without
+    // one it is not checked, which Mbed TLS asks to be said explicitly), and in Unity 6000.0
+    // servers with a non-empty hostname also verify the client certificate's CN/SAN during mutual
+    // TLS (tests/projects/transporttls).
+    if (!server) {
+        if ((ret = mbedtls_ssl_set_hostname(&tls->ssl, config->hostname)) != 0)
+            return init_failed(client, tls, UNITYTLS_INVALID_ARGUMENT, ret);
+    } else if (own->measured) {
+        const char *peer_name = (config->hostname != NULL && config->hostname[0] != '\0') ? config->hostname : NULL;
+        if ((ret = mbedtls_ssl_set_hostname(&tls->ssl, peer_name)) != 0)
+            return init_failed(client, tls, UNITYTLS_INVALID_ARGUMENT, ret);
+    }
     mbedtls_ssl_set_bio(&tls->ssl, client, bio_send, bio_receive, NULL);
     if (datagram) {
         mbedtls_ssl_set_timer_cb(&tls->ssl, &tls->timer, mbedtls_timing_set_delay, mbedtls_timing_get_delay);
@@ -383,9 +416,15 @@ static uint64_t verification(tls_context *tls) {
 
 UNITYTLS_API uint32_t unitytls_client_handshake(unitytls_client *client) {
     if (client == NULL || client->ctx == NULL) return UNITYTLS_INVALID_STATE;
-    if (client->state != STATE_INIT && client->state != STATE_HANDSHAKE) return UNITYTLS_INVALID_STATE;
+    client_records *own = records(client);
+    if (!own->measured && client->state != STATE_INIT && client->state != STATE_HANDSHAKE)
+        return UNITYTLS_INVALID_STATE;
     tls_context *tls = context(client);
     client->state = STATE_HANDSHAKE;
+    if (own->measured) {
+        clear_error(own);
+        if (tls->ssl.state == 0) client->handshakeState = 0;
+    }
     // A handshake that is over is seen by the next call (measured: in steps, the step reaching
     // the end returns a step like the others, and the following call finishes it).
     for (;;) {
@@ -394,43 +433,97 @@ UNITYTLS_API uint32_t unitytls_client_handshake(unitytls_client *client) {
             return UNITYTLS_SUCCESS;
         }
         int ret = mbedtls_ssl_handshake_step(&tls->ssl);
-        client->handshakeState = (uint32_t)tls->ssl.state;
+        if (!own->measured || ret == 0) client->handshakeState = (uint32_t)tls->ssl.state;
         if (ret == 0) {
             if (client->config->handshakeReturnsOnStep) return UNITYTLS_HANDSHAKE_STEP;
             continue;
         }
         if (would_block(ret)) {
+            if (own->measured) clear_error(own);
             if (client->config->handshakeReturnsIfWouldBlock) return UNITYTLS_USER_WOULD_BLOCK;
             continue;
         }
-        fail(client, UNITYTLS_INTERNAL_ERROR, verification(tls));
+        uint64_t detail = verification(tls);
+        if (own->measured) {
+            mbedtls_ssl_session_reset(&tls->ssl);
+            tls->closed = 0;
+        }
+        if (own->measured && detail == 0) {
+            client->state = STATE_MESSAGING;
+            own->error_code = UNITYTLS_INTERNAL_ERROR;
+            own->error_detail = (uint64_t)(int64_t)ret;
+            return UNITYTLS_SUCCESS;
+        }
+        fail(client, UNITYTLS_INTERNAL_ERROR, detail);
         return UNITYTLS_SSL_ERROR;
     }
 }
 
 UNITYTLS_API uint32_t unitytls_client_send_data(unitytls_client *client, const uint8_t *data, size_t length) {
-    if (client == NULL || client->ctx == NULL || client->state != STATE_MESSAGING) return UNITYTLS_USER_WRITE_FAILED;
+    if (client == NULL || client->ctx == NULL) return UNITYTLS_USER_WRITE_FAILED;
+    client_records *own = records(client);
+    tls_context *tls = context(client);
+    if (client->state != STATE_MESSAGING) {
+        if (own->measured) {
+            own->error_code = UNITYTLS_INVALID_STATE;
+            own->error_detail = 0;
+        }
+        return UNITYTLS_USER_WRITE_FAILED;
+    }
+    if (own->measured && tls->closed) {
+        own->error_code = UNITYTLS_STREAM_CLOSED;
+        own->error_detail = 0;
+        return UNITYTLS_USER_WRITE_FAILED;
+    }
+    if (length == 0) return UNITYTLS_SUCCESS;
     size_t written = 0;
     while (written < length) {
-        int ret = mbedtls_ssl_write(&context(client)->ssl, data + written, length - written);
+        int ret = mbedtls_ssl_write(&tls->ssl, data + written, length - written);
         if (ret > 0) {
             written += (size_t)ret;
             continue;
         }
-        return would_block(ret) ? UNITYTLS_USER_WOULD_BLOCK : UNITYTLS_USER_WRITE_FAILED;
+        if (would_block(ret)) {
+            if (own->measured) clear_error(own);
+            return UNITYTLS_USER_WOULD_BLOCK;
+        }
+        if (own->measured) record_io_error(own, tls, ret);
+        return UNITYTLS_USER_WRITE_FAILED;
     }
+    if (own->measured) clear_error(own);
     return UNITYTLS_SUCCESS;
 }
 
 UNITYTLS_API uint32_t unitytls_client_read_data(unitytls_client *client, uint8_t *buffer, size_t length, size_t *read) {
     if (read != NULL) *read = 0;
-    if (client == NULL || client->ctx == NULL || client->state != STATE_MESSAGING) return UNITYTLS_USER_READ_FAILED;
-    int ret = mbedtls_ssl_read(&context(client)->ssl, buffer, length);
+    if (client == NULL || client->ctx == NULL) return UNITYTLS_USER_READ_FAILED;
+    client_records *own = records(client);
+    tls_context *tls = context(client);
+    if (client->state != STATE_MESSAGING) {
+        if (own->measured) {
+            own->error_code = UNITYTLS_INVALID_STATE;
+            own->error_detail = 0;
+        }
+        return UNITYTLS_USER_READ_FAILED;
+    }
+    if (own->measured && tls->closed) {
+        own->error_code = UNITYTLS_STREAM_CLOSED;
+        own->error_detail = 0;
+        return UNITYTLS_USER_READ_FAILED;
+    }
+    if (length == 0) return UNITYTLS_SUCCESS;
+    int ret = mbedtls_ssl_read(&tls->ssl, buffer, length);
     if (ret > 0) {
+        if (own->measured) clear_error(own);
         if (read != NULL) *read = (size_t)ret;
         return UNITYTLS_SUCCESS;
     }
-    return would_block(ret) ? UNITYTLS_USER_WOULD_BLOCK : UNITYTLS_USER_READ_FAILED;
+    if (would_block(ret)) {
+        if (own->measured) clear_error(own);
+        return UNITYTLS_USER_WOULD_BLOCK;
+    }
+    if (own->measured) record_io_error(own, tls, ret);
+    return UNITYTLS_USER_READ_FAILED;
 }
 
 UNITYTLS_API void unitytls_client_add_ciphersuite(unitytls_client *client, uint32_t suite) {
@@ -453,7 +546,15 @@ UNITYTLS_API int unitytls_client_get_ciphersuite_cnt(unitytls_client *client) {
 }
 
 UNITYTLS_API uint32_t unitytls_client_set_cookie_info(unitytls_client *client, const uint8_t *peer, int length) {
-    if (client == NULL || client->ctx == NULL || length < 0) return UNITYTLS_INVALID_ARGUMENT;
+    if (client == NULL || client->ctx == NULL || length < 0)
+        return (client != NULL && records(client)->measured) ? 0 : UNITYTLS_INVALID_ARGUMENT;
+    if (records(client)->measured) {
+        if (client->role != ROLE_SERVER) return 0;
+#if defined(MBEDTLS_SSL_DTLS_HELLO_VERIFY) && defined(MBEDTLS_SSL_SRV_C)
+        if (mbedtls_ssl_set_client_transport_id(&context(client)->ssl, peer, (size_t)length) != 0) return 0;
+#endif
+        return 1;
+    }
 #if defined(MBEDTLS_SSL_DTLS_HELLO_VERIFY) && defined(MBEDTLS_SSL_SRV_C)
     if (mbedtls_ssl_set_client_transport_id(&context(client)->ssl, peer, (size_t)length) != 0)
         return UNITYTLS_INVALID_ARGUMENT;
