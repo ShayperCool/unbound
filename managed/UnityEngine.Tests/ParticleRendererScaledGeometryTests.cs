@@ -539,5 +539,43 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(mesh);
             }
         }
+
+        [Fact]
+        public void ManualEmitGrowsTrailBakeTextureCapacityAcrossClearOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("trail-tex-clear-cap");
+            var camGo = new GameObject("cam");
+            Texture2D vt = null, it = null;
+            try
+            {
+                var ps = go.AddComponent<ParticleSystem>();
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                var m = ps.main; m.playOnAwake = false; m.maxParticles = 512; m.startLifetime = 2f; m.startSpeed = 3f; m.startSize = 0.5f;
+                var e = ps.emission; e.enabled = false;
+                var sh = ps.shape; sh.enabled = false;
+                var tr = ps.trails; tr.enabled = true; tr.lifetime = 1f; tr.minVertexDistance = 0.05f;
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+
+                ps.Emit(65);
+                ps.Clear();
+                ps.Emit(1);
+                for (int i = 0; i < 3; i++) ps.Simulate(0.05f, false, false, false);
+                int idx = ps.GetComponent<ParticleSystemRenderer>().BakeTrailsTexture(ref vt, ref it, cam, ParticleSystemBakeTextureOptions.Default);
+                Assert.Equal(42, idx);
+                Assert.Equal(36, vt.width);
+                Assert.Equal(33, vt.height);
+                Assert.Equal(23, it.width);
+                Assert.Equal(23, it.height);
+            }
+            finally
+            {
+                if (vt != null) Object.DestroyImmediate(vt);
+                if (it != null) Object.DestroyImmediate(it);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(go);
+            }
+        }
     }
 }

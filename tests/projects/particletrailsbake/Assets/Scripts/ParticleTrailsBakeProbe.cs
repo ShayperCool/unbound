@@ -681,6 +681,117 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             DestroyImmediate(go);
         }
 
+        // 1f4. Emit(int) seeds initial trail point immediately while Emit(EmitParams, int) waits for Simulate
+        foreach (bool useParams in new[] { false, true })
+        {
+            string kind = useParams ? "params" : "count";
+            var go = new GameObject("trails_emit_kind_" + kind);
+            go.SetActive(false);
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.useAutoRandomSeed = false; ps.randomSeed = 42u;
+            var m = ps.main; m.playOnAwake = false; m.maxParticles = 64; m.startLifetime = 2f; m.startSpeed = 3f; m.startSize = 0.5f;
+            var e = ps.emission; e.enabled = false;
+            var sh = ps.shape; sh.enabled = false;
+            var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.PerParticle; tr.ratio = 1f;
+            tr.lifetime = 1f; tr.minVertexDistance = 0.05f; tr.widthOverTrail = 0.5f;
+            go.SetActive(true);
+            var r = ps.GetComponent<ParticleSystemRenderer>();
+
+            if (useParams)
+            {
+                var ep = new ParticleSystem.EmitParams
+                {
+                    position = Vector3.zero,
+                    velocity = new Vector3(0f, 0f, 3f),
+                    startSize = 0.5f,
+                    startLifetime = 2f,
+                    startColor = Color.white,
+                };
+                ps.Emit(ep, 1);
+            }
+            else ps.Emit(1);
+
+            for (int step = 0; step <= 3; step++)
+            {
+                if (step > 0) ps.Simulate(0.05f, false, false, false);
+                var mesh = new Mesh();
+                r.BakeTrailsMesh(mesh, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh($"trails.emit.{kind}.s{step}", mesh);
+                DestroyImmediate(mesh);
+                Texture2D vt = null, it = null;
+                int idx = r.BakeTrailsTexture(ref vt, ref it, m_MainCam, ParticleSystemBakeTextureOptions.Default);
+                RecordInts($"trails.emit.{kind}.tex.s{step}", new[]
+                {
+                    idx,
+                    vt != null ? vt.width : 0, vt != null ? vt.height : 0,
+                    it != null ? it.width : 0, it != null ? it.height : 0,
+                });
+                if (vt != null) DestroyImmediate(vt);
+                if (it != null) DestroyImmediate(it);
+            }
+            DestroyImmediate(go);
+        }
+
+        // 1f5. Manual Emit grows trail texture capacity and retains it across Clear()
+        foreach (int burst in new[] { 1, 33, 65, 127 })
+        {
+            var go = new GameObject("trails_clear_cap_" + burst);
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            ps.useAutoRandomSeed = false; ps.randomSeed = 42u;
+            var m = ps.main; m.playOnAwake = false; m.maxParticles = 512; m.startLifetime = 2f; m.startSpeed = 3f; m.startSize = 0.5f;
+            var e = ps.emission; e.enabled = false;
+            var sh = ps.shape; sh.enabled = false;
+            var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.PerParticle; tr.ratio = 1f;
+            tr.lifetime = 1f; tr.minVertexDistance = 0.05f; tr.widthOverTrail = 0.5f;
+
+            ps.Emit(burst);
+            ps.Clear();
+            ps.Emit(1);
+            for (int step = 0; step < 3; step++) ps.Simulate(0.05f, false, false, false);
+            Texture2D vt = null, it = null;
+            int idx = ps.GetComponent<ParticleSystemRenderer>().BakeTrailsTexture(ref vt, ref it, m_MainCam, ParticleSystemBakeTextureOptions.Default);
+            RecordInts("trails.emit.afterClear.tex." + burst, new[]
+            {
+                idx,
+                vt != null ? vt.width : 0, vt != null ? vt.height : 0,
+                it != null ? it.width : 0, it != null ? it.height : 0,
+            });
+            if (vt != null) DestroyImmediate(vt);
+            if (it != null) DestroyImmediate(it);
+            DestroyImmediate(go);
+        }
+
+        // 1f6. Play reservation includes rateOverDistance, and direct Simulate reserves too
+        {
+            var goDist = new GameObject("trails_reserve_dist");
+            goDist.SetActive(false);
+            var psDist = goDist.AddComponent<ParticleSystem>();
+            var md = psDist.main; md.playOnAwake = false; md.maxParticles = 300; md.startLifetime = 2f; md.startSpeed = 1f;
+            var ed = psDist.emission; ed.enabled = true; ed.rateOverTime = 0f; ed.rateOverDistance = 50f;
+            var td = psDist.trails; td.enabled = true; td.mode = ParticleSystemTrailMode.PerParticle; td.ratio = 1f;
+            goDist.SetActive(true);
+            psDist.Play();
+            psDist.Emit(1);
+            var bufDist = new ParticleSystem.Trails();
+            int szDist = psDist.GetTrails(ref bufDist);
+            RecordInts("trails.reserve.rateOverDistance", new[] { szDist, bufDist.capacity, psDist.particleCount });
+            DestroyImmediate(goDist);
+
+            var goSim = new GameObject("trails_reserve_sim");
+            goSim.SetActive(false);
+            var psSim = goSim.AddComponent<ParticleSystem>();
+            var ms = psSim.main; ms.playOnAwake = false; ms.maxParticles = 300; ms.startLifetime = 2f; ms.startSpeed = 1f;
+            var es = psSim.emission; es.enabled = true; es.rateOverTime = 50f; es.rateOverDistance = 0f;
+            var ts = psSim.trails; ts.enabled = true; ts.mode = ParticleSystemTrailMode.PerParticle; ts.ratio = 1f;
+            goSim.SetActive(true);
+            psSim.Simulate(0.021f, false, true, false);
+            var bufSim = new ParticleSystem.Trails();
+            int szSim = psSim.GetTrails(ref bufSim);
+            RecordInts("trails.reserve.simulate", new[] { szSim, bufSim.capacity, psSim.particleCount });
+            DestroyImmediate(goSim);
+        }
+
         // 1g. dieWithParticles false/true + worldSpace false/true carrier round-trip
         foreach (bool dieWith in new[] { false, true })
         {
