@@ -1085,6 +1085,8 @@ struct State {
     invert_culling: bool,
     /// Triangles draw as lines (`commands::camera::WIREFRAME`).
     wireframe: bool,
+    /// Triangles draw as points (`commands::camera::POINT_MODE`).
+    point_mode: bool,
     /// sRGB targets bound from now on store colors unconverted (`NO_SRGB_WRITE`).
     no_srgb_write: bool,
     /// The OpenGL Core window framebuffer can be sRGB even in a Gamma project.
@@ -1493,6 +1495,7 @@ impl UnityRenderer {
                 overlay: false,
                 invert_culling: false,
                 wireframe: false,
+                point_mode: false,
                 no_srgb_write: false,
                 gamma_framebuffer_srgb: false,
                 depth_bias: [0.0; 2],
@@ -4695,6 +4698,7 @@ impl UnityRenderer {
                         self.state.overlay = flags & commands::camera::OVERLAY != 0;
                         self.state.invert_culling = flags & commands::camera::INVERT_CULLING != 0;
                         self.state.wireframe = flags & commands::camera::WIREFRAME != 0;
+                        self.state.point_mode = flags & commands::camera::POINT_MODE != 0;
                         self.state.no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
                         self.state.gamma_framebuffer_srgb =
                             flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;

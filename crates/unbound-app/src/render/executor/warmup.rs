@@ -154,6 +154,7 @@ impl UnityRenderer {
             stencil_ref = apply_override(&mut state, stencil_ref, o);
         }
         state.wireframe = self.state.wireframe;
+        state.point_mode = self.state.point_mode;
         // The device's depth direction: tests and offsets mirrored on reversed Z.
         if self.conventions.reversed_z {
             state.ztest = super::mirror_compare(state.ztest);

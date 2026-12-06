@@ -31,6 +31,7 @@ namespace UnityEngine
         {
             var saved = GfxStream.Current;
             bool wireframe = GL.wireframe;
+            bool pointMode = false;
             GfxStream.SetTarget(target.EnsureCreated());
             GfxStream.Viewport(new Rect(0, 0, width, height));
             GfxStream.Clear(GfxStream.ClearColor | GfxStream.ClearDepth, emissive ? new Color(0f, 0f, 0f, 1f) : new Color(0f, 0f, 0f, 0f));
@@ -42,6 +43,19 @@ namespace UnityEngine
             GfxStream.GlobalFloat("unity_UseLinearSpace", linear ? 1f : 0f);
             try
             {
+                // Vulkan line rasterization follows the diamond-exit rule and can leave the
+                // endpoint texel at a chart corner unwritten where OpenGL Core writes it. Draw
+                // triangle vertices first as points so skipped corners are covered while interior
+                // and edge texels are written by the filled and wireframe passes after it.
+                if (SystemInfo.graphicsDeviceType == Rendering.GraphicsDeviceType.Vulkan)
+                {
+                    GL.wireframe = false;
+                    pointMode = true;
+                    GfxStream.SetGlFlag(GfxStream.CameraPointMode, true);
+                    renderers();
+                    GfxStream.SetGlFlag(GfxStream.CameraPointMode, false);
+                    pointMode = false;
+                }
                 for (int pass = 0; pass < 2; pass++)
                 {
                     GL.wireframe = pass == 1;
@@ -50,6 +64,7 @@ namespace UnityEngine
             }
             finally
             {
+                if (pointMode) GfxStream.SetGlFlag(GfxStream.CameraPointMode, false);
                 GL.wireframe = wireframe;
                 GfxStream.Restore(saved);
             }

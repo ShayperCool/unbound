@@ -68,6 +68,8 @@ pub struct RenderState {
     pub zclip: bool,
     /// Triangles drawn as their edges (`GL.wireframe`, set per draw by the camera's state).
     pub wireframe: bool,
+    /// Triangles drawn as points at their vertices (`commands::camera::POINT_MODE`).
+    pub point_mode: bool,
     /// The faces as drawn are the other way round (a mirrored matrix the draw corrects, inverted
     /// culling, a target stored the other way up; set per draw): the pipeline's front faces wind
     /// the other way, which turns the culled faces, the stencil's face states and the program's
@@ -92,6 +94,7 @@ impl Default for RenderState {
             alpha_to_mask: false,
             zclip: true,
             wireframe: false,
+            point_mode: false,
             faces_turned: false,
         }
     }

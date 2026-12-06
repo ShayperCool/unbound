@@ -447,7 +447,14 @@ pub fn create_pipeline(
                 && device
                     .features()
                     .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
-            polygon_mode: if s.wireframe
+            polygon_mode: if s.point_mode
+                && triangles
+                && device
+                    .features()
+                    .contains(wgpu::Features::POLYGON_MODE_POINT)
+            {
+                wgpu::PolygonMode::Point
+            } else if s.wireframe
                 && triangles
                 && device
                     .features()

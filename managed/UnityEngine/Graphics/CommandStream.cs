@@ -83,6 +83,8 @@ namespace Unbound.Runtime
         internal const uint CameraGizmoDraw = 64;
         /// <summary>An explicit sRGB write to the OpenGL Core window framebuffer.</summary>
         internal const uint CameraGammaFramebufferSrgb = 128;
+        /// <summary>Triangles draw as points at their vertices (for GI material texture corners on Vulkan).</summary>
+        internal const uint CameraPointMode = 256;
 
         /// <summary>GL's invertCulling, wireframe and sRGBWrite as camera flags: they apply to every
         /// camera setup and matrix change until changed.</summary>

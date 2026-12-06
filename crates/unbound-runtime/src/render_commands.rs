@@ -38,6 +38,8 @@ pub mod camera {
     pub const GIZMO: u32 = 64;
     /// An explicit sRGB write to the OpenGL Core window framebuffer in a Gamma project.
     pub const GAMMA_FRAMEBUFFER_SRGB: u32 = 128;
+    /// Triangles draw as points at their vertices (for GI material texture corners on Vulkan).
+    pub const POINT_MODE: u32 = 256;
 }
 
 /// Whether a draw's color is a renderer's own color (SpriteRenderer.color, a tilemap cell's,
