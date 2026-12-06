@@ -493,11 +493,14 @@ namespace UnityEngine.Tests
             }
         }
 
-        // Regression guard: an unsupported motion playable (e.g. AnimationOffsetPlayable) feeding a
-        // job must keep RootMotionStep.Unknown so ApplyRootMotion warns instead of silently zeroing.
-        [Fact]
-        public void UnsupportedMotionPlayableIntoJobStaysLoudAndKeepsRootCurves()
+        // Regression guard: on unmeasured releases an offset playable feeding a job keeps
+        // RootMotionStep.Unknown so ApplyRootMotion warns; on measured 6000.0 it passes motion on.
+        [Theory]
+        [InlineData(TestRelease.Unmeasured, false)]
+        [InlineData(TestRelease.Measured, true)]
+        public void UnsupportedMotionPlayableIntoJobStaysLoudAndKeepsRootCurves(string release, bool measured)
         {
+            using var pin = TestRelease.Pin(release);
             var clip = EulerRootClip("OffsetWalk", new Vector3(4f, 0f, 0f), new Vector3(0f, 90f, 0f));
             var root = Rig("OffsetRig", out var animator);
             var g = PlayableGraph.Create("unsupported-node-job");
@@ -512,8 +515,8 @@ namespace UnityEngine.Tests
                 g.Evaluate(0f);
                 int before = Hits("Animator root motion of this playable graph output");
                 g.Evaluate(0.25f);
-                Assert.True(Hits("Animator root motion of this playable graph output") > before);
-                Near.Equal(Vector3.zero, animator.deltaPosition, 1e-4f);
+                Assert.Equal(!measured, Hits("Animator root motion of this playable graph output") > before);
+                Near.Equal(measured ? new Vector3(1f, 0f, 0f) : Vector3.zero, animator.deltaPosition, 1e-4f);
             }
             finally
             {

@@ -65,7 +65,7 @@ namespace UnityEngine.Tests
         [Theory]
         [InlineData(TestRelease.Measured, DirectorUpdateMode.Manual, true)]
         [InlineData(TestRelease.Unmeasured, DirectorUpdateMode.Manual, false)]
-        [InlineData(TestRelease.Measured, DirectorUpdateMode.GameTime, false)]
+        [InlineData(TestRelease.Measured, DirectorUpdateMode.GameTime, true)]
         public void ADirectMirroredClipAppliesRootMotionInTheMeasuredManualOutput(
             string release, DirectorUpdateMode updateMode, bool applies)
         {
@@ -601,10 +601,10 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData("release")]
-        [InlineData("shared")]
-        [InlineData("fractional")]
-        public void UnmeasuredHumanMixerContextsStayDiagnostic(string context)
+        [InlineData("release", false)]
+        [InlineData("shared", true)]
+        [InlineData("fractional", true)]
+        public void UnmeasuredHumanMixerContextsStayDiagnostic(string context, bool measured)
         {
             string version = ProjectInfo.UnityVersion;
             ProjectInfo.UnityVersion = context == "release" ? "6000.3.0f1" : "6000.0.71f1";
@@ -647,10 +647,19 @@ namespace UnityEngine.Tests
                 graph.Evaluate(0.25f);
                 int after = 0;
                 foreach (var hit in Stubs.HitReport()) if (hit.Key == diagnostic) after = hit.Value;
-                Assert.True(after > hits);
-                if (hits == 0) Assert.Contains(logs.Messages, message => message.Contains("remain unsupported"));
-                Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
-                Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
+                Assert.Equal(!measured, after > hits);
+                if (!measured)
+                {
+                    if (hits == 0) Assert.Contains(logs.Messages, message => message.Contains("remain unsupported"));
+                    Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
+                    Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
+                }
+                else
+                {
+                    float expectedX = context == "fractional" ? 0.25f : 0.5f;
+                    Near.Equal(expectedX, root.transform.position.x, 1e-4f);
+                    Near.Equal(expectedX, animator.deltaPosition.x, 1e-4f);
+                }
             }
             finally
             {
@@ -745,9 +754,12 @@ namespace UnityEngine.Tests
             public void LogException(Exception exception, Object context) => Messages.Add(exception.ToString());
         }
 
-        [Fact]
-        public void SeparateManualGraphsRetainTheMultipleOutputDiagnostic()
+        [Theory]
+        [InlineData(TestRelease.Unmeasured, true)]
+        [InlineData(TestRelease.Measured, false)]
+        public void SeparateManualGraphsRetainTheMultipleOutputDiagnostic(string release, bool expectsDiagnostic)
         {
+            using var pin = TestRelease.Pin(release);
             const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
             int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == diagnostic).Value;
             var root = Rig(out var animator, out var avatar);
@@ -768,11 +780,18 @@ namespace UnityEngine.Tests
                 first.Evaluate(0f);
                 first.Evaluate(0.25f);
                 second.Evaluate(0.25f);
-                Assert.True(Hits() > before);
-                if (before == 0)
-                    Assert.Contains(logs.Messages, message => message.Contains("one full-weight output of a nonmirrored humanoid clip"));
-                Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
-                Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
+                Assert.Equal(expectsDiagnostic, Hits() > before);
+                if (expectsDiagnostic)
+                {
+                    if (before == 0)
+                        Assert.Contains(logs.Messages, message => message.Contains("one full-weight output of a nonmirrored humanoid clip"));
+                    Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
+                    Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
+                }
+                else
+                {
+                    Assert.True(root.transform.position.x > 0.5f);
+                }
             }
             finally
             {

@@ -298,17 +298,19 @@ namespace UnityEngine.Tests
             }
         }
 
-        // Red at da57c463: nothing warned that the offset playable's root motion is not applied.
-        [Fact]
-        public void RootMotionNotCarriedThroughTheGraphWarnsAndKeepsTheRootCurves()
+        // On unmeasured releases an offset playable carries no root motion and warns; on measured
+        // 6000.0 it passes the clip's root motion through cleanly (tests/projects/playablemotion).
+        [Theory]
+        [InlineData(TestRelease.Unmeasured, false)]
+        [InlineData(TestRelease.Measured, true)]
+        public void RootMotionNotCarriedThroughTheGraphWarnsAndKeepsTheRootCurves(string release, bool measured)
         {
+            using var pin = TestRelease.Pin(release);
             var root = Rig(out var animator);
             var g = PlayableGraph.Create("output-root-motion-offset");
             try
             {
                 var output = AnimationPlayableOutput.Create(g, "anim", animator);
-                // An offset playable carries no root motion Unbound computes (layer mixers do since
-                // the layer mixer root motion change).
                 var offset = AnimationOffsetPlayable.Create(g, Vector3.zero, Quaternion.identity, 1);
                 g.Connect(AnimationClipPlayable.Create(g, RootClip(new Vector3(2f, 0f, 0f))), 0, offset, 0);
                 offset.SetInputWeight(0, 1f);
@@ -316,11 +318,20 @@ namespace UnityEngine.Tests
                 int before = Hits(NotComputed);
                 g.Evaluate(0f);
                 g.Evaluate(.25f);
-                Assert.True(Hits(NotComputed) > before);
-                // Not approximated: the root keeps the graph's root curves, the Animator reports no motion.
-                Near.Equal(new Vector3(.5f, 0f, 0f), root.transform.position, 1e-4f);
-                Near.Equal(Vector3.zero, animator.deltaPosition);
-                Near.Equal(Vector3.zero, animator.velocity);
+                Assert.Equal(!measured, Hits(NotComputed) > before);
+                if (measured)
+                {
+                    Near.Equal(new Vector3(5.5f, 0f, 0f), root.transform.position, 1e-4f);
+                    Near.Equal(new Vector3(.5f, 0f, 0f), animator.deltaPosition, 1e-4f);
+                    Near.Equal(new Vector3(2f, 0f, 0f), animator.velocity, 1e-4f);
+                }
+                else
+                {
+                    // Not approximated: the root keeps the graph's root curves, the Animator reports no motion.
+                    Near.Equal(new Vector3(.5f, 0f, 0f), root.transform.position, 1e-4f);
+                    Near.Equal(Vector3.zero, animator.deltaPosition);
+                    Near.Equal(Vector3.zero, animator.velocity);
+                }
             }
             finally
             {
