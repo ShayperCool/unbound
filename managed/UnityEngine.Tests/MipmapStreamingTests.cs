@@ -565,11 +565,13 @@ namespace UnityEngine.Tests
             using var scope = new StreamingScope();
             var t1 = Streaming(64);
             var t2 = Streaming(64);
-            var q1 = MakeQuad(t1, new Vector3(-1f, 0f, 0f), Vector3.one);
-            var q2 = MakeQuad(t2, new Vector3(1f, 0f, 0f), Vector3.one);
-            var cam = MakeCamera(new Vector3(0f, 0f, -5f), size: 64, fov: 60f);
+            var origin = new Vector3(10000f, 0f, 0f);
+            var q1 = MakeQuad(t1, origin + new Vector3(-1f, 0f, 0f), Vector3.one);
+            var q2 = MakeQuad(t2, origin + new Vector3(1f, 0f, 0f), Vector3.one);
+            var cam = MakeCamera(origin + new Vector3(0f, 0f, -5f), size: 64, fov: 60f);
             // Zero-area / degenerate mesh control on a third renderer.
             var degenGo = new GameObject("degen", typeof(MeshFilter), typeof(MeshRenderer));
+            degenGo.transform.position = origin;
             var degenMesh = new Mesh
             {
                 vertices = new[] { Vector3.zero, Vector3.zero, Vector3.zero },
@@ -584,8 +586,10 @@ namespace UnityEngine.Tests
                 QualitySettings.streamingMipmapsMaxLevelReduction = 5;
                 QualitySettings.streamingMipmapsRenderersPerFrame = 1;
                 QualitySettings.streamingMipmapsActive = true;
-                // Step enough frames to complete a full renderer cycle with batch size 1.
-                for (int i = 0; i < 6; i++) StepStreamingFrame();
+                // Step enough frames to complete a full renderer cycle with batch size 1,
+                // accounting for any renderers left active by other tests in the process.
+                int frames = Math.Max(3, (int)Texture.streamingRendererCount) + 1;
+                for (int i = 0; i < frames; i++) StepStreamingFrame();
                 Assert.Equal(2, t1.calculatedMipmapLevel);
                 Assert.Equal(2, t2.calculatedMipmapLevel);
             }
