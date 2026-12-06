@@ -41,30 +41,36 @@ python3 tests/projects/asyncread/run.py publish --release 6000.0.71f1 --label <l
 python3 tests/projects/asyncread/run.py unbound --release 6000.0.71f1
 ```
 
-`editor` runs two independent windowed Editors on the GPU (existing display) and compares them;
-`publish` writes `Reference/unity-6000.0.71f1.jsonl` when they are identical. The comparator is
-modelroot's (exact strings, numbers within 2e-4).
+`editor` runs two independent windowed Editors on the GPU (existing display on Linux, Metal on
+macOS) and compares them; `publish` writes `Reference/unity-6000.0.71f1.jsonl` (Linux OpenGLCore)
+or `Reference/unity-6000.0.71f1/metal.jsonl` (macOS Metal) when they are identical. The comparator
+is modelroot's (exact strings, numbers within 2e-4).
 
-Measured (two identical captures, NVIDIA driver): a command of nonzero size that reads nothing
-fails the request and one cut short by the end of the file truncates it, every command still
-running; `ReadCount` counts the commands even when the file does not open; a directory opens
-and its reads fail; a missing file opens as `OpenFailed`; `Close` invalidates the handle at
-once and, without a dependency, still lets a read queued before it complete; `Cancel` of a pending request ends it `Canceled` without reading. The frame timings keep
-32 frames, newest first, a frame becoming the newest four frames after it ran (as the Manual
-says); the timers count nanoseconds; GPU time and present wait are 0 (the
-Manual lists GPU time as unsupported on Linux OpenGL); `syncInterval` reads the display's
-refresh rate whatever `vSyncCount` is.
+Measured (two identical captures on Linux NVIDIA OpenGLCore and two identical captures on macOS
+arm64 Metal): a command of nonzero size that reads nothing fails the request and one cut short by
+the end of the file truncates it, every command still running; `ReadCount` counts the commands even
+when the file does not open; a directory opens and its reads fail; a missing file opens as
+`OpenFailed`; `Close` invalidates the handle at once and, without a dependency, still lets a read
+queued before it complete; `Cancel` of a pending request ends it `Canceled` without reading. The
+frame timings keep 32 frames, newest first, a frame becoming the newest four frames after it ran (as
+the Manual says). On Linux OpenGLCore the timers count nanoseconds (`1000000000`), GPU time and
+present wait are 0 (the Manual lists GPU time as unsupported on Linux OpenGL), and `syncInterval`
+reads the display's refresh rate whatever `vSyncCount` is. On macOS Metal the CPU timer frequency
+is `999999999`, GPU timer frequency is `1000000000`, `gpuFrameTime` is positive, and `syncInterval`
+is `1` whatever `vSyncCount` is (see also `tests/projects/macframetiming` for `GetVSyncsPerSecond`,
+dynamic resolution scales, and GPU workload scaling controls).
 
 Left out because they crash the 6000.0.71f1 Editor or are timing-dependent there:
 `GetLatestTimings` with a null array (crash), into an array shorter than the count it returns
 (the Editor writes past the array's end and later crashes in its garbage collector),
-`GetVSyncsPerSecond` (crash on OpenGLCore), the status read right after `Cancel` (either
+`GetVSyncsPerSecond` (crash on Linux OpenGLCore; measured on macOS Metal in
+`tests/projects/macframetiming`), the status read right after `Cancel` (either
 `Canceled` or `InProgress`), and `AsyncReadManagerMetrics.GetMetrics` into a list (the Editor
 throws a NullReferenceException for new lists, and captures that called it crashed later in its
 garbage collector; summaries of lists did not count the list's records; only the null list's
 check is recorded). How many frames exist before the first `Update` depends on the
-Editor frames before Play mode (28 in both captures, which an engine run starts without), so
-only the per-frame growth (at most one, never fewer) is recorded. macOS is not measured.
+Editor frames before Play mode (28 in both Linux captures, 0 in both macOS captures, which an engine
+run starts without), so only the per-frame growth (at most one, never fewer) is recorded.
 `timing.longFrameNewestAfter` assumes no frame before the slept one lasts 250 ms: on a heavily
 loaded machine an engine run can see an earlier frame that long (one run of four at a load
 average of 68).

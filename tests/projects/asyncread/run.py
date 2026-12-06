@@ -21,10 +21,12 @@ PROBE = Path(__file__).resolve().parent
 REPO = PROBE.parents[2]
 sys.path.insert(0, str(REPO / 'tests'))
 from editor_runner import EditorJob, run, run_parallel, summary, result_problem, vulkan_display_env  # noqa: E402
+import macos_editor  # noqa: E402
 from probe_paths import run_root  # noqa: E402
 
 REPEATS = ('native1', 'native2')
 COMPARE = PROBE.parent / 'modelroot/compare.py'
+MACOS = sys.platform == 'darwin'
 
 
 def prepare(project, release):
@@ -41,12 +43,18 @@ def prepare(project, release):
 
 
 def capture_problem(directory):
-    problem = result_problem(directory, gpu=True)
-    if problem:
-        return problem
-    result = json.loads((directory / 'editor-run.json').read_text())
-    if result.get('exit_code') != 0 or result.get('forced_exit'):
-        return 'capture did not exit normally'
+    if MACOS:
+        exit_file = directory / macos_editor.EXIT
+        code = exit_file.read_text().strip() if exit_file.exists() else 'missing'
+        if code != '0':
+            return f'Editor exit {code}'
+    else:
+        problem = result_problem(directory, gpu=True)
+        if problem:
+            return problem
+        result = json.loads((directory / 'editor-run.json').read_text())
+        if result.get('exit_code') != 0 or result.get('forced_exit'):
+            return 'capture did not exit normally'
     values = directory / 'values.jsonl'
     if not values.exists():
         return 'no record'
@@ -83,15 +91,25 @@ def main():
     os.environ['UNBOUND_PROBE_UNITY_VERSION'] = args.release
     work = run_root(PROBE, args.label)
     work.mkdir(parents=True, exist_ok=True)
-    reference = PROBE / 'Reference' / ('unity-' + args.release + '.jsonl')
+    reference = (PROBE / 'Reference' / ('unity-' + args.release) / 'metal.jsonl') if MACOS else (
+        PROBE / 'Reference' / ('unity-' + args.release + '.jsonl'))
     if args.mode == 'editor':
-        jobs = []
-        for repeat in REPEATS:
-            project, out = work / 'projects' / repeat, work / repeat
-            prepare(project, args.release)
-            jobs.append(job(project, out, args.release))
-        for result in [run(job) for job in jobs]:
-            print(summary(result))
+        if MACOS:
+            for repeat in REPEATS:
+                project, out = work / 'projects' / repeat, work / repeat
+                prepare(project, args.release)
+                code = macos_editor.capture(project, out, ['-executeMethod', 'ProbeRunner.Record'],
+                                            {'ASYNC_READ_OUT': str(out / 'values.jsonl')},
+                                            windowed=True, timeout=900)
+                print(repeat, 'exit', code)
+        else:
+            jobs = []
+            for repeat in REPEATS:
+                project, out = work / 'projects' / repeat, work / repeat
+                prepare(project, args.release)
+                jobs.append(job(project, out, args.release))
+            for result in [run(job) for job in jobs]:
+                print(summary(result))
         problems = [f'{r}: {capture_problem(work / r)}' for r in REPEATS if capture_problem(work / r)]
         if problems:
             raise SystemExit('; '.join(problems))
@@ -104,7 +122,7 @@ def main():
         first, second = (work / r / 'values.jsonl' for r in REPEATS)
         if first.read_bytes() != second.read_bytes():
             raise SystemExit('the two captures differ')
-        reference.parent.mkdir(exist_ok=True)
+        reference.parent.mkdir(parents=True, exist_ok=True)
         with reference.open('xb') as stream:
             stream.write(first.read_bytes())
         return 0
@@ -113,9 +131,11 @@ def main():
     out = work / 'unbound'
     out.mkdir()
     cli = os.environ.get('UNBOUND', os.environ.get('UNBOUND_CLI', str(REPO / 'target/release/unbound')))
+    launcher = [str(Path.home() / '.cache/compat/with-heavy-job'), '--kind', 'engine-gpu']
+    if not Path(launcher[0]).is_file():
+        launcher = []
     with (out / 'engine.log').open('w') as log:
-        code = subprocess.run([str(Path.home() / '.cache/compat/with-heavy-job'), '--kind', 'engine-gpu',
-                               cli, 'run', '-p', str(project), '--frames', '120', '--size', '320x240', '--no-watch'],
+        code = subprocess.run([*launcher, cli, 'run', '-p', str(project), '--frames', '120', '--size', '320x240', '--no-watch'],
                               env=dict(os.environ, ASYNC_READ_OUT=str(out / 'values.jsonl')),
                               stdout=log, stderr=subprocess.STDOUT).returncode
     if code:

@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/macframetiming/run.py unbound --release $UNBOUND_PROBE_UNITY_VERSION"
+  ],
+  "summary": "macframetiming: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Profiling/FrameTimingManager.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Native.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
+    "crates/unbound-app/src/render/executor/metal_timing.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-app/src/backend.rs",
+    "crates/unbound-runtime/src/native_api.rs",
+    "crates/unbound-runtime/src/render_protocol.rs",
+    "tests/projects/lifecycle/",
+    "tests/projects/modelroot/compare.py"
+  ]
+}
