@@ -42,7 +42,7 @@ namespace Unbound.UIElements
         internal static void ValidateOnImport(VisualTreeAsset asset, UxmlNode node)
         {
             if (node == null) return;
-            var elemType = UxmlBuilder.ResolveType(node);
+            var elemType = UxmlBuilder.ResolveElementType(node);
             if (elemType != null && (typeof(MultiColumnListView).IsAssignableFrom(elemType)
                 || typeof(MultiColumnTreeView).IsAssignableFrom(elemType)))
             {
@@ -79,6 +79,28 @@ namespace Unbound.UIElements
             Debug.LogWarning(message);
         }
 
+        static bool IsSelfReference(VisualTreeAsset asset, string value)
+        {
+            if (asset == null || string.IsNullOrEmpty(asset.m_UaAssetPath) || string.IsNullOrWhiteSpace(value))
+                return false;
+            var selfPath = asset.m_UaAssetPath.Replace('\\', '/');
+            var resolved = AssetPaths.Resolve(selfPath, value.Trim(), out var guid, out _, out _);
+            if (!string.IsNullOrEmpty(resolved)
+                && string.Equals(resolved.Replace('\\', '/'), selfPath, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!string.IsNullOrEmpty(guid))
+            {
+                try
+                {
+                    var selfInfo = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(selfPath);
+                    if (selfInfo != null && string.Equals(selfInfo.Guid, guid, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch (Exception) { }
+            }
+            return false;
+        }
+
         static void ValidateColumnTemplates(VisualTreeAsset asset, UxmlNode node)
         {
             for (int i = 0; i < node.Attributes.Count; i++)
@@ -93,6 +115,7 @@ namespace Unbound.UIElements
                 }
                 if (string.IsNullOrWhiteSpace(a.Value)) continue;
                 if (asset.ResolveTemplate(a.Value) != null) continue;
+                if (IsSelfReference(asset, a.Value)) continue;
                 var status = UxmlAttributeValues.ResolveReference(a.Value, typeof(VisualTreeAsset), asset, out _);
                 if (status == UxmlAttributeValues.Reference.Missing)
                 {
@@ -283,10 +306,11 @@ namespace Unbound.UIElements
         {
             if (string.IsNullOrWhiteSpace(value)) return null;
             var template = asset?.ResolveTemplate(value);
-            if (template != null) return template;
+            if (template != null) return ReferenceEquals(template, asset) ? null : template;
+            if (IsSelfReference(asset, value)) return null;
             if (UxmlAttributeValues.ResolveReference(value, typeof(VisualTreeAsset), asset, out var obj)
                 == UxmlAttributeValues.Reference.Found && obj is VisualTreeAsset resolved)
-                return resolved;
+                return ReferenceEquals(resolved, asset) ? null : resolved;
             return null;
         }
 

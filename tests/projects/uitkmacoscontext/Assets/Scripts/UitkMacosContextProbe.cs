@@ -11,6 +11,9 @@ using UnityEngine.UIElements;
 
 public sealed class UitkMacosContextProbeWindow : EditorWindow { }
 
+[UxmlElement("AliasMultiColumnView")]
+public partial class ProbeCustomMlv : MultiColumnListView { }
+
 public sealed class UitkMacosContextProbe : MonoBehaviour
 {
     const string OutVar = "UITK_MACOS_CONTEXT_OUT";
@@ -251,6 +254,8 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         RecordDiagFixture("DiagEmptyTpl");
         RecordDiagFixture("DiagSpaceTpl");
         RecordDiagFixture("DiagWrongTypeTpl");
+        RecordDiagFixture("DiagSelfTpl");
+        RecordDiagFixture("DiagAliasDupCols");
     }
 
     static List<string> CaptureDiagnostics(Action action)

@@ -600,6 +600,14 @@ namespace Unbound.UIElements
             return found;
         }
 
+        /// <summary>The VisualElement type a tag names, including custom [UxmlElement] aliases.</summary>
+        internal static Type ResolveElementType(UxmlNode node)
+        {
+            var type = ResolveType(node);
+            if (type != null) return type;
+            return UxmlTypeIndex.FindCustomName(QualifiedName(node), out _);
+        }
+
         static readonly Dictionary<string, Type> s_ObjectTypes = new Dictionary<string, Type>(StringComparer.Ordinal);
 
         /// <summary>The UXML object type a tag names (a class with UXML serialized data, or marked
