@@ -13,7 +13,7 @@ FIXTURE = Path(__file__).resolve().parent
 REPO = FIXTURE.parents[2]
 sys.path.insert(0, str(REPO/'tests'))
 from editor_runner import EditorJob, run, summary, result_problem
-from probe_paths import shared_runtime
+from probe_paths import project_copy, shared_runtime
 from compare import compare, header, samples
 from pack import pack
 
@@ -38,7 +38,9 @@ def verify(root, release, rate):
         ('clock.pcm_48_below.once', 7),
         ('clock.pcm_48_at.once', 7),
         ('seek.before.pcm_long', 6),
+        ('seek.replace.clipB', 3),
         ('oneshot.pcm_long', 39),
+        ('negpitch.oneshot.pcm_on_vorbis', 15),
         ('userstream.once', 10),
         ('userstream.loop', 10),
     ):
@@ -49,17 +51,18 @@ def verify(root, release, rate):
     for key in ('clock.vorbis_long.once', 'clock.adpcm_long.once', 'oneshot.vorbis_long'):
         assert any(meta.get(f'{key}.audible.{i}') for i in range(38)), key
     assert 'negpitch.preassign.render.1' in meta
+    assert 'negpitch.oneshot.vorbis_on_pcm.render.1' in meta
+    assert 'unload.clone.vorbis_4ch_cim.cloneAfter' in meta
     assert 'overlap.a.render.42' in meta and 'overlap.b.render.9' in meta
     print('Complete stream completion capture:', root, flush=True)
 
 
-def capture(args):
+def capture(args, do_verify=True):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     project = work/'project'
     if args.mode == 'native':
-        for part in ('Assets', 'Packages', 'ProjectSettings'):
-            shutil.copytree(FIXTURE/part, project/part)
+        project_copy(FIXTURE, project, fresh=True, package_cache=False)
         for name, part in [('StreamCompletionProbe.cs', 'Scripts'), ('StreamCompletionRunner.cs', 'Editor')]:
             (project/'Assets'/part).mkdir(parents=True, exist_ok=True)
             shutil.copy2(FIXTURE/'Controls'/name, project/'Assets'/part/name)
@@ -74,8 +77,7 @@ def capture(args):
     else:
         if (FIXTURE/'Controls/StreamCompletionProbe.cs').read_bytes() != (args.project/'Assets/Scripts/StreamCompletionProbe.cs').read_bytes():
             raise SystemExit('Stream completion source changed; record a fresh authored project')
-        for part in ('Assets', 'Packages', 'ProjectSettings'):
-            shutil.copytree(args.project/part, project/part)
+        project_copy(args.project, project, fresh=True)
         env = dict(os.environ, P057_OUT=str(work/'capture'),
                    UNBOUND_MANAGED_DIR=str(args.runtime/'managed'), LD_LIBRARY_PATH=str(args.runtime/'managed'),
                    UNBOUND_CACHE=str(work/'cache'))
@@ -85,7 +87,8 @@ def capture(args):
                             '--scene', 'Assets/Scenes/StreamCompletion.unity',
                             '--headless', '2000', '--no-watch', '--fixed-fps', '60'], env=env, stdout=log,
                            stderr=subprocess.STDOUT, check=True)
-    verify(work/'capture', args.release, args.rate)
+    if do_verify:
+        verify(work/'capture', args.release, args.rate)
     pack(work/'capture')
 
 
@@ -123,8 +126,10 @@ def main():
                         '--release', args.release, '--out', str(work/'authored')], check=True)
         child = argparse.Namespace(mode='engine', work=work/'engine-48000', project=work/'authored',
                                    runtime=runtime, release=args.release, rate=48000)
-        capture(child)
+        capture(child, do_verify=False)
         failed = compare(reference, child.work/'capture', work/'report-48000.jsonl.gz')
+        if failed == 0:
+            verify(child.work/'capture', args.release, 48000)
         return bool(failed)
     return 0
 

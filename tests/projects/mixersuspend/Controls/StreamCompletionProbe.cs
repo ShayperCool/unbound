@@ -140,10 +140,21 @@ public class StreamCompletionProbe : MonoBehaviour
             RowStr(k + ".getDataLog", TakeLog());
             RowInt(k + ".afterGetDataLoad", (int)clip.loadState);
 
+            float originalSample0 = scratch[0];
+            scratch[0] = 0.125f;
             capturedLogs.Clear();
             bool sd = clip.SetData(scratch, 0);
             RowBool(k + ".setData", sd);
             RowStr(k + ".setDataLog", TakeLog());
+            if (sd)
+            {
+                float[] verifyBuf = new float[clip.channels];
+                bool gdVerify = clip.GetData(verifyBuf, 0);
+                RowBool(k + ".setDataVerifyGet", gdVerify);
+                RowInt(k + ".setDataReadBackBits", BitConverter.SingleToInt32Bits(verifyBuf[0]));
+                scratch[0] = originalSample0;
+                clip.SetData(scratch, 0);
+            }
 
             source.clip = clip;
             source.loop = false;
@@ -153,6 +164,22 @@ public class StreamCompletionProbe : MonoBehaviour
             source.Stop();
             RowInt(k + ".loadAfterStop", (int)clip.loadState);
             source.clip = null;
+        }
+
+        // 1b. Explicit UnloadAudioData on instantiated clones with shared references.
+        foreach (string name in new[] { "vorbis_4ch_cim", "pcm_4ch_cim", "pcm_long" })
+        {
+            var orig = Resources.Load<AudioClip>(name);
+            orig.LoadAudioData();
+            var clone = Instantiate(orig);
+            string uk = "unload.clone." + name;
+            RowInt(uk + ".origBefore", (int)orig.loadState);
+            RowInt(uk + ".cloneBefore", (int)clone.loadState);
+            bool unloaded = clone.UnloadAudioData();
+            RowBool(uk + ".ret", unloaded);
+            RowInt(uk + ".origAfter", (int)orig.loadState);
+            RowInt(uk + ".cloneAfter", (int)clone.loadState);
+            Destroy(clone);
         }
 
         // 2. Settled compressed & PCM completion clocks + automatic loadState transitions.
@@ -222,6 +249,24 @@ public class StreamCompletionProbe : MonoBehaviour
             yield return StartCoroutine(RecordBlocks(c.key, source, clip, 6, c.savePcm));
             source.Stop();
             State(c.key + ".stopped", source, clip);
+        }
+        // 3b. Replacing clip after natural completion clears restored seek so a shorter clip plays from 0.
+        {
+            ResetRenderer();
+            var clipA = Resources.Load<AudioClip>("pcm_long");
+            var clipB = Resources.Load<AudioClip>("pcm_48_below");
+            source.clip = clipA;
+            source.loop = false;
+            source.pitch = 1f;
+            source.timeSamples = 31904;
+            source.Play();
+            yield return StartCoroutine(RecordBlocks("seek.replace.clipA", source, clipA, 5, false));
+            source.clip = clipB;
+            State("seek.replace.afterAssign", source, clipB);
+            source.Play();
+            yield return StartCoroutine(RecordBlocks("seek.replace.clipB", source, clipB, 3, true));
+            source.Stop();
+            State("seek.replace.stopped", source, clipB);
         }
 
         // 4. PlayOneShot natural completion (b35 audible -> b36 loadState Unloaded while isPlaying=1 -> b37 isPlaying=0).
@@ -316,6 +361,34 @@ public class StreamCompletionProbe : MonoBehaviour
             source.Play();
             RowStr("negpitch.preassign.playLog", TakeLog());
             yield return StartCoroutine(RecordBlocks("negpitch.preassign", source, clip, 3, false));
+            source.Stop();
+            source.pitch = 1f;
+        }
+        // 6b. Cross-format PlayOneShot under negative pitch: pitch direction is per-clip.
+        {
+            ResetRenderer();
+            var vorbisClip = Resources.Load<AudioClip>("vorbis_long");
+            var pcmClip = Resources.Load<AudioClip>("pcm_48_below");
+            source.clip = null;
+            source.pitch = -2f;
+            source.clip = vorbisClip;
+            capturedLogs.Clear();
+            source.PlayOneShot(pcmClip);
+            RowStr("negpitch.oneshot.pcm_on_vorbis.log", TakeLog());
+            yield return StartCoroutine(RecordBlocks("negpitch.oneshot.pcm_on_vorbis", source, pcmClip, 15, true));
+            source.Stop();
+            source.pitch = 1f;
+        }
+        {
+            ResetRenderer();
+            var pcmClip = Resources.Load<AudioClip>("pcm_48_below");
+            var vorbisShort = Resources.Load<AudioClip>("vorbis_short");
+            source.clip = pcmClip;
+            source.pitch = -2f;
+            capturedLogs.Clear();
+            source.PlayOneShot(vorbisShort);
+            RowStr("negpitch.oneshot.vorbis_on_pcm.log", TakeLog());
+            yield return StartCoroutine(RecordBlocks("negpitch.oneshot.vorbis_on_pcm", source, vorbisShort, 15, false));
             source.Stop();
             source.pitch = 1f;
         }

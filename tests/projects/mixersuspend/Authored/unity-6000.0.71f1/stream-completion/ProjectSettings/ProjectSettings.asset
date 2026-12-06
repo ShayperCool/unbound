@@ -4,7 +4,7 @@
 PlayerSettings:
   m_ObjectHideFlags: 0
   serializedVersion: 28
-  productGUID: eaa8e12efc0e5d7528d56fd805c6ef0f
+  productGUID: 24d43c2ad832b78d493a716439ebf673
   AndroidProfiler: 0
   AndroidFilterTouchesWhenObscured: 0
   AndroidEnableSustainedPerformanceMode: 0
@@ -701,7 +701,7 @@ PlayerSettings:
   ps4GarlicHeapSize: 2048
   ps4ProGarlicHeapSize: 2560
   playerPrefsMaxSize: 32768
-  ps4Passcode: L9n8Hxc7P4zg2X2EMgZLwi8JECaCXipq
+  ps4Passcode: Vlz6TDO9FkfuFChst7JCe5Z23FWjuoVP
   ps4pnSessions: 1
   ps4pnPresence: 1
   ps4pnFriends: 1
