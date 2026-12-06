@@ -341,11 +341,12 @@ namespace UnityEngine
         /// `--color-space gamma`).</summary>
         internal static unsafe void SetEmissive(Renderer renderer, Color color)
         {
-            if (renderer == null || !s_Renderers.TryGetValue(renderer, out var at)) return;
+            var fn = Native.Api.GiSetEmissive;
+            if (renderer == null || !Native.IsReady || fn == null || !s_Renderers.TryGetValue(renderer, out var at)) return;
             var linear = color.linear;
             float* rgb = stackalloc float[3] { linear.r, linear.g, linear.b };
             NativeBuffer error;
-            if (Native.Api.GiSetEmissive(at.Scene.Handle, at.System, at.Index, rgb, &error) != 0) Failed(at.Scene, error);
+            if (fn(at.Scene.Handle, at.System, at.Index, rgb, &error) != 0) Failed(at.Scene, error);
             at.Scene.Converged = false;
         }
 
@@ -431,8 +432,10 @@ namespace UnityEngine
                 int result;
                 if (scene.EnvironmentVersion != s_EnvironmentVersion)
                 {
+                    var envFn = Native.Api.GiSetEnvironment;
+                    if (envFn == null) continue;
                     fixed (float* faces = EnvironmentOf(scene.BakedEnvironment))
-                        result = Native.Api.GiSetEnvironment(scene.Handle, faces, s_Faces.Length, &error);
+                        result = envFn(scene.Handle, faces, s_Faces.Length, &error);
                     if (result != 0)
                     {
                         Failed(scene, error);
@@ -440,8 +443,10 @@ namespace UnityEngine
                     }
                     scene.EnvironmentVersion = s_EnvironmentVersion;
                 }
+                var updateFn = Native.Api.GiUpdate;
+                if (updateFn == null) continue;
                 fixed (GiLight* lights = s_Lights)
-                    result = Native.Api.GiUpdate(scene.Handle, &frame, lights, count, &error);
+                    result = updateFn(scene.Handle, &frame, lights, count, &error);
                 if (result < 0)
                 {
                     Failed(scene, error);
@@ -653,10 +658,11 @@ namespace UnityEngine
         /// <summary>The light probes' coefficients after an update.</summary>
         static unsafe void UploadProbes(GIScene scene)
         {
-            if (scene.Probes is not ProbeSet set) return;
+            var fn = Native.Api.GiReadProbes;
+            if (scene.Probes is not ProbeSet set || !Native.IsReady || fn == null) return;
             int read;
             fixed (float* coefficients = scene.ProbeCoefficients)
-                read = Native.Api.GiReadProbes(scene.Handle, coefficients, scene.ProbeCoefficients.Length);
+                read = fn(scene.Handle, coefficients, scene.ProbeCoefficients.Length);
             if (read <= 0) return;
             ApplyProbes(set, scene.ProbeCoefficients, read);
             var current = LightProbes.CurrentRenderSet;
@@ -666,6 +672,8 @@ namespace UnityEngine
 
         static unsafe void Upload(GIScene scene, bool directional)
         {
+            var fn = Native.Api.GiReadAtlas;
+            if (!Native.IsReady || fn == null) return;
             for (int a = 0; a < scene.Atlases.Length; a++)
             {
                 var atlas = scene.Atlases[a];
@@ -673,7 +681,7 @@ namespace UnityEngine
                 if (s_Texels.Length < values) s_Texels = new ushort[values];
                 int written;
                 fixed (ushort* texels = s_Texels)
-                    written = Native.Api.GiReadAtlas(scene.Handle, a, texels, values);
+                    written = fn(scene.Handle, a, texels, values);
                 if (written < 0) continue;
                 atlas.SetPixelData(s_Texels, 0);
                 atlas.Apply(false);
@@ -687,10 +695,12 @@ namespace UnityEngine
         /// lightmaps mode stays directional.</summary>
         static unsafe void UploadDirectionality(GIScene scene, int index, int bytes)
         {
+            var fn = Native.Api.GiReadDirectionality;
+            if (!Native.IsReady || fn == null) return;
             if (s_Directions.Length < bytes) s_Directions = new byte[bytes];
             int written;
             fixed (byte* texels = s_Directions)
-                written = Native.Api.GiReadDirectionality(scene.Handle, index, texels, bytes);
+                written = fn(scene.Handle, index, texels, bytes);
             if (written <= 0) return;
             var texture = scene.Directionality[index];
             if (texture == null)
@@ -826,6 +836,10 @@ namespace UnityEngine
             }
             var triangles = mesh.triangles;
             output = new float[2 * vertices.Length];
+            var autoFn = Native.Api.GiAutomaticUvs;
+            var rtFn = Native.Api.GiRealtimeUvs;
+            if (!Native.IsReady || (automatic ? autoFn == null : rtFn == null))
+                return $"'{renderer.name}': the native side is not connected";
             NativeBuffer error;
             int status;
             fixed (float* pp = positions)
@@ -835,10 +849,10 @@ namespace UnityEngine
             fixed (int* tp = triangles)
             fixed (float* op = output)
                 status = automatic
-                    ? Native.Api.GiAutomaticUvs(scene.Handle, index, r, pp, np, up, vertices.Length, (uint*)tp, triangles.Length,
+                    ? autoFn(scene.Handle, index, r, pp, np, up, vertices.Length, (uint*)tp, triangles.Length,
                         1f / scale, renderer.m_MinimumChartSize, renderer.m_AutoUVMaxDistance, renderer.m_AutoUVMaxAngle,
                         renderer.m_IgnoreNormalsForChartDetection ? 1 : 0, mp, op, &error)
-                    : Native.Api.GiRealtimeUvs(scene.Handle, index, r, pp, up, vertices.Length, (uint*)tp, triangles.Length,
+                    : rtFn(scene.Handle, index, r, pp, up, vertices.Length, (uint*)tp, triangles.Length,
                         1f / scale, renderer.m_MinimumChartSize, op, &error);
             if (status > 0)
             {
@@ -1081,11 +1095,13 @@ namespace UnityEngine
                     Unbind(scene);
                     return;
                 }
+                var setMaterialFn = Native.Api.GiSetMaterial;
+                if (!Native.IsReady || setMaterialFn == null) return;
                 NativeBuffer error;
                 fixed (byte* p = albedoBytes)
-                    if (Native.Api.GiSetMaterial(scene.Handle, index, 0, p, albedoBytes.Length, &error) != 0) { Failed(scene, error); return; }
+                    if (setMaterialFn(scene.Handle, index, 0, p, albedoBytes.Length, &error) != 0) { Failed(scene, error); return; }
                 fixed (byte* p = emissionBytes)
-                    if (Native.Api.GiSetMaterial(scene.Handle, index, 1, p, emissionBytes.Length, &error) != 0) { Failed(scene, error); return; }
+                    if (setMaterialFn(scene.Handle, index, 1, p, emissionBytes.Length, &error) != 0) { Failed(scene, error); return; }
                 scene.Converged = false;
             }
             finally

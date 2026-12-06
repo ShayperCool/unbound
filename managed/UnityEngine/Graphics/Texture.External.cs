@@ -29,12 +29,13 @@ namespace UnityEngine
         internal unsafe ulong EnsureExternalUploaded()
         {
             if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
-            if (m_ExternalBound || !Native.IsReady) return m_NativeHandle;
+            var fn = Native.Api.ExternalTexture;
+            if (m_ExternalBound || !Native.IsReady || fn == null) return m_NativeHandle;
             GfxStream.Flush();
             var description = m_ExternalDescription;
             var error = new NativeBuffer();
             m_ExternalBound = true;
-            if (Native.Api.ExternalTexture(m_NativeHandle, (ulong)m_ExternalTexture, &description, &error) != 0)
+            if (fn(m_NativeHandle, (ulong)m_ExternalTexture, &description, &error) != 0)
             {
                 string reason = error.Length == 0 ? "unknown error" : System.Text.Encoding.UTF8.GetString(error.Data, (int)error.Length);
                 Native.Free(error);

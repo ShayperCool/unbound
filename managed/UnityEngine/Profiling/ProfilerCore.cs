@@ -230,8 +230,9 @@ namespace Unbound.Runtime.Profiling
         static void SharePluginMarker(Stat stat)
         {
             // Unbound's own stats (frame times, memory) are not script markers.
-            if (!stat.FromScript || stat.PluginMarker != IntPtr.Zero) return;
-            stat.PluginMarker = (IntPtr)Native.Api.PluginScriptMarker(stat.NameUtf8, stat.NameUtf8Length, stat.Category,
+            var fn = Native.Api.PluginScriptMarker;
+            if (!stat.FromScript || stat.PluginMarker != IntPtr.Zero || !Native.IsReady || fn == null) return;
+            stat.PluginMarker = (IntPtr)fn(stat.NameUtf8, stat.NameUtf8Length, stat.Category,
                 (ushort)(stat.Flags | MarkerFlags.Script));
         }
 
@@ -240,7 +241,8 @@ namespace Unbound.Runtime.Profiling
         static void PluginEvent(Stat stat, ushort kind)
         {
             var marker = stat.PluginMarker;
-            if (marker != IntPtr.Zero && *(IntPtr*)marker != IntPtr.Zero) Native.Api.PluginMarkerEvent((void*)marker, kind);
+            var fn = Native.Api.PluginMarkerEvent;
+            if (marker != IntPtr.Zero && *(IntPtr*)marker != IntPtr.Zero && Native.IsReady && fn != null) fn((void*)marker, kind);
         }
 
         internal static IntPtr GetMarker(string name)

@@ -58,17 +58,24 @@ namespace Unbound.Runtime
         /// <summary>Appends to the sink of a native call to <see cref="ImportedPrefabDocuments.Write"/>.</summary>
         internal static void WriteDocumentSource(void* sink, byte* bytes, int length)
         {
-            if (s_Ready && s_Api.DocumentSourceWrite != null) s_Api.DocumentSourceWrite(sink, bytes, length);
+            var fn = s_Api.DocumentSourceWrite;
+            if (s_Ready && fn != null) fn(sink, bytes, length);
         }
 
         internal static bool IsReady => s_Ready;
 
-        internal static bool DecodeBlockTexel(int format, byte* block, uint index, UnityEngine.Color* pixel) =>
-            s_Ready && s_Api.DecodeBlockTexel != null && s_Api.DecodeBlockTexel(format, block, index, (float*)pixel) != 0;
+        internal static bool HasAudio => s_Ready && s_Api.AudioFrame != null;
+
+        internal static bool DecodeBlockTexel(int format, byte* block, uint index, UnityEngine.Color* pixel)
+        {
+            var fn = s_Api.DecodeBlockTexel;
+            return s_Ready && fn != null && fn(format, block, index, (float*)pixel) != 0;
+        }
 
         internal static void Log(int level, string text)
         {
-            if (!s_Ready || s_Api.Log == null)
+            var fn = s_Api.Log;
+            if (!s_Ready || fn == null)
             {
                 Console.Error.WriteLine(text);
                 return;
@@ -78,20 +85,21 @@ namespace Unbound.Runtime
             byte[] rented = null;
             Span<byte> buffer = max <= 1024 ? stackalloc byte[1024] : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(max));
             int length = Encoding.UTF8.GetBytes(text, buffer);
-            fixed (byte* p = buffer) s_Api.Log(level, p, length);
+            fixed (byte* p = buffer) fn(level, p, length);
             if (rented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
         }
 
         /// <summary>A control call into the native side. Throws with the native error message.</summary>
         internal static string Call(string method, string request)
         {
-            if (!s_Ready) throw new InvalidOperationException("the native side is not connected");
+            var fn = s_Api.Call;
+            if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            try { return CallCore(method, request); }
+            try { return CallCore(fn, method, request); }
             finally { if (Trace.PerfOn) Trace.Perf("native " + method, started); }
         }
 
-        static string CallCore(string method, string request)
+        static string CallCore(delegate* unmanaged<byte*, int, byte*, int, NativeBuffer*, int> call, string method, string request)
         {
             var m = Encoding.UTF8.GetBytes(method);
             var r = Encoding.UTF8.GetBytes(request ?? "");
@@ -99,7 +107,7 @@ namespace Unbound.Runtime
             int status;
             fixed (byte* mp = m)
             fixed (byte* rp = r)
-                status = s_Api.Call(mp, m.Length, rp, r.Length, &response);
+                status = call(mp, m.Length, rp, r.Length, &response);
             try
             {
                 var text = response.Length == 0 ? "" : Encoding.UTF8.GetString(response.Data, (int)response.Length);
@@ -114,17 +122,19 @@ namespace Unbound.Runtime
 
         internal static void Free(NativeBuffer buffer)
         {
-            if (buffer.Data != null && s_Api.FreeBuffer != null) s_Api.FreeBuffer(buffer);
+            var fn = s_Api.FreeBuffer;
+            if (buffer.Data != null && fn != null) fn(buffer);
         }
 
         /// <summary>The resolved documents of a file (`Assets/...` path or 32-hex guid).</summary>
         internal static System.Collections.Generic.List<YDocument> LoadDocuments(string pathOrGuid)
         {
-            if (!s_Ready) throw new InvalidOperationException("the native side is not connected");
+            var fn = s_Api.LoadDocuments;
+            if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             var key = Encoding.UTF8.GetBytes(pathOrGuid);
             NativeBuffer buffer;
             int status;
-            fixed (byte* k = key) status = s_Api.LoadDocuments(k, key.Length, &buffer);
+            fixed (byte* k = key) status = fn(k, key.Length, &buffer);
             try
             {
                 if (status != 0)
@@ -142,7 +152,8 @@ namespace Unbound.Runtime
 
         internal static void SubmitCommands(byte* commands, long length)
         {
-            if (s_Ready && length > 0) s_Api.SubmitCommands(commands, length);
+            var fn = s_Api.SubmitCommands;
+            if (s_Ready && length > 0 && fn != null) fn(commands, length);
         }
 
         /// <summary>The pixels of a rectangle of a texture (0: the screen) after every command so far:
@@ -150,10 +161,11 @@ namespace Unbound.Runtime
         /// null without a GPU.</summary>
         internal static byte[] ReadPixels(ulong texture, int x, int y, int width, int height, bool asFloat)
         {
-            if (!s_Ready) return null;
+            var fn = s_Api.ReadPixels;
+            if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
             NativeBuffer buffer;
-            if (s_Api.ReadPixels(texture, x, y, width, height, asFloat ? 1 : 0, &buffer) == 0) return null;
+            if (fn(texture, x, y, width, height, asFloat ? 1 : 0, &buffer) == 0) return null;
             try
             {
                 if (texture == 0 && !ScreenReadFits(buffer.Length, width, height, asFloat)) return null;
@@ -179,11 +191,12 @@ namespace Unbound.Runtime
         internal static byte[] ReadTexture(ulong texture, int mip, int layer, int x, int y, int width, int height,
             bool asFloat, bool currentAttachment = false, bool unorm16Reciprocal = false)
         {
-            if (!s_Ready) return null;
+            var fn = s_Api.ReadTexture;
+            if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
             NativeBuffer buffer;
             int flags = (asFloat ? 1 : 0) | (currentAttachment ? 2 : 0) | (unorm16Reciprocal ? 4 : 0);
-            if (s_Api.ReadTexture(texture, mip, layer, x, y, width, height, flags, &buffer) == 0) return null;
+            if (fn(texture, mip, layer, x, y, width, height, flags, &buffer) == 0) return null;
             try
             {
                 if (texture == 0 && !ScreenReadFits(buffer.Length, width, height, asFloat)) return null;
@@ -200,10 +213,11 @@ namespace Unbound.Runtime
         /// <summary>A buffer's bytes after every command so far; null without a GPU.</summary>
         internal static byte[] ReadBuffer(ulong buffer, long offset, long size)
         {
-            if (!s_Ready) return null;
+            var fn = s_Api.ReadBuffer;
+            if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
             NativeBuffer bytes;
-            if (s_Api.ReadBuffer(buffer, offset, size, &bytes) == 0) return null;
+            if (fn(buffer, offset, size, &bytes) == 0) return null;
             try
             {
                 var result = new byte[bytes.Length];
@@ -221,10 +235,11 @@ namespace Unbound.Runtime
         /// the buffer holds fewer. For what is read every frame: nothing is allocated here.</summary>
         internal static bool ReadBuffer(ulong buffer, long offset, Span<byte> into)
         {
-            if (!s_Ready) return false;
+            var fn = s_Api.ReadBuffer;
+            if (!s_Ready || fn == null) return false;
             GfxStream.Flush();
             NativeBuffer bytes;
-            if (s_Api.ReadBuffer(buffer, offset, into.Length, &bytes) == 0) return false;
+            if (fn(buffer, offset, into.Length, &bytes) == 0) return false;
             try
             {
                 if ((long)bytes.Length < into.Length) return false;
@@ -241,29 +256,32 @@ namespace Unbound.Runtime
         /// size (0 without SDL). <paramref name="family"/> is the Unity family, UTF-8.</summary>
         internal static int GamepadsState(ReadOnlySpan<byte> family, Span<byte> output)
         {
-            if (!s_Ready) return 0;
+            var fn = s_Api.GamepadsState;
+            if (!s_Ready || fn == null) return 0;
             fixed (byte* f = family)
             fixed (byte* o = output)
-                return s_Api.GamepadsState(f, family.Length, o, output.Length);
+                return fn(f, family.Length, o, output.Length);
         }
 
         /// <summary>Applies dual-motor haptic rumble to an attached mapped SDL gamepad; returns
         /// true on success.</summary>
         internal static bool GamepadsRumble(ReadOnlySpan<byte> family, int sdlInstanceId, float low, float high)
         {
-            if (!s_Ready) return false;
+            var fn = s_Api.GamepadsRumble;
+            if (!s_Ready || fn == null) return false;
             fixed (byte* f = family)
-                return s_Api.GamepadsRumble(f, family.Length, sdlInstanceId, low, high) != 0;
+                return fn(f, family.Length, sdlInstanceId, low, high) != 0;
         }
 
         /// <summary>Decodes a video frame into its plane textures; false when it is not decoded (yet).
         /// Throws with the decoder's error.</summary>
         internal static bool VideoFrame(ulong decoder, long frame, ulong y, ulong u, ulong v)
         {
-            if (!s_Ready) throw new InvalidOperationException("the native side is not connected");
+            var fn = s_Api.VideoFrame;
+            if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             ulong* handles = stackalloc ulong[3] { y, u, v };
             NativeBuffer error = default;
-            int status = s_Api.VideoFrame(decoder, frame, handles, &error);
+            int status = fn(decoder, frame, handles, &error);
             try
             {
                 if (status < 0) throw new InvalidOperationException(error.Length == 0 ? "unknown error" : Encoding.UTF8.GetString(error.Data, (int)error.Length));
@@ -280,9 +298,10 @@ namespace Unbound.Runtime
         /// frames are available).</summary>
         internal static int VideoAudioPull(ulong stream, Span<float> output)
         {
-            if (!s_Ready || stream == 0 || output.Length == 0 || s_Api.VideoAudioPull == null) return 0;
+            var fn = s_Api.VideoAudioPull;
+            if (!s_Ready || stream == 0 || output.Length == 0 || fn == null) return 0;
             fixed (float* p = output)
-                return s_Api.VideoAudioPull(stream, p, output.Length);
+                return fn(stream, p, output.Length);
         }
 
         // Resource changes take effect in order with the rendering commands: what was recorded
@@ -290,14 +309,15 @@ namespace Unbound.Runtime
 
         internal static void UploadMesh(ulong handle, MeshPacket* mesh)
         {
-            if (!s_Ready) return;
+            var fn = s_Api.UploadMesh;
+            if (!s_Ready || fn == null) return;
             GfxStream.Flush();
-            s_Api.UploadMesh(handle, mesh);
+            fn(handle, mesh);
         }
 
         internal static bool UploadModelMesh(ulong handle, string guid, int index)
         {
-            if (!s_Ready) return false;
+            if (!s_Ready || s_Api.Call == null) return false;
             GfxStream.Flush();
             Call("upload-model-mesh", System.Text.Json.JsonSerializer.Serialize(new { handle, guid, index }));
             return true;
@@ -305,27 +325,30 @@ namespace Unbound.Runtime
 
         internal static void ReleaseMesh(ulong handle)
         {
-            if (!s_Ready || handle == 0) return;
+            var fn = s_Api.ReleaseMesh;
+            if (!s_Ready || handle == 0 || fn == null) return;
             GfxStream.Flush();
-            s_Api.ReleaseMesh(handle);
+            fn(handle);
         }
 
         internal static void UploadTexture(ulong handle, TexturePacket* texture)
         {
-            if (!s_Ready) return;
+            var fn = s_Api.UploadTexture;
+            if (!s_Ready || fn == null) return;
             GfxStream.Flush();
-            s_Api.UploadTexture(handle, texture);
+            fn(handle, texture);
         }
 
         internal static bool ImportTexture(ulong handle, string guid, out ImportedTextureInfo info)
         {
             info = default;
-            if (!s_Ready) return false;
+            var fn = s_Api.ImportTexture;
+            if (!s_Ready || fn == null) return false;
             GfxStream.Flush();
             var bytes = Encoding.UTF8.GetBytes(guid);
             fixed (byte* p = bytes)
             fixed (ImportedTextureInfo* i = &info)
-                return s_Api.ImportTexture(handle, p, bytes.Length, i) == 0;
+                return fn(handle, p, bytes.Length, i) == 0;
         }
 
         /// <summary>Imports a script's RGBA8 texels (rows bottom-up) with the request's settings
@@ -333,7 +356,8 @@ namespace Unbound.Runtime
         /// reason when the import fails.</summary>
         internal static ImportedTextureInfo GenerateTexture(ulong handle, string request, ReadOnlySpan<byte> texels)
         {
-            if (!s_Ready) throw new InvalidOperationException("the native side is not connected");
+            var fn = s_Api.GenerateTexture;
+            if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             GfxStream.Flush();
             var bytes = Encoding.UTF8.GetBytes(request);
             ImportedTextureInfo info;
@@ -341,7 +365,7 @@ namespace Unbound.Runtime
             int status;
             fixed (byte* r = bytes)
             fixed (byte* t = texels)
-                status = s_Api.GenerateTexture(handle, r, bytes.Length, t, texels.Length, &info, &error);
+                status = fn(handle, r, bytes.Length, t, texels.Length, &info, &error);
             try
             {
                 if (status != 0)
@@ -353,23 +377,26 @@ namespace Unbound.Runtime
 
         internal static void ReleaseTexture(ulong handle)
         {
-            if (!s_Ready || handle == 0) return;
+            var fn = s_Api.ReleaseTexture;
+            if (!s_Ready || handle == 0 || fn == null) return;
             GfxStream.Flush();
-            s_Api.ReleaseTexture(handle);
+            fn(handle);
         }
 
         internal static void UpdateMaterial(ulong handle, MaterialPacket* material)
         {
-            if (!s_Ready) return;
+            var fn = s_Api.UpdateMaterial;
+            if (!s_Ready || fn == null) return;
             GfxStream.Flush();
-            s_Api.UpdateMaterial(handle, material);
+            fn(handle, material);
         }
 
         internal static void ReleaseMaterial(ulong handle)
         {
-            if (!s_Ready || handle == 0) return;
+            var fn = s_Api.ReleaseMaterial;
+            if (!s_Ready || handle == 0 || fn == null) return;
             GfxStream.Flush();
-            s_Api.ReleaseMaterial(handle);
+            fn(handle);
         }
 
         /// <summary>A glyph of a native font face; false when the face lacks it. The coverage
@@ -378,10 +405,11 @@ namespace Unbound.Runtime
         {
             info = default;
             coverage = null;
-            if (!s_Ready || font == 0) return false;
+            var fn = s_Api.FontGlyph;
+            if (!s_Ready || font == 0 || fn == null) return false;
             NativeBuffer buffer;
             GlyphInfo glyph;
-            int found = s_Api.FontGlyph(font, codepoint, size, style, &glyph, &buffer);
+            int found = fn(font, codepoint, size, style, &glyph, &buffer);
             try
             {
                 info = glyph;
@@ -394,8 +422,11 @@ namespace Unbound.Runtime
             }
         }
         /// <summary>The glyph index of a code point in a native font face; 0 when it lacks it.</summary>
-        internal static uint FontGlyphIndex(ulong font, uint codepoint) =>
-            s_Ready && font != 0 ? s_Api.FontGlyphIndex(font, codepoint) : 0;
+        internal static uint FontGlyphIndex(ulong font, uint codepoint)
+        {
+            var fn = s_Api.FontGlyphIndex;
+            return s_Ready && font != 0 && fn != null ? fn(font, codepoint) : 0;
+        }
 
         /// <summary>A TextCore glyph of a native font face by index at a whole pixel size; false when
         /// the face cannot load it. Render mode 0 loads only its metrics with <paramref name="loadFlags"/>
@@ -405,10 +436,11 @@ namespace Unbound.Runtime
         {
             info = default;
             pixels = null;
-            if (!s_Ready || font == 0) return false;
+            var fn = s_Api.FontRenderGlyph;
+            if (!s_Ready || font == 0 || fn == null) return false;
             NativeBuffer buffer;
             TextCoreGlyphInfo rendered;
-            int found = s_Api.FontRenderGlyph(font, glyph, pixelSize, loadFlags, renderMode, padding, &rendered, &buffer);
+            int found = fn(font, glyph, pixelSize, loadFlags, renderMode, padding, &rendered, &buffer);
             try
             {
                 info = rendered;
@@ -427,11 +459,12 @@ namespace Unbound.Runtime
             width = height = 0;
             jpeg = false;
             pixels = null;
-            if (!s_Ready || bytes.Length == 0) return false;
+            var fn = s_Api.ImageDecode;
+            if (!s_Ready || bytes.Length == 0 || fn == null) return false;
             NativeBuffer buffer;
             int w, h, j, ok;
             fixed (byte* data = bytes)
-                ok = s_Api.ImageDecode(data, bytes.Length, &w, &h, &j, &buffer);
+                ok = fn(data, bytes.Length, &w, &h, &j, &buffer);
             try
             {
                 if (ok == 0 || buffer.Length != (long)w * h * 4) return false;
@@ -451,12 +484,13 @@ namespace Unbound.Runtime
         /// <summary>Encodes RGBA8 (or float RGBA) pixels, rows bottom first: 0 PNG, 1 JPG, 2 TGA, 3 EXR.</summary>
         internal static byte[] EncodeImage<T>(int encoding, int quality, ReadOnlySpan<T> pixels, int width, int height) where T : unmanaged
         {
-            if (!s_Ready) return null;
+            var fn = s_Api.ImageEncode;
+            if (!s_Ready || fn == null) return null;
             bool isFloat = typeof(T) == typeof(float) || typeof(T) == typeof(Color);
             NativeBuffer buffer;
             int ok;
             fixed (T* data = pixels)
-                ok = s_Api.ImageEncode(encoding, quality, (byte*)data, width, height, isFloat ? 1 : 0, &buffer);
+                ok = fn(encoding, quality, (byte*)data, width, height, isFloat ? 1 : 0, &buffer);
             try
             {
                 return ok != 0 && buffer.Length > 0 ? new ReadOnlySpan<byte>(buffer.Data, (int)buffer.Length).ToArray() : null;

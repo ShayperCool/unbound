@@ -71,14 +71,16 @@ namespace Unbound.Runtime
             if (Compat.AudioSpatializerPluginsMeasured
                 && NativeLibrary.TryGetExport(library, "UnityGetAudioEffectDefinitions", out var audioDefs))
             {
-                Native.Api.AudioPluginRegister((void*)audioDefs);
+                var reg = Native.Api.AudioPluginRegister;
+                if (Native.IsReady && reg != null) reg((void*)audioDefs);
                 System.Threading.Interlocked.Increment(ref s_AudioPluginEpoch);
             }
             if (!NativeLibrary.TryGetExport(library, "UnityPluginLoad", out var load)) return;
             // The markers scripts made so far exist for the plugin's marker callbacks.
             Unbound.Runtime.Profiling.ProfilerCore.ShareMarkersWithPlugins();
             EnsureLogSink();
-            Native.Api.PluginLoad((void*)load);
+            var loadFn = Native.Api.PluginLoad;
+            if (Native.IsReady && loadFn != null) loadFn((void*)load);
         }
 
         /// <summary>Loads the plugins whose importer preloads them, before the first scene.</summary>
@@ -103,12 +105,13 @@ namespace Unbound.Runtime
         internal static void QueryStereoOverride(int times)
         {
             var queries = s_Queries;
-            if (queries.Length == 0 || !Native.IsReady) return;
+            var fn = Native.Api.PluginQuery;
+            if (queries.Length == 0 || !Native.IsReady || fn == null) return;
             for (int i = 0; i < times; i++)
             {
                 foreach (var query in queries)
                 {
-                    if (Native.Api.PluginQuery((void*)query, QueryOverrideVRSinglePass) == 0 || s_WarnedOverride) continue;
+                    if (fn((void*)query, QueryOverrideVRSinglePass) == 0 || s_WarnedOverride) continue;
                     s_WarnedOverride = true;
                     Native.Log(2, "a native plugin answers UnityRenderingExtQuery that it overrides single-pass stereo rendering: Unbound has no XR, the answer changes nothing");
                 }
@@ -120,14 +123,16 @@ namespace Unbound.Runtime
         /// (tests/projects/nativegfx <c>frames.sequence</c>).</summary>
         internal static void EndFrame()
         {
-            if (s_AnyLoaded && Native.IsReady) Native.Api.PluginFrame();
+            var fn = Native.Api.PluginFrame;
+            if (s_AnyLoaded && Native.IsReady && fn != null) fn();
         }
 
         /// <summary>Play mode begins, on the main thread and before any plugin loads: the first
         /// dispatch (of nothing) tells the plugin interfaces which thread the main one is.</summary>
         internal static void Boot()
         {
-            if (Native.IsReady) Native.Api.PluginEvents();
+            var fn = Native.Api.PluginEvents;
+            if (Native.IsReady && fn != null) fn();
         }
 
         /// <summary>A frame began (the player loop's <c>DispatchEventQueueEvents</c>): the
@@ -136,14 +141,16 @@ namespace Unbound.Runtime
         /// were sent in).</summary>
         internal static void DispatchEvents()
         {
-            if (s_AnyLoaded && Native.IsReady) Native.Api.PluginEvents();
+            var fn = Native.Api.PluginEvents;
+            if (s_AnyLoaded && Native.IsReady && fn != null) fn();
         }
 
         /// <summary>The application ends: the plugins' device Shutdown events.</summary>
         internal static void Shutdown()
         {
             lock (s_Loaded) if (s_Loaded.Count == 0) return;
-            if (Native.IsReady) Native.Api.PluginShutdown();
+            var fn = Native.Api.PluginShutdown;
+            if (Native.IsReady && fn != null) fn();
         }
 
         /// <summary><c>GL.IssuePluginEvent(int)</c>: every loaded plugin's <c>UnityRenderEvent</c>.</summary>
@@ -159,8 +166,10 @@ namespace Unbound.Runtime
         static void EnsureLogSink()
         {
             if (s_LogSink) return;
+            var fn = Native.Api.PluginSetLog;
+            if (!Native.IsReady || fn == null) return;
             s_LogSink = true;
-            Native.Api.PluginSetLog(&OnPluginLog);
+            fn(&OnPluginLog);
         }
 
         /// <summary>A plugin message (<c>IUnityLog</c>, the check after a callback): a script log
@@ -186,7 +195,8 @@ namespace Unbound.Runtime
             if (handle == 0) return NoPointer();
             // The texture exists on the renderer once the commands so far have run.
             GfxStream.Flush();
-            ulong name = Native.IsReady ? Native.Api.NativeTexture(handle, depth ? 1 : 0) : 0;
+            var fn = Native.Api.NativeTexture;
+            ulong name = Native.IsReady && fn != null ? fn(handle, depth ? 1 : 0) : 0;
             if (name != 0) return (IntPtr)(long)name;
             if (!s_WarnedUnshared)
             {
@@ -219,10 +229,11 @@ namespace Unbound.Runtime
         {
             if (GraphicsDeviceProfile.CurrentThreadingMode != UnityEngine.Rendering.RenderingThreadingMode.MultiThreaded) return;
             s_RenderThreadSyncs++;
-            if (!Native.IsReady) return;
+            var fn = Native.Api.NativeTexture;
+            if (!Native.IsReady || fn == null) return;
             GfxStream.Flush();
             // Handle 0 names no texture: the renderer only waits for its thread.
-            Native.Api.NativeTexture(0, 0);
+            fn(0, 0);
         }
 
         /// <summary>A render buffer's native pointer: stable for the render texture (none: the
