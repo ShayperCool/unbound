@@ -104,6 +104,8 @@ namespace UnityEditor
         static bool s_Processing;
 
         public static bool isProcessing => s_Processing;
+        internal static bool HasUndo() => s_Undo.Count > 0;
+        internal static bool HasRedo() => s_Redo.Count > 0;
 
         static Group Current(bool create)
         {
@@ -269,10 +271,10 @@ namespace UnityEditor
         }
 
         /// <summary>A record listed at once, whether or not its object changes afterwards.</summary>
-        static void RecordComplete(Object objectToUndo, string name, int batch)
+        static void RecordComplete(Object objectToUndo, string name, int batch, bool suppressChangeEvent = false)
         {
             if (objectToUndo == null) return;
-            Add(new StateOperation(objectToUndo, name) { Batch = batch });
+            Add(new StateOperation(objectToUndo, name) { Batch = batch, SuppressChangeEvent = suppressChangeEvent });
         }
 
         /// <summary>The record SerializedObject.ApplyModifiedProperties makes of its targets before
@@ -308,10 +310,15 @@ namespace UnityEditor
                 RecordComplete(objectToUndo, name, batch);
                 return;
             }
+            bool measured = Compat.EditorMenusEventsMeasured;
+            if (measured && ObjectChangeEvents.Listening)
+                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy,
+                    new ChangeGameObjectStructureHierarchyEventArgs(ObjectChangeEvents.Id(go), go.scene));
             foreach (var t in go.GetComponentsInChildren<Transform>(true))
             {
-                RecordComplete(t.gameObject, name, batch);
-                foreach (var c in t.GetComponents<Component>()) RecordComplete(c, name, batch);
+                RecordComplete(t.gameObject, name, batch, suppressChangeEvent: measured);
+                foreach (var c in t.GetComponents<Component>())
+                    RecordComplete(c, name, batch, suppressChangeEvent: measured);
             }
         }
 
@@ -357,6 +364,7 @@ namespace UnityEditor
                 Id = ObjectChangeEvents.Id(objectToUndo), ParentId = go != null ? ObjectChangeEvents.ParentId(go.transform.parent) : 0,
                 OwnerId = objectToUndo is Component component ? ObjectChangeEvents.Id(component.gameObject) : 0,
                 Scene = ObjectChangeEvents.SceneOf(objectToUndo),
+                AssetGuid = go == null && !(objectToUndo is Component) ? ObjectChangeEvents.AssetGuid(objectToUndo) : default,
             });
             Object.DestroyImmediate(objectToUndo);
         }
@@ -376,7 +384,19 @@ namespace UnityEditor
         public static void MoveGameObjectToScene(GameObject go, Scene scene, string name)
         {
             if (go == null) throw new ArgumentNullException(nameof(go));
+            var beforeScene = go.scene;
+            var beforeParent = go.transform.parent;
             SceneManager.MoveGameObjectToScene(go, scene);
+            if (Compat.EditorMenusEventsMeasured)
+                Add(new MoveSceneOperation
+                {
+                    Target = go,
+                    BeforeScene = beforeScene,
+                    AfterScene = go.scene,
+                    BeforeParentId = ObjectChangeEvents.ParentId(beforeParent),
+                    AfterParentId = ObjectChangeEvents.ParentId(go.transform.parent),
+                    Name = name,
+                });
         }
 
         /// <summary>Moves <paramref name="transform"/> to <paramref name="siblingIndex"/> and records
@@ -633,6 +653,7 @@ namespace UnityEditor
             internal Object Target => m_Target;
             readonly ObjectState m_Before;
             ObjectState m_After;
+            internal bool SuppressChangeEvent;
 
             internal StateOperation(Object target, string name)
             {
@@ -664,12 +685,19 @@ namespace UnityEditor
             }
 
             /// <summary>A recording publishes a change only when the object changed by the time the
-            /// changes are published, an undo or redo only when the states it swaps differ (not
-            /// measured: every measured recording changed its object).</summary>
+            /// changes are published; a complete-object registration publishes unconditionally
+            /// (tests/projects/editormenusevents oce.completeUndo); an undo or redo publishes when
+            /// the states it swaps differ.</summary>
             public override void NoteChanges(bool undone)
             {
+                if (SuppressChangeEvent) return;
                 if (!s_Processing)
-                    ObjectChangeEvents.NoteProperties(m_Target, () => m_Target != null && !m_Before.SameAs(ObjectState.Capture(m_Target)));
+                {
+                    if (Compat.EditorMenusEventsMeasured && Batch != Unlisted)
+                        ObjectChangeEvents.NoteProperties(m_Target);
+                    else
+                        ObjectChangeEvents.NoteProperties(m_Target, () => m_Target != null && !m_Before.SameAs(ObjectState.Capture(m_Target)));
+                }
                 else if (m_After == null || !m_Before.SameAs(m_After))
                     ObjectChangeEvents.NoteProperties(m_Target);
             }
@@ -682,6 +710,8 @@ namespace UnityEditor
             /// (an undo destroys the object).</summary>
             GameObject m_Owner;
             int m_OwnerId;
+            int m_TargetId;
+            GUID m_AssetGuid;
             Scene m_Scene;
             /// <summary>Made by RegisterCreatedObjectUndo (not an added component).</summary>
             public bool Registered;
@@ -697,7 +727,16 @@ namespace UnityEditor
             internal static CreatedOperation Of(Object target, string name)
             {
                 var owner = target as GameObject ?? (target as Component)?.gameObject;
-                return new CreatedOperation { Target = target, Name = name, m_Owner = owner, m_OwnerId = ObjectChangeEvents.Id(owner), m_Scene = ObjectChangeEvents.SceneOf(owner) };
+                return new CreatedOperation
+                {
+                    Target = target,
+                    Name = name,
+                    m_Owner = owner,
+                    m_OwnerId = ObjectChangeEvents.Id(owner),
+                    m_TargetId = ObjectChangeEvents.Id(target),
+                    m_AssetGuid = owner == null ? ObjectChangeEvents.AssetGuid(target) : default,
+                    m_Scene = ObjectChangeEvents.SceneOf(owner),
+                };
             }
 
             public override void Undo()
@@ -714,7 +753,17 @@ namespace UnityEditor
             {
                 if (!ObjectChangeEvents.Listening) return;
                 if (m_Owner is null)
-                    Stubs.NotImplemented("ObjectChangeEvents for a created object that is neither a GameObject nor a component");
+                {
+                    if (Compat.EditorMenusEventsMeasured)
+                    {
+                        if (undone) ObjectChangeEvents.NoteDestroyedAsset(m_TargetId, m_AssetGuid);
+                        else ObjectChangeEvents.NoteCreatedAsset(m_TargetId, m_AssetGuid);
+                    }
+                    else
+                    {
+                        Stubs.NotImplemented("ObjectChangeEvents for a created object that is neither a GameObject nor a component");
+                    }
+                }
                 else if (Target is Component)
                     ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(m_OwnerId, m_Scene));
                 else if (undone)
@@ -730,6 +779,7 @@ namespace UnityEditor
             public Object Target;
             public int Id, ParentId, OwnerId;
             public Scene Scene;
+            public GUID AssetGuid;
 
             /// <summary>Listed after a selection clear (measured for a GameObject that was not selected).</summary>
             public override void List(List<string> entries)
@@ -739,7 +789,8 @@ namespace UnityEditor
             }
 
             /// <summary>A destroyed component changes its GameObject's structure (measured:
-            /// tests/projects/scenesave prefab-writes removeRevert.event).</summary>
+            /// tests/projects/scenesave prefab-writes removeRevert.event); a destroyed non-GameObject,
+            /// non-Component object publishes DestroyAssetObject (tests/projects/editormenusevents).</summary>
             public override void NoteChanges(bool undone)
             {
                 if (!ObjectChangeEvents.Listening || undone) return;
@@ -747,6 +798,8 @@ namespace UnityEditor
                     ObjectChangeEvents.Note(ObjectChangeKind.DestroyGameObjectHierarchy, new DestroyGameObjectHierarchyEventArgs(Id, ParentId, Scene));
                 else if (OwnerId != 0)
                     ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(OwnerId, Scene));
+                else if (Compat.EditorMenusEventsMeasured)
+                    ObjectChangeEvents.NoteDestroyedAsset(Id, AssetGuid);
                 else
                     Stubs.NotImplemented("ObjectChangeEvents for a destroyed object that is neither a GameObject nor a component");
             }
@@ -755,6 +808,37 @@ namespace UnityEditor
                 Debug.LogError($"Unbound: undoing the destruction of {Description} is not supported (the object is not recreated).");
 
             public override void Redo() { }
+        }
+
+        sealed class MoveSceneOperation : Operation
+        {
+            public GameObject Target;
+            public Scene BeforeScene, AfterScene;
+            public int BeforeParentId, AfterParentId;
+
+            public override void NoteChanges(bool undone)
+            {
+                if (!ObjectChangeEvents.Listening || Target == null) return;
+                var (fromScene, fromParent, toScene, toParent) = undone
+                    ? (AfterScene, AfterParentId, BeforeScene, BeforeParentId)
+                    : (BeforeScene, BeforeParentId, AfterScene, AfterParentId);
+                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectParent, new ChangeGameObjectParentEventArgs(
+                    ObjectChangeEvents.Id(Target), fromScene, fromParent, toScene, toParent));
+            }
+
+            public override void Undo()
+            {
+                if (Target != null && BeforeScene.IsValid())
+                    SceneManager.MoveGameObjectToScene(Target, BeforeScene);
+            }
+
+            public override void Redo()
+            {
+                if (Target != null && AfterScene.IsValid())
+                    SceneManager.MoveGameObjectToScene(Target, AfterScene);
+            }
+
+            public override bool Concerns(Object o) => Target == o;
         }
 
         sealed class ParentOperation : Operation
