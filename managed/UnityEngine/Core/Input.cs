@@ -1111,6 +1111,7 @@ namespace UnityEngine
         static Vector2 s_CompositionCursorPos;
         static bool s_TextFieldInput;
         static bool s_InImguiRepaint;
+        static bool s_TextFieldInputBeforeRepaint;
         static bool s_ImePolled;
         static int s_ImeFrame;
         static bool s_ImeHostFailed;
@@ -1170,22 +1171,26 @@ namespace UnityEngine
                 SendImeRequest(warn: false);
         }
 
-        /// <summary>Resets <see cref="GUIUtility.textFieldInput"/> before an IMGUI Repaint pass
-        /// (matching Unity 6000.0.71f1, tests/projects/linuxime) while deferring host
-        /// <c>ime-request</c> updates until <see cref="EndImguiRepaint"/> so steady-state focused
-        /// text fields emit zero redundant requests.</summary>
+        /// <summary>On Linux 6000.0 (tests/projects/linuxime), resets
+        /// <see cref="GUIUtility.textFieldInput"/> before an IMGUI Repaint pass while deferring
+        /// host <c>ime-request</c> updates until <see cref="EndImguiRepaint"/> so steady-state
+        /// focused text fields emit zero redundant requests. macOS and unmeasured release families
+        /// keep <see cref="GUIUtility.textFieldInput"/> unchanged across Repaint.</summary>
         internal static void BeginImguiRepaint()
         {
+            if (!Compat.LinuxImeMeasured) return;
             s_InImguiRepaint = true;
+            s_TextFieldInputBeforeRepaint = s_TextFieldInput;
             s_TextFieldInput = false;
         }
 
         /// <summary>Flushes any <see cref="IMECompositionMode.Auto"/> IME request change after an
-        /// IMGUI Repaint pass.</summary>
+        /// IMGUI Repaint pass on Linux 6000.0.</summary>
         internal static void EndImguiRepaint()
         {
+            if (!s_InImguiRepaint) return;
             s_InImguiRepaint = false;
-            if (s_ImeCompositionMode == IMECompositionMode.Auto)
+            if (s_TextFieldInput != s_TextFieldInputBeforeRepaint && s_ImeCompositionMode == IMECompositionMode.Auto)
                 SendImeRequest(warn: false);
         }
 
@@ -1359,6 +1364,7 @@ namespace UnityEngine
             s_CompositionCursorPos = default;
             s_TextFieldInput = false;
             s_InImguiRepaint = false;
+            s_TextFieldInputBeforeRepaint = false;
             s_ImePolled = false;
             s_ImeFrame = 0;
             s_ImeHostFailed = false;

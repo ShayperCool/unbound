@@ -410,36 +410,70 @@ namespace UnityEngine.Tests
             GUIClip.Begin(new Rect(0, 0, 640, 360));
             try
             {
-                GUIUtility.keyboardControl = id;
-                // First Repaint with focused TextField: sends one enable request.
-                Input.BeginImguiRepaint();
-                Event.current = new Event { type = EventType.Repaint };
-                GUI.DoTextField(rect, id, content, false, -1, style);
-                Input.EndImguiRepaint();
-                Assert.True(GUIUtility.textFieldInput);
-                int afterFirst = Requests().Count;
-                Assert.Contains("\"enabled\":true", Requests()[^1]);
-
-                // Steady-state Repaint frames while focused: zero additional requests.
-                for (int i = 0; i < 3; i++)
+                // Unmeasured release families (and macOS, which preserves Keyboard.SetIMEEnabled
+                // across frames) must leave GUIUtility.textFieldInput untouched across Repaint.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
-                    NextFrame();
+                    GUIUtility.textFieldInput = true;
+                    Input.BeginImguiRepaint();
+                    Input.EndImguiRepaint();
+                    Assert.True(GUIUtility.textFieldInput);
+                    GUIUtility.textFieldInput = false;
+                }
+
+                if (!OperatingSystem.IsLinux())
+                {
+                    using (TestRelease.Pin(TestRelease.Measured))
+                    {
+                        GUIUtility.textFieldInput = true;
+                        Input.BeginImguiRepaint();
+                        Input.EndImguiRepaint();
+                        Assert.True(GUIUtility.textFieldInput);
+                        GUIUtility.textFieldInput = false;
+                    }
+                    return;
+                }
+
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    // Empty Repaint while textFieldInput is already false sends zero requests.
+                    int beforeEmpty = Requests().Count;
+                    Input.BeginImguiRepaint();
+                    Input.EndImguiRepaint();
+                    Assert.False(GUIUtility.textFieldInput);
+                    Assert.Equal(beforeEmpty, Requests().Count);
+
+                    GUIUtility.keyboardControl = id;
+                    // First Repaint with focused TextField: sends one enable request.
                     Input.BeginImguiRepaint();
                     Event.current = new Event { type = EventType.Repaint };
                     GUI.DoTextField(rect, id, content, false, -1, style);
                     Input.EndImguiRepaint();
                     Assert.True(GUIUtility.textFieldInput);
-                }
-                Assert.Equal(afterFirst, Requests().Count);
+                    int afterFirst = Requests().Count;
+                    Assert.Contains("\"enabled\":true", Requests()[^1]);
 
-                // Repaint where TextField is hidden without changing keyboardControl:
-                // textFieldInput clears to false and sends one disable request.
-                NextFrame();
-                Input.BeginImguiRepaint();
-                Input.EndImguiRepaint();
-                Assert.False(GUIUtility.textFieldInput);
-                Assert.Equal(afterFirst + 1, Requests().Count);
-                Assert.Contains("\"enabled\":false", Requests()[^1]);
+                    // Steady-state Repaint frames while focused: zero additional requests.
+                    for (int i = 0; i < 3; i++)
+                    {
+                        NextFrame();
+                        Input.BeginImguiRepaint();
+                        Event.current = new Event { type = EventType.Repaint };
+                        GUI.DoTextField(rect, id, content, false, -1, style);
+                        Input.EndImguiRepaint();
+                        Assert.True(GUIUtility.textFieldInput);
+                    }
+                    Assert.Equal(afterFirst, Requests().Count);
+
+                    // Repaint where TextField is hidden without changing keyboardControl:
+                    // textFieldInput clears to false and sends one disable request.
+                    NextFrame();
+                    Input.BeginImguiRepaint();
+                    Input.EndImguiRepaint();
+                    Assert.False(GUIUtility.textFieldInput);
+                    Assert.Equal(afterFirst + 1, Requests().Count);
+                    Assert.Contains("\"enabled\":false", Requests()[^1]);
+                }
             }
             finally
             {

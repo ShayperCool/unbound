@@ -212,7 +212,14 @@ struct Driver {
     /// its uncomposed XKB character for legacy `Input.inputString`.
     #[cfg(target_os = "linux")]
     dead_key_pending: bool,
-    /// True when `XMODIFIERS` configures an external XIM server (e.g. IBus/Fcitx) on Linux X11.
+    /// Chronological in-frame left/right Shift state for Linux X11 dead-key uncomposed lookup
+    /// (preserves exact Shift state even when Shift is pressed and released in the same frame).
+    #[cfg(target_os = "linux")]
+    shift_left_down: bool,
+    #[cfg(target_os = "linux")]
+    shift_right_down: bool,
+    /// True when `XMODIFIERS` configures an external XIM server that is actively registered on
+    /// the current X11 display (`XIM_SERVERS` + live selection owner).
     #[cfg(target_os = "linux")]
     linux_external_xim: bool,
 }
@@ -361,7 +368,11 @@ pub fn run(
         #[cfg(target_os = "linux")]
         dead_key_pending: false,
         #[cfg(target_os = "linux")]
-        linux_external_xim: host_ime::has_external_xim(),
+        shift_left_down: false,
+        #[cfg(target_os = "linux")]
+        shift_right_down: false,
+        #[cfg(target_os = "linux")]
+        linux_external_xim: host_ime::has_active_external_xim(),
     });
     app.insert_resource(RunSettings {
         screenshot: options.screenshot.clone(),
@@ -537,30 +548,41 @@ fn drive(
                     text_length,
                 });
                 #[cfg(target_os = "linux")]
-                if linux_x11_ime_active && pressed {
-                    if matches!(event.logical_key, bevy::input::keyboard::Key::Dead(_)) {
-                        driver.dead_key_pending = true;
-                    } else if !is_modifier_key(event.key_code) && driver.dead_key_pending {
-                        driver.dead_key_pending = false;
-                        if let Some(composed) = &event.text
-                            && !composed.is_empty()
-                        {
-                            let shifted = keys.pressed(KeyCode::ShiftLeft)
-                                || keys.pressed(KeyCode::ShiftRight);
-                            if let Some(raw_ch) = host_keyboard::uncomposed_char(unity_key, shifted)
+                {
+                    match event.key_code {
+                        KeyCode::ShiftLeft => driver.shift_left_down = pressed,
+                        KeyCode::ShiftRight => driver.shift_right_down = pressed,
+                        _ => {}
+                    }
+                    if linux_x11_ime_active && pressed {
+                        if matches!(event.logical_key, bevy::input::keyboard::Key::Dead(_)) {
+                            // A double dead-key press can commit a standalone accent with
+                            // non-empty text; only leave `dead_key_pending` armed when no text
+                            // was committed.
+                            driver.dead_key_pending =
+                                event.text.as_deref().is_none_or(str::is_empty);
+                        } else if !is_modifier_key(event.key_code) && driver.dead_key_pending {
+                            driver.dead_key_pending = false;
+                            if let Some(composed) = &event.text
+                                && !composed.is_empty()
                             {
-                                let mut utf8 = [0u8; 4];
-                                let raw_str = raw_ch.encode_utf8(&mut utf8);
-                                if composed.as_str() != raw_str {
-                                    let raw_start = driver.text.len() as i32;
-                                    driver.text.push_str(raw_str);
-                                    let raw_len = driver.text.len() as i32 - raw_start;
-                                    driver.key_events.push(KeyEvent {
-                                        key: KeyEvent::LEGACY_INPUT_OVERRIDE_KEY,
-                                        pressed: 1,
-                                        text_start: raw_start,
-                                        text_length: raw_len,
-                                    });
+                                let shifted = driver.shift_left_down || driver.shift_right_down;
+                                if let Some(raw_ch) =
+                                    host_keyboard::uncomposed_char(unity_key, shifted)
+                                {
+                                    let mut utf8 = [0u8; 4];
+                                    let raw_str = raw_ch.encode_utf8(&mut utf8);
+                                    if composed.as_str() != raw_str {
+                                        let raw_start = driver.text.len() as i32;
+                                        driver.text.push_str(raw_str);
+                                        let raw_len = driver.text.len() as i32 - raw_start;
+                                        driver.key_events.push(KeyEvent {
+                                            key: KeyEvent::LEGACY_INPUT_OVERRIDE_KEY,
+                                            pressed: 1,
+                                            text_start: raw_start,
+                                            text_length: raw_len,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -661,6 +683,8 @@ fn drive(
                 #[cfg(target_os = "linux")]
                 {
                     driver.dead_key_pending = false;
+                    driver.shift_left_down = false;
+                    driver.shift_right_down = false;
                 }
             }
             _ => {}
@@ -1018,9 +1042,6 @@ fn flush_deferred_x11_warp(mut driver: NonSendMut<Driver>) {
     }
 }
 
-/// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
-/// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
-/// unmeasured releases and Wayland retain `cursor.visible`.
 #[cfg(target_os = "linux")]
 fn is_modifier_key(key: KeyCode) -> bool {
     matches!(
@@ -1038,6 +1059,9 @@ fn is_modifier_key(key: KeyCode) -> bool {
     )
 }
 
+/// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
+/// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
+/// unmeasured releases and Wayland retain `cursor.visible`.
 fn cursor_visible(cursor: &unbound_runtime::cursor::CursorState, linux_x11_measured: bool) -> bool {
     cursor.visible && !(cfg!(target_os = "linux") && linux_x11_measured && cursor.lock == 1)
 }
