@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
@@ -28,6 +29,11 @@ namespace UnityEditor
     public sealed partial class ModelImporterClipAnimation
     {
         internal long m_InternalId;
+        internal YNode m_SourceNode;
+        internal ObjectRef m_MaskSourceRef;
+        internal bool m_MaskSourceLoaded;
+        AvatarMask m_MaskSource;
+        internal ObjectRef[] m_EventObjectRefs;
 
         public ModelImporterClipAnimation() { }
 
@@ -51,7 +57,27 @@ namespace UnityEditor
         public bool heightFromFeet { get; set; }
         public bool mirror { get; set; }
         public ClipAnimationMaskType maskType { get; set; } = ClipAnimationMaskType.None;
-        public AvatarMask maskSource { get; set; }
+        public AvatarMask maskSource
+        {
+            get
+            {
+                if (!m_MaskSourceLoaded && !m_MaskSourceRef.IsNull && Native.IsReady)
+                {
+                    m_MaskSourceLoaded = true;
+                    m_MaskSource = AssetDatabaseRuntime.Load(m_MaskSourceRef.Guid, m_MaskSourceRef.FileId, typeof(AvatarMask)) as AvatarMask;
+                }
+                return m_MaskSource;
+            }
+            set
+            {
+                m_MaskSource = value;
+                m_MaskSourceLoaded = true;
+                if (value != null && AssetDatabaseRuntime.TryGetLocation(value, out var guid, out var fileId))
+                    m_MaskSourceRef = new ObjectRef(fileId, guid, 2);
+                else
+                    m_MaskSourceRef = default;
+            }
+        }
         public AnimationEvent[] events { get; set; } = Array.Empty<AnimationEvent>();
         public ClipAnimationInfoCurve[] curves { get; set; } = Array.Empty<ClipAnimationInfoCurve>();
         public bool maskNeedsUpdating
@@ -99,9 +125,13 @@ namespace UnityEditor
         {
             var name = item.Get("name")?.AsString() ?? "";
             var take = item.Get("takeName")?.AsString();
+            var maskRef = item.Ref("maskSource");
             var clip = new ModelImporterClipAnimation
             {
                 m_InternalId = item.Long("internalID"),
+                m_SourceNode = MetaSettings.Clone(item),
+                m_MaskSourceRef = maskRef,
+                m_MaskSourceLoaded = maskRef.IsNull,
                 name = name,
                 takeName = string.IsNullOrEmpty(take) ? name : take,
                 firstFrame = item.Float("firstFrame"),
@@ -128,9 +158,15 @@ namespace UnityEditor
             if (item.Get("events") is { Kind: YKind.Seq } evSeq && evSeq.Items.Length > 0)
             {
                 var evs = new AnimationEvent[evSeq.Items.Length];
+                var refs = new ObjectRef[evSeq.Items.Length];
                 for (int i = 0; i < evSeq.Items.Length; i++)
                 {
                     var e = evSeq.Items[i];
+                    var objRef = e.Ref("objectReferenceParameter");
+                    refs[i] = objRef;
+                    Object objParam = !objRef.IsNull && Native.IsReady
+                        ? AssetDatabaseRuntime.Load(objRef.Guid, objRef.FileId, typeof(Object))
+                        : null;
                     evs[i] = new AnimationEvent
                     {
                         time = e.Float("time"),
@@ -138,57 +174,143 @@ namespace UnityEditor
                         stringParameter = e.Str("data"),
                         floatParameter = e.Float("floatParameter"),
                         intParameter = e.Int("intParameter"),
+                        objectReferenceParameter = objParam,
                     };
                 }
                 clip.events = evs;
+                clip.m_EventObjectRefs = refs;
+            }
+            if (item.Get("curves") is { Kind: YKind.Seq } curveSeq && curveSeq.Items.Length > 0)
+            {
+                var curves = new ClipAnimationInfoCurve[curveSeq.Items.Length];
+                for (int i = 0; i < curveSeq.Items.Length; i++)
+                {
+                    var c = curveSeq.Items[i];
+                    var curveMap = c.Get("curve");
+                    var keySeq = (curveMap?.Get("curve")?.Kind == YKind.Seq ? curveMap.Get("curve").Items : null)
+                        ?? (curveMap?.Get("m_Curve")?.Kind == YKind.Seq ? curveMap.Get("m_Curve").Items : null)
+                        ?? Array.Empty<YNode>();
+                    var keys = new Keyframe[keySeq.Length];
+                    for (int k = 0; k < keySeq.Length; k++)
+                    {
+                        var kn = keySeq[k];
+                        keys[k] = new Keyframe(
+                            kn.Float("time"),
+                            kn.Float("value"),
+                            kn.Float("inSlope"),
+                            kn.Float("outSlope"),
+                            kn.Float("inWeight", 1f / 3f),
+                            kn.Float("outWeight", 1f / 3f))
+                        {
+                            weightedMode = (WeightedMode)kn.Int("weightedMode"),
+                        };
+                    }
+                    var animCurve = new AnimationCurve(keys)
+                    {
+                        preWrapMode = FromInfinity(curveMap?.Int("preInfinity", 2) ?? 2),
+                        postWrapMode = FromInfinity(curveMap?.Int("postInfinity", 2) ?? 2),
+                    };
+                    curves[i] = new ClipAnimationInfoCurve
+                    {
+                        name = c.Str("name"),
+                        curve = animCurve,
+                    };
+                }
+                clip.curves = curves;
             }
             return clip;
         }
 
+        static WrapMode FromInfinity(int infinity) => infinity switch
+        {
+            0 => WrapMode.Loop,
+            1 => WrapMode.PingPong,
+            _ => WrapMode.ClampForever,
+        };
+
+        static int ToInfinity(WrapMode mode) => mode switch
+        {
+            WrapMode.Loop => 0,
+            WrapMode.PingPong => 1,
+            _ => 2,
+        };
+
+        static YNode RefNode(ObjectRef r)
+        {
+            if (r.IsNull)
+            {
+                return new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "fileID" },
+                    Values = new[] { YNode.MakeScalar("0") },
+                };
+            }
+            return new YNode
+            {
+                Kind = YKind.Map,
+                Keys = new[] { "fileID", "guid", "type" },
+                Values = new[]
+                {
+                    YNode.MakeScalar(r.FileId.ToString(CultureInfo.InvariantCulture)),
+                    YNode.MakeScalar(r.Guid ?? ""),
+                    YNode.MakeScalar((r.Type != 0 ? r.Type : 2).ToString(CultureInfo.InvariantCulture)),
+                },
+            };
+        }
+
         internal YNode ToNode()
         {
-            var keys = new List<string>();
-            var values = new List<YNode>();
-            void Add(string k, YNode v) { keys.Add(k); values.Add(v); }
-            void AddStr(string k, string v) => Add(k, YNode.MakeScalar(v ?? ""));
-            void AddInt(string k, long v) => Add(k, YNode.MakeScalar(v.ToString(CultureInfo.InvariantCulture)));
-            void AddBool(string k, bool v) => Add(k, YNode.MakeScalar(v ? "1" : "0"));
-            void AddFloat(string k, float v) => Add(k, YNode.MakeScalar(v.ToString("R", CultureInfo.InvariantCulture)));
+            var map = m_SourceNode != null && m_SourceNode.Kind == YKind.Map
+                ? MetaSettings.Clone(m_SourceNode)
+                : new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() };
+            void Set(string k, YNode v) => MetaSettings.SetDirectNode(map, k, v);
+            void SetStr(string k, string v) => Set(k, YNode.MakeScalar(v ?? ""));
+            void SetInt(string k, long v) => Set(k, YNode.MakeScalar(v.ToString(CultureInfo.InvariantCulture)));
+            void SetBool(string k, bool v) => Set(k, YNode.MakeScalar(v ? "1" : "0"));
+            void SetFloat(string k, float v) => Set(k, YNode.MakeScalar(v.ToString("R", CultureInfo.InvariantCulture)));
 
-            AddInt("serializedVersion", 16);
-            AddStr("name", name);
-            AddStr("takeName", string.IsNullOrEmpty(takeName) ? name : takeName);
-            AddInt("internalID", m_InternalId);
-            AddFloat("firstFrame", firstFrame);
-            AddFloat("lastFrame", lastFrame);
-            AddInt("wrapMode", (int)wrapMode);
-            AddFloat("orientationOffsetY", rotationOffset);
-            AddFloat("level", heightOffset);
-            AddFloat("cycleOffset", cycleOffset);
-            AddBool("loop", loop);
-            AddBool("hasAdditiveReferencePose", hasAdditiveReferencePose);
-            AddBool("loopTime", loopTime);
-            AddBool("loopBlend", loopPose);
-            AddBool("loopBlendOrientation", lockRootRotation);
-            AddBool("loopBlendPositionY", lockRootHeightY);
-            AddBool("loopBlendPositionXZ", lockRootPositionXZ);
-            AddBool("keepOriginalOrientation", keepOriginalOrientation);
-            AddBool("keepOriginalPositionY", keepOriginalPositionY);
-            AddBool("keepOriginalPositionXZ", keepOriginalPositionXZ);
-            AddBool("heightFromFeet", heightFromFeet);
-            AddBool("mirror", mirror);
-            AddInt("maskType", (int)maskType);
-            AddFloat("additiveReferencePoseFrame", additiveReferencePoseFrame);
+            if (map.Get("serializedVersion") == null) SetInt("serializedVersion", 16);
+            SetStr("name", name);
+            SetStr("takeName", string.IsNullOrEmpty(takeName) ? name : takeName);
+            SetInt("internalID", m_InternalId);
+            SetFloat("firstFrame", firstFrame);
+            SetFloat("lastFrame", lastFrame);
+            SetInt("wrapMode", (int)wrapMode);
+            SetFloat("orientationOffsetY", rotationOffset);
+            SetFloat("level", heightOffset);
+            SetFloat("cycleOffset", cycleOffset);
+            SetBool("loop", loop);
+            SetBool("hasAdditiveReferencePose", hasAdditiveReferencePose);
+            SetBool("loopTime", loopTime);
+            SetBool("loopBlend", loopPose);
+            SetBool("loopBlendOrientation", lockRootRotation);
+            SetBool("loopBlendPositionY", lockRootHeightY);
+            SetBool("loopBlendPositionXZ", lockRootPositionXZ);
+            SetBool("keepOriginalOrientation", keepOriginalOrientation);
+            SetBool("keepOriginalPositionY", keepOriginalPositionY);
+            SetBool("keepOriginalPositionXZ", keepOriginalPositionXZ);
+            SetBool("heightFromFeet", heightFromFeet);
+            SetBool("mirror", mirror);
+            SetInt("maskType", (int)maskType);
+            if (!m_MaskSourceRef.IsNull || map.Get("maskSource") != null)
+                Set("maskSource", RefNode(m_MaskSourceRef));
+            SetFloat("additiveReferencePoseFrame", additiveReferencePoseFrame);
             if (events != null && events.Length > 0)
             {
                 var evItems = new YNode[events.Length];
                 for (int i = 0; i < events.Length; i++)
                 {
                     var e = events[i];
+                    ObjectRef objRef = default;
+                    if (e.objectReferenceParameter != null && AssetDatabaseRuntime.TryGetLocation(e.objectReferenceParameter, out var guid, out var fileId))
+                        objRef = new ObjectRef(fileId, guid, 2);
+                    else if (e.objectReferenceParameter == null && m_EventObjectRefs != null && i < m_EventObjectRefs.Length)
+                        objRef = m_EventObjectRefs[i];
                     evItems[i] = new YNode
                     {
                         Kind = YKind.Map,
-                        Keys = new[] { "time", "functionName", "data", "floatParameter", "intParameter", "messageOptions" },
+                        Keys = new[] { "time", "functionName", "data", "floatParameter", "intParameter", "messageOptions", "objectReferenceParameter" },
                         Values = new[]
                         {
                             YNode.MakeScalar(e.time.ToString("R", CultureInfo.InvariantCulture)),
@@ -197,17 +319,72 @@ namespace UnityEditor
                             YNode.MakeScalar(e.floatParameter.ToString("R", CultureInfo.InvariantCulture)),
                             YNode.MakeScalar(e.intParameter.ToString(CultureInfo.InvariantCulture)),
                             YNode.MakeScalar("0"),
+                            RefNode(objRef),
                         },
                     };
                 }
-                Add("events", new YNode { Kind = YKind.Seq, Items = evItems });
+                Set("events", new YNode { Kind = YKind.Seq, Items = evItems });
             }
             else
             {
-                Add("events", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() });
+                Set("events", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() });
             }
-            Add("curves", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() });
-            return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray() };
+            if (curves != null && curves.Length > 0)
+            {
+                var curveItems = new YNode[curves.Length];
+                for (int i = 0; i < curves.Length; i++)
+                {
+                    var c = curves[i];
+                    var keys = c.curve?.keys ?? Array.Empty<Keyframe>();
+                    var keyNodes = new YNode[keys.Length];
+                    for (int k = 0; k < keys.Length; k++)
+                    {
+                        var kf = keys[k];
+                        keyNodes[k] = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "serializedVersion", "time", "value", "inSlope", "outSlope", "tangentMode", "weightedMode", "inWeight", "outWeight" },
+                            Values = new[]
+                            {
+                                YNode.MakeScalar("3"),
+                                YNode.MakeScalar(kf.time.ToString("R", CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar(kf.value.ToString("R", CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar(kf.inTangent.ToString("R", CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar(kf.outTangent.ToString("R", CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar("0"),
+                                YNode.MakeScalar(((int)kf.weightedMode).ToString(CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar(kf.inWeight.ToString("R", CultureInfo.InvariantCulture)),
+                                YNode.MakeScalar(kf.outWeight.ToString("R", CultureInfo.InvariantCulture)),
+                            },
+                        };
+                    }
+                    var innerCurve = new YNode
+                    {
+                        Kind = YKind.Map,
+                        Keys = new[] { "serializedVersion", "curve", "preInfinity", "postInfinity", "rotationOrder" },
+                        Values = new[]
+                        {
+                            YNode.MakeScalar("2"),
+                            new YNode { Kind = YKind.Seq, Items = keyNodes },
+                            YNode.MakeScalar(ToInfinity(c.curve?.preWrapMode ?? WrapMode.ClampForever).ToString(CultureInfo.InvariantCulture)),
+                            YNode.MakeScalar(ToInfinity(c.curve?.postWrapMode ?? WrapMode.ClampForever).ToString(CultureInfo.InvariantCulture)),
+                            YNode.MakeScalar("4"),
+                        },
+                    };
+                    curveItems[i] = new YNode
+                    {
+                        Kind = YKind.Map,
+                        Keys = new[] { "name", "curve" },
+                        Values = new[] { YNode.MakeScalar(c.name ?? ""), innerCurve },
+                    };
+                }
+                Set("curves", new YNode { Kind = YKind.Seq, Items = curveItems });
+            }
+            else
+            {
+                Set("curves", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() });
+            }
+            return map;
         }
     }
 

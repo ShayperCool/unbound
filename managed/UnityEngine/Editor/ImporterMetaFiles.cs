@@ -85,7 +85,13 @@ namespace Unbound.Runtime
                 && AssetPaths.HoldsGuidAlone(text) && AssetDatabase.LabelMetaSection(path) is { Length: > 0 } added)
                 text = AssetPaths.WithImporterSection(text, added);
             var root = UnityYamlText.ParseTopLevel(text);
-            var section = root.Get(importer.m_SettingsType);
+            var sectionType = importer.m_SettingsType;
+            var section = root.Get(sectionType);
+            if ((section == null || section.Kind != YKind.Map) && !string.IsNullOrEmpty(importer.m_MetaSectionName))
+            {
+                sectionType = importer.m_MetaSectionName;
+                section = root.Get(sectionType);
+            }
             if (section == null || section.Kind != YKind.Map) return false;
             // (The importer holds the AssetBundle names in lower case already.)
             var common = (importer.userData, importer.assetBundleName, importer.assetBundleVariant);
@@ -113,9 +119,9 @@ namespace Unbound.Runtime
                 return textChanged;
             }
             var unwritten = new List<string>();
-            bool texture = importer.m_SettingsType == "TextureImporter";
-            var layout = texture ? ImporterLayout.ForTexture(TextureTemplate()) : ImporterLayout.Of(importer.m_SettingsType);
-            var written = Rewritten(text, importer.m_SettingsType, importer.WrittenSettings(), importer.SavedSettings(), common, layout, unwritten,
+            bool texture = sectionType == "TextureImporter";
+            var layout = texture ? ImporterLayout.ForTexture(TextureTemplate()) : ImporterLayout.Of(sectionType);
+            var written = Rewritten(text, sectionType, importer.WrittenSettings(), importer.SavedSettings(), common, layout, unwritten,
                 out var older, out bool laidOut, importer is TextureImporter oldestRead && oldestRead.ReadAsOldestChanged);
             importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
             if (older.Count > 0)
@@ -129,7 +135,7 @@ namespace Unbound.Runtime
             if (written == null) return false;
             // The importer then holds the settings as written (its getters and the import read
             // them, a later save compares with them).
-            if (laidOut && UnityYamlText.ParseTopLevel(written).Get(importer.m_SettingsType) is { } savedSection)
+            if (laidOut && UnityYamlText.ParseTopLevel(written).Get(sectionType) is { } savedSection)
             {
                 importer.m_Settings = savedSection.ToNode();
                 importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
@@ -1011,6 +1017,7 @@ namespace Unbound.Runtime
         {
             if (string.IsNullOrEmpty(importer)) return null;
             if (s_Layouts.TryGetValue(importer, out var known)) return known;
+            if (!Native.IsReady) return null;
             using var reply = System.Text.Json.JsonDocument.Parse(Native.Call("importer-layout",
                 System.Text.Json.JsonSerializer.Serialize(new { importer })));
             var section = reply.RootElement.GetProperty("section");

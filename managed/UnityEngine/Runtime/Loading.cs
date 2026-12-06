@@ -2495,8 +2495,9 @@ namespace Unbound.Runtime
             // A loaded imported 2D (or layered) texture: the new import (its texels, what its
             // postprocessors set) is made under its renderer handle, which materials and sprites bind.
             var texture = ImportedTextureOf(loaded);
-            var layeredHandle = texture != null ? texture.m_NativeHandle : ImportedLayeredTextureHandleOf(loaded);
-            if (layeredHandle != 0) s_ReimportTextureHandles[guid] = layeredHandle;
+            var layeredTexture = texture == null ? ImportedLayeredTextureOf(loaded) : null;
+            var sharedTexture = (Texture)texture ?? layeredTexture;
+            if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
             try { (fresh, registered) = ReadFileAgain(guid); }
@@ -2508,10 +2509,17 @@ namespace Unbound.Runtime
             string refused = fresh == null ? "its file no longer imports" : null;
             // A failed import may have uploaded into the texture's handle: the texture takes what its
             // file imports to again, without postprocessors (said).
-            if (fresh == null && texture != null)
+            if (fresh == null && sharedTexture != null)
             {
-                texture.IncrementUpdateCount();
-                if (texture.ReloadImported()) refused += " (its texture takes the file's import again, without its postprocessors)";
+                sharedTexture.IncrementUpdateCount();
+                bool reloaded = sharedTexture switch
+                {
+                    Texture2D t2d => t2d.ReloadImported(),
+                    Texture2DArray arr => arr.ReloadImported(),
+                    Texture3D vol => vol.ReloadImported(),
+                    _ => false,
+                };
+                if (reloaded) refused += " (its texture takes the file's import again, without its postprocessors)";
             }
             if (fresh != null)
             {
@@ -2540,7 +2548,7 @@ namespace Unbound.Runtime
             if (refused != null)
             {
                 // The new import is in the texture's renderer handle already: the texture takes it.
-                string shared = texture != null && fresh != null ? TakeSharedTexture(texture, fresh) : null;
+                string shared = sharedTexture != null && fresh != null ? TakeSharedTexture(sharedTexture, fresh) : null;
                 Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its loaded objects keep their old content{shared}: {refused}");
                 if (fresh != null) DestroyFresh(fresh, registered);
                 return false;
@@ -2738,22 +2746,24 @@ namespace Unbound.Runtime
             loaded.Objects.TryGetValue(AssetImporters.Texture2DFileId, out var o) && o is Texture2D t && !t.m_Destroyed
                 && t.m_NativeHandle != 0 && t.IsImported && !t.IsGenerated ? t : null;
 
-        /// <summary>The renderer handle of a loaded imported <see cref="Texture2DArray"/> or
-        /// <see cref="Texture3D"/>, or 0.</summary>
-        static ulong ImportedLayeredTextureHandleOf(LoadedFile loaded)
+        /// <summary>The loaded imported <see cref="Texture2DArray"/> or <see cref="Texture3D"/>
+        /// of a texture file (alive, under a renderer handle), or null.</summary>
+        static Texture ImportedLayeredTextureOf(LoadedFile loaded)
         {
-            if (!Compat.AssetPostprocessorParityMeasured) return 0;
+            if (!Compat.AssetPostprocessorParityMeasured) return null;
             if (loaded.Objects.TryGetValue(AssetImporters.Texture2DArrayFileId, out var a) && a is Texture2DArray arr
                 && !arr.m_Destroyed && arr.m_NativeHandle != 0 && arr.IsImported)
-                return arr.m_NativeHandle;
+                return arr;
             if (loaded.Objects.TryGetValue(AssetImporters.Texture3DFileId, out var v) && v is Texture3D vol
                 && !vol.m_Destroyed && vol.m_NativeHandle != 0 && vol.IsImported)
-                return vol.m_NativeHandle;
-            return 0;
+                return vol;
+            return null;
         }
 
         /// <summary>Replaces a model's <see cref="AnimationClip"/> sub-assets from its current
-        /// native import (after <c>OnPreprocessAnimation</c> changed its clip settings).</summary>
+        /// native import (after <c>OnPreprocessAnimation</c> changed its clip settings), and
+        /// refreshes any Legacy <see cref="Animation"/> component on the root so its clip
+        /// references point to the reloaded clips.</summary>
         internal static void ReloadModelClips(LoadedFile file)
         {
             if (file == null || string.IsNullOrEmpty(file.Guid) || !Native.IsReady) return;
@@ -2779,8 +2789,14 @@ namespace Unbound.Runtime
             }
             foreach (var clip in oldClips)
                 if (!clip.m_Destroyed) Object.DestroyImmediate(clip, true);
+            YDocument legacyAnimDoc = null;
             foreach (var doc in documents)
             {
+                if (doc.ClassId == 111)
+                {
+                    legacyAnimDoc ??= doc;
+                    continue;
+                }
                 if (doc.ClassId != 74) continue;
                 AnimationClip clip;
                 using (ObjectRegistry.AsAssets())
@@ -2795,19 +2811,38 @@ namespace Unbound.Runtime
                 file.Objects[doc.FileId] = clip;
                 RegisterObject(file.Guid, doc.FileId, clip);
             }
+            if (legacyAnimDoc != null && file.MainObject is GameObject root && root.GetComponent<Animation>() is Animation anim)
+                anim.ReadSerialized(legacyAnimDoc.Body, file);
             RecordFileRoles(file);
         }
 
         /// <summary>A refused reimport whose new import was made under the loaded texture's handle:
         /// the texture takes it (its renderer data is the new import's already); an object of
         /// another type in its place leaves the handle to it. What to add to the warning.</summary>
-        static string TakeSharedTexture(Texture2D texture, LoadedFile fresh)
+        static string TakeSharedTexture(Texture texture, LoadedFile fresh)
         {
-            fresh.Objects.TryGetValue(AssetImporters.Texture2DFileId, out var copy);
-            if (copy is Texture2D t && t.m_NativeHandle == texture.m_NativeHandle)
+            if (texture is Texture2D t2d
+                && fresh.Objects.TryGetValue(AssetImporters.Texture2DFileId, out var copy2d)
+                && copy2d is Texture2D fresh2d && fresh2d.m_NativeHandle == t2d.m_NativeHandle)
             {
-                texture.IncrementUpdateCount();
-                texture.TakeImport(t);
+                t2d.IncrementUpdateCount();
+                t2d.TakeImport(fresh2d);
+                return " (its texture takes the new import)";
+            }
+            if (texture is Texture2DArray arr
+                && fresh.Objects.TryGetValue(AssetImporters.Texture2DArrayFileId, out var copyArr)
+                && copyArr is Texture2DArray freshArr && freshArr.m_NativeHandle == arr.m_NativeHandle)
+            {
+                arr.IncrementUpdateCount();
+                arr.TakeImport(freshArr);
+                return " (its texture takes the new import)";
+            }
+            if (texture is Texture3D vol
+                && fresh.Objects.TryGetValue(AssetImporters.Texture3DFileId, out var copyVol)
+                && copyVol is Texture3D freshVol && freshVol.m_NativeHandle == vol.m_NativeHandle)
+            {
+                vol.IncrementUpdateCount();
+                vol.TakeImport(freshVol);
                 return " (its texture takes the new import)";
             }
             foreach (var o in fresh.Objects.Values)
@@ -2845,6 +2880,18 @@ namespace Unbound.Runtime
                     texture.IncrementUpdateCount();
                     if (texture.TakeImport((Texture2D)pair.Key) is string why)
                         Debug.LogWarning($"Unbound: {path} was imported again; its texture '{texture.name}' {why}");
+                }
+                else if (Compat.AssetPostprocessorParityMeasured && pair.Value is Texture2DArray array)
+                {
+                    array.IncrementUpdateCount();
+                    if (array.TakeImport((Texture2DArray)pair.Key) is string why)
+                        Debug.LogWarning($"Unbound: {path} was imported again; its texture '{array.name}' {why}");
+                }
+                else if (Compat.AssetPostprocessorParityMeasured && pair.Value is Texture3D volume)
+                {
+                    volume.IncrementUpdateCount();
+                    if (volume.TakeImport((Texture3D)pair.Key) is string why)
+                        Debug.LogWarning($"Unbound: {path} was imported again; its texture '{volume.name}' {why}");
                 }
                 else if (Compat.ImporterReimportMeasured && pair.Value is Shader shader)
                 {

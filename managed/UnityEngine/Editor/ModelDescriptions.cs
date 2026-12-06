@@ -88,7 +88,7 @@ namespace UnityEditor.AssetImporters
         [Unbound.EditorFaithful(NoCurves)]
         public bool HasAnimationCurve(string propertyName) => false;
 
-        const string NoCurves = "camera property animation curves are not imported yet";
+        const string NoCurves = "camera property animation is not imported; the model importer warns when the file has some";
     }
 
     /// <summary>A light of an imported model as its source file describes it: named float, int,
@@ -128,6 +128,6 @@ namespace UnityEditor.AssetImporters
         [Unbound.EditorFaithful(NoCurves)]
         public bool HasAnimationCurve(string propertyName) => false;
 
-        const string NoCurves = "light property animation curves are not imported yet";
+        const string NoCurves = "light property animation is not imported; the model importer warns when the file has some";
     }
 }

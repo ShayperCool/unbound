@@ -813,67 +813,52 @@ namespace UnityEditor
         /// with the texture readable (pixel and sampler edits are uploaded and kept, then
         /// readability is restored; matches Unity 6000.0.71f1,
         /// <c>tests/projects/assetpostprocessors2</c>).</summary>
-        internal static void PostprocessTexture2DArray(string path, Texture2DArray texture)
-        {
-            if (!Compat.AssetPostprocessorParityMeasured)
-            {
-                EndSession(path);
-                return;
-            }
-            if (EditorInitialization.DeferPostprocess(() => { if (texture != null) PostprocessTexture2DArray(path, texture); else EndSession(path); })) return;
-            using var callbacks = AssetDatabaseRuntime.ImportCallbacks(Native.IsReady ? AssetDatabase.AssetPathToGUID(path) : null);
-            var hooks = Hooks("OnPostprocessTexture2DArray", typeof(Texture2DArray));
-            if (hooks.Count == 0)
-            {
-                EndSession(path);
-                return;
-            }
-            var session = Session(path);
-            bool readable = texture.m_Readable;
-            texture.m_Readable = true;
-            try { AssetPostprocessorHooks.Run(hooks, session, new object[] { texture }); }
-            finally
-            {
-                if (texture.m_Pixels != null)
-                {
-                    try { texture.ApplyQuietly(false, !readable); }
-                    catch (Exception e) { Debug.LogException(e, texture); }
-                }
-                texture.m_Readable = readable;
-                EndSession(path);
-            }
-        }
+        internal static void PostprocessTexture2DArray(string path, Texture2DArray texture) =>
+            PostprocessLayeredTexture(path, texture, "OnPostprocessTexture2DArray",
+                t => t.m_Readable, (t, r) => t.m_Readable = r, t => t.m_Pixels != null,
+                (t, makeUnreadable) => t.ApplyQuietly(false, makeUnreadable));
 
         /// <summary>A 3D texture's postprocessors as it loads: OnPostprocessTexture3D with the
         /// texture readable (pixel and sampler edits are uploaded and kept, then readability is
         /// restored; matches Unity 6000.0.71f1, <c>tests/projects/assetpostprocessors2</c>).</summary>
-        internal static void PostprocessTexture3D(string path, Texture3D texture)
+        internal static void PostprocessTexture3D(string path, Texture3D texture) =>
+            PostprocessLayeredTexture(path, texture, "OnPostprocessTexture3D",
+                t => t.m_Readable, (t, r) => t.m_Readable = r, t => t.m_Pixels != null,
+                (t, makeUnreadable) => t.ApplyQuietly(false, makeUnreadable));
+
+        static void PostprocessLayeredTexture<T>(string path, T texture, string hookName,
+            Func<T, bool> getReadable, Action<T, bool> setReadable, Func<T, bool> hasPixels,
+            Action<T, bool> applyQuietly) where T : Texture
         {
             if (!Compat.AssetPostprocessorParityMeasured)
             {
                 EndSession(path);
                 return;
             }
-            if (EditorInitialization.DeferPostprocess(() => { if (texture != null) PostprocessTexture3D(path, texture); else EndSession(path); })) return;
+            if (EditorInitialization.DeferPostprocess(() =>
+            {
+                if (texture != null) PostprocessLayeredTexture(path, texture, hookName, getReadable, setReadable, hasPixels, applyQuietly);
+                else EndSession(path);
+            })) return;
             using var callbacks = AssetDatabaseRuntime.ImportCallbacks(Native.IsReady ? AssetDatabase.AssetPathToGUID(path) : null);
-            var hooks = Hooks("OnPostprocessTexture3D", typeof(Texture3D));
+            var hooks = Hooks(hookName, typeof(T));
             if (hooks.Count == 0)
             {
                 EndSession(path);
                 return;
             }
             var session = Session(path);
-            bool readable = texture.m_Readable;
-            texture.m_Readable = true;
+            bool readable = getReadable(texture);
+            setReadable(texture, true);
             try { AssetPostprocessorHooks.Run(hooks, session, new object[] { texture }); }
             finally
             {
-                if (texture.m_Pixels != null)
+                if (hasPixels(texture))
                 {
-                    try { texture.ApplyQuietly(false, !readable); }
+                    try { applyQuietly(texture, !readable); }
                     catch (Exception e) { Debug.LogException(e, texture); }
                 }
-                texture.m_Readable = readable;
+                setReadable(texture, readable);
                 EndSession(path);
             }
         }

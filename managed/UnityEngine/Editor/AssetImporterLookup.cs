@@ -112,7 +112,8 @@ namespace UnityEditor
                 return FromMeta(path, guid, "NativeFormatImporter", new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() });
             var settings = Native.LoadDocuments("meta:" + guid);
             if (settings.Count == 0) return null;
-            var typeName = settings[0].TypeName;
+            var metaSection = settings[0].TypeName;
+            var typeName = metaSection;
             // A ScriptedImporter that does not import the file: the extension's own importer is
             // the asset's (tests/projects/importselfload asset.Mismatch.json).
             if (typeName == "ScriptedImporter" && settings[0].Body.Ref("script") is var script
@@ -128,7 +129,9 @@ namespace UnityEditor
             {
                 typeName = "ShaderIncludeImporter";
             }
-            return FromMeta(path, guid, typeName, settings[0].Body);
+            var importer = FromMeta(path, guid, typeName, settings[0].Body);
+            if (importer != null && metaSection != typeName) importer.m_MetaSectionName = metaSection;
+            return importer;
         }
 
         /// <summary>The importer a .meta's importer section (<paramref name="typeName"/>:
