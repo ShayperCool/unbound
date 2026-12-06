@@ -930,7 +930,8 @@ namespace UnityEngine
             {
                 int origin = i < aligned ? count - prefix + i - start : i - aligned;
                 m_Particles[i].m_CustomRun = m_CustomRun;
-                StartTrail(ref m_Particles[i], simulate ? m_SlotPoints[aligned + origin] : null);
+                StartTrail(ref m_Particles[i], simulate ? m_SlotPoints[aligned + origin] : null,
+                    seedInitialPoint: !simulate && Compat.ParticleTrailsAndBakeMeasured);
             }
             // Particles a step's births replace fire their Death sub-emitters; those an Emit call
             // replaces do not (6000.0.71f1, tests/projects/particlerandom ring/pause/ratedeath, deathsub).

@@ -1243,6 +1243,7 @@ namespace UnityEngine
         /// <summary>Starts a new playback from time 0, keeping the particles that are alive.</summary>
         internal void Restart(bool prewarm)
         {
+            if (Compat.ParticleTrailsAndBakeMeasured) ReservePlayParticleCapacity();
             m_StartedByParent = false;
             if (m_Count == 0) m_ScriptRotation3D = m_ScriptSize3D = false;
             BeginPlaybackRandom();
@@ -1750,6 +1751,11 @@ namespace UnityEngine
         void NoteMostParticles()
         {
             if (m_Count > m_MostParticles) m_MostParticles = m_Count;
+            if (Compat.ParticleTrailsAndBakeMeasured && m_Count > 0)
+            {
+                int aligned = (m_Count + 31) & ~31;
+                if (aligned > m_ParticleBufferCapacity) m_ParticleBufferCapacity = aligned;
+            }
         }
 
         void Reserve(int count)
