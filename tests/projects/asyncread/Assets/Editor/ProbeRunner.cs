@@ -29,6 +29,16 @@ public static class ProbeRunner
         EditorApplication.update += Tick;
     }
 
+    /// <summary>Explicit entry point used on macOS windowed captures via <c>-executeMethod</c>.</summary>
+    public static void Record()
+    {
+        EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
+        foreach (var view in Resources.FindObjectsOfTypeAll<SceneView>()) view.Close();
+        PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
+        PlayModeWindow.SetCustomRenderingResolution(320, 240, "probe");
+        EditorApplication.EnterPlaymode();
+    }
+
     static void Begin()
     {
         int ticks = 0;

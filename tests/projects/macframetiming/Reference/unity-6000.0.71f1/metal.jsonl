@@ -1,0 +1,37 @@
+{"k":"metal.device","v":"Metal"}
+{"k":"timing.enabled","v":true}
+{"k":"timing.cpuFrequency","v":999999999}
+{"k":"timing.gpuFrequency","v":1000000000}
+{"k":"timing.vsyncsPositive","v":true}
+{"k":"timing.vsyncsEqualsRoundedRefresh","v":true}
+{"k":"timing.zeroFrames","v":0}
+{"k":"timing.default","v":"cpu0 main0 waitNonNeg:True render0 gpu0 start0 submit0 present0 complete0 ordered:True completeEqPresent:True scale:0x0 sync:0"}
+{"k":"timing.autoCaptureWithoutCall","v":true}
+{"k":"timing.captureNoEffect","v":true}
+{"k":"timing.growsAtMostOnePerFrame","v":true}
+{"k":"timing.countAfter15","v":8}
+{"k":"timing.countOf2","v":2}
+{"k":"timing.newestFirst","v":true}
+{"k":"timing.latestSpanUnderOneSecond","v":true}
+{"k":"timing.vSync1.latest","v":"cpu+ main+ waitNonNeg:True render+ gpu+ start+ submit+ present+ complete+ ordered:True completeEqPresent:True scale:1x1 sync:1"}
+{"k":"timing.vSync1.vsyncsEqualsRoundedRefresh","v":true}
+{"k":"timing.vSync0.latest","v":"cpu+ main+ waitNonNeg:True render+ gpu+ start+ submit+ present+ complete+ ordered:True completeEqPresent:True scale:1x1 sync:1"}
+{"k":"timing.vSync0.vsyncsEqualsRoundedRefresh","v":true}
+{"k":"timing.vSync2.latest","v":"cpu+ main+ waitNonNeg:True render+ gpu+ start+ submit+ present+ complete+ ordered:True completeEqPresent:True scale:1x1 sync:1"}
+{"k":"timing.vSync2.vsyncsEqualsRoundedRefresh","v":true}
+{"k":"timing.resizedScale","v":"0.5x0.75"}
+{"k":"timing.restoredScale","v":"1x1"}
+{"k":"gpu.idleAllPositive","v":true}
+{"k":"gpu.idleCompleteEqPresent","v":true}
+{"k":"gpu.heavyAllPositive","v":true}
+{"k":"gpu.heavyCompleteEqPresent","v":true}
+{"k":"gpu.heavyMedianGtIdleMedian","v":true}
+{"k":"timing.capacity","v":32}
+{"k":"timing.longFrameNewestAfter","v":4}
+{"k":"timing.longFrameIndexAfter10","v":6}
+{"k":"timing.ringMonotonicNewestFirst","v":true}
+{"k":"timing.ringAllOrdered","v":true}
+{"k":"timing.ringAllGpuPositive","v":true}
+{"k":"timing.ringAllWaitNonNeg","v":true}
+{"k":"timing.ringAllSyncOne","v":true}
+{"k":"complete","v":true}
