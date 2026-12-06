@@ -19,6 +19,22 @@ namespace UnityEngine.Tests
     [UxmlElement("CustomAliasMlv")]
     public partial class TestAliasMultiColumnView : MultiColumnListView { }
 
+    [UxmlElement("BoundedNestedCloneElement")]
+    public partial class BoundedNestedCloneElement : VisualElement
+    {
+        internal static VisualTreeAsset s_Asset;
+        internal static int s_Remaining;
+
+        public BoundedNestedCloneElement()
+        {
+            if (s_Remaining > 0 && s_Asset != null)
+            {
+                s_Remaining--;
+                Add(s_Asset.Instantiate());
+            }
+        }
+    }
+
     [Collection("UXML custom controls")]
     public class UitkMacosContextAndUxmlColumnsTests
     {
@@ -772,6 +788,30 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(cycleAGuid);
                 Unbound.Runtime.AssetDatabaseRuntime.Invalidate(cycleBGuid);
                 Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(cycleBGuid);
+            }
+
+            // Custom [UxmlElement] constructor performing a bounded nested Instantiate() on the same
+            // asset must still populate both outer and nested containers.
+            var boundedVta = ImportUxml("BoundedNested", @"
+                <UnityEngine.Tests.BoundedNestedCloneElement name=""outer"" />
+                <ui:Label name=""sibling"" text=""ok"" />");
+            BoundedNestedCloneElement.s_Asset = boundedVta;
+            BoundedNestedCloneElement.s_Remaining = 1;
+            try
+            {
+                var nestedRoot = boundedVta.Instantiate();
+                Assert.Equal(2, nestedRoot.childCount);
+                var outerEl = nestedRoot.Q<BoundedNestedCloneElement>("outer");
+                Assert.NotNull(outerEl);
+                var innerContainer = Assert.Single(outerEl.Children());
+                Assert.Equal(2, innerContainer.childCount);
+                Assert.NotNull(innerContainer.Q<BoundedNestedCloneElement>("outer"));
+                Assert.NotNull(innerContainer.Q<Label>("sibling"));
+            }
+            finally
+            {
+                BoundedNestedCloneElement.s_Asset = null;
+                BoundedNestedCloneElement.s_Remaining = 0;
             }
         }
 

@@ -34,6 +34,7 @@ namespace Unbound.UIElements
             "Multiple UxmlObjects Found for UxmlObjectReference Field {0}. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list.";
 
         static readonly Uri s_ProjectRootUri = new UriBuilder("project", string.Empty).Uri;
+        [ThreadStatic] static HashSet<VisualTreeAsset> s_ActiveColumnTemplates;
 
         internal static bool IsMultiColumnObjectType(Type type) =>
             type != null && (typeof(Columns).IsAssignableFrom(type)
@@ -509,8 +510,17 @@ namespace Unbound.UIElements
             if (columnsNode != null)
             {
                 var columns = ReadColumns(asset, columnsNode, columnsType);
-                if (element is MultiColumnListView mlv) mlv.UaSetColumnsFromUxml(columns);
-                else if (element is MultiColumnTreeView mtv) mtv.UaSetColumnsFromUxml(columns);
+                var active = s_ActiveColumnTemplates ??= new HashSet<VisualTreeAsset>(ReferenceEqualityComparer.Instance);
+                bool added = asset != null && active.Add(asset);
+                try
+                {
+                    if (element is MultiColumnListView mlv) mlv.UaSetColumnsFromUxml(columns);
+                    else if (element is MultiColumnTreeView mtv) mtv.UaSetColumnsFromUxml(columns);
+                }
+                finally
+                {
+                    if (added) active.Remove(asset);
+                }
             }
         }
 
@@ -596,7 +606,7 @@ namespace Unbound.UIElements
                         if (tpl != null)
                         {
                             col.headerTemplate = tpl;
-                            col.makeHeader = () => tpl.Instantiate();
+                            col.makeHeader = () => InstantiateColumnTemplate(tpl);
                         }
                         break;
                     }
@@ -606,13 +616,21 @@ namespace Unbound.UIElements
                         if (tpl != null)
                         {
                             col.cellTemplate = tpl;
-                            col.makeCell = () => tpl.Instantiate();
+                            col.makeCell = () => InstantiateColumnTemplate(tpl);
                         }
                         break;
                     }
                 }
             }
             return col;
+        }
+
+        static VisualElement InstantiateColumnTemplate(VisualTreeAsset tpl)
+        {
+            var active = s_ActiveColumnTemplates ??= new HashSet<VisualTreeAsset>(ReferenceEqualityComparer.Instance);
+            if (!active.Add(tpl)) return new TemplateContainer(tpl.name, tpl);
+            try { return tpl.Instantiate(); }
+            finally { active.Remove(tpl); }
         }
 
         static SortColumnDescriptions ReadSortColumnDescriptions(UxmlNode node, Type type)
