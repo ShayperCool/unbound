@@ -526,9 +526,29 @@ namespace UnityEngine
         /// texture or level copies the blocks, also to the CPU when both keep blocks (from an
         /// unreadable import too); a region copies on the GPU alone and must lie on block
         /// boundaries (else nothing is copied).</summary>
+        /// <summary>Whether a block-compressed texture falls back to decoded RGBA8 storage on the
+        /// GPU (for example ASTC LDR on desktop GPUs without hardware ASTC sampling), so a whole
+        /// GPU copy between it and an RGBA8 texture succeeds on the GPU while CPU blocks stay
+        /// untouched (Unity 6000.0.71f1, tests/projects/texturecompression AndroidASTC
+        /// copy.dxt1torgba32.gpu).</summary>
+        bool GpuDecodedRgba8Fallback =>
+            SourceBlocks && !SourceCrunch
+            && BlockFormats.IsAstc(m_SourceFormat.Value) && !BlockFormats.IsAstcHdr(m_SourceFormat.Value)
+            && !SystemInfo.IsFormatSupported(graphicsFormat, GraphicsFormatUsage.Sample);
+
+        static bool IsRgba8Uncompressed(Texture2D t) =>
+            !t.SourceBlocks && (t.m_Format == TextureFormat.RGBA32 || t.m_Format == TextureFormat.ARGB32 || t.m_Format == TextureFormat.BGRA32);
+
         internal static void CopyBlocks(Texture2D src, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight,
             Texture2D dst, int dstMip, int dstX, int dstY, Action gpuCopy, bool allLevels = false)
         {
+            if (srcWidth < 0 && src.ValidMip(srcMip) && dst.ValidMip(dstMip)
+                && ((src.GpuDecodedRgba8Fallback && IsRgba8Uncompressed(dst))
+                    || (dst.GpuDecodedRgba8Fallback && IsRgba8Uncompressed(src))))
+            {
+                gpuCopy();
+                return;
+            }
             if (!ValidateBlockCopy(src, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstMip, dstX, dstY)) return;
             if (srcWidth >= 0) { gpuCopy(); return; }
             if (!CopyBlockData(src, srcMip, dst, dstMip, allLevels)) return;

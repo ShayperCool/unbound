@@ -420,13 +420,15 @@ void store_image_block(
 						data_ai = swizzle_table[swz.a];
 					}
 
-					// Errors are NaN encoded - convert to magenta error color
+					// Errors are NaN encoded - convert to opaque white (matches Unity 6000.0.71f1
+					// LDR ASTC decoding of invalid blocks, tests/projects/texturecompression
+					// AndroidASTC write.*).
 					// Branch is OK here - it is almost never true so predicts well
 					vmask nan_mask = data_r != data_r;
 					if (any(nan_mask))
 					{
 						data_ri = select(data_ri, vint(0xFF), nan_mask);
-						data_gi = select(data_gi, vint(0x00), nan_mask);
+						data_gi = select(data_gi, vint(0xFF), nan_mask);
 						data_bi = select(data_bi, vint(0xFF), nan_mask);
 						data_ai = select(data_ai, vint(0xFF), nan_mask);
 					}

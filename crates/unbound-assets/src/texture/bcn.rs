@@ -758,8 +758,19 @@ pub(super) fn decode_block_into(
             decode_steps(&block[..8], texels, 0);
             decode_steps(&block[8..], texels, 1);
         }
+        BlockFormat::Bc6h => {
+            let mut rgb = [0.0f32; 16 * 3];
+            bc6h_block_f32(block, &mut rgb);
+            for (t, pixel) in texels.iter_mut().zip(rgb.chunks_exact(3)) {
+                *t = [
+                    (pixel[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (pixel[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (pixel[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    255,
+                ];
+            }
+        }
         BlockFormat::Bc7
-        | BlockFormat::Bc6h
         | BlockFormat::Etc1
         | BlockFormat::Etc2Rgb
         | BlockFormat::Etc2Rgba1
@@ -767,7 +778,6 @@ pub(super) fn decode_block_into(
             let mut image = [0u32; 16];
             match format {
                 BlockFormat::Bc7 => texture2ddecoder::decode_bc7_block(block, &mut image),
-                BlockFormat::Bc6h => texture2ddecoder::decode_bc6_block(block, &mut image, false),
                 // ETC1 blocks are ETC2 blocks without the overflowing modes.
                 BlockFormat::Etc1 | BlockFormat::Etc2Rgb => {
                     texture2ddecoder::decode_etc2_rgb_block(block, &mut image)
@@ -1659,4 +1669,24 @@ fn editor_compress_level_honors_quality_setting() {
         compress_editor_level(BlockFormat::Astc4x4, &gradient, 8, 8, 100, true, 0, true);
     assert_eq!(astc_fast.len(), BlockFormat::Astc4x4.level_size(8, 8));
     assert_ne!(astc_fast, astc_best);
+}
+
+#[test]
+fn bc6h_decode_level_matches_float_decoder() {
+    // Mode-14 unsigned BC6H block (16.4 endpoints); matches Unity 6000.0.71f1 GetPixels32.
+    let block = [
+        0x6f, 0xd2, 0x6c, 0xce, 0x04, 0x0f, 0x3c, 0x70, 0x13, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11,
+    ];
+    let bytes = decode_level(BlockFormat::Bc6h, &block, 4, 4);
+    let floats = decode_bc6h_f32(&block, 4, 4);
+    assert_eq!(&bytes[..4], &[234, 208, 170, 255]);
+    for i in 0..16 {
+        let f = &floats[i * 4..i * 4 + 4];
+        let b = &bytes[i * 4..i * 4 + 4];
+        assert_eq!(b[0], (f[0].clamp(0.0, 1.0) * 255.0) as u8);
+        assert_eq!(b[1], (f[1].clamp(0.0, 1.0) * 255.0) as u8);
+        assert_eq!(b[2], (f[2].clamp(0.0, 1.0) * 255.0) as u8);
+        assert_eq!(b[3], 255);
+    }
 }
