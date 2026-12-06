@@ -1132,6 +1132,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         "cursor" => crate::cursor::set(request),
         "vsync" => crate::presentation::set(request),
         "display-info" => crate::display::query(request),
+        "mac-system-info" => crate::mac_sysinfo::query_system_info(),
+        "mac-battery" => crate::mac_sysinfo::query_battery(),
         "keyboard-configuration" => Ok(crate::keyboard_config::snapshot()),
         "gamepads-poll" => {
             #[derive(serde::Deserialize)]
