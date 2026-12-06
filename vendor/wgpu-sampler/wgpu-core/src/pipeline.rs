@@ -997,6 +997,7 @@ impl RenderPipeline {
                     resolves: ArrayVec::new(),
                     depth_stencil: None,
                 },
+                packed_colors: ArrayVec::new(),
                 sample_count: 0,
                 multiview_mask: None,
             },

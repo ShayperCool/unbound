@@ -311,8 +311,10 @@ and adds `hal::metal::Device::create_packed_texture` and `create_packed_render_p
 `wgpu-core` and `wgpu` expose opt-in `Device::supports_metal_packed_formats`,
 `Device::create_texture_metal_packed` (requiring logical format `TextureFormat::Rg8Unorm`, whose
 2-byte block copy size matches 16-bit packed texels), and
-`Device::create_render_pipeline_metal_packed`. Ordinary textures, views, pipelines, and all
-non-Metal backends remain unchanged.
+`Device::create_render_pipeline_metal_packed`, and carry `metal_packed` through `Texture`,
+`RenderPassContext`, MSAA resolve validation, and `copy_texture_to_texture` validation so ordinary
+`Rg8Unorm` and packed targets/pipelines cannot be mismatched. Ordinary textures, views, pipelines,
+and all non-Metal backends remain unchanged.
 
 Measured on macOS arm64 Metal against Unity 6000.0.71f1 (`tests/projects/samplerstates` `Packed.*`
 and `tests/projects/textureformats` Metal profiles).

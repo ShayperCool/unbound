@@ -1405,7 +1405,9 @@ pub(super) fn copy_texture_to_texture(
     let dst_fmt_no_srgb = dst_texture.desc.format.remove_srgb_suffix();
     let planar_split_ok = src_fmt_no_srgb.is_multi_planar_format()
         && src_fmt_no_srgb.aspect_specific_format(source.aspect) == Some(dst_fmt_no_srgb);
-    if src_fmt_no_srgb != dst_fmt_no_srgb && !planar_split_ok {
+    if (src_fmt_no_srgb != dst_fmt_no_srgb && !planar_split_ok)
+        || src_texture.metal_packed != dst_texture.metal_packed
+    {
         return Err(TransferError::TextureFormatsNotCopyCompatible {
             src_format: src_texture.desc.format,
             dst_format: dst_texture.desc.format,

@@ -1,3 +1,64 @@
+diff --git a/wgpu-core/src/command/bundle.rs b/wgpu-core/src/command/bundle.rs
+index e34b3fc6b..a26876560 100644
+--- a/wgpu-core/src/command/bundle.rs
++++ b/wgpu-core/src/command/bundle.rs
+@@ -276,6 +276,7 @@ impl RenderBundleEncoder {
+                     resolves: ArrayVec::new(),
+                     depth_stencil: desc.depth_stencil.map(|ds| ds.format),
+                 },
++                packed_colors: ArrayVec::new(),
+                 sample_count: desc.sample_count,
+                 multiview_mask: desc.multiview,
+             },
+diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
+index 75a150c47..c18a2083a 100644
+--- a/wgpu-core/src/command/render.rs
++++ b/wgpu-core/src/command/render.rs
+@@ -1573,7 +1573,9 @@ impl RenderPassInfo {
+                         dst: resolve_view.samples,
+                     });
+                 }
+-                if color_view.desc.format != resolve_view.desc.format {
++                if color_view.desc.format != resolve_view.desc.format
++                    || color_view.parent.metal_packed != resolve_view.parent.metal_packed
++                {
+                     return Err(RenderPassErrorInner::MismatchedResolveTextureFormat {
+                         location: resolve_location,
+                         src: color_view.desc.format,
+@@ -1661,8 +1663,18 @@ impl RenderPassInfo {
+                 .map(|at| at.view.desc.format),
+         };
+ 
++        let packed_colors = color_attachments
++            .iter()
++            .map(|at| {
++                at.as_ref().map_or(hal::MetalPackedFormat::None, |at| {
++                    at.view.parent.metal_packed
++                })
++            })
++            .collect();
++
+         let context = RenderPassContext {
+             attachments: attachment_formats,
++            packed_colors,
+             sample_count,
+             multiview_mask,
+         };
+diff --git a/wgpu-core/src/command/transfer.rs b/wgpu-core/src/command/transfer.rs
+index 98865d707..37df3ad72 100644
+--- a/wgpu-core/src/command/transfer.rs
++++ b/wgpu-core/src/command/transfer.rs
+@@ -1405,7 +1405,9 @@ pub(super) fn copy_texture_to_texture(
+     let dst_fmt_no_srgb = dst_texture.desc.format.remove_srgb_suffix();
+     let planar_split_ok = src_fmt_no_srgb.is_multi_planar_format()
+         && src_fmt_no_srgb.aspect_specific_format(source.aspect) == Some(dst_fmt_no_srgb);
+-    if src_fmt_no_srgb != dst_fmt_no_srgb && !planar_split_ok {
++    if (src_fmt_no_srgb != dst_fmt_no_srgb && !planar_split_ok)
++        || src_texture.metal_packed != dst_texture.metal_packed
++    {
+         return Err(TransferError::TextureFormatsNotCopyCompatible {
+             src_format: src_texture.desc.format,
+             dst_format: dst_texture.desc.format,
 diff --git a/wgpu-core/src/device/global.rs b/wgpu-core/src/device/global.rs
 index c00671ae0..8d853c1a4 100644
 --- a/wgpu-core/src/device/global.rs
@@ -107,8 +168,60 @@ index c00671ae0..8d853c1a4 100644
  
              let id = fid.assign(pipeline);
              api_log!("Device::create_render_pipeline -> {id:?}");
+diff --git a/wgpu-core/src/device/mod.rs b/wgpu-core/src/device/mod.rs
+index a38020d85..ef309581f 100644
+--- a/wgpu-core/src/device/mod.rs
++++ b/wgpu-core/src/device/mod.rs
+@@ -61,6 +61,8 @@ impl<T: PartialEq> Eq for AttachmentData<T> {}
+ #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+ pub(crate) struct RenderPassContext {
+     pub attachments: AttachmentData<TextureFormat>,
++    #[cfg_attr(feature = "serde", serde(skip))]
++    pub packed_colors: ArrayVec<hal::MetalPackedFormat, { hal::MAX_COLOR_ATTACHMENTS }>,
+     pub sample_count: u32,
+     pub multiview_mask: Option<NonZeroU32>,
+ }
+@@ -73,6 +75,7 @@ impl Default for RenderPassContext {
+                 resolves: ArrayVec::new(),
+                 depth_stencil: None,
+             },
++            packed_colors: ArrayVec::new(),
+             sample_count: Default::default(),
+             multiview_mask: Default::default(),
+         }
+@@ -144,6 +147,30 @@ impl RenderPassContext {
+                 res: res.error_ident(),
+             });
+         }
++        let max_packed = self.packed_colors.len().max(other.packed_colors.len());
++        let packed_mismatch: Vec<usize> = (0..max_packed)
++            .filter(|&idx| {
++                let left = self
++                    .packed_colors
++                    .get(idx)
++                    .copied()
++                    .unwrap_or(hal::MetalPackedFormat::None);
++                let right = other
++                    .packed_colors
++                    .get(idx)
++                    .copied()
++                    .unwrap_or(hal::MetalPackedFormat::None);
++                left != right
++            })
++            .collect();
++        if !packed_mismatch.is_empty() {
++            return Err(RenderPassCompatibilityError::IncompatibleColorAttachment {
++                indices: packed_mismatch,
++                expected: self.attachments.colors.iter().cloned().collect(),
++                actual: other.attachments.colors.iter().cloned().collect(),
++                res: res.error_ident(),
++            });
++        }
+         if self.attachments.depth_stencil != other.attachments.depth_stencil {
+             return Err(
+                 RenderPassCompatibilityError::IncompatibleDepthStencilAttachment {
 diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
-index abe88af9e..7d0809dd4 100644
+index abe88af9e..f88433dc7 100644
 --- a/wgpu-core/src/device/resource.rs
 +++ b/wgpu-core/src/device/resource.rs
 @@ -1377,9 +1377,20 @@ impl Device {
@@ -175,7 +288,24 @@ index abe88af9e..7d0809dd4 100644
  
          let clear_mode = if hal_usage
              .intersects(wgt::TextureUses::DEPTH_STENCIL_WRITE | wgt::TextureUses::COLOR_TARGET)
-@@ -1756,7 +1799,15 @@ impl Device {
+@@ -1732,7 +1775,7 @@ impl Device {
+             resource::TextureClearMode::BufferCopy
+         };
+ 
+-        let texture = Texture::new(
++        let mut texture = Texture::new(
+             self,
+             resource::TextureInner::Native { raw: raw_texture },
+             hal_usage,
+@@ -1741,6 +1784,7 @@ impl Device {
+             clear_mode,
+             true,
+         );
++        texture.metal_packed = packed;
+ 
+         let texture = Arc::new(texture);
+ 
+@@ -1756,7 +1800,15 @@ impl Device {
          self: &Arc<Self>,
          desc: &resource::TextureDescriptor,
      ) -> (Arc<Texture>, Option<resource::CreateTextureError>) {
@@ -192,7 +322,7 @@ index abe88af9e..7d0809dd4 100644
              Ok(texture) => (texture, None),
              Err(e) => {
                  let texture = Texture::invalid(self, desc);
-@@ -4250,13 +4301,25 @@ impl Device {
+@@ -4250,13 +4302,25 @@ impl Device {
          Arc<pipeline::RenderPipeline>,
          Option<pipeline::CreateRenderPipelineError>,
      ) {
@@ -225,7 +355,7 @@ index abe88af9e..7d0809dd4 100644
          #[cfg(feature = "trace")]
          if let Some(ref mut trace) = *self.trace.lock() {
              use crate::device::trace::IntoTrace;
-@@ -4271,6 +4334,14 @@ impl Device {
+@@ -4271,6 +4335,14 @@ impl Device {
      pub fn create_render_pipeline_inner(
          self: &Arc<Self>,
          desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
@@ -240,7 +370,7 @@ index abe88af9e..7d0809dd4 100644
      ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
          use wgt::TextureFormatFeatureFlags as Tfff;
  
-@@ -5047,7 +5118,40 @@ impl Device {
+@@ -5047,7 +5119,40 @@ impl Device {
                  multiview_mask: desc.multiview_mask,
                  cache: cache.as_ref().map(|it| it.raw()),
              };
@@ -282,6 +412,27 @@ index abe88af9e..7d0809dd4 100644
                  |err| match err {
                      hal::PipelineError::Device(error) => {
                          pipeline::CreateRenderPipelineError::Device(self.handle_hal_error(error))
+@@ -5077,6 +5182,20 @@ impl Device {
+                 resolves: ArrayVec::new(),
+                 depth_stencil: depth_stencil_state.as_ref().map(|state| state.format),
+             },
++            packed_colors: color_targets
++                .iter()
++                .enumerate()
++                .map(|(i, state)| {
++                    if state.is_some() {
++                        packed_targets
++                            .get(i)
++                            .copied()
++                            .unwrap_or(hal::MetalPackedFormat::None)
++                    } else {
++                        hal::MetalPackedFormat::None
++                    }
++                })
++                .collect(),
+             sample_count: samples,
+             multiview_mask: desc.multiview_mask,
+         };
 diff --git a/wgpu-core/src/lib.rs b/wgpu-core/src/lib.rs
 index fe0ef99ea..ba6bcb6d0 100644
 --- a/wgpu-core/src/lib.rs
@@ -294,6 +445,46 @@ index fe0ef99ea..ba6bcb6d0 100644
  pub use naga;
  
  use alloc::{
+diff --git a/wgpu-core/src/pipeline.rs b/wgpu-core/src/pipeline.rs
+index 710a7ea4a..1884c080a 100644
+--- a/wgpu-core/src/pipeline.rs
++++ b/wgpu-core/src/pipeline.rs
+@@ -997,6 +997,7 @@ impl RenderPipeline {
+                     resolves: ArrayVec::new(),
+                     depth_stencil: None,
+                 },
++                packed_colors: ArrayVec::new(),
+                 sample_count: 0,
+                 multiview_mask: None,
+             },
+diff --git a/wgpu-core/src/resource.rs b/wgpu-core/src/resource.rs
+index 3a29b0ac2..aad4a2e3f 100644
+--- a/wgpu-core/src/resource.rs
++++ b/wgpu-core/src/resource.rs
+@@ -1418,6 +1418,7 @@ pub struct Texture {
+     pub(crate) inner: Snatchable2<TextureInner>,
+     pub(crate) device: Arc<Device>,
+     pub(crate) desc: wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>>,
++    pub(crate) metal_packed: hal::MetalPackedFormat,
+     pub(crate) _hal_usage: wgt::TextureUses,
+     pub(crate) format_features: wgt::TextureFormatFeatures,
+     pub(crate) initialization_status: RwLock<TextureInitTracker>,
+@@ -1443,6 +1444,7 @@ impl Texture {
+             inner: Snatchable2::new(inner),
+             device: device.clone(),
+             desc: desc.map_label(|label| label.to_string()),
++            metal_packed: hal::MetalPackedFormat::None,
+             _hal_usage: hal_usage,
+             format_features,
+             initialization_status: RwLock::new(
+@@ -1469,6 +1471,7 @@ impl Texture {
+             inner: Snatchable2::invalid(),
+             device: device.clone(),
+             desc: desc.map_label(|label| label.to_string()),
++            metal_packed: hal::MetalPackedFormat::None,
+             _hal_usage: wgt::TextureUses::empty(),
+             format_features: wgt::TextureFormatFeatures {
+                 allowed_usages: wgt::TextureUsages::empty(),
 diff --git a/wgpu-hal/src/lib.rs b/wgpu-hal/src/lib.rs
 index 5d418c5fe..4e9cef778 100644
 --- a/wgpu-hal/src/lib.rs

@@ -1418,6 +1418,7 @@ pub struct Texture {
     pub(crate) inner: Snatchable2<TextureInner>,
     pub(crate) device: Arc<Device>,
     pub(crate) desc: wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>>,
+    pub(crate) metal_packed: hal::MetalPackedFormat,
     pub(crate) _hal_usage: wgt::TextureUses,
     pub(crate) format_features: wgt::TextureFormatFeatures,
     pub(crate) initialization_status: RwLock<TextureInitTracker>,
@@ -1443,6 +1444,7 @@ impl Texture {
             inner: Snatchable2::new(inner),
             device: device.clone(),
             desc: desc.map_label(|label| label.to_string()),
+            metal_packed: hal::MetalPackedFormat::None,
             _hal_usage: hal_usage,
             format_features,
             initialization_status: RwLock::new(
@@ -1469,6 +1471,7 @@ impl Texture {
             inner: Snatchable2::invalid(),
             device: device.clone(),
             desc: desc.map_label(|label| label.to_string()),
+            metal_packed: hal::MetalPackedFormat::None,
             _hal_usage: wgt::TextureUses::empty(),
             format_features: wgt::TextureFormatFeatures {
                 allowed_usages: wgt::TextureUsages::empty(),

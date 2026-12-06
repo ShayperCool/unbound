@@ -61,6 +61,8 @@ impl<T: PartialEq> Eq for AttachmentData<T> {}
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub(crate) struct RenderPassContext {
     pub attachments: AttachmentData<TextureFormat>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub packed_colors: ArrayVec<hal::MetalPackedFormat, { hal::MAX_COLOR_ATTACHMENTS }>,
     pub sample_count: u32,
     pub multiview_mask: Option<NonZeroU32>,
 }
@@ -73,6 +75,7 @@ impl Default for RenderPassContext {
                 resolves: ArrayVec::new(),
                 depth_stencil: None,
             },
+            packed_colors: ArrayVec::new(),
             sample_count: Default::default(),
             multiview_mask: Default::default(),
         }
@@ -139,6 +142,30 @@ impl RenderPassContext {
                 .collect();
             return Err(RenderPassCompatibilityError::IncompatibleColorAttachment {
                 indices,
+                expected: self.attachments.colors.iter().cloned().collect(),
+                actual: other.attachments.colors.iter().cloned().collect(),
+                res: res.error_ident(),
+            });
+        }
+        let max_packed = self.packed_colors.len().max(other.packed_colors.len());
+        let packed_mismatch: Vec<usize> = (0..max_packed)
+            .filter(|&idx| {
+                let left = self
+                    .packed_colors
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(hal::MetalPackedFormat::None);
+                let right = other
+                    .packed_colors
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(hal::MetalPackedFormat::None);
+                left != right
+            })
+            .collect();
+        if !packed_mismatch.is_empty() {
+            return Err(RenderPassCompatibilityError::IncompatibleColorAttachment {
+                indices: packed_mismatch,
                 expected: self.attachments.colors.iter().cloned().collect(),
                 actual: other.attachments.colors.iter().cloned().collect(),
                 res: res.error_ident(),

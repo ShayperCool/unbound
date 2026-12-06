@@ -1775,7 +1775,7 @@ impl Device {
             resource::TextureClearMode::BufferCopy
         };
 
-        let texture = Texture::new(
+        let mut texture = Texture::new(
             self,
             resource::TextureInner::Native { raw: raw_texture },
             hal_usage,
@@ -1784,6 +1784,7 @@ impl Device {
             clear_mode,
             true,
         );
+        texture.metal_packed = packed;
 
         let texture = Arc::new(texture);
 
@@ -5181,6 +5182,20 @@ impl Device {
                 resolves: ArrayVec::new(),
                 depth_stencil: depth_stencil_state.as_ref().map(|state| state.format),
             },
+            packed_colors: color_targets
+                .iter()
+                .enumerate()
+                .map(|(i, state)| {
+                    if state.is_some() {
+                        packed_targets
+                            .get(i)
+                            .copied()
+                            .unwrap_or(hal::MetalPackedFormat::None)
+                    } else {
+                        hal::MetalPackedFormat::None
+                    }
+                })
+                .collect(),
             sample_count: samples,
             multiview_mask: desc.multiview_mask,
         };

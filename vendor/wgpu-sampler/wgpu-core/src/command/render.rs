@@ -1573,7 +1573,9 @@ impl RenderPassInfo {
                         dst: resolve_view.samples,
                     });
                 }
-                if color_view.desc.format != resolve_view.desc.format {
+                if color_view.desc.format != resolve_view.desc.format
+                    || color_view.parent.metal_packed != resolve_view.parent.metal_packed
+                {
                     return Err(RenderPassErrorInner::MismatchedResolveTextureFormat {
                         location: resolve_location,
                         src: color_view.desc.format,
@@ -1661,8 +1663,18 @@ impl RenderPassInfo {
                 .map(|at| at.view.desc.format),
         };
 
+        let packed_colors = color_attachments
+            .iter()
+            .map(|at| {
+                at.as_ref().map_or(hal::MetalPackedFormat::None, |at| {
+                    at.view.parent.metal_packed
+                })
+            })
+            .collect();
+
         let context = RenderPassContext {
             attachments: attachment_formats,
+            packed_colors,
             sample_count,
             multiview_mask,
         };

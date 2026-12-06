@@ -276,6 +276,7 @@ impl RenderBundleEncoder {
                     resolves: ArrayVec::new(),
                     depth_stencil: desc.depth_stencil.map(|ds| ds.format),
                 },
+                packed_colors: ArrayVec::new(),
                 sample_count: desc.sample_count,
                 multiview_mask: desc.multiview,
             },

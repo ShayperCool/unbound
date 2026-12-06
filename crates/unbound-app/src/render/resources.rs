@@ -3789,4 +3789,242 @@ mod tests {
         let u8c = integer_clear_with_mode(F::Rgba8Uint, color, true);
         assert_eq!((u8c.r, u8c.g, u8c.b, u8c.a), (3.0, 0.0, 255.0, 0.0));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_packed_wgpu_validation_rejects_mismatched_copies_resolves_and_pipelines() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Some(adapter) =
+            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+                .into_iter()
+                .next()
+        else {
+            eprintln!("skipped: no Metal adapter");
+            return;
+        };
+        let (device, queue) =
+            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        let desc = |sample_count| wgpu::TextureDescriptor {
+            label: Some("packed validation test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        };
+        let plain = device.create_texture(&desc(1));
+        let p565_a = device
+            .create_texture_metal_packed(&desc(1), wgpu::MetalPackedFormat::B5g6r5Unorm)
+            .expect("B5g6r5Unorm supported on Apple Silicon Metal");
+        let p565_b = device
+            .create_texture_metal_packed(&desc(1), wgpu::MetalPackedFormat::B5g6r5Unorm)
+            .unwrap();
+        let p4444 = device
+            .create_texture_metal_packed(&desc(1), wgpu::MetalPackedFormat::Abgr4Unorm)
+            .unwrap();
+        let p565_ms = device
+            .create_texture_metal_packed(&desc(4), wgpu::MetalPackedFormat::B5g6r5Unorm)
+            .unwrap();
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("packed validation shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { \
+                 return vec4<f32>(0.0, 0.0, 0.0, 1.0); } \
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                    .into(),
+            ),
+        });
+        let make_pipeline = |packed: wgpu::MetalPackedFormat, count: u32| {
+            let targets = [Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rg8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let pdesc = wgpu::RenderPipelineDescriptor {
+                label: Some("packed validation pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            };
+            if packed == wgpu::MetalPackedFormat::None {
+                device.create_render_pipeline(&pdesc)
+            } else {
+                device
+                    .create_render_pipeline_metal_packed(&pdesc, &[packed])
+                    .unwrap()
+            }
+        };
+        let pipe_plain = make_pipeline(wgpu::MetalPackedFormat::None, 1);
+        let pipe_565 = make_pipeline(wgpu::MetalPackedFormat::B5g6r5Unorm, 1);
+        let pipe_565_ms = make_pipeline(wgpu::MetalPackedFormat::B5g6r5Unorm, 4);
+
+        // 1. Mismatched copy_texture_to_texture (packed vs plain, packed vs other packed) fails validation.
+        for (src, dst) in [(&p565_a, &plain), (&p565_a, &p4444)] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
+            let _ = enc.finish();
+            assert!(
+                bevy::tasks::block_on(scope.pop()).is_some(),
+                "expected validation error for mismatched packed copy"
+            );
+        }
+
+        // 2. Mismatched MSAA resolve (packed MSAA -> plain 1x) fails validation.
+        {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let ms_view = p565_ms.create_view(&Default::default());
+            let plain_view = plain.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ms_view,
+                        depth_slice: None,
+                        resolve_target: Some(&plain_view),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            let _ = enc.finish();
+            assert!(
+                bevy::tasks::block_on(scope.pop()).is_some(),
+                "expected validation error for mismatched packed MSAA resolve"
+            );
+        }
+
+        // 3. Mismatched pipeline (plain pipeline on packed attachment) fails validation.
+        {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let view = p565_a.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&pipe_plain);
+                rp.draw(0..3, 0..1);
+            }
+            let _ = enc.finish();
+            assert!(
+                bevy::tasks::block_on(scope.pop()).is_some(),
+                "expected validation error for mismatched packed pipeline"
+            );
+        }
+
+        // 4. Matching packed pipeline, matching MSAA resolve, and matching copy succeed cleanly.
+        {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let view_a = p565_a.create_view(&Default::default());
+            let view_ms = p565_ms.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view_a,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&pipe_565);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view_ms,
+                        depth_slice: None,
+                        resolve_target: Some(&view_a),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&pipe_565_ms);
+                rp.draw(0..3, 0..1);
+            }
+            enc.copy_texture_to_texture(
+                p565_a.as_image_copy(),
+                p565_b.as_image_copy(),
+                p565_a.size(),
+            );
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            assert!(
+                bevy::tasks::block_on(scope.pop()).is_none(),
+                "expected valid matching packed draw, MSAA resolve, and copy to succeed"
+            );
+        }
+    }
 }
