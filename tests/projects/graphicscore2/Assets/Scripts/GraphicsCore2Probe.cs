@@ -642,6 +642,33 @@ public sealed class GraphicsCore2Probe : MonoBehaviour
             UnityEngine.Object.DestroyImmediate(farMesh);
         }
 
+        // 8b. Equal-sized mirror-symmetric charts (packing order control under default UnwrapParam)
+        var mirrorCharts = new Mesh();
+        try
+        {
+            mirrorCharts.vertices = new[]
+            {
+                new Vector3(0.2f, 0.1f, 0.0f),
+                new Vector3(0.25f, 0.15f, 0.05f),
+                new Vector3(0.35f, 0.95f, 0.45f),
+                new Vector3(-0.2f, 0.1f, 0.0f),
+                new Vector3(-0.35f, 0.95f, 0.45f),
+                new Vector3(-0.25f, 0.15f, 0.05f),
+            };
+            mirrorCharts.triangles = new[] { 0, 1, 2, 3, 4, 5 };
+            var uvs = Unwrapping.GeneratePerTriangleUV(mirrorCharts);
+            Rec("unwrap.mirrorCharts.len", uvs.Length);
+            for (int i = 0; i < uvs.Length; i++)
+            {
+                RecNum($"unwrap.mirrorCharts.uv{i}.x", uvs[i].x);
+                RecNum($"unwrap.mirrorCharts.uv{i}.y", uvs[i].y);
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(mirrorCharts);
+        }
+
         // 9. Unreferenced vertex handling in SetPerTriangleUV2 (shared vs split)
         var unusedShared = new Mesh();
         var unusedSplit = new Mesh();

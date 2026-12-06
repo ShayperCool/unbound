@@ -771,10 +771,12 @@ fn simplifies_a_large_part_as_before() {
 
 #[test]
 fn mirror_symmetric_equal_sized_charts_pack_in_editor_order() {
-    // Two disconnected mirror-symmetric triangles outside the probe's Organic fixture.
+    // Two disconnected mirror-symmetric triangles outside the lightmapuvs Organic fixture,
+    // recorded with Unity's default UnwrapParam (angle_error=0.08, area_error=0.15,
+    // hard_angle=88, pack_margin=4/1024=0.00390625) in
+    // tests/projects/graphicscore2/Reference/unity-6000.0.71f1/values.jsonl (`unwrap.mirrorCharts.*`).
     // Summing fixed least-squares terms sequentially determines the last-bit box extent tie
-    // between the two charts and selects which chart packs in the lower strip, matching the
-    // Unity 6000.0.71f1 Editor (Unwrapping.GeneratePerTriangleUV with default UnwrapParam).
+    // between the two charts and selects which chart packs in the lower strip.
     let positions = [
         [0.2, 0.1, 0.0],
         [0.25, 0.15, 0.05],
@@ -795,26 +797,26 @@ fn mirror_symmetric_equal_sized_charts_pack_in_editor_order() {
         angle_error: 0.08,
         area_error: 0.15,
         hard_angle: 88.0,
-        pack_margin: 0.04,
+        pack_margin: 0.00390625,
         sort: EditorSort::LibStdCxx,
     };
     let got = generate_with_params(&input, &params).unwrap();
     let expected: [[[f32; 2]; 3]; 2] = [
         [
-            [0.9747030138969421, 0.03999999910593033],
-            [0.9031822085380554, 0.08243070542812347],
-            [0.03999999910593033, 0.03999999910593033],
+            [0.997130334, 0.00390625],
+            [0.9211317, 0.0489935167],
+            [0.00390625, 0.00390625],
         ],
         [
-            [0.03999999910593033, 0.1224307045340538],
-            [0.9747030138969421, 0.1224307045340538],
-            [0.11152082681655884, 0.16486139595508575],
+            [0.00390625, 0.0528997667],
+            [0.997130334, 0.0528997667],
+            [0.07990494, 0.09798701],
         ],
     ];
     assert_eq!(got, expected);
     // Triangle 0 packs in the lower strip; reversing fixed-term summation swaps the two charts.
-    assert!(got[0].iter().all(|uv| uv[1] < 0.1));
-    assert!(got[1].iter().all(|uv| uv[1] > 0.1));
+    assert!(got[0].iter().all(|uv| uv[1] < 0.05));
+    assert!(got[1].iter().all(|uv| uv[1] > 0.05));
 }
 
 #[test]
