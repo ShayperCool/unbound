@@ -545,6 +545,14 @@ namespace UnityEngine
             var toWorld = ps.SimulationToWorld();
             var scale = ps.EmitterScale();
             float maxScale = LargestAxis(scale);
+            bool hierarchyLocalAligned = Compat.ParticleTrailsAndBakeMeasured
+                && ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
+                && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local
+                && m_RenderAlignment == ParticleSystemRenderSpace.Local
+                && (m_RenderMode == ParticleSystemRenderMode.Billboard || m_RenderMode == ParticleSystemRenderMode.Mesh);
+            var linearScale = hierarchyLocalAligned
+                ? new Vector3(RowLength(toWorld, 0), RowLength(toWorld, 1), RowLength(toWorld, 2))
+                : Vector3.zero;
             // The particles' bounds; a system without one is a point at its emitter (6000.0.71f1,
             // particlerender firstvis/paused/stale: particles out of view, emitter in view, unseen).
             var emitter = m_GameObject.m_Transform.position;
@@ -556,14 +564,18 @@ namespace UnityEngine
                 if (p.IsTrailCarrier) continue;
                 var w = toWorld.MultiplyPoint3x4(p.m_Position);
                 var s = ps.CurrentSize3D(ref p);
-                float r = reach * maxScale * LargestAxis(s);
+                float baseReach = reach * LargestAxis(s);
+                float r = baseReach * maxScale;
                 if (speedReach > 0f)
                 {
                     var vel = p.m_Velocity + p.m_AnimatedVelocity;
                     r += speedReach * (Compat.ParticleTrailsAndBakeMeasured ? toWorld.MultiplyVector(vel).magnitude : vel.magnitude);
                 }
-                min = Vector3.Min(min, w - new Vector3(r, r, r));
-                max = Vector3.Max(max, w + new Vector3(r, r, r));
+                var ext = hierarchyLocalAligned
+                    ? Vector3.Max(new Vector3(r, r, r), linearScale * baseReach)
+                    : new Vector3(r, r, r);
+                min = Vector3.Min(min, w - ext);
+                max = Vector3.Max(max, w + ext);
                 any = true;
             }
             if (!any) min = max = emitter;
@@ -630,6 +642,9 @@ namespace UnityEngine
         }
 
         static float LargestAxis(Vector3 v) => Mathf.Max(Mathf.Abs(v.x), Mathf.Max(Mathf.Abs(v.y), Mathf.Abs(v.z)));
+
+        static float RowLength(in Matrix4x4 m, int row) =>
+            Mathf.Sqrt(m[row, 0] * m[row, 0] + m[row, 1] * m[row, 1] + m[row, 2] * m[row, 2]);
 
         const float VisibilityRadiusPerSize = .71f;
 
@@ -931,21 +946,37 @@ namespace UnityEngine
                         ? trail.Points[trail.Points.Count - 1]
                         : trail.Head);
                     Add(head, trail.Width, trail.Color);
-                    float newerTime = trail.HeadTime;
-                    float cutoff = Compat.ParticleTrailsAndBakeMeasured
-                        ? (float)(ps.m_TrailTime - trail.Lifetime)
-                        : (float)ps.m_TrailTime - trail.Lifetime;
-                    for (int i = trail.Points.Count - 1; i >= 0; i--)
+                    if (Compat.ParticleTrailsAndBakeMeasured && !trail.Ribbon)
                     {
-                        var point = toWorld.MultiplyPoint3x4(trail.Points[i]);
-                        if (!trail.Ribbon && trail.Times[i] < cutoff)
+                        for (int i = trail.Points.Count - 1; i >= 0; i--)
+                            Add(toWorld.MultiplyPoint3x4(trail.Points[i]), trail.Width, trail.Color);
+                        if (points.Count >= 3)
                         {
-                            if (newerTime > trail.Times[i])
-                                Add(Vector3.LerpUnclamped(point, points[points.Count - 1], (cutoff - trail.Times[i]) / (newerTime - trail.Times[i])), trail.Width, trail.Color);
-                            break;
+                            float oldest = trail.Times[0];
+                            float denom = trail.Times[1] - oldest;
+                            if (denom > 0f)
+                            {
+                                float lerpT = Mathf.Clamp01(((float)(ps.m_TrailTime - oldest) - trail.Lifetime) / denom);
+                                points[points.Count - 1] = Vector3.LerpUnclamped(points[points.Count - 1], points[points.Count - 2], lerpT);
+                            }
                         }
-                        Add(point, trail.Ribbon ? trail.Widths[i] : trail.Width, trail.Ribbon ? trail.Colors[i] : trail.Color);
-                        newerTime = trail.Times[i];
+                    }
+                    else
+                    {
+                        float newerTime = trail.HeadTime;
+                        float cutoff = (float)ps.m_TrailTime - trail.Lifetime;
+                        for (int i = trail.Points.Count - 1; i >= 0; i--)
+                        {
+                            var point = toWorld.MultiplyPoint3x4(trail.Points[i]);
+                            if (!trail.Ribbon && trail.Times[i] < cutoff)
+                            {
+                                if (newerTime > trail.Times[i])
+                                    Add(Vector3.LerpUnclamped(point, points[points.Count - 1], (cutoff - trail.Times[i]) / (newerTime - trail.Times[i])), trail.Width, trail.Color);
+                                break;
+                            }
+                            Add(point, trail.Ribbon ? trail.Widths[i] : trail.Width, trail.Ribbon ? trail.Colors[i] : trail.Color);
+                            newerTime = trail.Times[i];
+                        }
                     }
                     if (points.Count < 2) continue;
                     distances.Clear(); float total = 0f; distances.Add(0f);
@@ -961,11 +992,11 @@ namespace UnityEngine
                         {
                             // Camera-space facing side with 0.01 per-component position floor and
                             // camera +X fallback for degenerate segments (6000.0.71f1,
-                            // tests/projects/particletrailsbake trails.emit.*).
+                            // tests/projects/particletrailsbake trails.emit.*, baketrails.litAxis.*).
                             var camRel = points[i] - view.Position;
                             float cx = Vector3.Dot(camRel, view.Right);
                             float cy = Vector3.Dot(camRel, view.Up);
-                            float cz = view.Orthographic ? -1f : -Vector3.Dot(camRel, view.Forward);
+                            float cz = -Vector3.Dot(camRel, view.Forward);
                             cx = (cx < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cx), 0.01f);
                             cy = (cy < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cy), 0.01f);
                             cz = (cz < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cz), 0.01f);
@@ -975,7 +1006,7 @@ namespace UnityEngine
                             {
                                 dx = Vector3.Dot(dir, view.Right);
                                 dy = Vector3.Dot(dir, view.Up);
-                                dz = view.Orthographic ? 0f : -Vector3.Dot(dir, view.Forward);
+                                dz = -Vector3.Dot(dir, view.Forward);
                             }
                             else if (segmentSides.Count > 0)
                             {
@@ -1014,7 +1045,7 @@ namespace UnityEngine
                     {
                         float t = total > 0f ? distances[i] / total : 0f;
                         var previous = points[Math.Max(i - 1, 0)]; var next = points[Math.Min(i + 1, points.Count - 1)];
-                        var toCamera = view.Orthographic ? -view.Forward : (view.Position - points[i]).normalized;
+                        var toCamera = Compat.ParticleTrailsAndBakeMeasured || view.Orthographic ? -view.Forward : (view.Position - points[i]).normalized;
                         var side = segmentSides[Math.Min(i, segmentSides.Count - 1)];
                         var tangent = Vector3.Cross(toCamera, side).normalized;
                         if (i > 0 && i + 1 < points.Count)
@@ -1454,7 +1485,7 @@ namespace UnityEngine
                         float ry = (sin * local.x + cos * local.y) * size.y;
                         return Vector3.Scale(right * rx + up * ry + normal * (local.z * size.z), emitterScale);
                     }
-                    var sized = new Vector3(local.x * size.x, local.y * size.y, local.z * size.z);
+                    var sized = new Vector3(local.x * size.x, local.y * size.y, local.z * size.x);
                     if (r.m_RenderAlignment == ParticleSystemRenderSpace.View)
                     {
                         var rView = rotation * sized;
@@ -1469,18 +1500,20 @@ namespace UnityEngine
                     }
                     if (r.m_RenderAlignment == ParticleSystemRenderSpace.World)
                         return Vector3.Scale(rNeg, emitterScale);
-                    // Facing / Velocity: scale in the alignment basis, matching 6000.0.71f1
-                    // (tests/projects/particletrailsbake bakemesh.billFacing.*).
+                    // Facing / Velocity: scale in the alignment basis (normal = right × up is
+                    // -toCamera for Facing and velocity.normalized for Velocity; 6000.0.71f1,
+                    // tests/projects/particletrailsbake bakemesh.billFacing.*, bakemesh.billVelocity.*).
                     var scaled = Vector3.Scale(rNeg, emitterScale);
-                    return right * scaled.x + up * scaled.y + (-toCamera) * scaled.z;
+                    return right * scaled.x + up * scaled.y + normal * scaled.z;
                 }
                 Vector3 CornerOffset(int corner) =>
                     Compat.ParticleTrailsAndBakeMeasured
                         ? Offset(new Vector3(s_Corners[corner].x, s_Corners[corner].y, 0f))
                         : Offset(new Vector3(s_Corners[corner].x * size.x, s_Corners[corner].y * size.y, 0f));
-                var diagonal0 = CornerOffset(0); var diagonal1 = CornerOffset(1);
-                QuadFrame(diagonal0, diagonal1, out var flat, out var tangent);
                 var pivotOffset = Compat.ParticleTrailsAndBakeMeasured ? Offset(r.m_Pivot) : Offset(pivot);
+                var diagonal0 = CornerOffset(0); var diagonal1 = CornerOffset(1);
+                if (Compat.ParticleTrailsAndBakeMeasured) { diagonal0 += pivotOffset; diagonal1 += pivotOffset; }
+                QuadFrame(diagonal0, diagonal1, out var flat, out var tangent);
                 for (int c = 0; c < 4; c++)
                 {
                     var offset = CornerOffset(c);
@@ -1545,6 +1578,17 @@ namespace UnityEngine
                     }
                     case ParticleSystemRenderSpace.Velocity when velocity.sqrMagnitude > 1e-10f:
                     {
+                        if (Compat.ParticleTrailsAndBakeMeasured)
+                        {
+                            // Velocity-aligned billboards orient their forward axis along velocity
+                            // using world +Z as reference up (6000.0.71f1, bakemesh.billVelocity.*).
+                            var f = velocity.normalized;
+                            right = Vector3.Cross(Vector3.forward, f);
+                            if (right.sqrMagnitude < 1e-8f) right = Vector3.right;
+                            else right.Normalize();
+                            up = Vector3.Cross(f, right).normalized;
+                            return;
+                        }
                         var q = QuaternionMath.LookRotation(velocity);
                         right = q * Vector3.right;
                         up = q * Vector3.up;

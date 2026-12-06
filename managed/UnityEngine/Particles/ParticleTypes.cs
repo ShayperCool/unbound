@@ -439,6 +439,7 @@ namespace UnityEngine
                         backPositions.Capacity = value;
                         positionCounts.Capacity = value;
                         textureOffsets.Capacity = value;
+                        ReserveTrailCapture(positions, value);
                     }
                     else
                     {
