@@ -271,10 +271,10 @@ namespace UnityEditor
         }
 
         /// <summary>A record listed at once, whether or not its object changes afterwards.</summary>
-        static void RecordComplete(Object objectToUndo, string name, int batch, bool suppressChangeEvent = false)
+        static void RecordComplete(Object objectToUndo, string name, int batch, bool suppressChangeEvent = false, GameObject hierarchyRoot = null)
         {
             if (objectToUndo == null) return;
-            Add(new StateOperation(objectToUndo, name) { Batch = batch, SuppressChangeEvent = suppressChangeEvent });
+            Add(new StateOperation(objectToUndo, name) { Batch = batch, SuppressChangeEvent = suppressChangeEvent, HierarchyRoot = hierarchyRoot });
         }
 
         /// <summary>The record SerializedObject.ApplyModifiedProperties makes of its targets before
@@ -311,12 +311,11 @@ namespace UnityEditor
                 return;
             }
             bool measured = Compat.EditorMenusEventsMeasured;
-            if (measured && ObjectChangeEvents.Listening)
-                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy,
-                    new ChangeGameObjectStructureHierarchyEventArgs(ObjectChangeEvents.Id(go), go.scene));
+            bool first = true;
             foreach (var t in go.GetComponentsInChildren<Transform>(true))
             {
-                RecordComplete(t.gameObject, name, batch, suppressChangeEvent: measured);
+                RecordComplete(t.gameObject, name, batch, suppressChangeEvent: measured && !first, hierarchyRoot: measured && first ? go : null);
+                first = false;
                 foreach (var c in t.GetComponents<Component>())
                     RecordComplete(c, name, batch, suppressChangeEvent: measured);
             }
@@ -654,6 +653,7 @@ namespace UnityEditor
             readonly ObjectState m_Before;
             ObjectState m_After;
             internal bool SuppressChangeEvent;
+            internal GameObject HierarchyRoot;
 
             internal StateOperation(Object target, string name)
             {
@@ -691,6 +691,13 @@ namespace UnityEditor
             public override void NoteChanges(bool undone)
             {
                 if (SuppressChangeEvent) return;
+                if (HierarchyRoot != null)
+                {
+                    if (ObjectChangeEvents.Listening)
+                        ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy,
+                            new ChangeGameObjectStructureHierarchyEventArgs(ObjectChangeEvents.Id(HierarchyRoot), HierarchyRoot.scene));
+                    return;
+                }
                 if (!s_Processing)
                 {
                     if (Compat.EditorMenusEventsMeasured && Batch != Unlisted)

@@ -788,6 +788,7 @@ namespace UnityEditor.VersionControl
         public static Task Submit(ChangeSet changeset, AssetList list, string description, bool saveOnly)
         {
             if (!Measured(nameof(Submit))) return default;
+            NoProvider();
             if (preSubmitCallback != null)
             {
                 string cid = changeset != null ? changeset.id : ChangeSet.defaultID;
