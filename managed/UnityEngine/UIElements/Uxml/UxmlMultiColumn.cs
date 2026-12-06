@@ -79,26 +79,43 @@ namespace Unbound.UIElements
             Debug.LogWarning(message);
         }
 
+        static string NormalizePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return string.Empty;
+            var parts = new List<string>();
+            foreach (var part in path.Replace('\\', '/').Split('/'))
+            {
+                if (part == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); }
+                else if (part != "." && part.Length > 0) parts.Add(part);
+            }
+            return string.Join("/", parts);
+        }
+
         static bool IsSelfReference(VisualTreeAsset asset, string value)
         {
             if (asset == null || string.IsNullOrEmpty(asset.m_UaAssetPath) || string.IsNullOrWhiteSpace(value))
                 return false;
-            var selfPath = asset.m_UaAssetPath.Replace('\\', '/');
+            var selfPath = NormalizePath(asset.m_UaAssetPath);
             var resolved = AssetPaths.Resolve(selfPath, value.Trim(), out var guid, out _, out _);
-            if (!string.IsNullOrEmpty(resolved)
-                && string.Equals(resolved.Replace('\\', '/'), selfPath, StringComparison.OrdinalIgnoreCase))
-                return true;
+            string selfGuid = null;
+            try { selfGuid = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(selfPath)?.Guid; }
+            catch (Exception) { }
+            // Resolve the GUID first (path is only a hint when GUID resolves to an asset).
             if (!string.IsNullOrEmpty(guid))
             {
+                if (!string.IsNullOrEmpty(selfGuid) && string.Equals(selfGuid, guid, StringComparison.OrdinalIgnoreCase))
+                    return true;
                 try
                 {
-                    var selfInfo = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(selfPath);
-                    if (selfInfo != null && string.Equals(selfInfo.Guid, guid, StringComparison.OrdinalIgnoreCase))
-                        return true;
+                    var targetInfo = Unbound.Runtime.AssetDatabaseRuntime.Info(guid);
+                    if (!string.IsNullOrEmpty(targetInfo?.Guid))
+                        return false;
                 }
                 catch (Exception) { }
             }
-            return false;
+            var resolvedPath = NormalizePath(resolved);
+            return !string.IsNullOrEmpty(resolvedPath)
+                && string.Equals(resolvedPath, selfPath, StringComparison.OrdinalIgnoreCase);
         }
 
         static void ValidateColumnTemplates(VisualTreeAsset asset, UxmlNode node)
