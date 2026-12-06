@@ -999,14 +999,21 @@ namespace Unbound.Runtime
             long buffers = (long)Math.Floor(m_Owed * rate / buffer);
             if (buffers > 0)
             {
-                for (long i = 0; i < buffers; i++)
+                if (Compat.StreamingClipBufferLifetimeMeasured)
                 {
-                    if (!HasActiveVoice())
+                    for (long i = 0; i < buffers; i++)
                     {
-                        m_Frames += (buffers - i) * buffer;
-                        break;
+                        if (!HasActiveVoice())
+                        {
+                            m_Frames += (buffers - i) * buffer;
+                            break;
+                        }
+                        Advance(buffer);
                     }
-                    Advance(buffer);
+                }
+                else
+                {
+                    Advance(buffers * buffer);
                 }
                 m_Owed -= (double)(buffers * buffer) / rate;
             }

@@ -123,12 +123,18 @@ namespace UnityEngine.Tests
             Assert.False(sv.isPlaying);
             Assert.Equal(0, sv.timeSamples);
 
-            // Replacing an idle clip preserves unclamped pending seek on Play in unmeasured families.
+            // Replacing an idle clip preserves unclamped pending seek and batched advance in unmeasured families.
+            var longer = Clip(frames: 4096, channels: 2, stream: false);
             var shorter = Clip(frames: 1000, channels: 2, stream: false);
-            sv.timeSamples = 3000;
-            sv.clip = shorter;
-            sv.Play();
-            Assert.Equal(3000, sv.timeSamples);
+            var sSeek = Source(longer);
+            sSeek.timeSamples = 3000;
+            sSeek.clip = shorter;
+            sSeek.pitch = -1f;
+            sSeek.Play();
+            Assert.Equal(3000, sSeek.timeSamples);
+            m_Backend.AdvanceClock(2048.0 / 48000.0);
+            Assert.True(sSeek.isPlaying);
+            Assert.Equal(952, sSeek.timeSamples);
         }
         [Fact]
         public void RejectedDisabledPlayDoesNotStealBufferAndResetDetachesAllOwners()

@@ -131,11 +131,23 @@ def main():
         child = argparse.Namespace(mode='engine', work=work/'engine-48000', project=work/'authored',
                                    runtime=runtime, release=args.release, rate=48000)
         rc = capture(child, do_verify=False, check_exit=False)
-        (child.work/'capture').mkdir(parents=True, exist_ok=True)
-        failed = compare(reference, child.work/'capture', work/'report-48000.jsonl.gz')
-        if rc == 0 and failed == 0:
-            verify(child.work/'capture', args.release, 48000)
-        return bool(rc or failed)
+        capture_dir = child.work/'capture'
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        manifest_corrupt = False
+        manifest_path = capture_dir/'capture.json'
+        if manifest_path.exists():
+            try:
+                parsed = json.loads(manifest_path.read_text())
+                if not isinstance(parsed, dict):
+                    manifest_corrupt = True
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                manifest_corrupt = True
+            if manifest_corrupt:
+                manifest_path.rename(child.work/'capture.json.corrupt')
+        failed = compare(reference, capture_dir, work/'report-48000.jsonl.gz')
+        if rc == 0 and not manifest_corrupt and failed == 0:
+            verify(capture_dir, args.release, 48000)
+        return bool(rc or manifest_corrupt or failed)
     return 0
 
 
