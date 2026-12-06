@@ -75,6 +75,29 @@ emoji), 1 MiB text, `null` (coerced to `""`), cross-property reads/writes betwee
 `macos_clipboard.py check` runs Unbound in both windowed and `--headless` modes on macOS and
 reports not applicable with 0 failures on other operating systems.
 
+## macOS Mouse.WarpCursorPosition capture
+
+`macos_warp.py` records and checks macOS Unity 6000.0.71f1 `Mouse.current.WarpCursorPosition`
+in windowed Play mode (`Reference/unity-6000.0.71f1/macos-warp/values.jsonl`), published from
+two byte-identical macOS Editor runs (222 records).
+
+```
+python3 tests/projects/inputplatform/macos_warp.py record --release 6000.0.71f1 --label L
+python3 tests/projects/inputplatform/macos_warp.py publish --release 6000.0.71f1 L-1 L-2
+python3 tests/projects/inputplatform/macos_warp.py check --release 6000.0.71f1
+```
+
+`macos_warp.py` saves the host macOS pointer position before each run and restores it (and
+mouse-cursor association) in `finally`. The probe covers asynchronous timing (immediate same-frame
+reads remain unchanged; the next frame and settled frames report the target in both
+`Input.mousePosition` and `Mouse.current.position` with `[0, 0]` in both `Mouse.current.delta` and
+`Input.mousePositionDelta`), in-window targets, fractional coordinates (`(180.4, 110.6)`),
+outside-window targets on all four sides (`(-40, 80)`, `(120, -30)`, `(680, 140)`, `(240, 400)`),
+returning inside the window, repeated same-position warps, `CursorLockMode.Confined` (in-window
+and outside-window), `CursorLockMode.Locked` (in-window and outside-window, preserving lock state),
+post-unlock warps, and zero warnings/errors. `macos_warp.py check` runs windowed on macOS and
+reports not applicable with 0 failures on other operating systems.
+
 ## Limits and follow-ups
 
 No configured input method was available, so composition is unsupported with a clear warning;

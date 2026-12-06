@@ -51,6 +51,20 @@ public static class ProbeRunner
         }
     }
 
+    /// <summary>Opens the probe scene and enters Play mode for macOS windowed warp recording.</summary>
+    public static void RecordMacWarpWindowed()
+    {
+        PlayerSettings.runInBackground = true;
+        Application.runInBackground = true;
+        EditorSettings.asyncShaderCompilation = false;
+        EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
+        PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
+        PlayModeWindow.SetCustomRenderingResolution(640, 360, "InputPlatformProbe");
+        PlayModeWindow.SetPlayModeFocused(true);
+        EditorApplication.isPaused = false;
+        EditorApplication.EnterPlaymode();
+    }
+
     /// <summary>Makes the probe's empty scene (batchmode, -quit).</summary>
     public static void Create()
     {
@@ -68,6 +82,7 @@ public static class ProbeRunner
         bool unbound = typeof(Camera).Assembly.GetType("Unbound.Runtime.FrameBuilder") != null;
         if (output == null || Application.isBatchMode || unbound) return;
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1") return;
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP") == "1") return;
         if (SessionState.GetBool("InputPlatformProbe.finished", false))
         {
             if (!EditorApplication.isPlayingOrWillChangePlaymode)
