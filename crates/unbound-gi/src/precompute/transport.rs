@@ -553,6 +553,7 @@ pub fn transport(
                     .flat_map(|t| order.iter().map(move |&k| (t, k)))
                     .map(|(t, k)| weights[t * refs.len() + k])
                     .collect(),
+                packed_weights: false,
                 texels,
                 copies: Vec::new(),
                 block_normals: if whole { vec![normal] } else { Vec::new() },

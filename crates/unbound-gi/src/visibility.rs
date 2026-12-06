@@ -179,13 +179,13 @@ impl Visibility {
         (index, bytes)
     }
 
-    /// Per cluster, how many of its points (`points[c]`, the first ones in order) see direction
-    /// `d` (unit, toward the light): the weighted visibility of the four stored directions around
-    /// it, times the point count, rounded down. `stream` is scratch space.
-    pub fn visible_points(
+    /// Per cluster, the weighted visibility (0..=255) of the four stored directions around unit
+    /// direction `d` (toward the light), rounded down: `floor(sum(v_k * w_k) / max_value)` where
+    /// the four byte weights `w_k` sum to 255. `stream` is scratch space; `out` is one entry per
+    /// cluster (scratch `u32` sums in `out`, leaving 0..=255 in each entry).
+    pub fn cluster_visibility(
         &self,
         d: [f32; 3],
-        points: impl Fn(usize) -> u32,
         stream: &mut Vec<u8>,
         out: &mut [u32],
     ) -> Result<()> {
@@ -229,9 +229,8 @@ impl Visibility {
                 *v += ((byte >> ((c % self.values_per_byte) * bits)) & mask) * weight[k];
             }
         }
-        for (c, v) in out.iter_mut().enumerate() {
-            let full = mask * WEIGHT_SCALE;
-            *v = (*v as u64 * points(c) as u64 / full as u64) as u32;
+        for v in out.iter_mut() {
+            *v /= mask;
         }
         Ok(())
     }
@@ -421,14 +420,10 @@ mod tests {
                 // The direction itself (within rounding of its position) weighs nearly all.
                 let k = (0..4).max_by_key(|&k| weight[k]).unwrap();
                 assert_eq!(index[k], (first + j) as usize, "ring {r} direction {j}");
-                v.visible_points(d, |_| 300, &mut Vec::new(), &mut out)
-                    .unwrap();
-                for (c, &points) in out.iter().enumerate() {
-                    let expected = ((c as u32 + first + j) % 4) * 100;
-                    assert!(
-                        points.abs_diff(expected) <= 3,
-                        "{r} {j} {c}: {points} {expected}"
-                    );
+                v.cluster_visibility(d, &mut Vec::new(), &mut out).unwrap();
+                for (c, &vis) in out.iter().enumerate() {
+                    let expected = ((c as u32 + first + j) % 4) * (WEIGHT_SCALE / 3);
+                    assert!(vis.abs_diff(expected) <= 3, "{r} {j} {c}: {vis} {expected}");
                 }
             }
         }
@@ -488,21 +483,21 @@ mod tests {
         assert_eq!(weight[2] + weight[3], 0);
         let mut out = [0u32; 4];
         let mut stream = Vec::new();
-        // 8 points per cluster: all of them where every direction around sees fully (3).
-        v.visible_points([0.0, 1.0, 0.0], |_| 8, &mut stream, &mut out)
+        // Per-cluster visibility byte: floor(sum(v_k * w_k) / mask), in 0..=255.
+        v.cluster_visibility([0.0, 1.0, 0.0], &mut stream, &mut out)
             .unwrap();
-        let expected: Vec<u32> = (0..4u32)
+        let expected_vis: Vec<u32> = (0..4u32)
             .map(|c| {
                 let sum: u32 = (0..4)
                     .map(|k| ((c + index[k] as u32) % 4) * weight[k])
                     .sum();
-                sum * 8 / (3 * WEIGHT_SCALE)
+                sum / 3
             })
             .collect();
-        assert_eq!(out.to_vec(), expected);
+        assert_eq!(out.to_vec(), expected_vis);
         // More clusters than stored values fail.
         assert!(
-            v.visible_points([0.0, 1.0, 0.0], |_| 8, &mut stream, &mut [0; 40])
+            v.cluster_visibility([0.0, 1.0, 0.0], &mut stream, &mut [0; 40])
                 .is_err()
         );
     }
@@ -528,7 +523,7 @@ mod tests {
             }
         }
         // A system without clusters reads nothing.
-        v.visible_points([0.0, 1.0, 0.0], |_| 0, &mut Vec::new(), &mut [])
+        v.cluster_visibility([0.0, 1.0, 0.0], &mut Vec::new(), &mut [])
             .unwrap();
     }
 
@@ -542,7 +537,7 @@ mod tests {
             let mut bad = full.clone();
             bad[START + at] ^= 0xFF;
             if let Ok(v) = Visibility::read(&bad) {
-                let _ = v.visible_points([0.3, 0.5, -0.8], |_| 4, &mut Vec::new(), &mut [0; 4]);
+                let _ = v.cluster_visibility([0.3, 0.5, -0.8], &mut Vec::new(), &mut [0; 4]);
                 let _ = v.lookup([f32::NAN; 3]);
             }
         }

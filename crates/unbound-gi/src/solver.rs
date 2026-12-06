@@ -9,8 +9,6 @@ use anyhow::{Result, bail};
 use std::sync::Arc;
 pub use unbound_assets::color::gamma_to_linear;
 
-/// The transport's weights: a 16-bit reference weight times an 8-bit texel weight.
-const TRANSPORT_SCALE: f32 = 1.0 / (65535.0 * 255.0);
 /// The cluster tree's 8-bit child weights.
 const TREE_SCALE: f32 = 1.0 / 255.0;
 /// The built-in pipeline's legacy point light falloff over x = distance / range:
@@ -393,22 +391,18 @@ fn shade_lights(
         let visibility = visibility.as_ref().map_err(|e| {
             anyhow::anyhow!("a directional light without precomputed visibility: {e}")
         })?;
-        visibility.visible_points(
-            l,
-            |c| {
-                let (first, end) = points(c);
-                (end - first) as u32
-            },
-            stream,
-            visible,
-        )?;
+        visibility.cluster_visibility(l, stream, visible)?;
         for (c, out) in out.iter_mut().enumerate() {
+            let vis = visible[c] as f32 * (1.0 / 255.0);
+            if vis == 0.0 {
+                continue;
+            }
             let (first, end) = points(c);
             let mut w = 0.0;
-            for n in &input.normals[first..(first + visible[c] as usize).min(end)] {
+            for n in &input.normals[first..end] {
                 w += (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
             }
-            mul_add(out, w, light.color);
+            mul_add(out, w * vis, light.color);
         }
     }
     for (c, out) in out.iter_mut().enumerate() {
@@ -785,6 +779,7 @@ impl SystemSolver {
         let mut solved = 0;
         for (segment, pending) in system.transport.segments.iter().zip(&mut self.pending) {
             let refs = segment.references.len();
+            let weight_scale = segment.weight_scale();
             let (mut brightness, mut change) = ([0.0f32; 3], 0.0f32);
             for (k, &(dependency, index)) in segment.references.iter().enumerate() {
                 // Indices were checked against the values in `new`.
@@ -800,7 +795,7 @@ impl SystemSolver {
                     }
                     Source::Absent => ([0.0; 3], 0.0),
                 };
-                let w = segment.reference_weights[k] as f32 * TRANSPORT_SCALE;
+                let w = segment.reference_weights[k] as f32 * weight_scale;
                 self.gathered[k] = value.map(|v| v * w);
                 mul_add(&mut brightness, 1.0, self.gathered[k]);
                 change += w * delta;

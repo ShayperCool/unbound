@@ -11,7 +11,7 @@
 /// are made again (`unbound-runtime` keys its cache by it).
 /// 1: the first bake of a scene from its renderers.
 /// 2: the cluster tree by what clusters see, references cut by the change of light.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 pub mod bake;
 pub mod clusters;
 pub mod geometry;

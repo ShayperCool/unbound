@@ -1,7 +1,8 @@
 //! The precomputed realtime GI data of a scene's LightingData asset: the scene mapping (systems,
 //! their atlases and renderers) and, per system, the input samples, the transport and the
 //! cluster material samples, read from the payload bundle the Editor stores in the asset (see
-//! docs/REALTIME_GI.md). Only the reference (`.ref`) layouts are read.
+//! docs/REALTIME_GI.md). The transport reads the packed (`.sse`) layout when present, falling
+//! back to the reference (`.ref`) layout.
 use anyhow::{Context, Result, bail, ensure};
 use unbound_assets::bundle::Bundle;
 use unbound_yaml::Value;
@@ -210,8 +211,12 @@ pub struct Segment {
     /// Per reference: the dependency (index into [`Transport::dependencies`]) and value index.
     pub references: Vec<(u16, u32)>,
     pub reference_weights: Vec<u16>,
-    /// `texels * references` 8-bit weights, texel-major.
+    /// `texels * references` weights, texel-major: 0..=255 for 8-bit weights, or 0..=225
+    /// (squared 4-bit nibbles) when [`Self::packed_weights`] is set.
     pub weights: Vec<u8>,
+    /// Whether the weights came from 4-bit squared nibbles (scaled by 1 / (65535 * 225) instead
+    /// of 1 / (65535 * 255)).
+    pub packed_weights: bool,
     pub texels: Vec<(u16, u16)>,
     /// Texels copied from others after the segment: `(destination, source)`.
     pub copies: Vec<((u16, u16), (u16, u16))>,
@@ -222,6 +227,19 @@ pub struct Segment {
     pub block_directions: Vec<u8>,
     /// How many of the first [`Segment::copies`] also copy their texels' blocks.
     pub block_copies: usize,
+}
+
+impl Segment {
+    /// The factor a segment's reference weight times texel weight is multiplied by:
+    /// `1 / (65535 * 225)` for squared 4-bit weights (`rsc.sse`), `1 / (65535 * 255)` for 8-bit
+    /// weights (`rsc.ref`).
+    pub fn weight_scale(&self) -> f32 {
+        if self.packed_weights {
+            1.0 / (65535.0 * 225.0)
+        } else {
+            1.0 / (65535.0 * 255.0)
+        }
+    }
 }
 
 /// A system's transport: the output texels' segments, the dependencies they reference (the
@@ -272,7 +290,7 @@ pub fn read_transport(bytes: &[u8]) -> Result<Transport> {
         let shift = r.u16(h + 10)?;
         let deps = r.u16(h + 12)? as usize;
         ensure!(
-            shift == 0,
+            shift == 0 || shift == 1,
             "packed transport weights (shift {shift}) are not supported"
         );
         ensure!(
@@ -303,8 +321,27 @@ pub fn read_transport(bytes: &[u8]) -> Result<Transport> {
         );
         let directions_at = align(counts_at + 4 * deps, 16);
         let weights_at = directions_at + blocks * refs;
-        let weights = r.slice(weights_at, texels * refs)?.to_vec();
-        let xs_at = align(weights_at + texels * refs, 4);
+        let packed_weights = shift == 1;
+        let (weights, weights_bytes) = if packed_weights {
+            ensure!(
+                refs % 2 == 0,
+                "packed transport segment with odd reference count {refs}"
+            );
+            let bytes = (texels * refs) >> 1;
+            let raw = r.slice(weights_at, bytes)?;
+            let mut unpacked = Vec::with_capacity(texels * refs);
+            for &b in raw {
+                let lo = b & 0x0F;
+                let hi = b >> 4;
+                unpacked.push(lo * lo);
+                unpacked.push(hi * hi);
+            }
+            (unpacked, bytes)
+        } else {
+            let bytes = texels * refs;
+            (r.slice(weights_at, bytes)?.to_vec(), bytes)
+        };
+        let xs_at = align(weights_at + weights_bytes, 4);
         let ys_at = xs_at + 2 * texels;
         let inside = |x: u16, y: u16| (x as u32) < width && (y as u32) < height;
         let texel_list = (0..texels)
@@ -366,6 +403,7 @@ pub fn read_transport(bytes: &[u8]) -> Result<Transport> {
             references,
             reference_weights,
             weights,
+            packed_weights,
             texels: texel_list,
             copies: copy_list,
             block_normals,
@@ -790,9 +828,13 @@ pub fn read_precomputed(lighting_data: &Value) -> Result<Option<Precomputed>> {
             bail!("a system outside the scene mapping");
         }
         // A system's files are named by its hash, not its input hash (tests/projects/realtimegi
-        // RoomSystems).
+        // RoomSystems). Use the packed transport layout (`rsc.sse`) when present, matching the
+        // Unity 6000.0.71f1 Editor on x86_64, falling back to `rsc.ref` when absent.
         let input = read_input_samples(file(&hash, "iws.ref")?)?;
-        let transport = read_transport(file(&hash, "rsc.ref")?)?;
+        let transport = match file(&hash, "rsc.sse") {
+            Ok(bytes) => read_transport(bytes)?,
+            Err(_) => read_transport(file(&hash, "rsc.ref")?)?,
+        };
         let materials =
             read_cluster_materials(file(&hash, "caw")?, transport.width, transport.height)?;
         let chart_mask = read_chart_mask(file(&hash, "ecm")?, transport.width, transport.height)?;
@@ -856,6 +898,7 @@ crate::codec::codec_struct!(Segment {
     references,
     reference_weights,
     weights,
+    packed_weights,
     texels,
     copies,
     block_normals,

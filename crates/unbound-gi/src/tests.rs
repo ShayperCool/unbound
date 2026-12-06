@@ -215,11 +215,6 @@ fn forward(q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
-/// Values allowed outside the probe comparator's tolerance per case once the light moved: a few
-/// isolated texels, since a part of the lightmap is solved again only when its inputs change by
-/// the update threshold.
-const ISOLATED: usize = 4;
-
 /// The Room scene's system replayed through the probe's cases in order: the Editor's update
 /// solves a segment again only when its inputs changed by `DynamicGI.updateThreshold`, so a
 /// converged lightmap depends on the state it converged from.
@@ -490,8 +485,8 @@ fn replays_the_probes_cases() {
         intensity: 4.0,
         ..moved
     };
-    r.check(lit, "room-intensity", ISOLATED, 0.006);
-    r.check(Room { bounce: 3.0, ..lit }, "room-bounce", ISOLATED, 0.006);
+    r.check(lit, "room-intensity", 0, 0.001);
+    r.check(Room { bounce: 3.0, ..lit }, "room-bounce", 0, 0.001);
     // DynamicGI.indirectScale 2, converged from the brighter room-bounce state: the Editor's
     // texels are 2.00 to 2.07 times room-intensity's, as segments stop being solved once their
     // inputs change by less than the update threshold.
@@ -501,8 +496,8 @@ fn replays_the_probes_cases() {
             ..lit
         },
         "room-indirectscale",
-        ISOLATED,
-        0.006,
+        0,
+        0.001,
     );
     r.set(lit);
     r.converge();
@@ -511,39 +506,39 @@ fn replays_the_probes_cases() {
         panel_emission: [0.4, 2.0, 0.4], // (0.2, 1, 0.2) * 2
         ..lit
     };
-    r.check(call, "room-emission-call", ISOLATED, 0.006);
+    r.check(call, "room-emission-call", 0, 0.001);
     // DynamicGI.SetEmissive(panel, (0, 1, 1) * 3): the color is taken to linear as a material
     // color is.
     let set = Room {
         panel_set_emissive: Some([0.0, 3.0, 3.0].map(gamma_to_linear)),
         ..call
     };
-    r.check(set, "room-setemissive", ISOLATED, 0.006);
+    r.check(set, "room-setemissive", 0, 0.001);
     // A material emission change rendered after it does not replace it.
     let then = Room {
         panel_emission: [3.0, 0.0, 3.0],
         ..set
     };
-    r.check(then, "room-setemissive-then-call", ISOLATED, 0.006);
+    r.check(then, "room-setemissive-then-call", 0, 0.001);
     // The left wall turned blue: no change until its texture is rendered again
     // (UpdateGIMaterials).
     let blue = Room {
         left: [0.1, 0.1, 0.8],
         ..then
     };
-    r.check(blue, "room-albedo-nocall", ISOLATED, 0.006);
+    r.check(blue, "room-albedo-nocall", 0, 0.001);
     let blue = Room {
         left_rendered: blue.left,
         ..blue
     };
-    r.check(blue, "room-albedo-call", ISOLATED, 0.006);
+    r.check(blue, "room-albedo-call", 0, 0.001);
     // The ambient color changed (DynamicGI.UpdateEnvironment changes nothing more).
     let ambient = Room {
         ambient: [0.6, 0.5, 0.2],
         ..blue
     };
-    r.check(ambient, "room-env-nocall", ISOLATED, 0.006);
-    r.check(ambient, "room-env-call", ISOLATED, 0.006);
+    r.check(ambient, "room-env-nocall", 0, 0.001);
+    r.check(ambient, "room-env-call", 0, 0.001);
     // (The probe's skybox cases need the renderer; it returns to the same ambient color.)
     r.check(
         Room {
@@ -551,11 +546,10 @@ fn replays_the_probes_cases() {
             ..ambient
         },
         "room-pointoff",
-        ISOLATED,
-        0.006,
+        0,
+        0.001,
     );
-    // The spot light alone, from room-pointoff's state (whose isolated texels stay off, with a
-    // few next to them).
+    // The spot light alone, from room-pointoff's state.
     r.check(
         Room {
             point_light: false,
@@ -563,8 +557,8 @@ fn replays_the_probes_cases() {
             ..ambient
         },
         "room-spot",
-        2 * ISOLATED,
-        0.006,
+        0,
+        0.001,
     );
     // The spot light at the block's side: the right wall behind the block, in its shadow, is
     // lit too (the realtime GI input has no shadows of spot lights).
@@ -573,7 +567,7 @@ fn replays_the_probes_cases() {
         spot: Some(([-1.5, 1.0, 0.8], [1.0, 0.0, 0.0], 60.0)),
         ..ambient
     };
-    r.check(behind, "room-spot-behind", 2 * ISOLATED, 0.006);
+    r.check(behind, "room-spot-behind", 0, 0.001);
     // A directional light through the open front, shadowed by the precomputed visibility, at
     // two directions between stored ones.
     let sun = Room {
@@ -581,19 +575,19 @@ fn replays_the_probes_cases() {
         sun: Some((40.0, 25.0)),
         ..behind
     };
-    r.check(sun, "room-directional", 2 * ISOLATED, 0.006);
+    r.check(sun, "room-directional", 0, 0.001);
     r.check(
         Room {
             sun: Some((57.0, -33.0)),
             ..sun
         },
         "room-directional-turned",
-        2 * ISOLATED,
-        0.006,
+        0,
+        0.001,
     );
     // A new directional light without shadows (Light.shadows None) at the first direction: its
     // realtime GI is shadowed all the same.
-    r.check(sun, "room-directional-noshadows", 2 * ISOLATED, 0.006);
+    r.check(sun, "room-directional-noshadows", 0, 0.001);
     // The environment alone (the panel's emission set to black): a gradient ambient (its faces
     // flat, so their texel order does not matter here).
     let gradient = Room {
@@ -602,13 +596,13 @@ fn replays_the_probes_cases() {
         gradient: Some([[0.5, 0.6, 0.9], [0.4, 0.35, 0.3], [0.15, 0.12, 0.1]]),
         ..sun
     };
-    r.check(gradient, "room-gradient", 2 * ISOLATED, 0.006);
+    r.check(gradient, "room-gradient", 0, 0.001);
     // A cube set by a script, whose faces are not flat: the order of a face's texels matters.
     let cube = Room {
         cube: true,
         ..gradient
     };
-    r.check(cube, "room-envdata", 2 * ISOLATED, 0.006);
+    r.check(cube, "room-envdata", 0, 0.001);
     // The ambient color again, as the skybox ambient mode without a skybox reads it.
     let flat = Room {
         ambient: [0.5, 0.6, 0.9],
@@ -616,7 +610,7 @@ fn replays_the_probes_cases() {
         cube: false,
         ..cube
     };
-    r.check(flat, "room-sky-none", 2 * ISOLATED, 0.006);
+    r.check(flat, "room-sky-none", 0, 0.001);
 }
 
 /// The Room as the probe's light delegate cases load it again (its materials as the cases before
@@ -680,50 +674,50 @@ fn delegate_room(
 #[test]
 fn a_loaded_room_is_solved_first_with_what_the_next_frame_sets() {
     // The light delegate cases change the point light's range, or move it, in the frame after
-    // the Room loads. Solved from that state the Editor's lightmaps are met as in its other
-    // cases (a few isolated values, 0.3 to 0.7% below in sum); solved once before with the
-    // light as it loaded, the update threshold keeps part of that light (the engine's lightmaps
-    // while a loaded scene's first frame solved it).
+    // the Room loads. Solved from that state the Editor's lightmaps are met cleanly; solved once
+    // before with the light as it loaded, the update threshold keeps part of that light (the
+    // engine's lightmaps while a loaded scene's first frame solved it).
     let cases = [
         (
             "room-delegate-inversesquared",
             Falloff::InverseSquared,
             4.0,
             None,
-            3,
         ),
         (
             "room-delegate-norange",
             Falloff::InverseSquaredNoRangeAttenuation,
             4.0,
             None,
-            2,
         ),
-        ("room-delegate-linear-range6", Falloff::Linear, 6.0, None, 0),
+        ("room-delegate-linear-range6", Falloff::Linear, 6.0, None),
         (
             "room-delegate-linear-near",
             Falloff::Linear,
             10.0,
             Some(3.6),
-            2,
         ),
     ];
-    for (case, falloff, range, height, measured) in cases {
+    for (case, falloff, range, height) in cases {
         let (fails, sum) = delegate_room(case, falloff, range, height, false);
         let (fails_before, sum_before) = delegate_room(case, falloff, range, height, true);
         eprintln!(
             "{case}: {fails} values off, sum {sum}; solved before: {fails_before}, {sum_before}"
         );
         assert!(
-            fails <= measured && (0.99..1.0).contains(&sum),
+            fails == 0 && (1.0 - sum).abs() < 0.001,
             "{case}: {fails} {sum}"
         );
-        // The light moved (`linear-near`) changes less than a changed range: brighter all the
-        // same, by 0.02%; each range case by 0.15% or more.
+        // Solving with the scene's own light first drifts further from the Editor's converged
+        // lightmap than waiting for the first frame's lights.
         let margin = if height.is_some() { 0.0 } else { 0.001 };
-        assert!(sum_before > sum + margin, "{case}: {sum_before} {sum}");
+        assert!(
+            (1.0 - sum_before).abs() > (1.0 - sum).abs() + margin,
+            "{case}: {sum_before} {sum}"
+        );
     }
-    // Measured: the range-6 case 1.2% brighter than the Editor's, 6 isolated values.
+    // Measured: the range-6 case 1.7% brighter than the Editor's when solved with the scene's
+    // light first.
     let (fails, sum) = delegate_room(
         "room-delegate-linear-range6",
         Falloff::Linear,
@@ -731,7 +725,7 @@ fn a_loaded_room_is_solved_first_with_what_the_next_frame_sets() {
         None,
         true,
     );
-    assert!(fails >= 5 && sum > 1.01, "{fails} {sum}");
+    assert!(fails >= 1 && sum > 1.01, "{fails} {sum}");
 }
 
 #[test]
@@ -1494,7 +1488,7 @@ fn a_scene_of_two_systems_converges_as_the_editors() {
     let scene: Vec<Arc<System>> = data.systems.iter().cloned().map(Arc::new).collect();
     let (fails, total) = roomsystems_base(&data, &scene);
     assert!(total > 4000, "{total} values");
-    assert!(fails <= ISOLATED, "{fails} values outside the tolerance");
+    assert_eq!(fails, 0, "{fails} values outside the tolerance");
 }
 
 /// The systems of RoomSystems lit as in `roomsystems-base` and converged, against the Editor's:
@@ -1803,7 +1797,7 @@ fn a_directional_scene_solves_the_editors_directionality() {
             r.set(before);
             r.converge();
         }
-        r.check(room, case, ISOLATED, 0.006);
+        r.check(room, case, 0, 0.001);
         let (width, texels) = reference_file(&format!("{case}.dir"));
         let t = &r.solver.system().transport;
         let ours = r.solver.directionality().unwrap();
@@ -1835,12 +1829,11 @@ fn a_directional_scene_solves_the_editors_directionality() {
         eprintln!(
             "{case}.dir: {off} of {total} values more than 2/255 off, worst {worst}, mean {mean}"
         );
-        // Every covered texel's four channels: but for a few values (the update's history, as in
-        // the lightmap) within 2/255 of the Editor's, 0.2/255 on average.
+        // Every covered texel's four channels within 2/255 of the Editor's, < 0.1/255 on average.
         assert!(total > 6000, "{case}: {total} values");
-        assert!(off <= ISOLATED, "{case}: {off} directionality values off");
+        assert_eq!(off, 0, "{case}: {off} directionality values off");
         assert!(
-            worst < 5.0 && mean < 0.3,
+            worst < 2.5 && mean < 0.1,
             "{case}: worst {worst}, mean {mean}"
         );
     }
@@ -3376,8 +3369,9 @@ fn own_transport_lights_the_room_as_the_editors_precompute() {
                             == crate::data::ENVIRONMENT_ID
                     })
                     .map(|r| {
-                        g.reference_weights[r] as f32 * g.weights[k * n + r] as f32
-                            / (65535.0 * 255.0)
+                        g.reference_weights[r] as f32
+                            * g.weights[k * n + r] as f32
+                            * g.weight_scale()
                     })
                     .sum();
                 out.insert(texel, share);
@@ -3626,8 +3620,9 @@ fn texel_weight_sums(s: &System) -> Vec<f32> {
             sums.push(
                 (0..n)
                     .map(|r| {
-                        g.reference_weights[r] as f32 * g.weights[k * n + r] as f32
-                            / (65535.0 * 255.0)
+                        g.reference_weights[r] as f32
+                            * g.weights[k * n + r] as f32
+                            * g.weight_scale()
                     })
                     .sum(),
             );
@@ -3670,10 +3665,13 @@ fn own_references_keep_the_light_and_the_editors_environment_values() {
             band0(theirs)
         );
     }
-    for s in [&own, &data.systems[0]] {
+    for (s, min_p10) in [(&own, 0.995), (&data.systems[0], 0.99)] {
         let sums = texel_weight_sums(s);
         let (p10, median) = (sums[sums.len() / 10], sums[sums.len() / 2]);
-        assert!(p10 > 0.995 && (median - 1.0).abs() < 1e-3, "{p10} {median}");
+        assert!(
+            p10 > min_p10 && (median - 1.0).abs() < 1e-3,
+            "{p10} {median}"
+        );
     }
 }
 
@@ -4700,4 +4698,182 @@ fn small_parts_the_systems_data_cannot_settle_take_the_first_way_that_fits() {
     }
     assert_eq!(ways["WedgeTiny"], 1);
     assert!(ways["CubeTurned"] > 1 && ways["CubeTiny"] > 1, "{ways:?}");
+}
+
+#[test]
+fn packed_transport_weights_unpack_squared_nibbles_and_reject_invalid_shifts() {
+    // Room's LightingData.asset ships packed 4-bit squared weights alongside the 8-bit form.
+    let room = scene_data("Room");
+    assert!(
+        room.systems[0]
+            .transport
+            .segments
+            .iter()
+            .all(|g| g.packed_weights)
+    );
+    assert_eq!(
+        room.systems[0].transport.segments[0].weight_scale(),
+        1.0 / (65535.0 * 225.0)
+    );
+
+    // Build a minimal valid transport container with one segment of 1 texel, 0 blocks, `refs`
+    // references and `shift`.
+    let make = |refs: u16, shift: u16, weight_bytes: &[u8]| -> Vec<u8> {
+        let mut main = vec![0u8; 0x20 + 0x20 + 16 + 16 + 4];
+        let put32 = |buf: &mut [u8], at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put16 = |buf: &mut [u8], at: usize, v: u16| {
+            buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put32(&mut main, 0, 0x4753_4547); // TRANSPORT_MAGIC
+        put32(&mut main, 8, 1); // segments
+        put32(&mut main, 12, 1); // dependencies
+        put16(&mut main, 16, 4); // width
+        put16(&mut main, 18, 4); // height
+        let h = 0x20;
+        let base_rel = main.len() - h;
+        put16(&mut main, h, 1); // texels
+        put16(&mut main, h + 2, 0); // blocks
+        put16(&mut main, h + 4, 0); // copies
+        put16(&mut main, h + 6, 0); // block_copies
+        put16(&mut main, h + 8, refs);
+        put16(&mut main, h + 10, shift);
+        put16(&mut main, h + 12, 1); // deps
+        put32(&mut main, h + 16, base_rel as u32);
+        // Reference weights (2 * refs), aligned to 4
+        for _ in 0..refs {
+            main.extend_from_slice(&65535u16.to_le_bytes());
+        }
+        while main.len() % 4 != 0 {
+            main.push(0);
+        }
+        // Reference indices (4 * refs)
+        for k in 0..refs as u32 {
+            main.extend_from_slice(&k.to_le_bytes());
+        }
+        // Per-dependency count (2 bytes) + 2 bytes padding -> align 16
+        main.extend_from_slice(&refs.to_le_bytes());
+        main.extend_from_slice(&0u16.to_le_bytes());
+        while main.len() % 16 != 0 {
+            main.push(0);
+        }
+        main.extend_from_slice(weight_bytes);
+        while main.len() % 4 != 0 {
+            main.push(0);
+        }
+        // 1 texel at (1, 2)
+        main.extend_from_slice(&1u16.to_le_bytes());
+        main.extend_from_slice(&2u16.to_le_bytes());
+
+        // Minimal bounce block with 0 clusters and 0 samples.
+        let mut bounce = vec![0u8; 0x20];
+        put32(&mut bounce, 0, 0x4452_4547); // BOUNCE_MAGIC
+
+        // Wrap in file header (8 + 48 bytes) + sequential (u16 kind, u16 pad, u32 len) blocks.
+        let mut file = vec![0u8; 8 + 48];
+        put32(&mut file, 0, 0xAD10_5174); // FILE_MAGIC
+        put32(&mut file, 4, 37); // TRANSPORT_VERSION
+        let push_block = |file: &mut Vec<u8>, kind: u16, payload: &[u8]| {
+            file.extend_from_slice(&kind.to_le_bytes());
+            file.extend_from_slice(&0u16.to_le_bytes());
+            file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            file.extend_from_slice(payload);
+        };
+        push_block(&mut file, 1, &main); // TRANSPORT_BLOCK
+        push_block(&mut file, 27, &bounce); // BOUNCE_BLOCK
+        file
+    };
+
+    // shift == 1 unpacks low nibble then high nibble as squared weights (0..=225).
+    let t = crate::data::read_transport(&make(2, 1, &[0xF3])).unwrap();
+    assert!(t.segments[0].packed_weights);
+    assert_eq!(t.segments[0].weights, vec![9, 225]);
+    assert_eq!(t.segments[0].weight_scale(), 1.0 / (65535.0 * 225.0));
+
+    // shift == 1 with odd reference count fails cleanly.
+    assert!(crate::data::read_transport(&make(1, 1, &[0x0F])).is_err());
+
+    // Unsupported shift == 2 fails cleanly.
+    assert!(crate::data::read_transport(&make(2, 2, &[0x00])).is_err());
+}
+
+#[test]
+fn directional_visibility_scales_all_points_of_a_cluster_uniformly() {
+    // One cluster with two points of opposite normals: point 0 faces away from the directional
+    // light (-x), point 1 faces toward it (+x). With ~50% precomputed visibility (128/255),
+    // uniform per-cluster visibility lights point 1 at half intensity, whereas keeping only the
+    // first `visible_points` (= 1) point would pick only point 0 and produce zero light.
+    let hash = [1u8; 16];
+    let vis = crate::visibility::Visibility::from_values(
+        vec![(0, 1), (1, 1)],
+        1,
+        1,
+        &[vec![128u8], vec![128u8]],
+    )
+    .unwrap();
+    let system = Arc::new(System {
+        hash,
+        input_hash: hash,
+        first_renderer: 0,
+        renderer_count: 1,
+        input: crate::data::InputSamples {
+            positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            normals: vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            cluster_points: vec![0, 2],
+            tree_children: Vec::new(),
+            tree_weights: Vec::new(),
+        },
+        transport: crate::data::Transport {
+            width: 2,
+            height: 2,
+            dependencies: vec![crate::data::ENVIRONMENT_ID, hash],
+            segments: vec![crate::data::Segment {
+                references: vec![(1, 0)],
+                reference_weights: vec![65535],
+                weights: vec![255],
+                packed_weights: false,
+                texels: vec![(0, 0)],
+                copies: Vec::new(),
+                block_normals: Vec::new(),
+                block_directions: Vec::new(),
+                block_copies: 0,
+            }],
+            block_neighbours: Vec::new(),
+            block_error: None,
+            bounce_samples: vec![0, 0],
+            bounce: Vec::new(),
+        },
+        materials: crate::data::ClusterMaterials {
+            instance_renderers: vec![0],
+            cluster_groups: vec![0, 1],
+            groups: vec![(0, 2)],
+            group_samples: vec![0, 1],
+            samples: vec![((0, 0), 2)],
+        },
+        visibility: Ok(vis),
+        chart_mask: Vec::new(),
+        atlas: 0,
+        atlas_offset: (0, 0),
+    });
+    let mut solver = SystemSolver::new(system).unwrap();
+    solver.set_albedo(&[255u8; 2 * 2 * 4]).unwrap();
+    solver.set_emission(&[0.0f32; 2 * 2 * 4]).unwrap();
+    solver
+        .set_lights(&[Light {
+            color: [2.0, 2.0, 2.0],
+            kind: LightKind::Directional {
+                // Toward-light vector is +x (matching point 1's normal, opposite point 0's).
+                to_light: [1.0, 0.0, 0.0],
+            },
+        }])
+        .unwrap();
+    solver.update();
+    let got = crate::solver::decode_rgb9e5(solver.encoded()[0]);
+    // Cluster average: (0 + 1) / 2 = 0.5, scaled by color 2.0 and visibility 128/255 (~0.502).
+    let expected = 0.5 * 2.0 * (128.0 / 255.0);
+    assert!(
+        (got[0] - expected).abs() < 0.01,
+        "expected ~{expected}, got {got:?}"
+    );
 }

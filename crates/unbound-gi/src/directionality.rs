@@ -253,6 +253,7 @@ mod tests {
             references: (0..references as u32).map(|k| (0, k)).collect(),
             reference_weights: vec![u16::MAX; references],
             weights: Vec::new(),
+            packed_weights: false,
             texels: Vec::new(),
             copies: Vec::new(),
             block_normals: owned.iter().map(|o| o.2).collect(),
