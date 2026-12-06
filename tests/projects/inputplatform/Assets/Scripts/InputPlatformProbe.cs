@@ -14,10 +14,98 @@ using UnityEditor;
 public class InputPlatformProbe : MonoBehaviour
 {
     const string MacObjC = "/usr/lib/libobjc.A.dylib";
+    const string MacCG = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+    const string MacCF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    [StructLayout(LayoutKind.Sequential)] struct CGPoint { public double x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct CGSize { public double width, height; }
+    [StructLayout(LayoutKind.Sequential)] struct CGRect { public CGPoint origin; public CGSize size; }
     [DllImport(MacObjC)] static extern IntPtr objc_getClass(string name);
     [DllImport(MacObjC)] static extern IntPtr sel_registerName(string name);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr ObjcSendPtr(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr ObjcSendPtrUlong(IntPtr obj, IntPtr sel, ulong arg);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern long ObjcSendLong(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern ulong ObjcSendUlong(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern double ObjcSendDouble(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern byte ObjcSendBool(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern CGPoint ObjcSendPoint(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern CGRect ObjcSendRect(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern void ObjcSendVoidPoint(IntPtr obj, IntPtr sel, CGPoint pt);
+    [DllImport(MacCG)] static extern IntPtr CGEventCreate(IntPtr source);
+    [DllImport(MacCG)] static extern CGPoint CGEventGetLocation(IntPtr ev);
+    [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, CGPoint mouseCursorPosition, uint mouseButton);
+    [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
+    [DllImport(MacCG)] static extern void CGEventPostToPid(int pid, IntPtr ev);
+    [DllImport(MacCF)] static extern void CFRelease(IntPtr cf);
+
+    static Vector2 ReadMacHostMousePoints()
+    {
+        IntPtr cls = objc_getClass("NSEvent");
+        if (cls == IntPtr.Zero) return Vector2.zero;
+        CGPoint pt = ObjcSendPoint(cls, sel_registerName("mouseLocation"));
+        return new Vector2((float)pt.x, (float)pt.y);
+    }
+
+    static IntPtr FindMacAppWindow()
+    {
+        IntPtr appCls = objc_getClass("NSApplication");
+        if (appCls == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr app = ObjcSendPtr(appCls, sel_registerName("sharedApplication"));
+        if (app == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr windows = ObjcSendPtr(app, sel_registerName("windows"));
+        if (windows == IntPtr.Zero) return IntPtr.Zero;
+        ulong count = ObjcSendUlong(windows, sel_registerName("count"));
+        IntPtr selObj = sel_registerName("objectAtIndex:");
+        IntPtr selVis = sel_registerName("isVisible");
+        for (ulong i = 0; i < count; i++)
+        {
+            IntPtr win = ObjcSendPtrUlong(windows, selObj, i);
+            if (win != IntPtr.Zero && ObjcSendBool(win, selVis) != 0)
+                return win;
+        }
+        return count > 0 ? ObjcSendPtrUlong(windows, selObj, 0) : IntPtr.Zero;
+    }
+
+    static bool TryMoveWindowToHiDpiScreen(IntPtr window)
+    {
+        if (window == IntPtr.Zero) return false;
+        IntPtr screenCls = objc_getClass("NSScreen");
+        if (screenCls == IntPtr.Zero) return false;
+        IntPtr screens = ObjcSendPtr(screenCls, sel_registerName("screens"));
+        if (screens == IntPtr.Zero) return false;
+        ulong count = ObjcSendUlong(screens, sel_registerName("count"));
+        IntPtr selObj = sel_registerName("objectAtIndex:");
+        IntPtr selScale = sel_registerName("backingScaleFactor");
+        IntPtr selVisFrame = sel_registerName("visibleFrame");
+        for (ulong i = 0; i < count; i++)
+        {
+            IntPtr scr = ObjcSendPtrUlong(screens, selObj, i);
+            if (scr == IntPtr.Zero) continue;
+            double scale = ObjcSendDouble(scr, selScale);
+            if (scale > 1.0)
+            {
+                CGRect vis = ObjcSendRect(scr, selVisFrame);
+                var origin = new CGPoint { x = vis.origin.x + 80.0, y = vis.origin.y + 80.0 };
+                ObjcSendVoidPoint(window, sel_registerName("setFrameOrigin:"), origin);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void PostMacLockedMouseDelta(int dx, int dy)
+    {
+        IntPtr probeEv = CGEventCreate(IntPtr.Zero);
+        if (probeEv == IntPtr.Zero) return;
+        CGPoint loc = CGEventGetLocation(probeEv);
+        CFRelease(probeEv);
+        // kCGEventMouseMoved = 5; kCGMouseEventDeltaX = 4; kCGMouseEventDeltaY = 5.
+        IntPtr ev = CGEventCreateMouseEvent(IntPtr.Zero, 5u, loc, 0u);
+        if (ev == IntPtr.Zero) return;
+        CGEventSetIntegerValueField(ev, 4u, dx);
+        CGEventSetIntegerValueField(ev, 5u, dy);
+        CGEventPostToPid(Process.GetCurrentProcess().Id, ev);
+        CFRelease(ev);
+    }
 
     static void RecordMacChangeCount()
     {
@@ -360,6 +448,101 @@ public class InputPlatformProbe : MonoBehaviour
         if (finished != null) finished(0); else EditorApplication.Exit(0);
     }
 
+    IEnumerator RunMacWarpHostVerify()
+    {
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        var prevBackground = InputSystem.settings.backgroundBehavior;
+        var prevEditorBehavior = InputSystem.settings.editorInputBehaviorInPlayMode;
+        Application.logMessageReceived += onLog;
+        try
+        {
+            InputSystem.settings.backgroundBehavior = InputSettings.BackgroundBehavior.IgnoreFocus;
+            InputSystem.settings.editorInputBehaviorInPlayMode = InputSettings.EditorInputBehaviorInPlayMode.AllDeviceInputAlwaysGoesToGameView;
+            if (Mouse.current != null && !Mouse.current.enabled)
+                InputSystem.EnableDevice(Mouse.current);
+            yield return null;
+
+            IntPtr win = FindMacAppWindow();
+            bool movedToHiDpi = TryMoveWindowToHiDpiScreen(win);
+            double scale = 1.0;
+            IntPtr selScale = sel_registerName("backingScaleFactor");
+            if (win != IntPtr.Zero)
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    scale = ObjcSendDouble(win, selScale);
+                    if (!movedToHiDpi || scale > 1.0) break;
+                    yield return null;
+                }
+                yield return null;
+                yield return null;
+            }
+            Add("hidpi.available", movedToHiDpi ? "true" : "false");
+            Add("hidpi.scale", F((float)scale));
+            Add("hidpi.screen", "[" + Screen.width + "," + Screen.height + "]");
+
+            foreach (var (name, target) in new[] {
+                ("in1", new Vector2(120, 80)),
+                ("in2", new Vector2(240, 140)),
+                ("outNegX", new Vector2(-40, 80)),
+            })
+            {
+                Mouse.current.WarpCursorPosition(target);
+                yield return null;
+                Add("hidpi." + name + ".next.legacy", V(Input.mousePosition));
+                Add("hidpi." + name + ".next.mouse", V(Mouse.current.position.ReadValue()));
+                Add("hidpi." + name + ".next.delta", V(Mouse.current.delta.ReadValue()));
+                Add("hidpi." + name + ".next.legacyDelta", V(Input.mousePositionDelta));
+                Add("hidpi." + name + ".hostPoints", V(ReadMacHostMousePoints()));
+                yield return null;
+            }
+
+            // Locked cursor: warp, confirm position and zero delta, then inject physical mouse delta
+            // and verify both backends receive it while the cursor stays locked at the warped position.
+            Cursor.lockState = CursorLockMode.Locked;
+            yield return null;
+            yield return null;
+            Mouse.current.WarpCursorPosition(new Vector2(200, 110));
+            yield return null;
+            Add("lockedMotion.warped.legacy", V(Input.mousePosition));
+            Add("lockedMotion.warped.mouse", V(Mouse.current.position.ReadValue()));
+            Add("lockedMotion.warped.delta", V(Mouse.current.delta.ReadValue()));
+            Add("lockedMotion.warped.legacyDelta", V(Input.mousePositionDelta));
+            Add("lockedMotion.warped.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Vector2 motionDelta = Vector2.zero;
+            Vector2 legacyMotionDelta = Vector2.zero;
+            PostMacLockedMouseDelta(12, -7);
+            for (int i = 0; i < 15; i++)
+            {
+                yield return null;
+                motionDelta += Mouse.current.delta.ReadValue();
+                legacyMotionDelta += (Vector2)Input.mousePositionDelta;
+                if (motionDelta != Vector2.zero && legacyMotionDelta != Vector2.zero) break;
+            }
+            Add("lockedMotion.after.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("lockedMotion.after.legacy", V(Input.mousePosition));
+            Add("lockedMotion.after.mouse", V(Mouse.current.position.ReadValue()));
+            Add("lockedMotion.after.delta", V(motionDelta));
+            Add("lockedMotion.after.legacyDelta", V(legacyMotionDelta));
+        }
+        finally
+        {
+            Cursor.lockState = CursorLockMode.None;
+            InputSystem.settings.backgroundBehavior = prevBackground;
+            InputSystem.settings.editorInputBehaviorInPlayMode = prevEditorBehavior;
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        Add("hostVerify.logs", "[" + string.Join(",", escapedLogs) + "]");
+        Add("complete", "true");
+        if (finished != null) finished(0); else EditorApplication.Exit(0);
+    }
+
     IEnumerator Start()
     {
         directory = Environment.GetEnvironmentVariable("INPUTPLATFORM_OUT");
@@ -373,6 +556,11 @@ public class InputPlatformProbe : MonoBehaviour
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP") == "1")
         {
             yield return RunMacWarp();
+            yield break;
+        }
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP_HOST_VERIFY") == "1")
+        {
+            yield return RunMacWarpHostVerify();
             yield break;
         }
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_ENGINE") == "1")
