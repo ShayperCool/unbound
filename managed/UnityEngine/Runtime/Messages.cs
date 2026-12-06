@@ -292,12 +292,13 @@ namespace Unbound.Runtime
             });
 
         /// <summary>Calls the method on every enabled-or-not MonoBehaviour of the GameObject; an
-        /// inactive object gets nothing (measured: tests/projects/messages).</summary>
-        internal static void Send(GameObject go, string methodName, object value, SendMessageOptions options, out bool received)
+        /// inactive object gets nothing unless <paramref name="includeInactive"/> is set
+        /// (measured: tests/projects/messages, tests/projects/particlecollisioncache).</summary>
+        internal static void Send(GameObject go, string methodName, object value, SendMessageOptions options, out bool received, bool includeInactive = false)
         {
             received = false;
             if (go == null || go.m_Destroyed) return;
-            if (go.activeInHierarchy)
+            if (includeInactive || go.activeInHierarchy)
             {
                 var components = go.m_Components.ToArray();
                 foreach (var c in components)

@@ -1098,7 +1098,8 @@ namespace UnityEngine
                 if (other == null || !seen.Add(other)) continue;
                 Messaging.Send(m_GameObject, "OnParticleCollision", other, SendMessageOptions.DontRequireReceiver, out _);
                 if (other != m_GameObject)
-                    Messaging.Send(other, "OnParticleCollision", m_GameObject, SendMessageOptions.DontRequireReceiver, out _);
+                    Messaging.Send(other, "OnParticleCollision", m_GameObject, SendMessageOptions.DontRequireReceiver, out _,
+                        includeInactive: Compat.ParticleCollisionVoxelCacheMeasured);
             }
         }
 

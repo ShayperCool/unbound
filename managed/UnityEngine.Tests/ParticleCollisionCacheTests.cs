@@ -516,6 +516,12 @@ namespace UnityEngine.Tests
             Assert.True(Only(ps).velocity.y > 0f);
         }
 
+        sealed class CollisionCallbackCounter : MonoBehaviour
+        {
+            public int Count;
+            void OnParticleCollision(GameObject other) => Count++;
+        }
+
         [Theory]
         [InlineData("moved", true)]
         [InlineData("disabled", true)]
@@ -527,6 +533,8 @@ namespace UnityEngine.Tests
             var c = ps.collision;
             c.sendCollisionMessages = true;
             var box = m_Objects[0] as GameObject;
+            var boxCounter = box.AddComponent<CollisionCallbackCounter>();
+            var psCounter = ps.gameObject.AddComponent<CollisionCallbackCounter>();
             ps.Play();
             for (int f = 0; f < 5; f++) Frame();
             switch (action)
@@ -560,6 +568,8 @@ namespace UnityEngine.Tests
             }
             Assert.True(bounced);
             Assert.Equal(expectsEvents, totalEvents > 0);
+            Assert.Equal(expectsEvents, psCounter.Count > 0);
+            Assert.Equal(expectsEvents, boxCounter != null && boxCounter.Count > 0);
         }
 
         [Fact]
