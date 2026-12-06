@@ -1401,18 +1401,123 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
         .collect();
     assert_eq!(mixed_dup_modes, ["CustomKeep"], "{mixed_dup_ans}");
 
-    // Unmeasured release family (`rules = None`): preserves single-pass UsePass lookup without
-    // duplicate expansion.
-    let provider_unm = Provider::new(inputs(
+    // Built-in UsePass with two serialized same-named passes whose source excludes the first pass:
+    // must report explicit unknown program metadata rather than mis-pairing the second pass's
+    // source/keywords onto both entries.
+    scratch2.write(
+        "BuiltinSrc/DupBuiltin.shader",
+        "Shader \"Tests/BuiltinDup\" { SubShader { \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } HLSLPROGRAM\n#pragma only_renderers d3d11\n#pragma multi_compile _ KW_BI_FIRST\n#pragma vertex vert\nENDHLSL } \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } HLSLPROGRAM\n#pragma multi_compile _ KW_BI_SECOND\n#pragma vertex vert\nENDHLSL } } }",
+    );
+    scratch2.write(
+        "Assets/UseBuiltinDup.shader",
+        "Shader \"Tests/UseBuiltinDup\" { SubShader { UsePass \"Tests/BuiltinDup/DUP\" } }",
+    );
+    let bi_src_root = scratch2.0.join("BuiltinSrc");
+    let bi_cg = scratch2.0.join("CGIncludes");
+    let mut bi_inputs = inputs(
+        &scratch2,
+        bi_cg.clone(),
+        data2.clone(),
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    bi_inputs.builtin_sources = Arc::new(move || {
+        Ok(BuiltinSources {
+            cg_includes: bi_cg.clone(),
+            shader_roots: vec![bi_src_root.clone()],
+        })
+    });
+    let provider_bi = Provider::new(bi_inputs);
+    let mut map_bi = unbound_assets::builtin_shaders::DeclarationMap::new();
+    map_bi.insert(
+        "Tests/BuiltinDup".into(),
+        unbound_assets::builtin_shaders::Declarations {
+            subshaders: vec![unbound_assets::builtin_shaders::DeclaredSubShader {
+                tags: Vec::new(),
+                passes: vec![
+                    unbound_assets::builtin_shaders::DeclaredPass {
+                        name: "DUP".into(),
+                        tags: vec![("LIGHTMODE".into(), "First".into())],
+                        use_pass: String::new(),
+                        is_grab_pass: false,
+                    },
+                    unbound_assets::builtin_shaders::DeclaredPass {
+                        name: "DUP".into(),
+                        tags: vec![("LIGHTMODE".into(), "Second".into())],
+                        use_pass: String::new(),
+                        is_grab_pass: false,
+                    },
+                ],
+                lod: 0,
+            }],
+            ..Default::default()
+        },
+    );
+    let seen_bi = stamp(&unbound_assets::builtin_shaders::declaration_sources(
+        &data2,
+    ))
+    .unwrap();
+    provider_bi.state.lock().unwrap().builtin = Some((Arc::new(map_bi.clone()), seen_bi.clone()));
+    let bi_ans = ask(&provider_bi, "Tests/UseBuiltinDup");
+    let bi_passes = bi_ans["subshaders"][0]["passes"].as_array().unwrap();
+    assert_eq!(bi_passes.len(), 2, "{bi_ans}");
+    for p in bi_passes {
+        assert!(p["keyword_sets"].is_null(), "{bi_ans}");
+        assert!(p["source_code"].is_null(), "{bi_ans}");
+        assert!(
+            p["keyword_sets_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not match serialized pass count"),
+            "{bi_ans}"
+        );
+    }
+
+    // Unmeasured release family (`rules = None`): directly verify use_pass_metas and
+    // use_pass_programs preserve single-pass lookup without duplicate expansion.
+    let unm_inputs = inputs(
         &scratch2,
         scratch2.0.join("CGIncludes"),
         data2,
         None,
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
-    ));
-    let unm_dup = ask(&provider_unm, "Tests/DupUserDecl");
-    assert_eq!(unm_dup["subshaders_known"], false, "{unm_dup}");
+    );
+    let mut unm_state = State::default();
+    unm_state.builtin = Some((Arc::new(map_bi), seen_bi));
+    let unm_proj_metas = unm_state
+        .use_pass_metas(&unm_inputs, "Tests/DupDonorDecl/DUP", 0)
+        .unwrap();
+    assert_eq!(unm_proj_metas.len(), 1);
+    assert_eq!(unm_proj_metas[0].effective_mode.as_deref(), Some("First"));
+    let unm_proj_progs = unm_state
+        .use_pass_programs(&unm_inputs, "Tests/DupDonorDecl/DUP", 0)
+        .unwrap();
+    assert_eq!(unm_proj_progs.len(), 1);
+    assert!(
+        unm_proj_progs[0]
+            .program
+            .as_ref()
+            .unwrap()
+            .code
+            .contains("KW_DUP_FIRST")
+    );
+    let unm_chain_metas = unm_state
+        .use_pass_metas(&unm_inputs, "Tests/ChainMidDecl/CH", 0)
+        .unwrap();
+    assert_eq!(unm_chain_metas.len(), 1);
+    assert_eq!(
+        unm_chain_metas[0].effective_mode.as_deref(),
+        Some("FromSub1")
+    );
+    let unm_bi_metas = unm_state
+        .use_pass_metas(&unm_inputs, "Tests/BuiltinDup/DUP", 0)
+        .unwrap();
+    assert_eq!(unm_bi_metas.len(), 1);
+    assert_eq!(unm_bi_metas[0].effective_mode.as_deref(), Some("First"));
 }
 
 #[test]
