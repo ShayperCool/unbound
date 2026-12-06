@@ -1433,6 +1433,18 @@ namespace Unbound.Runtime
         /// other releases draw none, as the count says.</summary>
         internal static bool ZeroIndexedInstancesDrawOne => RenderingMeasured;
 
+        /// <summary>Direct procedural draw APIs (CommandBuffer.DrawProcedural, Graphics.DrawProcedural,
+        /// Graphics.DrawProceduralNow, and Graphics.RenderPrimitives, indexed and non-indexed) with
+        /// an instance count of zero draw one base instance (multiplied by the active instance
+        /// multiplier) on Unity 6000.0.71f1 (tests/projects/instancemultiplier); other release
+        /// families draw none, as the count says.</summary>
+        internal static bool ZeroProceduralInstancesDrawOne => RenderingMeasured;
+
+        /// <summary>CommandBuffer.DrawMeshInstancedProcedural and Graphics.DrawMeshInstancedProcedural
+        /// throw ArgumentOutOfRangeException("count") when count &lt;= 0 on Unity 6000.0.71f1
+        /// (tests/projects/instancemultiplier); other release families return without drawing.</summary>
+        internal static bool DrawMeshInstancedProceduralRejectsNonPositiveCount => RenderingMeasured;
+
         /// <summary>The built-in pipeline's ambient projection of the sky leaves out the main
         /// light's colour (<c>_LightColor0</c> zero; the procedural sky's sun disk then adds
         /// nothing, while its scattering keeps the light's direction). Measured on 6000.0.71f1:
