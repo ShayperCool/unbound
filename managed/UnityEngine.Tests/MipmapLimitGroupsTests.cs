@@ -363,5 +363,67 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void MetalMipmapLimitGroupsWorkSilentlyOnMeasuredRelease()
+        {
+            var previousProfile = GraphicsDeviceProfile.Current;
+            var previousThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
+            var previousHandler = Debug.unityLogger.logHandler;
+            var prevLevels = QualitySettings.s_LevelSettings;
+            var prevNames = QualitySettings.names;
+            int prevLevel = QualitySettings.GetQualityLevel();
+            int prevGlobal = QualitySettings.globalTextureMipmapLimit;
+            var capture = new LogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                GraphicsDeviceProfile.Select("Metal");
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Stubs.Forget("the texture mipmap limit on Metal");
+                    QualitySettings.ResetMipmapLimitGroupsForTests();
+                    QualitySettings.Internal_SetNames(new[] { "High" });
+                    QualitySettings.s_LevelSettings = new List<Dictionary<string, JsonElement>>
+                    {
+                        new Dictionary<string, JsonElement> { ["globalTextureMipmapLimit"] = JsonSerializer.SerializeToElement(2) },
+                    };
+                    QualitySettings.SetQualityLevel(0);
+                    TextureMipmapLimitGroups.CreateGroup("UI");
+                    QualitySettings.SetTextureMipmapLimitSettings("UI", new TextureMipmapLimitSettings
+                    {
+                        limitBiasMode = TextureMipmapLimitBiasMode.OverrideGlobalLimit,
+                        limitBias = 1,
+                    });
+
+                    var tex = new Texture2D(64, 64, TextureFormat.RGBA32, -1, false, false, new MipmapLimitDescriptor(true, "UI"));
+                    var arr = new Texture2DArray(64, 64, 2, TextureFormat.RGBA32, -1, false, false, new MipmapLimitDescriptor(true, "UI"));
+                    try
+                    {
+                        Assert.Equal("UI", tex.mipmapLimitGroup);
+                        Assert.Equal("UI", arr.mipmapLimitGroup);
+                        Assert.Equal(1, tex.activeMipmapLimit);
+                        Assert.Equal(1, arr.activeMipmapLimit);
+                        Assert.Empty(capture.Messages);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(tex);
+                        Object.DestroyImmediate(arr);
+                    }
+                }
+            }
+            finally
+            {
+                QualitySettings.ResetMipmapLimitGroupsForTests();
+                QualitySettings.Internal_SetNames(prevNames);
+                QualitySettings.s_LevelSettings = prevLevels;
+                QualitySettings.SetQualityLevel(prevLevel);
+                QualitySettings.globalTextureMipmapLimit = prevGlobal;
+                GraphicsDeviceProfile.Select(previousProfile.Type.ToString(), previousThreading);
+                Debug.unityLogger.logHandler = previousHandler;
+                Stubs.Forget("the texture mipmap limit on Metal");
+            }
+        }
     }
 }

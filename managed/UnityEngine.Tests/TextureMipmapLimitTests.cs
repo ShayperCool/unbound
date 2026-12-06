@@ -1,6 +1,9 @@
+using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.Tests;
 using Xunit;
 using Object = UnityEngine.Object;
 
@@ -8,8 +11,17 @@ namespace Unbound.Tests
 {
     /// <summary>QualitySettings.globalTextureMipmapLimit and the textures it limits (Unity
     /// 6000.0.71f1, tests/projects/mipmaplimit).</summary>
+    [Collection("Serial")]
     public class TextureMipmapLimitTests
     {
+        sealed class LogCapture : ILogHandler
+        {
+            internal readonly List<string> Messages = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Messages.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            public void LogException(Exception exception, Object context) =>
+                Messages.Add(exception.ToString());
+        }
         [Theory]
         // A texture drops at most its last-but-one mip and keeps a smaller side of 8 texels.
         [InlineData(64, 64, 7, 3)]
@@ -278,6 +290,55 @@ namespace Unbound.Tests
                 QualitySettings.Internal_SetNames(names);
                 QualitySettings.SetQualityLevel(level);
                 QualitySettings.globalTextureMipmapLimit = limit;
+            }
+        }
+
+        [Fact]
+        public void MetalMipmapLimitIsSilentOnMeasuredReleaseAndWarnsOnUnmeasuredRelease()
+        {
+            var previousProfile = GraphicsDeviceProfile.Current;
+            var previousThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
+            var previousHandler = Debug.unityLogger.logHandler;
+            int previousLimit = QualitySettings.globalTextureMipmapLimit;
+            var capture = new LogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                GraphicsDeviceProfile.Select("Metal");
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.True(Compat.TextureMipmapLimitMetalMeasured);
+                    Stubs.Forget("the texture mipmap limit on Metal");
+                    QualitySettings.globalTextureMipmapLimit = 2;
+                    Assert.Equal(2, Texture.ActiveMipmapLimit);
+                    Assert.DoesNotContain(capture.Messages, m => m.Contains("the texture mipmap limit on Metal"));
+                }
+
+                capture.Messages.Clear();
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.False(Compat.TextureMipmapLimitMetalMeasured);
+                    Stubs.Forget("the texture mipmap limit on Metal");
+                    QualitySettings.globalTextureMipmapLimit = 2;
+                    Assert.Equal(2, Texture.ActiveMipmapLimit);
+                    Assert.Contains(capture.Messages, m => m.Contains("the texture mipmap limit on Metal"));
+
+                    foreach (var device in new[] { "OpenGLCore", "Vulkan" })
+                    {
+                        capture.Messages.Clear();
+                        GraphicsDeviceProfile.Select(device);
+                        Stubs.Forget("the texture mipmap limit on Metal");
+                        QualitySettings.globalTextureMipmapLimit = 2;
+                        Assert.DoesNotContain(capture.Messages, m => m.Contains("the texture mipmap limit on Metal"));
+                    }
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previousProfile.Type.ToString(), previousThreading);
+                QualitySettings.globalTextureMipmapLimit = previousLimit;
+                Debug.unityLogger.logHandler = previousHandler;
+                Stubs.Forget("the texture mipmap limit on Metal");
             }
         }
     }

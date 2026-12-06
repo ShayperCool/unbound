@@ -1959,12 +1959,20 @@ namespace Unbound.Runtime
         /// families keep reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
         internal static bool VideoAudioApiOnlyMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.QualitySettings.globalTextureMipmapLimit"/> on the
+        /// Metal graphics device (8-texel minimum side floor, frozen unreadable uploads,
+        /// <c>Texture2D</c> and <c>Texture2DArray</c>) measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/mipmaplimit</c>). Other release families keep the unmeasured Metal
+        /// warning.</summary>
+        internal static bool TextureMipmapLimitMetalMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary><see cref="UnityEngine.TextureMipmapLimitGroups"/>,
         /// <see cref="UnityEngine.QualitySettings.GetTextureMipmapLimitSettings"/>/
         /// <see cref="UnityEngine.QualitySettings.SetTextureMipmapLimitSettings"/>, and per-texture
         /// <c>mipmapLimitGroup</c> / <see cref="UnityEngine.MipmapLimitDescriptor"/> measured on
-        /// Unity 6000.0.71f1 (<c>tests/projects/mipmaplimitgroups</c>). Other release families keep
-        /// reporting <c>Stubs.Ignored</c> / <c>Stubs.NotImplemented</c>.</summary>
+        /// Unity 6000.0.71f1 on OpenGL Core and Metal (<c>tests/projects/mipmaplimitgroups</c>).
+        /// Other release families keep reporting <c>Stubs.Ignored</c> /
+        /// <c>Stubs.NotImplemented</c>.</summary>
         internal static bool MipmapLimitGroupsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>In-place <see cref="UnityEditor.TextureImporter"/> and
