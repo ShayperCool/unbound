@@ -219,11 +219,32 @@ namespace Unbound.Runtime
 
         /// <summary>SystemInfo.maxTiledPixelStorageSize (Metal: 64, tests/projects/urp
         /// `device-metal.jsonl`; OpenGL Core: int.MaxValue, tests/projects/srpmembers tiled.max;
-        /// Vulkan: 32, `device-vulkan.jsonl`). On OpenGL Core and Vulkan
-        /// GetTiledRenderTargetStorageSize is measured too (<see cref="TiledStorageMeasured"/>;
-        /// tests/projects/srpmembers tiled.*, tests/projects/corecaps tiled.*).</summary>
+        /// Vulkan: 32, `device-vulkan.jsonl`). GetTiledRenderTargetStorageSize is measured on all
+        /// three devices (<see cref="TiledStorageMeasured"/>; OpenGL Core: tests/projects/srpmembers
+        /// tiled.*, Vulkan: tests/projects/corecaps tiled.*, Metal 6000.0: tests/projects/srpmembers
+        /// metal.jsonl and tests/projects/metalsparse tiled.*).</summary>
         internal int? MaxTiledPixelStorage { get; init; }
         internal bool TiledStorageMeasured { get; init; }
+        /// <summary>True where GetTiledRenderTargetStorageSize measurement is gated on
+        /// <see cref="Compat.MetalSparseAndLockMeasured"/> (Metal 6000.0).</summary>
+        internal bool TiledStorageMetalGated { get; init; }
+        internal bool IsTiledStorageMeasured => TiledStorageMeasured && (!TiledStorageMetalGated || Compat.MetalSparseAndLockMeasured);
+        /// <summary>Metal uses 16 KiB sparse texture tiles (128x128 for 1-byte, 128x64 for 2-byte,
+        /// 64x64 for 4-byte, 64x32 for 8-byte, 32x32 for 16-byte texels; tests/projects/metalsparse)
+        /// instead of the 64 KiB tiles on OpenGL Core and Vulkan.</summary>
+        internal bool SparseTiles16KiB { get; init; }
+        /// <summary>GetData on a buffer locked by LockBufferForWrite leaves the destination array
+        /// untouched (OpenGL Core: tests/projects/srpmembers lock.getDataWhileLocked).</summary>
+        internal bool LockedBufferSkipGetData { get; init; }
+        /// <summary>GetData on a buffer locked by LockBufferForWrite reads live uncommitted writes
+        /// from the buffer's CPU mirror (Metal 6000.0: tests/projects/srpmembers metal.jsonl
+        /// lock.getDataWhileLocked and tests/projects/metalsparse lock.whileLocked.*).</summary>
+        internal bool ReadLockedBufferFromMirror { get; init; }
+        /// <summary>LockBufferForWrite logs Metal's BeginWrite assertions when a lock is already
+        /// open ("Calling BeginWrite before EndWrite") or when locking zero elements at the end of
+        /// the buffer ("Assertion failed on expression: 'offset &lt; bufLen'"; Metal 6000.0:
+        /// tests/projects/srpmembers metal.jsonl log.buffers and tests/projects/metalsparse lock.*).</summary>
+        internal bool BeginWriteAsserts { get; init; }
 
         /// <summary>SystemInfo.maxGraphicsBufferSize where fixed per device (OpenGL Core and
         /// Vulkan: 2 GiB = 2147483648, tests/projects/corecaps bufferLimit.*); null on Metal
@@ -299,6 +320,7 @@ namespace Unbound.Runtime
             MaterialMemoryBytes = 2072,
             MaxTiledPixelStorage = int.MaxValue,
             TiledStorageMeasured = true,
+            LockedBufferSkipGetData = true,
             MaxGraphicsBufferBytes = 2L << 30,
             ProceduralQuads = UnityEngine.MeshTopology.Points,
             EffectCubesMeasured = true,
@@ -437,6 +459,11 @@ namespace Unbound.Runtime
                 [TextureFormat.ETC2_RGBA8] = GraphicsFormatUtility.CompressedDisplayName(GraphicsFormat.RGBA_ETC2_UNorm),
             },
             MaxTiledPixelStorage = 64,
+            TiledStorageMeasured = true,
+            TiledStorageMetalGated = true,
+            SparseTiles16KiB = true,
+            ReadLockedBufferFromMirror = true,
+            BeginWriteAsserts = true,
             // tests/projects/urp CapsProbe `device-metal.jsonl`. (The renderer's Metal device
             // binds 29 storage buffers a stage: 2 of Metal's 31 buffer slots are its own.)
             Limits = new MeasuredLimits

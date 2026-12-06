@@ -9,8 +9,8 @@ namespace UnityEngine
     /// LockBufferForWrite: the release's checks and messages, and an array over the locked range
     /// of the buffer's CPU copy (<see cref="GpuBufferStorage.Mirror"/>), written to the GPU whole
     /// when the lock ends: writes past countWritten are kept and elements the array does not write
-    /// keep their contents. Matches the Unity 6000.0.71f1 Editor on OpenGL Core,
-    /// tests/projects/srpmembers lock.*.
+    /// keep their contents. Matches the Unity 6000.0.71f1 Editor on OpenGL Core and Metal
+    /// (tests/projects/srpmembers lock.*, tests/projects/metalsparse lock.*).
     /// </summary>
     public sealed partial class GraphicsBuffer
     {
@@ -59,7 +59,12 @@ namespace UnityEngine
         /// earlier array's contents undefined).</summary>
         unsafe void* BeginBufferWrite(long offset, long size)
         {
+            bool metalAsserts = Compat.MetalSparseAndLockMeasured && GraphicsDeviceProfile.Current.BeginWriteAsserts;
+            if (m_Locked && metalAsserts)
+                Debug.LogAssertion("Calling BeginWrite before EndWrite");
             EndBufferWrite();
+            if (metalAsserts && offset >= m_Storage.Size)
+                Debug.LogAssertion("Assertion failed on expression: 'offset < bufLen'");
             byte* mirror = m_Storage.EnsureMirror();
             m_LockedOffset = offset;
             m_LockedSize = size;

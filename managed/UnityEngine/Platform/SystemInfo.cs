@@ -577,10 +577,11 @@ namespace UnityEngine
 
         /// <summary>A render target's bytes per pixel of tile storage: the format's block size
         /// times the samples (OpenGL Core: tests/projects/srpmembers tiled.*, Vulkan:
-        /// tests/projects/corecaps tiled.*); a stub on Metal (unmeasured).</summary>
+        /// tests/projects/corecaps tiled.*, Metal 6000.0: tests/projects/srpmembers metal.jsonl and
+        /// tests/projects/metalsparse tiled.*); a stub on unmeasured release families on Metal.</summary>
         public static int GetTiledRenderTargetStorageSize(GraphicsFormat format, int sampleCount)
         {
-            if (Device.TiledStorageMeasured) return (int)GraphicsFormatUtility.GetBlockSize(format) * sampleCount;
+            if (Device.IsTiledStorageMeasured) return (int)GraphicsFormatUtility.GetBlockSize(format) * sampleCount;
             Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SystemInfo.GetTiledRenderTargetStorageSize");
             return 0;
         }

@@ -60,6 +60,13 @@ namespace Unbound.Runtime
         /// release families keep the prior unmeasured behavior.</summary>
         internal static bool MacImeMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>macOS Metal 6000.0.71f1 SparseTexture 16 KiB tile shapes,
+        /// SystemInfo.GetTiledRenderTargetStorageSize, and GraphicsBuffer.LockBufferForWrite
+        /// live-mirror GetData and BeginWrite assertions (tests/projects/metalsparse,
+        /// tests/projects/srpmembers Reference/unity-6000.0.71f1/metal.jsonl). Other release
+        /// families keep the prior unmeasured Metal fallbacks.</summary>
+        internal static bool MetalSparseAndLockMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 
