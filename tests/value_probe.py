@@ -149,9 +149,16 @@ def read_values(path):
         raise ValueError(f'{path} has no completion marker')
     values = {}
     for row in rows[:-1]:
-        if row['k'] in values:
-            raise ValueError(f'duplicate key {row["k"]}')
-        values[row['k']] = row['v']
+        if not isinstance(row, dict) or set(row.keys()) != {'k', 'v'}:
+            raise ValueError(f'malformed row {row!r}')
+        key = row['k']
+        if not isinstance(key, str) or not key:
+            raise ValueError(f'key must be a non-empty string, got {key!r}')
+        if key == COMPLETE['k']:
+            raise ValueError(f'reserved key {key!r} is only allowed as the terminal marker')
+        if key in values:
+            raise ValueError(f'duplicate key {key}')
+        values[key] = row['v']
     return values
 
 
