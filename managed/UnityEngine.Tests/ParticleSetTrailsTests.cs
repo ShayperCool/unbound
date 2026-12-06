@@ -744,5 +744,114 @@ namespace UnityEngine.Tests
             ps.SetPlaybackState(state);
             Assert.Equal(expectedVerts, Bake(ps, scene.Camera).Vertices.Length);
         }
+
+        [Fact]
+        public void MovingPausedLocalEmitterKeepsWorldSpaceTrailStationaryUntilSetParticlesOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+            var go = new GameObject("trails-paused-move");
+            try
+            {
+                var ps = go.AddComponent<ParticleSystem>();
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                var m = ps.main; m.playOnAwake = false; m.simulationSpace = ParticleSystemSimulationSpace.Local;
+                m.startSpeed = 2f; m.startLifetime = 5f;
+                var e = ps.emission; e.enabled = false;
+                var sh = ps.shape; sh.enabled = false;
+                var tr = ps.trails; tr.enabled = true; tr.worldSpace = true; tr.minVertexDistance = 0.1f; tr.lifetime = 1f;
+
+                ps.Emit(1);
+                ps.Simulate(0.1f, false, false, false);
+                ps.Simulate(0.1f, false, false, false);
+                var beforeMove = Bake(ps, scene.Camera);
+                Assert.True(beforeMove.Vertices.Length >= 6);
+
+                go.transform.position = new Vector3(3f, 2f, 1f);
+                var afterMove = Bake(ps, scene.Camera);
+                SameBake(beforeMove, afterMove);
+
+                var arr = new ParticleSystem.Particle[1];
+                ps.GetParticles(arr);
+                ps.SetParticles(arr, 1);
+                var afterSet = Bake(ps, scene.Camera);
+                Assert.True((afterSet.Vertices[0] - beforeMove.Vertices[0]).magnitude > 2f);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void MixedManualEmitAndAutomaticBurstReservesAlignedBatchCapacityForTrailsAndBakeTextureOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+
+            (int gt, int w, int h) RunCase(string name, int emitBefore, int burstCount)
+            {
+                var go = new GameObject(name);
+                Texture2D vt = null;
+                try
+                {
+                    go.SetActive(false);
+                    var ps = go.AddComponent<ParticleSystem>();
+                    var m = ps.main; m.playOnAwake = false; m.maxParticles = 1000; m.startLifetime = 2f;
+                    var e = ps.emission; e.enabled = true; e.rateOverTime = 0f;
+                    if (burstCount > 0) e.SetBursts(new[] { new ParticleSystem.Burst(0f, burstCount) });
+                    var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.PerParticle; tr.ratio = 1f;
+                    go.SetActive(true);
+                    ps.Play();
+                    if (emitBefore > 0) ps.Emit(emitBefore);
+                    ps.Simulate(0.05f, false, false, false);
+                    var td = new ParticleSystem.Trails();
+                    int gt = ps.GetTrails(ref td);
+                    ps.GetComponent<ParticleSystemRenderer>().BakeTexture(ref vt, scene.Camera, ParticleSystemBakeTextureOptions.PerParticle);
+                    return (gt, vt.width, vt.height);
+                }
+                finally
+                {
+                    if (vt != null) Object.DestroyImmediate(vt);
+                    Object.DestroyImmediate(go);
+                }
+            }
+
+            // Mixed Emit(1) + 255 burst needs 4-aligned start (4) + 256 lanes = 260 -> 288 slots (1152) and 54x54.
+            Assert.Equal((1152, 54, 54), RunCase("mixed-255", 1, 255));
+            // Single-path 256 burst or Emit(256) fits in 256 slots (1024) and 54x43.
+            Assert.Equal((1024, 54, 43), RunCase("burst-256", 0, 256));
+            Assert.Equal((1024, 54, 43), RunCase("emit-256", 256, 0));
+        }
+
+        [Fact]
+        public void PresizedGetTrailsAllocatesNothingWhenTrailStorageIsEmptyWithLiveParticlesOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("trails-empty-storage-zero-alloc");
+            try
+            {
+                go.SetActive(false);
+                var ps = go.AddComponent<ParticleSystem>();
+                var m = ps.main; m.playOnAwake = false; m.maxParticles = 256; m.startLifetime = 5f;
+                var e = ps.emission; e.enabled = false;
+                var tr = ps.trails; tr.enabled = false;
+                go.SetActive(true);
+
+                ps.Emit(64);
+                Assert.Equal(64, ps.particleCount);
+                tr.enabled = true;
+
+                // Warm up JIT/type init on a throwaway buffer, then capture into a fresh capacity-1 Trails.
+                var warmup = new ParticleSystem.Trails { capacity = 1 };
+                Assert.Equal(0, ps.GetTrails(ref warmup));
+
+                var fresh = new ParticleSystem.Trails { capacity = 1 };
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                int count = ps.GetTrails(ref fresh);
+                long alloc = System.GC.GetAllocatedBytesForCurrentThread() - before;
+
+                Assert.Equal(0, count);
+                Assert.Equal(0L, alloc);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
     }
 }

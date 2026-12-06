@@ -668,5 +668,115 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(ps.gameObject);
             }
         }
+
+        [Fact]
+        public void StationaryVelocityAlignedBillboardUsesWorldAxesFallbackOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var ps = Make(s =>
+            {
+                var m = s.main;
+                m.startSize3D = true;
+                var r = s.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                r.alignment = ParticleSystemRenderSpace.Velocity;
+                r.pivot = new Vector3(0.3f, -0.4f, 1.2f);
+            });
+            var camGo = new GameObject("oblique-cam");
+            var baked = new Mesh();
+            try
+            {
+                ps.Emit(new ParticleSystem.EmitParams
+                {
+                    position = Vector3.zero,
+                    velocity = Vector3.zero,
+                    startSize3D = new Vector3(0.5f, 2f, 0.8f),
+                    startLifetime = 5f,
+                }, 1);
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(2f, 3f, -5f);
+                cam.transform.LookAt(Vector3.zero, Vector3.up);
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                // Matches Unity 6000.0.71f1: world XY plane at constant z = pivot.z * size.x = 0.6.
+                Assert.Equal(4, baked.vertexCount);
+                for (int i = 0; i < 4; i++) Assert.Equal(0.6f, baked.vertices[i].z, 4);
+                AssertNear(new Vector3(-0.1f, 0.2f, 0.6f), baked.vertices[0], 1e-4f);
+                AssertNear(new Vector3(0.4f, -1.8f, 0.6f), baked.vertices[2], 1e-4f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+            }
+        }
+
+        [Fact]
+        public void BillboardSphericalNormalBlendMatchesUnityAcrossAlignmentsAndPivotsOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(2f, 3f, -5f);
+                cam.transform.LookAt(Vector3.zero, Vector3.up);
+
+                Vector3[] BakeNormals(ParticleSystemRenderMode mode, ParticleSystemRenderSpace align, Vector3 vel, Vector3 pivot, float nd)
+                {
+                    var ps = Make(s =>
+                    {
+                        var m = s.main; m.startSize3D = true;
+                        var r = s.GetComponent<ParticleSystemRenderer>();
+                        r.renderMode = mode;
+                        r.alignment = align;
+                        r.pivot = pivot;
+                        r.normalDirection = nd;
+                    });
+                    try
+                    {
+                        ps.Emit(new ParticleSystem.EmitParams
+                        {
+                            position = Vector3.zero,
+                            velocity = vel,
+                            startSize3D = new Vector3(0.5f, 2f, 0.8f),
+                            startLifetime = 5f,
+                        }, 1);
+                        ps.GetComponent<ParticleSystemRenderer>().BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                        return baked.normals;
+                    }
+                    finally { Object.DestroyImmediate(ps.gameObject); }
+                }
+
+                var piv = new Vector3(0.3f, -0.4f, 1.2f);
+                // World-aligned billboard: nd = 0.25 with pivot and zero pivot (matches Unity 6000.0.71f1).
+                var worldPiv = BakeNormals(ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.World, Vector3.zero, piv, 0.25f);
+                AssertNear(new Vector3(-0.10203f, 0.42113f, 0.53979f), worldPiv[0], 1e-4f);
+                AssertNear(new Vector3(0.10203f, 0.01303f, -0.68451f), worldPiv[2], 1e-4f);
+
+                var worldZero = BakeNormals(ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.World, Vector3.zero, Vector3.zero, 0.25f);
+                AssertNear(new Vector3(-0.15844f, 0.63378f, -0.16316f), worldZero[0], 1e-4f);
+
+                // Velocity-aligned billboard: nd = 0.25 with pivot and zero pivot.
+                var velPiv = BakeNormals(ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.Velocity, new Vector3(0.1f, 3f, 0.5f), piv, 0.25f);
+                AssertNear(new Vector3(0.11740f, 0.45961f, 0.50410f), velPiv[0], 1e-4f);
+                AssertNear(new Vector3(-0.12453f, -0.67357f, -0.09962f), velPiv[2], 1e-4f);
+
+                var velZero = BakeNormals(ParticleSystemRenderMode.Billboard, ParticleSystemRenderSpace.Velocity, new Vector3(0.1f, 3f, 0.5f), Vector3.zero, 0.25f);
+                AssertNear(new Vector3(0.14953f, -0.27021f, 0.59835f), velZero[0], 1e-4f);
+
+                // Planar billboards (Horizontal/Vertical): pivot does not alter normals, cos(nd*pi/2) without 1/sqrt(2).
+                var horizPiv = BakeNormals(ParticleSystemRenderMode.HorizontalBillboard, ParticleSystemRenderSpace.View, Vector3.zero, piv, 0.25f);
+                AssertNear(new Vector3(-0.22407f, 0.03582f, 0.89629f), horizPiv[0], 1e-4f);
+                var vertPiv = BakeNormals(ParticleSystemRenderMode.VerticalBillboard, ParticleSystemRenderSpace.View, Vector3.zero, piv, 0.25f);
+                AssertNear(new Vector3(-0.18882f, 0.89629f, -0.12585f), vertPiv[0], 1e-4f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+            }
+        }
     }
 }
