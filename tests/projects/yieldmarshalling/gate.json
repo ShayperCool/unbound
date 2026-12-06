@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/yieldmarshalling/run.py check"
+  ],
+  "summary": "\\d+/\\d+ records match; \\d+ differ",
+  "engine_paths": [
+    "managed/UnityEngine/Core/AsyncInstantiate.cs",
+    "managed/UnityEngine/Core/MonoBehaviour.cs",
+    "managed/UnityEngine/Core/Resources.cs",
+    "managed/UnityEngine/Core/ScriptableObject.cs",
+    "managed/UnityEngine/Networking/UnityWebRequest.cs",
+    "managed/UnityEngine/Networking/UnityWebRequestAsyncOperation.State.cs",
+    "managed/UnityEngine/Runtime/AssetBundles.cs",
+    "managed/UnityEngine/Runtime/Coroutines.cs"
+  ]
+}
