@@ -1198,7 +1198,7 @@ namespace UnityEngine.Rendering
 
         public void SetInvertCulling(bool invertCulling) => Add(c => GL.invertCulling = invertCulling, 5);
         public void SetWireframe(bool enable) => Add(c => GL.wireframe = enable, 5);
-        [Unbound.EditorFaithful("no-op is equivalent: the flags only restrict which commands a buffer may hold (async compute validation)")]
+        [Unbound.EditorFaithful("records CommandBufferExecutionFlags for Graphics.ExecuteCommandBufferAsync validation (measured: tests/projects/graphicsfences)")]
         public void SetExecutionFlags(CommandBufferExecutionFlags flags) => m_ExecutionFlags = flags;
         public void SetInstanceMultiplier(uint multiplier) => Add(c => GfxStream.InstanceMultiplier(multiplier), 8);
         // Profiler samples: nothing a game observes (no profiler is attached) but their size.
