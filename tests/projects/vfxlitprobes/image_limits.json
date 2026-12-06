@@ -1,0 +1,194 @@
+{
+ "apv-alpha-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-graph-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-layers-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-layers-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-mesh-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-mesh-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-fplus-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-lp-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-options-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-quad-zero-ctrl-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "apv-strip-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-alpha-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-graph-blend-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-graph-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-mesh-move-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-mesh-move-f015.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-mesh-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-anchor-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-custom-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-lppv-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-move-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-move-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-move-f015.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-move-f020.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-off-f020.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-outside-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-quad-outside-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "lp-strip-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ }
+}
