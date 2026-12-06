@@ -299,10 +299,10 @@ def verify_cg_trace(lines):
                         f'cg-trace: unlocked warp at index {idx} did not cancel suppression via '
                         f'assoc 1 (next={nxt!r})'
                     )
-    if unlocked_warps < 3:
-        failures.append(f'cg-trace: expected at least 3 unlocked warps, got {unlocked_warps} (events={events!r})')
-    if locked_warps < 1:
-        failures.append(f'cg-trace: expected at least 1 locked warp while disassociated, got {locked_warps} (events={events!r})')
+    if unlocked_warps < 4:
+        failures.append(f'cg-trace: expected at least 4 unlocked warps, got {unlocked_warps} (events={events!r})')
+    if locked_warps < 2:
+        failures.append(f'cg-trace: expected at least 2 locked warps while disassociated, got {locked_warps} (events={events!r})')
     if not locked:
         failures.append(f'cg-trace: cursor was not disassociated at before_unlock marker (events={events!r})')
     if 'assoc 1' not in after_unlock:
@@ -319,88 +319,126 @@ def verify_host_capture(actual):
         'hidpi.in2.next.legacy', 'hidpi.in2.next.mouse', 'hidpi.in2.next.delta', 'hidpi.in2.next.legacyDelta', 'hidpi.in2.hostPoints',
         'hidpi.outNegX.next.legacy', 'hidpi.outNegX.next.mouse', 'hidpi.outNegX.next.delta', 'hidpi.outNegX.next.legacyDelta', 'hidpi.outNegX.hostPoints',
         'unlockedMotion.after.legacy', 'unlockedMotion.after.mouse', 'unlockedMotion.after.delta', 'unlockedMotion.after.legacyDelta',
+        'confinedWarp.lock', 'confinedWarp.legacy', 'confinedWarp.mouse',
+        'sameFrameLocked.lock', 'sameFrameLocked.legacy', 'sameFrameLocked.mouse',
         'lockedMotion.warped.legacy', 'lockedMotion.warped.mouse', 'lockedMotion.warped.delta', 'lockedMotion.warped.legacyDelta', 'lockedMotion.warped.lock',
         'lockedMotion.after.lock', 'lockedMotion.after.legacy', 'lockedMotion.after.mouse', 'lockedMotion.after.delta', 'lockedMotion.after.legacyDelta',
         'lockedMotion.second.delta', 'lockedMotion.second.legacyDelta',
         'hostVerify.logs',
     ]
+    allowed = set(required) | {'complete'}
     for key in required:
         if key not in actual:
             failures.append(f'host-verify: {key}: missing')
-    if failures:
-        return failures
+    for key in sorted(actual):
+        if key not in allowed:
+            failures.append(f'host-verify: {key}: unexpected extra key {actual[key]!r}')
+    if 'complete' in actual and actual['complete'] is not True:
+        failures.append(f'host-verify: complete: expected True, got {actual["complete"]!r}')
 
-    scale = actual['hidpi.scale']
-    if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0:
+    if 'hidpi.available' in actual and not isinstance(actual['hidpi.available'], bool):
+        failures.append(f'host-verify: invalid hidpi.available {actual["hidpi.available"]!r}')
+
+    scale = actual.get('hidpi.scale')
+    scale_ok = (
+        'hidpi.scale' in actual
+        and isinstance(scale, (int, float))
+        and not isinstance(scale, bool)
+        and math.isfinite(scale)
+        and scale > 0
+    )
+    if 'hidpi.scale' in actual and not scale_ok:
         failures.append(f'host-verify: invalid hidpi.scale {scale!r}')
-        return failures
-    if actual['hidpi.available'] and scale < 2.0:
+    elif scale_ok and actual.get('hidpi.available') is True and scale < 2.0:
         failures.append(f'host-verify: HiDPI screen attached but window backingScaleFactor stayed {scale}')
+
+    if 'hidpi.screen' in actual:
+        screen = actual['hidpi.screen']
+        if not _is_vec2(screen) or screen[0] <= 0 or screen[1] <= 0:
+            failures.append(f'host-verify: invalid hidpi.screen {screen!r}')
+        elif scale_ok:
+            expected_screen = [round(640 * scale), round(360 * scale)]
+            if screen != expected_screen:
+                failures.append(f'host-verify: hidpi.screen: expected {expected_screen}, got {screen}')
 
     targets = {'in1': [120, 80], 'in2': [240, 140], 'outNegX': [-40, 80]}
     for name, expected in targets.items():
         for backend in ('legacy', 'mouse'):
-            got = actual[f'hidpi.{name}.next.{backend}']
-            if got != expected:
-                failures.append(f'host-verify: hidpi.{name}.next.{backend}: expected {expected}, got {got}')
+            key = f'hidpi.{name}.next.{backend}'
+            if key in actual and actual[key] != expected:
+                failures.append(f'host-verify: {key}: expected {expected}, got {actual[key]}')
         for dkey in ('delta', 'legacyDelta'):
-            got = actual[f'hidpi.{name}.next.{dkey}']
-            if got != [0, 0]:
-                failures.append(f'host-verify: hidpi.{name}.next.{dkey}: expected [0, 0], got {got}')
+            key = f'hidpi.{name}.next.{dkey}'
+            if key in actual and actual[key] != [0, 0]:
+                failures.append(f'host-verify: {key}: expected [0, 0], got {actual[key]}')
 
     # Actual host OS cursor displacement in AppKit points must scale by 1 / backingScaleFactor.
-    for prev_name, next_name in (('in1', 'in2'), ('in2', 'outNegX')):
-        p0 = actual[f'hidpi.{prev_name}.hostPoints']
-        p1 = actual[f'hidpi.{next_name}.hostPoints']
-        if not (_is_vec2(p0) and _is_vec2(p1)):
-            failures.append(f'host-verify: malformed hostPoints {prev_name}={p0!r}, {next_name}={p1!r}')
-            continue
-        expected_pts = [(b - a) / scale for a, b in zip(targets[prev_name], targets[next_name])]
-        got_pts = [b - a for a, b in zip(p0, p1)]
-        if any(abs(g - e) > 0.5 for g, e in zip(got_pts, expected_pts)):
-            failures.append(
-                f'host-verify: hostPoints displacement {prev_name}->{next_name} at scale {scale}: '
-                f'expected {expected_pts}, got {got_pts}'
-            )
+    for name in ('in1', 'in2', 'outNegX'):
+        key = f'hidpi.{name}.hostPoints'
+        if key in actual and not _is_vec2(actual[key]):
+            failures.append(f'host-verify: malformed {key}={actual[key]!r}')
+    if scale_ok:
+        for prev_name, next_name in (('in1', 'in2'), ('in2', 'outNegX')):
+            k0 = f'hidpi.{prev_name}.hostPoints'
+            k1 = f'hidpi.{next_name}.hostPoints'
+            if k0 not in actual or k1 not in actual:
+                continue
+            p0, p1 = actual[k0], actual[k1]
+            if not (_is_vec2(p0) and _is_vec2(p1)):
+                continue
+            expected_pts = [(b - a) / scale for a, b in zip(targets[prev_name], targets[next_name])]
+            got_pts = [b - a for a, b in zip(p0, p1)]
+            if any(abs(g - e) > 0.5 for g, e in zip(got_pts, expected_pts)):
+                failures.append(
+                    f'host-verify: hostPoints displacement {prev_name}->{next_name} at scale {scale}: '
+                    f'expected {expected_pts}, got {got_pts}'
+                )
 
     # Immediate unlocked HID move (+10, -6) Quartz points after hidpi.in2 ([240, 140]).
-    expected_unlocked_delta = [round(10.0 * scale), round(6.0 * scale)]
-    expected_unlocked_pos = [240 + expected_unlocked_delta[0], 140 + expected_unlocked_delta[1]]
-    for backend in ('legacy', 'mouse'):
-        got = actual[f'unlockedMotion.after.{backend}']
-        if got != expected_unlocked_pos:
-            failures.append(
-                f'host-verify: unlockedMotion.after.{backend}: expected {expected_unlocked_pos}, got {got}'
-            )
-    for dkey in ('delta', 'legacyDelta'):
-        got = actual[f'unlockedMotion.after.{dkey}']
-        if got != expected_unlocked_delta:
-            failures.append(
-                f'host-verify: unlockedMotion.after.{dkey}: expected {expected_unlocked_delta}, got {got}'
-            )
+    for suffix in ('legacy', 'mouse', 'delta', 'legacyDelta'):
+        key = f'unlockedMotion.after.{suffix}'
+        if key in actual and not _is_vec2(actual[key]):
+            failures.append(f'host-verify: malformed {key}={actual[key]!r}')
+    if scale_ok:
+        expected_unlocked_delta = [round(10.0 * scale), round(6.0 * scale)]
+        expected_unlocked_pos = [240 + expected_unlocked_delta[0], 140 + expected_unlocked_delta[1]]
+        for backend in ('legacy', 'mouse'):
+            key = f'unlockedMotion.after.{backend}'
+            if key in actual and _is_vec2(actual[key]) and actual[key] != expected_unlocked_pos:
+                failures.append(
+                    f'host-verify: {key}: expected {expected_unlocked_pos}, got {actual[key]}'
+                )
+        for dkey in ('delta', 'legacyDelta'):
+            key = f'unlockedMotion.after.{dkey}'
+            if key in actual and _is_vec2(actual[key]) and actual[key] != expected_unlocked_delta:
+                failures.append(
+                    f'host-verify: {key}: expected {expected_unlocked_delta}, got {actual[key]}'
+                )
 
-    if actual['lockedMotion.warped.lock'] != 1:
-        failures.append(f'host-verify: lockedMotion.warped.lock expected 1, got {actual["lockedMotion.warped.lock"]}')
-    for backend in ('legacy', 'mouse'):
-        if actual[f'lockedMotion.warped.{backend}'] != [200, 110]:
-            failures.append(f'host-verify: lockedMotion.warped.{backend} expected [200, 110], got {actual[f"lockedMotion.warped.{backend}"]}')
-    for dkey in ('delta', 'legacyDelta'):
-        if actual[f'lockedMotion.warped.{dkey}'] != [0, 0]:
-            failures.append(f'host-verify: lockedMotion.warped.{dkey} expected [0, 0], got {actual[f"lockedMotion.warped.{dkey}"]}')
-
-    if actual['lockedMotion.after.lock'] != 1:
-        failures.append(f'host-verify: lockedMotion.after.lock expected 1, got {actual["lockedMotion.after.lock"]}')
-    for backend in ('legacy', 'mouse'):
-        if actual[f'lockedMotion.after.{backend}'] != [200, 110]:
-            failures.append(f'host-verify: lockedMotion.after.{backend} expected [200, 110], got {actual[f"lockedMotion.after.{backend}"]}')
-    for dkey in ('delta', 'legacyDelta'):
-        if actual[f'lockedMotion.after.{dkey}'] != [12, 7]:
-            failures.append(f'host-verify: lockedMotion.after.{dkey} expected [12, 7], got {actual[f"lockedMotion.after.{dkey}"]}')
-    for dkey in ('delta', 'legacyDelta'):
-        if actual[f'lockedMotion.second.{dkey}'] != [5, 3]:
-            failures.append(f'host-verify: lockedMotion.second.{dkey} expected [5, 3], got {actual[f"lockedMotion.second.{dkey}"]}')
-    if actual['hostVerify.logs'] != []:
-        failures.append(f'host-verify: unexpected logs {actual["hostVerify.logs"]!r}')
+    exact_checks = [
+        ('confinedWarp.lock', 2),
+        ('confinedWarp.legacy', [180, 100]),
+        ('confinedWarp.mouse', [180, 100]),
+        ('sameFrameLocked.lock', 1),
+        ('sameFrameLocked.legacy', [160, 96]),
+        ('sameFrameLocked.mouse', [160, 96]),
+        ('lockedMotion.warped.lock', 1),
+        ('lockedMotion.warped.legacy', [200, 110]),
+        ('lockedMotion.warped.mouse', [200, 110]),
+        ('lockedMotion.warped.delta', [0, 0]),
+        ('lockedMotion.warped.legacyDelta', [0, 0]),
+        ('lockedMotion.after.lock', 1),
+        ('lockedMotion.after.legacy', [200, 110]),
+        ('lockedMotion.after.mouse', [200, 110]),
+        ('lockedMotion.after.delta', [12, 7]),
+        ('lockedMotion.after.legacyDelta', [12, 7]),
+        ('lockedMotion.second.delta', [5, 3]),
+        ('lockedMotion.second.legacyDelta', [5, 3]),
+        ('hostVerify.logs', []),
+    ]
+    for key, expected in exact_checks:
+        if key in actual and actual[key] != expected:
+            failures.append(f'host-verify: {key}: expected {expected!r}, got {actual[key]!r}')
     return failures
 
 
@@ -453,7 +491,7 @@ def check(cli):
         host_actual, host_out, trace_log = run_engine(
             cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'}, trace_cg=True
         )
-        host_checks = 36
+        host_checks = 42
         total_records += host_checks
         if host_actual is None:
             total_failures += host_checks
