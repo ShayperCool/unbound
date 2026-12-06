@@ -459,9 +459,9 @@ namespace UnityEngine.Tests
         [Fact]
         public void OrientedBoxClampedCornerContactResolvesAlongXOnMeasuredRelease()
         {
-            // Control outside obstacle-shapes: a 27-degree yawed, 18-degree rolled, non-uniformly
-            // scaled box whose clipped hull has an acute corner where the centroid-wedge edge
-            // projection clamps to an endpoint (t <= 0 or t >= 1).
+            // Control outside obstacle-shapes: a 27-degree yawed, non-uniformly scaled box whose
+            // clipped hull has a corner where the centroid-wedge edge projection clamps to an
+            // endpoint (t <= 0 or t >= 1).
             using var release = TestRelease.Pin(TestRelease.Measured);
             var rot = Quaternion.Euler(0f, 27f, 0f);
             var boxAg = new DotRecast.Detour.Crowd.DtCrowdAgent(1)
