@@ -333,7 +333,8 @@ namespace Unbound.Runtime
             position = Screen.RenderingToWindow(position);
             var culture = System.Globalization.CultureInfo.InvariantCulture;
             var macFlag = Compat.MacWarpCursorMeasured ? ",\"mac_measured\":true" : "";
-            return "{\"warp\":[" + position.x.ToString("R", culture) + "," + position.y.ToString("R", culture) + "]" + macFlag + "}";
+            var linuxFlag = Compat.LinuxWarpCursorMeasured ? ",\"linux_measured\":true" : "";
+            return "{\"warp\":[" + position.x.ToString("R", culture) + "," + position.y.ToString("R", culture) + "]" + macFlag + linuxFlag + "}";
         }
 
         /// <summary>The warp through the window's cursor control call (one-shot: the window

@@ -33,8 +33,13 @@ namespace Unbound.Runtime
         internal int KeyEventCount;
         /// <summary>Frames follow the wall clock in a window: keep <c>targetFrameRate</c>.</summary>
         internal int Paced;
+        /// <summary>Marks measured Linux X11 locked-cursor motion in <see cref="RawMotion"/>
+        /// (tests/projects/inputplatform linux_warp.py): legacy <c>Input.mousePositionDelta</c>
+        /// scales by 0.25 while Input System <c>Mouse.delta</c> keeps 1.0.</summary>
+        internal const int RawMotionLinuxX11Locked = 2;
+
         /// <summary>The mouse's raw motion since the last frame (right, down), when
-        /// <see cref="RawMotion"/> is 1: what a locked cursor reports.</summary>
+        /// <see cref="RawMotion"/> is non-zero: what a locked cursor reports.</summary>
         internal float RawMotionX;
         internal float RawMotionY;
         internal int RawMotion;

@@ -1544,6 +1544,8 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 remote: None,
                 mac_warp_measured: project.version.measured_family()
                     == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                linux_warp_measured: project.version.measured_family()
+                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
                 ime_supported,
             },
         )?;
@@ -1836,6 +1838,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             shader_compiler: Some(shader_compiler),
             remote,
             mac_warp_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            linux_warp_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
             ime_supported,
         },

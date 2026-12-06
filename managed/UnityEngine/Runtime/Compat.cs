@@ -54,6 +54,16 @@ namespace Unbound.Runtime
         /// release families keep the prior unmeasured behaviour.</summary>
         internal static bool MacWarpCursorMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Linux X11 6000.0.71f1 <c>Mouse.WarpCursorPosition</c>, outside-window pointer
+        /// and locked/confined cursor behaviour (tests/projects/inputplatform linux_warp.py):
+        /// warps apply asynchronously via X11 with floor pixel coordinates (including outside-window
+        /// targets without warning), report displacement deltas when unlocked, treat
+        /// <c>CursorLockMode.Confined</c> as unconfined in Editor Play mode, and keep
+        /// <c>CursorLockMode.Locked</c> centered with 1.0x <c>Mouse.current.delta</c> and 0.25x
+        /// legacy <c>Input.mousePositionDelta</c>. Other platforms, Wayland, and other release
+        /// families keep their prior unmeasured behaviour.</summary>
+        internal static bool LinuxWarpCursorMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>macOS 6000.0.71f1 IME parity (tests/projects/macime):
         /// Carbon TIS input-source selection, NSTextInputClient composition/commit/cancel,
         /// Input System IME events/commands, and main-thread enforcement. Other platforms and

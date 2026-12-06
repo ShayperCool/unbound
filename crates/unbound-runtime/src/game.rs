@@ -132,7 +132,9 @@ pub struct FrameInput {
     /// `Application.targetFrameRate` (scripted `--fixed-fps` and headless runs go flat out).
     pub paced: i32,
     /// The mouse's raw motion since the last frame (device units, right and down), when
-    /// `raw_motion` is 1: what a locked cursor reports.
+    /// `raw_motion` is non-zero: what a locked cursor reports. `1` is generic raw motion;
+    /// `RAW_MOTION_LINUX_X11_LOCKED` (`2`) marks measured Linux X11 locked motion (whose legacy
+    /// `Input.mousePositionDelta` scales by 0.25 while Input System `Mouse.delta` stays 1.0).
     pub raw_motion_x: f32,
     pub raw_motion_y: f32,
     pub raw_motion: i32,
@@ -153,6 +155,11 @@ pub struct FrameInput {
     pub warp_applied: i32,
     pub warp_x: f32,
     pub warp_y: f32,
+}
+
+impl FrameInput {
+    /// Marks measured Linux X11 locked-cursor motion (`tests/projects/inputplatform` `linux_warp.py`).
+    pub const RAW_MOTION_LINUX_X11_LOCKED: i32 = 2;
 }
 
 /// A key press or release; the layout matches `KeyEvent` in the managed engine.

@@ -766,8 +766,15 @@ namespace UnityEngine
                 : s_PreviousMouse;
             s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
             // A locked cursor stays put (or at the window's edge): the mouse's raw motion moves it.
+            // On Linux X11 6000.0 (tests/projects/inputplatform linux_warp.py), legacy locked mouse
+            // deltas scale raw pixel motion by 0.25 while Input System Mouse.delta keeps 1.0.
             if (Cursor.lockState == CursorLockMode.Locked && input->RawMotion != 0)
-                s_MouseDelta = new Vector2(input->RawMotionX, -input->RawMotionY);
+            {
+                float scale = Compat.LinuxWarpCursorMeasured && input->RawMotion == FrameInput.RawMotionLinuxX11Locked
+                    ? 0.25f
+                    : 1f;
+                s_MouseDelta = new Vector2(input->RawMotionX * scale, -input->RawMotionY * scale);
+            }
             s_Scroll = new Vector2(input->ScrollX, input->ScrollY);
             if (Trace.InputOn && s_KeysDown[(int)KeyCode.Mouse0]) Trace.Pointer(s_MousePosition);
             // Return types "\r" (measured). On macOS 6000.0, IME insertText commits populate
