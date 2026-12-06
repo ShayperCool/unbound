@@ -268,8 +268,45 @@ class ComparatorTests(unittest.TestCase):
             self.assertTrue(any('hidpi.screen' in e for e in file_errors), file_errors)
             self.assertTrue(any('unexpected.extra' in e for e in file_errors), file_errors)
 
-            # Same for an incomplete windowed parity capture with a wrong value.
+            # Malformed non-string keys ({"k":[],"v":0}, {"k":42,"v":0}) must not raise TypeError
+            # and nonzero engine exit (e.g. timeout 124) must still evaluate partial rows & CG trace.
+            malformed_path = Path(tmp)/'malformed-host.jsonl'
+            trace_path = Path(tmp)/'cg-trace.log'
+            trace_path.write_text('warp 0.00 0.00\n', encoding='utf-8')
+            malformed_path.write_text(
+                '{"k":[],"v":0}\n'
+                '{"k":42,"v":0}\n'
+                + json.dumps({'k': 'hidpi.scale', 'v': 2.0}) + '\n'
+                + json.dumps({'k': 'lockedMotion.after.delta', 'v': [99, 99]}) + '\n',
+                encoding='utf-8',
+            )
+            _, timeout_errors = macos_warp.evaluate_host_capture(
+                malformed_path, trace_log=trace_path, engine_exit=124, log_path=Path(tmp)/'unbound.log'
+            )
+            self.assertTrue(any('engine exit 124' in e for e in timeout_errors), timeout_errors)
+            self.assertTrue(any('non-string key []' in e for e in timeout_errors), timeout_errors)
+            self.assertTrue(any('non-string key 42' in e for e in timeout_errors), timeout_errors)
+            self.assertTrue(any('lockedMotion.after.delta' in e for e in timeout_errors), timeout_errors)
+            self.assertTrue(any('hidpi.screen' in e and 'missing' in e for e in timeout_errors), timeout_errors)
+            self.assertTrue(any('cg-trace:' in e for e in timeout_errors), timeout_errors)
+
+            # Same for an incomplete windowed parity capture with a wrong value, malformed key, and exit 124.
             ref = read(Path(__file__).parent/'Reference/unity-6000.0.71f1/macos-warp/values.jsonl')
+            malformed_win_path = Path(tmp)/'malformed-win.jsonl'
+            malformed_win_path.write_text(
+                '{"k":[],"v":0}\n'
+                '{"k":42,"v":0}\n'
+                + json.dumps({'k': 'warp.in1.next.legacy', 'v': [0, 0]}) + '\n',
+                encoding='utf-8',
+            )
+            _, win_timeout_errors = macos_warp.evaluate_windowed_capture(
+                ref, malformed_win_path, engine_exit=124, log_path=Path(tmp)/'unbound.log'
+            )
+            self.assertTrue(any('engine exit 124' in e for e in win_timeout_errors), win_timeout_errors)
+            self.assertTrue(any('non-string key []' in e for e in win_timeout_errors), win_timeout_errors)
+            self.assertTrue(any('non-string key 42' in e for e in win_timeout_errors), win_timeout_errors)
+            self.assertTrue(any('warp.in1.next.legacy' in e for e in win_timeout_errors), win_timeout_errors)
+            self.assertTrue(any('missing' in e for e in win_timeout_errors), win_timeout_errors)
             incomplete_win = copy.deepcopy(ref)
             incomplete_win['complete'] = False
             incomplete_win['warp.in1.next.legacy'] = [0, 0]
