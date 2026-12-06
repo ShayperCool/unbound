@@ -247,6 +247,70 @@ public class GamepadProbe : MonoBehaviour
         $"\"status\":{(int)d.penStatus},\"twist\":{F(d.twist)},\"pressure\":{F(d.pressure)}," +
         $"\"contact\":{(int)d.contactType},\"delta\":[{F(d.deltaPos.x)},{F(d.deltaPos.y)}]}}";
 
+    void MacPenStep()
+    {
+        void RecordMacPenSnapshot(string stage, bool includeWorker)
+        {
+            var logs = new List<string>();
+            Application.LogCallback cb = (cond, _, type) => logs.Add(type + ":" + cond);
+            Application.logMessageReceived += cb;
+            int count;
+            PenData last;
+            string get0, getNeg, get1, getMax, reset, clear;
+            bool stylusTouch, touchPressure;
+            try
+            {
+                count = Input.penEventCount;
+                get0 = TryCall(() => { _ = Input.GetPenEvent(0); });
+                getNeg = TryCall(() => { _ = Input.GetPenEvent(-1); });
+                get1 = TryCall(() => { _ = Input.GetPenEvent(1); });
+                getMax = TryCall(() => { _ = Input.GetPenEvent(int.MaxValue); });
+                last = Input.GetLastPenContactEvent();
+                reset = TryCall(() => Input.ResetPenEvents());
+                clear = TryCall(() => Input.ClearLastPenContactEvent());
+                stylusTouch = Input.stylusTouchSupported;
+                touchPressure = Input.touchPressureSupported;
+            }
+            finally { Application.logMessageReceived -= cb; }
+
+            var extra = "";
+            if (includeWorker)
+            {
+                var wCount = WorkerCall(() => { _ = Input.penEventCount; });
+                var wGet0 = WorkerCall(() => { _ = Input.GetPenEvent(0); });
+                var wLast = WorkerCall(() => { _ = Input.GetLastPenContactEvent(); });
+                var wReset = WorkerCall(() => Input.ResetPenEvents());
+                var wClear = WorkerCall(() => Input.ClearLastPenContactEvent());
+                var wStylus = WorkerCall(() => { _ = Input.stylusTouchSupported; });
+                var wPressure = WorkerCall(() => { _ = Input.touchPressureSupported; });
+                extra = $",\"workerCount\":{J(wCount)},\"workerGet0\":{J(wGet0)},\"workerLast\":{J(wLast)}," +
+                        $"\"workerReset\":{J(wReset)},\"workerClear\":{J(wClear)}," +
+                        $"\"workerStylusTouch\":{J(wStylus)},\"workerTouchPressure\":{J(wPressure)}";
+            }
+            Record(stage,
+                $"\"count\":{count},\"get0\":{J(get0)},\"getNeg\":{J(getNeg)},\"get1\":{J(get1)},\"getMax\":{J(getMax)}," +
+                $"\"last\":{PenDataJson(last)},\"reset\":{J(reset)},\"clear\":{J(clear)}," +
+                $"\"stylusTouch\":{B(stylusTouch)},\"touchPressure\":{B(touchPressure)}," +
+                $"\"logs\":[{string.Join(",", logs.Select(J))}]{extra}");
+        }
+
+        switch (m_Frame)
+        {
+            case Create:
+                RecordMacPenSnapshot("initial", includeWorker: true);
+                break;
+            case 10:
+                Input.ResetPenEvents();
+                Input.ClearLastPenContactEvent();
+                RecordMacPenSnapshot("after-reset", includeWorker: false);
+                break;
+            case 12:
+                Record("complete", "\"ok\":true");
+                Finish("macos-pen.jsonl");
+                break;
+        }
+    }
+
     void PenStep()
     {
         void RecordPenSnapshot(string stage)
@@ -860,6 +924,7 @@ public class GamepadProbe : MonoBehaviour
             else if (s_ExtraProbe == "rumble-nohaptic") RumbleStep(haptic: false);
             else if (s_ExtraProbe == "joystick") RichJoystickStep();
             else if (s_ExtraProbe == "pen") PenStep();
+            else if (s_ExtraProbe == "macos-pen") MacPenStep();
             return;
         }
         if (s_HatProbe != null)
