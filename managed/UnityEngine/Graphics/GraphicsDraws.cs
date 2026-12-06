@@ -361,7 +361,12 @@ namespace UnityEngine
         {
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
             WarnUnhonoured(rparams, nameof(RenderPrimitives));
-            if (vertexCount <= 0 || instanceCount <= 0) return;
+            if (vertexCount <= 0 || instanceCount < 0) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             Render(rparams, ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity,
                 instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null);
         }
@@ -561,7 +566,12 @@ namespace UnityEngine
             MaterialPropertyBlock properties = null, ShadowCastingMode castShadows = ShadowCastingMode.On, bool receiveShadows = true, int layer = 0)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
-            if (vertexCount <= 0 || instanceCount <= 0) return;
+            if (vertexCount <= 0 || instanceCount < 0) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             int queued = Immediate.Queued.Count;
             Immediate.Queue(ProceduralMeshes.Get(topology, vertexCount), Matrix4x4.identity, material, layer, camera, 0, properties,
                 instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null, ImmediateLighting.Of(castShadows, receiveShadows));

@@ -173,7 +173,12 @@ namespace UnityEngine.Rendering
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             if (material == null) throw new ArgumentNullException(nameof(material));
             int count = IndexedDraws.Count(indexBuffer, indexCount);
-            if (count <= 0 || instanceCount <= 0 || !IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProcedural")) return;
+            if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProcedural")) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             var values = Immediate.Values(properties);
             var setup = IndexedDraws.Direct(indexBuffer, 0, count, instanceCount);
             Add(c => IndexedDraws.Draw(matrix, material, shaderPass, topology, setup, values));
@@ -271,7 +276,11 @@ namespace UnityEngine.Rendering
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            if (count <= 0) return;
+            if (count <= 0)
+            {
+                if (Compat.DrawMeshInstancedProceduralRejectsNonPositiveCount) throw new ArgumentOutOfRangeException(nameof(count));
+                return;
+            }
             var values = Immediate.Values(properties);
             var setup = new DrawSetup { Instances = (uint)count };
             Add(c => IndirectArgs.Mesh(mesh, submeshIndex, material, shaderPass, setup, values), 24);
@@ -345,7 +354,12 @@ namespace UnityEngine
         /// <summary>A procedural draw now, with the pass Material.SetPass set, into the active target.</summary>
         public static void DrawProceduralNow(MeshTopology topology, int vertexCount, int instanceCount = 1)
         {
-            if (vertexCount <= 0 || instanceCount <= 0) return;
+            if (vertexCount <= 0 || instanceCount < 0) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             Immediate.DrawNow(ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity,
                 instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null);
         }
@@ -369,7 +383,12 @@ namespace UnityEngine
         {
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             int count = IndexedDraws.Count(indexBuffer, indexCount);
-            if (count <= 0 || instanceCount <= 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProceduralNow")) return;
+            if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProceduralNow")) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity,
                 IndexedDraws.Direct(indexBuffer, 0, count, instanceCount));
         }
@@ -396,7 +415,12 @@ namespace UnityEngine
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             if (material == null) throw new ArgumentNullException(nameof(material));
             int count = IndexedDraws.Count(indexBuffer, indexCount);
-            if (count <= 0 || instanceCount <= 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProcedural")) return;
+            if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProcedural")) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.ZeroProceduralInstancesDrawOne) return;
+                instanceCount = 1;
+            }
             QueueMesh(IndexedDraws.StandIn(topology), 0, material, bounds, properties, layer, camera, IndexedDraws.Direct(indexBuffer, 0, count, instanceCount), castShadows, receiveShadows);
         }
 
@@ -422,7 +446,16 @@ namespace UnityEngine
             ShadowCastingMode castShadows = ShadowCastingMode.On, bool receiveShadows = true, int layer = 0, Camera camera = null,
             LightProbeUsage lightProbeUsage = LightProbeUsage.BlendProbes, LightProbeProxyVolume lightProbeProxyVolume = null)
         {
-            if (count <= 0) return;
+            if (count <= 0)
+            {
+                if (Compat.DrawMeshInstancedProceduralRejectsNonPositiveCount)
+                {
+                    if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+                    if (material == null) throw new ArgumentNullException(nameof(material));
+                    throw new ArgumentOutOfRangeException(nameof(count));
+                }
+                return;
+            }
             QueueMesh(mesh, submeshIndex, material, bounds, properties, layer, camera, new DrawSetup { Instances = (uint)count }, castShadows, receiveShadows, lightProbeUsage);
         }
     }
