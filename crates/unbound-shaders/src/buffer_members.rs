@@ -317,26 +317,43 @@ fn variables_of(text: &str, owner: &str) -> (HashSet<String>, bool) {
     (names, indirect)
 }
 
+/// Whether `byte_pos` lies on a preprocessor directive line (`#...`, e.g. `#line 1 "Foo.hlsl"`).
+fn is_on_preprocessor_line(source: &str, byte_pos: usize) -> bool {
+    let line_start = source[..byte_pos].rfind('\n').map_or(0, |p| p + 1);
+    source[line_start..byte_pos].trim_start().starts_with('#')
+}
+
 /// Whether `owner` is used indirectly outside direct function-local/parameter `var.member`
 /// declarations (nested inside another struct, declared as a top-level variable such as
-/// `static S g;`, or declared as an array / brace-initialized inside a function).
+/// `static S g;` or `struct S { ... } g;`, or declared as an array / brace-initialized inside a
+/// function).
 fn owner_has_indirect_use(
     source: &str,
     owner: &str,
     scopes: &[Range<usize>],
     struct_list: &[(String, Range<usize>)],
 ) -> bool {
-    // Nested struct member (`struct Outer { S inner; };`).
-    if struct_list.iter().any(|(_, body)| {
-        identifier_uses(&source[body.clone()], owner)
-            .next()
-            .is_some()
-    }) {
-        return true;
+    // Nested struct member (`struct Outer { S inner; };`) or trailing declarator
+    // (`struct S { ... } g;`).
+    for (name, body) in struct_list {
+        if name == owner
+            && let Some(semi) = source[body.end + 1..].find(';')
+        {
+            let trailing = strip_preprocessor_lines(&source[body.end + 1..body.end + 1 + semi]);
+            if !trailing.trim().is_empty() {
+                return true;
+            }
+        }
+        for rel in identifier_uses(&source[body.clone()], owner) {
+            if !is_on_preprocessor_line(source, body.start + rel) {
+                return true;
+            }
+        }
     }
     // Top-level variable (`static S g;`, `S g;`) outside functions and struct definitions.
     for at in identifier_uses(source, owner) {
-        if scopes.iter().any(|s| s.contains(&at))
+        if is_on_preprocessor_line(source, at)
+            || scopes.iter().any(|s| s.contains(&at))
             || struct_list.iter().any(|(_, b)| b.contains(&at))
         {
             continue;
@@ -350,10 +367,16 @@ fn owner_has_indirect_use(
         {
             continue;
         }
-        // Allow function forward declarations (`S MakeS(...);`) at top level.
-        let rest = source[at + owner.len()..].trim_start();
-        let ident_len = rest.bytes().take_while(|&b| is_ident_byte(b)).count();
-        if ident_len > 0 && rest[ident_len..].trim_start().starts_with('(') {
+        // Exempt top-level function forward declarations (`S MakeS(...);`, `void F(S x);`):
+        // find the enclosing top-level `;`-terminated statement.
+        let stmt_start = source[..at].rfind([';', '}']).map_or(0, |p| p + 1);
+        let stmt_end = source[at..].find(';').map_or(source.len(), |p| at + p);
+        let stmt = strip_preprocessor_lines(&source[stmt_start..stmt_end]);
+        let trimmed = stmt.trim();
+        if let Some(paren) = trimmed.find('(')
+            && !trimmed[..paren].contains('=')
+            && trimmed.ends_with(')')
+        {
             continue;
         }
         return true;
@@ -361,8 +384,42 @@ fn owner_has_indirect_use(
     false
 }
 
-/// Whether `.<member>` appears after `)` or `]` (e.g. `MakeS().tex` or `arr[0].tex`).
-fn has_indirect_member_access(text: &str, member: &str) -> bool {
+/// Function names declared with return type `owner` (e.g. `APVResources FillAPVResources(...)`).
+fn functions_returning(source: &str, owner: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for at in identifier_uses(source, owner) {
+        if is_on_preprocessor_line(source, at) {
+            continue;
+        }
+        let rest = &source[at + owner.len()..];
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            continue;
+        }
+        let name: String = trimmed
+            .chars()
+            .take_while(|&c| is_ident_byte(c as u8))
+            .collect();
+        if !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && trimmed[name.len()..].trim_start().starts_with('(')
+        {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Whether `).<member>` appears in `text` on a parenthesized expression or call that can produce
+/// `owner` (e.g. `MakeS().tex`, `(cond ? a : b).tex`, `((S)x).tex`), without false-positiving on
+/// unrelated receivers such as `GetOther().index`.
+fn has_paren_member_access(
+    text: &str,
+    owner: &str,
+    member: &str,
+    vars: &HashSet<String>,
+    returning_owner: &HashSet<String>,
+) -> bool {
     let bytes = text.as_bytes();
     for (at, _) in text.match_indices(member) {
         let end = at + member.len();
@@ -383,7 +440,53 @@ fn has_indirect_member_access(text: &str, member: &str) -> bool {
         while j > 0 && bytes[j - 1].is_ascii_whitespace() {
             j -= 1;
         }
-        if j > 0 && matches!(bytes[j - 1], b')' | b']') {
+        if j == 0 || bytes[j - 1] != b')' {
+            continue;
+        }
+        // Walk back from the matching `)` to its opening `(`.
+        let close = j - 1;
+        let mut depth = 0usize;
+        let mut open = None;
+        for k in (0..=close).rev() {
+            match bytes[k] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else {
+            continue;
+        };
+        // Check if this is a call to a function returning `owner` (`MakeS(...).member`).
+        let before = text[..open].trim_end();
+        let callee: String = before
+            .chars()
+            .rev()
+            .take_while(|&c| is_ident_byte(c as u8))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !callee.is_empty() && returning_owner.contains(&callee) {
+            return true;
+        }
+        // Check if the parenthesized expression references any `owner` variable, function
+        // returning `owner`, or cast to `owner` (`(cond ? a : b).member`, `((S)0).member`).
+        let inside = &text[open + 1..close];
+        if identifier_uses(inside, owner).next().is_some()
+            || vars
+                .iter()
+                .any(|v| identifier_uses(inside, v).next().is_some())
+            || returning_owner
+                .iter()
+                .any(|f| identifier_uses(inside, f).next().is_some())
+        {
             return true;
         }
     }
@@ -498,6 +601,16 @@ pub(crate) fn buffer_members(source: &str) -> String {
         .into_iter()
         .filter(|owner| owner_has_indirect_use(source, owner, &scopes, &struct_list))
         .collect();
+    let owner_returners: std::collections::HashMap<String, HashSet<String>> = members
+        .iter()
+        .map(|m| m.owner.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|owner| {
+            let fns = functions_returning(source, &owner);
+            (owner, fns)
+        })
+        .collect();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut hoisted: std::collections::HashMap<String, (usize, Range<usize>, String)> =
         std::collections::HashMap::new();
@@ -506,15 +619,24 @@ pub(crate) fn buffer_members(source: &str) -> String {
         if indirect_owners.contains(&member.owner) {
             continue;
         }
+        let returning_owner = &owner_returners[&member.owner];
         let mut assigned = BTreeSet::new();
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut earliest_read_scope: Option<usize> = None;
-        let mut unsupported = has_indirect_member_access(source, &member.name);
+        let mut unsupported = false;
         for scope in &scopes {
             let text = &source[scope.clone()];
             let (vars, indirect_decl) = variables_of(text, &member.owner);
-            if indirect_decl {
+            if indirect_decl
+                || has_paren_member_access(
+                    text,
+                    &member.owner,
+                    &member.name,
+                    &vars,
+                    returning_owner,
+                )
+            {
                 unsupported = true;
             }
             for variable in vars {
@@ -828,6 +950,61 @@ mod tests {
                 g.tex[int3(id)] = float4(1, 0, 0, 1);\n\
             }\n";
         assert_eq!(buffer_members(global_var), global_var);
+
+        // Trailing declarator on struct definition (`struct S { ... } g;`).
+        let trailing_global = "RWTexture3D<float4> _A;\n\
+            struct S { RWTexture3D<float4> tex; } g;\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                g.tex = _A;\n\
+                g.tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(trailing_global), trailing_global);
+
+        // Call-result and parenthesized ternary dereference (`MakeS().tex`, `(cond ? a : b).tex`).
+        let call_deref = "RWTexture3D<float4> _A;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            S MakeS() { S r; r.tex = _A; return r; }\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                MakeS().tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(call_deref), call_deref);
+
+        let ternary_deref = "RWTexture3D<float4> _A;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S a; a.tex = _A;\n\
+                S b; b.tex = _A;\n\
+                (id.x == 0 ? a : b).tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(ternary_deref), ternary_deref);
+    }
+
+    #[test]
+    fn unrelated_member_accesses_forward_prototypes_and_line_directives_still_rewrite() {
+        let extended = format!("#line 1 \"APVResources.hlsl\"\n{APV}")
+            .replace(
+                "struct Other { int index; };",
+                "struct Other { int index; };\n\
+                StructuredBuffer<Other> _Others;\n\
+                Other GetOther() { return _Others[0]; }\n\
+                float Sample(APVResources apvRes, float3 uvw, Other other);",
+            )
+            .replace(
+                "Other o; o.index = 2;",
+                "Other o; o.index = _Others[0].index + GetOther().index;",
+            );
+        let fixed = buffer_members(&extended);
+        assert!(
+            !fixed.contains("StructuredBuffer < int > index;"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("_APVResIndex[other.index]"), "{fixed}");
+        assert!(fixed.contains("_Others[0].index"), "{fixed}");
+        assert!(fixed.contains("GetOther().index"), "{fixed}");
+        compiles(&fixed).unwrap();
     }
 
     #[test]
