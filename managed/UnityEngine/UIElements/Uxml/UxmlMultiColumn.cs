@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -11,7 +12,9 @@ using UnityEngine.UIElements;
 // max-width, visible, stretchable, sortable, resizable, optional, binding-path, header-template,
 // cell-template), and sort descriptions (column-name, column-index, direction).
 // Matches the Unity 6000.0.71f1 Editor, tests/projects/uitkmacoscontext (uxml profile):
-//   - only the first <Columns> and first <SortColumnDescriptions> child are applied;
+//   - only the first <Columns> and first <SortColumnDescriptions> child are applied; duplicate
+//     collection warnings and missing/empty column template URL warnings are emitted during import
+//     (not on clone), while whitespace-only and wrong-type template URLs are silent;
 //   - sortColumnDescriptions is assigned before columns (so columns with Count > 0 initializes the
 //     view controller with the sort descriptions already in place);
 //   - omitted attributes keep each object's constructor defaults; present invalid values overwrite
@@ -32,45 +35,94 @@ namespace Unbound.UIElements
                 || typeof(SortColumnDescriptions).IsAssignableFrom(type)
                 || typeof(SortColumnDescription).IsAssignableFrom(type));
 
+        /// <summary>Validates multi-column UXML objects during import: duplicate collection children
+        /// warn once per non-list reference field on the view, and missing or explicitly empty
+        /// column template URLs warn at import time (whitespace-only and wrong-type URLs stay
+        /// silent).</summary>
+        internal static void ValidateOnImport(VisualTreeAsset asset, UxmlNode node)
+        {
+            if (node == null) return;
+            var elemType = UxmlBuilder.ResolveType(node);
+            if (elemType != null && (typeof(MultiColumnListView).IsAssignableFrom(elemType)
+                || typeof(MultiColumnTreeView).IsAssignableFrom(elemType)))
+            {
+                ValidateDuplicateUxmlObjects(node);
+            }
+            else if (UxmlBuilder.UxmlObjectType(node) is Type objType && typeof(Column).IsAssignableFrom(objType))
+            {
+                ValidateColumnTemplates(asset, node);
+            }
+            for (int i = 0; i < node.Children.Count; i++)
+                ValidateOnImport(asset, node.Children[i]);
+        }
+
+        static void ValidateDuplicateUxmlObjects(UxmlNode node)
+        {
+            if (node.Children.Count < 2) return;
+            HashSet<string> seen = null;
+            string firstDuplicate = null;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                if (UxmlBuilder.UxmlObjectType(child) == null) continue;
+                var typeName = UxmlBuilder.TypeName(child);
+                seen ??= new HashSet<string>(StringComparer.Ordinal);
+                if (!seen.Add(typeName))
+                {
+                    firstDuplicate = typeName;
+                    break;
+                }
+            }
+            if (firstDuplicate == null) return;
+            var message = string.Format(k_MultipleUxmlObjectsWarning, firstDuplicate);
+            Debug.LogWarning(message);
+            Debug.LogWarning(message);
+        }
+
+        static void ValidateColumnTemplates(VisualTreeAsset asset, UxmlNode node)
+        {
+            for (int i = 0; i < node.Attributes.Count; i++)
+            {
+                var a = node.Attributes[i];
+                if (a.Key != "header-template" && a.Key != "cell-template") continue;
+                if (a.Value.Length == 0)
+                {
+                    Debug.LogWarning($" ({node.Line},{node.Column}): Semantic - The specified URL is empty or invalid : ''");
+                    asset.importedWithWarnings = true;
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(a.Value)) continue;
+                if (asset.ResolveTemplate(a.Value) != null) continue;
+                var status = UxmlAttributeValues.ResolveReference(a.Value, typeof(VisualTreeAsset), asset, out _);
+                if (status == UxmlAttributeValues.Reference.Missing)
+                {
+                    UxmlAttributeValues.ReportUrl(node, a.Key, a.Value, asset);
+                    asset.importedWithWarnings = true;
+                }
+            }
+        }
+
         internal static void Apply(VisualTreeAsset asset, VisualElement element, UxmlNode node)
         {
             if (node.Children.Count == 0) return;
             UxmlNode columnsNode = null;
             Type columnsType = null;
-            bool warnedColumns = false;
             UxmlNode sortNode = null;
             Type sortType = null;
-            bool warnedSort = false;
             for (int i = 0; i < node.Children.Count; i++)
             {
                 var child = node.Children[i];
                 var type = UxmlBuilder.UxmlObjectType(child);
                 if (type == null || type.IsAbstract) continue;
-                if (typeof(Columns).IsAssignableFrom(type))
+                if (columnsNode == null && typeof(Columns).IsAssignableFrom(type))
                 {
-                    if (columnsNode == null)
-                    {
-                        columnsNode = child;
-                        columnsType = type;
-                    }
-                    else if (!warnedColumns)
-                    {
-                        warnedColumns = true;
-                        Debug.LogWarning(string.Format(k_MultipleUxmlObjectsWarning, UxmlBuilder.TypeName(child)));
-                    }
+                    columnsNode = child;
+                    columnsType = type;
                 }
-                else if (typeof(SortColumnDescriptions).IsAssignableFrom(type))
+                else if (sortNode == null && typeof(SortColumnDescriptions).IsAssignableFrom(type))
                 {
-                    if (sortNode == null)
-                    {
-                        sortNode = child;
-                        sortType = type;
-                    }
-                    else if (!warnedSort)
-                    {
-                        warnedSort = true;
-                        Debug.LogWarning(string.Format(k_MultipleUxmlObjectsWarning, UxmlBuilder.TypeName(child)));
-                    }
+                    sortNode = child;
+                    sortType = type;
                 }
             }
             if (sortNode != null)
@@ -165,7 +217,7 @@ namespace Unbound.UIElements
                         break;
                     case "header-template":
                     {
-                        var tpl = ResolveTemplate(asset, node, a.Key, nameof(Column.headerTemplate), a.Value);
+                        var tpl = ResolveTemplate(asset, a.Value);
                         if (tpl != null)
                         {
                             col.headerTemplate = tpl;
@@ -175,7 +227,7 @@ namespace Unbound.UIElements
                     }
                     case "cell-template":
                     {
-                        var tpl = ResolveTemplate(asset, node, a.Key, nameof(Column.cellTemplate), a.Value);
+                        var tpl = ResolveTemplate(asset, a.Value);
                         if (tpl != null)
                         {
                             col.cellTemplate = tpl;
@@ -227,15 +279,14 @@ namespace Unbound.UIElements
             return desc;
         }
 
-        static VisualTreeAsset ResolveTemplate(VisualTreeAsset asset, UxmlNode node, string attribute, string memberName, string value)
+        static VisualTreeAsset ResolveTemplate(VisualTreeAsset asset, string value)
         {
-            if (!string.IsNullOrEmpty(value))
-            {
-                var template = asset?.ResolveTemplate(value);
-                if (template != null) return template;
-            }
-            if (UxmlBuilder.TryReadObjectReference(null, attribute, value ?? string.Empty, typeof(VisualTreeAsset), memberName, asset, node, out var obj))
-                return obj as VisualTreeAsset;
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            var template = asset?.ResolveTemplate(value);
+            if (template != null) return template;
+            if (UxmlAttributeValues.ResolveReference(value, typeof(VisualTreeAsset), asset, out var obj)
+                == UxmlAttributeValues.Reference.Found && obj is VisualTreeAsset resolved)
+                return resolved;
             return null;
         }
 

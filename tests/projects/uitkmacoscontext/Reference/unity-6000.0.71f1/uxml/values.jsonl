@@ -61,4 +61,51 @@
 {"k":"uxml.mtvFull.order","v":"Alpha,Charlie,Bravo"}
 {"k":"uxml.veWithCols.found","v":true}
 {"k":"uxml.veWithCols.childCount","v":0}
+{"k":"uxml.diag.DiagDupCols.loaded","v":true}
+{"k":"uxml.diag.DiagDupCols.importLogCount","v":2}
+{"k":"uxml.diag.DiagDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}
+{"k":"uxml.diag.DiagDupCols.clone1Logs","v":""}
+{"k":"uxml.diag.DiagDupCols.clone2Logs","v":""}
+{"k":"uxml.diag.DiagDupCols.cols","v":1}
+{"k":"uxml.diag.DiagDupCols.sorts","v":0}
+{"k":"uxml.diag.DiagDupCols.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagDupSorts.loaded","v":true}
+{"k":"uxml.diag.DiagDupSorts.importLogCount","v":2}
+{"k":"uxml.diag.DiagDupSorts.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}
+{"k":"uxml.diag.DiagDupSorts.clone1Logs","v":""}
+{"k":"uxml.diag.DiagDupSorts.clone2Logs","v":""}
+{"k":"uxml.diag.DiagDupSorts.cols","v":0}
+{"k":"uxml.diag.DiagDupSorts.sorts","v":1}
+{"k":"uxml.diag.DiagMissingTpl.loaded","v":true}
+{"k":"uxml.diag.DiagMissingTpl.importLogCount","v":2}
+{"k":"uxml.diag.DiagMissingTpl.importLogs","v":"Warning:(3,22): Semantic - The specified URI does not exist in the current project : Assets/Resources/MissingHeader.uxml | Warning:(3,22): Semantic - The specified URI does not exist in the current project : Assets/Resources/MissingCell.uxml"}
+{"k":"uxml.diag.DiagMissingTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagMissingTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagMissingTpl.cols","v":1}
+{"k":"uxml.diag.DiagMissingTpl.sorts","v":0}
+{"k":"uxml.diag.DiagMissingTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagEmptyTpl.loaded","v":true}
+{"k":"uxml.diag.DiagEmptyTpl.importLogCount","v":2}
+{"k":"uxml.diag.DiagEmptyTpl.importLogs","v":"Warning:(3,22): Semantic - The specified URL is empty or invalid : '' | Warning:(3,22): Semantic - The specified URL is empty or invalid : ''"}
+{"k":"uxml.diag.DiagEmptyTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagEmptyTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagEmptyTpl.cols","v":1}
+{"k":"uxml.diag.DiagEmptyTpl.sorts","v":0}
+{"k":"uxml.diag.DiagEmptyTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagSpaceTpl.loaded","v":true}
+{"k":"uxml.diag.DiagSpaceTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagSpaceTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagSpaceTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagSpaceTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagSpaceTpl.cols","v":1}
+{"k":"uxml.diag.DiagSpaceTpl.sorts","v":0}
+{"k":"uxml.diag.DiagSpaceTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagWrongTypeTpl.loaded","v":true}
+{"k":"uxml.diag.DiagWrongTypeTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagWrongTypeTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagWrongTypeTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagWrongTypeTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagWrongTypeTpl.cols","v":1}
+{"k":"uxml.diag.DiagWrongTypeTpl.sorts","v":0}
+{"k":"uxml.diag.DiagWrongTypeTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
 {"k":"complete","v":true}

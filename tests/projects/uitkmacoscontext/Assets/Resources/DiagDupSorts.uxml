@@ -1,0 +1,6 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:MultiColumnListView name="m">
+        <ui:SortColumnDescriptions><ui:SortColumnDescription column-name="a" /></ui:SortColumnDescriptions>
+        <ui:SortColumnDescriptions><ui:SortColumnDescription column-name="b" /></ui:SortColumnDescriptions>
+    </ui:MultiColumnListView>
+</ui:UXML>
