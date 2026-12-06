@@ -799,6 +799,12 @@ struct ChannelCopy {
 
 enum ChannelTransfer {
     Storage(CopyKind),
+    PackedBits {
+        source: u8,
+        destination: u8,
+        destination_format: wgpu::TextureFormat,
+        destination_packed: wgpu::MetalPackedFormat,
+    },
     Framebuffer {
         srgb: bool,
         display: Option<FramebufferDisplay>,
@@ -828,22 +834,62 @@ enum FramebufferTransfer {
 /// `CaptureScreenshotIntoRenderTexture`, a script's `CopyTexture` of `CameraTarget`; the batch-mode
 /// macOS Editor copies nothing there, tests/projects/nativegfx `residuals-metal.json`). Textures
 /// stored blue first elsewhere (a plugin's) keep their exact-storage rule (`raw_copy_compatible`).
-/// Channel repacking between an expanded 8-bit texture (`native_packed == None`) and a native
-/// Metal 16-bit packed target (`native_packed != None`) of the **same** declared packed format.
-/// Returns `None` when the declared formats differ (e.g., RGBA32 or RGBA4444 into RGB565) so
-/// `CopyTexture` never silently re-encodes unrelated formats.
-fn packed_copy_kind(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedCopyPlan {
+    /// Same declared 16-bit packed format across expanded 8-bit and native Metal packed storage.
+    Storage(CopyKind),
+    /// Two differing 16-bit packed formats on Metal: copy raw 16-bit packed words without color
+    /// conversion (matches Unity 6000.0.71f1 macOS Metal `Graphics.CopyTexture`).
+    Bits {
+        source: u8,
+        destination: u8,
+        destination_format: wgpu::TextureFormat,
+        destination_packed: wgpu::MetalPackedFormat,
+    },
+}
+
+/// Plans a copy involving 16-bit packed formats (`owned::PACKED_*` or native Metal packed
+/// storage). Same declared format between expanded 8-bit and native packed storage preserves
+/// color values; differing 16-bit packed formats on Metal reinterpret the raw 16-bit word
+/// without color conversion; non-packed 8-bit formats (such as RGBA32) into a native packed
+/// target return `None` so `CopyTexture` never silently converts unrelated formats.
+fn packed_copy_plan(
+    native_metal_packed_device: bool,
     src_declared: u8,
     src_packed: wgpu::MetalPackedFormat,
     src_format: wgpu::TextureFormat,
     dst_declared: u8,
     dst_packed: wgpu::MetalPackedFormat,
     dst_format: wgpu::TextureFormat,
-) -> Option<CopyKind> {
+) -> Option<PackedCopyPlan> {
+    let valid_storage = |packed: wgpu::MetalPackedFormat, format: wgpu::TextureFormat| {
+        packed != wgpu::MetalPackedFormat::None
+            || matches!(
+                format.remove_srgb_suffix(),
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            )
+    };
+    if src_declared != 0
+        && dst_declared != 0
+        && src_declared != dst_declared
+        && (native_metal_packed_device
+            || src_packed != wgpu::MetalPackedFormat::None
+            || dst_packed != wgpu::MetalPackedFormat::None)
+    {
+        if !valid_storage(src_packed, src_format) || !valid_storage(dst_packed, dst_format) {
+            return None;
+        }
+        return Some(PackedCopyPlan::Bits {
+            source: src_declared,
+            destination: dst_declared,
+            destination_format: dst_format.remove_srgb_suffix(),
+            destination_packed: dst_packed,
+        });
+    }
     if src_packed == dst_packed || src_declared == 0 || src_declared != dst_declared {
         return None;
     }
-    match (
+    let kind = match (
         src_packed,
         src_format.remove_srgb_suffix(),
         dst_packed,
@@ -878,7 +924,8 @@ fn packed_copy_kind(
             Some(CopyKind::ToBgra8)
         }
         _ => None,
-    }
+    };
+    kind.map(PackedCopyPlan::Storage)
 }
 
 fn channel_copy_kind(
@@ -1372,6 +1419,12 @@ pub struct UnityRenderer {
     /// single-sample and multisampled.
     depth_copy_pipelines: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>;
         CopyKind::COUNT * COPY_SAMPLE_CLASSES * 2],
+    /// Raw 16-bit packed word reinterpretation pipelines, by `(source_packed, destination_packed,
+    /// target_format, target_native_packed)`.
+    packed_bits_pipelines: HashMap<
+        (u8, u8, wgpu::TextureFormat, wgpu::MetalPackedFormat),
+        (wgpu::RenderPipeline, wgpu::BindGroupLayout),
+    >,
     /// The `CopyDepth` pipelines, by (source multisampled, destination samples, per sample,
     /// format, resolve sample, rows mirrored).
     depth_blit_pipelines: HashMap<
@@ -1560,6 +1613,7 @@ impl UnityRenderer {
             framebuffer_resolve_pipelines: Default::default(),
             framebuffer_resolve_groups: Vec::new(),
             depth_copy_pipelines: std::array::from_fn(|_| None),
+            packed_bits_pipelines: HashMap::default(),
             depth_blit_pipelines: HashMap::default(),
             bit_views: HashMap::default(),
             depth_main_groups: HashMap::default(),
@@ -3748,6 +3802,66 @@ impl UnityRenderer {
         );
         let result = (pipeline, layout);
         self.depth_copy_pipelines[index] = Some(result.clone());
+        result
+    }
+
+    /// Builds the WGSL source that copies raw 16-bit packed Metal words between two differing
+    /// 16-bit packed formats (`owned::PACKED_*`).
+    fn packed_bits_shader_source(source_packed: u8, destination_packed: u8) -> String {
+        let pack = match source_packed {
+            owned::PACKED_565 => "(q(t.r, 31.0) << 11u) | (q(t.g, 63.0) << 5u) | q(t.b, 31.0)",
+            owned::PACKED_5551 => {
+                "(q(t.r, 31.0) << 11u) | (q(t.g, 31.0) << 6u) | (q(t.b, 31.0) << 1u) | q(t.a, 1.0)"
+            }
+            _ => {
+                "(q(t.r, 15.0) << 12u) | (q(t.g, 15.0) << 8u) | (q(t.b, 15.0) << 4u) | q(t.a, 15.0)"
+            }
+        };
+        let unpack = match destination_packed {
+            owned::PACKED_565 => {
+                "vec4<f32>(f32((word >> 11u) & 31u) / 31.0, f32((word >> 5u) & 63u) / 63.0, f32(word & 31u) / 31.0, 1.0)"
+            }
+            owned::PACKED_5551 => {
+                "vec4<f32>(f32((word >> 11u) & 31u) / 31.0, f32((word >> 6u) & 31u) / 31.0, f32((word >> 1u) & 31u) / 31.0, f32(word & 1u))"
+            }
+            _ => {
+                "vec4<f32>(f32((word >> 12u) & 15u) / 15.0, f32((word >> 8u) & 15u) / 15.0, f32((word >> 4u) & 15u) / 15.0, f32(word & 15u) / 15.0)"
+            }
+        };
+        PACKED_BITS_COPY_WGSL
+            .replace("SRC_PACK_EXPR", pack)
+            .replace("DST_UNPACK_EXPR", unpack)
+    }
+
+    /// The pipeline (and layout) that copies raw 16-bit packed words between differing 16-bit
+    /// packed formats (`owned::PACKED_*`) on Metal without converting colors.
+    fn packed_bits_pipeline(
+        &mut self,
+        source_packed: u8,
+        destination_packed: u8,
+        target_format: wgpu::TextureFormat,
+        native_packed: wgpu::MetalPackedFormat,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let key = (
+            source_packed,
+            destination_packed,
+            target_format,
+            native_packed,
+        );
+        if let Some(p) = self.packed_bits_pipelines.get(&key) {
+            return p.clone();
+        }
+        let source = Self::packed_bits_shader_source(source_packed, destination_packed);
+        let layout = Self::texture_copy_layout(&self.device, false);
+        let pipeline = Self::texture_copy_pipeline(
+            &self.device,
+            source,
+            target_format,
+            native_packed,
+            &[Some(&layout)],
+        );
+        let result = (pipeline, layout);
+        self.packed_bits_pipelines.insert(key, result.clone());
         result
     }
 
@@ -7045,23 +7159,39 @@ impl UnityRenderer {
                 .get(&handle)
                 .map_or(wgpu::MetalPackedFormat::None, |t| t.native_packed)
         };
+        let src_declared = declared_packed(source);
+        let dst_declared = declared_packed(destination);
         let src_packed = native_packed(source);
         let dst_packed = native_packed(destination);
-        let packed_copy = if src_packed != dst_packed {
-            let Some(kind) = packed_copy_kind(
-                declared_packed(source),
-                src_packed,
-                src.format(),
-                declared_packed(destination),
-                dst_packed,
-                dst.format(),
-            ) else {
+        let packed_needed = src_packed != dst_packed
+            || (self.conventions.native_metal_packed
+                && src_declared != 0
+                && dst_declared != 0
+                && src_declared != dst_declared);
+        let packed_plan = if packed_needed {
+            let plan = (src.dimension() == wgpu::TextureDimension::D2
+                && dst.dimension() == wgpu::TextureDimension::D2
+                && src.sample_count() == 1
+                && dst.sample_count() == 1)
+                .then(|| {
+                    packed_copy_plan(
+                        self.conventions.native_metal_packed,
+                        src_declared,
+                        src_packed,
+                        src.format(),
+                        dst_declared,
+                        dst_packed,
+                        dst.format(),
+                    )
+                })
+                .flatten();
+            let Some(plan) = plan else {
                 self.warn_once(format!("copypacked-{source}-{destination}"), || {
                     "CopyTexture between differing packed formats: skipped".into()
                 });
                 return None;
             };
-            Some(kind)
+            Some(plan)
         } else {
             None
         };
@@ -7118,23 +7248,37 @@ impl UnityRenderer {
         } else {
             None
         };
-        let channel_kind = packed_copy
-            .or_else(|| {
-                bytes_swap
-                    .then(|| swapped_copy_kind(src.format(), dst.format()))
-                    .flatten()
-            })
-            .or(rg8_srgb_kind)
-            .or_else(|| channel_copy_kind(src.format(), dst.format(), screen_order))
-            .filter(|_| {
-                src.dimension() == wgpu::TextureDimension::D2
-                    && dst.dimension() == wgpu::TextureDimension::D2
-            });
+        let channel_transfer = match packed_plan {
+            Some(PackedCopyPlan::Storage(kind)) => Some(ChannelTransfer::Storage(kind)),
+            Some(PackedCopyPlan::Bits {
+                source,
+                destination,
+                destination_format,
+                destination_packed,
+            }) => Some(ChannelTransfer::PackedBits {
+                source,
+                destination,
+                destination_format,
+                destination_packed,
+            }),
+            None => bytes_swap
+                .then(|| swapped_copy_kind(src.format(), dst.format()))
+                .flatten()
+                .or(rg8_srgb_kind)
+                .or_else(|| channel_copy_kind(src.format(), dst.format(), screen_order))
+                .filter(|_| {
+                    src.dimension() == wgpu::TextureDimension::D2
+                        && dst.dimension() == wgpu::TextureDimension::D2
+                })
+                .map(ChannelTransfer::Storage),
+        };
         #[cfg(target_os = "linux")]
         let exact_bgra = self.vulkan_plugins.is_some();
         #[cfg(not(target_os = "linux"))]
         let exact_bgra = false;
-        if !raw_copy_compatible(src.format(), dst.format(), exact_bgra) && channel_kind.is_none() {
+        if !raw_copy_compatible(src.format(), dst.format(), exact_bgra)
+            && channel_transfer.is_none()
+        {
             self.warn_once(format!("copyfmt{source}-{destination}"), || {
                 format!(
                     "CopyTexture from {:?} to {:?}: the formats differ (Unity needs them compatible): skipped",
@@ -7225,9 +7369,11 @@ impl UnityRenderer {
             return None;
         };
         self.mark_resolve_copied(&destination_attachment);
-        let channels = channel_kind.map(|kind| {
-            let source_view_format = match kind {
-                CopyKind::Rgba8SrgbToRg8 => src.format().add_srgb_suffix(),
+        let channels = channel_transfer.map(|transfer| {
+            let source_view_format = match transfer {
+                ChannelTransfer::Storage(CopyKind::Rgba8SrgbToRg8) => {
+                    src.format().add_srgb_suffix()
+                }
                 _ => src.format().remove_srgb_suffix(),
             };
             ChannelCopy {
@@ -7246,7 +7392,7 @@ impl UnityRenderer {
                     height: sh as u32,
                     depth_or_array_layers: 1,
                 },
-                transfer: ChannelTransfer::Storage(kind),
+                transfer,
             }
         });
         Some(Copy {
@@ -7444,6 +7590,22 @@ impl UnityRenderer {
                                     _ => c.destination.format().remove_srgb_suffix(),
                                 };
                                 (pipeline, group, target_format, kind.native_packed())
+                            }
+                            ChannelTransfer::PackedBits {
+                                source,
+                                destination,
+                                destination_format,
+                                destination_packed,
+                            } => {
+                                let (pipeline, layout) = self.packed_bits_pipeline(
+                                    source,
+                                    destination,
+                                    destination_format,
+                                    destination_packed,
+                                );
+                                let group =
+                                    Self::channel_copy_group(&device, &layout, &channels.source);
+                                (pipeline, group, destination_format, destination_packed)
                             }
                             ChannelTransfer::Framebuffer {
                                 srgb,
@@ -8187,6 +8349,27 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+const PACKED_BITS_COPY_WGSL: &str = r#"
+@group(0) @binding(0) var source: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn q(v: f32, max_val: f32) -> u32 {
+    return u32(floor(clamp(v, 0.0, 1.0) * max_val + 0.5));
+}
+
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let t = textureLoad(source, vec2<i32>(p.xy), 0);
+    let word: u32 = SRC_PACK_EXPR;
+    return DST_UNPACK_EXPR;
+}
+"#;
+
 // Resampling uses the same frame uniform buffer as draws. The screen field holds the
 // visible region's offset in the presentation rectangle and its reciprocal extent.
 const FRAMEBUFFER_RESIZE_WGSL: &str = r#"
@@ -8844,12 +9027,13 @@ mod tests {
     }
 
     #[test]
-    fn packed_copies_only_repack_matching_declared_formats() {
+    fn packed_copies_preserve_same_format_and_reinterpret_cross_packed_bits() {
         use wgpu::MetalPackedFormat as P;
         use wgpu::TextureFormat as F;
         // Matching declared format between expanded Texture2D and native Metal packed target.
         assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_565,
                 P::None,
                 F::Rgba8Unorm,
@@ -8857,10 +9041,11 @@ mod tests {
                 P::B5g6r5Unorm,
                 F::Rg8Unorm,
             ),
-            Some(CopyKind::ToMetalB5g6r5)
+            Some(PackedCopyPlan::Storage(CopyKind::ToMetalB5g6r5))
         );
         assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_565,
                 P::B5g6r5Unorm,
                 F::Rg8Unorm,
@@ -8868,10 +9053,11 @@ mod tests {
                 P::None,
                 F::Rgba8Unorm,
             ),
-            Some(CopyKind::ToRgba8)
+            Some(PackedCopyPlan::Storage(CopyKind::ToRgba8))
         );
         assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_4444,
                 P::None,
                 F::Rgba8Unorm,
@@ -8879,10 +9065,11 @@ mod tests {
                 P::Abgr4Unorm,
                 F::Rg8Unorm,
             ),
-            Some(CopyKind::ToMetalAbgr4)
+            Some(PackedCopyPlan::Storage(CopyKind::ToMetalAbgr4))
         );
         assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_5551,
                 P::None,
                 F::Rgba8Unorm,
@@ -8890,23 +9077,13 @@ mod tests {
                 P::A1bgr5Unorm,
                 F::Rg8Unorm,
             ),
-            Some(CopyKind::ToMetalA1bgr5)
+            Some(PackedCopyPlan::Storage(CopyKind::ToMetalA1bgr5))
         );
-        // Mismatched declared formats (RGBA32 -> RGB565, RGBA4444 -> RGB565, RGB565 -> RGBA32)
-        // are rejected so CopyTexture never silently re-encodes unrelated formats.
+        // Differing 16-bit packed formats on Metal copy raw 16-bit packed words without color
+        // conversion (e.g. RGBA4444 -> RGB565, ARGB4444 RT -> RGB565 RT, Texture2D -> Texture2D).
         assert_eq!(
-            packed_copy_kind(
-                0,
-                P::None,
-                F::Rgba8Unorm,
-                owned::PACKED_565,
-                P::B5g6r5Unorm,
-                F::Rg8Unorm,
-            ),
-            None
-        );
-        assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_4444,
                 P::None,
                 F::Rgba8Unorm,
@@ -8914,10 +9091,64 @@ mod tests {
                 P::B5g6r5Unorm,
                 F::Rg8Unorm,
             ),
+            Some(PackedCopyPlan::Bits {
+                source: owned::PACKED_4444,
+                destination: owned::PACKED_565,
+                destination_format: F::Rg8Unorm,
+                destination_packed: P::B5g6r5Unorm,
+            })
+        );
+        assert_eq!(
+            packed_copy_plan(
+                true,
+                owned::PACKED_4444,
+                P::Abgr4Unorm,
+                F::Rg8Unorm,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+            ),
+            Some(PackedCopyPlan::Bits {
+                source: owned::PACKED_4444,
+                destination: owned::PACKED_565,
+                destination_format: F::Rg8Unorm,
+                destination_packed: P::B5g6r5Unorm,
+            })
+        );
+        assert_eq!(
+            packed_copy_plan(
+                true,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+                owned::PACKED_4444,
+                P::None,
+                F::Rgba8Unorm,
+            ),
+            Some(PackedCopyPlan::Bits {
+                source: owned::PACKED_565,
+                destination: owned::PACKED_4444,
+                destination_format: F::Rgba8Unorm,
+                destination_packed: P::None,
+            })
+        );
+        // Non-packed 8-bit formats (RGBA32 -> RGB565, RGB565 -> RGBA32) are not silently
+        // color-converted.
+        assert_eq!(
+            packed_copy_plan(
+                true,
+                0,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+            ),
             None
         );
         assert_eq!(
-            packed_copy_kind(
+            packed_copy_plan(
+                true,
                 owned::PACKED_565,
                 P::B5g6r5Unorm,
                 F::Rg8Unorm,
@@ -8927,6 +9158,35 @@ mod tests {
             ),
             None
         );
+        // Non-Metal devices do not run Metal raw-word packed reinterpretation.
+        assert_eq!(
+            packed_copy_plan(
+                false,
+                owned::PACKED_4444,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_565,
+                P::None,
+                F::Rgba8Unorm,
+            ),
+            None
+        );
+
+        // Every cross-packed pair generates valid WGSL with all placeholders substituted.
+        for src in [owned::PACKED_565, owned::PACKED_5551, owned::PACKED_4444] {
+            for dst in [owned::PACKED_565, owned::PACKED_5551, owned::PACKED_4444] {
+                if src == dst {
+                    continue;
+                }
+                let wgsl = UnityRenderer::packed_bits_shader_source(src, dst);
+                assert!(
+                    !wgsl.contains("PACK_EXPR"),
+                    "unsubstituted placeholder in {wgsl}"
+                );
+                assert!(wgsl.contains("let word: u32 = "));
+                assert!(wgsl.contains("return vec4<f32>("));
+            }
+        }
     }
 
     /// A copy between a B8G8R8A8 texture and a red-first one, where the device stores the first
