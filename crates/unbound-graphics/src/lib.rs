@@ -237,9 +237,20 @@ impl GraphicsDevice {
     /// tests/projects/cmdbuffers `metal.jsonl` `metal.vertexid.*`, `render.indexed.indirect.*`,
     /// `cmd.indirect.indexed*`; UnityIndirect.cginc's Metal `GetIndirectVertexID_Base` adds the
     /// start vertex itself). OpenGL Core adds both, as wgpu's vertex index does
-    /// (`render.indexed.indirect.basevertex`); Vulkan is taken alike (unmeasured).
+    /// (`render.indexed.indirect.basevertex`); Vulkan is alike
+    /// (`tests/projects/renderindirectwrapw`).
     pub fn vertex_id_from_draw_start(self) -> bool {
         matches!(self, Self::Metal)
+    }
+
+    /// Whether an indirect draw's raw `SV_InstanceID` starts at the command's `startInstance`
+    /// rather than 0: true on Vulkan (`gl_InstanceIndex` includes `firstInstance`, and
+    /// `UnityIndirect.cginc`'s `SHADER_API_VULKAN` helpers subtract `args.startInstance` in
+    /// `GetIndirectInstanceID` while returning `svInstanceID` in `GetIndirectInstanceID_Base`),
+    /// false on OpenGL Core (`gl_InstanceID` starts at 0) and Metal. Matches the Unity 6000.0.71f1
+    /// Editor on OpenGL Core and Vulkan (`tests/projects/renderindirectwrapw`).
+    pub fn indirect_instance_id_from_start(self) -> bool {
+        matches!(self, Self::Vulkan)
     }
 
     /// Whether `Graphics.CopyTexture` between an 8-bit four-channel texture stored blue first
@@ -582,6 +593,11 @@ mod tests {
         assert!(Metal.screen_bgra() && !Vulkan.screen_bgra() && !OpenGLCore.screen_bgra());
         assert!(
             !Metal.applies_mip_bias() && Vulkan.applies_mip_bias() && OpenGLCore.applies_mip_bias()
+        );
+        assert!(
+            Vulkan.indirect_instance_id_from_start()
+                && !OpenGLCore.indirect_instance_id_from_start()
+                && !Metal.indirect_instance_id_from_start()
         );
         assert_eq!(GraphicsDevice::from_device_type(17), Some(OpenGLCore));
     }

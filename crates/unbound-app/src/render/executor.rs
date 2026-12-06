@@ -911,15 +911,14 @@ enum Op {
 }
 
 /// An indirect draw's arguments copied on the GPU, after the work before the draw, into its
-/// slot of [`IndirectArgsPool`] with the start instance zeroed: the Editor's OpenGLCore
-/// `SV_InstanceID` counts from 0 on every indirect path (GL's `gl_InstanceID` never includes the
-/// base instance; measured: tests/projects/cmdbuffers `render.indexed.startinstance.*` and
-/// `render.indexed.indirect.rawids`), while wgpu's instance index includes it. The caller's
-/// buffer keeps its arguments for the shader's `unity_IndirectDrawArgs` reads
-/// (UnityIndirect.cginc's `GetIndirectInstanceID_Base` adds the start instance itself). Where
-/// `SV_VertexID` counts from the draw's first vertex
-/// (`DeviceConventions::vertex_id_from_draw_start`) the base vertex (indexed) or start vertex is
-/// zeroed too for programs that read no vertex inputs, which it then moves nothing else for.
+/// slot of [`IndirectArgsPool`], zeroing `startInstance` when the device's raw `SV_InstanceID`
+/// starts at 0 (`!DeviceConventions::indirect_instance_id_from_start`: OpenGL Core and Metal;
+/// `tests/projects/cmdbuffers` `render.indexed.startinstance.*`, `tests/projects/renderindirectwrapw`).
+/// On Vulkan, raw `SV_InstanceID` includes `startInstance` (matching `UnityIndirect.cginc`'s
+/// `SHADER_API_VULKAN` helpers), so the arguments are kept intact. The caller's buffer keeps its
+/// arguments for the shader's `unity_IndirectDrawArgs` reads. Where `SV_VertexID` counts from the
+/// draw's first vertex (`DeviceConventions::vertex_id_from_draw_start`), the base vertex (indexed)
+/// or start vertex is zeroed too for programs that read no vertex inputs.
 struct ArgsCopy {
     source: wgpu::Buffer,
     source_offset: u64,
@@ -927,25 +926,34 @@ struct ArgsCopy {
     destination_offset: u64,
     indexed: bool,
     zero_first_vertex: bool,
+    zero_start_instance: bool,
 }
 
 impl ArgsCopy {
     fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
-        // Indexed: index count, instance count, first index, base vertex, start instance;
-        // not: vertex count, instance count, first vertex, start instance.
-        let counts = if self.indexed { 16 } else { 12 };
+        // Indexed: index count, instance count, first index, base vertex, start instance (20 B);
+        // non-indexed: vertex count, instance count, first vertex, start instance (16 B).
+        let size = if self.indexed { INDIRECT_ARGS_SLOT } else { 16 };
+        let counts = size - INDIRECT_START_INSTANCE_SIZE;
+        let copy_len = if self.zero_start_instance {
+            counts
+        } else {
+            size
+        };
         encoder.copy_buffer_to_buffer(
             &self.source,
             self.source_offset,
             &self.destination,
             self.destination_offset,
-            counts,
+            copy_len,
         );
-        encoder.clear_buffer(
-            &self.destination,
-            self.destination_offset + counts,
-            Some(INDIRECT_START_INSTANCE_SIZE),
-        );
+        if self.zero_start_instance {
+            encoder.clear_buffer(
+                &self.destination,
+                self.destination_offset + counts,
+                Some(INDIRECT_START_INSTANCE_SIZE),
+            );
+        }
         if self.zero_first_vertex {
             // The base vertex (indexed) or start vertex is the word before the start instance.
             encoder.clear_buffer(
@@ -5012,7 +5020,8 @@ impl UnityRenderer {
                                     self.planned_scratch = planned;
                                     continue;
                                 }
-                                let (destination, at) = self.indirect_args.slot(&self.device);
+                                let zero_start_instance =
+                                    !self.conventions.indirect_instance_id_from_start;
                                 // One copy serves the call's passes: zeroed only when none reads
                                 // vertex inputs (whose vertices the first vertex moves).
                                 let zero_first_vertex = self.conventions.vertex_id_from_draw_start
@@ -5022,27 +5031,35 @@ impl UnityRenderer {
                                         }
                                         _ => true,
                                     });
-                                let copy = ArgsCopy {
-                                    source,
-                                    source_offset: draw_offset,
-                                    destination: destination.clone(),
-                                    destination_offset: at,
-                                    indexed,
-                                    zero_first_vertex,
-                                };
-                                // Hoisted before the open pass unless a draw in it could have
-                                // written the arguments; then the pass ends here.
-                                match passes.last_mut() {
-                                    Some(Op::Pass(pass)) if open && !pass.writes_buffers => {
-                                        pass.args.push(copy)
+                                if !zero_start_instance && !zero_first_vertex {
+                                    // When neither field needs rewriting, draw straight from the
+                                    // caller's buffer (every GPU buffer carries INDIRECT usage).
+                                    buffer = Some(source);
+                                } else {
+                                    let (destination, at) = self.indirect_args.slot(&self.device);
+                                    let copy = ArgsCopy {
+                                        source,
+                                        source_offset: draw_offset,
+                                        destination: destination.clone(),
+                                        destination_offset: at,
+                                        indexed,
+                                        zero_first_vertex,
+                                        zero_start_instance,
+                                    };
+                                    // Hoisted before the open pass unless a draw in it could have
+                                    // written the arguments; then the pass ends here.
+                                    match passes.last_mut() {
+                                        Some(Op::Pass(pass)) if open && !pass.writes_buffers => {
+                                            pass.args.push(copy)
+                                        }
+                                        _ => {
+                                            open = false;
+                                            passes.push(Op::IndirectArgs(copy));
+                                        }
                                     }
-                                    _ => {
-                                        open = false;
-                                        passes.push(Op::IndirectArgs(copy));
-                                    }
+                                    buffer = Some(destination);
+                                    draw_offset = at;
                                 }
-                                buffer = Some(destination);
-                                draw_offset = at;
                             }
                             for p in &mut planned {
                                 if let Planned::Draw(p) = p {
