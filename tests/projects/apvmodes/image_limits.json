@@ -1,0 +1,74 @@
+{
+ "forward-plus.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "exact on per-pixel profiles; up to 1/255 rounding in vertex/mixed SH profiles (measured on NVIDIA, OpenGL Core)"
+ },
+ "grid-sky-dynamic.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "grid-sky-off.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "grid-sky-on.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "exact on per-pixel profiles; up to 1/255 rounding in vertex/mixed SH profiles (measured on NVIDIA, OpenGL Core)"
+ },
+ "layers-match.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "layers-swapped.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "layers-unmapped.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "scenario-blend-05.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "scenario-blend-08.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "up to 1/255 rounding in scenario blend compute output (measured on NVIDIA, OpenGL Core)"
+ },
+ "scenario-cool-fp.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "scenario-cool.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on NVIDIA, OpenGL Core"
+ },
+ "sh-eval.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "up to 1/255 rounding on normal-mapped SH evaluation (measured on NVIDIA, OpenGL Core)"
+ }
+}

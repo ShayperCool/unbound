@@ -1,0 +1,26 @@
+{"k":"initial initialized","v":"True"}
+{"k":"initial data loaded","v":"True"}
+{"k":"initial sh bands","v":"SphericalHarmonicsL1"}
+{"k":"initial sky occlusion","v":"True"}
+{"k":"initial sky shading direction","v":"True"}
+{"k":"initial video memory","v":"149654012"}
+{"k":"initial lighting scenario","v":"Default"}
+{"k":"initial other scenario","v":"<null>"}
+{"k":"initial blending factor","v":"0.00"}
+{"k":"initial sh eval mode","v":"PerPixel"}
+{"k":"initial gpu streaming","v":"False"}
+{"k":"initial disk streaming","v":"False"}
+{"k":"initial kw l1","v":"True"}
+{"k":"initial kw l2","v":"False"}
+{"k":"initial kw eval vertex","v":"False"}
+{"k":"initial kw eval mixed","v":"False"}
+{"k":"initial kw light layers","v":"True"}
+{"k":"cool lighting scenario","v":"Cool"}
+{"k":"cool blending factor","v":"0.00"}
+{"k":"blend05 lighting scenario","v":"Cool"}
+{"k":"blend05 other scenario","v":"Default"}
+{"k":"blend05 blending factor","v":"0.50"}
+{"k":"blend08 lighting scenario","v":"Cool"}
+{"k":"blend08 other scenario","v":"Default"}
+{"k":"blend08 blending factor","v":"0.80"}
+{"k": "complete", "v": true}
