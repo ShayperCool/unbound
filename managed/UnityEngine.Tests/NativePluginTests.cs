@@ -44,7 +44,9 @@ namespace Unbound.Tests
                         at += 16;
                         break;
                     case CameraOp:
-                        at += 64 + 64 + 4;
+                        at += 64 + 64;
+                        uint camFlags = U32();
+                        if ((camFlags & GfxStream.CameraClipPlanes) != 0) at += 8;
                         break;
                     case DefaultRenderingLayerOp:
                         at += 4;

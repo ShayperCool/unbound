@@ -407,15 +407,18 @@ namespace UnityEngine.Rendering
         /// shadows (two cascades, eight planes each).
         /// </summary>
         internal static void CasterCullingPlanes(ref ScriptableCullingParameters parameters, Camera camera, float cullingNear, Vector4 sphere, Vector3 light,
+            ref ShadowSplitData split) =>
+            CasterCullingPlanes(ref parameters, camera.transform.position, camera.nearClipPlane, cullingNear, sphere, light, ref split);
+
+        internal static void CasterCullingPlanes(ref ScriptableCullingParameters parameters, Vector3 eye, float cameraNearClip, float cullingNear, Vector4 sphere, Vector3 light,
             ref ShadowSplitData split)
         {
             Span<Plane> planes = stackalloc Plane[6];
             for (int i = 0; i < planes.Length; i++) planes[i] = parameters.StoredCullingPlane(i);
-            var eye = camera.transform.position;
             var center = new Vector3(sphere.x, sphere.y, sphere.z);
             float depth = Math.Abs(Vector3.Dot(center - eye, planes[FarPlane].normal));
             float far = Math.Min(parameters.shadowDistance, depth + sphere.w);
-            planes[NearPlane].distance += cullingNear - camera.nearClipPlane;
+            planes[NearPlane].distance += cullingNear - cameraNearClip;
             planes[FarPlane].distance = -Vector3.Dot(planes[FarPlane].normal, eye) + far;
             Span<Vector3> corners = stackalloc Vector3[8];
             var middle = Vector3.zero;
@@ -463,17 +466,50 @@ namespace UnityEngine.Rendering
             bool conservative = false, int iterations = 0, float nearPlaneOffset = BuiltInNearPlaneOffset,
             float sliceNearOffset = 0f)
         {
+            if (camera == null)
+            {
+                viewMatrix = projMatrix = Matrix4x4.identity;
+                cullingSphere = default;
+                cullingNear = 0f;
+                return false;
+            }
+            return DirectionalShadowSlice(camera.projectionMatrix, camera.cameraToWorldMatrix, camera.orthographic, camera.fieldOfView,
+                camera.nearClipPlane, camera.farClipPlane, lightLocalToWorld, splitIndex, splitCount, splitRatio, shadowResolution, distance,
+                out viewMatrix, out projMatrix, out cullingSphere, out cullingNear, conservative, iterations, nearPlaneOffset, sliceNearOffset);
+        }
+
+        internal static bool DirectionalShadowSlice(Unbound.Runtime.FrameBuilder.CameraContext context, Matrix4x4 lightLocalToWorld, int splitIndex, int splitCount, Vector3 splitRatio,
+            int shadowResolution, float distance, out Matrix4x4 viewMatrix, out Matrix4x4 projMatrix, out Vector4 cullingSphere, out float cullingNear,
+            bool conservative = false, int iterations = 0, float nearPlaneOffset = BuiltInNearPlaneOffset,
+            float sliceNearOffset = 0f)
+        {
+            if (context == null)
+            {
+                viewMatrix = projMatrix = Matrix4x4.identity;
+                cullingSphere = default;
+                cullingNear = 0f;
+                return false;
+            }
+            return DirectionalShadowSlice(context.Projection, context.CameraToWorld, context.Orthographic, context.FieldOfView,
+                context.NearClip, context.FarClip, lightLocalToWorld, splitIndex, splitCount, splitRatio, shadowResolution, distance,
+                out viewMatrix, out projMatrix, out cullingSphere, out cullingNear, conservative, iterations, nearPlaneOffset, sliceNearOffset);
+        }
+
+        static bool DirectionalShadowSlice(in Matrix4x4 projectionMatrix, in Matrix4x4 cameraToWorldMatrix, bool orthographic, float fieldOfView,
+            float near, float far, Matrix4x4 lightLocalToWorld, int splitIndex, int splitCount, Vector3 splitRatio,
+            int shadowResolution, float distance, out Matrix4x4 viewMatrix, out Matrix4x4 projMatrix, out Vector4 cullingSphere, out float cullingNear,
+            bool conservative, int iterations, float nearPlaneOffset, float sliceNearOffset)
+        {
             viewMatrix = projMatrix = Matrix4x4.identity;
             cullingSphere = default;
             cullingNear = 0f;
-            if (camera == null || splitCount < 1 || splitIndex < 0 || splitIndex >= splitCount || shadowResolution <= 0) return false;
-            float near = camera.nearClipPlane;
+            if (splitCount < 1 || splitIndex < 0 || splitIndex >= splitCount || shadowResolution <= 0) return false;
             if (distance <= near) return false;
-            var inverseProjection = Matrix4x4.Inverse(camera.projectionMatrix);
+            var inverseProjection = Matrix4x4.Inverse(projectionMatrix);
             // The share of the view frustum (from its near plane) the shadow distance's slice
             // covers; conservative enclosing spheres (ScriptableCullingParameters, URP's asset asks
             // for them) bound the view out to the shadow distance itself.
-            float share = ShadowSliceShare(camera, in inverseProjection, distance, sliceNearOffset, conservative, out float from);
+            float share = ShadowSliceShare(orthographic, fieldOfView, near, far, in inverseProjection, distance, sliceNearOffset, conservative, out float from);
             float Ratio(int i) => i >= splitCount - 1 ? 1f : i switch { 0 => splitRatio.x, 1 => splitRatio.y, _ => splitRatio.z };
             // Every cascade bounds its own part of the slice, from the previous split (measured:
             // tests/projects/lighting's globals for the built-in pipeline, tests/projects/urp
@@ -482,8 +518,8 @@ namespace UnityEngine.Rendering
             float fromRatio = splitIndex > 0 ? Ratio(splitIndex - 1) : 0f;
             float toRatio = Ratio(splitIndex);
             var sphere = conservative
-                ? ConservativeSliceSphere(camera, in inverseProjection, fromRatio, toRatio, share, iterations)
-                : SliceSphere(camera, in inverseProjection, fromRatio, toRatio, share);
+                ? ConservativeSliceSphere(in cameraToWorldMatrix, far, in inverseProjection, fromRatio, toRatio, share, iterations)
+                : SliceSphere(in cameraToWorldMatrix, far, in inverseProjection, fromRatio, toRatio, share);
             float radius = sphere.w;
             float half = splitCount > 1 ? radius * (1f + 10f / shadowResolution) : radius;
             float texel = 2f * half / shadowResolution;
@@ -504,7 +540,7 @@ namespace UnityEngine.Rendering
             cullingSphere = sphere;
             // The culling starts where the cascade's part of the slice does, counted from `from`, the
             // near plane less the culling parameters' offset (tests/projects/urp slice-shares).
-            cullingNear = from + (camera.farClipPlane - from) * (fromRatio * share);
+            cullingNear = from + (far - from) * (fromRatio * share);
             return true;
         }
 
@@ -529,13 +565,12 @@ namespace UnityEngine.Rendering
         internal static float ShadowSliceShare(Camera camera, float distance, float nearOffset, bool conservative, out float from)
         {
             var inverse = conservative ? default : Matrix4x4.Inverse(camera.projectionMatrix);
-            return ShadowSliceShare(camera, in inverse, distance, nearOffset, conservative, out from);
+            return ShadowSliceShare(camera.orthographic, camera.fieldOfView, camera.nearClipPlane, camera.farClipPlane, in inverse, distance, nearOffset, conservative, out from);
         }
 
-        static float ShadowSliceShare(Camera camera, in Matrix4x4 inverse, float distance, float nearOffset, bool conservative, out float from)
+        static float ShadowSliceShare(bool orthographic, float fieldOfView, float near, float far, in Matrix4x4 inverse, float distance, float nearOffset, bool conservative, out float from)
         {
-            float far = camera.farClipPlane;
-            from = camera.nearClipPlane - nearOffset;
+            from = near - nearOffset;
             float s = 1f;
             if (!conservative)
             {
@@ -548,7 +583,7 @@ namespace UnityEngine.Rendering
                     float z = scale * (inverse.m20 + inverse.m21 + inverse.m22 + inverse.m23);
                     float length = MathF.Sqrt(z * z + (y * y + x * x)) / far;
                     float squared = length * length;
-                    float o = ShadowSphereOffset(camera.orthographic, camera.fieldOfView);
+                    float o = ShadowSphereOffset(orthographic, fieldOfView);
                     float rest = 1f - o;
                     s = (o + MathF.Sqrt(o * o + (squared * rest * rest - squared * o * o))) / squared;
                 }
@@ -612,13 +647,14 @@ namespace UnityEngine.Rendering
         internal static Vector4 ConservativeSliceSphere(Camera camera, float from, float to, float share, int iterations)
         {
             var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
-            return ConservativeSliceSphere(camera, in inverse, from, to, share, iterations);
+            var cameraToWorld = camera.cameraToWorldMatrix;
+            return ConservativeSliceSphere(in cameraToWorld, camera.farClipPlane, in inverse, from, to, share, iterations);
         }
 
-        static Vector4 ConservativeSliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share, int iterations)
+        static Vector4 ConservativeSliceSphere(in Matrix4x4 cameraToWorld, float farClip, in Matrix4x4 inverse, float from, float to, float share, int iterations)
         {
             Span<Vector3> points = stackalloc Vector3[8];
-            FrustumSlicePoints(in inverse, camera.farClipPlane, from, to, share, points);
+            FrustumSlicePoints(in inverse, farClip, from, to, share, points);
             var center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
             float radius = 0f;
             for (int i = 0; i < 8; i++) radius = Math.Max(radius, (points[i] - center).magnitude);
@@ -649,7 +685,7 @@ namespace UnityEngine.Rendering
             // The centre's coordinates are kept within a million units (no probe reaches the limit).
             const float Bound = 1e6f;
             best = new Vector3(Mathf.Clamp(best.x, -Bound, Bound), Mathf.Clamp(best.y, -Bound, Bound), Mathf.Clamp(best.z, -Bound, Bound));
-            var world = camera.cameraToWorldMatrix.MultiplyPoint(best);
+            var world = cameraToWorld.MultiplyPoint(best);
             return new Vector4(world.x, world.y, world.z, bestRadius);
         }
 
@@ -663,13 +699,14 @@ namespace UnityEngine.Rendering
         internal static Vector4 SliceSphere(Camera camera, float from, float to, float share)
         {
             var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
-            return SliceSphere(camera, in inverse, from, to, share);
+            var cameraToWorld = camera.cameraToWorldMatrix;
+            return SliceSphere(in cameraToWorld, camera.farClipPlane, in inverse, from, to, share);
         }
 
-        static Vector4 SliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share)
+        static Vector4 SliceSphere(in Matrix4x4 cameraToWorld, float farClip, in Matrix4x4 inverse, float from, float to, float share)
         {
             Span<Vector3> points = stackalloc Vector3[8];
-            FrustumSlicePoints(in inverse, camera.farClipPlane, from, to, share, points);
+            FrustumSlicePoints(in inverse, farClip, from, to, share, points);
             Vector3 center;
             float radius;
             var farCenter = (points[4] + points[5] + points[6] + points[7]) * 0.25f;
@@ -693,7 +730,7 @@ namespace UnityEngine.Rendering
                     SliceAxisSphere(nearCenter, nearR2, farCenter, farR2, points, out center, out radius);
                 }
             }
-            var world = camera.cameraToWorldMatrix.MultiplyPoint(center);
+            var world = cameraToWorld.MultiplyPoint(center);
             return new Vector4(world.x, world.y, world.z, radius);
         }
 

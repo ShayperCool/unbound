@@ -31,15 +31,10 @@ namespace Unbound.Runtime
         static Mesh s_Icosahedron, s_Icosphere, s_Pyramid;
         static bool s_VolumeMeshMissingReported;
 
-        enum VolumeKind { View, Marked, Back, Front }
+        internal enum VolumeKind { View, Marked, Back, Front }
 
-        /// <summary>The volume a light draws over (<see cref="VolumeKind.View"/>: the whole view, as
-        /// a directional light), with its mesh and matrix.</summary>
-        static VolumeKind LightVolume(Light light, Camera camera, in CameraContext context, out Mesh mesh, out Matrix4x4 model)
+        internal static void VolumeClipCrossings(Light light, in CameraContext context, out bool crossesNear, out bool crossesFar)
         {
-            mesh = null;
-            model = Matrix4x4.identity;
-            if (light.type is not (LightType.Point or LightType.Spot)) return VolumeKind.View;
             var t = light.transform;
             var position = t.position;
             float range = light.range;
@@ -65,8 +60,22 @@ namespace Unbound.Runtime
                     farthest = Mathf.Max(farthest, depth);
                 }
             }
-            bool crossesNear = nearest <= camera.nearClipPlane * VolumeNearMargin;
-            bool crossesFar = camera.farClipPlane * VolumeFarMargin <= farthest;
+            crossesNear = nearest <= context.NearClip * VolumeNearMargin;
+            crossesFar = context.FarClip * VolumeFarMargin <= farthest;
+        }
+
+        /// <summary>The volume a light draws over (<see cref="VolumeKind.View"/>: the whole view, as
+        /// a directional light), with its mesh and matrix.</summary>
+        internal static VolumeKind LightVolume(Light light, Camera camera, in CameraContext context, out Mesh mesh, out Matrix4x4 model)
+        {
+            mesh = null;
+            model = Matrix4x4.identity;
+            if (light.type is not (LightType.Point or LightType.Spot)) return VolumeKind.View;
+            var t = light.transform;
+            var position = t.position;
+            float range = light.range;
+            var view = context.View;
+            VolumeClipCrossings(light, in context, out bool crossesNear, out bool crossesFar);
             if (crossesNear && crossesFar) return VolumeKind.View;
             if (light.type == LightType.Point)
             {

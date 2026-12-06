@@ -157,8 +157,10 @@ namespace UnityEngine.Tests
                         if (p + 132 <= span.Length)
                         {
                             uint flags = BitConverter.ToUInt32(span.Slice(p + 128, 4));
+                            int size = 132 + ((flags & GfxStream.CameraClipPlanes) != 0 ? 8 : 0);
+                            if (p + size > span.Length) return;
                             s_Ops.Add((op, flags, 0, 0));
-                            p += 132;
+                            p += size;
                         }
                         else return;
                         break;

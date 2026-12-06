@@ -831,10 +831,23 @@ namespace UnityEngine
             return planes;
         }
 
+        internal bool HasCustomWorldToCamera => m_HasCustomWorldToCamera;
+
         internal void BuiltinCullingPlanes(Span<Plane> planes)
         {
-            FrustumPlanes(projectionMatrix * worldToCameraMatrix, planes);
-            CorrectClipPlanes(planes);
+            var t = transform;
+            BuiltinCullingPlanes(projectionMatrix, worldToCameraMatrix, t.position, t.forward, nearClipPlane, farClipPlane, !m_HasCustomProjection && !m_HasCustomWorldToCamera, planes);
+        }
+
+        internal static void BuiltinCullingPlanes(in Matrix4x4 projection, in Matrix4x4 view, Vector3 position, Vector3 forward, float nearClip, float farClip, bool exactClips, Span<Plane> planes)
+        {
+            FrustumPlanes(projection * view, planes);
+            if (!exactClips) return;
+            // Keep the camera's exact clip distances rather than subtracting nearly equal
+            // matrix rows (tests/projects/brg plane5).
+            float along = Vector3.Dot(forward, position);
+            planes[4] = new Plane(forward, -(along + nearClip));
+            planes[5] = new Plane(-forward, along + farClip);
         }
 
         void CorrectClipPlanes(Span<Plane> planes)

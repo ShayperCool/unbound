@@ -178,8 +178,8 @@ namespace Unbound.Runtime
         /// passes read with SHADOWS_SCREEN); null when it casts none.</summary>
         static RenderTexture RenderDirectionalShadow(Light light, Camera camera, CameraContext context, int width, int height)
         {
-            float distance = Mathf.Min(QualitySettings.shadowDistance, camera.farClipPlane);
-            if (distance <= camera.nearClipPlane) return null;
+            float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
+            if (distance <= context.NearClip) return null;
             // The project's collector shader where the target collects shadows in screen space,
             // else Unity's own standing for the direct shadow map reads.
             var collector = GraphicsSettings.UsesScreenSpaceShadows
@@ -188,7 +188,7 @@ namespace Unbound.Runtime
             if (collector == null) return null;
             if (QualitySettings.shadowNearPlaneOffset != 3f)
                 Stubs.Ignored("QualitySettings.shadowNearPlaneOffset", "directional shadow maps keep the near plane measured at the default offset of 3");
-            int cascades = BuiltinShadowCascades(camera.orthographic);
+            int cascades = BuiltinShadowCascades(context.Orthographic);
             var ratios = cascades == 4 ? QualitySettings.shadowCascade4Split : new Vector3(QualitySettings.shadowCascade2Split, 0f, 0f);
             int atlas = ShadowMapSize(light, Mathf.Max(width, height));
             int tile = cascades == 1 ? atlas : atlas / 2;
@@ -208,12 +208,12 @@ namespace Unbound.Runtime
             var worldToShadow = new float[64];
             var spheres = new float[16];
             Vector4 splitsNear = default, splitsFar = default, radii = default;
-            float near = camera.nearClipPlane;
+            float near = context.NearClip;
             var parameters = default(ScriptableCullingParameters);
             if (Compat.RenderingMeasured)
             {
                 Span<Plane> planes = stackalloc Plane[6];
-                camera.BuiltinCullingPlanes(planes);
+                Camera.BuiltinCullingPlanes(in context.Projection, in context.View, context.Position, context.Forward, context.NearClip, context.FarClip, context.HasExactCullingClips, planes);
                 parameters.cullingPlaneCount = planes.Length;
                 for (int i = 0; i < planes.Length; i++) parameters.SetCullingPlane(i, planes[i]);
                 parameters.shadowDistance = distance;
@@ -227,7 +227,7 @@ namespace Unbound.Runtime
             RunLightEvent(camera, light, LightEvent.BeforeShadowMap, shadowMap);
             for (int c = 0; c < cascades; c++)
             {
-                if (!CullingResults.DirectionalShadowSlice(camera, lightToWorld, c, cascades, ratios, tile, distance, out var view, out var projection, out var sphere, out float cullingNear))
+                if (!CullingResults.DirectionalShadowSlice(context, lightToWorld, c, cascades, ratios, tile, distance, out var view, out var projection, out var sphere, out float cullingNear))
                     continue;
                 var rect = cascades == 1 ? new Rect(0, 0, atlas, atlas) : new Rect((c % 2) * tile, (c / 2) * tile, tile, tile);
                 var cascadePass = (ShadowMapPass)((int)ShadowMapPass.DirectionalCascade0 << c);
@@ -246,7 +246,7 @@ namespace Unbound.Runtime
                 GfxStream.GlobalVector("_WorldSpaceLightPos0", new Vector4(-forward.x, -forward.y, -forward.z, 0f));
                 var split = default(ShadowSplitData);
                 if (Compat.RenderingMeasured)
-                    CullingResults.CasterCullingPlanes(ref parameters, camera, cullingNear, sphere, forward, ref split);
+                    CullingResults.CasterCullingPlanes(ref parameters, context.Position, context.NearClip, cullingNear, sphere, forward, ref split);
                 DrawCasters(split);
                 RunLightEvent(camera, light, LightEvent.AfterShadowMapPass, shadowMap, cascadePass);
                 // Clip space to the cascade's tile of the atlas, depth as the shadow map stores it.
@@ -279,8 +279,8 @@ namespace Unbound.Runtime
             GfxStream.GlobalVector("_LightSplitsFar", splitsFar);
             // Strength, far over distance, and the fade from half to 0.7 of the distance away from
             // a center 0.3 of the distance along the view (measured).
-            GfxStream.GlobalVector("_LightShadowData", LightShadowData(light, camera));
-            SetShadowFade(camera, context);
+            GfxStream.GlobalVector("_LightShadowData", LightShadowData(light, context));
+            SetShadowFade(context);
             bool spheresFit = QualitySettings.shadowProjection == ShadowProjection.StableFit;
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", spheresFit);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", cascades == 1);
@@ -307,15 +307,18 @@ namespace Unbound.Runtime
         /// rebuilt allocation-free only when the snapshotted rays change.</summary>
         static Mesh CollectorQuad(CameraContext context)
         {
-            var rays = context.FarPlaneRays;
-            if (s_CollectorQuad != null && s_CollectorQuadHasRays && SameRays(s_CollectorRays, rays))
+            if (s_CollectorQuad != null && s_CollectorQuadHasRays
+                && SameRays(s_CollectorRays, context.FarRay0, context.FarRay1, context.FarRay2, context.FarRay3))
                 return s_CollectorQuad;
             bool first = s_CollectorQuad == null;
             s_CollectorQuad ??= new Mesh { name = "Shadow collector", hideFlags = HideFlags.HideAndDontSave };
+            s_CollectorRays[0] = context.FarRay0;
+            s_CollectorRays[1] = context.FarRay1;
+            s_CollectorRays[2] = context.FarRay2;
+            s_CollectorRays[3] = context.FarRay3;
             for (int i = 0; i < 4; i++)
             {
-                var r = rays[i];
-                s_CollectorRays[i] = r;
+                var r = s_CollectorRays[i];
                 s_CollectorRays4[i] = new Vector4(r.x, r.y, r.z, 0f);
             }
             s_CollectorQuadHasRays = true;
@@ -403,16 +406,16 @@ namespace Unbound.Runtime
 
         /// <summary>_LightShadowData: the light's shadow darkness (1 - strength), the far plane over
         /// the shadow distance, and the fade from half to 0.7 of the distance (measured).</summary>
-        static Vector4 LightShadowData(Light light, Camera camera)
+        static Vector4 LightShadowData(Light light, CameraContext context)
         {
-            float distance = Mathf.Max(Mathf.Min(QualitySettings.shadowDistance, camera.farClipPlane), 1e-4f);
-            return new Vector4(1f - light.shadowStrength, camera.farClipPlane / distance, 1f / (0.2f * distance), -2.5f);
+            float distance = Mathf.Max(Mathf.Min(QualitySettings.shadowDistance, context.FarClip), 1e-4f);
+            return new Vector4(1f - light.shadowStrength, context.FarClip / distance, 1f / (0.2f * distance), -2.5f);
         }
 
         /// <summary>The fade's center: 0.3 of the shadow distance along the view (measured).</summary>
-        static void SetShadowFade(Camera camera, CameraContext context)
+        static void SetShadowFade(CameraContext context)
         {
-            float distance = Mathf.Min(QualitySettings.shadowDistance, camera.farClipPlane);
+            float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             var fadeCenter = context.Position + context.Forward * (0.3f * distance);
             GfxStream.GlobalVector("unity_ShadowFadeCenterAndType", new Vector4(fadeCenter.x, fadeCenter.y, fadeCenter.z, 1f));
         }
@@ -464,7 +467,7 @@ namespace Unbound.Runtime
                     case LightType.Directional:
                         var mask = RenderDirectionalShadow(light, camera, context, width, height);
                         if (mask != null)
-                            s_LightShadows[light] = new LightShadow { Map = mask, Data = LightShadowData(light, camera), Screen = true };
+                            s_LightShadows[light] = new LightShadow { Map = mask, Data = LightShadowData(light, context), Screen = true };
                         break;
                     default:
                         if (s_ShadowWarnings.Add(light.type.ToString()))
@@ -472,7 +475,7 @@ namespace Unbound.Runtime
                         break;
                 }
             }
-            if (any) SetShadowFade(camera, context);
+            if (any) SetShadowFade(context);
         }
 
         static void RenderSpotShadow(Light light, Camera camera, CameraContext context, int width, int height)
@@ -519,7 +522,7 @@ namespace Unbound.Runtime
             {
                 Map = map,
                 WorldToShadow = new[] { toTexture * projection * view, Matrix4x4.identity, Matrix4x4.identity, Matrix4x4.identity },
-                Data = LightShadowData(light, camera),
+                Data = LightShadowData(light, context),
                 Soft = light.shadows == LightShadows.Soft && QualitySettings.shadows == ShadowQuality.All,
             };
         }
@@ -587,7 +590,7 @@ namespace Unbound.Runtime
             s_LightShadows[light] = new LightShadow
             {
                 Map = map,
-                Data = LightShadowData(light, camera),
+                Data = LightShadowData(light, context),
                 Soft = light.shadows == LightShadows.Soft && QualitySettings.shadows == ShadowQuality.All,
                 Cube = true,
                 PositionRange = new Vector4(p.x, p.y, p.z, 1f / range),

@@ -31,12 +31,15 @@ namespace Unbound.Runtime
             internal Matrix4x4 Projection;
             internal Rect Viewport;
             internal bool Orthographic;
-            /// <summary>Exact clip planes and far-plane view rays snapshotted with
+            /// <summary>Snapshotted camera clip planes and far-plane view rays captured with
             /// <see cref="Projection"/> before <c>OnPreRender</c> so later camera mutations cannot
-            /// desynchronize shadow/motion reconstruction from the rendered projection.</summary>
+            /// desynchronize shadow/deferred/motion passes from the rendered projection.</summary>
             internal bool HasClipPlanes;
+            internal bool HasExactCullingClips;
             internal float NearClip, FarClip;
-            internal readonly Vector3[] FarPlaneRays = new Vector3[4];
+            internal float FieldOfView;
+            internal Matrix4x4 CameraToWorld;
+            internal Vector3 FarRay0, FarRay1, FarRay2, FarRay3;
             /// <summary>How draws sort by distance: from the camera, along its view, or along
             /// <see cref="Axis"/> (the camera's transparency sort mode, else the project's).</summary>
             internal DistanceMetric Metric;
@@ -992,9 +995,14 @@ namespace Unbound.Runtime
                 Projection = camera.projectionMatrix,
                 Viewport = camera.pixelRect,
                 Orthographic = camera.orthographic,
+                NearClip = camera.nearClipPlane,
+                FarClip = camera.farClipPlane,
+                FieldOfView = camera.fieldOfView,
+                CameraToWorld = camera.cameraToWorldMatrix,
+                HasClipPlanes = !camera.HasCustomProjection,
+                HasExactCullingClips = !camera.HasCustomProjection && !camera.HasCustomWorldToCamera,
             };
-            context.HasClipPlanes = camera.TryGetExactClipPlanes(out context.NearClip, out context.FarClip);
-            ComputeFarPlaneRays(camera, context.Projection, context.FarPlaneRays);
+            ComputeFarPlaneRays(camera, context.Projection, out context.FarRay0, out context.FarRay1, out context.FarRay2, out context.FarRay3);
             context.SortLike(camera);
             return context;
         }
@@ -2042,7 +2050,7 @@ namespace Unbound.Runtime
                 bool motion = (mode & DepthTextureMode.MotionVectors) != 0;
                 // Deferred shading takes its depth texture from the G-buffer and draws the shadows
                 // after it; the Vertex Lit path has no shadows.
-                if (!deferred && ((mode & (DepthTextureMode.Depth | DepthTextureMode.MotionVectors)) != 0 || (!vertexLit && NeedsShadowDepth(camera))))
+                if (!deferred && ((mode & (DepthTextureMode.Depth | DepthTextureMode.MotionVectors)) != 0 || (!vertexLit && NeedsShadowDepth(context))))
                     CameraDepth(context, width, height, camera);
                 if ((mode & DepthTextureMode.DepthNormals) != 0) RenderDepthNormals(camera, context, width, height);
                 if (!deferred && !vertexLit) RenderShadows(camera, context, width, height);
@@ -2688,14 +2696,15 @@ namespace Unbound.Runtime
             bool forward = false, vertex = false, litAlways = false;
             for (int i = 0; i < info.Passes.Count; i++)
             {
-                var mode = info.LightMode(i);
-                forward |= mode == "ForwardBase" || mode == "ForwardAdd";
+                var mode = info.BuiltinLightMode(i);
+                forward |= string.Equals(mode, "ForwardBase", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(mode, "ForwardAdd", StringComparison.OrdinalIgnoreCase);
                 bool alwaysLit = IsLitAlwaysPass(info, i);
                 litAlways |= alwaysLit;
                 // An Always pass (untagged) that turns lighting on gets the vertex lights too
                 // (the Soft Occlusion tree shaders' mesh passes, tests/projects/treebillboards,
                 // and tests/projects/lighting vertexlit_always).
-                vertex |= mode == "Vertex" || alwaysLit;
+                vertex |= string.Equals(mode, "Vertex", StringComparison.OrdinalIgnoreCase) || alwaysLit;
             }
             if (!forward) return vertex ? VertexLitKind.OnlyVertexLit : VertexLitKind.None;
             return litAlways ? VertexLitKind.MixedLitAlways : VertexLitKind.None;
@@ -2714,10 +2723,27 @@ namespace Unbound.Runtime
             var info = ShaderPassInfo.Of(shader);
             if (info != null)
                 for (int i = 0; i < info.Passes.Count; i++)
-                    if (info.LightMode(i) == "ForwardAdd") { pass = i; break; }
+                    if (string.Equals(info.BuiltinLightMode(i), "ForwardAdd", StringComparison.OrdinalIgnoreCase)) { pass = i; break; }
             s_ForwardAddPass[shader.DrawnName] = pass;
             return pass;
         }
+
+        internal static void ResetShaderPassCachesForTests()
+        {
+            s_VertexLit.Clear();
+            s_ForwardAddPass.Clear();
+        }
+
+        internal static void EmitItemsForTests(DrawItem item, Matrix4x4 cameraView)
+        {
+            s_Items.Clear();
+            s_Items.Add(item);
+            s_CameraView = cameraView;
+            EmitItems(0, s_Items.Count);
+            s_Items.Clear();
+        }
+
+        static readonly Dictionary<int, object> s_VertexLitProperties = new Dictionary<int, object>(4);
 
         /// <summary><see cref="s_Items"/>[from..to] as draws (sorted). A lit renderer's draw is its
         /// base passes (with its vertex and SH lights), then its ForwardAdd pass once per pixel
@@ -2793,9 +2819,10 @@ namespace Unbound.Runtime
             var bounds = BoundsOf(item);
             if (vertexKind == VertexLitKind.OnlyVertexLit)
             {
-                var vertexLit = new Dictionary<int, object>();
-                ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, vertexLit);
-                EmitForward(item, s_MaterialHandles[i], true, true, vertexLit, dispatch: dispatch);
+                s_VertexLitProperties.Clear();
+                ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, s_VertexLitProperties);
+                try { EmitForward(item, s_MaterialHandles[i], true, true, s_VertexLitProperties, dispatch: dispatch); }
+                finally { s_VertexLitProperties.Clear(); }
                 return;
             }
             var baseLight = otherBase ? ForwardLights.BaseLightFor(layer) : main;
@@ -2842,16 +2869,20 @@ namespace Unbound.Runtime
             {
                 if (vertexKind == VertexLitKind.MixedLitAlways && ShaderPassInfo.Of(item.Material.shader) is { } mixedInfo)
                 {
-                    var vertexLit = new Dictionary<int, object>();
-                    ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, vertexLit);
-                    foreach (var p in mixedInfo.ForwardPasses)
+                    s_VertexLitProperties.Clear();
+                    ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, s_VertexLitProperties);
+                    try
                     {
-                        if (item.Material.PassDisabled(mixedInfo.BuiltinLightMode(p))) continue;
-                        if (IsLitAlwaysPass(mixedInfo, p))
-                            EmitDraw(item, s_MaterialHandles[i], p, true, true, vertexLit, dispatch: dispatch);
-                        else
-                            EmitDraw(item, s_MaterialHandles[i], p, true, true, extra, keyword, shadowKeyword, dispatch: dispatch);
+                        foreach (var p in mixedInfo.ForwardPasses)
+                        {
+                            if (item.Material.PassDisabled(mixedInfo.BuiltinLightMode(p))) continue;
+                            if (IsLitAlwaysPass(mixedInfo, p))
+                                EmitDraw(item, s_MaterialHandles[i], p, true, true, s_VertexLitProperties, dispatch: dispatch);
+                            else
+                                EmitDraw(item, s_MaterialHandles[i], p, true, true, extra, keyword, shadowKeyword, dispatch: dispatch);
+                        }
                     }
+                    finally { s_VertexLitProperties.Clear(); }
                 }
                 else
                 {

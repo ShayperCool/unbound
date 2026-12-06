@@ -13,10 +13,10 @@ namespace Unbound.Runtime
     {
         /// <summary>Whether a directional light's screen-space shadows need the camera's depth
         /// texture (they collect against it; measured: its events fire for a shadowed sun).</summary>
-        static bool NeedsShadowDepth(Camera camera)
+        internal static bool NeedsShadowDepth(CameraContext context)
         {
             if (QualitySettings.shadows == ShadowQuality.Disable) return false;
-            if (Mathf.Min(QualitySettings.shadowDistance, camera.farClipPlane) <= camera.nearClipPlane) return false;
+            if (Mathf.Min(QualitySettings.shadowDistance, context.FarClip) <= context.NearClip) return false;
             var main = LightingGlobals.MainLightOf();
             if (main != null && main.shadows != LightShadows.None) return true;
             foreach (var light in ForwardLights.Lights)
@@ -330,10 +330,11 @@ namespace Unbound.Runtime
         static bool s_MotionQuadHasRays;
 
         /// <summary>Computes the four view-space rays to the far plane (+z forward, Unity camera
-        /// space) at <see cref="s_QuadCorners"/> into <paramref name="destination"/>. Uses exact
-        /// camera parameters for non-custom projections to avoid float32 matrix-inversion
-        /// cancellation at <c>z = 1</c>, and double-precision unprojection for custom matrices.</summary>
-        internal static void ComputeFarPlaneRays(Camera camera, in Matrix4x4 projection, Vector3[] destination)
+        /// space) at <see cref="s_QuadCorners"/> without heap allocations. Uses exact camera
+        /// parameters for non-custom projections to avoid float32 matrix-inversion cancellation at
+        /// <c>z = 1</c>, and double-precision unprojection for custom matrices.</summary>
+        internal static void ComputeFarPlaneRays(Camera camera, in Matrix4x4 projection,
+            out Vector3 r0, out Vector3 r1, out Vector3 r2, out Vector3 r3)
         {
             if (camera != null && !camera.HasCustomProjection)
             {
@@ -342,68 +343,79 @@ namespace Unbound.Runtime
                 {
                     float halfH = camera.orthographicSize;
                     float halfW = halfH * camera.aspect;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        var c = s_QuadCorners[i];
-                        destination[i] = new Vector3(c.x * halfW, c.y * halfH, far);
-                    }
+                    r0 = new Vector3(-halfW, -halfH, far);
+                    r1 = new Vector3(-halfW, halfH, far);
+                    r2 = new Vector3(halfW, halfH, far);
+                    r3 = new Vector3(halfW, -halfH, far);
                     return;
                 }
                 if (!camera.usePhysicalProperties)
                 {
                     float halfH = far * MathF.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
                     float halfW = halfH * camera.aspect;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        var c = s_QuadCorners[i];
-                        destination[i] = new Vector3(c.x * halfW, c.y * halfH, far);
-                    }
+                    r0 = new Vector3(-halfW, -halfH, far);
+                    r1 = new Vector3(-halfW, halfH, far);
+                    r2 = new Vector3(halfW, halfH, far);
+                    r3 = new Vector3(halfW, -halfH, far);
                     return;
                 }
                 if (projection.m00 != 0f && projection.m11 != 0f)
                 {
                     float invM00 = far / projection.m00;
                     float invM11 = far / projection.m11;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        var c = s_QuadCorners[i];
-                        destination[i] = new Vector3((c.x + projection.m02) * invM00, (c.y + projection.m12) * invM11, far);
-                    }
+                    float lx = (-1f + projection.m02) * invM00;
+                    float rx = (1f + projection.m02) * invM00;
+                    float by = (-1f + projection.m12) * invM11;
+                    float ty = (1f + projection.m12) * invM11;
+                    r0 = new Vector3(lx, by, far);
+                    r1 = new Vector3(lx, ty, far);
+                    r2 = new Vector3(rx, ty, far);
+                    r3 = new Vector3(rx, by, far);
                     return;
                 }
             }
             Span<double> inv = stackalloc double[16];
             if (!Matrix4x4.TryInverseDoublePrecision(projection, inv))
             {
-                for (int i = 0; i < 4; i++) destination[i] = Vector3.zero;
+                r0 = r1 = r2 = r3 = Vector3.zero;
                 return;
             }
-            for (int i = 0; i < 4; i++)
+            static Vector3 Unproject(ReadOnlySpan<double> inv, double cx, double cy)
             {
-                double cx = s_QuadCorners[i].x;
-                double cy = s_QuadCorners[i].y;
                 double x = inv[0] * cx + inv[4] * cy + inv[8] + inv[12];
                 double y = inv[1] * cx + inv[5] * cy + inv[9] + inv[13];
                 double z = inv[2] * cx + inv[6] * cy + inv[10] + inv[14];
                 double w = inv[3] * cx + inv[7] * cy + inv[11] + inv[15];
-                destination[i] = new Vector3((float)(x / w), (float)(y / w), (float)(-z / w));
+                return new Vector3((float)(x / w), (float)(y / w), (float)(-z / w));
             }
+            r0 = Unproject(inv, -1.0, -1.0);
+            r1 = Unproject(inv, -1.0, 1.0);
+            r2 = Unproject(inv, 1.0, 1.0);
+            r3 = Unproject(inv, 1.0, -1.0);
         }
 
-        static bool SameRays(Vector3[] a, Vector3[] b) =>
-            a[0].Equals(b[0]) && a[1].Equals(b[1]) && a[2].Equals(b[2]) && a[3].Equals(b[3]);
+        internal static void ComputeFarPlaneRays(Camera camera, in Matrix4x4 projection, Vector3[] destination)
+        {
+            ComputeFarPlaneRays(camera, projection, out destination[0], out destination[1], out destination[2], out destination[3]);
+        }
+
+        static bool SameRays(Vector3[] a, in Vector3 r0, in Vector3 r1, in Vector3 r2, in Vector3 r3) =>
+            a[0].Equals(r0) && a[1].Equals(r1) && a[2].Equals(r2) && a[3].Equals(r3);
 
         /// <summary>A screen-covering quad in clip space whose normals are the view rays to the
         /// far plane (Unity's camera space, +z forward), as the camera motion pass reads them;
         /// rebuilt allocation-free only when the snapshotted rays change.</summary>
         static Mesh MotionQuad(CameraContext context)
         {
-            var rays = context.FarPlaneRays;
-            if (s_MotionQuad != null && s_MotionQuadHasRays && SameRays(s_MotionQuadNormals, rays))
+            if (s_MotionQuad != null && s_MotionQuadHasRays
+                && SameRays(s_MotionQuadNormals, context.FarRay0, context.FarRay1, context.FarRay2, context.FarRay3))
                 return s_MotionQuad;
             bool first = s_MotionQuad == null;
             s_MotionQuad ??= new Mesh { name = "Camera motion", hideFlags = HideFlags.HideAndDontSave };
-            for (int i = 0; i < 4; i++) s_MotionQuadNormals[i] = rays[i];
+            s_MotionQuadNormals[0] = context.FarRay0;
+            s_MotionQuadNormals[1] = context.FarRay1;
+            s_MotionQuadNormals[2] = context.FarRay2;
+            s_MotionQuadNormals[3] = context.FarRay3;
             s_MotionQuadHasRays = true;
             if (first) s_MotionQuad.AdoptVertices(s_QuadPositions);
             s_MotionQuad.AdoptNormals(s_MotionQuadNormals);

@@ -256,15 +256,32 @@ namespace UnityEngine.Tests
                 Assert.Equal(0.3f, BitConverter.ToSingle(exact, 1 + 64 + 64 + 4));
                 Assert.Equal(1000f, BitConverter.ToSingle(exact, 1 + 64 + 64 + 8));
             }
-            finally { GfxStream.Restore(saved); }
+            finally { GfxStream.Restore(saved); GfxStream.Flush(); }
         }
 
         [Fact]
         public void CameraContextSnapshotsClipPlanesAndRaysBeforeOnPreRenderMutations()
         {
             var go = new GameObject("snapshot camera");
+            var dirGo = new GameObject("snapshot sun");
+            var pointGo = new GameObject("snapshot point");
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
             try
             {
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 50f;
+                var dirLight = dirGo.AddComponent<Light>();
+                dirLight.type = LightType.Directional;
+                dirLight.shadows = LightShadows.Hard;
+                dirLight.shadowStrength = 1f;
+                dirGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+
+                var pointLight = pointGo.AddComponent<Light>();
+                pointLight.type = LightType.Point;
+                pointLight.range = 1f;
+                pointGo.transform.position = new Vector3(0f, 0f, 3f);
+
                 var camera = go.AddComponent<Camera>();
                 camera.aspect = 4f / 3f;
                 camera.fieldOfView = 45f;
@@ -272,23 +289,46 @@ namespace UnityEngine.Tests
                 camera.farClipPlane = 1000f;
                 var ctx = FrameBuilder.ContextOf(camera);
 
+                Assert.True(CullingResults.DirectionalShadowSlice(ctx, dirLight.transform.localToWorldMatrix, 0, 1, Vector3.zero, 512, 50f,
+                    out var expectedView, out var expectedProj, out var expectedSphere, out float expectedNear));
+
                 // Mutating camera settings later (as OnPreRender may do) must not alter snapshotted
-                // clip planes or far-plane rays used with ctx.Projection.
+                // clip planes, far-plane rays, shadow rendering/slice decisions, or deferred volume crossings.
                 camera.fieldOfView = 90f;
-                camera.nearClipPlane = 2f;
-                camera.farClipPlane = 500f;
+                camera.nearClipPlane = 200f;
+                camera.farClipPlane = 250f;
 
                 Assert.True(ctx.HasClipPlanes);
                 Assert.Equal(0.3f, ctx.NearClip);
                 Assert.Equal(1000f, ctx.FarClip);
                 float expectedHalfH = 1000f * MathF.Tan(45f * 0.5f * Mathf.Deg2Rad);
+                Vector3[] rays = { ctx.FarRay0, ctx.FarRay1, ctx.FarRay2, ctx.FarRay3 };
                 for (int i = 0; i < 4; i++)
                 {
-                    Assert.Equal(1000f, ctx.FarPlaneRays[i].z);
-                    Assert.Equal(expectedHalfH, MathF.Abs(ctx.FarPlaneRays[i].y), 3);
+                    Assert.Equal(1000f, rays[i].z);
+                    Assert.Equal(expectedHalfH, MathF.Abs(rays[i].y), 3);
                 }
+
+                Assert.True(FrameBuilder.NeedsShadowDepth(ctx));
+                Assert.True(CullingResults.DirectionalShadowSlice(ctx, dirLight.transform.localToWorldMatrix, 0, 1, Vector3.zero, 512, 50f,
+                    out var actualView, out var actualProj, out var actualSphere, out float actualNear));
+                Assert.Equal(expectedView, actualView);
+                Assert.Equal(expectedProj, actualProj);
+                Assert.Equal(expectedSphere, actualSphere);
+                Assert.Equal(expectedNear, actualNear);
+
+                FrameBuilder.VolumeClipCrossings(pointLight, in ctx, out bool crossesNear, out bool crossesFar);
+                Assert.False(crossesNear);
+                Assert.False(crossesFar);
             }
-            finally { Object.DestroyImmediate(go); }
+            finally
+            {
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                Object.DestroyImmediate(pointGo);
+                Object.DestroyImmediate(dirGo);
+                Object.DestroyImmediate(go);
+            }
         }
 
         [Fact]
@@ -322,7 +362,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(0.3f, BitConverter.ToSingle(afterView, 1 + 64 + 64 + 4));
                 Assert.Equal(1000f, BitConverter.ToSingle(afterView, 1 + 64 + 64 + 8));
             }
-            finally { GfxStream.Restore(saved); }
+            finally { GfxStream.Restore(saved); GfxStream.Flush(); }
         }
 
         [Fact]
@@ -342,10 +382,157 @@ namespace UnityEngine.Tests
             }
 
             Assert.Equal(FrameBuilder.VertexLitKind.None, FrameBuilder.ClassifyVertexLit(MakeInfo(("ForwardBase", false))));
+            Assert.Equal(FrameBuilder.VertexLitKind.None, FrameBuilder.ClassifyVertexLit(MakeInfo(("forwardbase", false))));
             Assert.Equal(FrameBuilder.VertexLitKind.OnlyVertexLit, FrameBuilder.ClassifyVertexLit(MakeInfo(("Vertex", true))));
+            Assert.Equal(FrameBuilder.VertexLitKind.OnlyVertexLit, FrameBuilder.ClassifyVertexLit(MakeInfo(("vertex", true))));
             Assert.Equal(FrameBuilder.VertexLitKind.OnlyVertexLit, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true))));
             Assert.Equal(FrameBuilder.VertexLitKind.MixedLitAlways, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true), ("ForwardBase", false))));
+            Assert.Equal(FrameBuilder.VertexLitKind.MixedLitAlways, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true), ("forwardbase", false), ("forwardadd", false))));
+            Assert.Equal(FrameBuilder.VertexLitKind.MixedLitAlways, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true), ("forwardadd", false))));
             Assert.Equal(FrameBuilder.VertexLitKind.None, FrameBuilder.ClassifyVertexLit(MakeInfo((null, false), ("ForwardBase", false))));
+        }
+
+        [Fact]
+        public void MixedLitAlwaysLowercaseShaderEmitsVertexLitForwardBaseAndForwardAddDraws()
+        {
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            var savedStream = GfxStream.Current;
+            var camGo = new GameObject("mixed draw cam");
+            var dirGo = new GameObject("mixed draw sun");
+            var pointGo = new GameObject("mixed draw point");
+            var meshGo = new GameObject("mixed draw mesh");
+            Shader shader = null;
+            Material mat = null;
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{},\"passes\":["
+                    + "{\"name\":\"\",\"tags\":{},\"lighting\":true},"
+                    + "{\"name\":\"\",\"tags\":{\"LightMode\":\"forwardbase\"},\"lighting\":false},"
+                    + "{\"name\":\"\",\"tags\":{\"LightMode\":\"forwardadd\"},\"lighting\":false}"
+                    + "]}";
+
+                shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/MixedLowercaseLitAlways\" { SubShader { Pass {} } }");
+                mat = new Material(shader);
+                var cam = camGo.AddComponent<Camera>();
+                var dir = dirGo.AddComponent<Light>();
+                dir.type = LightType.Directional;
+                dir.color = Color.white;
+                dir.intensity = 1f;
+                var point = pointGo.AddComponent<Light>();
+                point.type = LightType.Point;
+                point.renderMode = LightRenderMode.ForcePixel;
+                point.color = Color.red;
+                point.intensity = 2f;
+                point.range = 10f;
+                pointGo.transform.position = new Vector3(0f, 1f, 0f);
+                var renderer = meshGo.AddComponent<MeshRenderer>();
+
+                ForwardLights.BeginCamera(cam);
+                _ = ShaderPassInfo.Of(shader);
+                _ = mat.Sync(profileDraw: false);
+                var item = new FrameBuilder.DrawItem
+                {
+                    Mesh = 42,
+                    Submesh = 0,
+                    Material = mat,
+                    Renderer = renderer,
+                    Model = Matrix4x4.identity,
+                    Bounds = new Bounds(Vector3.zero, Vector3.one),
+                    Queue = 2000,
+                };
+                int start = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(item, Matrix4x4.identity);
+                byte[] stream = GfxStream.CopyForTests(start);
+
+                var draws = ParseDraws(stream);
+                Assert.Equal(3, draws.Count);
+                Assert.Equal(0, draws[0].Pass);
+                Assert.Contains("unity_LightPosition", draws[0].Props);
+                Assert.Contains("unity_LightColor", draws[0].Props);
+                Assert.Equal(1, draws[1].Pass);
+                Assert.DoesNotContain("unity_LightPosition", draws[1].Props);
+                Assert.DoesNotContain("unity_LightColor", draws[1].Props);
+                Assert.Equal(2, draws[2].Pass);
+                Assert.Contains("_LightColor0", draws[2].Props);
+            }
+            finally
+            {
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                if (mat != null) Object.DestroyImmediate(mat);
+                if (shader != null) Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(meshGo);
+                Object.DestroyImmediate(pointGo);
+                Object.DestroyImmediate(dirGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
+
+        static List<(int Pass, HashSet<string> Props)> ParseDraws(byte[] stream)
+        {
+            var result = new List<(int, HashSet<string>)>();
+            int pos = 0;
+            while (pos < stream.Length)
+            {
+                byte op = stream[pos++];
+                if (op == 8) // KeywordOp: u32 len + utf8 + u8 on
+                {
+                    int len = BitConverter.ToInt32(stream, pos);
+                    pos += 4 + len + 1;
+                    continue;
+                }
+                if (op == 9) // DrawOp
+                {
+                    pos += 8 + 4 + 8; // mesh, submesh, material
+                    int pass = BitConverter.ToInt32(stream, pos);
+                    pos += 4;
+                    pos += 64 + 16 + 8 + 1 + 16; // model, color, mainTex, flags, clip
+                    uint count = BitConverter.ToUInt32(stream, pos);
+                    pos += 4;
+                    var props = new HashSet<string>();
+                    for (uint p = 0; p < count; p++)
+                    {
+                        int nlen = BitConverter.ToInt32(stream, pos);
+                        pos += 4;
+                        string name = System.Text.Encoding.UTF8.GetString(stream, pos, nlen);
+                        pos += nlen;
+                        props.Add(name);
+                        byte kind = stream[pos++];
+                        switch (kind)
+                        {
+                            case GfxStream.FloatKind: pos += 4; break;
+                            case GfxStream.VectorKind: pos += 16; break;
+                            case GfxStream.TextureKind: pos += 8 + 16; break;
+                            case GfxStream.IntKind: pos += 4; break;
+                            case GfxStream.MatrixKind: pos += 64; break;
+                            case GfxStream.BufferKind: pos += 8; break;
+                            case GfxStream.ArrayKind:
+                                pos += 4; // components
+                                int floats = BitConverter.ToInt32(stream, pos);
+                                pos += 4 + floats * 4;
+                                break;
+                            case GfxStream.SharedArrayKind:
+                                pos += 8; // id + components
+                                int sfloats = BitConverter.ToInt32(stream, pos);
+                                pos += 4 + sfloats * 4;
+                                break;
+                            case GfxStream.ArrayRefKind: pos += 4; break;
+                            default:
+                                throw new InvalidOperationException($"Unexpected property kind {kind}");
+                        }
+                    }
+                    result.Add((pass, props));
+                    continue;
+                }
+                throw new InvalidOperationException($"Unexpected GfxStream op {op} at {pos - 1}");
+            }
+            return result;
         }
     }
 }

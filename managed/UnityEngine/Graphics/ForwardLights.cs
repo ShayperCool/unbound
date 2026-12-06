@@ -426,10 +426,15 @@ namespace Unbound.Runtime
         static readonly int s_LightPosition = Shader.PropertyToID("unity_LightPosition");
         static readonly int s_LightAtten = Shader.PropertyToID("unity_LightAtten");
         static readonly int s_SpotDirection = Shader.PropertyToID("unity_SpotDirection");
+        static readonly Vector4[] s_VertexLitPositions = new Vector4[8];
+        static readonly Vector4[] s_VertexLitColors = new Vector4[8];
+        static readonly Vector4[] s_VertexLitAtten = new Vector4[8];
+        static readonly Vector4[] s_VertexLitDirections = new Vector4[8];
 
         /// <summary>A vertex-lit (LightMode Vertex) pass's lights: the eight brightest, the main
         /// light first, in view space (unity_LightPosition, unity_LightColor, unity_LightAtten:
-        /// spot cone cos and its inverse range, 25 / range², range²; unity_SpotDirection).</summary>
+        /// spot cone cos and its inverse range, 25 / range², range²; unity_SpotDirection).
+        /// Reuses static arrays (callers serialize synchronously into GfxStream).</summary>
         internal static void VertexLitProperties(Bounds bounds, int layer, Matrix4x4 view, Dictionary<int, object> into)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -437,12 +442,14 @@ namespace Unbound.Runtime
             if (s_Main != null && (s_Main.cullingMask & (1 << layer)) != 0) s_Candidates.Add(new LightImportance.Candidate(-1, float.MaxValue, 0));
             for (int i = 0; i < s_Lights.Count; i++) AddCandidate(i, bounds, layer);
             LightImportance.Sort(s_Candidates);
-            var positions = new Vector4[8];
-            var colors = new Vector4[8];
-            var atten = new Vector4[8];
-            var directions = new Vector4[8];
+            var positions = s_VertexLitPositions;
+            var colors = s_VertexLitColors;
+            var atten = s_VertexLitAtten;
+            var directions = s_VertexLitDirections;
             for (int i = 0; i < 8; i++)
             {
+                positions[i] = default;
+                colors[i] = default;
                 atten[i] = new Vector4(-1f, 1f, 0f, 1f);
                 directions[i] = new Vector4(0f, 0f, 1f, 0f);
             }
