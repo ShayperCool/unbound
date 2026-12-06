@@ -447,7 +447,8 @@ namespace Unbound.Runtime
                 return;
             }
             if (tagManagerScalars) rest = rest.TrimStart(" \t");
-            if (rest.IsEmpty)
+            if (rest.IsEmpty || (rest.TrimEnd(' ').IsEmpty && at < lines.Count
+                && ((lines[at].Indent >= indent && IsItem(lines[at].Text)) || lines[at].Indent > indent)))
             {
                 // A block sequence may begin at the indentation of its key.
                 if (at < lines.Count && lines[at].Indent >= indent && IsItem(lines[at].Text))

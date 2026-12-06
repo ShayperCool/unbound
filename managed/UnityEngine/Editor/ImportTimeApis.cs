@@ -129,6 +129,16 @@ namespace UnityEditor
     }
 }
 
+namespace UnityEditorInternal
+{
+    /// <summary>A package manifest's importer (<c>package.json</c>).</summary>
+    [global::UnityEngine.@ExcludeFromPresetAttribute]
+    public sealed partial class PackageManifestImporter : UnityEditor.AssetImporter
+    {
+        public PackageManifestImporter() { }
+    }
+}
+
 namespace UnityEditor.Presets
 {
     /// <summary>The project's preset settings (ProjectSettings/PresetManager.asset): read as an

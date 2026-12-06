@@ -125,6 +125,7 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Unbound does not write these {importer.m_SettingsType} settings of '{path}' into its .meta yet (their place in it is not measured): {string.Join(", ", unwritten)}");
             bool syncBundle = importer.m_BundleFieldsChanged;
             importer.m_BundleFieldsChanged = false;
+            importer.m_UserDataChanged = false;
             if (written == null) return false;
             // The importer then holds the settings as written (its getters and the import read
             // them, a later save compares with them).
@@ -692,6 +693,7 @@ namespace Unbound.Runtime
             {
                 MatchScalarSequence(secAnim, setAnim, "extraExposedTransformPaths");
                 MatchScalarSequence(secAnim, setAnim, "extraUserProperties");
+                MatchNodeSequence(secAnim, setAnim, "clipAnimations");
             }
             if (settings.Get("lastHumanDescriptionAvatarSource") is { Kind: YKind.Map } wantedRef
                 && section.Get("lastHumanDescriptionAvatarSource") is { Kind: YKind.Map } existingRef
@@ -728,6 +730,15 @@ namespace Unbound.Runtime
                 }
                 if (same) return;
             }
+            secMap.Set(key, FromNode(wantedSeq));
+        }
+
+        static void MatchNodeSequence(YText secMap, YNode setMap, string key)
+        {
+            if (setMap.Get(key) is not { Kind: YKind.Seq } wantedSeq) return;
+            var existing = secMap.Get(key);
+            if (existing == null && wantedSeq.Items.Length == 0) return;
+            if (existing != null && MetaSettings.ToJson(existing.ToNode()) == MetaSettings.ToJson(wantedSeq)) return;
             secMap.Set(key, FromNode(wantedSeq));
         }
 

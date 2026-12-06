@@ -185,6 +185,15 @@ namespace Unbound.Runtime
         // Build identity and versions saved through PlayerSettings (scenesave, build-identity).
         internal static bool ProjectBuildIdentityMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>AssetPostprocessor callbacks, ordering (OnPreprocessAnimation after hierarchy
+        /// callbacks and animated user properties), CameraDescription/LightDescription, animated
+        /// user properties, Texture2DArray/Texture3D postprocessors, OnPreprocessAsset on
+        /// native/folder/font/shader/package-manifest assets, and .meta persistence of preprocessor
+        /// edits, measured on Unity 6000.0.71f1 (tests/projects/assetpostprocessors2). Other
+        /// release families keep the prior unmeasured paths.</summary>
+        internal const string AssetPostprocessorParityFamily = "6000.0";
+        internal static bool AssetPostprocessorParityMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Yield wrapper marshalling and pointer ownership (Coroutine m_Ptr handle lifetime,
         /// cross-behaviour StopCoroutine(Coroutine), immediate continuation on finished/stopped/completed
         /// Coroutine yields, bare AsyncOperation one-frame yield, and WaitUntil/WaitWhile timeout

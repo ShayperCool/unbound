@@ -4854,18 +4854,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] public int shadowCasters;
     }
-    [global::Unbound.Stub]
-    public unsafe partial struct ClipAnimationInfoCurve
-    {
-        [global::Unbound.Stub] public string name;
-        [global::Unbound.Stub] public global::UnityEngine.AnimationCurve curve;
-    }
-    public enum ClipAnimationMaskType
-    {
-        CreateFromThisModel = 0,
-        CopyFromOther = 1,
-        None = 3,
-    }
     unsafe static partial class Clipboard
     {
         [global::Unbound.Stub] public static bool HasCustomValue<T>() where T : new() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Clipboard.HasCustomValue"); return default; }
@@ -12349,47 +12337,14 @@ namespace UnityEditor
         public bool isTangentImportSupported { [global::Unbound.Stub] get { this.CheckImporterState("get_isTangentImportSupported"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isTangentImportSupported"); return default; } }
         public global::UnityEngine.HumanDescription humanDescription { [global::Unbound.Stub] get { this.CheckImporterState("get_humanDescription"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanDescription"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_humanDescription"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanDescription"); } }
         [global::System.Obsolete("splitAnimations has been deprecated please use clipAnimations instead.")] public bool splitAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_splitAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitAnimations"); return default; } [global::Unbound.Stub] set { if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitAnimations"); } }
-        public global::UnityEditor.ModelImporterClipAnimation[] clipAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_clipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.clipAnimations"); return global::System.Array.Empty<global::UnityEditor.ModelImporterClipAnimation>(); } [global::Unbound.Stub] set { this.CheckImporterState("set_clipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.clipAnimations"); } }
-        public global::UnityEditor.ModelImporterClipAnimation[] defaultClipAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_defaultClipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.defaultClipAnimations"); return global::System.Array.Empty<global::UnityEditor.ModelImporterClipAnimation>(); } }
         internal bool isAssetOlderOr42 { [global::Unbound.Stub] get { this.CheckImporterState("get_isAssetOlderOr42"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isAssetOlderOr42"); return default; } }
         internal static int vertexCacheOptimizerPrimsPerJobCount { [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.vertexCacheOptimizerPrimsPerJobCount"); } }
         internal static bool enableMikktspaceCallbacks { [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.enableMikktspaceCallbacks"); } }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe sealed partial class ModelImporterClipAnimation
+    unsafe partial class ModelImporterClipAnimation
     {
         [global::Unbound.Stub] public void ConfigureMaskFromClip(ref global::UnityEngine.AvatarMask mask) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.ConfigureMaskFromClip"); }
         [global::Unbound.Stub] public void ConfigureClipFromMask(global::UnityEngine.AvatarMask mask) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.ConfigureClipFromMask"); }
-        [global::Unbound.Stub] public override bool Equals(object o) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.Equals"); return default; }
-        [global::Unbound.Stub] public override int GetHashCode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.GetHashCode"); return default; }
-        [global::Unbound.Stub] public ModelImporterClipAnimation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.ctor"); }
-        public string takeName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.takeName"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.takeName"); } }
-        public string name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.name"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.name"); } }
-        public float firstFrame { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.firstFrame"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.firstFrame"); } }
-        public float lastFrame { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lastFrame"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lastFrame"); } }
-        public global::UnityEngine.WrapMode wrapMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.wrapMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.wrapMode"); } }
-        public bool loop { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loop"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loop"); } }
-        public float rotationOffset { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.rotationOffset"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.rotationOffset"); } }
-        public float heightOffset { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.heightOffset"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.heightOffset"); } }
-        public float cycleOffset { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.cycleOffset"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.cycleOffset"); } }
-        public bool loopTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loopTime"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loopTime"); } }
-        public bool loopPose { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loopPose"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.loopPose"); } }
-        public bool lockRootRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootRotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootRotation"); } }
-        public bool lockRootHeightY { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootHeightY"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootHeightY"); } }
-        public bool lockRootPositionXZ { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootPositionXZ"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.lockRootPositionXZ"); } }
-        public bool keepOriginalOrientation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalOrientation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalOrientation"); } }
-        public bool keepOriginalPositionY { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalPositionY"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalPositionY"); } }
-        public bool keepOriginalPositionXZ { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalPositionXZ"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.keepOriginalPositionXZ"); } }
-        public bool heightFromFeet { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.heightFromFeet"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.heightFromFeet"); } }
-        public bool mirror { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.mirror"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.mirror"); } }
-        public global::UnityEditor.ClipAnimationMaskType maskType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.maskType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.maskType"); } }
-        public global::UnityEngine.AvatarMask maskSource { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.maskSource"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.maskSource"); } }
-        public global::UnityEngine.AnimationEvent[] events { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.events"); return global::System.Array.Empty<global::UnityEngine.AnimationEvent>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.events"); } }
-        public global::UnityEditor.ClipAnimationInfoCurve[] curves { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.curves"); return global::System.Array.Empty<global::UnityEditor.ClipAnimationInfoCurve>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.curves"); } }
-        public bool maskNeedsUpdating { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.maskNeedsUpdating"); return default; } }
-        public float additiveReferencePoseFrame { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.additiveReferencePoseFrame"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.additiveReferencePoseFrame"); } }
-        public bool hasAdditiveReferencePose { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.hasAdditiveReferencePose"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterClipAnimation.hasAdditiveReferencePose"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ModelImporterClipEditor : global::UnityEditor.BaseAssetImporterTabUI
@@ -22178,23 +22133,9 @@ namespace UnityEditor.AssetImporters
         [global::Unbound.Stub] public AssetImporterEditorPostProcessAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditorPostProcessAsset.ctor"); }
         public static event global::System.Action<string, string> OnAssetbundleNameChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.AssetImporterEditorPostProcessAsset.OnAssetbundleNameChanged"); } [global::Unbound.Stub] remove { } }
     }
-    [global::Unbound.Stub]
-    public unsafe partial class CameraDescription : global::System.IDisposable
+    unsafe partial class CameraDescription
     {
         [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;
-        [global::Unbound.Stub] public CameraDescription() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.ctor"); }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.Dispose"); }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out float value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out global::UnityEngine.Vector4 value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out string value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out int value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public void GetVector4PropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.GetVector4PropertyNames"); }
-        [global::Unbound.Stub] public void GetFloatPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.GetFloatPropertyNames"); }
-        [global::Unbound.Stub] public void GetStringPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.GetStringPropertyNames"); }
-        [global::Unbound.Stub] public void GetIntPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.GetIntPropertyNames"); }
-        [global::Unbound.Stub] public bool TryGetAnimationCurve(string clipName, string propertyName, out global::UnityEngine.AnimationCurve value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.TryGetAnimationCurve"); return default; }
-        [global::Unbound.Stub] public bool HasAnimationCurveInClip(string clipName, string propertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.HasAnimationCurveInClip"); return default; }
-        [global::Unbound.Stub] public bool HasAnimationCurve(string propertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.CameraDescription.HasAnimationCurve"); return default; }
         [global::Unbound.Stub]
         internal unsafe static partial class BindingsMarshaller
         {
@@ -22246,23 +22187,9 @@ namespace UnityEditor.AssetImporters
     internal unsafe static partial class ImportedDependenciesApi
     {
     }
-    [global::Unbound.Stub]
-    public unsafe partial class LightDescription : global::System.IDisposable
+    unsafe partial class LightDescription
     {
         [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;
-        [global::Unbound.Stub] public LightDescription() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.ctor"); }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.Dispose"); }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out float value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out global::UnityEngine.Vector4 value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out string value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public bool TryGetProperty(string propertyName, out int value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.TryGetProperty"); return default; }
-        [global::Unbound.Stub] public void GetVector4PropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.GetVector4PropertyNames"); }
-        [global::Unbound.Stub] public void GetFloatPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.GetFloatPropertyNames"); }
-        [global::Unbound.Stub] public void GetStringPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.GetStringPropertyNames"); }
-        [global::Unbound.Stub] public void GetIntPropertyNames(global::System.Collections.Generic.List<string> names) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.GetIntPropertyNames"); }
-        [global::Unbound.Stub] public bool TryGetAnimationCurve(string clipName, string propertyName, out global::UnityEngine.AnimationCurve value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.TryGetAnimationCurve"); return default; }
-        [global::Unbound.Stub] public bool HasAnimationCurveInClip(string clipName, string propertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.HasAnimationCurveInClip"); return default; }
-        [global::Unbound.Stub] public bool HasAnimationCurve(string propertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.LightDescription.HasAnimationCurve"); return default; }
         [global::Unbound.Stub]
         internal unsafe static partial class BindingsMarshaller
         {
@@ -42687,11 +42614,6 @@ namespace UnityEditorInternal
         [global::Unbound.Stub] public global::UnityEditorInternal.ObjectMemoryStackInfo[] callerSites;
         [global::Unbound.Stub] public string name;
         [global::Unbound.Stub] public ObjectMemoryStackInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.ObjectMemoryStackInfo.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe sealed partial class PackageManifestImporter : global::UnityEditor.AssetImporter
-    {
-        [global::Unbound.Stub] public PackageManifestImporter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.PackageManifestImporter.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct PluginDesc

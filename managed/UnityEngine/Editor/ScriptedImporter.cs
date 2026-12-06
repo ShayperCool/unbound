@@ -33,6 +33,7 @@ namespace UnityEditor
         [Unbound.EditorFaithful("true while OnPreprocessAsset runs for a newly created .meta, false afterwards")]
         public bool importSettingsMissing { get { CheckImporterState("get_importSettingsMissing"); return m_ImportSettingsMissing; } }
 
+        internal bool m_UserDataChanged;
         string m_UserData = "", m_AssetBundleName = "", m_AssetBundleVariant = "";
         public string userData
         {
@@ -40,10 +41,16 @@ namespace UnityEditor
             set
             {
                 CheckImporterState("set_userData");
+                var normalized = NormalizeString(value);
                 // Changed user data leaves the importer dirty (matches the Unity 6000.0.71f1
-                // Editor, tests/projects/importereditor importer.userData).
-                if (UserDataMarksDirty && m_Loaded && NormalizeString(value) != m_UserData) EditorUtility.SetDirty(this);
-                m_UserData = NormalizeString(value);
+                // Editor, tests/projects/importereditor importer.userData) and marks it for
+                // preprocessor .meta persistence (tests/projects/assetpostprocessors2).
+                if (m_Loaded && normalized != m_UserData)
+                {
+                    if (UserDataMarksDirty) EditorUtility.SetDirty(this);
+                    if (Compat.AssetPostprocessorParityMeasured) m_UserDataChanged = true;
+                }
+                m_UserData = normalized;
             }
         }
 
