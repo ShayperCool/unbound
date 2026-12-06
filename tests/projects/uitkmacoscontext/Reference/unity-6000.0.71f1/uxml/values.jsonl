@@ -148,6 +148,30 @@
 {"k":"uxml.diag.DiagRootRelTpl.cols","v":1}
 {"k":"uxml.diag.DiagRootRelTpl.sorts","v":0}
 {"k":"uxml.diag.DiagRootRelTpl.col0","v":"ht=HeaderCell|ct=RowCell|mh=True|mc=True"}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.loaded","v":true}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.cols","v":1}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.sorts","v":0}
+{"k":"uxml.diag.DiagEncodedSchemeTpl.col0","v":"ht=HeaderCell|ct=RowCell|mh=True|mc=True"}
+{"k":"uxml.diag.DiagRootGuidDotTpl.loaded","v":true}
+{"k":"uxml.diag.DiagRootGuidDotTpl.importLogCount","v":3}
+{"k":"uxml.diag.DiagRootGuidDotTpl.importLogs","v":"Warning:(3,22): Semantic - The specified URI does not exist in the current project : Assets/./Resources/HeaderCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3 | Warning:(3,22): Semantic - The specified URI does not exist in the current project : Invalid asset path hint \"Assets/Resources/Unknown.uxml\" for referenced asset GUID \"99999999999999999999999999999999\" | Warning:(3,22): Semantic - The specified URI does not exist in the current project : project://database/Assets/Resources/../Resources/Unknown.uxml?fileID=9197481963319205126&guid=99999999999999999999999999999999&type=3"}
+{"k":"uxml.diag.DiagRootGuidDotTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRootGuidDotTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRootGuidDotTpl.cols","v":1}
+{"k":"uxml.diag.DiagRootGuidDotTpl.sorts","v":0}
+{"k":"uxml.diag.DiagRootGuidDotTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagHiddenTpl.loaded","v":true}
+{"k":"uxml.diag.DiagHiddenTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagHiddenTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagHiddenTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagHiddenTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagHiddenTpl.cols","v":1}
+{"k":"uxml.diag.DiagHiddenTpl.sorts","v":0}
+{"k":"uxml.diag.DiagHiddenTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
 {"k":"uxml.diag.DiagAliasDupCols.loaded","v":true}
 {"k":"uxml.diag.DiagAliasDupCols.importLogCount","v":2}
 {"k":"uxml.diag.DiagAliasDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}

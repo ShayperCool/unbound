@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using UnityEngine;
 using UnityEngine.UIElements;
+using Object = UnityEngine.Object;
 
 // UXML <Columns>/<Column> and <SortColumnDescriptions>/<SortColumnDescription> instantiation for
 // MultiColumnListView and MultiColumnTreeView. Documented (Unity 6000.0 Manual "MultiColumnListView",
@@ -14,13 +16,15 @@ using UnityEngine.UIElements;
 // Matches the Unity 6000.0.71f1 Editor, tests/projects/uitkmacoscontext (uxml profile):
 //   - only the first <Columns> and first <SortColumnDescriptions> child are applied; duplicate
 //     collection warnings and missing/empty column template URL warnings are emitted during import
-//     (not on clone), while whitespace-only and wrong-type template URLs are silent;
+//     (not on clone), while whitespace-only, wrong-type, self-referencing, and existing-on-disk
+//     dot-segment URLs stay silent;
 //   - sortColumnDescriptions is assigned before columns (so columns with Count > 0 initializes the
 //     view controller with the sort descriptions already in place);
 //   - omitted attributes keep each object's constructor defaults; present invalid values overwrite
 //     with the type's parsed default (0px for Length, false for bool, 0 for int, 0 for enum);
-//   - header-template and cell-template resolve <Template> aliases first, then asset references,
-//     setting both the template property and makeHeader/makeCell when non-null;
+//   - header-template and cell-template resolve <Template> aliases first, then project/root/relative
+//     URI references via System.Uri/UriBuilder, setting both the template property and
+//     makeHeader/makeCell when non-null;
 //   - mismatched child tags under <Columns>/<SortColumnDescriptions> are skipped.
 namespace Unbound.UIElements
 {
@@ -28,6 +32,8 @@ namespace Unbound.UIElements
     {
         const string k_MultipleUxmlObjectsWarning =
             "Multiple UxmlObjects Found for UxmlObjectReference Field {0}. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list.";
+
+        static readonly Uri s_ProjectRootUri = new Uri("project://database/");
 
         internal static bool IsMultiColumnObjectType(Type type) =>
             type != null && (typeof(Columns).IsAssignableFrom(type)
@@ -37,8 +43,7 @@ namespace Unbound.UIElements
 
         /// <summary>Validates multi-column UXML objects during import: duplicate collection children
         /// warn once per non-list reference field on the view, and missing or explicitly empty
-        /// column template URLs warn at import time (whitespace-only and wrong-type URLs stay
-        /// silent).</summary>
+        /// column template URLs warn at import time.</summary>
         internal static void ValidateOnImport(VisualTreeAsset asset, UxmlNode node)
         {
             if (node == null) return;
@@ -79,6 +84,135 @@ namespace Unbound.UIElements
             Debug.LogWarning(message);
         }
 
+        readonly struct ParsedTemplateUri
+        {
+            public readonly bool Ok;
+            public readonly bool InvalidLocation;
+            public readonly bool InvalidScheme;
+            public readonly string ErrorToken;
+            public readonly string ProjectPath;
+            public readonly string Guid;
+            public readonly long FileId;
+            public readonly bool HasGuid;
+            public readonly bool HasFileId;
+            public readonly bool HasType;
+            public readonly string SubAsset;
+
+            public bool HasAllReferenceParams => HasGuid && HasFileId && HasType;
+
+            public ParsedTemplateUri(bool ok, bool invalidLocation, bool invalidScheme, string errorToken,
+                string projectPath, string guid, long fileId, bool hasGuid, bool hasFileId, bool hasType, string subAsset)
+            {
+                Ok = ok;
+                InvalidLocation = invalidLocation;
+                InvalidScheme = invalidScheme;
+                ErrorToken = errorToken;
+                ProjectPath = projectPath;
+                Guid = guid;
+                FileId = fileId;
+                HasGuid = hasGuid;
+                HasFileId = hasFileId;
+                HasType = hasType;
+                SubAsset = subAsset;
+            }
+        }
+
+        static ParsedTemplateUri ParseTemplateUri(string assetPath, string rawUrl)
+        {
+            if (string.IsNullOrEmpty(rawUrl))
+                return new ParsedTemplateUri(false, true, false, "''", null, null, 0, false, false, false, null);
+
+            string path = rawUrl;
+            string subAsset = null;
+            int hash = path.LastIndexOf('#');
+            if (hash >= 0)
+            {
+                subAsset = Uri.UnescapeDataString(path.Substring(hash + 1));
+                path = path.Substring(0, hash);
+            }
+
+            Uri uri;
+            if (path.StartsWith("/", StringComparison.Ordinal))
+            {
+                try
+                {
+                    uri = new UriBuilder(s_ProjectRootUri.Scheme, string.Empty, 0, path).Uri;
+                }
+                catch (UriFormatException)
+                {
+                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, null, null, 0, false, false, false, null);
+                }
+            }
+            else if (Uri.TryCreate(path, UriKind.Absolute, out uri))
+            {
+                if (!string.Equals(uri.Scheme, s_ProjectRootUri.Scheme, StringComparison.OrdinalIgnoreCase))
+                    return new ParsedTemplateUri(false, false, true, uri.Scheme, null, null, 0, false, false, false, null);
+            }
+            else
+            {
+                var baseUri = new Uri(s_ProjectRootUri, assetPath ?? string.Empty);
+                if (!Uri.TryCreate(baseUri, path, out uri))
+                    return new ParsedTemplateUri(false, true, false, assetPath ?? rawUrl, null, null, 0, false, false, false, null);
+            }
+
+            string projectPath = Uri.UnescapeDataString(uri.AbsolutePath);
+            if (projectPath.StartsWith("/", StringComparison.Ordinal))
+                projectPath = projectPath.Substring(1);
+
+            string guid = null;
+            long fileId = 0;
+            bool hasGuid = false, hasFileId = false, hasType = false;
+            string query = uri.Query;
+            if (!string.IsNullOrEmpty(query) && query.Length > 1)
+            {
+                foreach (var pair in query.Substring(1).Split('&'))
+                {
+                    int eq = pair.IndexOf('=');
+                    if (eq <= 0 || eq >= pair.Length - 1)
+                    {
+                        hasGuid = hasFileId = hasType = false;
+                        guid = null;
+                        fileId = 0;
+                        break;
+                    }
+                    var k = pair.Substring(0, eq);
+                    var v = pair.Substring(eq + 1);
+                    if (k == "guid")
+                    {
+                        guid = v;
+                        hasGuid = !string.IsNullOrEmpty(v);
+                    }
+                    else if (k == "fileID")
+                    {
+                        hasFileId = long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out fileId);
+                    }
+                    else if (k == "type")
+                    {
+                        hasType = int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+                    }
+                }
+            }
+
+            return new ParsedTemplateUri(true, false, false, null, projectPath, guid, fileId, hasGuid, hasFileId, hasType, subAsset);
+        }
+
+        static bool HasDotSegment(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            foreach (var part in path.Replace('\\', '/').Split('/'))
+                if (part == "." || part == "..") return true;
+            return false;
+        }
+
+        static string CollapseSlashes(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return string.Empty;
+            var parts = new List<string>();
+            foreach (var part in path.Replace('\\', '/').Split('/'))
+                if (part.Length > 0) parts.Add(part);
+            return string.Join("/", parts);
+        }
+
         static string NormalizePath(string path)
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
@@ -91,103 +225,97 @@ namespace Unbound.UIElements
             return string.Join("/", parts);
         }
 
-        static bool IsSelfReference(VisualTreeAsset asset, string value)
+        static Unbound.Runtime.AssetDatabaseRuntime.AssetInfo LookupInfoByGuid(string guid)
         {
-            if (asset == null || string.IsNullOrEmpty(asset.m_UaAssetPath) || string.IsNullOrWhiteSpace(value))
-                return false;
-            var selfPath = NormalizePath(asset.m_UaAssetPath);
-            var resolved = AssetPaths.Resolve(selfPath, value.Trim(), out var guid, out _, out _);
-            string selfGuid = null;
-            try { selfGuid = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(selfPath)?.Guid; }
-            catch (Exception) { }
-            // Resolve the GUID first (path is only a hint when GUID resolves to an asset).
-            if (!string.IsNullOrEmpty(guid))
+            if (string.IsNullOrEmpty(guid)) return null;
+            try
             {
-                if (!string.IsNullOrEmpty(selfGuid) && string.Equals(selfGuid, guid, StringComparison.OrdinalIgnoreCase))
-                    return true;
-                try
-                {
-                    var targetInfo = Unbound.Runtime.AssetDatabaseRuntime.Info(guid);
-                    if (!string.IsNullOrEmpty(targetInfo?.Guid))
-                        return false;
-                }
-                catch (Exception) { }
+                var info = Unbound.Runtime.AssetDatabaseRuntime.Info(guid);
+                return !string.IsNullOrEmpty(info?.Guid) ? info : null;
             }
-            var resolvedPath = NormalizePath(resolved);
-            return !string.IsNullOrEmpty(resolvedPath)
-                && string.Equals(resolvedPath, selfPath, StringComparison.OrdinalIgnoreCase);
+            catch (Exception) { return null; }
         }
 
-        static bool HasDotSegment(string path)
+        static Unbound.Runtime.AssetDatabaseRuntime.AssetInfo LookupInfoByPath(string projectPath)
         {
-            if (string.IsNullOrEmpty(path)) return false;
-            foreach (var part in path.Replace('\\', '/').Split('/'))
-                if (part == "." || part == "..") return true;
-            return false;
+            if (string.IsNullOrEmpty(projectPath) || HasDotSegment(projectPath)) return null;
+            var collapsed = CollapseSlashes(projectPath);
+            if (string.IsNullOrEmpty(collapsed)) return null;
+            try
+            {
+                var info = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(collapsed);
+                return !string.IsNullOrEmpty(info?.Guid) ? info : null;
+            }
+            catch (Exception) { return null; }
         }
 
-        static string NormalizeProjectUrl(string value)
+        static bool ExistsOnDisk(string projectPath)
         {
-            if (string.IsNullOrWhiteSpace(value)) return value;
-            var trimmed = value.Trim();
-            const string projectPrefix = "project://database/";
-            if (!trimmed.StartsWith(projectPrefix, StringComparison.Ordinal)) return value;
-            int suffixStart = trimmed.IndexOfAny(new[] { '?', '#' });
-            string rawPath = suffixStart >= 0
-                ? trimmed.Substring(projectPrefix.Length, suffixStart - projectPrefix.Length)
-                : trimmed.Substring(projectPrefix.Length);
-            if (!HasDotSegment(rawPath)) return value;
-            string suffix = suffixStart >= 0 ? trimmed.Substring(suffixStart) : string.Empty;
-            return projectPrefix + NormalizePath(rawPath) + suffix;
+            if (string.IsNullOrEmpty(projectPath)) return false;
+            var projectRoot = ProjectInfo.ProjectPath;
+            if (string.IsNullOrEmpty(projectRoot)) return false;
+            try
+            {
+                var full = Path.GetFullPath(Path.Combine(projectRoot, projectPath));
+                return File.Exists(full);
+            }
+            catch (Exception) { return false; }
         }
 
-        static bool IsRootRelativeDotPath(string value, out string normalizedPath)
+        static bool IsSameAssetPath(VisualTreeAsset asset, string projectPath)
         {
-            normalizedPath = null;
-            if (string.IsNullOrWhiteSpace(value)) return false;
-            var trimmed = value.Trim();
-            if (!trimmed.StartsWith("/", StringComparison.Ordinal)) return false;
-            int suffixStart = trimmed.IndexOfAny(new[] { '?', '#' });
-            if (suffixStart >= 0 && trimmed.IndexOf("guid=", suffixStart, StringComparison.Ordinal) >= 0)
+            if (asset == null || string.IsNullOrEmpty(asset.m_UaAssetPath) || string.IsNullOrEmpty(projectPath))
                 return false;
-            string rawPath = suffixStart >= 0 ? trimmed.Substring(1, suffixStart - 1) : trimmed.Substring(1);
-            if (!HasDotSegment(rawPath)) return false;
-            normalizedPath = NormalizePath(rawPath);
-            return true;
+            return string.Equals(NormalizePath(projectPath), NormalizePath(asset.m_UaAssetPath), StringComparison.OrdinalIgnoreCase);
         }
+
+        static bool AssetExistsAtPath(VisualTreeAsset asset, string projectPath) =>
+            LookupInfoByPath(projectPath) != null
+            || ExistsOnDisk(projectPath)
+            || IsSameAssetPath(asset, projectPath);
 
         static void ValidateColumnTemplates(VisualTreeAsset asset, UxmlNode node)
         {
+            var where = $" ({node.Line},{node.Column}): Semantic - ";
+            const string missingPrefix = "The specified URI does not exist in the current project : ";
             for (int i = 0; i < node.Attributes.Count; i++)
             {
                 var a = node.Attributes[i];
                 if (a.Key != "header-template" && a.Key != "cell-template") continue;
-                if (a.Value.Length == 0)
+                if (!string.IsNullOrEmpty(a.Value) && asset.ResolveTemplate(a.Value) != null) continue;
+
+                var parsed = ParseTemplateUri(asset?.m_UaAssetPath, a.Value);
+                if (!parsed.Ok)
                 {
-                    Debug.LogWarning($" ({node.Line},{node.Column}): Semantic - The specified URL is empty or invalid : ''");
+                    if (parsed.InvalidLocation)
+                        Debug.LogWarning($"{where}The specified URL is empty or invalid : {parsed.ErrorToken}");
+                    else if (parsed.InvalidScheme)
+                        Debug.LogWarning($"{where}The scheme specified for the URI is invalid : {parsed.ErrorToken}");
                     asset.importedWithWarnings = true;
                     continue;
                 }
-                if (string.IsNullOrWhiteSpace(a.Value)) continue;
-                if (asset.ResolveTemplate(a.Value) != null) continue;
-                var normalizedUrl = NormalizeProjectUrl(a.Value);
-                if (IsSelfReference(asset, normalizedUrl)) continue;
-                if (IsRootRelativeDotPath(normalizedUrl, out var rootDotPath))
+
+                // Bare GUID query (?guid=...) resolves directly when the GUID exists.
+                if (parsed.HasGuid && !parsed.HasFileId && !parsed.HasType)
                 {
-                    // Root-relative URLs with `.` or `..` segments do not load from AssetDatabase,
-                    // but stay silent on import when the normalized project path exists on disk.
-                    var dotStatus = UxmlAttributeValues.ResolveReference("project://database/" + rootDotPath, typeof(VisualTreeAsset), asset, out _);
-                    if (dotStatus == UxmlAttributeValues.Reference.Missing)
-                    {
-                        UxmlAttributeValues.ReportUrl(node, a.Key, a.Value, asset);
-                        asset.importedWithWarnings = true;
-                    }
+                    if (LookupInfoByGuid(parsed.Guid) != null) continue;
+                }
+
+                // Full asset reference (?fileID=...&guid=...&type=...): resolve GUID first, else path.
+                if (parsed.HasAllReferenceParams)
+                {
+                    if (LookupInfoByGuid(parsed.Guid) != null) continue;
+                    if (AssetExistsAtPath(asset, parsed.ProjectPath)) continue;
+                    Debug.LogWarning($"{where}{missingPrefix}Invalid asset path hint \"{parsed.ProjectPath}\" for referenced asset GUID \"{parsed.Guid}\"");
+                    Debug.LogWarning($"{where}{missingPrefix}{a.Value}");
+                    asset.importedWithWarnings = true;
                     continue;
                 }
-                var status = UxmlAttributeValues.ResolveReference(normalizedUrl, typeof(VisualTreeAsset), asset, out _);
-                if (status == UxmlAttributeValues.Reference.Missing)
+
+                if (!AssetExistsAtPath(asset, parsed.ProjectPath))
                 {
-                    UxmlAttributeValues.ReportUrl(node, a.Key, normalizedUrl, asset);
+                    var token = string.IsNullOrEmpty(parsed.ProjectPath) ? a.Value : parsed.ProjectPath;
+                    Debug.LogWarning($"{where}{missingPrefix}{token}");
                     asset.importedWithWarnings = true;
                 }
             }
@@ -370,18 +498,54 @@ namespace Unbound.UIElements
             return desc;
         }
 
+        static VisualTreeAsset LoadTemplateFromGuid(string guid, long fileId, string subAsset, VisualTreeAsset self)
+        {
+            if (string.IsNullOrEmpty(guid)) return null;
+            var selfGuid = LookupInfoByPath(self?.m_UaAssetPath)?.Guid;
+            if (!string.IsNullOrEmpty(selfGuid) && string.Equals(selfGuid, guid, StringComparison.OrdinalIgnoreCase))
+                return null;
+            try
+            {
+                Object loaded = null;
+                if (fileId != 0) loaded = Unbound.Runtime.AssetDatabaseRuntime.Load(guid, fileId, null);
+                if (loaded is VisualTreeAsset vta && !ReferenceEquals(vta, self)) return vta;
+                if (string.IsNullOrEmpty(subAsset))
+                {
+                    var main = Unbound.Runtime.AssetDatabaseRuntime.LoadMain(guid, null);
+                    if (main is VisualTreeAsset mainVta && !ReferenceEquals(mainVta, self)) return mainVta;
+                }
+                foreach (var obj in Unbound.Runtime.AssetDatabaseRuntime.LoadAll(guid))
+                {
+                    if (obj is VisualTreeAsset candidate && !ReferenceEquals(candidate, self)
+                        && (string.IsNullOrEmpty(subAsset) || candidate.name == subAsset))
+                        return candidate;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
         static VisualTreeAsset ResolveTemplate(VisualTreeAsset asset, string value)
         {
-            if (string.IsNullOrWhiteSpace(value)) return null;
+            if (string.IsNullOrEmpty(value)) return null;
             var template = asset?.ResolveTemplate(value);
             if (template != null) return ReferenceEquals(template, asset) ? null : template;
-            var normalizedUrl = NormalizeProjectUrl(value);
-            if (IsSelfReference(asset, normalizedUrl)) return null;
-            if (IsRootRelativeDotPath(normalizedUrl, out _)) return null;
-            if (UxmlAttributeValues.ResolveReference(normalizedUrl, typeof(VisualTreeAsset), asset, out var obj)
-                == UxmlAttributeValues.Reference.Found && obj is VisualTreeAsset resolved)
-                return ReferenceEquals(resolved, asset) ? null : resolved;
-            return null;
+
+            var parsed = ParseTemplateUri(asset?.m_UaAssetPath, value);
+            if (!parsed.Ok) return null;
+
+            // Resolve GUID first (path is only a hint when GUID names a valid asset).
+            if (parsed.HasGuid && (!parsed.HasFileId && !parsed.HasType || parsed.HasAllReferenceParams))
+            {
+                var info = LookupInfoByGuid(parsed.Guid);
+                if (info != null)
+                    return LoadTemplateFromGuid(info.Guid, parsed.HasFileId ? parsed.FileId : 0, parsed.SubAsset, asset);
+            }
+
+            // Fallback to project path (only when path has no uncollapsed dot segments).
+            var pathInfo = LookupInfoByPath(parsed.ProjectPath);
+            if (pathInfo == null) return null;
+            return LoadTemplateFromGuid(pathInfo.Guid, 0, parsed.SubAsset, asset);
         }
 
         static bool ParseBool(string value) => bool.TryParse(value, out var result) && result;
