@@ -367,8 +367,8 @@ MonoBehaviour:
                 ids.Dispose();
                 trs.Dispose();
                 Object.DestroyImmediate(src);
-                SceneManager.UnloadSceneAsync(other);
-                SceneManager.UnloadSceneAsync(third);
+                SceneManagerInternal.Close(other.Data, remove: true);
+                SceneManagerInternal.Close(third.Data, remove: true);
             }
         }
 
