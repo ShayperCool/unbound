@@ -1162,7 +1162,19 @@
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
+      "type": "UnityEditor.AssetImporters.CameraDescription"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
       "type": "UnityEditor.AssetImporters.FBXMaterialDescriptionPreprocessor"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.AssetImporters.LightDescription"
     },
     {
       "category": "class",
@@ -1427,6 +1439,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.ChangeSceneEventArgs"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.ClipAnimationInfoCurve"
     },
     {
       "category": "class",
@@ -2207,6 +2225,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.ModelImporter"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.ModelImporterClipAnimation"
     },
     {
       "category": "class",
@@ -4163,6 +4187,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditorInternal.PackageManifest"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditorInternal.PackageManifestImporter"
     },
     {
       "category": "class",

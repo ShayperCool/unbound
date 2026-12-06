@@ -33,12 +33,13 @@ namespace UnityEditor
         internal ObjectRef m_MaskSourceRef;
         internal bool m_MaskSourceLoaded;
         AvatarMask m_MaskSource;
+        AnimationEvent[] m_Events;
         internal ObjectRef[] m_EventObjectRefs;
 
         public ModelImporterClipAnimation() { }
 
-        public string takeName { get; set; } = "";
-        public string name { get; set; } = "";
+        public string takeName { get; set; }
+        public string name { get; set; }
         public float firstFrame { get; set; }
         public float lastFrame { get; set; }
         public WrapMode wrapMode { get; set; }
@@ -52,7 +53,7 @@ namespace UnityEditor
         public bool lockRootHeightY { get; set; }
         public bool lockRootPositionXZ { get; set; }
         public bool keepOriginalOrientation { get; set; }
-        public bool keepOriginalPositionY { get; set; } = true;
+        public bool keepOriginalPositionY { get; set; }
         public bool keepOriginalPositionXZ { get; set; }
         public bool heightFromFeet { get; set; }
         public bool mirror { get; set; }
@@ -78,8 +79,12 @@ namespace UnityEditor
                     m_MaskSourceRef = default;
             }
         }
-        public AnimationEvent[] events { get; set; } = Array.Empty<AnimationEvent>();
-        public ClipAnimationInfoCurve[] curves { get; set; } = Array.Empty<ClipAnimationInfoCurve>();
+        public AnimationEvent[] events
+        {
+            get => m_Events ?? throw new ArgumentNullException(nameof(events));
+            set => m_Events = value;
+        }
+        public ClipAnimationInfoCurve[] curves { get; set; }
         public bool maskNeedsUpdating
         {
             get
@@ -154,6 +159,8 @@ namespace UnityEditor
                 maskType = (ClipAnimationMaskType)item.Int("maskType", (int)ClipAnimationMaskType.None),
                 hasAdditiveReferencePose = item.Bool("hasAdditiveReferencePose"),
                 additiveReferencePoseFrame = item.Float("additiveReferencePoseFrame"),
+                events = Array.Empty<AnimationEvent>(),
+                curves = Array.Empty<ClipAnimationInfoCurve>(),
             };
             if (item.Get("events") is { Kind: YKind.Seq } evSeq && evSeq.Items.Length > 0)
             {
@@ -296,12 +303,12 @@ namespace UnityEditor
             if (!m_MaskSourceRef.IsNull || map.Get("maskSource") != null)
                 Set("maskSource", RefNode(m_MaskSourceRef));
             SetFloat("additiveReferencePoseFrame", additiveReferencePoseFrame);
-            if (events != null && events.Length > 0)
+            if (m_Events != null && m_Events.Length > 0)
             {
-                var evItems = new YNode[events.Length];
-                for (int i = 0; i < events.Length; i++)
+                var evItems = new YNode[m_Events.Length];
+                for (int i = 0; i < m_Events.Length; i++)
                 {
-                    var e = events[i];
+                    var e = m_Events[i];
                     ObjectRef objRef = default;
                     if (e.objectReferenceParameter != null && AssetDatabaseRuntime.TryGetLocation(e.objectReferenceParameter, out var guid, out var fileId))
                         objRef = new ObjectRef(fileId, guid, 2);
@@ -461,6 +468,8 @@ namespace UnityEditor
                             lastFrame = t.GetProperty("lastFrame").GetSingle(),
                             maskType = ClipAnimationMaskType.None,
                             keepOriginalPositionY = true,
+                            events = Array.Empty<AnimationEvent>(),
+                            curves = Array.Empty<ClipAnimationInfoCurve>(),
                         });
                     }
                     return list.ToArray();
