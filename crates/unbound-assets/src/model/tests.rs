@@ -2641,4 +2641,27 @@ fn fbx_cameras_lights_and_animated_user_properties_import_as_measured() {
     assert!(disabled.nodes.iter().all(|n| n.camera.is_none()));
     assert!(disabled.nodes.iter().all(|n| n.light.is_none()));
     assert!(disabled.animated_user_properties.is_empty());
+
+    // Trimmed/split clip slices and time-shifts default animated user property curves natively.
+    let split_meta = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  importAnimation: 1\n  animationType: 2\n  animations:\n    importAnimatedCustomProperties: 1\n    clipAnimations:\n    - name: SecondHalf\n      takeName: Take001\n      firstFrame: 15\n      lastFrame: 30\n",
+    );
+    let split = ModelImporter::default()
+        .import(Path::new("Assets/Models/FullModel.fbx"), &fbx, &split_meta)
+        .expect("import split clip");
+    let clip = split
+        .clips
+        .iter()
+        .find(|c| c.name == "SecondHalf")
+        .expect("SecondHalf clip");
+    let weight = clip
+        .parameters
+        .iter()
+        .find(|p| p.name == "animWeight")
+        .expect("animWeight parameter curve");
+    assert_eq!(weight.keys.len(), 2);
+    assert!((weight.keys[0].time - 0.0).abs() < 1e-4);
+    assert!((weight.keys[0].value - 1.0).abs() < 1e-4);
+    assert!((weight.keys[1].time - 0.5).abs() < 1e-4);
+    assert!((weight.keys[1].value - 0.5).abs() < 1e-4);
 }

@@ -1647,8 +1647,21 @@ fn import_with(
         );
     }
 
+    let animated_user_properties = if settings.import_animation
+        && settings.animation_type != 0
+        && settings.import_animated_custom_properties
+    {
+        descriptions::extract_animated_user_properties(
+            &scene,
+            &builder.sources,
+            &builder.model.file_order,
+            &prop_order_map,
+        )
+    } else {
+        Vec::new()
+    };
     let (clips, clip_warnings) = if settings.import_animation && settings.animation_type != 0 {
-        builder.clips(&scene, imp, &mut ids)
+        builder.clips(&scene, imp, &mut ids, &animated_user_properties)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1686,17 +1699,7 @@ fn import_with(
     let mut model = builder.model;
     model.clips = clips;
     model.takes = descriptions::extract_takes(&scene);
-    if settings.import_animation
-        && settings.animation_type != 0
-        && settings.import_animated_custom_properties
-    {
-        model.animated_user_properties = descriptions::extract_animated_user_properties(
-            &scene,
-            &builder.sources,
-            &model.file_order,
-            &prop_order_map,
-        );
-    }
+    model.animated_user_properties = animated_user_properties;
     skinned_bounds::set_skinned_local_bounds(&mut model, &paths);
     // Legacy clips under Keyframe Reduction and Compression play their rotation curves as
     // stored packed, and under the value other rig types call Optimal too. The skinned bounds
@@ -1732,6 +1735,28 @@ fn import_with(
         model
             .warnings
             .push("material animation is not imported (the clips do not animate materials)".into());
+    }
+    if settings.import_cameras
+        && scene
+            .cameras
+            .iter()
+            .any(|c| c.element.props.num_animated > 0)
+    {
+        model.warnings.push(
+            "camera property animation is not imported (the clips do not animate camera properties)"
+                .into(),
+        );
+    }
+    if settings.import_lights
+        && scene
+            .lights
+            .iter()
+            .any(|l| l.element.props.num_animated > 0)
+    {
+        model.warnings.push(
+            "light property animation is not imported (the clips do not animate light properties)"
+                .into(),
+        );
     }
     Ok(model)
 }
@@ -2193,6 +2218,7 @@ impl<'a> Builder<'a> {
         scene: &ufbx::Scene,
         imp: &Value,
         ids: &mut FileIdAllocator,
+        animated_user_properties: &[AnimatedUserProperty],
     ) -> (Vec<ModelClip>, Vec<String>) {
         let fps = if scene.settings.frames_per_second > 0.0 {
             scene.settings.frames_per_second
@@ -2582,6 +2608,42 @@ impl<'a> Builder<'a> {
                     .filter_map(|c| c.keys.last().map(|k| k.time * span));
                 events.chain(keys).fold(length, f32::max)
             };
+            let mut parameters: Vec<ParameterCurve> = range
+                .parameters
+                .iter()
+                .map(|c| ParameterCurve {
+                    keys: c
+                        .keys
+                        .iter()
+                        .map(|k| CurveKey {
+                            time: k.time * span,
+                            in_slope: if span > 0.0 { k.in_slope / span } else { 0.0 },
+                            out_slope: if span > 0.0 { k.out_slope / span } else { 0.0 },
+                            ..*k
+                        })
+                        .collect(),
+                    ..c.clone()
+                })
+                .collect();
+            if !range.preview && !empty && !animated_user_properties.is_empty() {
+                let take_name = stack.element.name.as_ref();
+                let rel_start = (start - time_begin).max(0.0) as f32;
+                let rel_end = (end - time_begin).max(rel_start as f64) as f32;
+                for ap in animated_user_properties {
+                    if ap.take != take_name {
+                        continue;
+                    }
+                    let keys = descriptions::slice_curve_keys(&ap.keys, rel_start, rel_end);
+                    if !keys.is_empty() {
+                        parameters.push(ParameterCurve {
+                            name: ap.name.clone(),
+                            keys,
+                            pre_infinity: 2,
+                            post_infinity: 2,
+                        });
+                    }
+                }
+            }
             clips.push(ModelClip {
                 file_id: file_id.into(),
                 name: range.name,
@@ -2604,23 +2666,7 @@ impl<'a> Builder<'a> {
                         ..e.clone()
                     })
                     .collect(),
-                parameters: range
-                    .parameters
-                    .iter()
-                    .map(|c| ParameterCurve {
-                        keys: c
-                            .keys
-                            .iter()
-                            .map(|k| CurveKey {
-                                time: k.time * span,
-                                in_slope: if span > 0.0 { k.in_slope / span } else { 0.0 },
-                                out_slope: if span > 0.0 { k.out_slope / span } else { 0.0 },
-                                ..*k
-                            })
-                            .collect(),
-                        ..c.clone()
-                    })
-                    .collect(),
+                parameters,
                 mask: range.mask.clone(),
                 // A Humanoid clip's transform curves keep every frame under every compression.
                 smooth: every_frame || human,

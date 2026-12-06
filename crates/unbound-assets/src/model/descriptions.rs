@@ -577,3 +577,94 @@ fn extract_curve_keys(curve: &ufbx::AnimCurve, take_begin: f64) -> Vec<CurveKey>
     }
     keys
 }
+
+/// Evaluates a piecewise-linear curve at `t` (clamped to endpoints).
+fn eval_curve(keys: &[CurveKey], t: f32) -> f32 {
+    if keys.is_empty() {
+        return 0.0;
+    }
+    if t <= keys[0].time {
+        return keys[0].value;
+    }
+    let last = &keys[keys.len() - 1];
+    if t >= last.time {
+        return last.value;
+    }
+    for w in keys.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if t <= b.time {
+            let dt = b.time - a.time;
+            if dt.abs() <= 1e-6 {
+                return b.value;
+            }
+            let u = (t - a.time) / dt;
+            return a.value + (b.value - a.value) * u;
+        }
+    }
+    last.value
+}
+
+/// Slices a take-relative curve to `[clip_start, clip_end]` and shifts timestamps by `-clip_start`.
+pub fn slice_curve_keys(keys: &[CurveKey], clip_start: f32, clip_end: f32) -> Vec<CurveKey> {
+    if keys.is_empty() || clip_end < clip_start {
+        return Vec::new();
+    }
+    const EPS: f32 = 1e-5;
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let has_start = keys.iter().any(|k| (k.time - clip_start).abs() <= EPS);
+    if !has_start {
+        pts.push((0.0, eval_curve(keys, clip_start)));
+    }
+    for k in keys {
+        if k.time >= clip_start - EPS && k.time <= clip_end + EPS {
+            let t = (k.time - clip_start).max(0.0);
+            if pts.last().is_none_or(|&(pt, _)| (t - pt).abs() > EPS) {
+                pts.push((t, k.value));
+            }
+        }
+    }
+    let duration = (clip_end - clip_start).max(0.0);
+    if duration > EPS
+        && pts
+            .last()
+            .is_none_or(|&(pt, _)| (duration - pt).abs() > EPS)
+    {
+        pts.push((duration, eval_curve(keys, clip_end)));
+    }
+    let n = pts.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (t, v) = pts[i];
+        let in_slope = if i > 0 {
+            let dt = t - pts[i - 1].0;
+            if dt.abs() > 1e-6 {
+                (v - pts[i - 1].1) / dt
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let out_slope = if i + 1 < n {
+            let dt = pts[i + 1].0 - t;
+            if dt.abs() > 1e-6 {
+                (pts[i + 1].1 - v) / dt
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        out.push(CurveKey {
+            time: t,
+            value: v,
+            in_slope,
+            out_slope,
+            tangent_mode: 0,
+            weighted_mode: 0,
+            in_weight: 0.333_333_34,
+            out_weight: 0.333_333_34,
+        });
+    }
+    out
+}
