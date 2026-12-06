@@ -1507,6 +1507,9 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
     let exit = if test.graphics {
         // In a window, as a run: the renderer is installed before the session starts.
         unbound_app::initialize_display();
+        if project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0) {
+            unbound_app::initialize_keyboard();
+        }
         let (width, height) = unbound_app::fitted_window_size(width, height);
         let (shader_compiler, mut shader_roots, builtin_roots) =
             shader_setup(&project, &args.target);
@@ -1517,9 +1520,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 unbound_compat::ShaderKeywordRules::for_release(project.version),
             ),
         );
-        let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
-            && project.version.measured_family()
-                == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+        let ime_supported = ime_supported_for(project.version);
         if ime_supported {
             unbound_app::initialize_ime();
         }
@@ -1552,12 +1553,9 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         let code = *exit.lock().unwrap();
         code
     } else {
-        let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
-            && project.version.measured_family()
-                == Some(unbound_compat::MeasuredFamily::Unity6000_0);
-        if ime_supported {
-            // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
-            // warnings, with no windowed IME backend attached.
+        if ime_supported_for(project.version) {
+            // macOS and Linux 6000.0.71f1 batchmode keep composition empty and imeIsSelected false
+            // without warnings, with no windowed IME backend attached.
             unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
@@ -1733,10 +1731,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         if !run.snapshots.is_empty() {
             anyhow::bail!("--snapshot needs a window; it cannot be used with --headless");
         }
-        if (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
-            && project.version.measured_family()
-                == Some(unbound_compat::MeasuredFamily::Unity6000_0)
-        {
+        if ime_supported_for(project.version) {
             // macOS and Linux 6000.0.71f1 batchmode keep composition empty and imeIsSelected false
             // without warnings, with no windowed IME backend attached.
             unbound_runtime::ime::attach_silent_unavailable();
@@ -1795,8 +1790,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             unbound_compat::ShaderKeywordRules::for_release(project.version),
         ),
     );
-    let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
-        && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+    let ime_supported = ime_supported_for(project.version);
     if ime_supported && remote.is_none() {
         unbound_app::initialize_ime();
     }
@@ -1930,6 +1924,11 @@ mod stub_generation_tests {
         }
         assert!(report(&[]).ensure_complete().is_ok());
     }
+}
+
+fn ime_supported_for(version: unbound_compat::UnityVersion) -> bool {
+    (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
+        && version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
 }
 
 /// `unbound dump`: a binary serialized file's objects as JSON, one per line of the array.

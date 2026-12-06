@@ -771,6 +771,13 @@ namespace Unbound.Runtime
                     catch (Exception e) { Debug.LogException(e); }
                 }
             }
+            else if (lowLevel)
+            {
+                // When the last OnGUI behaviour is disabled or destroyed without changing
+                // GUIUtility.keyboardControl, clear GUIUtility.textFieldInput on Linux 6000.0.
+                Input.BeginImguiRepaint();
+                Input.EndImguiRepaint();
+            }
         }
 
         /// <summary>UI Toolkit's screen panels, drawn among the overlay canvases by sorting order (a

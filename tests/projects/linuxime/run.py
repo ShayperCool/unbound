@@ -65,13 +65,17 @@ def compare_records(ref, actual):
 
 def env_for(out, *, headless=False, engine=False, im_module=None):
     env = refresh_display_env(os.environ)
+    env.pop('XMODIFIERS', None)
+    env.pop('QT_IM_MODULE', None)
+    if im_module is not None:
+        env['GTK_IM_MODULE'] = im_module
+    else:
+        env.pop('GTK_IM_MODULE', None)
     env['LINUX_IME_OUT'] = str(out)
     if headless:
         env['LINUX_IME_HEADLESS'] = '1'
     if engine:
         env['LINUX_IME_ENGINE'] = '1'
-    if im_module is not None:
-        env['GTK_IM_MODULE'] = im_module
     return env
 
 

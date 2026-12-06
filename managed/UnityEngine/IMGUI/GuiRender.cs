@@ -910,7 +910,12 @@ namespace Unbound.Runtime
         static void RunFrame()
         {
             GuiRender.Clear();
-            if (!CollectOrder()) return;
+            if (!CollectOrder())
+            {
+                Input.BeginImguiRepaint();
+                Input.EndImguiRepaint();
+                return;
+            }
             GuiRender.Painting = true;
             // The target the pass begins with, once for the frame (a script that leaves another
             // active does not make it the pass's own for later calls).

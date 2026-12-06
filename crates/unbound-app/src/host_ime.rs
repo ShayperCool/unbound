@@ -227,18 +227,72 @@ fn is_x11_session_from(get: impl Fn(&str) -> Option<String>) -> bool {
     has("DISPLAY") && !has("WAYLAND_DISPLAY") && !has("WAYLAND_SOCKET")
 }
 
-/// Whether `XMODIFIERS` configures an external XIM server (such as `@im=ibus` or `@im=fcitx5`),
-/// rather than the built-in local compose table (`@im=local`, `@im=none`, `@im=`, or unset).
+/// Whether `XMODIFIERS` configures an external XIM server (such as `@im=ibus` or `@im=fcitx5`)
+/// that is actively registered on the current X11 display (`XIM_SERVERS` property on the root
+/// window with a live selection owner for `@server=<name>`). Returns `false` when `XMODIFIERS` is
+/// unset / `@im=local` / `@im=none` or when no XIM server owns `@server=<name>` on the display.
 #[cfg(target_os = "linux")]
-pub(crate) fn has_external_xim() -> bool {
-    has_external_xim_from(std::env::var("XMODIFIERS").ok().as_deref())
+pub(crate) fn has_active_external_xim() -> bool {
+    let env_val = std::env::var("XMODIFIERS").ok();
+    let Some(name) = external_xim_server_name(env_val.as_deref()) else {
+        return false;
+    };
+    is_xim_server_registered_on_x11(name)
+}
+
+#[cfg(target_os = "linux")]
+fn is_xim_server_registered_on_x11(server_name: &str) -> bool {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{AtomEnum, ConnectionExt as _},
+    };
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let server_atom_name = format!("@server={server_name}");
+    let Ok(server_cookie) = conn.intern_atom(true, server_atom_name.as_bytes()) else {
+        return false;
+    };
+    let Ok(list_cookie) = conn.intern_atom(true, b"XIM_SERVERS") else {
+        return false;
+    };
+    let Ok(server_reply) = server_cookie.reply() else {
+        return false;
+    };
+    let Ok(list_reply) = list_cookie.reply() else {
+        return false;
+    };
+    if server_reply.atom == 0 || list_reply.atom == 0 {
+        return false;
+    }
+    let Ok(owner_cookie) = conn.get_selection_owner(server_reply.atom) else {
+        return false;
+    };
+    let Ok(prop_cookie) =
+        conn.get_property(false, screen.root, list_reply.atom, AtomEnum::ATOM, 0, 1024)
+    else {
+        return false;
+    };
+    let Ok(owner_reply) = owner_cookie.reply() else {
+        return false;
+    };
+    if owner_reply.owner == 0 {
+        return false;
+    }
+    let Ok(prop_reply) = prop_cookie.reply() else {
+        return false;
+    };
+    prop_reply
+        .value32()
+        .is_some_and(|mut atoms| atoms.any(|atom| atom == server_reply.atom))
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn has_external_xim_from(xmodifiers: Option<&str>) -> bool {
-    let Some(raw) = xmodifiers else {
-        return false;
-    };
+fn external_xim_server_name(xmodifiers: Option<&str>) -> Option<&str> {
+    let raw = xmodifiers?;
     for part in raw.split('@').skip(1) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
@@ -251,10 +305,10 @@ fn has_external_xim_from(xmodifiers: Option<&str>) -> bool {
             && !name.eq_ignore_ascii_case("local")
             && !name.eq_ignore_ascii_case("none")
         {
-            return true;
+            return Some(name);
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -299,13 +353,13 @@ mod tests {
 
     #[test]
     fn external_xim_detection_distinguishes_local_and_configured_servers() {
-        assert!(!has_external_xim_from(None));
-        assert!(!has_external_xim_from(Some("")));
-        assert!(!has_external_xim_from(Some("@im=")));
-        assert!(!has_external_xim_from(Some("@im=local")));
-        assert!(!has_external_xim_from(Some("@im=none")));
-        assert!(has_external_xim_from(Some("@im=ibus")));
-        assert!(has_external_xim_from(Some("@im=fcitx5")));
-        assert!(has_external_xim_from(Some("@server=ibus")));
+        assert_eq!(external_xim_server_name(None), None);
+        assert_eq!(external_xim_server_name(Some("")), None);
+        assert_eq!(external_xim_server_name(Some("@im=")), None);
+        assert_eq!(external_xim_server_name(Some("@im=local")), None);
+        assert_eq!(external_xim_server_name(Some("@im=none")), None);
+        assert_eq!(external_xim_server_name(Some("@im=ibus")), Some("ibus"));
+        assert_eq!(external_xim_server_name(Some("@im=fcitx5")), Some("fcitx5"));
+        assert_eq!(external_xim_server_name(Some("@server=ibus")), Some("ibus"));
     }
 }

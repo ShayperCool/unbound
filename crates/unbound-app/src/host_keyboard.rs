@@ -7,23 +7,43 @@ use std::{
 };
 use x11rb::{
     connection::Connection as _,
-    protocol::{Event, xkb, xkb::ConnectionExt as _, xproto::ConnectionExt as _},
+    protocol::{Event, xkb, xkb::ConnectionExt as _, xproto, xproto::ConnectionExt as _},
     rust_connection::RustConnection,
 };
 
 static CONNECTION: Mutex<Option<RustConnection>> = Mutex::new(None);
-/// Active XKB layout's uncomposed `(unshifted, shifted)` character per Unity `KeyCode` (updated
-/// only on startup and XKB map changes; queried only on Linux X11 dead-key commits).
-static UNCOMPOSED_CHARS: Mutex<Option<HashMap<u16, (Option<char>, Option<char>)>>> =
-    Mutex::new(None);
+/// Per-XKB-group uncomposed `(unshifted, shifted)` characters keyed by Unity `KeyCode`, together
+/// with the active XKB group index and locked CapsLock state (updated on startup, XKB map changes,
+/// and `XkbStateNotify` without emitting Input System configuration events).
+struct UncomposedState {
+    groups: [HashMap<u16, (Option<char>, Option<char>)>; 4],
+    active_group: u8,
+    caps_locked: bool,
+}
+static UNCOMPOSED_STATE: Mutex<Option<UncomposedState>> = Mutex::new(None);
 const CORE_KEYBOARD: xkb::DeviceSpec = 256;
 
-/// Returns the active X11 XKB layout's uncomposed character for `unity_key` at the unshifted or
-/// shifted level, or `None` if unavailable or non-printable.
+/// Returns the active X11 XKB layout group's uncomposed character for `unity_key` at the
+/// effective shift/CapsLock level, or `None` if unavailable or non-printable.
 pub(crate) fn uncomposed_char(unity_key: u16, shifted: bool) -> Option<char> {
-    let map = UNCOMPOSED_CHARS.lock().unwrap();
-    let (unshifted, shift_ch) = map.as_ref()?.get(&unity_key).copied()?;
-    if shifted {
+    let guard = UNCOMPOSED_STATE.lock().unwrap();
+    let state = guard.as_ref()?;
+    let group_idx = usize::from(state.active_group).min(3);
+    let pair = state.groups[group_idx].get(&unity_key).copied()?;
+    resolve_uncomposed_char(pair, shifted, state.caps_locked)
+}
+
+fn resolve_uncomposed_char(
+    (unshifted, shift_ch): (Option<char>, Option<char>),
+    shifted: bool,
+    caps_locked: bool,
+) -> Option<char> {
+    let effective_shifted = if caps_locked && unshifted.is_some_and(char::is_alphabetic) {
+        !shifted
+    } else {
+        shifted
+    };
+    if effective_shifted {
         shift_ch.or(unshifted)
     } else {
         unshifted
@@ -31,9 +51,8 @@ pub(crate) fn uncomposed_char(unity_key: u16, shifted: bool) -> Option<char> {
 }
 
 pub(crate) fn initialize() {
-    let has_display = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
-    // Match the window backend's display selection. An empty variable does not select a backend.
-    if !has_display("DISPLAY") || has_display("WAYLAND_DISPLAY") || has_display("WAYLAND_SOCKET") {
+    // Match the window backend's X11 display selection (including `WINIT_UNIX_BACKEND=x11`).
+    if !crate::host_ime::is_x11_session() {
         return;
     }
     match connect() {
@@ -57,6 +76,14 @@ fn connect() -> Result<RustConnection> {
         | xkb::MapPart::KEY_BEHAVIORS
         | xkb::MapPart::VIRTUAL_MODS
         | xkb::MapPart::VIRTUAL_MOD_MAP;
+    let state_parts = xkb::StatePart::GROUP_STATE | xkb::StatePart::MODIFIER_LOCK;
+    let aux = xkb::SelectEventsAux {
+        state_notify: Some(xkb::SelectEventsAuxStateNotify {
+            affect_state: state_parts,
+            state_details: state_parts,
+        }),
+        ..Default::default()
+    };
     connection
         .xkb_select_events(
             CORE_KEYBOARD,
@@ -64,7 +91,7 @@ fn connect() -> Result<RustConnection> {
             mask,
             map_parts,
             map_parts,
-            &xkb::SelectEventsAux::default(),
+            &aux,
         )?
         .check()?;
     refresh(&connection)?;
@@ -73,6 +100,8 @@ fn connect() -> Result<RustConnection> {
 
 /// Input System configuration notifications are delivered before the next frame's key events.
 /// The X11 read is nonblocking. Map queries occur only when a change was received.
+/// Active group and CapsLock state notifications update only the uncomposed dead-key cache
+/// without altering Input System configuration state.
 pub(crate) fn configuration_events(events: &mut Vec<KeyEvent>) {
     let mut active = CONNECTION.lock().unwrap();
     let Some(connection) = active.as_ref() else {
@@ -85,6 +114,12 @@ pub(crate) fn configuration_events(events: &mut Vec<KeyEvent>) {
                 Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) | Event::MappingNotify(_),
             )) => {
                 events.push(KeyEvent::CONFIGURATION_CHANGED);
+            }
+            Ok(Some(Event::XkbStateNotify(state))) => {
+                if let Some(uncomposed) = UNCOMPOSED_STATE.lock().unwrap().as_mut() {
+                    uncomposed.active_group = u8::from(state.group);
+                    uncomposed.caps_locked = state.locked_mods.contains(xproto::ModMask::LOCK);
+                }
             }
             Ok(Some(_)) => continue,
             Ok(None) => break,
@@ -105,6 +140,7 @@ pub(crate) fn configuration_events(events: &mut Vec<KeyEvent>) {
 fn refresh(connection: &RustConnection) -> Result<()> {
     let state = connection.xkb_get_state(CORE_KEYBOARD)?.reply()?;
     let group = u8::from(state.group);
+    let caps_locked = state.locked_mods.contains(xproto::ModMask::LOCK);
     let names = connection
         .xkb_get_names(
             CORE_KEYBOARD,
@@ -154,7 +190,7 @@ fn refresh(connection: &RustConnection) -> Result<()> {
         .syms_rtrn
         .context("XKB did not return the key mapping")?;
     let mut labels = BTreeMap::new();
-    let mut uncomposed = HashMap::new();
+    let mut groups: [HashMap<u16, (Option<char>, Option<char>)>; 4] = Default::default();
     for (index, name) in names
         .value_list
         .key_names
@@ -170,10 +206,12 @@ fn refresh(connection: &RustConnection) -> Result<()> {
             continue;
         };
         if let Some(unity) = unity_key_from_xkb_name(name.name) {
-            let level0 = level_char(row, usize::from(group), 0);
-            let level1 = level_char(row, usize::from(group), 1);
-            if level0.is_some() || level1.is_some() {
-                uncomposed.insert(unity, (level0, level1));
+            for (g, map) in groups.iter_mut().enumerate() {
+                let level0 = level_char(row, g, 0);
+                let level1 = level_char(row, g, 1);
+                if level0.is_some() || level1.is_some() {
+                    map.insert(unity, (level0, level1));
+                }
             }
         }
         let Some(key) = input_system_key(name.name) else {
@@ -201,7 +239,11 @@ fn refresh(connection: &RustConnection) -> Result<()> {
             .to_string(),
         );
     }
-    *UNCOMPOSED_CHARS.lock().unwrap() = Some(uncomposed);
+    *UNCOMPOSED_STATE.lock().unwrap() = Some(UncomposedState {
+        groups,
+        active_group: group,
+        caps_locked,
+    });
     unbound_runtime::keyboard_config::publish(layout, labels);
     Ok(())
 }
@@ -317,5 +359,17 @@ mod tests {
         assert_eq!(unity_key_from_xkb_name(*b"SPCE"), Some(u16::from(b' ')));
         assert_eq!(unity_key_from_xkb_name(*b"AC11"), Some(u16::from(b'\'')));
         assert_eq!(unity_key_from_xkb_name(*b"FK01"), None);
+    }
+
+    #[test]
+    fn uncomposed_char_resolution_honors_shift_and_caps_lock() {
+        let letter = (Some('e'), Some('E'));
+        assert_eq!(resolve_uncomposed_char(letter, false, false), Some('e'));
+        assert_eq!(resolve_uncomposed_char(letter, true, false), Some('E'));
+        assert_eq!(resolve_uncomposed_char(letter, false, true), Some('E'));
+        assert_eq!(resolve_uncomposed_char(letter, true, true), Some('e'));
+        let digit = (Some('1'), Some('!'));
+        assert_eq!(resolve_uncomposed_char(digit, false, true), Some('1'));
+        assert_eq!(resolve_uncomposed_char(digit, true, true), Some('!'));
     }
 }
