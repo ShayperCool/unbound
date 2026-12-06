@@ -33,6 +33,7 @@ namespace Unbound.Runtime
             internal int RanFrame = -1;
             internal ulong Sequence;
             internal string OwnerCommandBufferName;
+            internal bool TrackedThisFrame;
             internal bool CreatedThisFrame;
             internal bool WaitedBeforeCreateThisFrame;
             internal bool PendingWaitAtEndOfFrame;
@@ -91,7 +92,7 @@ namespace Unbound.Runtime
             }
 
             bool firstRun = state.RanFrame < 0;
-            if (!state.CreatedThisFrame)
+            if (fence.m_FenceType != GraphicsFenceType.CPUSynchronisation && !state.CreatedThisFrame)
             {
                 state.CreatedThisFrame = true;
                 TrackForEndOfFrame(state);
@@ -125,8 +126,8 @@ namespace Unbound.Runtime
 
         static void TrackForEndOfFrame(State state)
         {
-            for (int i = 0; i < s_FrameStates.Count; i++)
-                if (ReferenceEquals(s_FrameStates[i], state)) return;
+            if (state.TrackedThisFrame) return;
+            state.TrackedThisFrame = true;
             s_FrameStates.Add(state);
         }
 
@@ -142,6 +143,7 @@ namespace Unbound.Runtime
                     Debug.LogError(
                         $"GPUFence: A WaitOnGPUFence command has been issued against a fence that has not completed and will not be created this frame, this will cause the GPU to hang. The fence should have been created by command buffer {owner}. Check that command buffer {owner} has been executed this frame \n");
                 }
+                state.TrackedThisFrame = false;
                 state.CreatedThisFrame = false;
                 state.WaitedBeforeCreateThisFrame = false;
                 state.PendingWaitAtEndOfFrame = false;
@@ -178,9 +180,13 @@ namespace Unbound.Runtime
             if (Native.GraphicsFenceCompleted() >= state.Sequence)
                 return true;
             // If running without a GPU renderer (headless/unit tests), there is no GPU queue to
-            // wait on; otherwise poll the device queue once to drain any pending callbacks on
-            // OpenGL Core / Vulkan.
+            // wait on; otherwise flush any buffered stream commands (so Command::SignalFence
+            // reaches the GPU worker even on same-frame polls for unmeasured release families)
+            // and poll the device queue once.
             if (!Native.IsReady)
+                return true;
+            GfxStream.Flush();
+            if (Native.GraphicsFenceCompleted() >= state.Sequence)
                 return true;
             try
             {

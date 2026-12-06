@@ -7476,7 +7476,8 @@ impl UnityRenderer {
         Arc::clone(&self.fence_completed)
     }
 
-    /// Signals a GPU graphics fence sequence after all prior submitted queue work completes.
+    /// Signals a GPU graphics fence sequence after all prior submitted queue work (including
+    /// pending `wgpu` staging buffer/texture writes) completes.
     /// On macOS Metal, commits a marker command buffer on the same `MTLCommandQueue` whose
     /// completion handler advances `fence_completed` atomically on Metal's completion thread.
     /// On OpenGL Core and Vulkan, registers a `wgpu::Queue::on_submitted_work_done` callback
@@ -7484,6 +7485,9 @@ impl UnityRenderer {
     pub(super) fn signal_graphics_fence(&mut self, sequence: u64) {
         use std::sync::atomic::Ordering;
         self.fence_issued = self.fence_issued.max(sequence);
+        // Commit any staged wgpu queue writes (write_buffer / write_texture) to the GPU queue
+        // strictly ahead of the fence marker on all backends including Metal.
+        self.queue.submit([]);
         #[cfg(target_os = "macos")]
         if let Some(signaler) = self.metal_fence_queue.as_ref()
             && signaler.signal(sequence, &self.fence_completed)
@@ -7491,7 +7495,6 @@ impl UnityRenderer {
             return;
         }
         let completed = Arc::clone(&self.fence_completed);
-        self.queue.submit([]);
         self.queue.on_submitted_work_done(move || {
             completed.fetch_max(sequence, Ordering::Release);
         });
