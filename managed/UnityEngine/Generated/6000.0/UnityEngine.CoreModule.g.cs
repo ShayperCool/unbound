@@ -915,7 +915,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] internal static bool AreLightProbesAllowed(global::UnityEngine.Renderer renderer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LightProbes.AreLightProbesAllowed"); return default; }
         [global::Unbound.Stub] internal static void CalculateInterpolatedLightAndOcclusionProbes_Internal(global::UnityEngine.Vector3[] positions, int positionsCount, global::UnityEngine.Rendering.SphericalHarmonicsL2[] lightProbes, global::UnityEngine.Vector4[] occlusionProbes) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LightProbes.CalculateInterpolatedLightAndOcclusionProbes_Internal"); }
-        [global::Unbound.Stub] public bool SetPositionsSelf(global::UnityEngine.Vector3[] positions, bool checkForDuplicatePositions) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LightProbes.SetPositionsSelf"); return default; }
         [global::Unbound.Stub] internal static int GetCount() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LightProbes.GetCount"); return default; }
     }
     unsafe partial struct LightProbesQuery

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Threading.Tasks;
+using Unbound.Runtime;
 using UnityEngine.Rendering;
 
 namespace UnityEngine
@@ -21,8 +23,12 @@ namespace UnityEngine
             internal int I0, I1, I2, I3;
             internal int N0, N1, N2, N3;
             /// <summary>Inner cells: rows of the matrix taking a point less the fourth probe to
-            /// the first three barycentric coordinates.</summary>
+            /// the first three barycentric coordinates. Outer cells: first three columns of the
+            /// 3x4 polynomial matrix.</summary>
             internal Vector3 R0, R1, R2;
+            /// <summary>Outer cells: fourth column of the 3x4 polynomial matrix (zero for inner
+            /// cells).</summary>
+            internal Vector3 T;
         }
 
         internal Vector3[] Positions = Array.Empty<Vector3>();
@@ -121,6 +127,24 @@ namespace UnityEngine
             OcclusionChannels = OcclusionChannels,
             Cells = Cells,
             HullRays = HullRays,
+            m_Min = m_Min,
+            m_Max = m_Max,
+            m_HasBounds = m_HasBounds,
+        };
+
+        /// <summary>A deep copy of positions, baked coefficients and occlusion for scene probe
+        /// instantiation or async tetrahedralization snapshots.</summary>
+        internal ProbeSet CloneData() => new ProbeSet
+        {
+            Positions = (Vector3[])Positions.Clone(),
+            Probes = (SphericalHarmonicsL2[])Probes.Clone(),
+            Baked = Baked,
+            Realtime = Realtime,
+            BakedAlone = BakedAlone != null ? (SphericalHarmonicsL2[])BakedAlone.Clone() : null,
+            Occlusion = (Vector4[])Occlusion.Clone(),
+            OcclusionChannels = OcclusionChannels != null ? (byte[])OcclusionChannels.Clone() : null,
+            Cells = (Cell[])Cells.Clone(),
+            HullRays = (Vector3[])HullRays.Clone(),
             m_Min = m_Min,
             m_Max = m_Max,
             m_HasBounds = m_HasBounds,
@@ -297,7 +321,12 @@ namespace UnityEngine
             // An outer cell: the hull triangle, its probes moved along their rays.
             Vector3 a = Positions[c.I0], b = Positions[c.I1], e = Positions[c.I2];
             Vector3 ra = Ray(c.I0), rb = Ray(c.I1), re = Ray(c.I2);
-            var normal = Vector3.Cross(b - a, e - a);
+            Vector3 e1 = b - a, e2 = e - a;
+            // For outward-oriented hull triangles, (e2 x e1) points outward.
+            Vector3 normal = new Vector3(
+                e1.z * e2.y - e1.y * e2.z,
+                e2.z * e1.x - e1.z * e2.x,
+                e2.x * e1.y - e2.y * e1.x);
             if (Vector3.Dot(normal, ra + rb + re) < 0f) normal = -normal;
             // Inside the hull: the inner cell across the triangle.
             if (Vector3.Dot(normal, p - a) < 0f)
@@ -306,13 +335,66 @@ namespace UnityEngine
                 w[3] = -1f;
                 return c.N3;
             }
-            float t = RayParameter(p, a, b, e, ra, rb, re);
+            float t = HasOuterMatrix(in c)
+                ? OuterRayParameter(in c, p)
+                : RayParameter(p, a, b, e, ra, rb, re);
             Vector3 ta = a + ra * t, tb = b + rb * t, te = e + re * t;
             Barycentric(p, ta, tb, te, out w[0], out w[1], out w[2]);
             w[3] = 0f;
             int least = w[0] < w[1] && w[0] < w[2] ? 0 : w[1] < w[2] ? 1 : 2;
             if (w[least] >= 0f) return index;
             return least switch { 0 => c.N0, 1 => c.N1, _ => c.N2 };
+        }
+
+        static bool HasOuterMatrix(in Cell c) =>
+            (c.R0 != Vector3.zero || c.R1 != Vector3.zero || c.R2 != Vector3.zero || c.T != Vector3.zero)
+            && float.IsFinite(c.R0.x) && float.IsFinite(c.R1.x) && float.IsFinite(c.R2.x) && float.IsFinite(c.T.x);
+
+        /// <summary>Evaluates an outer cell's precomputed 3x4 polynomial matrix at
+        /// <paramref name="p"/> and solves for the ray parameter t (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/lightprobes).</summary>
+        static float OuterRayParameter(in Cell c, Vector3 p)
+        {
+            float c0 = ((c.R0.x * p.x + c.R0.y * p.y) + c.R0.z * p.z) + c.T.x;
+            float c1 = ((c.R1.x * p.x + c.R1.y * p.y) + c.R1.z * p.z) + c.T.y;
+            float c2 = ((c.R2.x * p.x + c.R2.y * p.y) + c.R2.z * p.z) + c.T.z;
+            if (c.I3 == -1)
+            {
+                const double OneThird = 1.0 / 3.0;
+                const double TwoPi = 6.2831854820251465;
+                const double FourPi = 12.566370964050293;
+                double a = c0 * OneThird;
+                double pCoeff = c1 * OneThird - a * a;
+                double qCoeff = c2 * 0.5 + (a * a * a - a * c1 * 0.5);
+                double disc = pCoeff * pCoeff * pCoeff + qCoeff * qCoeff;
+                if (disc > 0.0)
+                {
+                    double r = Math.Sqrt(disc) - qCoeff;
+                    double u = r > 0.0 ? Math.Pow(r, OneThird) : r < 0.0 ? -Math.Pow(-r, OneThird) : 0.0;
+                    double root = u != 0.0 ? (-a - pCoeff / u) + u : -a;
+                    return (float)root;
+                }
+                double rad = Math.Sqrt(Math.Max(0.0, -pCoeff * pCoeff * pCoeff));
+                double phi = rad != 0.0 ? Math.Acos(Math.Clamp(-qCoeff / rad, -1.0, 1.0)) : 0.0;
+                double s = Math.Pow(rad, OneThird);
+                double factor = s != 0.0 ? s - pCoeff / s : 0.0;
+                double r0 = factor * Math.Cos(phi * OneThird) - a;
+                double r1 = factor * Math.Cos((phi + TwoPi) * OneThird) - a;
+                double r2 = factor * Math.Cos((phi + FourPi) * OneThird) - a;
+                double best = double.MaxValue;
+                if (r0 >= 0.0 && r0 < best) best = r0;
+                if (r1 >= 0.0 && r1 < best) best = r1;
+                if (r2 >= 0.0 && r2 < best) best = r2;
+                if (best == double.MaxValue) best = Math.Max(r0, Math.Max(r1, r2));
+                return (float)best;
+            }
+            if (MathF.Abs(c0) > 1e-5f)
+            {
+                float d = c1 * c1 - 4f * c0 * c2;
+                return d >= 0f ? (MathF.Sqrt(d) - c1) * (0.5f / c0) : 0f;
+            }
+            if (MathF.Abs(c1) > 1e-5f) return -c2 / c1;
+            return 0f;
         }
 
         Vector3 Ray(int probe) => probe < HullRays.Length ? HullRays[probe] : Vector3.zero;
@@ -382,20 +464,45 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Barycentric coordinates of <paramref name="p"/> on 3D triangle
+        /// (<paramref name="a"/>, <paramref name="b"/>, <paramref name="c"/>) by projecting onto
+        /// the coordinate plane orthogonal to the triangle normal's dominant axis (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/lightprobes).</summary>
         static void Barycentric(Vector3 p, Vector3 a, Vector3 b, Vector3 c, out float wa, out float wb, out float wc)
         {
-            Vector3 v0 = b - a, v1 = c - a, v2 = p - a;
-            float d00 = Vector3.Dot(v0, v0), d01 = Vector3.Dot(v0, v1), d11 = Vector3.Dot(v1, v1);
-            float d20 = Vector3.Dot(v2, v0), d21 = Vector3.Dot(v2, v1);
-            float denominator = d00 * d11 - d01 * d01;
-            if (Mathf.Abs(denominator) < 1e-12f)
+            Vector3 e1 = b - a, e2 = c - a;
+            float nx = e1.y * e2.z - e1.z * e2.y;
+            float ny = e1.z * e2.x - e1.x * e2.z;
+            float nz = e1.x * e2.y - e1.y * e2.x;
+            float ax = MathF.Abs(nx), ay = MathF.Abs(ny), az = MathF.Abs(nz);
+            float den, u0, u1;
+            if (ax >= ay && ax >= az)
+            {
+                den = nx;
+                u0 = (p.y - b.y) * (b.z - c.z) - (b.y - c.y) * (p.z - b.z);
+                u1 = (p.y - c.y) * (c.z - a.z) - (c.y - a.y) * (p.z - c.z);
+            }
+            else if (ay >= az)
+            {
+                den = -ny;
+                u0 = (p.x - b.x) * (b.z - c.z) - (b.x - c.x) * (p.z - b.z);
+                u1 = (p.x - c.x) * (c.z - a.z) - (c.x - a.x) * (p.z - c.z);
+            }
+            else
+            {
+                den = nz;
+                u0 = (p.x - b.x) * (b.y - c.y) - (b.x - c.x) * (p.y - b.y);
+                u1 = (p.x - c.x) * (c.y - a.y) - (c.x - a.x) * (p.y - c.y);
+            }
+            if (MathF.Abs(den) < 1e-12f)
             {
                 wa = 1f; wb = wc = 0f;
                 return;
             }
-            wb = (d11 * d20 - d01 * d21) / denominator;
-            wc = (d00 * d21 - d01 * d20) / denominator;
-            wa = 1f - wb - wc;
+            float inv = 1f / den;
+            wa = u0 * inv;
+            wb = u1 * inv;
+            wc = (1f - wa) - wb;
         }
 
         /// <summary>The probe set of a lighting data's `probes`.</summary>
@@ -447,6 +554,7 @@ namespace UnityEngine
                     R0 = new Vector3(m[0], m[1], m[2]),
                     R1 = new Vector3(m[4], m[5], m[6]),
                     R2 = new Vector3(m[8], m[9], m[10]),
+                    T = new Vector3(m[3], m[7], m[11]),
                 });
             }
             set.Cells = cells.ToArray();
@@ -491,25 +599,70 @@ namespace UnityEngine
     {
         /// <summary>The scene's own probes and cells.</summary>
         internal ProbeSet m_Self = ProbeSet.Empty;
-        /// <summary>What the probes interpolate with: the scene's own set, or all loaded scenes'.</summary>
+        /// <summary>The non-active or legacy set for this object (starts as <see cref="m_Self"/>;
+        /// cleared to empty on Single-load replacement).</summary>
         internal ProbeSet m_Set = ProbeSet.Empty;
+        /// <summary>True after <see cref="SetPositionsSelf"/> changed <see cref="m_Self"/>'s
+        /// positions so the next tetrahedralization rebuilds cells even when this scene is alone.</summary>
+        bool m_PositionsDirty;
+
+        /// <summary>The global tetrahedralized render probe set used by interpolation queries,
+        /// renderers and the active scene's <see cref="LightmapSettings.lightProbes"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/lightprobes async-perscene.jsonl).</summary>
+        static ProbeSet s_RenderSet = ProbeSet.Empty;
+
+        static readonly Queue<Task<ProbeSet>> s_PendingAsync = new Queue<Task<ProbeSet>>();
+
+        internal static ProbeSet CurrentRenderSet
+        {
+            get
+            {
+                if (!Compat.LightProbesRuntimeMeasured) return LightmapSettings.lightProbes?.m_Set ?? ProbeSet.Empty;
+                // Honor direct ProbeSet replacement on the active LightProbes object (e.g. ProbeGeometry).
+                if (LightmapSettings.lightProbes is { } active
+                    && !ReferenceEquals(active.m_Set, active.m_Self)
+                    && !ReferenceEquals(active.m_Set, ProbeSet.Empty))
+                    return active.m_Set;
+                return s_RenderSet;
+            }
+        }
+
+        internal static void SetRenderProbes(LightProbes probes) =>
+            s_RenderSet = probes != null ? probes.m_Set : ProbeSet.Empty;
+
+        ProbeSet ActiveSet => Compat.LightProbesRuntimeMeasured && ReferenceEquals(this, LightmapSettings.lightProbes)
+            ? CurrentRenderSet
+            : m_Set;
 
         LightProbes() { }
 
-        public Vector3[] positions => (Vector3[])m_Set.Positions.Clone();
-        public int count => m_Set.Positions.Length;
+        public Vector3[] positions => (Vector3[])ActiveSet.Positions.Clone();
+        public int count => ActiveSet.Positions.Length;
         public int countSelf => m_Self.Positions.Length;
-        public int cellCount => m_Set.Cells.Length;
+        public int cellCount => ActiveSet.Cells.Length;
         public int cellCountSelf => m_Self.Cells.Length;
 
         public SphericalHarmonicsL2[] bakedProbes
         {
-            get => m_Set.Baked ? (SphericalHarmonicsL2[])(m_Set.BakedAlone ?? m_Set.Probes).Clone() : Array.Empty<SphericalHarmonicsL2>();
+            get
+            {
+                var set = ActiveSet;
+                return set.Baked ? (SphericalHarmonicsL2[])(set.BakedAlone ?? set.Probes).Clone() : Array.Empty<SphericalHarmonicsL2>();
+            }
             set
             {
-                if (value == null || value.Length != m_Set.Positions.Length)
+                var target = ActiveSet;
+                if (value == null || value.Length != target.Positions.Length)
                 {
-                    Debug.LogError($"Coefficients array must have probeCount ({m_Set.Positions.Length}) elements.");
+                    Debug.LogError($"Coefficients array must have probeCount ({target.Positions.Length}) elements.");
+                    return;
+                }
+                if (Compat.LightProbesRuntimeMeasured)
+                {
+                    if (ReferenceEquals(this, LightmapSettings.lightProbes))
+                        s_RenderSet.SetBaked(value);
+                    else
+                        m_Set.SetBaked(value);
                     return;
                 }
                 m_Set.SetBaked(value);
@@ -529,19 +682,43 @@ namespace UnityEngine
             }
             set
             {
-                if (value == null || value.Length != m_Set.Probes.Length * 27)
+                var target = ActiveSet;
+                if (value == null || value.Length != target.Probes.Length * 27)
                 {
-                    Debug.LogError($"Coefficients array must have 27*probeCount ({m_Set.Probes.Length * 27}) elements.");
+                    Debug.LogError($"Coefficients array must have 27*probeCount ({target.Probes.Length * 27}) elements.");
                     return;
                 }
-                var probes = new SphericalHarmonicsL2[m_Set.Probes.Length];
+                var probes = new SphericalHarmonicsL2[target.Probes.Length];
                 for (int i = 0; i < probes.Length; i++)
                     for (int k = 0; k < 27; k++) probes[i][k / 9, k % 9] = value[i * 27 + k];
-                m_Set.SetBaked(probes);
+                bakedProbes = probes;
             }
         }
 
         public Vector3[] GetPositionsSelf() => (Vector3[])m_Self.Positions.Clone();
+
+        /// <summary>Replaces this object's own probe positions, optionally rejecting pairs closer
+        /// than 0.05 m, and raises <see cref="needsRetetrahedralization"/> on success (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/lightprobes async-perscene.jsonl).</summary>
+        public bool SetPositionsSelf(Vector3[] positions, bool checkForDuplicatePositions)
+        {
+            var next = positions ?? Array.Empty<Vector3>();
+            if (checkForDuplicatePositions && ProbeTetrahedralization.HasDuplicatePositions(next))
+            {
+                Debug.LogError("LightProbes.SetPositionsSelf failed because duplicate probe positions were found.");
+                return false;
+            }
+            if (next.Length != m_Self.Positions.Length)
+            {
+                Debug.LogError($"LightProbes.SetPositionsSelf failed because the number of positions ({next.Length}) does not match the number of light probes ({m_Self.Positions.Length}).");
+                return false;
+            }
+            m_Self.Positions = (Vector3[])next.Clone();
+            m_Self.UpdateBounds();
+            m_PositionsDirty = true;
+            needsRetetrahedralization?.Invoke();
+            return true;
+        }
 
         public static event Action lightProbesUpdated;
         public static event Action tetrahedralizationCompleted;
@@ -556,6 +733,9 @@ namespace UnityEngine
         /// membership: GetSharedLightProbesForScene answers it while the scene is valid, also during
         /// its sceneUnloaded (measured: tests/projects/lightprobes lifecycle.jsonl).</summary>
         static readonly Dictionary<int, LightProbes> s_Own = new Dictionary<int, LightProbes>();
+        /// <summary>Each scene's instantiated clone created by
+        /// <see cref="GetInstantiatedLightProbesForScene"/>, by scene handle.</summary>
+        static readonly Dictionary<int, LightProbes> s_Instantiated = new Dictionary<int, LightProbes>();
 
         /// <summary>
         /// The probes object last given to a project Lighting Data asset's baked probes, keyed by
@@ -601,6 +781,22 @@ namespace UnityEngine
         {
             s_Scenes.Clear();
             s_Own.Clear();
+            s_Instantiated.Clear();
+            s_RenderSet = ProbeSet.Empty;
+            s_PendingAsync.Clear();
+        }
+
+        internal static bool TryGetSharedForScene(int scene, out LightProbes probes) =>
+            s_Own.TryGetValue(scene, out probes);
+
+        internal static bool IsOwnedByRegisteredScene(LightProbes probes)
+        {
+            foreach (var entry in s_Own)
+            {
+                if (!ReferenceEquals(entry.Value, probes)) continue;
+                if (SceneRegistry.Get(new SceneHandle(entry.Key)) != null) return true;
+            }
+            return false;
         }
 
         /// <summary>A scene's baked probes as its lighting data (<paramref name="lightingData"/>,
@@ -622,14 +818,18 @@ namespace UnityEngine
         internal static void SceneLoaded(int scene, Unbound.Runtime.ObjectRef lightingData, LightProbes fresh)
         {
             var probes = Kept(scene, lightingData, fresh);
+            bool alreadyStaged = s_Scenes.Exists(s => s.Scene != scene && ReferenceEquals(s.Probes, probes));
             s_Scenes.RemoveAll(s => s.Scene == scene);
             s_Scenes.Add((scene, probes));
             s_Own[scene] = probes;
-            if (LightmapSettings.lightProbes == null)
+            s_Instantiated.Remove(scene);
+            if (LightmapSettings.FallbackLightProbes == null)
             {
+                s_RenderSet = probes.m_Self;
                 LightmapSettings.SetLightProbes(probes);
                 return;
             }
+            if (Compat.LightProbesRuntimeMeasured && alreadyStaged) return;
             needsRetetrahedralization?.Invoke();
         }
 
@@ -675,6 +875,7 @@ namespace UnityEngine
                 {
                     kept.m_Self = read.m_Self;
                     kept.m_Set = read.m_Set;
+                    kept.m_PositionsDirty = false;
                 }
                 if (!HandedOut(read)) Unbound.Runtime.ObjectRegistry.Unregister(read);
                 return kept;
@@ -685,11 +886,13 @@ namespace UnityEngine
 
         static bool InUse(LightProbes probes)
         {
-            if (ReferenceEquals(LightmapSettings.lightProbes, probes)) return true;
+            if (ReferenceEquals(LightmapSettings.lightProbes, probes) || ReferenceEquals(LightmapSettings.FallbackLightProbes, probes)) return true;
             foreach (var (_, loaded) in s_Scenes)
                 if (ReferenceEquals(loaded, probes)) return true;
             foreach (var own in s_Own.Values)
                 if (ReferenceEquals(own, probes)) return true;
+            foreach (var inst in s_Instantiated.Values)
+                if (ReferenceEquals(inst, probes)) return true;
             return false;
         }
 
@@ -712,12 +915,29 @@ namespace UnityEngine
         /// UnloadSceneAsync has returned; Unbound unloads within the call (an open gap).</summary>
         internal static void SceneUnloaded(int scene)
         {
-            if (s_Scenes.RemoveAll(s => s.Scene == scene) > 0) needsRetetrahedralization?.Invoke();
+            LightProbes removed = null;
+            int removedCount = 0;
+            for (int i = s_Scenes.Count - 1; i >= 0; i--)
+            {
+                if (s_Scenes[i].Scene != scene) continue;
+                removed = s_Scenes[i].Probes;
+                s_Scenes.RemoveAt(i);
+                removedCount++;
+            }
+            if (removedCount == 0) return;
+            if (Compat.LightProbesRuntimeMeasured && removed != null && s_Scenes.Exists(s => ReferenceEquals(s.Probes, removed)))
+                return;
+            needsRetetrahedralization?.Invoke();
         }
 
         /// <summary>Release the scene lookup after sceneUnloaded, without changing probe objects
         /// a caller kept or the current combined set.</summary>
-        internal static void SceneForgotten(int scene) => s_Own.Remove(scene);
+        internal static void SceneForgotten(int scene)
+        {
+            s_Own.Remove(scene);
+            s_Instantiated.Remove(scene);
+            LightmapSettings.SceneForgotten(scene);
+        }
 
         /// <summary>The probes object of loaded scene <paramref name="scene"/>, or null.</summary>
         internal static LightProbes OwnOf(int scene) => s_Own.TryGetValue(scene, out var own) ? own : null;
@@ -727,38 +947,74 @@ namespace UnityEngine
         /// destroyed its objects and before its sceneUnloaded (SceneManagerInternal.UnloadForSingleLoad):
         /// their probes leave the loaded set without needsRetetrahedralization, and the current
         /// probes, when they are one of those scenes' own, lose their combined set (count and
-        /// cellCount 0) but keep their own (countSelf, cellCountSelf). In the outgoing objects'
-        /// recorded OnDestroy snapshot they are still whole; at the outgoing sceneUnloaded they are
-        /// cleared. Only the OnDestroy snapshot is recorded; keeping the set through OnDisable
-        /// and every outgoing root's destruction is Unbound's placement within that window.
-        /// The incoming scene's probes then become the current ones as its lighting data
-        /// is read, before activeSceneChanged, again without an event (measured, Unity
-        /// 6000.0.71f1: tests/projects/lightprobes Reference lifecycle.jsonl, branch
-        /// t3/light-probes-lifecycle-2, commit f8516528, and creation-ownership.jsonl t1.a.iv; one
-        /// outgoing scene). With several outgoing scenes the same reset is applied once for all of
-        /// them: inferred, not measured.
+        /// cellCount 0) but keep their own (countSelf, cellCountSelf).
         /// </summary>
         internal static void SingleLoadReplacing()
         {
-            var current = LightmapSettings.lightProbes;
-            if (current != null && s_Scenes.Exists(s => s.Probes == current)) current.m_Set = ProbeSet.Empty;
+            s_PendingAsync.Clear();
+            var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
+            if (current != null && (s_Scenes.Exists(s => ReferenceEquals(s.Probes, current))
+                || s_Scenes.Exists(s => s_Own.TryGetValue(s.Scene, out var own) && ReferenceEquals(own, current))))
+            {
+                current.m_Set = ProbeSet.Empty;
+            }
+            s_RenderSet = ProbeSet.Empty;
             s_Scenes.Clear();
         }
 
+        static List<LightProbes> CollectStaged(bool deduplicateObjects)
+        {
+            var list = new List<LightProbes>(s_Scenes.Count);
+            for (int i = 0; i < s_Scenes.Count; i++)
+            {
+                var p = s_Scenes[i].Probes;
+                if (deduplicateObjects && list.Contains(p)) continue;
+                list.Add(p);
+            }
+            return list;
+        }
+
+        static ProbeSet BuildStaged(bool deduplicate)
+        {
+            var staged = CollectStaged(deduplicate);
+            if (staged.Count == 0)
+            {
+                var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
+                return current != null ? current.m_Self : ProbeSet.Empty;
+            }
+            if (staged.Count == 1 && !staged[0].m_PositionsDirty)
+                return staged[0].m_Self;
+            var sets = new List<ProbeSet>(staged.Count);
+            for (int i = 0; i < staged.Count; i++) sets.Add(staged[i].m_Self);
+            var combined = ProbeTetrahedralization.Combine(sets, deduplicate);
+            if (staged.Count == 1) staged[0].m_PositionsDirty = false;
+            return combined;
+        }
+
         /// <summary>The current probes take those of every loaded scene: a scene's own baked cells
-        /// when it is the only one, else all probes tetrahedralized together.</summary>
+        /// when it is the only one (and its positions are unmodified), else all probes
+        /// tetrahedralized together.</summary>
         static void Retetrahedralize()
         {
-            var current = LightmapSettings.lightProbes;
-            if (current == null) return;
-            if (s_Scenes.Count == 0 || (s_Scenes.Count == 1 && s_Scenes[0].Probes == current))
+            if (!Compat.LightProbesRuntimeMeasured)
             {
-                current.m_Set = current.m_Self;
+                var current = LightmapSettings.lightProbes;
+                if (current == null) return;
+                if (s_Scenes.Count == 0 || (s_Scenes.Count == 1 && s_Scenes[0].Probes == current && !current.m_PositionsDirty))
+                {
+                    current.m_Set = current.m_Self;
+                    s_RenderSet = current.m_Self;
+                    return;
+                }
+                var sets = new List<ProbeSet>(s_Scenes.Count);
+                foreach (var (_, probes) in s_Scenes) sets.Add(probes.m_Self);
+                var combined = ProbeTetrahedralization.Combine(sets, deduplicate: false);
+                current.m_Set = combined;
+                s_RenderSet = combined;
                 return;
             }
-            var sets = new List<ProbeSet>();
-            foreach (var (_, probes) in s_Scenes) sets.Add(probes.m_Self);
-            current.m_Set = ProbeTetrahedralization.Combine(sets);
+            if (LightmapSettings.lightProbes is { } active) active.m_Set = active.m_Self;
+            s_RenderSet = BuildStaged(deduplicate: true);
         }
 
         public static void Tetrahedralize()
@@ -767,12 +1023,52 @@ namespace UnityEngine
             tetrahedralizationCompleted?.Invoke();
         }
 
-        /// <summary>The probes change when the job completes, not at the call, and the call raises
-        /// no event (measured: tests/projects/lightprobes README, not in its Reference). In the
-        /// Editor the completion varies between runs, from within frames to much later, so it is
-        /// not recorded: completing on the next frame and raising tetrahedralizationCompleted then
-        /// are Unbound's choice, not measured.</summary>
-        public static void TetrahedralizeAsync() => CompleteLater();
+        /// <summary>Snapshots the currently staged scene probe sets at call time, builds their
+        /// tetrahedralization off the main thread, and applies the result and raises
+        /// <see cref="tetrahedralizationCompleted"/> during
+        /// <see cref="UnityEngine.PlayerLoop.EarlyUpdate.ExecuteMainThreadJobs"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/lightprobes
+        /// async-perscene.jsonl). Other release families keep the previous next-frame
+        /// fallback.</summary>
+        public static void TetrahedralizeAsync()
+        {
+            if (!Compat.LightProbesRuntimeMeasured)
+            {
+                CompleteLater();
+                return;
+            }
+            var staged = CollectStaged(deduplicateObjects: true);
+            if (staged.Count == 0)
+            {
+                var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
+                var snap = current != null ? current.m_Self.CloneData() : ProbeSet.Empty;
+                s_PendingAsync.Enqueue(Task.FromResult(snap));
+                return;
+            }
+            if (staged.Count == 1 && !staged[0].m_PositionsDirty)
+            {
+                s_PendingAsync.Enqueue(Task.FromResult(staged[0].m_Self.CloneData()));
+                return;
+            }
+            var snapshots = new List<ProbeSet>(staged.Count);
+            for (int i = 0; i < staged.Count; i++) snapshots.Add(staged[i].m_Self.CloneData());
+            s_PendingAsync.Enqueue(Task.Run(() => ProbeTetrahedralization.Combine(snapshots, deduplicate: true)));
+        }
+
+        /// <summary>Drains async tetrahedralization jobs queued before this point during
+        /// <see cref="UnityEngine.PlayerLoop.EarlyUpdate.ExecuteMainThreadJobs"/>.</summary>
+        internal static void ExecuteMainThreadJobs()
+        {
+            if (!Compat.LightProbesRuntimeMeasured || s_PendingAsync.Count == 0) return;
+            int pending = s_PendingAsync.Count;
+            for (int i = 0; i < pending; i++)
+            {
+                var task = s_PendingAsync.Dequeue();
+                if (LightmapSettings.lightProbes is { } active) active.m_Set = active.m_Self;
+                s_RenderSet = task.GetAwaiter().GetResult();
+                tetrahedralizationCompleted?.Invoke();
+            }
+        }
 
         static async void CompleteLater()
         {
@@ -781,32 +1077,48 @@ namespace UnityEngine
             tetrahedralizationCompleted?.Invoke();
         }
 
-        /// <summary>A scene's own probes while the scene is valid, also once it left the loaded
-        /// set; null for an invalid scene and for a scene still loading whose probes are not read
-        /// yet (measured: tests/projects/lightprobes lifecycle.jsonl). A loaded scene without baked
-        /// probes gets the current probes (not measured).</summary>
+        /// <summary>A scene's shared probes while the scene is valid, also once it left the loaded
+        /// set; null for an invalid scene, a scene still loading, or a scene without its own baked
+        /// probes under 6000.0 (measured: tests/projects/lightprobes lifecycle.jsonl and
+        /// async-perscene.jsonl). Unmeasured families keep the previous fallback.</summary>
         public static LightProbes GetSharedLightProbesForScene(SceneManagement.Scene scene)
         {
             if (!scene.IsValid()) return null;
             if (s_Own.TryGetValue(scene.handle, out var own)) return own;
-            // Preserve the existing fallback for a registered scene without its own bake.
-            // Single-load public isLoaded now becomes false before the internal loaded state
-            // changes. That new query answer does not measure a different probe fallback.
+            if (Compat.LightProbesRuntimeMeasured) return null;
             var data = scene.Data;
             return data != null && data.IsLoaded && data.LoadingState != SceneManagement.Scene.LoadingState.Loading
                 ? LightmapSettings.lightProbes : null;
         }
 
-        public static LightProbes GetInstantiatedLightProbesForScene(SceneManagement.Scene scene) => GetSharedLightProbesForScene(scene);
+        /// <summary>Returns a per-scene clone of <paramref name="scene"/>'s light probes, creating
+        /// and silently staging it on the first call without raising
+        /// <see cref="needsRetetrahedralization"/> or <see cref="lightProbesUpdated"/> and without
+        /// changing <see cref="GetSharedLightProbesForScene"/> or
+        /// <see cref="LightmapSettings.lightProbes"/> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/lightprobes async-perscene.jsonl). Unmeasured families forward to
+        /// <see cref="GetSharedLightProbesForScene"/>.</summary>
+        public static LightProbes GetInstantiatedLightProbesForScene(SceneManagement.Scene scene)
+        {
+            if (!Compat.LightProbesRuntimeMeasured) return GetSharedLightProbesForScene(scene);
+            if (!scene.IsValid()) return null;
+            if (s_Instantiated.TryGetValue(scene.handle, out var existing)) return existing;
+            if (!s_Own.TryGetValue(scene.handle, out var shared) || shared == null) return null;
+            var clonedSet = shared.m_Self.CloneData();
+            var clone = new LightProbes { name = shared.name, m_Self = clonedSet, m_Set = clonedSet };
+            s_Instantiated[scene.handle] = clone;
+            for (int i = 0; i < s_Scenes.Count; i++)
+                if (s_Scenes[i].Scene == scene.handle)
+                    s_Scenes[i] = (scene.handle, clone);
+            return clone;
+        }
 
-        static ProbeSet Current => LightmapSettings.lightProbes?.m_Set ?? ProbeSet.Empty;
-
-        /// <summary>The lighting at a point: the current probes interpolated, or the ambient probe
-        /// outside their bounds (also for a renderer: measured).</summary>
+        /// <summary>The lighting at a point: the current render probes interpolated, or the ambient
+        /// probe outside their bounds (also for a renderer: measured).</summary>
         public static void GetInterpolatedProbe(Vector3 position, Renderer renderer, out SphericalHarmonicsL2 probe)
         {
             int hint = renderer != null ? renderer.m_ProbeCell : -1;
-            if (!Current.Evaluate(position, ref hint, out probe, out _)) probe = RenderSettings.ambientProbe;
+            if (!CurrentRenderSet.Evaluate(position, ref hint, out probe, out _)) probe = RenderSettings.ambientProbe;
             if (renderer != null) renderer.m_ProbeCell = hint;
         }
 
@@ -818,30 +1130,40 @@ namespace UnityEngine
                 throw new ArgumentException(nameof(lightProbes), "Argument lightProbes has less elements than positions");
             if (occlusionProbes != null && occlusionProbes.Length < positions.Length)
                 throw new ArgumentException(nameof(occlusionProbes), "Argument occlusionProbes has less elements than positions");
-            Calculate(positions, positions.Length, lightProbes, occlusionProbes);
+            var set = CurrentRenderSet;
+            var ambient = RenderSettings.ambientProbe;
+            int hint = -1;
+            for (int i = 0; i < positions.Length; i++)
+            {
+                if (!set.Evaluate(positions[i], ref hint, out var sh, out var occlusion)) sh = ambient;
+                if (lightProbes != null) lightProbes[i] = sh;
+                if (occlusionProbes != null) occlusionProbes[i] = occlusion;
+            }
         }
 
         public static void CalculateInterpolatedLightAndOcclusionProbes(List<Vector3> positions, List<SphericalHarmonicsL2> lightProbes, List<Vector4> occlusionProbes)
         {
             if (positions == null) throw new ArgumentNullException(nameof(positions));
             if (lightProbes == null && occlusionProbes == null) throw new ArgumentException("Argument lightProbes and occlusionProbes cannot both be null.");
-            var shs = lightProbes != null ? new SphericalHarmonicsL2[positions.Count] : null;
-            var occlusion = occlusionProbes != null ? new Vector4[positions.Count] : null;
-            Calculate(positions.ToArray(), positions.Count, shs, occlusion);
-            if (lightProbes != null) { lightProbes.Clear(); lightProbes.AddRange(shs); }
-            if (occlusionProbes != null) { occlusionProbes.Clear(); occlusionProbes.AddRange(occlusion); }
-        }
-
-        static void Calculate(Vector3[] positions, int count, SphericalHarmonicsL2[] lightProbes, Vector4[] occlusionProbes)
-        {
-            var set = Current;
+            int count = positions.Count;
+            if (lightProbes != null)
+            {
+                lightProbes.Clear();
+                if (lightProbes.Capacity < count) lightProbes.Capacity = count;
+            }
+            if (occlusionProbes != null)
+            {
+                occlusionProbes.Clear();
+                if (occlusionProbes.Capacity < count) occlusionProbes.Capacity = count;
+            }
+            var set = CurrentRenderSet;
             var ambient = RenderSettings.ambientProbe;
             int hint = -1;
             for (int i = 0; i < count; i++)
             {
                 if (!set.Evaluate(positions[i], ref hint, out var sh, out var occlusion)) sh = ambient;
-                if (lightProbes != null) lightProbes[i] = sh;
-                if (occlusionProbes != null) occlusionProbes[i] = occlusion;
+                lightProbes?.Add(sh);
+                occlusionProbes?.Add(occlusion);
             }
         }
 
@@ -850,17 +1172,17 @@ namespace UnityEngine
         {
             if (coefficients == null || coefficients.Length < 27) throw new ArgumentException("Coefficients array must have 27 elements.", nameof(coefficients));
             int hint = -1;
-            if (!m_Set.Evaluate(position, ref hint, out var sh, out _)) sh = RenderSettings.ambientProbe;
+            if (!ActiveSet.Evaluate(position, ref hint, out var sh, out _)) sh = RenderSettings.ambientProbe;
             for (int k = 0; k < 27; k++) coefficients[k] = sh[k / 9, k % 9];
         }
 
         /// <summary>The probes blended at <paramref name="p"/> as a renderer gets them
         /// (<see cref="ProbeSet.Interpolate"/>).</summary>
-        internal bool Interpolate(Vector3 p, ref int cell, out SphericalHarmonicsL2 sh) => m_Set.Interpolate(p, ref cell, out sh);
+        internal bool Interpolate(Vector3 p, ref int cell, out SphericalHarmonicsL2 sh) => ActiveSet.Interpolate(p, ref cell, out sh);
 
-        internal bool Interpolate(Vector3 p, ref int cell, out SphericalHarmonicsL2 sh, out Vector4 occlusion) => m_Set.Interpolate(p, ref cell, out sh, out occlusion);
+        internal bool Interpolate(Vector3 p, ref int cell, out SphericalHarmonicsL2 sh, out Vector4 occlusion) => ActiveSet.Interpolate(p, ref cell, out sh, out occlusion);
 
-        internal bool IsOuterCell(int cell) => m_Set.IsOuterCell(cell);
+        internal bool IsOuterCell(int cell) => ActiveSet.IsOuterCell(cell);
 
         internal static LightProbes FromJson(JsonElement json) => FromSet(ProbeSet.FromJson(json));
 

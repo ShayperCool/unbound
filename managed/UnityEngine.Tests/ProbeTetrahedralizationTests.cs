@@ -400,5 +400,95 @@ namespace Unbound.Tests
             Assert.Equal(-1, hint);
             Assert.Equal(Vector4.one, occlusion);
         }
+
+        [Fact]
+        public void CombineDeduplicatesProbesCloserThanFiveCentimetersAndOverwritesWithLaterScene()
+        {
+            var first = new ProbeSet
+            {
+                Positions = Positions,
+                Probes = new UnityEngine.Rendering.SphericalHarmonicsL2[Positions.Length],
+                Occlusion = new Vector4[Positions.Length],
+                OcclusionChannels = new byte[Positions.Length],
+            };
+            var nearDup = new ProbeSet
+            {
+                Positions = Positions.Select(p => p + new Vector3(0.049f, 0f, 0f)).ToArray(),
+                Probes = new UnityEngine.Rendering.SphericalHarmonicsL2[Positions.Length],
+                Occlusion = new Vector4[Positions.Length],
+                OcclusionChannels = new byte[Positions.Length],
+            };
+            var farEnough = new ProbeSet
+            {
+                Positions = Positions.Select(p => p + new Vector3(0.051f, 0f, 0f)).ToArray(),
+                Probes = new UnityEngine.Rendering.SphericalHarmonicsL2[Positions.Length],
+                Occlusion = new Vector4[Positions.Length],
+                OcclusionChannels = new byte[Positions.Length],
+            };
+            for (int i = 0; i < Positions.Length; i++)
+            {
+                first.Probes[i][0, 0] = 1f;
+                first.Occlusion[i] = new Vector4(0.25f, 1f, 1f, 1f);
+                first.OcclusionChannels[i] = 1;
+                nearDup.Probes[i][0, 0] = 5f;
+                nearDup.Occlusion[i] = new Vector4(0.75f, 0.5f, 1f, 1f);
+                nearDup.OcclusionChannels[i] = 3;
+                farEnough.Probes[i][0, 0] = 9f;
+                farEnough.Occlusion[i] = Vector4.one;
+                farEnough.OcclusionChannels[i] = 15;
+            }
+
+            var merged = ProbeTetrahedralization.Combine(new List<ProbeSet> { first, nearDup }, deduplicate: true);
+            Assert.Equal(Positions.Length, merged.Positions.Length);
+            Assert.Equal(5f, merged.Probes[0][0, 0]);
+            Assert.Equal(new Vector4(0.75f, 0.5f, 1f, 1f), merged.Occlusion[0]);
+            Assert.Equal(3, merged.OcclusionChannels[0]);
+
+            var keptSeparate = ProbeTetrahedralization.Combine(new List<ProbeSet> { first, farEnough }, deduplicate: true);
+            Assert.Equal(Positions.Length * 2, keptSeparate.Positions.Length);
+            Assert.Equal(1f, keptSeparate.Probes[0][0, 0]);
+            Assert.Equal(9f, keptSeparate.Probes[Positions.Length][0, 0]);
+
+            Assert.True(ProbeTetrahedralization.HasDuplicatePositions(new[] { Vector3.zero, new Vector3(0.049f, 0f, 0f) }));
+            Assert.False(ProbeTetrahedralization.HasDuplicatePositions(new[] { Vector3.zero, new Vector3(0.051f, 0f, 0f) }));
+        }
+
+        [Fact]
+        public void BuildPopulatesOuterMatricesAndPlacesMeanCellFirst()
+        {
+            var set = new ProbeSet
+            {
+                Positions = Positions,
+                Probes = new UnityEngine.Rendering.SphericalHarmonicsL2[Positions.Length],
+                Occlusion = new Vector4[Positions.Length],
+            };
+            for (int i = 0; i < Positions.Length; i++)
+            {
+                set.Probes[i][0, 0] = Positions[i].x + Positions[i].y + Positions[i].z;
+                set.Occlusion[i] = Vector4.one;
+            }
+            ProbeTetrahedralization.Build(set);
+
+            // Cell 0 contains the mean probe position.
+            Vector3 mean = Vector3.zero;
+            foreach (var q in Positions) mean += q;
+            mean /= Positions.Length;
+            int hint = 0;
+            Assert.True(set.Evaluate(mean, ref hint, out _, out _));
+            Assert.Equal(0, hint);
+
+            // Outer cells have populated 3x4 polynomial matrices and evaluate across all axes.
+            var outer = set.Cells.Where(c => c.I3 < 0).ToArray();
+            Assert.NotEmpty(outer);
+            Assert.All(outer, c => Assert.True(c.I3 == -1 || c.I3 == -2));
+            Assert.All(outer, c => Assert.True(c.R0 != Vector3.zero || c.R1 != Vector3.zero || c.R2 != Vector3.zero || c.T != Vector3.zero));
+            foreach (var pt in new[] { new Vector3(8f, 1.3f, 0f), new Vector3(5f, 4f, 0f), new Vector3(5f, 1.3f, 3f) })
+            {
+                int cell = -1;
+                Assert.True(set.Interpolate(pt, ref cell, out var sh));
+                Assert.True(set.IsOuterCell(cell));
+                Assert.True(float.IsFinite(sh[0, 0]));
+            }
+        }
     }
 }

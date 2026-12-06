@@ -145,10 +145,12 @@ namespace Unbound.Tests
         }
 
         /// <summary>
-        /// Inferred, not measured: a second loaded version of a scene shares its object. Guards: an
-        /// object in use keeps its data, so the current probes do not change before the next
-        /// tetrahedralization, and the additive load still raises needsRetetrahedralization (Manual
-        /// 6000.0 "Load Light Probes in multiple scenes"; measured: lifecycle.jsonl rows 3-6).
+        /// Measured on Unity 6000.0.71f1 (tests/projects/lightprobes Reference async-perscene.jsonl
+        /// part5.shared_ref.*): a second loaded version of a scene shares its object and increments
+        /// its staging reference count without raising needsRetetrahedralization or changing the
+        /// current set; unloading one copy keeps it staged without raising needsRetetrahedralization
+        /// until the last copy unloads. Other release families retain the previous unmeasured
+        /// needsRetetrahedralization on every additive load.
         /// </summary>
         [Fact]
         public void AdditiveLoadOfALoadedSceneSharesItsObjectWithoutChangingTheCurrentSet()
@@ -170,11 +172,19 @@ namespace Unbound.Tests
                 var secondScene = scenes.Loaded("Twice", path);
                 LightProbes.SceneLoaded(secondScene.Handle.Value, data, Tetrahedralized(MainBox, 1f));
 
-                Assert.Equal(new[] { "needs" }, events);
+                if (Compat.LightProbesRuntimeMeasured) Assert.Empty(events);
+                else Assert.Equal(new[] { "needs" }, events);
                 Assert.Same(shared, LightmapSettings.lightProbes);
                 Assert.Same(shared, LightProbes.GetSharedLightProbesForScene(new Scene(firstScene.Handle)));
                 Assert.Same(shared, LightProbes.GetSharedLightProbesForScene(new Scene(secondScene.Handle)));
                 Assert.Equal((8, 8, cells, cells), (shared.count, shared.countSelf, shared.cellCount, shared.cellCountSelf));
+
+                events.Clear();
+                LightProbes.SceneUnloaded(secondScene.Handle.Value);
+                if (Compat.LightProbesRuntimeMeasured) Assert.Empty(events);
+                else Assert.Equal(new[] { "needs" }, events);
+                LightProbes.SceneUnloaded(firstScene.Handle.Value);
+                Assert.Equal(Compat.LightProbesRuntimeMeasured ? new[] { "needs" } : new[] { "needs", "needs" }, events);
             }
             finally
             {
@@ -425,7 +435,10 @@ namespace Unbound.Tests
                 Assert.Same(replacement, ObjectRegistry.FindById(replacement.GetInstanceID()));
 
                 var unbaked = scenes.Loaded("Unbaked", UniqueScenePath());
-                Assert.Same(LightmapSettings.lightProbes, LightProbes.GetSharedLightProbesForScene(new Scene(unbaked.Handle)));
+                if (Compat.LightProbesRuntimeMeasured)
+                    Assert.Null(LightProbes.GetSharedLightProbesForScene(new Scene(unbaked.Handle)));
+                else
+                    Assert.Same(LightmapSettings.lightProbes, LightProbes.GetSharedLightProbesForScene(new Scene(unbaked.Handle)));
                 Assert.Same(first, LightmapSettings.lightProbes);
             }
             finally
