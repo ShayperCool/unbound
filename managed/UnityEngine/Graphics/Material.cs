@@ -240,6 +240,7 @@ namespace UnityEngine
             internal bool m_InheritKeywords;
             internal SavedSheet m_Sheet;
             internal int? m_ProfilerLayoutVersion;
+            internal bool m_ProfilerPersistent;
             internal ProfilerExtraState m_ProfilerState;
             internal ProfilerStorage m_ProfilerStorage;
             internal Material m_ProfilerBlockSource;
@@ -2433,6 +2434,7 @@ namespace UnityEngine
         internal void RestoreUndoSnapshot(UndoSnapshot s)
         {
             if (s == null) return;
+            StopMeasuringPropertyStorage();
             m_Shader = s.Shader;
             m_State.m_UnresolvedShader = s.UnresolvedShader;
             m_State.m_ValidatedFloats = s.ValidatedFloats != null ? new Dictionary<int, (float, float)>(s.ValidatedFloats) : null;

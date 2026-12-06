@@ -82,6 +82,7 @@ namespace UnityEngine
                 && m_Shader != null && m_Shader.ProfilerPropertyLayout is not null && m_Keywords.Count == 0)
             {
                 m_State.m_ProfilerLayoutVersion = m_Shader.ProfilerLayoutVersion;
+                m_State.m_ProfilerPersistent = false;
                 m_State.m_ProfilerStorage = ProfilerStorage.Initialized;
                 m_State.m_ProfilerState = null;
             }
@@ -89,10 +90,11 @@ namespace UnityEngine
 
         void StartMeasuringCopiedMaterial(Material source, bool pending)
         {
-            if (!Compat.MaterialScalarMemoryMeasured || !source.TryGetProfilerPropertyLayout(out _)
+            if (!Compat.MaterialScalarMemoryMeasured || IsPersistentAsset || !source.TryGetProfilerPropertyLayout(out _)
                 || m_Shader == null || m_Shader.ProfilerPropertyLayout is null)
                 return;
             m_State.m_ProfilerLayoutVersion = m_Shader.ProfilerLayoutVersion;
+            m_State.m_ProfilerPersistent = false;
             m_State.m_ProfilerStorage = pending || m_Parent != null ? ProfilerStorage.Pending : ProfilerStorage.Initialized;
             m_State.m_ProfilerState = null;
             var srcExtra = source.m_State.m_ProfilerState;
@@ -124,7 +126,8 @@ namespace UnityEngine
 
         void StartMeasuringSerializedMaterial(List<string> yamlValidKeywords, List<string> yamlInvalidKeywords, bool hasLegacyKeywords)
         {
-            if (!Compat.MaterialScalarMemoryMeasured || m_Shader == null || m_Shader.ProfilerPropertyLayout is null)
+            if (!Compat.MaterialScalarMemoryMeasured || !IsPersistentAsset
+                || m_Shader == null || m_Shader.ProfilerPropertyLayout is null)
             {
                 StopMeasuringPropertyStorage();
                 return;
@@ -136,6 +139,7 @@ namespace UnityEngine
                 return;
             }
             m_State.m_ProfilerLayoutVersion = m_Shader.ProfilerLayoutVersion;
+            m_State.m_ProfilerPersistent = true;
             m_State.m_ProfilerStorage = ProfilerStorage.Pending;
             m_State.m_ProfilerState = null;
 
@@ -182,24 +186,14 @@ namespace UnityEngine
             }
         }
 
-        internal void OnBecamePersistentAsset()
-        {
-            if (!m_State.m_ProfilerLayoutVersion.HasValue) return;
-            ClearProfilerPropertyStorage();
-            var extra = m_State.m_ProfilerState;
-            if (extra == null) return;
-            int validCount = extra.ValidKeywords?.Count ?? 0;
-            int invalidCount = extra.InvalidKeywords?.Count ?? 0;
-            extra.ValidCapacity = validCount;
-            extra.ValidExtraCapacity = validCount;
-            extra.InvalidCapacity = invalidCount;
-            extra.SharedInvalidCapacity = 0;
-            extra.DisabledPassCapacity = 0;
-        }
-
         void ClearProfilerPropertyStorage()
         {
             if (!m_State.m_ProfilerLayoutVersion.HasValue) return;
+            if (m_State.m_ProfilerStorage == ProfilerStorage.DrawPrepared || m_State.m_ProfilerPersistent != IsPersistentAsset)
+            {
+                StopMeasuringPropertyStorage();
+                return;
+            }
             m_State.m_ProfilerStorage = ProfilerStorage.Pending;
             var extra = m_State.m_ProfilerState;
             if (extra == null) return;
@@ -216,6 +210,7 @@ namespace UnityEngine
         {
             if (!m_State.m_ProfilerLayoutVersion.HasValue) return;
             m_State.m_ProfilerLayoutVersion = null;
+            m_State.m_ProfilerPersistent = false;
             m_State.m_ProfilerState = null;
             m_State.m_ProfilerStorage = ProfilerStorage.Initialized;
         }
@@ -410,7 +405,8 @@ namespace UnityEngine
         void RecordProfilerShaderSwap(Shader previousShader, Shader nextShader)
         {
             if (!m_State.m_ProfilerLayoutVersion.HasValue) return;
-            if (!Compat.MaterialScalarMemoryMeasured || nextShader == null || nextShader.ProfilerPropertyLayout is not { } nextLayout)
+            if (m_State.m_ProfilerStorage == ProfilerStorage.DrawPrepared || m_State.m_ProfilerPersistent != IsPersistentAsset
+                || !Compat.MaterialScalarMemoryMeasured || nextShader == null || nextShader.ProfilerPropertyLayout is not { } nextLayout)
             {
                 StopMeasuringPropertyStorage();
                 return;
@@ -637,7 +633,9 @@ namespace UnityEngine
 
         bool TryGetProfilerPropertyLayout(out ShaderProfilerLayout layout)
         {
-            if (m_State.m_ProfilerLayoutVersion is { } version && m_Shader != null
+            if (m_State.m_ProfilerStorage != ProfilerStorage.DrawPrepared
+                && m_State.m_ProfilerPersistent == IsPersistentAsset
+                && m_State.m_ProfilerLayoutVersion is { } version && m_Shader != null
                 && m_Shader.ProfilerLayoutVersion == version && m_Shader.ProfilerPropertyLayout is { } current)
             {
                 layout = current;

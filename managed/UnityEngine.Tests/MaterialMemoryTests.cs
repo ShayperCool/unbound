@@ -425,6 +425,13 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class SingleShaderResolver : IReferenceResolver
+        {
+            readonly Shader m_Shader;
+            internal SingleShaderResolver(Shader shader) => m_Shader = shader;
+            public Object Resolve(ObjectRef reference, Type expected) => m_Shader;
+        }
+
         [Fact]
         public void VariantsKeywordsPassesSwapsAndPersistentAssetsFollowMeasuredRules()
         {
@@ -441,6 +448,7 @@ namespace UnityEngine.Tests
             var mat = new Material(richShader);
             var variant = new Material(mat);
             Material persistent = null;
+            Material runtimeFlipped = null;
             try
             {
                 Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(mat));
@@ -474,17 +482,28 @@ namespace UnityEngine.Tests
                 variant.parent = null;
                 Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(variant));
 
-                persistent = new Material(richShader);
-                persistent.IsPersistentAsset = true;
-                persistent.OnBecamePersistentAsset();
+                var body = TestYaml.DocumentBody("%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: LoadedRich\n  m_Shader: {fileID: 4800000, guid: 11111111111111111111111111111111, type: 3}\n");
+                persistent = new Material { IsPersistentAsset = true };
+                persistent.ReadSerialized(body, new SingleShaderResolver(richShader));
                 Assert.Equal(608, Profiler.GetRuntimeMemorySizeLong(persistent));
                 _ = persistent.GetFloat("_F");
                 Assert.Equal(1244, Profiler.GetRuntimeMemorySizeLong(persistent));
                 persistent.SetFloat("_AssetExtra", 1f);
                 Assert.Equal(1260, Profiler.GetRuntimeMemorySizeLong(persistent));
+
+                // Unmeasured persistence transitions (runtime material flipped persistent) stay unmeasured.
+                runtimeFlipped = new Material(richShader);
+                Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(runtimeFlipped));
+                runtimeFlipped.IsPersistentAsset = true;
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(runtimeFlipped));
             }
             finally
             {
+                if (runtimeFlipped != null)
+                {
+                    runtimeFlipped.IsPersistentAsset = false;
+                    Object.DestroyImmediate(runtimeFlipped);
+                }
                 if (persistent != null)
                 {
                     persistent.IsPersistentAsset = false;
@@ -497,6 +516,48 @@ namespace UnityEngine.Tests
                 ShaderDeclarations.s_CallForTests = null;
                 ShaderDeclarations.s_FrameForTests = null;
                 ShaderDeclarations.ResetForTests();
+            }
+        }
+
+        [Fact]
+        public void DrawPreparedAndUndoRestoredMaterialsStayUnmeasured()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string pairSource = "Shader \"Tests/MaterialMemoryPair2\" { Properties { _F (\"F\", Float) = 1 _G (\"G\", Float) = 2 } SubShader { Pass {} } }";
+            var shader = CreateShader(PlainShader);
+            var pairShader = CreateShader(pairSource, "Tests/MaterialMemoryPair2");
+            var source = new Material(shader);
+            var drawPrepared = Object.Instantiate(source);
+            var copyOfDrawPrepared = (Material)null;
+            var undoMat = new Material(shader);
+            try
+            {
+                Assert.Equal(1416, Profiler.GetRuntimeMemorySizeLong(drawPrepared));
+                drawPrepared.PrepareProfilerDraw();
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(drawPrepared));
+                drawPrepared.parent = source;
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(drawPrepared));
+                drawPrepared.parent = null;
+                drawPrepared.shader = pairShader;
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(drawPrepared));
+                drawPrepared.CopyPropertiesFromMaterial(source);
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(drawPrepared));
+                copyOfDrawPrepared = new Material(drawPrepared);
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(copyOfDrawPrepared));
+
+                var snap = undoMat.CaptureUndoSnapshot();
+                undoMat.SetFloat("_Extra", 2f);
+                undoMat.RestoreUndoSnapshot(snap);
+                Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(undoMat));
+            }
+            finally
+            {
+                Object.DestroyImmediate(undoMat);
+                Object.DestroyImmediate(copyOfDrawPrepared);
+                Object.DestroyImmediate(drawPrepared);
+                Object.DestroyImmediate(source);
+                Object.DestroyImmediate(pairShader);
+                Object.DestroyImmediate(shader);
             }
         }
 

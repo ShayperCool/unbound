@@ -17,7 +17,6 @@
     "managed/UnityEngine/Profiling/Profiling.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
-    "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/U2D/SpriteDataAccess.cs",
     "tests/projects/formatmapping/Assets/Scenes/",
     "tests/projects/formatmapping/Assets/Scenes.meta",
