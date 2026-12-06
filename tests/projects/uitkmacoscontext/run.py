@@ -47,11 +47,10 @@ def main():
         value_probe.verify_sealed_value_repeats(roots)
         expected_version = value_probe.unity_version()
         for root in roots:
-            values = {}
-            for line in (root/'capture'/value_probe.VALUES).read_text().splitlines():
-                if line.strip():
-                    row = json.loads(line)
-                    values[row['k']] = row['v']
+            try:
+                values = value_probe.read_values(root/'capture'/value_probe.VALUES)
+            except (ValueError, json.JSONDecodeError, KeyError, TypeError) as error:
+                raise SystemExit(f'{root}: invalid capture values: {error}') from error
             actual_profile = values.get('probe.profile')
             if actual_profile != args.profile:
                 raise SystemExit(f'{root}: captured profile {actual_profile!r} does not match --profile {args.profile!r}')
