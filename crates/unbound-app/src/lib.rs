@@ -144,6 +144,10 @@ struct Driver {
     /// after applying a measured warp at the end of the previous frame; delivered once on the next
     /// frame's `FrameInput` so input backends exclude the warp jump while keeping physical motion.
     applied_warp: Option<Vec2>,
+    /// Cumulative Quartz display-point jump `(new_qx - old_qx, new_qy - old_qy)` from locked macOS
+    /// warps since the last raw mouse motion event; subtracted once from the first non-zero locked
+    /// raw motion delta so Quartz's warp-induced delta jump is excluded while keeping real motion.
+    pending_locked_warp_jump: Option<Vec2>,
 }
 
 impl Driver {
@@ -278,6 +282,7 @@ pub fn run(
         warp_outside_warned: false,
         mac_warp_measured: options.mac_warp_measured,
         applied_warp: None,
+        pending_locked_warp_jump: None,
     });
     app.insert_resource(RunSettings {
         screenshot: options.screenshot.clone(),
@@ -525,6 +530,14 @@ fn drive(
         }
         driver.remote.key_events = events;
     }
+    let cursor_locked = cursors
+        .single()
+        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked);
+    let raw_motion = adjust_locked_raw_motion(
+        motion.delta,
+        cursor_locked,
+        &mut driver.pending_locked_warp_jump,
+    );
     let applied_warp = driver.applied_warp.take();
     let input = FrameInput {
         real_delta_time: dt,
@@ -544,8 +557,8 @@ fn drive(
         key_events: driver.key_events.as_ptr(),
         key_event_count: driver.key_events.len() as i32,
         paced: 1,
-        raw_motion_x: motion.delta.x,
-        raw_motion_y: motion.delta.y,
+        raw_motion_x: raw_motion.x,
+        raw_motion_y: raw_motion.y,
         raw_motion: 1,
         display_version: unbound_runtime::display::version(),
         ime_version: unbound_runtime::ime::version(),
@@ -586,6 +599,9 @@ fn drive(
                 driver.cursor_released = false;
             }
             driver.cursor = Some(cursor);
+            if options.grab_mode != CursorGrabMode::Locked {
+                driver.pending_locked_warp_jump = None;
+            }
             if let Some(warp) = warp
                 && let Ok(mut window) = windows.single_mut()
             {
@@ -594,13 +610,28 @@ fn drive(
                     .ok()
                     .map(host_pointer::PointerWindow::of)
                     .unwrap_or(host_pointer::PointerWindow::None);
-                driver.applied_warp = warp_cursor(
+                let locked = options.grab_mode == CursorGrabMode::Locked;
+                if let Some(outcome) = warp_cursor(
                     &mut window,
                     pointer_window,
                     warp,
                     driver.mac_warp_measured,
+                    locked,
                     &mut driver.warp_outside_warned,
-                );
+                ) {
+                    driver.applied_warp = Some(Vec2::new(
+                        outcome.landed_pixels.0 as f32,
+                        outcome.landed_pixels.1 as f32,
+                    ));
+                    if locked {
+                        let jump =
+                            Vec2::new(outcome.quartz_jump.0 as f32, outcome.quartz_jump.1 as f32);
+                        if jump != Vec2::ZERO {
+                            let prev = driver.pending_locked_warp_jump.unwrap_or(Vec2::ZERO);
+                            driver.pending_locked_warp_jump = Some(prev + jump);
+                        }
+                    }
+                }
             }
         } else if let Some(cursor) = &driver.cursor
             && (cursor.lock != 0 || !cursor.visible)
@@ -611,6 +642,7 @@ fn drive(
                 options.grab_mode = CursorGrabMode::None;
                 options.visible = true;
                 driver.cursor_released = true;
+                driver.pending_locked_warp_jump = None;
             } else if driver.cursor_released && buttons.just_pressed(MouseButton::Left) {
                 options.grab_mode = grab_mode(cursor.lock);
                 options.visible = cursor.visible;
@@ -711,27 +743,49 @@ impl CursorImages {
     }
 }
 
+/// Removes a macOS Quartz warp-induced displacement from the first non-zero locked raw-motion
+/// delta after a locked warp, preserving any genuine physical mouse motion in the same event.
+fn adjust_locked_raw_motion(
+    motion_delta: Vec2,
+    locked: bool,
+    pending_warp_jump: &mut Option<Vec2>,
+) -> Vec2 {
+    if !locked {
+        *pending_warp_jump = None;
+        return motion_delta;
+    }
+    if motion_delta == Vec2::ZERO {
+        return motion_delta;
+    }
+    if let Some(jump) = pending_warp_jump.take() {
+        return motion_delta - jump;
+    }
+    motion_delta
+}
+
 /// `Mouse.WarpCursorPosition`: Unity's screen coordinates (window pixels from the bottom left).
 /// On measured macOS families (`mac_warp_measured && warp.mac_measured`), warps directly through
 /// AppKit/CoreGraphics so coordinates outside the window and locked cursors are honored without
-/// re-associating mouse movement, returning the host-confirmed post-warp position (window pixels
-/// from the top left) for the next frame's delta baseline. Elsewhere (Linux and unmeasured macOS
-/// release families), Bevy moves the system's cursor when the window's cursor position changes,
-/// only to a position inside the window; one outside is reported (once) and not applied.
+/// re-associating a locked cursor (while still cancelling Quartz's local-event suppression on
+/// unlocked warps), returning the host-confirmed post-warp position and Quartz displacement.
+/// Elsewhere (Linux and unmeasured macOS release families), Bevy moves the system's cursor when
+/// the window's cursor position changes, only to a position inside the window; one outside is
+/// reported (once) and not applied.
 fn warp_cursor(
     window: &mut Window,
     pointer_window: host_pointer::PointerWindow,
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
+    locked: bool,
     warned: &mut bool,
-) -> Option<Vec2> {
+) -> Option<host_pointer::WarpOutcome> {
     warp_cursor_with(
         window,
         warp,
         mac_warp_measured,
+        locked,
         warned,
-        |x, y| host_pointer::warp(pointer_window, x, y),
-        || host_pointer::position(pointer_window),
+        |x, y, locked| host_pointer::warp(pointer_window, x, y, locked),
     )
 }
 
@@ -739,22 +793,14 @@ fn warp_cursor_with(
     window: &mut Window,
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
+    locked: bool,
     warned: &mut bool,
-    host_warp: impl FnOnce(f64, f64) -> Option<bool>,
-    host_position: impl FnOnce() -> Option<(f64, f64)>,
-) -> Option<Vec2> {
+    host_warp: impl FnOnce(f64, f64, bool) -> Option<Option<host_pointer::WarpOutcome>>,
+) -> Option<host_pointer::WarpOutcome> {
     let [x, y] = warp.position;
     if mac_warp_measured && warp.mac_measured {
-        match host_warp(x, y) {
-            Some(true) => {
-                let landed = host_position()
-                    .map(|(px, py)| Vec2::new(px as f32, py as f32))
-                    .unwrap_or_else(|| {
-                        Vec2::new(x as f32, (f64::from(window.physical_height()) - y) as f32)
-                    });
-                return Some(landed);
-            }
-            Some(false) => return None,
+        match host_warp(x, y, locked) {
+            Some(outcome) => return outcome,
             None => {}
         }
     }
@@ -997,6 +1043,7 @@ mod cursor_image_tests {
 #[cfg(test)]
 mod warp_cursor_tests {
     use super::*;
+    use host_pointer::WarpOutcome;
     use unbound_runtime::cursor::CursorWarp;
 
     fn test_window() -> Window {
@@ -1020,12 +1067,15 @@ mod warp_cursor_tests {
                 mac_measured: true,
             },
             false,
+            false,
             &mut warned,
-            |_, _| {
+            |_, _, _| {
                 host_called = true;
-                Some(true)
+                Some(Some(WarpOutcome {
+                    landed_pixels: (120.0, 280.0),
+                    quartz_jump: (0.0, 0.0),
+                }))
             },
-            || Some((120.0, 280.0)),
         );
         assert!(applied.is_none());
         assert!(!host_called);
@@ -1043,12 +1093,15 @@ mod warp_cursor_tests {
                 mac_measured: true,
             },
             false,
+            false,
             &mut warned,
-            |_, _| {
+            |_, _, _| {
                 host_called = true;
-                Some(true)
+                Some(Some(WarpOutcome {
+                    landed_pixels: (-40.0, 280.0),
+                    quartz_jump: (0.0, 0.0),
+                }))
             },
-            || Some((-40.0, 280.0)),
         );
         assert!(applied_out.is_none());
         assert!(!host_called);
@@ -1060,10 +1113,10 @@ mod warp_cursor_tests {
     }
 
     #[test]
-    fn measured_macos_path_warps_outside_window_and_returns_host_baseline() {
+    fn measured_macos_path_warps_outside_window_and_forwards_lock_state() {
         let mut window = test_window();
         let mut warned = false;
-        let mut warped_to = None;
+        let mut seen = None;
 
         let applied = warp_cursor_with(
             &mut window,
@@ -1072,15 +1125,24 @@ mod warp_cursor_tests {
                 mac_measured: true,
             },
             true,
+            true,
             &mut warned,
-            |x, y| {
-                warped_to = Some((x, y));
-                Some(true)
+            |x, y, locked| {
+                seen = Some((x, y, locked));
+                Some(Some(WarpOutcome {
+                    landed_pixels: (-40.0, -40.0),
+                    quartz_jump: (-120.0, -15.0),
+                }))
             },
-            || Some((-40.0, -40.0)),
         );
-        assert_eq!(warped_to, Some((-40.0, 400.0)));
-        assert_eq!(applied, Some(Vec2::new(-40.0, -40.0)));
+        assert_eq!(seen, Some((-40.0, 400.0, true)));
+        assert_eq!(
+            applied,
+            Some(WarpOutcome {
+                landed_pixels: (-40.0, -40.0),
+                quartz_jump: (-120.0, -15.0),
+            })
+        );
         assert!(!warned);
         // Never touches Bevy's window cursor position (which would re-associate a locked cursor on macOS).
         assert_eq!(window.physical_cursor_position(), None);
@@ -1098,9 +1160,9 @@ mod warp_cursor_tests {
                 mac_measured: true,
             },
             true,
+            false,
             &mut warned,
-            |_, _| None,
-            || None,
+            |_, _, _| None,
         );
         assert!(applied.is_none());
         assert!(!warned);
@@ -1108,5 +1170,38 @@ mod warp_cursor_tests {
             window.physical_cursor_position(),
             Some(Vec2::new(200.0, 260.0))
         );
+    }
+
+    #[test]
+    fn locked_raw_motion_subtracts_quartz_warp_jump_once_and_preserves_physical_motion() {
+        let mut pending = Some(Vec2::new(120.0, -15.0));
+
+        // Stationary frames keep pending jump until the first non-zero AppKit motion event arrives.
+        assert_eq!(
+            adjust_locked_raw_motion(Vec2::ZERO, true, &mut pending),
+            Vec2::ZERO
+        );
+        assert_eq!(pending, Some(Vec2::new(120.0, -15.0)));
+
+        // First motion event carries warp jump (120, -15) + physical motion (12, -7) = (132, -22).
+        assert_eq!(
+            adjust_locked_raw_motion(Vec2::new(132.0, -22.0), true, &mut pending),
+            Vec2::new(12.0, -7.0)
+        );
+        assert_eq!(pending, None);
+
+        // Subsequent motion events pass through unchanged.
+        assert_eq!(
+            adjust_locked_raw_motion(Vec2::new(5.0, -3.0), true, &mut pending),
+            Vec2::new(5.0, -3.0)
+        );
+
+        // Unlocking clears any unconsumed pending warp jump.
+        pending = Some(Vec2::new(50.0, 40.0));
+        assert_eq!(
+            adjust_locked_raw_motion(Vec2::new(4.0, 2.0), false, &mut pending),
+            Vec2::new(4.0, 2.0)
+        );
+        assert_eq!(pending, None);
     }
 }
