@@ -34,76 +34,35 @@ namespace UnityEngine
             internal List<Color32> Colors;
             internal float WidthRandom, ColorRandom;
             internal Vector3? BirthPosition;
+        }
 
-            /// <summary>Copies every field and point list from <paramref name="source"/> in place,
-            /// reusing this instance's buffers so repeated captures allocate nothing once warmed.</summary>
-            internal void CopyFrom(Trail source)
-            {
-                Lifetime = source.Lifetime;
-                Head = source.Head;
-                Color = source.Color;
-                Width = source.Width;
-                Age01 = source.Age01;
-                Orphan = source.Orphan;
-                Spent = source.Spent;
-                RenderPass = 0;
-                HeadTime = source.HeadTime;
-                Ribbon = source.Ribbon;
-                WidthRandom = source.WidthRandom;
-                ColorRandom = source.ColorRandom;
-                BirthPosition = source.BirthPosition;
-                Points.Clear();
-                for (int i = 0; i < source.Points.Count; i++) Points.Add(source.Points[i]);
-                Times.Clear();
-                for (int i = 0; i < source.Times.Count; i++) Times.Add(source.Times[i]);
-                if (source.Widths != null)
-                {
-                    Widths ??= new List<float>(source.Widths.Count);
-                    Widths.Clear();
-                    for (int i = 0; i < source.Widths.Count; i++) Widths.Add(source.Widths[i]);
-                }
-                else Widths?.Clear();
-                if (source.Colors != null)
-                {
-                    Colors ??= new List<Color32>(source.Colors.Count);
-                    Colors.Clear();
-                    for (int i = 0; i < source.Colors.Count; i++) Colors.Add(source.Colors[i]);
-                }
-                else Colors?.Clear();
-            }
+        internal struct CapturedTrailSlot
+        {
+            internal int Start;
+            internal int Count;
+            internal float HeadTime;
+            internal bool HasTrail;
         }
 
         /// <summary>What <c>GetTrails</c> captures: each particle's trail points by particle index,
-        /// for <c>SetTrails</c>. Unity's <c>Trails</c> fields are internal (only <c>capacity</c> is
-        /// public), so this is Unbound's representation beside them.</summary>
+        /// stored in flat lists so presizing <see cref="Trails.capacity"/> avoids per-capture
+        /// allocations. Unity's <c>Trails</c> fields are internal (only <c>capacity</c> is public),
+        /// so this is Unbound's representation beside them.</summary>
         internal sealed class TrailCapture
         {
-            /// <summary>Copies of the particles' trails by particle index; null where a particle
-            /// had none.</summary>
-            internal readonly List<Trail> Slots = new List<Trail>();
-            /// <summary>Pooled copies reused across GetTrails(ref) calls on the same Trails buffer.</summary>
-            readonly Stack<Trail> m_Pool = new Stack<Trail>();
+            internal readonly List<CapturedTrailSlot> Slots = new List<CapturedTrailSlot>();
+            internal readonly List<Vector3> Points = new List<Vector3>();
+            internal readonly List<float> Times = new List<float>();
             /// <summary>The trail clock at the capture (point times are taken relative to it).</summary>
             internal double TrailTime;
             /// <summary>The storage dimensions captured for GetTrails/SetTrails.</summary>
             internal int StorageParticles, StoragePoints;
 
-            internal void RecycleAll()
+            internal void Reserve(int capacity)
             {
-                for (int i = 0; i < Slots.Count; i++)
-                {
-                    var trail = Slots[i];
-                    if (trail != null) m_Pool.Push(trail);
-                }
-                Slots.Clear();
-            }
-
-            internal Trail RentCopy(Trail source)
-            {
-                if (source == null) return null;
-                var copy = m_Pool.Count > 0 ? m_Pool.Pop() : new Trail();
-                copy.CopyFrom(source);
-                return copy;
+                if (Points.Capacity < capacity) Points.Capacity = capacity;
+                if (Times.Capacity < capacity) Times.Capacity = capacity;
+                if (Slots.Capacity < capacity) Slots.Capacity = capacity;
             }
         }
 
@@ -112,6 +71,13 @@ namespace UnityEngine
         /// refills it in place). Kept beside the struct so its fields stay as they are.</summary>
         static readonly global::System.Runtime.CompilerServices.ConditionalWeakTable<List<Vector4>, TrailCapture> s_TrailCaptures =
             new global::System.Runtime.CompilerServices.ConditionalWeakTable<List<Vector4>, TrailCapture>();
+
+        internal static void ReserveTrailCapture(List<Vector4> key, int capacity)
+        {
+            if (key == null) return;
+            var capture = s_TrailCaptures.GetOrCreateValue(key);
+            capture.Reserve(capacity);
+        }
 
         static TrailCapture CaptureOf(in Trails trailData) =>
             trailData.positions != null && s_TrailCaptures.TryGetValue(trailData.positions, out var capture) ? capture : null;
@@ -451,8 +417,11 @@ namespace UnityEngine
         /// particles). Its storage list must be set.</summary>
         internal void CaptureTrails(in Trails trailData)
         {
-            var capture = s_TrailCaptures.GetOrCreateValue(trailData.positions);
-            capture.RecycleAll();
+            if (!s_TrailCaptures.TryGetValue(trailData.positions, out var capture))
+                capture = s_TrailCaptures.GetOrCreateValue(trailData.positions);
+            capture.Slots.Clear();
+            capture.Points.Clear();
+            capture.Times.Clear();
             capture.TrailTime = m_TrailTime;
             capture.StorageParticles = m_TrailStorageParticles;
             capture.StoragePoints = m_TrailStoragePoints;
@@ -461,7 +430,25 @@ namespace UnityEngine
             {
                 int link = m_Particles[i].m_TrailId;
                 var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
-                capture.Slots.Add(capture.RentCopy(trail));
+                if (trail == null)
+                {
+                    capture.Slots.Add(default);
+                    continue;
+                }
+                int start = capture.Points.Count;
+                int count = trail.Points.Count;
+                for (int k = 0; k < count; k++)
+                {
+                    capture.Points.Add(trail.Points[k]);
+                    capture.Times.Add(trail.Times[k]);
+                }
+                capture.Slots.Add(new CapturedTrailSlot
+                {
+                    Start = start,
+                    Count = count,
+                    HeadTime = trail.HeadTime,
+                    HasTrail = true,
+                });
             }
         }
 
@@ -510,16 +497,19 @@ namespace UnityEngine
             for (int i = 0; i < n; i++)
             {
                 ref var p = ref m_Particles[i];
-                var source = capture.Slots[i];
-                if (source == null)
+                var slot = capture.Slots[i];
+                if (!slot.HasTrail)
                 {
                     p.m_TrailId = 0;
                     continue;
                 }
                 var trail = NewTrail(ref p);
-                trail.Points.AddRange(source.Points);
-                trail.Times.AddRange(source.Times);
-                trail.HeadTime = source.HeadTime;
+                for (int k = 0; k < slot.Count; k++)
+                {
+                    trail.Points.Add(capture.Points[slot.Start + k]);
+                    trail.Times.Add(capture.Times[slot.Start + k]);
+                }
+                trail.HeadTime = slot.HeadTime;
                 // A particle that only carries a fading trail keeps fading the restored one.
                 trail.Orphan = p.IsTrailCarrier;
                 trail.Spent = trail.Orphan && trail.Points.Count == 0;
@@ -589,11 +579,14 @@ namespace UnityEngine
             if (m_Trails.mode == ParticleSystemTrailMode.PerParticle)
             {
                 int pass = ++m_RenderPass;
+                bool refreshLiveHead = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
                 for (int i = 0; i < m_Count; i++)
                 {
                     int link = m_Particles[i].m_TrailId;
                     var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
                     if (trail == null || trail.RenderPass == pass) continue;
+                    if (refreshLiveHead && !m_Particles[i].IsTrailCarrier)
+                        trail.Head = TrailSpacePoint(m_Particles[i].m_Position);
                     trail.RenderPass = pass;
                     into.Add(trail);
                 }
