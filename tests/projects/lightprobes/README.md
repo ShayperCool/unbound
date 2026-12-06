@@ -426,11 +426,54 @@ Unity 6000.0 contracts checked for this work:
 
 * [Lightmapping.Tetrahedralize](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Lightmapping.Tetrahedralize.html)
 
+### Async tetrahedralization, per-scene instantiation, active empty scene, and runtime deduplication (`async-perscene.jsonl`)
+
+`AsyncPerScene/LightProbesAsyncPerScene.cs` (`run.py async-perscene`, `run.py async-perscene-publish`,
+`run.py async-perscene-unbound`, compared with `compare_async_perscene.py`) records 71 deterministic
+controls from two byte-identical Unity 6000.0.71f1 GPU Editor captures (Renderer: NVIDIA GeForce RTX 4060):
+
+* Active empty scene (`part1.*`): `GetSharedLightProbesForScene` and
+  `GetInstantiatedLightProbesForScene` return `null` for invalid scenes and unbaked scenes
+  (`CreateScene`). Activating an empty scene makes `LightmapSettings.lightProbes` `null` without
+  raising `needsRetetrahedralization` or `lightProbesUpdated`, while `GetInterpolatedProbe`,
+  `CalculateInterpolatedLightAndOcclusionProbes` and `LightProbesQuery` continue interpolating the
+  global render probes. Reactivating `Main` restores `LightmapSettings.lightProbes` to `Main`'s
+  shared `LightProbes`.
+* `TetrahedralizeAsync` timing and active-scene switching (`part2.*`): `TetrahedralizeAsync`
+  neither mutates render probes nor raises `tetrahedralizationCompleted` synchronously at the call;
+  completion fires inside `EarlyUpdate.ExecuteMainThreadJobs` with the combined 26 probes / 121
+  cells. Switching the active scene to `Extra` switches `LightmapSettings.lightProbes` to `Extra`'s
+  shared object, which reports the global combined `count`/`cellCount` (26 / 121) alongside its own
+  `countSelf`/`cellCountSelf` (8 / 22).
+* `GetInstantiatedLightProbesForScene` and `SetPositionsSelf` (`part3.*`): the first call per scene
+  creates and silently stages a distinct clone without raising `needsRetetrahedralization` or
+  `lightProbesUpdated` and without replacing `GetSharedLightProbesForScene` or
+  `LightmapSettings.lightProbes`; subsequent calls return the same clone. `SetPositionsSelf` on the
+  clone updates only the clone's own positions and raises `needsRetetrahedralization` while leaving
+  the shared object untouched, rejecting mismatched lengths and (when `checkForDuplicatePositions`
+  is true) pairs closer than 0.05 m.
+* `TetrahedralizeAsync` call-time snapshot (`part4.*`): shifting `Extra`'s instantiated positions by
+  +20 m, calling `TetrahedralizeAsync`, and immediately shifting them to +50 m before completion
+  produces +20 m when `EarlyUpdate.ExecuteMainThreadJobs` finishes, while a subsequent synchronous
+  `Tetrahedralize` picks up +50 m.
+* Runtime deduplication and shared-scene reference counting (`part5.*`): combining two scenes with
+  distinct `LightProbes` objects deduplicates probes strictly closer than 0.05 m (0 m and 0.04 m
+  stay at 18 probes / 73 cells; 0.06 m keeps 36 probes). Loading the same shared `LightProbes`
+  object a second time increments its staging reference count without raising
+  `needsRetetrahedralization`, and unloading one copy raises no event until the last copy unloads.
+
+Unbound matches 71/71 keys in `async-perscene.jsonl`, 583/625 keys in `probe.jsonl` (all 57600
+pixels of `probe.png` exact; exact `SphericalHarmonicsL2.AddDirectionalLight`, `AmbientMode.Trilight`
+2x2 cubemap projection, outer-cell 3x4 polynomial matrix evaluation with dominant-axis barycentric
+projection, and mean-cell search-start optimization in `ProbeTetrahedralization.Build`; the 42
+remaining combined-mesh keys are unspecified combined-mesh cell indices and float32 barycentric
+accumulation rounding), 141/298 in `geometry.jsonl`, and 28/31 in `lifecycle.jsonl`.
+
 ## Recorded residuals (suite gate)
 
 The suite passes the comparator this probe's residual list (`residuals*.json`, format in
 tests/residuals.py): each remaining difference is listed by key with its measured bounds and
 reason (docs/COMPATIBILITY_GAPS.md, cause table `lightprobes`), measured on the Linux NVIDIA OpenGL Core
-GPU on 2026-11-16. The strict comparison and its counts are printed as before; a difference that
+GPU. The strict comparison and its counts are printed as before; a difference that
 is not listed, or goes beyond its bounds, fails, and a listed key that matches again is named
 (NOW MATCHES) so that its entry can be withdrawn.

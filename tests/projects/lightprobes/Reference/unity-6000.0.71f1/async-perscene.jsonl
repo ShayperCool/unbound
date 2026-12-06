@@ -1,0 +1,72 @@
+{"k":"part1.main.counts","v":"18 18 73 73"}
+{"k":"part1.main.shared_is_global","v":"True"}
+{"k":"part1.invalid.shared","v":"True"}
+{"k":"part1.invalid.instantiated","v":"True"}
+{"k":"part1.empty.shared","v":"True"}
+{"k":"part1.empty.instantiated","v":"True"}
+{"k":"part1.empty_active.global_is_null","v":"True"}
+{"k":"part1.empty_active.needs_delta","v":"0"}
+{"k":"part1.empty_active.updated_delta","v":"0"}
+{"k":"part1.empty_active.interp_matches_main","v":"True"}
+{"k":"part1.empty_active.interp_matches_ambient","v":"False"}
+{"k":"part1.empty_active.calc_matches_main","v":"True"}
+{"k":"part1.empty_active.calc_occ","v":"1 1 1 1"}
+{"k":"part1.empty_active.query_has_cell","v":"True"}
+{"k":"part1.empty_active.query_matches_main","v":"True"}
+{"k":"part1.main_reactivated.global_is_shared0","v":"True"}
+{"k":"part1.main_reactivated.needs_delta","v":"0"}
+{"k":"part1.main_reactivated.updated_delta","v":"0"}
+{"k":"part2.additive.needs_delta","v":"1"}
+{"k":"part2.additive.counts_before_async","v":"18 18 73 73"}
+{"k":"part2.async.immediate_done_delta","v":"0"}
+{"k":"part2.async.immediate_counts","v":"18 18 73 73"}
+{"k":"part2.async.immediate_extra_hint","v":"-1"}
+{"k":"part2.async.completed","v":"1"}
+{"k":"part2.async.phase","v":"EarlyUpdate.ExecuteMainThreadJobs"}
+{"k":"part2.async.done_counts","v":"26 121"}
+{"k":"part2.async.counts_after","v":"26 18 121 73"}
+{"k":"part2.async.after_extra_has_cell","v":"True"}
+{"k":"part2.extra_active.global_is_extra_shared","v":"True"}
+{"k":"part2.extra_active.global_counts","v":"26 8 121 22"}
+{"k":"part2.main_active_again.global_is_main_shared","v":"True"}
+{"k":"part3.inst1.not_null","v":"True"}
+{"k":"part3.inst1.same_as_shared0","v":"False"}
+{"k":"part3.inst1.is_global","v":"False"}
+{"k":"part3.inst1.needs_delta","v":"0"}
+{"k":"part3.inst1.updated_delta","v":"0"}
+{"k":"part3.inst1.counts","v":"18 18 73 73"}
+{"k":"part3.shared_after.same_as_shared0","v":"True"}
+{"k":"part3.shared_after.same_as_inst1","v":"False"}
+{"k":"part3.inst2.same_as_inst1","v":"True"}
+{"k":"part3.inst2.needs_delta","v":"0"}
+{"k":"part3.inst2.updated_delta","v":"0"}
+{"k":"part3.setpos.ok","v":"True"}
+{"k":"part3.setpos.needs_delta","v":"1"}
+{"k":"part3.setpos.shared0_x0","v":"-1.87"}
+{"k":"part3.setpos.inst1_x0","v":"8.13"}
+{"k":"part3.setpos.global_x0_before_tet","v":"-1.87"}
+{"k":"part3.setpos.global_x0_after_tet","v":"8.13"}
+{"k":"part3.setpos.wrong_len","v":"False"}
+{"k":"part3.setpos.wrong_len_needs_delta","v":"0"}
+{"k":"part3.setpos.dup_checked","v":"False"}
+{"k":"part3.setpos.dup_checked_needs_delta","v":"0"}
+{"k":"part4.extra_inst.same_as_shared","v":"False"}
+{"k":"part4.snapshot.phase","v":"EarlyUpdate.ExecuteMainThreadJobs"}
+{"k":"part4.snapshot.count","v":"26"}
+{"k":"part4.snapshot.extra_x0","v":"24.17"}
+{"k":"part4.snapshot.extra_orig_x0","v":"4.17"}
+{"k":"part4.after_sync.extra_x0","v":"54.17"}
+{"k":"part5.main2.needs_delta","v":"1"}
+{"k":"part5.main2.shared_is_shared0","v":"True"}
+{"k":"part5.dup_0m.counts","v":"18 18 73 73"}
+{"k":"part5.dup_004m.counts","v":"18 18 73 73"}
+{"k":"part5.dup_006m.count","v":"36"}
+{"k":"part5.after_unload_main2.counts","v":"18 18 73 73"}
+{"k":"part5.shared_ref.load1_needs_delta","v":"1"}
+{"k":"part5.shared_ref.load2_needs_delta","v":"0"}
+{"k":"part5.shared_ref.both_counts","v":"26 18 121 73"}
+{"k":"part5.shared_ref.unload_first_needs_delta","v":"0"}
+{"k":"part5.shared_ref.after_one_unload_counts","v":"26 18 121 73"}
+{"k":"part5.shared_ref.unload_second_needs_delta","v":"1"}
+{"k":"part5.shared_ref.after_both_unload_counts","v":"18 18 73 73"}
+{"k":"complete","v":true}
