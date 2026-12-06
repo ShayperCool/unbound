@@ -777,11 +777,22 @@ namespace Unbound.Runtime
         /// (<see cref="Unbound.Runtime.Humanoid.HumanRootMotion.Idle"/>).</summary>
         bool HumanRootMotion(Animator animator, Unbound.Runtime.Humanoid.AnimatorHuman human, int count)
         {
+            HasDeferredBodyMotion = false;
+            DeferredBodyMotion = default;
             human.ClearMotion();
             if (!BlendHumanMotion(human, out var blended, allowAdditiveOverEmptyBase: true))
             {
-                human.IdleMotion(m_RootDeltaTime);
+                if (!(DeferOutput && Compat.AnimationStreamVelocityWrites)) human.IdleMotion(m_RootDeltaTime);
                 return false;
+            }
+            if (DeferOutput && Compat.AnimationStreamVelocityWrites)
+            {
+                // Playable outputs pending in the same frame blend over this controller's body
+                // motion before the Animator applies the combined root motion once.
+                HasDeferredBodyMotion = true;
+                DeferredBodyMotion = blended;
+                human.SetPoseMotion(blended);
+                return true;
             }
             human.ApplyMotion(blended, m_RootDeltaTime, out var rm);
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove) return true;

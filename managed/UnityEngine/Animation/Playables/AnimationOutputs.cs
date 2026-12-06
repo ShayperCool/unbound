@@ -375,6 +375,7 @@ namespace Unbound.Runtime.Playables
         /// weight times it, as before, while it takes no part in whether they fire.</summary>
         internal float OutputWeight = 1f;
         internal bool UsesMeasuredJobVelocities;
+        internal bool HasRootMotion;
         internal bool UsesMeasuredKinematicJobRoot;
         internal bool UsesMeasuredLayerJobRoot;
         internal PlayableOutputData ScriptedJobOutput;
@@ -432,6 +433,7 @@ namespace Unbound.Runtime.Playables
             e.DeltaTime = 0f;
             e.Seek = e.AutomaticFrame = e.RootMotion = e.ReferencePose = e.PlayableIK = e.Replay = false;
             e.UsesMeasuredJobVelocities = false;
+            e.HasRootMotion = false;
             e.UsesMeasuredKinematicJobRoot = false;
             e.UsesMeasuredLayerJobRoot = false;
             e.UsesDefaultHumanJobPose = false;
@@ -471,7 +473,10 @@ namespace Unbound.Runtime.Playables
                 // leave it unknown, so their root keeps the graph's root curves (Unbound does not
                 // compute it yet).
                 if (kind is ControllerKind controller) into.Motion = controller.RootMotion(this, into);
-                else if (!(kind is ClipKind || kind is MixerKind || kind is LayerMixerKind || kind is JobKind)) into.Motion = RootMotionStep.Unknown;
+                else if (!(kind is ClipKind || kind is MixerKind || kind is LayerMixerKind || kind is JobKind))
+                {
+                    if (!Compat.AnimationStreamVelocityWrites) into.Motion = RootMotionStep.Unknown;
+                }
                 return;
             }
             // Script and plain playables pass the stream of the input the traversal reaches through.
@@ -1067,16 +1072,22 @@ namespace Unbound.Runtime.Playables
             if (withController)
             {
                 // Start from the scene, then combine the controller pose it deferred this frame.
+                // When the attached controller is not deferred in this evaluation, humanoid curves
+                // start from default pose values (matches Unity 6000.0.71f1, playablemotion attachedCtrlHalf).
+                bool defer = animator.m_Player.DeferOutput;
                 foreach (var g in bindings.Groups)
                 {
                     if (!g.Alive) continue;
                     if (g.IsObject) result.Objects[g.First] = g.ReadObject();
+                    else if (Compat.AnimationStreamVelocityWrites && !defer && g.HumanCurve >= 0) continue;
                     else g.Read(result.Values, g.First);
                 }
-                if (animator.m_Player.DeferOutput)
+                if (defer)
                     animator.m_Player.CopyDeferredInto(result.Values, result.Animated, result.Objects, result.ObjectAnimated);
-                if (e.MotionMode == RootMotionMode.Compute && animator.m_Player.DeferOutput)
+                if (e.MotionMode == RootMotionMode.Compute && defer)
                     motion = RootMotionStep.FromVelocities(animator, motionDeltaTime, animator.velocity, animator.angularVelocity);
+                if (Compat.AnimationStreamVelocityWrites && e.MotionMode == RootMotionMode.Human && defer && animator.m_Player.HasDeferredBodyMotion)
+                    result.BodyMotion = animator.m_Player.DeferredBodyMotion;
             }
             foreach (var (o, dt, seek) in outputs)
             {
@@ -1089,8 +1100,9 @@ namespace Unbound.Runtime.Playables
                 var source = (o.Engine as AnimationOutputState)?.StreamSource ?? AnimationStreamSource.DefaultValues;
                 e.AdditiveBodyController = e.MotionMode == RootMotionMode.Human && e.m_ExplicitEvaluation
                     && o.Graph.UpdateMode == DirectorUpdateMode.Manual ? o.Source.Kind as ControllerKind : null;
-                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites && !animator.isHuman
+                e.UsesMeasuredJobVelocities = Compat.AnimationStreamVelocityWrites
                     && source != AnimationStreamSource.PreviousInputs;
+                e.HasRootMotion = animator.m_ApplyRootMotion || MoveCallbacks.Any(animator);
                 bool directManualHumanJob = e.MotionMode == RootMotionMode.Human && o.Graph.UpdateMode == DirectorUpdateMode.Manual
                     && o.Weight == 1f && source == AnimationStreamSource.DefaultValues && JobKind.HasSingleHumanClipInput(o.Source);
                 e.UsesMeasuredKinematicJobRoot = Compat.HumanStreamKinematicBodyRoot && directManualHumanJob;
@@ -1152,7 +1164,17 @@ namespace Unbound.Runtime.Playables
                 // Outputs blend their goals relative to their bodies (several outputs are unmeasured).
                 GoalsToBody(s, s.BodyMotion);
                 BlendOver(result, s, o.Weight);
-                result.BodyMotion = HumanRootMotion.Override(result.BodyMotion, s.BodyMotion, o.Weight);
+                if (Compat.AnimationStreamVelocityWrites)
+                {
+                    if (s.BodyMotion.HasMotion && o.Weight > 0f)
+                        result.BodyMotion = result.BodyMotion.HasMotion
+                            ? HumanRootMotion.Override(result.BodyMotion, s.BodyMotion, o.Weight)
+                            : HumanRootMotion.OverNoClip(s.BodyMotion, o.Weight);
+                }
+                else
+                {
+                    result.BodyMotion = HumanRootMotion.Override(result.BodyMotion, s.BodyMotion, o.Weight);
+                }
                 if (o.Weight > 0f && s.FootIK) result.FootIK = true;
                 result.ClipSampled |= s.ClipSampled;
                 result.JobRan |= s.JobRan;
@@ -1161,6 +1183,11 @@ namespace Unbound.Runtime.Playables
                     if (e.UsesDefaultHumanJobPose) result.DefaultHumanJobPose = true;
                     else Stubs.Ignored("Default humanoid pose of a no-input animation job",
                         "is unmeasured in this setup. The output keeps the existing pose and applies its writes");
+                }
+                else if (Compat.AnimationStreamVelocityWrites && animator.Human != null && animator.m_Player == null
+                    && s.JobRan && !s.ClipSampled && o.Weight > 0f && source == AnimationStreamSource.DefaultValues)
+                {
+                    result.DefaultHumanJobPose = true;
                 }
                 if (s.HasMassCenter && o.Weight >= 1f)
                 {
@@ -1257,6 +1284,20 @@ namespace Unbound.Runtime.Playables
                     if (!o.Source.HasConnectedOutput() && MixerKind.HumanMotionTree(source))
                         return RootMotionMode.Human;
                 }
+            }
+            if (Compat.AnimationStreamVelocityWrites)
+            {
+                bool hasPreviousInputs = false;
+                for (int i = 0; i < outputs.Count; i++)
+                {
+                    var o = outputs[i].Output;
+                    if (!o.Destroyed && (o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.PreviousInputs)
+                    {
+                        hasPreviousInputs = true;
+                        break;
+                    }
+                }
+                if (!hasPreviousInputs) return RootMotionMode.Human;
             }
             if (requested)
                 Stubs.Ignored(outputs.Count == 1 && outputs[0].Output.Source?.Kind is MixerKind
@@ -1530,6 +1571,7 @@ namespace Unbound.Runtime.Playables
             // moves it, as at a cut from a generic state to a humanoid one (6000.0.71f1,
             // tests/projects/humanoid genericCut.toHumanOff).
             else if (Mode == RootMotionMode.Human && !Animator.m_ApplyRootMotion && !MoveCallbacks.Any(Animator)) Animator.CaptureRootMotionPose();
+            else if (Compat.AnimationStreamVelocityWrites && Mode == RootMotionMode.Zero) Animator.CaptureRootMotionPose();
             RootWritten = true;
         }
 

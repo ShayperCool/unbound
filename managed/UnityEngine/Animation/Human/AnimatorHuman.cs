@@ -167,8 +167,9 @@ namespace Unbound.Runtime.Humanoid
         /// <summary>A clip's root motion between a state's previous and current times.</summary>
         internal void SampleMotion(AnimationClip clip, HumanClipMotion motion, in HumanClipMotionInput input, out HumanRootMotionSample sample)
         {
-            float previous = HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _);
-            float current = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _);
+            bool? loopOverride = input.OverrideLoopTime ? input.LoopTime : (bool?)null;
+            float previous = HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _, loopOverride);
+            float current = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _, loopOverride);
             clip.SampleHuman(previous, m_Previous);
             clip.SampleHuman(current, m_Current);
             HumanRootMotion.Evaluate(motion, input, m_Previous, m_Current, clip.HumanPresent, out sample);

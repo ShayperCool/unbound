@@ -1424,11 +1424,13 @@ namespace Unbound.Runtime
         // in masked TRS writes (6000.0.71f1, humanoid bone.masked*).
         internal static bool HumanStreamReadMasks => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Generic playable root motion and AnimationStream root-motion properties
+        /// <summary>Generic and humanoid playable root motion and AnimationStream root-motion properties
         /// (local-frame velocity/angularVelocity, sampled rootMotionPosition/rootMotionRotation,
         /// CopyAnimationStreamMotion, Euler root curves, NLERP override layers/outputs, additive
-        /// layers skipping root motion, and seek delta computation), measured on 6000.0.71f1
-        /// (streamvelocity, playablerootmotion).</summary>
+        /// layers skipping root motion, seek delta computation, AnimationOffsetPlayable,
+        /// AnimationMotionXToDeltaPlayable, AnimationRemoveScalePlayable, and composed humanoid
+        /// output graph shapes), measured on 6000.0.71f1
+        /// (streamvelocity, playablerootmotion, playablemotion).</summary>
         internal static bool AnimationStreamVelocityWrites => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Pose frame in a manual humanoid animation job on a kinematic body (humanoid bone.kinematicRoot).</summary>

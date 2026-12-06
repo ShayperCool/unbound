@@ -164,6 +164,11 @@ namespace Unbound.Runtime.Humanoid
         public float Speed;
         /// <summary>The state's cycle offset (added to the normalized time of a looping clip).</summary>
         public float CycleOffset;
+        /// <summary>When set (AnimationClipPlayable.SetOverrideLoopTime), <see cref="LoopTime"/>
+        /// overrides <see cref="HumanClipMotion.LoopTime"/>.</summary>
+        public bool OverrideLoopTime;
+        /// <summary>The overridden loop flag when <see cref="OverrideLoopTime"/> is set.</summary>
+        public bool LoopTime;
     }
 
     /// <summary>One evaluation of a humanoid clip's root motion (default settings).</summary>
@@ -301,9 +306,10 @@ namespace Unbound.Runtime.Humanoid
         /// looping clip takes the fraction of (time + cycle offsets) (negative times wrap into the
         /// cycle below), a non-looping one clamps the time to [0, 1] (cycle 0); playing backwards
         /// mirrors the fraction (1 − u) and negates the cycle.</summary>
-        public static float ClipTime(HumanClipMotion clip, float normalizedTime, float speed, float cycleOffset, out float cycle)
+        public static float ClipTime(HumanClipMotion clip, float normalizedTime, float speed, float cycleOffset, out float cycle,
+            bool? loopOverride = null)
         {
-            bool loop = clip.LoopTime;
+            bool loop = loopOverride ?? clip.LoopTime;
             bool reverse = MathF.CopySign(1f, speed) < 0f;
             float clamped = 0f;
             if (0f <= normalizedTime) clamped = normalizedTime;
@@ -375,8 +381,10 @@ namespace Unbound.Runtime.Humanoid
             // weight's share of its height).
             result.HasMotion = true;
 
-            float curTime = ClipTime(clip, input.Time, input.Speed, input.CycleOffset, out float cycle);
-            float prevTime = ClipTime(clip, input.PreviousTime, input.Speed, input.CycleOffset, out float prevCycle);
+            bool loop = input.OverrideLoopTime ? input.LoopTime : clip.LoopTime;
+            bool? loopOverride = input.OverrideLoopTime ? input.LoopTime : (bool?)null;
+            float curTime = ClipTime(clip, input.Time, input.Speed, input.CycleOffset, out float cycle, loopOverride);
+            float prevTime = ClipTime(clip, input.PreviousTime, input.Speed, input.CycleOffset, out float prevCycle, loopOverride);
 
             var cur = ReadRoot(current, present);
             var prev = ReadRoot(previous, present);
@@ -385,13 +393,13 @@ namespace Unbound.Runtime.Humanoid
 
             // The body relative to the motion.
             var curConj = M.QConj(curX.q);
-            var body = LoopBlend(clip, new Trs(M.QRotate(curConj, cur.t - curX.t), M.QMul(curConj, cur.q), F4.One3), curTime);
+            var body = LoopBlend(clip, new Trs(M.QRotate(curConj, cur.t - curX.t), M.QMul(curConj, cur.q), F4.One3), curTime, loopOverride);
             var prevConj = M.QConj(prevX.q);
-            var prevBody = LoopBlend(clip, new Trs(M.QRotate(prevConj, prev.t - prevX.t), M.QMul(prevConj, prev.q), F4.One3), prevTime);
+            var prevBody = LoopBlend(clip, new Trs(M.QRotate(prevConj, prev.t - prevX.t), M.QMul(prevConj, prev.q), F4.One3), prevTime, loopOverride);
 
             // The step: the previous motion to the current one, across the cycles a loop wrapped.
             F4 dt = F4.Zero, dq = F4.QIdentity;
-            if (clip.LoopTime)
+            if (loop)
             {
                 var c = CycleX(curX, clip.MotionStartX, clip.MotionStopX, (int)(cycle - prevCycle));
                 dt = M.QRotate(prevConj, c.t - prevX.t);
@@ -462,9 +470,10 @@ namespace Unbound.Runtime.Humanoid
         /// the time's fraction of the cycle of <see cref="HumanClipMotion.LoopBlendX"/> in its own
         /// frame, body · (u t, normalize(u q.xyz, q.w)) as generic loop pose turns rotations
         /// (measured, tests/projects/humanoid).</summary>
-        internal static Trs LoopBlend(HumanClipMotion clip, in Trs body, float time)
+        internal static Trs LoopBlend(HumanClipMotion clip, in Trs body, float time, bool? loopOverride = null)
         {
-            if (!clip.Settings.LoopBlend || !clip.LoopTime || !(clip.StopTime > clip.StartTime)) return body;
+            bool loop = loopOverride ?? clip.LoopTime;
+            if (!clip.Settings.LoopBlend || !loop || !(clip.StopTime > clip.StartTime)) return body;
             float u = (time - clip.StartTime) / (clip.StopTime - clip.StartTime);
             var d = clip.LoopBlendX;
             var q = d.q;

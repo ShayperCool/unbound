@@ -16,7 +16,7 @@ namespace Unbound.Runtime.Playables
         internal AnimationClip Clip;
         internal bool ApplyFootIK = true;
         internal bool ApplyPlayableIK;
-        internal bool RemoveStartOffset = true;
+        internal bool RemoveStartOffset = !Compat.AnimationStreamVelocityWrites;
         internal bool OverrideLoopTime;
         internal bool LoopTime;
         internal float SampleRate;
@@ -95,7 +95,10 @@ namespace Unbound.Runtime.Playables
                     human.SampleMotion(Clip, Clip.HumanClipMotion, new Unbound.Runtime.Humanoid.HumanClipMotionInput
                     {
                         Time = Normalized(node.Time),
-                        PreviousTime = Normalized(node.LastPlaying ? node.PreviousTime : node.Time), Speed = 1f,
+                        PreviousTime = Normalized(node.LastPlaying ? node.PreviousTime : node.Time),
+                        Speed = 1f,
+                        OverrideLoopTime = Compat.AnimationStreamVelocityWrites && OverrideLoopTime,
+                        LoopTime = LoopTime,
                     }, out into.BodyMotion);
                     m_LastBody = into.BodyMotion;
                 }
@@ -124,8 +127,13 @@ namespace Unbound.Runtime.Playables
                 into.Motion = motion;
                 m_LastMotion = motion;
             }
-            // Under root motion playables the root starts where the clip's first frame is removed.
-            if (e.RootMotion && RemoveStartOffset) RemoveStart(e, bound, into);
+            // Under AnimationMotionXToDeltaPlayable, clips write their motion pose into root channels
+            // (with optional start offset removal and root/human scale when root motion is active).
+            if (e.RootMotion)
+            {
+                if (Compat.AnimationStreamVelocityWrites) WriteMotionX(e, bound, into, wholeHuman, (float)ClipTime(t));
+                else if (RemoveStartOffset) RemoveStart(e, bound, into);
+            }
             AnimationEvaluation.CaptureRootPoseRotation(e, into);
             if (!e.ReferencePose && into.BodyMotion.HasMotion)
             {
@@ -275,6 +283,120 @@ namespace Unbound.Runtime.Playables
             }
             if (rot >= 0 && into.Animated[rot])
                 AnimationEvaluation.SetQ(into.Values, rot, inverse * AnimationEvaluation.Q(into.Values, rot));
+        }
+
+        /// <summary>Writes the clip's absolute motion pose into the stream's root position and
+        /// rotation channels when evaluated under <see cref="MotionXToDeltaKind"/> (measured on
+        /// Unity 6000.0.71f1, tests/projects/playablemotion m2d.* and remScale.*).</summary>
+        void WriteMotionX(AnimationEvaluation e, BoundClip bound, AnimStream into, bool wholeHuman, float clipTime)
+        {
+            var b = e.Bindings;
+            var root = e.Animator != null ? e.Animator.transform : (b.Root != null ? b.Root.transform : null);
+            if (root == null) return;
+            bool hasRootMotion = e.HasRootMotion;
+            var clipRootScale = Vector3.one;
+            if (hasRootMotion)
+            {
+                int sc = b.ChannelOf(root, "scale");
+                if (sc >= 0 && sc + 2 < into.FloatCount && (into.Animated[sc] || into.Animated[sc + 1] || into.Animated[sc + 2]))
+                {
+                    var ls = root.localScale;
+                    clipRootScale = new Vector3(
+                        into.Animated[sc] ? into.Values[sc] : ls.x,
+                        into.Animated[sc + 1] ? into.Values[sc + 1] : ls.y,
+                        into.Animated[sc + 2] ? into.Values[sc + 2] : ls.z);
+                }
+                else clipRootScale = root.localScale;
+            }
+            int pos = b.ChannelOf(root, "position");
+            int rot = b.ChannelOf(root, "rotation");
+            int euler = b.ChannelOf(root, "euler");
+
+            if (wholeHuman && into.BodyMotion.HasMotion)
+            {
+                var x = into.BodyMotion.Motion;
+                if (RemoveStartOffset) x = Unbound.Runtime.Humanoid.M.InvMul(Clip.HumanClipMotion.MotionStartX, x);
+                var p = new Vector3(x.t.x, x.t.y, x.t.z);
+                if (hasRootMotion) p = Vector3.Scale(p, clipRootScale) * e.Animator.humanScale;
+                var q = QuaternionMath.Normalize(new Quaternion(x.q.x, x.q.y, x.q.z, x.q.w));
+                if (pos >= 0 && pos + 2 < into.FloatCount)
+                {
+                    into.Values[pos] = p.x; into.Values[pos + 1] = p.y; into.Values[pos + 2] = p.z;
+                    for (int k = 0; k < 3; k++) into.Set(pos + k);
+                }
+                if (rot >= 0 && rot + 3 < into.FloatCount)
+                {
+                    AnimationEvaluation.SetQ(into.Values, rot, q);
+                    for (int k = 0; k < 4; k++) into.Set(rot + k);
+                    if (euler >= 0 && euler + 2 < into.FloatCount)
+                        for (int k = 0; k < 3; k++) into.Animated[euler + k] = false;
+                }
+                into.RootPoseRotation = q;
+                into.HasRootPoseRotation = true;
+                return;
+            }
+
+            bool hasMotionCurves = Clip.MotionCurves() != null;
+            bool bodyMoves = !hasMotionCurves && BodyMoves(e);
+            if (hasMotionCurves || bodyMoves)
+            {
+                var (mp, mq) = hasMotionCurves ? Clip.MotionPose(clipTime) : Clip.BodyMotionPose(clipTime);
+                if (pos >= 0 && pos + 2 < into.FloatCount)
+                {
+                    into.Values[pos] = mp.x; into.Values[pos + 1] = mp.y; into.Values[pos + 2] = mp.z;
+                    for (int k = 0; k < 3; k++) into.Set(pos + k);
+                }
+                if (rot >= 0 && rot + 3 < into.FloatCount)
+                {
+                    AnimationEvaluation.SetQ(into.Values, rot, mq);
+                    for (int k = 0; k < 4; k++) into.Set(rot + k);
+                }
+                into.RootPoseRotation = mq;
+                into.HasRootPoseRotation = true;
+            }
+            else if (rot >= 0 && rot + 3 < into.FloatCount && !into.Animated[rot]
+                && AnimationEvaluation.TryReadRootRotation(b, into, root, useBindDefaults: true, out var eq))
+            {
+                AnimationEvaluation.SetQ(into.Values, rot, eq);
+                for (int k = 0; k < 4; k++) into.Set(rot + k);
+                if (euler >= 0 && euler + 2 < into.FloatCount)
+                    for (int k = 0; k < 3; k++) into.Animated[euler + k] = false;
+                into.RootPoseRotation = eq;
+                into.HasRootPoseRotation = true;
+            }
+
+            if (RemoveStartOffset)
+            {
+                var (startPos, startRot) = RootPose(e, bound, Clip.StartTime, pos, rot, euler);
+                var inverse = Quaternion.Inverse(startRot);
+                if (pos >= 0 && pos + 2 < into.FloatCount && (into.Animated[pos] || into.Animated[pos + 1] || into.Animated[pos + 2]))
+                {
+                    var curPos = new Vector3(
+                        into.Animated[pos] ? into.Values[pos] : 0f,
+                        into.Animated[pos + 1] ? into.Values[pos + 1] : 0f,
+                        into.Animated[pos + 2] ? into.Values[pos + 2] : 0f);
+                    var rel = inverse * (curPos - startPos);
+                    into.Values[pos] = rel.x; into.Values[pos + 1] = rel.y; into.Values[pos + 2] = rel.z;
+                    for (int k = 0; k < 3; k++) into.Set(pos + k);
+                }
+                if (rot >= 0 && rot + 3 < into.FloatCount && into.Animated[rot])
+                {
+                    var relQ = QuaternionMath.Normalize(inverse * AnimationEvaluation.Q(into.Values, rot));
+                    AnimationEvaluation.SetQ(into.Values, rot, relQ);
+                    into.RootPoseRotation = relQ;
+                    into.HasRootPoseRotation = true;
+                }
+            }
+
+            if (hasRootMotion && pos >= 0 && pos + 2 < into.FloatCount
+                && (into.Animated[pos] || into.Animated[pos + 1] || into.Animated[pos + 2]))
+            {
+                float humanScale = e.Animator.Human != null ? e.Animator.humanScale : 1f;
+                var factor = clipRootScale * humanScale;
+                if (into.Animated[pos]) into.Values[pos] *= factor.x;
+                if (into.Animated[pos + 1]) into.Values[pos + 1] *= factor.y;
+                if (into.Animated[pos + 2]) into.Values[pos + 2] *= factor.z;
+            }
         }
 
         internal override void AfterWrite(AnimationEvaluation e, PlayableNode node)
@@ -537,24 +659,42 @@ namespace Unbound.Runtime.Playables
         }
 
         readonly Dictionary<int, (bool[] Source, int Count, bool[] Channels)> m_AdditiveCache = new Dictionary<int, (bool[], int, bool[])>();
+        readonly Dictionary<int, (bool[] Source, int Count, bool[] Channels)> m_AdditiveNoRootCache = new Dictionary<int, (bool[], int, bool[])>();
 
-        /// <summary>An additive layer's channels: its mask's, without the humanoid goal curves.</summary>
-        bool[] AdditiveChannels(AnimationEvaluation e, int layer, bool[] mask)
+        /// <summary>An additive layer's channels: its mask's, without the humanoid goal curves
+        /// (and optionally without the humanoid root body curves when composed in body space).</summary>
+        bool[] AdditiveChannels(AnimationEvaluation e, int layer, bool[] mask, bool excludeRoot = false)
         {
             var b = e.Bindings;
-            if (b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst) < 0 && b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst + 7) < 0
+            if (!excludeRoot
+                && b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst) < 0 && b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst + 7) < 0
                 && b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst + 14) < 0 && b.HumanChannel(Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst + 21) < 0)
                 return mask;
-            if (m_AdditiveCache.TryGetValue(layer, out var cached) && cached.Source == mask && cached.Count == b.FloatCount) return cached.Channels;
+            var cache = excludeRoot ? m_AdditiveNoRootCache : m_AdditiveCache;
+            if (cache.TryGetValue(layer, out var cached) && cached.Source == mask && cached.Count == b.FloatCount) return cached.Channels;
             var channels = new bool[b.FloatCount];
             for (int c = 0; c < channels.Length; c++) channels[c] = mask == null || mask[c];
-            for (int curve = Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst; curve < Unbound.Runtime.Humanoid.HumanClipImport.MuscleFirst; curve++)
+            int first = excludeRoot ? Unbound.Runtime.Humanoid.HumanClipImport.RootFirst : Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst;
+            for (int curve = first; curve < Unbound.Runtime.Humanoid.HumanClipImport.MuscleFirst; curve++)
             {
                 int c = b.HumanChannel(curve);
                 if (c >= 0 && c < channels.Length) channels[c] = false;
             }
-            m_AdditiveCache[layer] = (mask, b.FloatCount, channels);
+            cache[layer] = (mask, b.FloatCount, channels);
             return channels;
+        }
+
+        static Unbound.Runtime.Humanoid.Trs ReadStreamHumanBody(AnimationBindings b, AnimStream s)
+        {
+            const int r = Unbound.Runtime.Humanoid.HumanClipImport.RootFirst;
+            float V(int curve, float missing)
+            {
+                int c = b.HumanChannel(curve);
+                return c >= 0 && c < s.FloatCount && s.Animated[c] ? s.Values[c] : missing;
+            }
+            var t = new Unbound.Runtime.Humanoid.F4(V(r, 0f), V(r + 1, 0f), V(r + 2, 0f), 0f);
+            var q = Unbound.Runtime.Humanoid.M.QNormalize(new Unbound.Runtime.Humanoid.F4(V(r + 3, 0f), V(r + 4, 0f), V(r + 5, 0f), V(r + 6, 1f)));
+            return new Unbound.Runtime.Humanoid.Trs(t, q, Unbound.Runtime.Humanoid.F4.One3);
         }
 
         /// <summary>A layer's humanoid body parts its mask lets through (null: all).</summary>
@@ -681,9 +821,23 @@ namespace Unbound.Runtime.Playables
                     var reference = AnimStream.Rent(e.Bindings);
                     e.EvaluateInto(input.Node, input.SourcePort, 0f, reference);
                     e.ReferencePose = was;
+                    bool composeHumanBody = Compat.AnimationStreamVelocityWrites && e.Animator != null && e.Animator.isHuman
+                        && anyBody && s.BodyMotion.HasMotion && keepsRoot && input.Weight > 0f;
+                    if (composeHumanBody)
+                    {
+                        var curBody = ReadStreamHumanBody(e.Bindings, s);
+                        var refBody = ReadStreamHumanBody(e.Bindings, reference);
+                        Span<Unbound.Runtime.Humanoid.Trs> diff = stackalloc Unbound.Runtime.Humanoid.Trs[]
+                        {
+                            Unbound.Runtime.Humanoid.M.InvMul(refBody, curBody),
+                        };
+                        Unbound.Runtime.Humanoid.HumanRootMotion.CombineLayer(ref body, ref anyBody,
+                            ReadOnlySpan<Unbound.Runtime.Humanoid.HumanRootMotionSample>.Empty,
+                            diff, layerBodyWeight, additive: true, input.Weight, parts);
+                    }
                     // Additive humanoid layers leave the IK goals alone (6000.0.71f1, tests/projects/humanoid
                     // mixer.additiveNoRoot: its feet goals keep the layers' below under Foot IK).
-                    var additiveMask = AdditiveChannels(e, l, mask);
+                    var additiveMask = AdditiveChannels(e, l, mask, excludeRoot: composeHumanBody);
                     AnimationEvaluation.AddOver(into, s, reference, input.Weight, additiveMask);
                     if (mass != null && keepsRoot) AnimationEvaluation.AddOver(mass, s, reference, input.Weight, additiveMask);
                     AnimStream.Return(reference);
@@ -971,71 +1125,384 @@ namespace Unbound.Runtime.Playables
         internal override void AfterWrite(AnimationEvaluation e, PlayableNode node) => Player?.AfterEvaluate();
     }
 
-    /// <summary>An AnimationOffsetPlayable: its input with the root's position and rotation offset.</summary>
+    /// <summary>An AnimationOffsetPlayable: evaluates its inputs and applies a local position and
+    /// rotation offset to bound root transform channels while passing root motion through unchanged
+    /// (measured on Unity 6000.0.71f1, tests/projects/playablemotion offset.*).</summary>
     internal sealed class OffsetKind : AnimationKind
     {
         internal Vector3 Position;
         internal Quaternion Rotation = Quaternion.identity;
 
+        internal static Quaternion NormalizedRotation(Quaternion q)
+        {
+            float sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (sq < 1e-12f) return Quaternion.identity;
+            float inv = 1f / MathF.Sqrt(sq);
+            return new Quaternion(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+        }
+
         internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
         {
-            if (node.Inputs.Count > 0 && node.Inputs[0].Node != null)
-                e.EvaluateInto(node.Inputs[0].Node, node.Inputs[0].SourcePort, weight, into);
-            if (Position == Vector3.zero && QuaternionMath.Equal(Rotation, Quaternion.identity)) return;
-            var b = e.Bindings;
-            int pos = b.BindChannel(CurveBinding.ForType("", "m_LocalPosition.x", typeof(Transform)), false);
-            int rot = b.BindChannel(CurveBinding.ForType("", "m_LocalRotation.x", typeof(Transform)), false);
-            if (pos >= 0 && pos + 2 < into.FloatCount && into.Animated[pos])
+            if (!Compat.AnimationStreamVelocityWrites)
             {
-                var p = Rotation * new Vector3(into.Values[pos], into.Values[pos + 1], into.Values[pos + 2]) + Position;
-                into.Values[pos] = p.x; into.Values[pos + 1] = p.y; into.Values[pos + 2] = p.z;
+                if (node.Inputs.Count > 0 && node.Inputs[0].Node != null)
+                    e.EvaluateInto(node.Inputs[0].Node, node.Inputs[0].SourcePort, weight, into);
+                if (Position == Vector3.zero && QuaternionMath.Equal(Rotation, Quaternion.identity)) return;
+                var ob = e.Bindings;
+                int opos = ob.BindChannel(CurveBinding.ForType("", "m_LocalPosition.x", typeof(Transform)), false);
+                int orot = ob.BindChannel(CurveBinding.ForType("", "m_LocalRotation.x", typeof(Transform)), false);
+                if (opos >= 0 && opos + 2 < into.FloatCount && into.Animated[opos])
+                {
+                    var p = Rotation * new Vector3(into.Values[opos], into.Values[opos + 1], into.Values[opos + 2]) + Position;
+                    into.Values[opos] = p.x; into.Values[opos + 1] = p.y; into.Values[opos + 2] = p.z;
+                }
+                if (orot >= 0 && orot + 3 < into.FloatCount && into.Animated[orot])
+                    AnimationEvaluation.SetQ(into.Values, orot, Rotation * AnimationEvaluation.Q(into.Values, orot));
+                return;
             }
-            if (rot >= 0 && rot + 3 < into.FloatCount && into.Animated[rot])
-                AnimationEvaluation.SetQ(into.Values, rot, Rotation * AnimationEvaluation.Q(into.Values, rot));
+
+            int connected = 0;
+            for (int i = 0; i < node.Inputs.Count; i++)
+            {
+                var input = node.Inputs[i];
+                if (input.Node == null) continue;
+                connected++;
+                e.EvaluateInto(input.Node, input.SourcePort, weight * input.Weight, into);
+            }
+            if (connected == 0 && e.MotionMode != RootMotionMode.Unsupported)
+                into.Motion = new RootMotionStep { Known = true, Turn = Quaternion.identity, RootUnanimated = true };
+
+            var root = e.Animator != null ? e.Animator.transform : (e.Bindings?.Root != null ? e.Bindings.Root.transform : null);
+            if (root == null) return;
+            var b = e.Bindings;
+            int pos = b.ChannelOf(root, "position");
+            int rot = b.ChannelOf(root, "rotation");
+            int euler = b.ChannelOf(root, "euler");
+            var rotOff = NormalizedRotation(Rotation);
+            if (pos >= 0 && pos + 2 < into.FloatCount)
+            {
+                var curPos = (into.Animated[pos] || into.Animated[pos + 1] || into.Animated[pos + 2])
+                    ? new Vector3(
+                        into.Animated[pos] ? into.Values[pos] : 0f,
+                        into.Animated[pos + 1] ? into.Values[pos + 1] : 0f,
+                        into.Animated[pos + 2] ? into.Values[pos + 2] : 0f)
+                    : Vector3.zero;
+                var outPos = rotOff * curPos + Position;
+                into.Values[pos] = outPos.x; into.Values[pos + 1] = outPos.y; into.Values[pos + 2] = outPos.z;
+                for (int k = 0; k < 3; k++) into.Set(pos + k);
+            }
+            if (rot >= 0 || euler >= 0)
+            {
+                Quaternion curRot;
+                if (into.HasRootPoseRotation) curRot = into.RootPoseRotation;
+                else if (AnimationEvaluation.TryReadRootRotation(b, into, root, useBindDefaults: false, out var rq)) curRot = rq;
+                else curRot = Quaternion.identity;
+                var outRot = QuaternionMath.Normalize(rotOff * curRot);
+                into.RootPoseRotation = outRot;
+                into.HasRootPoseRotation = true;
+                if (rot >= 0 && rot + 3 < into.FloatCount)
+                {
+                    AnimationEvaluation.SetQ(into.Values, rot, outRot);
+                    for (int k = 0; k < 4; k++) into.Set(rot + k);
+                }
+                else if (euler >= 0 && euler + 2 < into.FloatCount)
+                {
+                    var deg = outRot.eulerAngles;
+                    into.Values[euler] = deg.x; into.Values[euler + 1] = deg.y; into.Values[euler + 2] = deg.z;
+                    for (int k = 0; k < 3; k++) into.Set(euler + k);
+                }
+            }
         }
     }
 
-    /// <summary>Playables that pass their first input on (motion-to-delta, remove-scale: Unbound
-    /// animates generic hierarchies without root motion, where these change nothing).</summary>
-    internal sealed class PassKind : AnimationKind
+    /// <summary>An AnimationMotionXToDeltaPlayable: converts an input stream's absolute root motion
+    /// pose into per-step root-motion deltas when root motion is active, or applies relative/absolute
+    /// root placement when root motion is off (measured on Unity 6000.0.71f1,
+    /// tests/projects/playablemotion m2d.*).</summary>
+    internal sealed class MotionXToDeltaKind : AnimationKind
     {
-        internal bool AbsoluteMotion;
-        /// <summary>A motion-to-delta playable: clips below it are root motion (their start offset
-        /// removed); relative motion continues from where the root was when bound.</summary>
-        internal bool Motion;
+        internal bool AbsoluteMotion = Compat.AnimationStreamVelocityWrites;
+        bool m_HasPrevious;
+        Vector3 m_PrevPos;
+        Quaternion m_PrevRot = Quaternion.identity;
+        Vector3 m_PrevScale = Vector3.one;
+
+        internal override void Bind(AnimationEvaluation e, PlayableNode node)
+        {
+            if (!Compat.AnimationStreamVelocityWrites || e.Bindings == null) return;
+            e.Bindings.BindChannel(CurveBinding.ForType("", "m_LocalPosition.x", typeof(Transform)), false);
+            e.Bindings.BindChannel(CurveBinding.ForType("", "m_LocalRotation.x", typeof(Transform)), false);
+        }
 
         internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
         {
             if (node.Inputs.Count == 0 || node.Inputs[0].Node == null) return;
             bool was = e.RootMotion;
-            if (Motion) e.RootMotion = true;
-            e.EvaluateInto(node.Inputs[0].Node, node.Inputs[0].SourcePort, weight, into);
-            e.RootMotion = was;
-            if (!Motion || AbsoluteMotion) return;
-            var b = e.Bindings;
-            var root = b.Root != null ? b.Root.transform : null;
-            if (root == null) return;
-            int pos = b.ChannelOf(root, "position"), rot = b.ChannelOf(root, "rotation");
-            var baseRot = rot >= 0 ? AnimationEvaluation.Q(b.Defaults, rot) : Quaternion.identity;
-            if (pos >= 0 && into.Animated[pos])
+            e.RootMotion = true;
+            try
             {
-                var p = new Vector3(b.Defaults[pos], b.Defaults[pos + 1], b.Defaults[pos + 2]) + baseRot * new Vector3(into.Values[pos], into.Values[pos + 1], into.Values[pos + 2]);
-                into.Values[pos] = p.x; into.Values[pos + 1] = p.y; into.Values[pos + 2] = p.z;
+                e.EvaluateInto(node.Inputs[0].Node, node.Inputs[0].SourcePort, weight, into);
             }
-            if (rot >= 0 && into.Animated[rot])
-                AnimationEvaluation.SetQ(into.Values, rot, baseRot * AnimationEvaluation.Q(into.Values, rot));
+            finally
+            {
+                e.RootMotion = was;
+            }
+
+            var b = e.Bindings;
+            var root = e.Animator != null ? e.Animator.transform : (b?.Root != null ? b.Root.transform : null);
+            if (root == null) return;
+
+            if (!Compat.AnimationStreamVelocityWrites)
+            {
+                if (AbsoluteMotion) return;
+                int lpos = b.ChannelOf(root, "position"), lrot = b.ChannelOf(root, "rotation");
+                var baseRot = lrot >= 0 ? AnimationEvaluation.Q(b.Defaults, lrot) : Quaternion.identity;
+                if (lpos >= 0 && into.Animated[lpos])
+                {
+                    var p = new Vector3(b.Defaults[lpos], b.Defaults[lpos + 1], b.Defaults[lpos + 2])
+                        + baseRot * new Vector3(into.Values[lpos], into.Values[lpos + 1], into.Values[lpos + 2]);
+                    into.Values[lpos] = p.x; into.Values[lpos + 1] = p.y; into.Values[lpos + 2] = p.z;
+                }
+                if (lrot >= 0 && into.Animated[lrot])
+                    AnimationEvaluation.SetQ(into.Values, lrot, baseRot * AnimationEvaluation.Q(into.Values, lrot));
+                return;
+            }
+
+            int pos = b.ChannelOf(root, "position");
+            int rot = b.ChannelOf(root, "rotation");
+            int euler = b.ChannelOf(root, "euler");
+            bool hasPos = pos >= 0 && pos + 2 < into.FloatCount && (into.Animated[pos] || into.Animated[pos + 1] || into.Animated[pos + 2]);
+            bool hasRot = into.HasRootPoseRotation
+                || (rot >= 0 && rot + 3 < into.FloatCount && into.Animated[rot])
+                || (euler >= 0 && euler + 2 < into.FloatCount && (into.Animated[euler] || into.Animated[euler + 1] || into.Animated[euler + 2]));
+
+            var rootLocalPos = root.localPosition;
+            var rootLocalRot = root.localRotation;
+            var rootLocalScale = root.localScale;
+            var streamPos = hasPos
+                ? new Vector3(
+                    into.Animated[pos] ? into.Values[pos] : rootLocalPos.x,
+                    into.Animated[pos + 1] ? into.Values[pos + 1] : rootLocalPos.y,
+                    into.Animated[pos + 2] ? into.Values[pos + 2] : rootLocalPos.z)
+                : rootLocalPos;
+            Quaternion streamRot;
+            if (into.HasRootPoseRotation) streamRot = into.RootPoseRotation;
+            else if (AnimationEvaluation.TryReadRootRotation(b, into, root, useBindDefaults: false, out var rq)) streamRot = rq;
+            else streamRot = rootLocalRot;
+
+            bool hasRootMotion = e.HasRootMotion;
+            if (!hasRootMotion)
+            {
+                into.Motion = RootMotionStep.Zero;
+                if (AbsoluteMotion || !(hasPos || hasRot)) return;
+                if (!m_HasPrevious)
+                {
+                    m_HasPrevious = true;
+                    var invStreamQ = Quaternion.Inverse(streamRot);
+                    m_PrevRot = QuaternionMath.Normalize(rootLocalRot * invStreamQ);
+                    m_PrevPos = rootLocalPos + m_PrevRot * -streamPos;
+                }
+                var outPos = m_PrevPos + m_PrevRot * streamPos;
+                var outRot = QuaternionMath.Normalize(m_PrevRot * streamRot);
+                if (pos >= 0 && pos + 2 < into.FloatCount)
+                {
+                    into.Values[pos] = outPos.x; into.Values[pos + 1] = outPos.y; into.Values[pos + 2] = outPos.z;
+                    for (int k = 0; k < 3; k++) into.Set(pos + k);
+                }
+                if (rot >= 0 && rot + 3 < into.FloatCount)
+                {
+                    AnimationEvaluation.SetQ(into.Values, rot, outRot);
+                    for (int k = 0; k < 4; k++) into.Set(rot + k);
+                    if (euler >= 0 && euler + 2 < into.FloatCount)
+                        for (int k = 0; k < 3; k++) into.Animated[euler + k] = false;
+                }
+                into.RootPoseRotation = outRot;
+                into.HasRootPoseRotation = true;
+                return;
+            }
+
+            Vector3 targetPos, targetScale;
+            Quaternion targetRot;
+            bool prevValid;
+            if (AbsoluteMotion)
+            {
+                RootMotionStep.RootFrame(e.Animator, out var curWorldPos, out var curWorldRot, out var curWorldScale);
+                m_PrevPos = curWorldPos;
+                m_PrevRot = curWorldRot;
+                m_PrevScale = curWorldScale;
+                prevValid = true;
+                var parent = root.parent;
+                if (parent != null)
+                {
+                    targetPos = parent.position + parent.rotation * Vector3.Scale(parent.lossyScale, streamPos);
+                    targetRot = QuaternionMath.Normalize(parent.rotation * streamRot);
+                    targetScale = Vector3.Scale(parent.lossyScale, rootLocalScale);
+                }
+                else
+                {
+                    targetPos = streamPos;
+                    targetRot = streamRot;
+                    targetScale = rootLocalScale;
+                }
+            }
+            else
+            {
+                prevValid = m_HasPrevious;
+                targetPos = streamPos;
+                targetRot = streamRot;
+                targetScale = rootLocalScale;
+            }
+            m_HasPrevious = hasPos || hasRot;
+
+            if (prevValid && (hasPos || hasRot))
+            {
+                var invPrevQ = Quaternion.Inverse(m_PrevRot);
+                var local = invPrevQ * (targetPos - m_PrevPos);
+                var delta = new Vector3(
+                    m_PrevScale.x != 0f ? local.x / m_PrevScale.x : 0f,
+                    m_PrevScale.y != 0f ? local.y / m_PrevScale.y : 0f,
+                    m_PrevScale.z != 0f ? local.z / m_PrevScale.z : 0f);
+                var turn = QuaternionMath.Normalize(invPrevQ * targetRot);
+                if (e.Animator.Human != null)
+                {
+                    float hs = e.Animator.humanScale;
+                    if (hs != 0f) delta /= hs;
+                    if (!into.BodyMotion.HasMotion)
+                    {
+                        into.BodyMotion = Unbound.Runtime.Humanoid.HumanRootMotion.NoMotion;
+                        into.BodyMotion.HasMotion = true;
+                    }
+                    into.BodyMotion.Delta = new Unbound.Runtime.Humanoid.Trs(
+                        new Unbound.Runtime.Humanoid.F4(delta.x, delta.y, delta.z, 0f),
+                        new Unbound.Runtime.Humanoid.F4(turn.x, turn.y, turn.z, turn.w),
+                        Unbound.Runtime.Humanoid.F4.One3);
+                    into.BodyMotion.GravityWeight = 0f;
+                }
+                into.Motion = new RootMotionStep { Known = true, Delta = delta, Turn = turn };
+            }
+            else
+            {
+                into.Motion = RootMotionStep.Zero;
+                if (e.Animator.Human != null && into.BodyMotion.HasMotion)
+                {
+                    into.BodyMotion.Delta = Unbound.Runtime.Humanoid.Trs.Identity;
+                    into.BodyMotion.GravityWeight = 0f;
+                }
+            }
+            if (hasPos || hasRot)
+            {
+                m_PrevPos = targetPos;
+                m_PrevRot = targetRot;
+                m_PrevScale = targetScale;
+            }
         }
     }
 
-    /// <summary>An AnimationPosePlayable: the default pose (or the current one).</summary>
+    /// <summary>An AnimationRemoveScalePlayable: removes root/human scale from root motion without
+    /// altering bone or transform scale curves (measured on Unity 6000.0.71f1,
+    /// tests/projects/playablemotion remScale.*).</summary>
+    internal sealed class RemoveScaleKind : AnimationKind
+    {
+        internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
+        {
+            int connected = 0;
+            for (int i = 0; i < node.Inputs.Count; i++)
+            {
+                var input = node.Inputs[i];
+                if (input.Node == null) continue;
+                connected++;
+                e.EvaluateInto(input.Node, input.SourcePort, weight * input.Weight, into);
+            }
+            if (!Compat.AnimationStreamVelocityWrites) return;
+            if (connected == 0 && e.MotionMode != RootMotionMode.Unsupported)
+                into.Motion = new RootMotionStep { Known = true, Turn = Quaternion.identity, RootUnanimated = true };
+
+            bool hasRootMotion = e.HasRootMotion;
+            if (!hasRootMotion) return;
+
+            float humanFactor = e.Animator.Human != null ? e.Animator.humanScale : 1f;
+            if (e.RootMotion)
+            {
+                var root = e.Animator.transform;
+                int pos = e.Bindings.ChannelOf(root, "position");
+                if (pos >= 0 && pos + 2 < into.FloatCount
+                    && (into.Animated[pos] || into.Animated[pos + 1] || into.Animated[pos + 2]))
+                {
+                    var ls = root.localScale;
+                    float sx = ls.x * humanFactor; if (sx == 0f) sx = 1f;
+                    float sy = ls.y * humanFactor; if (sy == 0f) sy = 1f;
+                    float sz = ls.z * humanFactor; if (sz == 0f) sz = 1f;
+                    if (into.Animated[pos]) into.Values[pos] /= sx;
+                    if (into.Animated[pos + 1]) into.Values[pos + 1] /= sy;
+                    if (into.Animated[pos + 2]) into.Values[pos + 2] /= sz;
+                }
+                if (e.Animator.Human != null && into.BodyMotion.HasMotion)
+                    into.BodyMotion.GravityWeight = 0f;
+            }
+            else
+            {
+                if (e.Animator.Human != null && into.BodyMotion.HasMotion)
+                {
+                    if (humanFactor != 0f) into.BodyMotion.Delta.t = into.BodyMotion.Delta.t * (1f / humanFactor);
+                    into.BodyMotion.GravityWeight = 0f;
+                }
+                else if (into.Motion.Known && humanFactor != 0f && humanFactor != 1f)
+                {
+                    into.Motion.Delta /= humanFactor;
+                }
+            }
+        }
+    }
+
+    /// <summary>An AnimationPosePlayable: retains its configuration properties and safely evaluates
+    /// default/captured pose values without crashing.</summary>
     internal sealed class PoseKind : AnimationKind
     {
         internal bool MustReadPreviousPose;
         internal bool ReadDefaultPose;
         internal bool ApplyFootIK;
+        float[] m_SavedValues;
+        bool[] m_SavedMask;
+        int m_SavedCount;
 
         internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
         {
+            if (Compat.AnimationStreamVelocityWrites)
+            {
+                if (MustReadPreviousPose)
+                {
+                    int n = e.Bindings.FloatCount;
+                    if (m_SavedValues == null || m_SavedValues.Length < n)
+                    {
+                        m_SavedValues = new float[n];
+                        m_SavedMask = new bool[n];
+                    }
+                    m_SavedCount = n;
+                    Array.Clear(m_SavedMask, 0, n);
+                    foreach (var g in e.Bindings.Groups)
+                    {
+                        if (!g.Alive || g.IsObject) continue;
+                        g.Read(m_SavedValues, g.First);
+                        for (int i = 0; i < g.Width; i++) m_SavedMask[g.First + i] = true;
+                    }
+                    MustReadPreviousPose = false;
+                }
+                if (m_SavedCount > 0)
+                {
+                    int n = Math.Min(into.FloatCount, m_SavedCount);
+                    var src = ReadDefaultPose ? e.Bindings.Defaults : m_SavedValues;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (!m_SavedMask[i]) continue;
+                        into.Values[i] = src[i];
+                        into.Set(i);
+                    }
+                }
+                if (ApplyFootIK && weight > 0f) into.FootIK = true;
+                if (e.MotionMode != RootMotionMode.Unsupported)
+                    into.Motion = new RootMotionStep { Known = true, Turn = Quaternion.identity, RootUnanimated = true };
+                return;
+            }
             if (!MustReadPreviousPose) return;
             foreach (var g in e.Bindings.Groups)
             {
@@ -1250,7 +1717,11 @@ namespace UnityEngine.Animations
 
         public void SetPosition(Vector3 value) => AnimationPlayableUtil.Kind<OffsetKind>(m_Handle).Position = value;
 
-        public Quaternion GetRotation() => AnimationPlayableUtil.Kind<OffsetKind>(m_Handle).Rotation;
+        public Quaternion GetRotation()
+        {
+            var r = AnimationPlayableUtil.Kind<OffsetKind>(m_Handle).Rotation;
+            return Compat.AnimationStreamVelocityWrites ? OffsetKind.NormalizedRotation(r) : r;
+        }
 
         public void SetRotation(Quaternion value) => AnimationPlayableUtil.Kind<OffsetKind>(m_Handle).Rotation = value;
     }
@@ -1264,7 +1735,7 @@ namespace UnityEngine.Animations
         public static AnimationMotionXToDeltaPlayable Null => m_NullPlayable;
 
         public static AnimationMotionXToDeltaPlayable Create(PlayableGraph graph) =>
-            new AnimationMotionXToDeltaPlayable(AnimationPlayableUtil.Create(graph, typeof(AnimationMotionXToDeltaPlayable), new PassKind { Motion = true }, 1));
+            new AnimationMotionXToDeltaPlayable(AnimationPlayableUtil.Create(graph, typeof(AnimationMotionXToDeltaPlayable), new MotionXToDeltaKind(), 1));
 
         AnimationMotionXToDeltaPlayable(PlayableHandle handle)
         {
@@ -1280,9 +1751,9 @@ namespace UnityEngine.Animations
 
         public bool Equals(AnimationMotionXToDeltaPlayable other) => GetHandle() == other.GetHandle();
 
-        public bool IsAbsoluteMotion() => AnimationPlayableUtil.Kind<PassKind>(m_Handle).AbsoluteMotion;
+        public bool IsAbsoluteMotion() => AnimationPlayableUtil.Kind<MotionXToDeltaKind>(m_Handle).AbsoluteMotion;
 
-        public void SetAbsoluteMotion(bool value) => AnimationPlayableUtil.Kind<PassKind>(m_Handle).AbsoluteMotion = value;
+        public void SetAbsoluteMotion(bool value) => AnimationPlayableUtil.Kind<MotionXToDeltaKind>(m_Handle).AbsoluteMotion = value;
     }
 
     internal partial struct AnimationRemoveScalePlayable : IPlayable, IEquatable<AnimationRemoveScalePlayable>
@@ -1294,7 +1765,7 @@ namespace UnityEngine.Animations
         public static AnimationRemoveScalePlayable Null => m_NullPlayable;
 
         public static AnimationRemoveScalePlayable Create(PlayableGraph graph, int inputCount) =>
-            new AnimationRemoveScalePlayable(AnimationPlayableUtil.Create(graph, typeof(AnimationRemoveScalePlayable), new PassKind(), inputCount, propagateSetTime: true));
+            new AnimationRemoveScalePlayable(AnimationPlayableUtil.Create(graph, typeof(AnimationRemoveScalePlayable), new RemoveScaleKind(), inputCount, propagateSetTime: true));
 
         internal AnimationRemoveScalePlayable(PlayableHandle handle)
         {
