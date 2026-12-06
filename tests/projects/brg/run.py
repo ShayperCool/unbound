@@ -138,6 +138,8 @@ def native(label):
             work, project = stage(repeat)
             codes.append(macos_editor.capture(project, work, ['-executeMethod', 'BrgRunner.Record'],
                                               {'BRG_PROBE_OUT': str(work/CAPTURE)}, timeout=1800))
+            if (work/CAPTURE/VALUES).is_file():
+                add_logged_errors(work/CAPTURE, work/'editor.log')
             print(repeat, 'exit', codes[-1])
         return 0 if not any(codes) and all((run_root(ROOT, f'{label}-{n}')/CAPTURE/VALUES).is_file() for n in (1, 2)) else 1
     jobs = []

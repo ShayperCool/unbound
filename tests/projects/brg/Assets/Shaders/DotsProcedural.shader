@@ -51,6 +51,9 @@ Shader "Probe/DotsProcedural"
             {
                 float4 positionCS : SV_POSITION;
                 nointerpolation float4 color : COLOR;
+                #ifdef SHADER_API_METAL
+                float pointSize : PSIZE;
+                #endif
             };
 
             Varyings vert(Attributes input)
@@ -69,6 +72,9 @@ Shader "Probe/DotsProcedural"
                 Varyings output;
                 output.positionCS = TransformObjectToHClip(position);
                 output.color = _BaseColor;
+                #ifdef SHADER_API_METAL
+                output.pointSize = 1.0;
+                #endif
                 #ifdef UNITY_DOTS_INSTANCING_ENABLED
                 if (_Show > 2.5)
                 {
