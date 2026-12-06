@@ -232,6 +232,15 @@ namespace UnityEngine
                 TrailRandom(p.m_RandomSeed, 0x591bc05cu))), color);
         }
 
+        internal void RefreshTrailHeadPosition(ref Particle p)
+        {
+            int link = p.m_TrailId;
+            if (link <= 0 || link > m_TrailList.Count) return;
+            var trail = m_TrailList[link - 1];
+            if (trail != null && !trail.Orphan)
+                trail.Head = TrailSpacePoint(p.m_Position);
+        }
+
         static bool TrailPointExpired(double now, float stamp, float lifetime, bool measured) =>
             measured ? now - stamp > lifetime : (float)now - stamp > lifetime;
 
@@ -426,6 +435,7 @@ namespace UnityEngine
             capture.StorageParticles = m_TrailStorageParticles;
             capture.StoragePoints = m_TrailStoragePoints;
             if (m_Trails.mode != ParticleSystemTrailMode.PerParticle) return;
+            if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured && m_TrailStorageParticles == 0) return;
             for (int i = 0; i < m_Count; i++)
             {
                 int link = m_Particles[i].m_TrailId;
@@ -579,14 +589,11 @@ namespace UnityEngine
             if (m_Trails.mode == ParticleSystemTrailMode.PerParticle)
             {
                 int pass = ++m_RenderPass;
-                bool refreshLiveHead = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
                 for (int i = 0; i < m_Count; i++)
                 {
                     int link = m_Particles[i].m_TrailId;
                     var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
                     if (trail == null || trail.RenderPass == pass) continue;
-                    if (refreshLiveHead && !m_Particles[i].IsTrailCarrier)
-                        trail.Head = TrailSpacePoint(m_Particles[i].m_Position);
                     trail.RenderPass = pass;
                     into.Add(trail);
                 }
