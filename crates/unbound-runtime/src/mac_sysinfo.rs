@@ -468,7 +468,7 @@ mod platform {
 
     fn read_os_version() -> Option<(i64, i64, i64)> {
         let _pool = AutoreleasePool::new();
-        // Reference a Foundation symbol so Foundation.framework is linked and NSProcessInfo is loaded.
+        // Touch NSFoundationVersionNumber so Foundation.framework is linked and NSProcessInfo is loaded.
         let _ = unsafe { ptr::read_volatile(&raw const NSFoundationVersionNumber) };
         let cls = unsafe { objc_getClass(c"NSProcessInfo".as_ptr()) };
         if cls.is_null() {
