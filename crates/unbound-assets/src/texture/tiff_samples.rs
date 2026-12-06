@@ -241,7 +241,10 @@ fn unpack_bits(mut source: &[u8], len: usize) -> Vec<u8> {
         } else if n != -128
             && let Some((&value, rest)) = source.split_first()
         {
-            out.extend(std::iter::repeat_n(value, 1 - n as isize as usize));
+            out.extend(std::iter::repeat_n(
+                value,
+                1 + usize::from(n.unsigned_abs()),
+            ));
             source = rest;
         }
         if out.len() >= len {
@@ -621,9 +624,20 @@ mod tests {
         let mut row = [10u8, 20, 30, 40, 1, 2, 3, 4];
         undo_horizontal_differencing(&mut row, 4, 1, false);
         assert_eq!(row, [10, 20, 30, 40, 11, 22, 33, 44]);
-        let mut deep = [0xff, 0xff, 0, 2];
-        undo_horizontal_differencing(&mut deep, 1, 2, true);
-        assert_eq!(deep, [0xff, 0xff, 0, 1]);
-        assert_eq!(unpack_bits(&[2, 1, 2, 3, 0xfe, 9], 6), [1, 2, 3, 9, 9, 9]);
+        let mut wrap8 = [250u8, 20, 30, 40, 10, 240, 0, 220];
+        undo_horizontal_differencing(&mut wrap8, 4, 1, false);
+        assert_eq!(wrap8, [250, 20, 30, 40, 4, 4, 30, 4]);
+        let mut deep_be = [0xff, 0xff, 0, 2];
+        undo_horizontal_differencing(&mut deep_be, 1, 2, true);
+        assert_eq!(deep_be, [0xff, 0xff, 0, 1]);
+        let mut deep_le = [0xff, 0xff, 2, 0];
+        undo_horizontal_differencing(&mut deep_le, 1, 2, false);
+        assert_eq!(deep_le, [0xff, 0xff, 1, 0]);
+        assert_eq!(
+            unpack_bits(&[2, 1, 2, 3, 0x80, 0xff, 7, 0xfe, 9], 8),
+            [1, 2, 3, 7, 7, 9, 9, 9]
+        );
+        // Maximum PackBits replicate run (header 0x81 = -127 -> 128 copies).
+        assert_eq!(unpack_bits(&[0x81, 42], 128), vec![42; 128]);
     }
 }
