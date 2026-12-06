@@ -228,9 +228,12 @@ namespace UnityEngine.Tests
         {
             using var pinned = TestRelease.Pin(release);
             bool expectMacMeasured = OperatingSystem.IsMacOS() && release == TestRelease.Measured;
+            bool expectLinuxMeasured = OperatingSystem.IsLinux() && release == TestRelease.Measured;
             Assert.Equal(expectMacMeasured, Compat.MacWarpCursorMeasured);
+            Assert.Equal(expectLinuxMeasured, Compat.LinuxWarpCursorMeasured);
             var payload = NativeInput.WarpPayload(new Vector2(120f, 80f));
             Assert.Equal(expectMacMeasured, payload.Contains("\"mac_measured\":true", StringComparison.Ordinal));
+            Assert.Equal(expectLinuxMeasured, payload.Contains("\"linux_measured\":true", StringComparison.Ordinal));
 
             bool prevDisabled = Input.s_InputManagerDisabled;
             bool prevReports = NativeInput.ReportsUnmovedPointer;
@@ -336,12 +339,24 @@ namespace UnityEngine.Tests
                     Assert.Equal(Vector2.zero, new Vector2(BitConverter.ToSingle(evLocked, 32), BitConverter.ToSingle(evLocked, 36)));
 
                     // Locked physical motion after warp produces delta while position remains at (180, 90).
+                    // Generic RawMotion=1 (non-X11 / Wayland / macOS / unmeasured) keeps 1.0x in both backends.
                     Time.s_FrameCount = 10;
-                    StepFrame(180f, 90f, rawX: 12f, rawY: -7f);
+                    StepFrame(180f, 90f, rawX: 12f, rawY: -7f, rawMotion: 1);
                     var evLockedMotion = Assert.Single(TakeEvents());
                     Assert.Equal(new Vector2(180f, 90f), (Vector2)Input.mousePosition);
                     Assert.Equal(new Vector2(12f, 7f), (Vector2)Input.mousePositionDelta);
                     Assert.Equal(new Vector2(12f, 7f), new Vector2(BitConverter.ToSingle(evLockedMotion, 32), BitConverter.ToSingle(evLockedMotion, 36)));
+
+                    // Measured Linux X11 locked motion (RawMotion=RawMotionLinuxX11Locked) scales legacy
+                    // Input.mousePositionDelta by 0.25 on 6000.0 while Input System Mouse.delta keeps 1.0,
+                    // and unmeasured release families keep 1.0 (tests/projects/inputplatform linux_warp.py).
+                    Time.s_FrameCount = 11;
+                    StepFrame(180f, 90f, rawX: 12f, rawY: -7f, rawMotion: FrameInput.RawMotionLinuxX11Locked);
+                    var evX11LockedMotion = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(180f, 90f), (Vector2)Input.mousePosition);
+                    var expectedLegacyLockedDelta = expectLinuxMeasured ? new Vector2(3f, 1.75f) : new Vector2(12f, 7f);
+                    Assert.Equal(expectedLegacyLockedDelta, (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(new Vector2(12f, 7f), new Vector2(BitConverter.ToSingle(evX11LockedMotion, 32), BitConverter.ToSingle(evX11LockedMotion, 36)));
                 });
             }
             finally

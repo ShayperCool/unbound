@@ -19,6 +19,8 @@ pub struct CursorWarp {
     pub position: [f64; 2],
     /// True when the macOS 6000.0 measured warp path (`Compat.MacWarpCursorMeasured`) is active.
     pub mac_measured: bool,
+    /// True when the Linux X11 6000.0 measured warp path (`Compat.LinuxWarpCursorMeasured`) is active.
+    pub linux_measured: bool,
 }
 
 /// What the game asked for.
@@ -97,11 +99,16 @@ pub fn set(request: &str) -> Result<String> {
             .get("mac_measured")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let linux_measured = json
+            .get("linux_measured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         match position {
             Some([x, y]) if x.is_finite() && y.is_finite() => {
                 state.warp = Some(CursorWarp {
                     position: [x, y],
                     mac_measured,
+                    linux_measured,
                 })
             }
             _ => bail!("cursor warp: {warp} is not a finite [x, y] position"),
@@ -132,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_warp_parses_mac_measured_and_defaults_false() {
+    fn cursor_warp_parses_platform_measured_flags_and_defaults_false() {
         let mut seen = 0;
         let _ = changed(&mut seen);
 
@@ -143,6 +150,7 @@ mod tests {
             Some(CursorWarp {
                 position: [120.5, 80.0],
                 mac_measured: false,
+                linux_measured: false,
             })
         );
 
@@ -153,6 +161,18 @@ mod tests {
             Some(CursorWarp {
                 position: [-40.0, 400.0],
                 mac_measured: true,
+                linux_measured: false,
+            })
+        );
+
+        set(r#"{"warp":[-40.0,400.0],"linux_measured":true}"#).unwrap();
+        let state = changed(&mut seen).unwrap();
+        assert_eq!(
+            state.warp,
+            Some(CursorWarp {
+                position: [-40.0, 400.0],
+                mac_measured: false,
+                linux_measured: true,
             })
         );
     }

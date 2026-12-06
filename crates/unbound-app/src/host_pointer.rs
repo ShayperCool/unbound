@@ -6,22 +6,41 @@
 //! does, so there nothing is asked. Positions are the window's physical pixels from its top left,
 //! not clamped.
 
-/// The window a position is asked for: its AppKit view (macOS).
+/// The window a position or warp is asked for: its AppKit view (macOS) or X11 window ID (Linux).
 #[derive(Clone, Copy)]
 pub(crate) enum PointerWindow {
     #[cfg(target_os = "macos")]
     AppKit(*mut std::ffi::c_void),
+    #[cfg(target_os = "linux")]
+    X11(u32),
     #[allow(dead_code)]
     None,
 }
 
 impl PointerWindow {
+    pub(crate) fn is_x11(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, PointerWindow::X11(_))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
         match handle.get_window_handle() {
             #[cfg(target_os = "macos")]
             wgpu::rwh::RawWindowHandle::AppKit(appkit) => {
                 PointerWindow::AppKit(appkit.ns_view.as_ptr())
             }
+            #[cfg(target_os = "linux")]
+            wgpu::rwh::RawWindowHandle::Xlib(xlib) if xlib.window != 0 => {
+                PointerWindow::X11(xlib.window as u32)
+            }
+            #[cfg(target_os = "linux")]
+            wgpu::rwh::RawWindowHandle::Xcb(xcb) => PointerWindow::X11(xcb.window.get()),
             _ => PointerWindow::None,
         }
     }
@@ -33,6 +52,8 @@ pub(crate) fn position(window: PointerWindow) -> Option<(f64, f64)> {
     match window {
         #[cfg(target_os = "macos")]
         PointerWindow::AppKit(view) => appkit_position(view),
+        #[cfg(target_os = "linux")]
+        PointerWindow::X11(_) => None,
         PointerWindow::None => None,
     }
 }
@@ -45,6 +66,17 @@ pub(crate) struct WarpOutcome {
     /// Warp displacement `(new_qx - old_qx, new_qy - old_qy)` in Quartz display points (right and
     /// down), matching AppKit `NSEvent.deltaX`/`deltaY` coordinates.
     pub(crate) quartz_jump: (f64, f64),
+}
+
+/// Result of a host-side Linux X11 cursor warp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct X11WarpOutcome {
+    /// Target position in window physical pixels from the top left after X11 floor conversion and
+    /// clamping to the X11 root screen bounds.
+    pub(crate) target_in_window: (i32, i32),
+    /// Window center `(width / 2, height / 2)` in window physical pixels from the top left.
+    #[allow(dead_code)]
+    pub(crate) center_in_window: (i32, i32),
 }
 
 /// Moves the system pointer to Unity's window coordinates (`x`, `y` in physical pixels from the
@@ -65,11 +97,195 @@ pub(crate) fn warp(
     match window {
         #[cfg(target_os = "macos")]
         PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y, was_locked, locked)),
+        #[cfg(target_os = "linux")]
+        PointerWindow::X11(_) => {
+            let _ = (x, y, was_locked, locked);
+            None
+        }
         PointerWindow::None => {
             let _ = (x, y, was_locked, locked);
             None
         }
     }
+}
+
+/// Converts Unity window coordinates (`x`, `y` in physical pixels from the bottom left) to X11
+/// window-relative integer pixels from the top left using floor rounding (matches the Linux X11
+/// Unity 6000.0.71f1 Editor, `tests/projects/inputplatform` `linux_warp.py`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn unity_pixels_to_x11_window_pixels(x: f64, y: f64, window_height: f64) -> (i32, i32) {
+    let clamp_i32 = |v: f64| -> i32 {
+        let floored = v.floor();
+        if floored <= f64::from(i32::MIN) {
+            i32::MIN
+        } else if floored >= f64::from(i32::MAX) {
+            i32::MAX
+        } else {
+            floored as i32
+        }
+    };
+    (clamp_i32(x), clamp_i32(window_height - y))
+}
+
+/// Clamps a window-relative X11 target coordinate to the X11 root screen `[0, root_w-1] x [0, root_h-1]`,
+/// returning the landed window-relative coordinate and the clamped root-screen coordinate.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn clamp_x11_target_to_root(
+    dst_in_window: (i32, i32),
+    window_root_origin: (i32, i32),
+    root_size: (u16, u16),
+) -> ((i32, i32), (i16, i16)) {
+    let max_x = i64::from(root_size.0.saturating_sub(1));
+    let max_y = i64::from(root_size.1.saturating_sub(1));
+    let root_x = (i64::from(window_root_origin.0) + i64::from(dst_in_window.0)).clamp(0, max_x);
+    let root_y = (i64::from(window_root_origin.1) + i64::from(dst_in_window.1)).clamp(0, max_y);
+    let clamped_in_window = (
+        (root_x - i64::from(window_root_origin.0)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+            as i32,
+        (root_y - i64::from(window_root_origin.1)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+            as i32,
+    );
+    (clamped_in_window, (root_x as i16, root_y as i16))
+}
+
+/// Locked cursor center in window physical pixels from the top left.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn x11_locked_center(window_width: u32, window_height: u32) -> (i32, i32) {
+    ((window_width / 2) as i32, (window_height / 2) as i32)
+}
+
+/// Moves the X11 pointer on Linux (matches the Linux X11 Unity 6000.0.71f1 Editor,
+/// `tests/projects/inputplatform` `linux_warp.py`). When `locked` is false, warps the OS pointer to
+/// the floored target (including outside-window targets, clamped only to the X11 root screen);
+/// when `locked` is true, computes the root-clamped target while keeping the OS pointer centered in
+/// the window. Returns `None` on Wayland or non-Linux platforms.
+pub(crate) fn x11_warp(
+    window: PointerWindow,
+    x: f64,
+    y: f64,
+    window_width: u32,
+    window_height: u32,
+    locked: bool,
+) -> Option<Option<X11WarpOutcome>> {
+    match window {
+        #[cfg(target_os = "linux")]
+        PointerWindow::X11(window_id) => Some(x11_warp_impl(
+            window_id,
+            x,
+            y,
+            window_width,
+            window_height,
+            locked,
+        )),
+        _ => {
+            let _ = (x, y, window_width, window_height, locked);
+            None
+        }
+    }
+}
+
+/// Re-centers the X11 pointer at the window's locked center `(window_width / 2, window_height / 2)`.
+pub(crate) fn x11_recenter(
+    window: PointerWindow,
+    window_width: u32,
+    window_height: u32,
+) -> Option<(i32, i32)> {
+    match window {
+        #[cfg(target_os = "linux")]
+        PointerWindow::X11(window_id) => x11_recenter_impl(window_id, window_width, window_height),
+        _ => {
+            let _ = (window_width, window_height);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static X11_CONNECTION: std::sync::Mutex<Option<(x11rb::rust_connection::RustConnection, usize)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn with_x11<T>(
+    f: impl FnOnce(&x11rb::rust_connection::RustConnection, usize) -> anyhow::Result<T>,
+) -> Option<T> {
+    let mut guard = X11_CONNECTION.lock().unwrap();
+    if guard.is_none() {
+        match x11rb::connect(None) {
+            Ok(conn) => *guard = Some(conn),
+            Err(error) => {
+                tracing::warn!("X11 pointer connection unavailable: {error:#}");
+                return None;
+            }
+        }
+    }
+    let (conn, screen_num) = guard.as_ref()?;
+    match f(conn, *screen_num) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!("X11 pointer request failed: {error:#}");
+            *guard = None;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_warp_impl(
+    window_id: u32,
+    x: f64,
+    y: f64,
+    window_width: u32,
+    window_height: u32,
+    locked: bool,
+) -> Option<X11WarpOutcome> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    with_x11(|conn, screen_num| {
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let root_size = (screen.width_in_pixels, screen.height_in_pixels);
+        let origin = conn.translate_coordinates(window_id, root, 0, 0)?.reply()?;
+        let window_root_origin = (i32::from(origin.dst_x), i32::from(origin.dst_y));
+        let dst_in_window = unity_pixels_to_x11_window_pixels(x, y, f64::from(window_height));
+        let (target_in_window, target_root) =
+            clamp_x11_target_to_root(dst_in_window, window_root_origin, root_size);
+        let center_in_window = x11_locked_center(window_width, window_height);
+        let (_, warp_root) = if locked {
+            clamp_x11_target_to_root(center_in_window, window_root_origin, root_size)
+        } else {
+            (target_in_window, target_root)
+        };
+        conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, warp_root.0, warp_root.1)?;
+        conn.flush()?;
+        // Synchronize with the X server so the resulting MotionNotify/LeaveNotify reaches the
+        // window's event queue before the next frame begins.
+        let _ = conn.query_pointer(window_id)?.reply()?;
+        Ok(X11WarpOutcome {
+            target_in_window,
+            center_in_window,
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn x11_recenter_impl(window_id: u32, window_width: u32, window_height: u32) -> Option<(i32, i32)> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    with_x11(|conn, screen_num| {
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let root_size = (screen.width_in_pixels, screen.height_in_pixels);
+        let origin = conn.translate_coordinates(window_id, root, 0, 0)?.reply()?;
+        let window_root_origin = (i32::from(origin.dst_x), i32::from(origin.dst_y));
+        let center = x11_locked_center(window_width, window_height);
+        let (_, center_root) = clamp_x11_target_to_root(center, window_root_origin, root_size);
+        conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, center_root.0, center_root.1)?;
+        conn.flush()?;
+        let _ = conn.query_pointer(window_id)?.reply()?;
+        Ok(center)
+    })
 }
 
 /// Applies a Quartz cursor warp with the required association state:
@@ -387,9 +603,65 @@ fn appkit_position(view: *mut std::ffi::c_void) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        appkit_screen_to_quartz, perform_quartz_warp, unity_pixels_to_view_point,
-        view_point_to_pixels,
+        appkit_screen_to_quartz, clamp_x11_target_to_root, perform_quartz_warp,
+        unity_pixels_to_view_point, unity_pixels_to_x11_window_pixels, view_point_to_pixels,
+        x11_locked_center,
     };
+
+    #[test]
+    fn x11_floor_conversion_and_root_clamping_match_measured_rules() {
+        // Exact integer and fractional targets (positive and negative) floor in X11 top-left space.
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(120.0, 80.0, 360.0),
+            (120, 280)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(180.1, 110.1, 360.0),
+            (180, 249)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(180.9, 110.9, 360.0),
+            (180, 249)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(-40.1, -30.1, 360.0),
+            (-41, 390)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(-40.9, -30.9, 360.0),
+            (-41, 390)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(680.0, 400.0, 360.0),
+            (680, -40)
+        );
+        // Extreme finite coordinates saturate cleanly without wraparound.
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(1e20, -1e20, 360.0),
+            (i32::MAX, i32::MAX)
+        );
+        assert_eq!(
+            unity_pixels_to_x11_window_pixels(-1e20, 1e20, 360.0),
+            (i32::MIN, i32::MIN)
+        );
+
+        // Root screen clamping allows outside-window coordinates within the desktop and clamps
+        // targets beyond the root screen to [0, root_w-1] x [0, root_h-1].
+        assert_eq!(
+            clamp_x11_target_to_root((-40, 280), (300, 150), (1920, 1080)),
+            ((-40, 280), (260, 430))
+        );
+        assert_eq!(
+            clamp_x11_target_to_root((-500, 280), (300, 150), (1920, 1080)),
+            ((-300, 280), (0, 430))
+        );
+        assert_eq!(
+            clamp_x11_target_to_root((5000, 5000), (300, 150), (1920, 1080)),
+            ((1619, 929), (1919, 1079))
+        );
+        assert_eq!(x11_locked_center(640, 360), (320, 180));
+        assert_eq!(x11_locked_center(1200, 680), (600, 340));
+    }
 
     #[test]
     fn view_points_become_pixels_from_the_top_left() {
