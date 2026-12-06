@@ -1921,7 +1921,7 @@ UA3_API void ua3_articulation_joint_configure( uint64_t handle, int32_t jointTyp
 	for ( unsigned axis = 0; axis < PxArticulationAxis::eCOUNT; ++axis )
 	{
 		const unsigned motion = ( motions >> ( axis * 2 ) ) & 3u;
-		if ( motion != PxArticulationMotion::eLOCKED )
+		if ( motion == PxArticulationMotion::eLIMITED || motion == PxArticulationMotion::eFREE )
 		{
 			joint->setMotion( static_cast<PxArticulationAxis::Enum>( axis ),
 							  static_cast<PxArticulationMotion::Enum>( motion ) );

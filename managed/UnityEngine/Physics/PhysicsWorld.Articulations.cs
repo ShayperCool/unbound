@@ -65,6 +65,7 @@ namespace Unbound.Runtime
 
         internal static void ArticulationHierarchyChanged(Transform moved = null, Transform oldParent = null)
         {
+            if (moved != null && ReferenceEquals(moved.m_Parent, oldParent)) return;
             bool any = Mark(s_Default);
             foreach (var space in s_Locals) any |= Mark(space);
             if (moved != null && moved.m_GameObject.ActiveInHierarchyNoThrow)
@@ -76,13 +77,16 @@ namespace Unbound.Runtime
                     // it. Colliders without an active shape are left unchanged until toggled or
                     // re-enabled (matches Unity 6000.0.71f1, articulation-nonconvex */lifecycle-hits).
                     MarkSubtreeNonConvexCollidersDirty(moved, requireShape: true);
-                    if (any) StampSubtreeLinkOrder(moved);
                 }
                 if (any)
                 {
                     var newParent = FindArticulation(moved.m_Parent, registeredOnly: true);
-                    if (newParent != null && !ReferenceEquals(newParent, FindArticulation(oldParent, registeredOnly: true)))
-                        MatchSubtreeArticulations(moved, newParent);
+                    var oldParentArt = FindArticulation(oldParent, registeredOnly: true);
+                    if (!ReferenceEquals(newParent, oldParentArt))
+                    {
+                        if (Compat.ArticulationPhysicsMeasured) StampSubtreeLinkOrder(moved);
+                        if (newParent != null) MatchSubtreeArticulations(moved, newParent);
+                    }
                 }
             }
 

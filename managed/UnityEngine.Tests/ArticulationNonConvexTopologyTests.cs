@@ -294,7 +294,8 @@ namespace UnityEngine.Tests
             var rbParent = new GameObject("TerrainRbParent");
             SceneManager.MoveGameObjectToScene(rbParent, localScene);
             rbParent.transform.position = new Vector3(70f, 0f, 0f);
-            rbParent.AddComponent<Rigidbody>().isKinematic = true;
+            var rbOwner = rbParent.AddComponent<Rigidbody>();
+            rbOwner.isKinematic = true;
             var tcRbChild = new GameObject("TerrainRbChild");
             tcRbChild.transform.SetParent(rbParent.transform, false);
             var tcRb = tcRbChild.AddComponent<TerrainCollider>();
@@ -302,6 +303,13 @@ namespace UnityEngine.Tests
             ps.Simulate(0.02f);
             Assert.Null(tcRb.attachedRigidbody);
             Assert.False(ps.Raycast(new Vector3(75f, 5f, 5f), Vector3.down, 20f));
+
+            // Regression: WheelCollider has no native PxShape (m_Shape == 0) but still reports attachedRigidbody.
+            var wheelChild = new GameObject("WheelChild");
+            wheelChild.transform.SetParent(rbParent.transform, false);
+            var wc = wheelChild.AddComponent<WheelCollider>();
+            ps.Simulate(0.02f);
+            Assert.Same(rbOwner, wc.attachedRigidbody);
         }
 
         [Fact]
@@ -414,8 +422,25 @@ namespace UnityEngine.Tests
 
             for (int i = 0; i < 5; i++) ps.Simulate(0.02f);
             Vector3 sibVelBefore = sibA.linearVelocity;
+            float sibJpBefore = sibA.jointPosition[0];
             Vector3 childBVelBefore = childB.linearVelocity;
             Assert.True(sibVelBefore.y < -0.5f);
+
+            // Regression: no-op SetParent and reparenting under a plain intermediate child of the same
+            // articulation link do not reorder links or reset reduced joint state.
+            int sibIdxBefore = sibA.index;
+            int subBIdxBefore = subB.index;
+            sibA.transform.SetParent(rootA.transform, true);
+            Assert.Equal(sibIdxBefore, sibA.index);
+            Assert.Equal(subBIdxBefore, subB.index);
+            Assert.Equal(sibJpBefore, sibA.jointPosition[0], 5);
+
+            var plainWrapper = new GameObject("PlainWrapper");
+            plainWrapper.transform.SetParent(rootA.transform, false);
+            sibA.transform.SetParent(plainWrapper.transform, true);
+            Assert.Equal(sibIdxBefore, sibA.index);
+            Assert.Equal(subBIdxBefore, subB.index);
+            Assert.Equal(sibJpBefore, sibA.jointPosition[0], 5);
 
             // Detach subB -> subC to standalone movable root.
             subB.transform.SetParent(null, true);
