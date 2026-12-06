@@ -204,10 +204,19 @@ class ComparatorTests(unittest.TestCase):
             'lockedMotion.after.legacyDelta': [12, 7],
             'lockedMotion.second.delta': [5, 3],
             'lockedMotion.second.legacyDelta': [5, 3],
+            'lockedMotion.zeroEvent.delta': [30, 15],
+            'lockedMotion.zeroEvent.legacyDelta': [30, 15],
+            'lockedMotion.afterZero.delta': [7, 4],
+            'lockedMotion.afterZero.legacyDelta': [7, 4],
             'hostVerify.logs': [],
             'complete': True,
         }
         self.assertEqual([], macos_warp.verify_host_capture(good))
+
+        # Retina-first launch (`--size 640x360` starting and staying on a 2x display) is valid.
+        retina_first = copy.deepcopy(good)
+        retina_first['hidpi.screen'] = [640, 360]
+        self.assertEqual([], macos_warp.verify_host_capture(retina_first))
 
         # Hard-coded 1.0 scale at AppKit call site doubles host point displacement -> fails.
         bad_scale = copy.deepcopy(good)
@@ -223,7 +232,7 @@ class ComparatorTests(unittest.TestCase):
         bad_concurrent = copy.deepcopy(good)
         del bad_concurrent['lockedMotion.second.delta']
         bad_concurrent['lockedMotion.after.delta'] = [99, 99]
-        bad_concurrent['hidpi.screen'] = [0, 0]
+        bad_concurrent['hidpi.screen'] = [800, 600]
         bad_concurrent['unexpected.extra'] = 123
         concurrent_errors = macos_warp.verify_host_capture(bad_concurrent)
         self.assertTrue(any('lockedMotion.second.delta' in e and 'missing' in e for e in concurrent_errors), concurrent_errors)
@@ -239,17 +248,52 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(any('hidpi.scale' in e for e in scale_errors), scale_errors)
         self.assertTrue(any('lockedMotion.after.delta' in e for e in scale_errors), scale_errors)
 
+        # Incomplete JSONL capture (missing or false complete) must STILL report concurrent wrong
+        # delta, invalid screen size, and extra key instead of short-circuiting on `incomplete capture`.
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            incomplete_host = copy.deepcopy(good)
+            del incomplete_host['complete']
+            incomplete_host['lockedMotion.after.delta'] = [99, 99]
+            incomplete_host['hidpi.screen'] = [0, 0]
+            incomplete_host['unexpected.extra'] = 'oops'
+            host_path = Path(tmp)/'values.jsonl'
+            host_path.write_text(
+                ''.join(json.dumps({'k': k, 'v': v}) + '\n' for k, v in incomplete_host.items()),
+                encoding='utf-8',
+            )
+            _, file_errors = macos_warp.evaluate_host_capture(host_path)
+            self.assertTrue(any('incomplete capture' in e for e in file_errors), file_errors)
+            self.assertTrue(any('lockedMotion.after.delta' in e for e in file_errors), file_errors)
+            self.assertTrue(any('hidpi.screen' in e for e in file_errors), file_errors)
+            self.assertTrue(any('unexpected.extra' in e for e in file_errors), file_errors)
+
+            # Same for an incomplete windowed parity capture with a wrong value.
+            ref = read(Path(__file__).parent/'Reference/unity-6000.0.71f1/macos-warp/values.jsonl')
+            incomplete_win = copy.deepcopy(ref)
+            incomplete_win['complete'] = False
+            incomplete_win['warp.in1.next.legacy'] = [0, 0]
+            win_path = Path(tmp)/'windowed.jsonl'
+            win_path.write_text(
+                ''.join(json.dumps({'k': k, 'v': v}) + '\n' for k, v in incomplete_win.items()),
+                encoding='utf-8',
+            )
+            _, win_errors = macos_warp.evaluate_windowed_capture(ref, win_path)
+            self.assertTrue(any('incomplete capture' in e for e in win_errors), win_errors)
+            self.assertTrue(any('warp.in1.next.legacy' in e for e in win_errors), win_errors)
+
         # CoreGraphics call trace verification: unlocked & Confined warps re-associate;
-        # same-frame Locked warp disassociates before warping and neither locked warp re-associates.
+        # same-frame Locked warp disassociates before warping and no locked warp re-associates.
         good_trace = [
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
             'warp -1342.00 1310.00', 'assoc 1',
             'assoc 0',
-            'warp -1352.00 1312.50',
+            'warp -1352.00 1312.00',
             'assoc 0',
             'warp -1332.00 1305.00',
+            'warp -1362.00 1320.00',
             'marker before_unlock',
             'assoc 1',
         ]
@@ -260,16 +304,17 @@ class ComparatorTests(unittest.TestCase):
             'warp -1312.00 1290.00',
             'warp -1452.00 1320.00',
             'warp -1342.00 1310.00',
-            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
+            'assoc 0', 'warp -1352.00 1312.00', 'warp -1332.00 1305.00', 'warp -1362.00 1320.00',
+            'marker before_unlock', 'assoc 1',
         ]))
-        # Same-frame locked warp running BEFORE assoc 0 fails (only 1 warp while disassociated).
+        # Same-frame locked warp running BEFORE assoc 0 fails (only 2 warps while disassociated).
         self.assertTrue(macos_warp.verify_cg_trace([
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
             'warp -1342.00 1310.00', 'assoc 1',
-            'warp -1352.00 1312.50', 'assoc 0',
-            'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
+            'warp -1352.00 1312.00', 'assoc 0',
+            'warp -1332.00 1305.00', 'warp -1362.00 1320.00', 'marker before_unlock', 'assoc 1',
         ]))
         # Locked warp calling assoc 1 before before_unlock fails (even with no second assoc 1).
         self.assertTrue(macos_warp.verify_cg_trace([
@@ -277,14 +322,16 @@ class ComparatorTests(unittest.TestCase):
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
             'warp -1342.00 1310.00', 'assoc 1',
-            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock', 'assoc 1',
+            'assoc 0', 'warp -1352.00 1312.00', 'warp -1332.00 1305.00', 'warp -1362.00 1320.00',
+            'assoc 1', 'marker before_unlock', 'assoc 1',
         ]))
         self.assertTrue(macos_warp.verify_cg_trace([
             'warp -1372.00 1320.00', 'assoc 1',
             'warp -1312.00 1290.00', 'assoc 1',
             'warp -1452.00 1320.00', 'assoc 1',
             'warp -1342.00 1310.00', 'assoc 1',
-            'assoc 0', 'warp -1352.00 1312.50', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock',
+            'assoc 0', 'warp -1352.00 1312.00', 'warp -1332.00 1305.00', 'warp -1362.00 1320.00',
+            'assoc 1', 'marker before_unlock',
         ]))
 
 
