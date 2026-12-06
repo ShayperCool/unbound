@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine.Tilemaps;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -222,6 +223,222 @@ namespace UnityEngine.Tests
             Assert.Equal(-.3f, body.linearVelocity.y, 4);
             Assert.Equal(0f, body.linearVelocity.x, 5);
             Assert.Equal(0f, body.angularVelocity, 3);
+        }
+
+        static ParticleSystem.Particle[] StepMany(ParticleSystem ps, params ParticleSystem.Particle[] initial)
+        {
+            ps.SetParticles(initial);
+            ps.Simulate(Step, false, false, false);
+            var particles = new ParticleSystem.Particle[initial.Length + 1];
+            int count = ps.GetParticles(particles);
+            Array.Resize(ref particles, count);
+            return particles;
+        }
+
+        static ParticleSystem.Particle Drop(float x, float y = .3f, float vy = -10f, float size = .2f, uint seed = 1) =>
+            new ParticleSystem.Particle
+            {
+                position = new Vector3(x, y, 0f),
+                velocity = new Vector3(0f, vy, 0f),
+                startLifetime = 1f,
+                remainingLifetime = 1f,
+                startSize = size,
+                startColor = Color.white,
+                randomSeed = seed,
+            };
+
+        [Fact]
+        public void MaxCollisionShapesCapsShapesAcrossTheWholeSystemUnderMeasuredRelease()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Box(new Vector3(-3f, 0f, 0f), new Vector2(2f, .2f));
+                Box(new Vector3(0f, 0f, 0f), new Vector2(2f, .2f));
+                Box(new Vector3(3f, 0f, 0f), new Vector2(2f, .2f));
+                Physics2D.SyncTransforms();
+
+                int CountBounced(int cap)
+                {
+                    var ps = Make(c => c.maxCollisionShapes = cap);
+                    var res = StepMany(ps, Drop(-3f, seed: 1), Drop(0f, seed: 2), Drop(3f, seed: 3));
+                    int bounced = 0;
+                    foreach (var p in res)
+                        if (p.velocity.y > 0f) bounced++;
+                    return bounced;
+                }
+
+                Assert.Equal(0, CountBounced(0));
+                Assert.Equal(1, CountBounced(1));
+                Assert.Equal(2, CountBounced(2));
+                Assert.Equal(3, CountBounced(3));
+            }
+        }
+
+        [Fact]
+        public void SystemWideAabbIncludesUnapproachedShapeBetweenParticlesAndSkipsFilteredShapes()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                // Left, Mid, Right: only particles at Left (-4) and Right (+4); Mid (0) sits in the
+                // combined system AABB and consumes a slot when maxCollisionShapes is 2.
+                Box(new Vector3(-4f, 0f, 0f), new Vector2(2f, .2f));
+                Box(new Vector3(0f, 0f, 0f), new Vector2(1f, .2f));
+                Box(new Vector3(4f, 0f, 0f), new Vector2(2f, .2f));
+                Physics2D.SyncTransforms();
+
+                var ps2 = Make(c => c.maxCollisionShapes = 2);
+                var r2 = StepMany(ps2, Drop(-4f, seed: 1), Drop(4f, seed: 2));
+                Assert.True(r2[0].velocity.y < 0f && r2[1].velocity.y > 0f);
+
+                var ps3 = Make(c => c.maxCollisionShapes = 3);
+                var r3 = StepMany(ps3, Drop(-4f, seed: 1), Drop(4f, seed: 2));
+                Assert.True(r3[0].velocity.y > 0f && r3[1].velocity.y > 0f);
+            }
+        }
+
+        [Fact]
+        public void TriggersOtherLayersAndExcludedDynamicBodiesDoNotConsumeMaxCollisionShapes()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var trig = Box(new Vector3(-3f, 0f, 0f), new Vector2(2f, .2f));
+                trig.gameObject.layer = 8;
+                trig.isTrigger = true;
+                var otherLayer = Box(new Vector3(-1f, 0f, 0f), new Vector2(2f, .2f));
+                otherLayer.gameObject.layer = 9;
+                var dyn = Box(new Vector3(1f, 0f, 0f), new Vector2(2f, .2f));
+                dyn.gameObject.layer = 8;
+                var rb = dyn.gameObject.AddComponent<Rigidbody2D>();
+                rb.bodyType = RigidbodyType2D.Dynamic;
+                rb.gravityScale = 0f;
+                var valid = Box(new Vector3(3f, 0f, 0f), new Vector2(2f, .2f));
+                valid.gameObject.layer = 8;
+                Physics2D.SyncTransforms();
+
+                var ps = Make(c => { c.maxCollisionShapes = 1; c.collidesWith = 1 << 8; c.enableDynamicColliders = false; });
+                var res = StepMany(ps, Drop(-3f, seed: 1), Drop(-1f, seed: 2), Drop(1f, seed: 3), Drop(3f, seed: 4));
+                Assert.True(res[0].velocity.y < 0f);
+                Assert.True(res[1].velocity.y < 0f);
+                Assert.True(res[2].velocity.y < 0f);
+                Assert.True(res[3].velocity.y > 0f);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsPerParticleFallbackForMaxCollisionShapes()
+        {
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Box(new Vector3(-3f, 0f, 0f), new Vector2(2f, .2f));
+                Box(new Vector3(3f, 0f, 0f), new Vector2(2f, .2f));
+                Physics2D.SyncTransforms();
+
+                // Under an unmeasured release family (e.g. 6000.3.0f1), per-particle queries still
+                // let each particle hit its own single shape even with maxCollisionShapes == 1.
+                var ps = Make(c => c.maxCollisionShapes = 1);
+                var res = StepMany(ps, Drop(-3f, seed: 1), Drop(3f, seed: 2));
+                Assert.True(res[0].velocity.y > 0f && res[1].velocity.y > 0f);
+            }
+        }
+
+        [Fact]
+        public void TilemapCollider2DCountsShapesPerTileMergesIntoCompositeAndUpdatesOnSetTile()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var tile = ScriptableObject.CreateInstance<Tile>();
+                tile.colliderType = Tile.ColliderType.Grid;
+                try
+                {
+                    var gridGo = new GameObject("grid");
+                    m_Made.Add(gridGo);
+                    gridGo.AddComponent<Grid>().cellSize = Vector3.one;
+                    var mapGo = new GameObject("map");
+                    mapGo.transform.SetParent(gridGo.transform, false);
+                    var map = mapGo.AddComponent<Tilemap>();
+                    for (int x = 0; x < 4; x++) map.SetTile(new Vector3Int(x, 0, 0), tile);
+                    var tmCol = mapGo.AddComponent<TilemapCollider2D>();
+                    tmCol.ProcessTilemapChanges();
+                    Physics2D.SyncTransforms();
+
+                    // Standalone: 4 tiles = 4 shapes -> cap 1 bounces only 1 particle.
+                    var ps1 = Make(c => c.maxCollisionShapes = 1);
+                    var r1 = StepMany(ps1, Drop(.5f, 1.2f, seed: 1), Drop(1.5f, 1.2f, seed: 2), Drop(2.5f, 1.2f, seed: 3), Drop(3.5f, 1.2f, seed: 4));
+                    int bounced1 = 0;
+                    foreach (var p in r1) if (p.velocity.y > 0f) bounced1++;
+                    Assert.Equal(1, bounced1);
+
+                    // Live SetTile removal + addition with ProcessTilemapChanges.
+                    map.SetTile(new Vector3Int(0, 0, 0), null);
+                    map.SetTile(new Vector3Int(4, 0, 0), tile);
+                    tmCol.ProcessTilemapChanges();
+                    Physics2D.SyncTransforms();
+                    var psLive = Make(c => c.maxCollisionShapes = 8);
+                    var rLive = StepMany(psLive, Drop(.5f, 1.2f, seed: 5), Drop(4.5f, 1.2f, seed: 6));
+                    Assert.True(rLive[0].velocity.y < 0f);
+                    Assert.True(rLive[1].velocity.y > 0f);
+
+                    // Merge into CompositeCollider2D (Polygons): 4 adjacent tiles (1..4) collapse to 1 shape.
+                    var rb = mapGo.AddComponent<Rigidbody2D>();
+                    rb.bodyType = RigidbodyType2D.Static;
+                    var comp = mapGo.AddComponent<CompositeCollider2D>();
+                    comp.geometryType = CompositeCollider2D.GeometryType.Polygons;
+                    tmCol.compositeOperation = Collider2D.CompositeOperation.Merge;
+                    comp.GenerateGeometry();
+                    Physics2D.SyncTransforms();
+
+                    var psComp = Make(c => c.maxCollisionShapes = 1);
+                    var rComp = StepMany(psComp, Drop(1.5f, 1.2f, seed: 7), Drop(2.5f, 1.2f, seed: 8), Drop(3.5f, 1.2f, seed: 9), Drop(4.5f, 1.2f, seed: 10));
+                    foreach (var p in rComp) Assert.True(p.velocity.y > 0f);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(tile);
+                }
+            }
+        }
+
+        [Fact]
+        public void SystemWideBatchQueryAllocatesNothingOnceWarm()
+        {
+            Box(new Vector3(-3f, 0f, 0f), new Vector2(2f, .2f));
+            Collider<CircleCollider2D>(new Vector3(0f, 0f, 0f)).radius = .5f;
+            var tile = ScriptableObject.CreateInstance<Tile>();
+            tile.colliderType = Tile.ColliderType.Grid;
+            try
+            {
+                var gridGo = new GameObject("alloc_grid");
+                m_Made.Add(gridGo);
+                gridGo.AddComponent<Grid>().cellSize = Vector3.one;
+                var mapGo = new GameObject("alloc_map");
+                mapGo.transform.SetParent(gridGo.transform, false);
+                var map = mapGo.AddComponent<Tilemap>();
+                map.SetTile(new Vector3Int(3, 0, 0), tile);
+                mapGo.AddComponent<TilemapCollider2D>().ProcessTilemapChanges();
+                Physics2D.SyncTransforms();
+
+                var owner = new GameObject("owner");
+                m_Made.Add(owner);
+                var scratch = new Unbound.Runtime.Physics2DParticleQuery.Scratch();
+                var xs = new[] { -3f, 0f, 3.5f };
+                void Run()
+                {
+                    scratch.EnsureBatchCapacity(xs.Length);
+                    Unbound.Runtime.Physics2DParticleQuery.CollectShapes(owner, new Vector2(-4f, -1f), new Vector2(5f, 2f), -1, true, 16, scratch);
+                    for (int i = 0; i < xs.Length; i++)
+                        Unbound.Runtime.Physics2DParticleQuery.ContactFromCandidates(new Vector2(xs[i], 1.2f), new Vector2(xs[i], -.05f), .1f, scratch,
+                            out _, out _, out _, out _);
+                }
+                Run();
+                AllocationMeasurement.EmptyAllocationContext();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++) Run();
+                Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+            }
+            finally
+            {
+                Object.DestroyImmediate(tile);
+            }
         }
     }
 }
