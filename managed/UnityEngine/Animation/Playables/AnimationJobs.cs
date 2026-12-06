@@ -923,6 +923,21 @@ namespace Unbound.Runtime.Playables
             };
         }
 
+        internal static StreamMotion FromHumanSample(in Unbound.Runtime.Humanoid.HumanRootMotionSample sample, bool hasRootMotion, float deltaTime)
+        {
+            if (!hasRootMotion || deltaTime == 0f || !sample.HasMotion)
+                return new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
+            var t = sample.Delta.t;
+            var q = sample.Delta.q;
+            return new StreamMotion
+            {
+                Computed = true,
+                Velocity = new Vector3(t.x / deltaTime, t.y / deltaTime, t.z / deltaTime),
+                AngularVelocity = EulerAngularVelocity(new Quaternion(q.x, q.y, q.z, q.w), deltaTime),
+                StartRotation = Quaternion.identity,
+            };
+        }
+
         /// <summary>The motion of the stream an input playable produced (just evaluated): a
         /// controller playable's root motion, the motion an animation job's stream ended with, or
         /// the root motion clips and mixers carry in the stream (a generic Animator's playable
@@ -1074,6 +1089,8 @@ namespace Unbound.Runtime.Playables
                 {
                     context.Motion = new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
                 }
+                bool humanMode = e.MotionMode == RootMotionMode.Human;
+                bool hasRootMotion = e.HasRootMotion;
                 for (int i = 0; i < node.Inputs.Count; i++)
                 {
                     var input = node.Inputs[i];
@@ -1088,7 +1105,9 @@ namespace Unbound.Runtime.Playables
                             defaultZeroMotion = IsEmptyMotionContainer(input.Node);
                             context.Motion = inputJob != null
                                 ? inputJob.m_RootPhaseMotion
-                                : StreamMotion.FromRootMotionStep(into.Motion, into.DeltaTime);
+                                : humanMode
+                                    ? StreamMotion.FromHumanSample(into.BodyMotion, hasRootMotion, into.DeltaTime)
+                                    : StreamMotion.FromRootMotionStep(into.Motion, into.DeltaTime);
                         }
                         else context.Motion = StreamMotion.Of(e, input.Node, into);
                         context.Inputs.Add((context, input.Weight));
@@ -1101,10 +1120,12 @@ namespace Unbound.Runtime.Playables
                         var jobIn = input.Node.Kind as JobKind;
                         inputContext.Motion = jobIn != null
                             ? jobIn.m_RootPhaseMotion
-                            : StreamMotion.FromRootMotionStep(s.Motion, s.DeltaTime);
+                            : humanMode
+                                ? StreamMotion.FromHumanSample(s.BodyMotion, hasRootMotion, s.DeltaTime)
+                                : StreamMotion.FromRootMotionStep(s.Motion, s.DeltaTime);
                         // Inputs 0..N-1 evaluate into the job's output stream in order, leaving the
                         // last connected input's pose and motion in the job stream (6000.0.71f1,
-                        // tests/projects/playablerootmotion copyMotion.*).
+                        // tests/projects/playablerootmotion copyMotion.*, playablemotion copyMotion*).
                         inputJob = jobIn;
                         defaultZeroMotion = IsEmptyMotionContainer(input.Node);
                         into.CopyFrom(s);
@@ -1178,7 +1199,49 @@ namespace Unbound.Runtime.Playables
         void BeginAnimationPhase(StreamContext context, AnimStream into, JobKind input, bool defaultZeroMotion)
         {
             m_RootPhaseMotion = context.Motion;
-            if (context.VelocityEdits != StreamVelocityEdits.None)
+            if (context.Evaluation.MotionMode == RootMotionMode.Human)
+            {
+                if (context.VelocityEdits != StreamVelocityEdits.None)
+                {
+                    if (!into.BodyMotion.HasMotion)
+                    {
+                        into.BodyMotion = Unbound.Runtime.Humanoid.HumanRootMotion.NoMotion;
+                        into.BodyMotion.HasMotion = true;
+                        into.BodyMotion.GravityWeight = 0f;
+                    }
+                    if ((context.VelocityEdits & StreamVelocityEdits.Linear) != 0)
+                    {
+                        var t = m_RootPhaseMotion.Velocity * into.DeltaTime;
+                        into.BodyMotion.Delta.t = new Unbound.Runtime.Humanoid.F4(t.x, t.y, t.z, 0f);
+                    }
+                    if ((context.VelocityEdits & StreamVelocityEdits.Angular) != 0)
+                    {
+                        var q = m_RootPhaseMotion.JobTurn(into.DeltaTime);
+                        into.BodyMotion.Delta.q = new Unbound.Runtime.Humanoid.F4(q.x, q.y, q.z, q.w);
+                    }
+                }
+                var animator = context.Evaluation.Animator;
+                bool hasRootMotion = context.Evaluation.HasRootMotion;
+                if (hasRootMotion && into.DeltaTime != 0f && into.BodyMotion.HasMotion && animator?.Human is { } human)
+                {
+                    human.PredictMotion(into.BodyMotion, into.DeltaTime, out var predicted);
+                    float dt = into.DeltaTime;
+                    var pt = predicted.Delta.t;
+                    var pq = predicted.Delta.q;
+                    context.Motion = new StreamMotion
+                    {
+                        Computed = true,
+                        Velocity = new Vector3(pt.x / dt, pt.y / dt, pt.z / dt),
+                        AngularVelocity = StreamMotion.EulerAngularVelocity(new Quaternion(pq.x, pq.y, pq.z, pq.w), dt),
+                        StartRotation = Quaternion.identity,
+                    };
+                }
+                else
+                {
+                    context.Motion = new StreamMotion { Computed = true, StartRotation = Quaternion.identity };
+                }
+            }
+            else if (context.VelocityEdits != StreamVelocityEdits.None)
                 into.Motion = new RootMotionStep
                 {
                     Known = true,
@@ -1355,13 +1418,17 @@ namespace UnityEngine.Animations
             return c;
         }
 
+        static bool HasMeasuredRootMotion(AnimationEvaluation e) =>
+            e != null && e.MotionMode != RootMotionMode.Zero
+            && (e.MotionMode != RootMotionMode.Human || e.HasRootMotion);
+
         void SetJobVelocity(string member, StreamVelocityEdits channel, Vector3 value)
         {
             CheckIsValid();
             var c = Context;
             if (c.Evaluation?.UsesMeasuredJobVelocities == true)
             {
-                if (c.Evaluation.MotionMode == RootMotionMode.Zero || c.Stream.DeltaTime == 0f) return;
+                if (!HasMeasuredRootMotion(c.Evaluation) || c.Stream.DeltaTime == 0f) return;
                 c.VelocityEdits |= channel;
             }
             else
@@ -1376,7 +1443,7 @@ namespace UnityEngine.Animations
             position = Vector3.zero;
             rotation = Quaternion.identity;
             var e = c.Evaluation;
-            if (e == null || e.MotionMode == RootMotionMode.Zero || e.Animator == null || e.Bindings == null) return true;
+            if (!HasMeasuredRootMotion(e) || e.Animator == null || e.Bindings == null) return true;
             using var engine = MainThreadCheck.Engine();
             var root = e.Animator.transform;
             var b = e.Bindings;
@@ -1406,7 +1473,7 @@ namespace UnityEngine.Animations
             get
             {
                 var c = MotionContext("velocity");
-                if (c.Evaluation?.UsesMeasuredJobVelocities == true && (c.Evaluation.MotionMode == RootMotionMode.Zero || c.Stream.DeltaTime == 0f))
+                if (c.Evaluation?.UsesMeasuredJobVelocities == true && (!HasMeasuredRootMotion(c.Evaluation) || c.Stream.DeltaTime == 0f))
                     return Vector3.zero;
                 return c.Motion.Velocity;
             }
@@ -1419,7 +1486,7 @@ namespace UnityEngine.Animations
             {
                 var c = MotionContext("angularVelocity");
                 if (c.Evaluation?.UsesMeasuredJobVelocities == true)
-                    return c.Evaluation.MotionMode == RootMotionMode.Zero || c.Stream.DeltaTime == 0f
+                    return !HasMeasuredRootMotion(c.Evaluation) || c.Stream.DeltaTime == 0f
                         ? Vector3.zero : c.Motion.JobAngularVelocity(c.Stream.DeltaTime);
                 return c.Motion.AngularVelocity;
             }
@@ -1495,9 +1562,27 @@ namespace UnityEngine.Animations
             var c = Context;
             if (c.Evaluation?.UsesMeasuredJobVelocities == true)
             {
-                if (c.Evaluation.MotionMode == RootMotionMode.Zero) return;
+                if (!HasMeasuredRootMotion(c.Evaluation)) return;
                 c.Motion = animationStream.Context.Motion;
-                c.VelocityEdits |= StreamVelocityEdits.Linear | StreamVelocityEdits.Angular;
+                if (c.Evaluation.MotionMode == RootMotionMode.Human)
+                {
+                    var src = animationStream.Context.Stream.BodyMotion;
+                    if (!c.Stream.BodyMotion.HasMotion)
+                        c.Stream.BodyMotion = Unbound.Runtime.Humanoid.HumanRootMotion.NoMotion;
+                    c.Stream.BodyMotion.HasMotion = src.HasMotion;
+                    c.Stream.BodyMotion.Delta = src.Delta;
+                    c.Stream.BodyMotion.LeftFoot = src.LeftFoot;
+                    c.Stream.BodyMotion.RightFoot = src.RightFoot;
+                    c.Stream.BodyMotion.LeftFootSlip = src.LeftFootSlip;
+                    c.Stream.BodyMotion.RightFootSlip = src.RightFootSlip;
+                    c.Stream.BodyMotion.ClipDeltaTime = src.ClipDeltaTime;
+                    c.Stream.BodyMotion.GravityWeight = src.GravityWeight;
+                    c.VelocityEdits = StreamVelocityEdits.None;
+                }
+                else
+                {
+                    c.VelocityEdits |= StreamVelocityEdits.Linear | StreamVelocityEdits.Angular;
+                }
                 return;
             }
             c.Motion = animationStream.Context.Motion;

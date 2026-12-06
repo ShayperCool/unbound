@@ -391,6 +391,8 @@ namespace Unbound.Runtime
         /// <summary>The pending playable outputs combine the controller's pose and motion before
         /// writing and delivering movement once for the Animator.</summary>
         internal bool DeferOutput;
+        internal bool HasDeferredBodyMotion;
+        internal Unbound.Runtime.Humanoid.HumanRootMotionSample DeferredBodyMotion;
         Unbound.Runtime.Playables.AnimStream m_DeferredPose;
 
         /// <summary>The attached controller's already-composed pose. Its defaults, retained values

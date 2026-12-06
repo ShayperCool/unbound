@@ -740,9 +740,28 @@ namespace Unbound.Runtime
         /// <summary><see cref="WriteStream(AnimationBindings, float[], bool[], Object[], bool[], Transform, Transform, bool)"/>
         /// for a stream's own channels (bindings added since it was composed stay as they are).</summary>
         internal static void WriteStream(Unbound.Runtime.Playables.AnimStream stream, Transform onlyRoot = null, Transform skipRoot = null,
-            bool skipTransforms = false) =>
-            WriteStream(stream.Bindings, stream.Values, stream.Animated, Math.Min(stream.FloatCount, stream.Bindings.FloatCount),
-                stream.Objects, stream.ObjectAnimated, Math.Min(stream.ObjectCount, stream.Bindings.ObjectCount), onlyRoot, skipRoot, skipTransforms);
+            bool skipTransforms = false)
+        {
+            var b = stream.Bindings;
+            WriteStream(b, stream.Values, stream.Animated, Math.Min(stream.FloatCount, b.FloatCount),
+                stream.Objects, stream.ObjectAnimated, Math.Min(stream.ObjectCount, b.ObjectCount), onlyRoot, skipRoot, skipTransforms);
+            // Generic Euler root curves blend in quaternion space across mixers/offsets; write the
+            // quaternion-blended root rotation when the root is written without a quaternion channel.
+            if (!skipTransforms && Compat.AnimationStreamVelocityWrites && stream.HasRootPoseRotation && b.Root != null)
+            {
+                var root = b.Root.transform;
+                if ((onlyRoot == null || ReferenceEquals(onlyRoot, root))
+                    && (skipRoot == null || !ReferenceEquals(skipRoot, root)))
+                {
+                    int rot = b.ChannelOf(root, "rotation");
+                    int euler = b.ChannelOf(root, "euler");
+                    bool rotWritten = rot >= 0 && rot + 3 < stream.FloatCount && stream.Animated[rot];
+                    bool eulerWritten = euler >= 0 && euler + 2 < stream.FloatCount
+                        && (stream.Animated[euler] || stream.Animated[euler + 1] || stream.Animated[euler + 2]);
+                    if (!rotWritten && eulerWritten) root.localRotation = stream.RootPoseRotation;
+                }
+            }
+        }
 
         static void WriteStream(AnimationBindings b, float[] values, bool[] animated, int n, Object[] objects, bool[] objectAnimated, int m,
             Transform onlyRoot, Transform skipRoot, bool skipTransforms)
