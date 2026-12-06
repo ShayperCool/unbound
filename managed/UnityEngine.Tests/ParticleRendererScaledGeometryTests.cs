@@ -472,6 +472,45 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Theory]
+        [InlineData(0.001f)]
+        [InlineData(0.0003f)]
+        public void SmallNonzeroHierarchyScalePreservesMeshNormalsAndTangentsOn6000(float scale)
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var mesh = Tetra();
+            mesh.tangents = new[]
+            {
+                new Vector4(0f, 1f, 0f, 1f),
+                new Vector4(0f, 0f, 1f, -1f),
+                new Vector4(1f, 0f, 0f, 1f),
+                new Vector4(0f, 1f, 0f, -1f),
+            };
+            var ps = Make(s => { var m = s.main; m.simulationSpace = ParticleSystemSimulationSpace.Local; m.scalingMode = ParticleSystemScalingMode.Hierarchy; });
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                ps.transform.localScale = new Vector3(scale, scale, scale);
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = mesh;
+                r.alignment = ParticleSystemRenderSpace.Local;
+                Emit(ps, Vector3.zero, Vector3.zero, 1f);
+                r.BakeMesh(baked, camGo.AddComponent<Camera>(), ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+                AssertNear(new Vector3(1f, 1f, 0f).normalized, baked.normals[0], 1e-4f);
+                AssertNear(Vector3.forward, new Vector3(baked.tangents[1].x, baked.tangents[1].y, baked.tangents[1].z), 1e-4f);
+                Assert.Equal(-1f, baked.tangents[1].w);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
         [Fact]
         public void BillboardBehindPerspectiveCameraIsNotCollapsedByScreenClampOn6000()
         {
@@ -719,6 +758,13 @@ namespace UnityEngine.Tests
                 ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = new Vector3(1e-5f, 2e-5f, 1f), startSize = 2f, startLifetime = 5f }, 1);
                 r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
                 AssertNear(new Vector3(0.4472f, -1.3416f, 0f), baked.vertices[0], 1e-3f);
+                AssertNear(new Vector3(0f, 0f, -1f), baked.normals[0], 1e-4f);
+
+                // Overflowing squared velocity magnitude falls back to the world-axis XY quad.
+                ps.Clear();
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = new Vector3(0f, 1e20f, 0f), startSize = 2f, startLifetime = 5f }, 1);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                AssertNear(new Vector3(-1f, 1f, 0f), baked.vertices[0], 1e-4f);
                 AssertNear(new Vector3(0f, 0f, -1f), baked.normals[0], 1e-4f);
             }
             finally
