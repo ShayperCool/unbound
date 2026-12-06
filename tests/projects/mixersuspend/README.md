@@ -149,7 +149,7 @@ registrations and notifications; its safety tests do not certify reset delivery 
 mixer assets, scenes, `.meta` GUIDs, the Editor's ProjectSettings and `packages-lock.json`.
 `authored.json` records the authoring command and the hash of every fixture file it started
 from. Each set was recorded with `tests/authored_project.py record` from a Native run whose
-capture matched the canonical reference exactly. Sets: `default` (both rates), `submission`, `lifecycle`, `generators`, `state`, `reset-data`, `delivery`; the unstable reset diagnostics have none.
+capture matched the canonical reference exactly. Sets: `default` (both rates), `submission`, `lifecycle`, `generators`, `state`, `reset-data`, `delivery`, `stream-clocks`, `stream-completion`; the unstable reset diagnostics have none.
 
 ```bash
 python3 tests/authored_project.py assemble mixersuspend default --release 6000.0.71f1 --out "$work/native"
@@ -198,3 +198,11 @@ fabricated zero callback. The existing two-rate suspension matrix remains whole.
 [The completion-clock experiment](Diagnostics/completion-clocks-v2/README.md)
 retains the full non-agreeing stream/decompressed, loop and scheduled-end controls.
 It does not publish a completion oracle or change the earlier reset-data reference.
+
+[STREAM_CLOCK_MEASUREMENT.md](STREAM_CLOCK_MEASUREMENT.md) defines the settled
+PCM completion clock profile (`stream_clocks.py`, 2,361,794 exact records).
+[STREAM_COMPLETION_MEASUREMENT.md](STREAM_COMPLETION_MEASUREMENT.md) defines the
+settled Vorbis/ADPCM/PCM completion, `< 0.5 s` / `>= 3`-channel stream-buffer
+boundary, automatic completion/one-shot/overlap release, seek restoration,
+script-streamed completion, and negative-pitch profile (`stream_completion.py`,
+163,185 exact records).
