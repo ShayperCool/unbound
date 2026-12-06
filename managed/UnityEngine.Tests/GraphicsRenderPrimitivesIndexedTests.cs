@@ -20,6 +20,7 @@ namespace Unbound.Tests
 
         readonly List<GraphicsBuffer> m_Buffers = new List<GraphicsBuffer>();
         readonly List<string> m_Warnings = new List<string>();
+        readonly List<string> m_Errors = new List<string>();
         readonly ILogger m_Logger = Debug.unityLogger;
         readonly ILogHandler m_PreviousHandler;
         readonly bool m_PreviousLogEnabled;
@@ -32,7 +33,7 @@ namespace Unbound.Tests
             m_PreviousHandler = m_Logger.logHandler;
             m_PreviousLogEnabled = m_Logger.logEnabled;
             m_PreviousFilter = m_Logger.filterLogType;
-            m_Logger.logHandler = new CaptureHandler(m_PreviousHandler, m_Warnings);
+            m_Logger.logHandler = new CaptureHandler(m_PreviousHandler, m_Warnings, m_Errors);
             m_Logger.logEnabled = true;
             m_Logger.filterLogType = LogType.Log;
         }
@@ -52,23 +53,29 @@ namespace Unbound.Tests
             }
         }
 
-        /// <summary>Forwards every log call, keeping the warnings' text.</summary>
+        /// <summary>Forwards every log call, keeping warnings and errors.</summary>
         sealed class CaptureHandler : ILogHandler
         {
             readonly ILogHandler m_Inner;
             readonly List<string> m_Warnings;
+            readonly List<string> m_Errors;
 
-            internal CaptureHandler(ILogHandler inner, List<string> warnings)
+            internal CaptureHandler(ILogHandler inner, List<string> warnings, List<string> errors)
             {
                 m_Inner = inner;
                 m_Warnings = warnings;
+                m_Errors = errors;
             }
 
             public void LogFormat(LogType type, UnityEngine.Object context, string format, params object[] args)
             {
-                if (type == LogType.Warning)
-                    m_Warnings.Add(args == null || args.Length == 0 ? format
-                        : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+                if (type == LogType.Warning || type == LogType.Error)
+                {
+                    string msg = args == null || args.Length == 0 ? format
+                        : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args);
+                    if (type == LogType.Warning) m_Warnings.Add(msg);
+                    else m_Errors.Add(msg);
+                }
                 m_Inner.LogFormat(type, context, format, args);
             }
 
@@ -247,11 +254,28 @@ namespace Unbound.Tests
             Graphics.RenderPrimitivesIndexedIndirect(none, MeshTopology.Triangles, index, args);
             Assert.Equal("indexBuffer", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, null, args)).ParamName);
             Assert.Equal("commandBuffer", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, null)).ParamName);
-            Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, structured);
-            Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, -1)).ParamName);
-            Assert.Equal("startCommand", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 1, -1)).ParamName);
-            Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 2, 1)).ParamName);
-            Assert.Empty(TakeQueued());
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                m_Errors.Clear();
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, structured);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, -1);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 1, -1);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 2, 1);
+                Assert.Empty(TakeQueued());
+                Assert.Contains("RenderPrimitivesIndexedIndirect: GraphicsBuffer argument is missing IndirectArguments flag at creation time", m_Errors);
+                Assert.Contains("RenderPrimitivesIndexedIndirect: GraphicsBuffer argument offset reads out of bound (offset=0x0)", m_Errors);
+                Assert.Contains("RenderPrimitivesIndexedIndirect: GraphicsBuffer argument offset reads out of bound (offset=0x14)", m_Errors);
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, structured);
+                Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, -1)).ParamName);
+                Assert.Equal("startCommand", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 1, -1)).ParamName);
+                Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, index, args, 2, 1)).ParamName);
+                Assert.Empty(TakeQueued());
+            }
         }
 
         // ---------------------------------------------------------------- refused loudly

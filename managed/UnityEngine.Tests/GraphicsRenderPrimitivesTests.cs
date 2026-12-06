@@ -17,10 +17,48 @@ namespace Unbound.Tests
     /// argument checks. Indirect draws read GraphicsBuffer.IndirectDrawArgs (16 bytes) or
     /// IndirectDrawIndexedArgs (20 bytes) per command, from startCommand, one draw per command.
     /// </summary>
+    [Collection("Project release")]
     public class GraphicsRenderPrimitivesTests : IDisposable
     {
         readonly List<GraphicsBuffer> m_Buffers = new List<GraphicsBuffer>();
         static int s_Made;
+
+        sealed class LogCapture : IDisposable, ILogHandler
+        {
+            readonly ILogger m_Logger = Debug.unityLogger;
+            readonly ILogHandler m_PrevHandler;
+            readonly bool m_PrevEnabled;
+            readonly LogType m_PrevFilter;
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+
+            public LogCapture()
+            {
+                m_PrevHandler = m_Logger.logHandler;
+                m_PrevEnabled = m_Logger.logEnabled;
+                m_PrevFilter = m_Logger.filterLogType;
+                m_Logger.logHandler = this;
+                m_Logger.logEnabled = true;
+                m_Logger.filterLogType = LogType.Log;
+            }
+
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+            {
+                string message = args == null || args.Length == 0
+                    ? format
+                    : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args);
+                Entries.Add((logType, message));
+                m_PrevHandler.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(Exception exception, UnityEngine.Object context) => m_PrevHandler.LogException(exception, context);
+
+            public void Dispose()
+            {
+                m_Logger.logHandler = m_PrevHandler;
+                m_Logger.logEnabled = m_PrevEnabled;
+                m_Logger.filterLogType = m_PrevFilter;
+            }
+        }
 
         public GraphicsRenderPrimitivesTests() => Immediate.Queued.Clear();
 
@@ -108,8 +146,53 @@ namespace Unbound.Tests
             var setup = Assert.IsType<DrawSetup>(q.Setup);
             Assert.Equal(7u, setup.Instances);
             Assert.Equal(0ul, setup.Args);
-            Graphics.RenderMeshPrimitives(rp, mesh, 0, 0);
-            Assert.Empty(TakeQueued());
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                // Unity 6000.0.71f1: instanceCount == 0 draws 1 instance; negative or OOB submesh clamps to last.
+                Graphics.RenderMeshPrimitives(rp, mesh, 0, 0);
+                var zero = Assert.Single(TakeQueued());
+                Assert.Equal(0, zero.Submesh);
+                Assert.Equal(1u, Assert.IsType<DrawSetup>(zero.Setup).Instances);
+
+                Graphics.RenderMeshPrimitives(rp, mesh, -3, 1);
+                Graphics.RenderMeshPrimitives(rp, mesh, 99, 1);
+                var clamped = TakeQueued();
+                Assert.Equal(2, clamped.Length);
+                Assert.Equal(1, clamped[0].Submesh);
+                Assert.Equal(1, clamped[1].Submesh);
+
+                // worldBounds.center translates unity_ObjectToWorld; empty mesh draws nothing.
+                var shifted = new RenderParams(NewMaterial()) { worldBounds = new Bounds(new Vector3(3f, 5f, 7f), Vector3.one * 2f) };
+                Graphics.RenderMeshPrimitives(shifted, mesh, 0, 1);
+                var translated = Assert.Single(TakeQueued());
+                Assert.Equal(Matrix4x4.Translate(new Vector3(3f, 5f, 7f)), translated.Matrix);
+                Assert.True(translated.StrictWorldBounds);
+
+                Graphics.RenderMeshPrimitives(rp, new Mesh(), 0, 1);
+                Assert.Empty(TakeQueued());
+
+                // Out-of-range layer logs an assertion and falls back to layer 0.
+                using (var logs = new LogCapture())
+                {
+                    var badLayer = new RenderParams(NewMaterial()) { layer = 35 };
+                    Graphics.RenderMeshPrimitives(badLayer, mesh, 0, 1);
+                    var qLayer = Assert.Single(TakeQueued());
+                    Assert.Equal(0, qLayer.Layer);
+                    Assert.Contains(logs.Entries, e => e.Type == LogType.Assert && e.Message == "DrawMesh layer has to be from in [0..31] range!");
+                }
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Graphics.RenderMeshPrimitives(rp, mesh, 0, 0);
+                Assert.Empty(TakeQueued());
+                var shifted = new RenderParams(NewMaterial()) { worldBounds = new Bounds(new Vector3(3f, 5f, 7f), Vector3.one * 2f) };
+                Graphics.RenderMeshPrimitives(shifted, mesh, 0, 1);
+                var legacy = Assert.Single(TakeQueued());
+                Assert.Equal(Matrix4x4.identity, legacy.Matrix);
+                Assert.False(legacy.StrictWorldBounds);
+            }
         }
 
         // ---------------------------------------------------------------- indirect
@@ -156,7 +239,7 @@ namespace Unbound.Tests
         {
             var mesh = NewMesh();
             var args = NewBuffer(GraphicsBuffer.Target.IndirectArguments, 2, GraphicsBuffer.IndirectDrawIndexedArgs.size);
-            var rp = new RenderParams(NewMaterial());
+            var rp = new RenderParams(NewMaterial()) { worldBounds = new Bounds(new Vector3(3f, 5f, 7f), Vector3.one * 10f) };
             Graphics.RenderMeshIndirect(rp, mesh, args, 2);
             var queued = TakeQueued();
             Assert.Equal(2, queued.Length);
@@ -168,6 +251,25 @@ namespace Unbound.Tests
                 Assert.Equal(args.Handle, setup.Args);
                 Assert.Equal((uint)(i * 20), setup.Offset);
                 Assert.True(setup.Indexed);
+            }
+            // Empty matProps reuses the buffer's cached properties dictionary across calls.
+            Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+            var second = Assert.Single(TakeQueued());
+            Assert.Same(queued[0].Properties, second.Properties);
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                var measured = Assert.Single(TakeQueued());
+                Assert.Equal(Matrix4x4.Translate(new Vector3(3f, 5f, 7f)), measured.Matrix);
+                Assert.True(measured.StrictWorldBounds);
+            }
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                var unmeasured = Assert.Single(TakeQueued());
+                Assert.Equal(Matrix4x4.identity, unmeasured.Matrix);
+                Assert.False(unmeasured.StrictWorldBounds);
             }
         }
 
@@ -250,41 +352,88 @@ namespace Unbound.Tests
             var none = new RenderParams(null);
             var mesh = NewMesh();
             var args = NewBuffer(GraphicsBuffer.Target.IndirectArguments, 1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
-            Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitives(none, MeshTopology.Triangles, 3)).ParamName);
-            Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshPrimitives(none, mesh, 0)).ParamName);
-            Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitivesIndirect(none, MeshTopology.Triangles, args)).ParamName);
-            Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshIndirect(none, mesh, args)).ParamName);
             var rp = new RenderParams(NewMaterial());
             Assert.Equal("mesh", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshPrimitives(rp, null, 0)).ParamName);
             Assert.Equal("mesh", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshIndirect(rp, null, args)).ParamName);
             Assert.Equal("commandBuffer", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, null)).ParamName);
             Assert.Equal("commandBuffer", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshIndirect(rp, mesh, null)).ParamName);
-            Assert.Empty(TakeQueued());
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                // Unity 6000.0.71f1: null material silently skips RenderMeshPrimitives and indirect draws.
+                Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitives(none, MeshTopology.Triangles, 3)).ParamName);
+                Graphics.RenderMeshPrimitives(none, mesh, 0);
+                Graphics.RenderPrimitivesIndirect(none, MeshTopology.Triangles, args);
+                Graphics.RenderMeshIndirect(none, mesh, args);
+                Assert.Empty(TakeQueued());
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitives(none, MeshTopology.Triangles, 3)).ParamName);
+                Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshPrimitives(none, mesh, 0)).ParamName);
+                Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderPrimitivesIndirect(none, MeshTopology.Triangles, args)).ParamName);
+                Assert.Equal("rparams.material", Assert.Throws<ArgumentNullException>(() => Graphics.RenderMeshIndirect(none, mesh, args)).ParamName);
+                Assert.Empty(TakeQueued());
+            }
         }
 
         [Fact]
-        public void ACommandBufferWithoutTheIndirectArgumentsTargetThrows()
+        public void ACommandBufferWithoutTheIndirectArgumentsTargetIsCheckedPerRelease()
         {
             var structured = NewBuffer(GraphicsBuffer.Target.Structured, 4, GraphicsBuffer.IndirectDrawIndexedArgs.size);
             var rp = new RenderParams(NewMaterial());
-            Assert.Equal("commandBuffer", Assert.Throws<ArgumentException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, structured)).ParamName);
-            Assert.Equal("commandBuffer", Assert.Throws<ArgumentException>(() => Graphics.RenderMeshIndirect(rp, NewMesh(), structured)).ParamName);
-            Assert.Empty(TakeQueued());
+            var mesh = NewMesh();
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            using (var logs = new LogCapture())
+            {
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, structured);
+                Graphics.RenderMeshIndirect(rp, mesh, structured);
+                Assert.Empty(TakeQueued());
+                Assert.Contains(logs.Entries, e => e.Type == LogType.Error && e.Message == "RenderPrimitivesIndirect: GraphicsBuffer argument is missing IndirectArguments flag at creation time");
+                Assert.Contains(logs.Entries, e => e.Type == LogType.Error && e.Message == "RenderMeshIndirect: GraphicsBuffer argument is missing IndirectArguments flag at creation time");
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Assert.Equal("commandBuffer", Assert.Throws<ArgumentException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, structured)).ParamName);
+                Assert.Equal("commandBuffer", Assert.Throws<ArgumentException>(() => Graphics.RenderMeshIndirect(rp, mesh, structured)).ParamName);
+                Assert.Empty(TakeQueued());
+            }
         }
 
         [Fact]
-        public void NegativeOrOutOfBufferCommandRangesThrow()
+        public void NegativeOrOutOfBufferCommandRangesAreCheckedPerRelease()
         {
             var args = NewBuffer(GraphicsBuffer.Target.IndirectArguments, 3, GraphicsBuffer.IndirectDrawArgs.size);
             var indexedArgs = NewBuffer(GraphicsBuffer.Target.IndirectArguments, 2, GraphicsBuffer.IndirectDrawIndexedArgs.size);
             var rp = new RenderParams(NewMaterial());
             var mesh = NewMesh();
-            Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, -1)).ParamName);
-            Assert.Equal("startCommand", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 1, -1)).ParamName);
-            Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 2, 2));
-            Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderMeshIndirect(rp, mesh, indexedArgs, 3));
-            Assert.Empty(TakeQueued());
-            // The last commands that fit are drawn.
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            using (var logs = new LogCapture())
+            {
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, -1);
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 1, -1);
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 2, 2);
+                Graphics.RenderMeshIndirect(rp, mesh, indexedArgs, 3);
+                Assert.Empty(TakeQueued());
+                Assert.Contains(logs.Entries, e => e.Type == LogType.Error && e.Message == "RenderPrimitivesIndirect: GraphicsBuffer argument offset reads out of bound (offset=0x0)");
+                Assert.Contains(logs.Entries, e => e.Type == LogType.Error && e.Message == "RenderPrimitivesIndirect: GraphicsBuffer argument offset reads out of bound (offset=0x20)");
+                Assert.Contains(logs.Entries, e => e.Type == LogType.Error && e.Message == "RenderMeshIndirect: GraphicsBuffer argument offset reads out of bound (offset=0x0)");
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Assert.Equal("commandCount", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, -1)).ParamName);
+                Assert.Equal("startCommand", Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 1, -1)).ParamName);
+                Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 2, 2));
+                Assert.Throws<ArgumentOutOfRangeException>(() => Graphics.RenderMeshIndirect(rp, mesh, indexedArgs, 3));
+                Assert.Empty(TakeQueued());
+            }
+
+            // The last commands that fit are drawn on every release.
             Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, args, 1, 2);
             Graphics.RenderMeshIndirect(rp, mesh, indexedArgs, 1, 1);
             Assert.Equal(new uint[] { 32, 20 }, TakeQueued().Select(q => q.Setup.Value.Offset).ToArray());
