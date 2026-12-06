@@ -369,6 +369,7 @@ namespace UnityEngine
             m_PixelsDirty = true;
             Upload();
             m_ResizeMemoryPendingApply = false;
+            TextureStreamingManager.OnTextureCreatedOrChanged(this);
         }
 
         static bool IsEditorMeasuredUncompressed(TextureFormat format) => format is

@@ -8,6 +8,7 @@ namespace UnityEngine
     /// <see cref="GameObject"/>: supplies a per-camera mipmap bias and optional camera preloading
     /// (matches the Unity 6000.0.71f1 Editor, tests/projects/mipstreaming).
     /// </summary>
+    [ClassId(1542919678)]
     [global::UnityEngine.@RequireComponent(typeof(global::UnityEngine.Camera))]
     public partial class StreamingController : Behaviour
     {
@@ -97,6 +98,12 @@ namespace UnityEngine
                 if (camera != null) camera.enabled = true;
                 if (disableFrom != null && !disableFrom.m_Destroyed) disableFrom.enabled = false;
             }
+        }
+
+        internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            base.ReadSerialized(body, resolver);
+            m_StreamingMipmapBias = body.Float("m_StreamingMipmapBias");
         }
 
         internal override void OnEngineEnable()

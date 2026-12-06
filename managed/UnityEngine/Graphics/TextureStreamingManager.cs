@@ -128,9 +128,9 @@ namespace UnityEngine
 
             public ulong MipSizeAt(int mip)
             {
-                if (mip < 0) mip = 0;
-                if (mip >= MipSlotCount) return 0UL;
-                return MipSizes[mip];
+                int maxMip = Math.Min(Math.Max(0, MipCount - 1), MaxTrackedMipSlot);
+                int clamped = Math.Clamp(mip, 0, maxMip);
+                return MipSizes[clamped];
             }
         }
 
@@ -337,9 +337,9 @@ namespace UnityEngine
                 EnsureStreamingCapacity(idx + 1);
                 int limit = Math.Clamp(tex.activeMipmapLimit, 0, Math.Max(0, tex.mipmapCount - 1));
                 int maxRed = ClampMaxLevelReduction(QualitySettings.streamingMipmapsMaxLevelReduction);
-                int initialLoaded = 0;
+                int initialLoaded;
                 if (s_TexturesAdded && IsTrackingActive)
-                    initialLoaded = Math.Clamp(maxRed - limit, 0, Math.Max(0, tex.mipmapCount - 1));
+                    initialLoaded = Math.Clamp(Math.Max(maxRed, limit), 0, Math.Max(0, tex.mipmapCount - 1));
                 else
                     initialLoaded = limit;
 
@@ -773,10 +773,9 @@ namespace UnityEngine
             int lmIndex = renderer.lightmapIndex;
             if (lmIndex >= 0)
             {
-                var lightmaps = LightmapSettings.lightmaps;
-                if (lightmaps != null && lmIndex < lightmaps.Length)
+                var lm = LightmapSettings.GetLightmapNoAlloc(lmIndex);
+                if (lm != null)
                 {
-                    var lm = lightmaps[lmIndex];
                     float uvLm = mesh != null ? mesh.GetUVDistributionMetric(1) : 0f;
                     if (!float.IsFinite(uvLm) || uvLm < MinValidArea) uvLm = uv0;
                     var lmScale = renderer.lightmapScaleOffset;
@@ -1066,7 +1065,7 @@ namespace UnityEngine
             {
                 int idx = s_PriorityWork[p].Index;
                 ref var entry = ref s_Streaming[idx];
-                int loaded = entry.LoadedMipLevel;
+                int loaded = Math.Max(entry.LoadedMipLevel, entry.ActiveMipmapLimit);
                 int target = s_TargetWork[idx];
                 if (loaded >= 0 && target > loaded)
                 {
@@ -1191,11 +1190,23 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ Global counters & memory totals
 
-        internal static ulong GetTotalTextureMemory() => s_TotalTextureMemory;
+        internal static ulong GetTotalTextureMemory()
+        {
+            EnsureTexturesAdded();
+            return s_TotalTextureMemory;
+        }
 
-        internal static ulong GetDesiredTextureMemory() => s_DesiredTextureMemory;
+        internal static ulong GetDesiredTextureMemory()
+        {
+            EnsureTexturesAdded();
+            return s_DesiredTextureMemory;
+        }
 
-        internal static ulong GetTargetTextureMemory() => s_TargetTextureMemory;
+        internal static ulong GetTargetTextureMemory()
+        {
+            EnsureTexturesAdded();
+            return s_TargetTextureMemory;
+        }
 
         internal static ulong GetCurrentTextureMemory()
         {

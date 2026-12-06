@@ -57,6 +57,17 @@ namespace UnityEngine
             TextureStreamingManager.OnTextureCreatedOrChanged(this);
         }
 
+        /// <summary>Recomputes streaming eligibility after dimensions or mip count change (for example
+        /// via <see cref="Reinitialize(int, int, TextureFormat, bool)"/>).</summary>
+        internal void RefreshStreamingEligibility()
+        {
+            bool streamsLevels = m_Streaming && mipmapCount > 1;
+            if (streamsLevels == m_StreamsLevels) return;
+            m_StreamsLevels = streamsLevels;
+            m_RequestedMipmapLevel = -1;
+            m_MinimumMipmapLevel = m_StreamsLevels ? k_StreamingMinimumLevel : -1;
+        }
+
         /// <summary>A copy's streaming state: its source's settings and priority, no requested level.</summary>
         void CopyStreamingTo(Texture2D copy)
         {
@@ -144,13 +155,9 @@ namespace UnityEngine
         }
 
         /// <summary>The most a requested or minimum level can reduce a texture: the quality level's
-        /// maximum level reduction (less its active mipmap limit under 6000.0), at most its last mip.</summary>
-        int MostReducedLevel()
-        {
-            int limit = Compat.MipmapStreamingMeasured ? activeMipmapLimit : 0;
-            int maxByReduction = Math.Max(0, QualitySettings.streamingMipmapsMaxLevelReduction - limit);
-            return Mathf.Min(maxByReduction, Mathf.Max(0, mipmapCount - 1));
-        }
+        /// maximum level reduction, at most its last mip.</summary>
+        int MostReducedLevel() =>
+            Mathf.Min(Math.Max(0, QualitySettings.streamingMipmapsMaxLevelReduction), Mathf.Max(0, mipmapCount - 1));
 
         /// <summary>Unmeasured-release fallback: whether the texture reports a calculated level.</summary>
         bool LegacyCalculated()
@@ -217,8 +224,10 @@ namespace UnityEngine
         public bool IsRequestedMipmapLevelLoaded()
         {
             ReadStreaming();
-            int loaded = Compat.MipmapStreamingMeasured ? TextureStreamingManager.GetLoadedMipmapLevel(this) : m_LoadedMipmapLevel;
-            return m_RequestedMipmapLevel < 0 || m_RequestedMipmapLevel == loaded;
+            if (m_RequestedMipmapLevel < 0) return true;
+            if (!Compat.MipmapStreamingMeasured) return m_RequestedMipmapLevel == m_LoadedMipmapLevel;
+            return m_RequestedMipmapLevel == TextureStreamingManager.GetLoadedMipmapLevel(this)
+                && m_RequestedMipmapLevel == TextureStreamingManager.GetLoadingMipmapLevel(this);
         }
     }
 }

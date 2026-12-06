@@ -238,6 +238,7 @@ namespace UnityEngine
             if (mipCount > fullMips) throw new UnityException("Failed to create texture because its mip count exceeds its dimensions.");
             if (constructor) m_ScriptTextureStorage = true;
             m_MipCount = mipCount <= 0 ? fullMips : mipCount;
+            RefreshStreamingEligibility();
             m_Linear = linear;
             m_IsReadable = true;
             m_FrozenMipmapLimit = -1;
@@ -476,6 +477,7 @@ namespace UnityEngine
                 texture.m_MipCount = Math.Max(1, root.GetProperty("mipCount").GetInt32());
                 texture.m_GpuMipCount = texture.m_MipCount;
                 texture.m_Linear = root.TryGetProperty("linear", out var linear) && linear.GetBoolean();
+                TextureStreamingManager.OnTextureCreatedOrChanged(texture);
                 return texture;
             }
             catch (Exception e)
@@ -912,6 +914,7 @@ namespace UnityEngine
             texture.m_Width = width; texture.m_Height = height;
             texture.m_MipCount = mipChain ? 32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(width, height)) : 1;
             texture.UpdateExternalTexture(nativeTex);
+            TextureStreamingManager.OnTextureCreatedOrChanged(texture);
             return texture;
         }
 
@@ -1247,6 +1250,8 @@ namespace UnityEngine
                 uint count = updateCount;
                 bool wasGrouped = m_RegisteredGrouped;
                 bool wasCandidate = m_RegisteredImportedCandidate;
+                TextureStreamingManager.RemoveTexture(this);
+                TextureStreamingManager.RemoveTexture(fresh);
                 Unbound.Runtime.AssetDatabaseRuntime.SwapContent(fresh, this);
                 m_RegisteredGrouped = wasGrouped;
                 m_RegisteredImportedCandidate = wasCandidate;
@@ -1258,6 +1263,7 @@ namespace UnityEngine
                 else if (!m_MipmapLimitGroupLoaded)
                     RegisterImportedMipmapLimitCandidate();
                 SyncMipmapLimit();
+                TextureStreamingManager.OnTextureCreatedOrChanged(this);
                 // The caller's count, and what the new import's postprocessors applied since it.
                 uint applied = updateCount - m_ImportUpdateCount;
                 m_ImportUpdateCount = count;
