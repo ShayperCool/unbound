@@ -247,6 +247,72 @@ public class GamepadProbe : MonoBehaviour
         $"\"status\":{(int)d.penStatus},\"twist\":{F(d.twist)},\"pressure\":{F(d.pressure)}," +
         $"\"contact\":{(int)d.contactType},\"delta\":[{F(d.deltaPos.x)},{F(d.deltaPos.y)}]}}";
 
+    // ---------------------------------------------------------------- macOS synthetic Cocoa tablet events
+
+    const string MacCG = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+    const string MacCF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    const string MacObjC = "/usr/lib/libobjc.A.dylib";
+    [StructLayout(LayoutKind.Sequential)] struct MacCGPoint { public double X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MacCGRect { public double X, Y, W, H; }
+    [DllImport(MacCG)] static extern uint CGMainDisplayID();
+    [DllImport(MacCG)] static extern UIntPtr CGDisplayPixelsHigh(uint display);
+    [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, MacCGPoint pos, uint mouseButton);
+    [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
+    [DllImport(MacCG)] static extern void CGEventSetDoubleValueField(IntPtr ev, uint field, double value);
+    [DllImport(MacCF)] static extern void CFRelease(IntPtr cf);
+    [DllImport(MacObjC)] static extern IntPtr objc_getClass(string name);
+    [DllImport(MacObjC)] static extern IntPtr sel_registerName(string name);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtr(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrPtr(IntPtr obj, IntPtr sel, IntPtr a1);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrULong(IntPtr obj, IntPtr sel, ulong a1);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern ulong MacSendULong(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern short MacSendShort(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGRect MacSendRect(IntPtr obj, IntPtr sel);
+
+    static bool DispatchMacTabletEvent(uint cgEventType, int buttons, double pressure, double tiltX, double tiltY, double offsetX = 0, double offsetY = 0)
+    {
+        IntPtr nsAppClass = objc_getClass("NSApplication");
+        IntPtr nsEventClass = objc_getClass("NSEvent");
+        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
+        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
+        if (nsApp == IntPtr.Zero) return false;
+        IntPtr win = MacSendPtr(nsApp, sel_registerName("keyWindow"));
+        if (win == IntPtr.Zero) win = MacSendPtr(nsApp, sel_registerName("mainWindow"));
+        if (win == IntPtr.Zero)
+        {
+            IntPtr windows = MacSendPtr(nsApp, sel_registerName("windows"));
+            if (windows != IntPtr.Zero && MacSendULong(windows, sel_registerName("count")) > 0)
+                win = MacSendPtrULong(windows, sel_registerName("objectAtIndex:"), 0);
+        }
+        if (win == IntPtr.Zero) return false;
+        MacCGRect frame = MacSendRect(win, sel_registerName("frame"));
+        double screenH = (double)CGDisplayPixelsHigh(CGMainDisplayID());
+        var pt = new MacCGPoint
+        {
+            X = frame.X + frame.W * 0.5 + offsetX,
+            Y = screenH - (frame.Y + frame.H * 0.5) + offsetY,
+        };
+        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, cgEventType, pt, 0);
+        if (cgEv == IntPtr.Zero) return false;
+        try
+        {
+            CGEventSetIntegerValueField(cgEv, 7, 1);         // kCGMouseEventSubtype = kCGEventMouseSubtypeTabletPoint
+            CGEventSetIntegerValueField(cgEv, 18, buttons);  // kCGTabletEventPointButtons
+            CGEventSetDoubleValueField(cgEv, 19, pressure);  // kCGTabletEventPointPressure
+            CGEventSetDoubleValueField(cgEv, 20, tiltX);     // kCGTabletEventTiltX
+            CGEventSetDoubleValueField(cgEv, 21, tiltY);     // kCGTabletEventTiltY
+            IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
+            if (nsEv == IntPtr.Zero) return false;
+            if (MacSendShort(nsEv, sel_registerName("subtype")) != 1) return false;
+            MacSendPtrPtr(nsApp, sel_registerName("sendEvent:"), nsEv);
+            return true;
+        }
+        finally
+        {
+            CFRelease(cgEv);
+        }
+    }
+
     void MacPenStep()
     {
         void RecordMacPenSnapshot(string stage, bool includeWorker)
@@ -299,12 +365,27 @@ public class GamepadProbe : MonoBehaviour
             case Create:
                 RecordMacPenSnapshot("initial", includeWorker: true);
                 break;
+            case 6:
+                Record("tablet-down", $"\"ok\":{B(DispatchMacTabletEvent(1, 1, 0.75, 0.25, -0.25))}");
+                break;
+            case 7:
+                Record("tablet-drag", $"\"ok\":{B(DispatchMacTabletEvent(6, 1, 0.9, 0.3, -0.1, 12, 8))}");
+                break;
+            case 8:
+                RecordMacPenSnapshot("during-contact", includeWorker: false);
+                break;
+            case 9:
+                Record("tablet-up", $"\"ok\":{B(DispatchMacTabletEvent(2, 0, 0.0, 0.0, 0.0, 12, 8))}");
+                break;
             case 10:
+                RecordMacPenSnapshot("after-release", includeWorker: false);
+                break;
+            case 12:
                 Input.ResetPenEvents();
                 Input.ClearLastPenContactEvent();
                 RecordMacPenSnapshot("after-reset", includeWorker: false);
                 break;
-            case 12:
+            case 14:
                 Record("complete", "\"ok\":true");
                 Finish("macos-pen.jsonl");
                 break;
