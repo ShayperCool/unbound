@@ -19,6 +19,7 @@ namespace Unbound.Tests
     /// culled and sorts by its mesh's bounds, like Graphics.DrawMesh, which stays as it was.
     /// The camera sits at the origin looking along +Z (60°, 0.3 to 100).
     /// </summary>
+    [Collection("Project release")]
     public class RenderParamsWorldBoundsTests : IDisposable
     {
         static readonly MethodInfo s_CollectQueued = typeof(FrameBuilder).GetMethod("CollectQueued", BindingFlags.Static | BindingFlags.NonPublic);
@@ -177,6 +178,40 @@ namespace Unbound.Tests
             var rp = new RenderParams(NewMaterial()) { worldBounds = new Bounds(new Vector3(0f, 0f, -30f), Vector3.zero) };
             Graphics.RenderMesh(rp, NewMesh(), 0, At(10f));
             Assert.Equal(900f, Assert.Single(Collect()).Distance);
+        }
+
+        [Fact]
+        public void DefaultWorldBoundsCullAsOriginPointForRenderMeshPrimitivesAndIndirectOnMeasured()
+        {
+            var mesh = NewMesh();
+            var args = NewBuffer(1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+            var rp = new RenderParams(NewMaterial());
+            Assert.Equal(default(Bounds), rp.worldBounds);
+
+            // Camera at z = -10 looking +Z sees origin (0,0,0), so default(Bounds) is inside.
+            m_Camera.transform.position = new Vector3(0f, 0f, -10f);
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
+                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                Assert.Equal(2, Collect().Count);
+                Immediate.Queued.Clear();
+
+                // Camera at (50, 50, -10) looking +Z does not see origin (0,0,0), so default(Bounds) culls.
+                m_Camera.transform.position = new Vector3(50f, 50f, -10f);
+                Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
+                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                Assert.Empty(Collect());
+                Immediate.Queued.Clear();
+            }
+
+            // Unmeasured releases keep the legacy non-culling behavior for default(Bounds).
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
+                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                Assert.Equal(2, Collect().Count);
+            }
         }
 
         // ---------------------------------------------------------------- guard (green before and after)
