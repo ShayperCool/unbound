@@ -89,7 +89,8 @@ namespace Unbound.Tests
         [Fact]
         public void SignedTexture2DTexelsRoundTripAndPreserveMinRaw()
         {
-            // SetPixel rounding midpoints including -0.5 -> 0 and -1.5 -> -2.
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            // SetPixel rounding midpoints including -0.5 -> 0 and -1.5 -> -2 (6000.0 measured).
             var t8 = new Texture2D(6, 1, TextureFormat.RGBA32_SIGNED, false, true);
             var t16 = new Texture2D(6, 1, TextureFormat.RGBA64_SIGNED, false, true);
             try
@@ -134,6 +135,32 @@ namespace Unbound.Tests
                 Assert.Equal(1f, px16.a);
                 var px32_16 = t16.GetPixels32()[0];
                 Assert.Equal(new Color32(0, 0, 64, 255), px32_16);
+
+                // SetPixels(Color[]) preserves negative values on signed formats (unlike SetPixels32).
+                var colors = new[]
+                {
+                    new Color(-1f, -0.5f, -0.25f, 0.5f),
+                    new Color(-0.75f, 0f, 0.25f, 1f),
+                    new Color(0f, 0f, 0f, 0f),
+                    new Color(0f, 0f, 0f, 0f),
+                    new Color(0f, 0f, 0f, 0f),
+                    new Color(0f, 0f, 0f, 0f),
+                };
+                t8.SetPixels(colors);
+                var sp8 = t8.GetRawTextureData();
+                Assert.Equal((sbyte)-127, (sbyte)sp8[0]);
+                Assert.Equal((sbyte)-64, (sbyte)sp8[1]);
+                Assert.Equal((sbyte)-32, (sbyte)sp8[2]);
+                Assert.Equal((sbyte)64, (sbyte)sp8[3]);
+                Assert.Equal((sbyte)-95, (sbyte)sp8[4]);
+
+                t16.SetPixels(colors);
+                var sp16 = t16.GetRawTextureData();
+                Assert.Equal((short)-32767, BitConverter.ToInt16(sp16, 0));
+                Assert.Equal((short)-16384, BitConverter.ToInt16(sp16, 2));
+                Assert.Equal((short)-8192, BitConverter.ToInt16(sp16, 4));
+                Assert.Equal((short)16384, BitConverter.ToInt16(sp16, 6));
+                Assert.Equal((short)-24575, BitConverter.ToInt16(sp16, 8));
             }
             finally
             {
@@ -203,13 +230,24 @@ namespace Unbound.Tests
 
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {
-                // On unmeasured releases, SetPixels32 falls back to standard Color quantization.
+                // On unmeasured releases, signed CPU conversions fall back to standard rules:
+                // SetPixels32 uses Color quantization, QuantizeSNorm rounds -0.5 away from zero
+                // (-1), and GetPixels32 maps 127/127 -> 255 rather than 254.
                 var t8 = new Texture2D(2, 1, TextureFormat.RGBA32_SIGNED, false, true);
                 try
                 {
                     t8.SetPixels32(c32);
                     Assert.Equal((sbyte)64, (sbyte)t8.GetRawTextureData()[5]);
                     Assert.Equal((sbyte)127, (sbyte)t8.GetRawTextureData()[7]);
+
+                    t8.SetPixel(0, 0, new Color(-0.5f / 127f, 0.5f / 127f, -1f, 1f));
+                    var raw = t8.GetRawTextureData();
+                    Assert.Equal((sbyte)-1, (sbyte)raw[0]);
+                    Assert.Equal((sbyte)1, (sbyte)raw[1]);
+                    Assert.Equal((sbyte)-127, (sbyte)raw[2]);
+                    Assert.Equal((sbyte)127, (sbyte)raw[3]);
+                    var p32 = t8.GetPixels32()[0];
+                    Assert.Equal(new Color32(0, 2, 0, 255), p32);
                 }
                 finally { Object.DestroyImmediate(t8); }
             }

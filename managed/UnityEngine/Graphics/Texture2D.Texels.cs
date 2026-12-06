@@ -98,14 +98,17 @@ namespace Unbound.Runtime
         static int Quantize(float v, int max) => (int)Math.Floor(Mathf.Clamp01(v) * max + 0.5f);
         static int Norm16Of(float v) => (int)Math.Round(Mathf.Clamp01(v) * 65535.0);
 
-        /// <summary>Quantizes a float in [-1, 1] to a signed normalized integer in [-max, max],
-        /// rounding ties away from zero except -0.5 -> 0 (matches Unity 6000.0.71f1 macOS Metal
-        /// Editor Texture2D.SetPixel on *_SIGNED formats).</summary>
+        /// <summary>Quantizes a float in [-1, 1] to a signed normalized integer in [-max, max].
+        /// On the measured 6000.0 release family (`Compat.DeviceTextureReadback`), ties round away
+        /// from zero except -0.5 -> 0 (matches Unity 6000.0.71f1 macOS Metal Editor Texture2D.SetPixel
+        /// on *_SIGNED formats); unmeasured release families use symmetric round-half-away-from-zero.</summary>
         internal static int QuantizeSNorm(float v, int max)
         {
             if (float.IsNaN(v)) return 0;
             float clamped = Math.Clamp(v, -1f, 1f);
             float scaled = clamped * max;
+            if (!Compat.DeviceTextureReadback)
+                return (int)Math.Round(scaled, MidpointRounding.AwayFromZero);
             if (scaled >= 0f) return (int)MathF.Floor(scaled + 0.5f);
             float neg = -scaled;
             int q = neg <= 0.5f ? 0 : (int)MathF.Floor(neg + 0.5f);
@@ -371,6 +374,7 @@ namespace Unbound.Runtime
             }
             if (SignedNorm8(format))
             {
+                if (!Compat.DeviceTextureReadback) return cell;
                 int ch = SignedNormChannels(format);
                 return new Color32(
                     ch > 0 ? SNorm8ToUNorm8(SNorm8FromCell(cell.r)) : (byte)255,
@@ -380,6 +384,7 @@ namespace Unbound.Runtime
             }
             if (SignedNorm16(format))
             {
+                if (!Compat.DeviceTextureReadback) return cell;
                 int ch = SignedNormChannels(format);
                 return new Color32(
                     ch > 0 ? SNorm16ToUNorm8(SNorm16FromCell(cell.r)) : (byte)255,

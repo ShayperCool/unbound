@@ -307,14 +307,7 @@ namespace UnityEngine
             if (colors == null || colors.Length < (long)blockWidth * blockHeight) throw PixelDataTransfer.NotEnoughData("Texture2D.SetPixels", name);
             int width = MipWidth(miplevel);
             for (int j = 0; j < blockHeight; j++)
-                for (int i = 0; i < blockWidth; i++)
-                {
-                    var pixel = colors[j * blockWidth + i];
-                    if (m_Hdr != null && Texture2DTexels.SignedNorm(m_Format) && Compat.DeviceTextureReadback)
-                        SetFloatCell(miplevel, (y + j) * width + x + i, Texture2DTexels.SignedNormCellFromByte(m_Format, pixel));
-                    else
-                        Write(miplevel, (y + j) * width + x + i, pixel);
-                }
+                for (int i = 0; i < blockWidth; i++) Write(miplevel, (y + j) * width + x + i, colors[j * blockWidth + i]);
             CpuTexelsChanged();
         }
 
