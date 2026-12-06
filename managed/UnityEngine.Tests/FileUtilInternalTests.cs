@@ -13,7 +13,25 @@ namespace UnityEngine.Tests
     /// </summary>
     public sealed class FileUtilInternalTests : IDisposable
     {
-        readonly string m_Root = Path.Combine(Path.GetTempPath(), "unbound-fileutilinternal-" + Guid.NewGuid().ToString("N"));
+        readonly string m_Root = Path.Combine(ScratchBase(), "unbound-fileutilinternal-" + Guid.NewGuid().ToString("N"));
+
+        // CopyDirectoryRecursiveForPostprocess matches `.*/\.+` against the full source path
+        // (matching the Unity 6000.0.71f1 Editor), so a dot-prefixed ancestor in TMPDIR
+        // would exclude every file in the test tree.
+        static string ScratchBase()
+        {
+            string temp = Path.GetTempPath();
+            if (!HasDotPrefixedSegment(temp)) return temp;
+            return Directory.Exists("/tmp") ? "/tmp" : temp;
+        }
+
+        static bool HasDotPrefixedSegment(string path)
+        {
+            foreach (string segment in path.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries))
+                if (segment.StartsWith(".", StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
 
         public FileUtilInternalTests() => Directory.CreateDirectory(m_Root);
 
@@ -96,6 +114,11 @@ namespace UnityEngine.Tests
             // For a build: neither .meta files nor anything whose name starts with a dot.
             FileUtil.CopyDirectoryRecursiveForPostprocess(tree, At("post"), false);
             Assert.Equal("dir[noext=file(N),sub=dir[y.txt=file(Y)],x.txt=file(X)]", Tree(At("post")));
+            // A dot-prefixed ancestor in the source path also matches `.*/\.+` and excludes every file
+            // (matching the Unity 6000.0.71f1 Editor).
+            Make(".dotparent/tree/x.txt", "X");
+            FileUtil.CopyDirectoryRecursiveForPostprocess(At(".dotparent/tree"), At("fromDotParent"), false);
+            Assert.Equal("none", Tree(At("fromDotParent")));
             FileUtil.CopyDirectoryRecursiveFiltered(tree, At("filtered"), false, "y\\.txt|noext");
             Assert.Equal("dir[.git=dir[config=file(G)],.hidden=file(H),x.txt=file(X),x.txt.meta=file(m)]", Tree(At("filtered")));
             FileUtil.CopyDirectory(tree, At("flat"), false);
