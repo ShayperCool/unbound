@@ -124,6 +124,9 @@ pub struct AppOptions {
     pub linux_warp_measured: bool,
     /// Whether the project's Unity release has measured host IME parity on this OS.
     pub ime_supported: bool,
+    /// True when the project's Unity release family has measured Metal 6000.0 native packed
+    /// target and integer clear behaviour (`MeasuredFamily::Unity6000_0`).
+    pub metal_packed_measured: bool,
 }
 
 impl Default for AppOptions {
@@ -142,6 +145,7 @@ impl Default for AppOptions {
             mac_pen_measured: false,
             linux_warp_measured: false,
             ime_supported: false,
+            metal_packed_measured: false,
         }
     }
 }
@@ -345,6 +349,7 @@ pub fn run(
         backend: backend.clone(),
         shader_roots: options.shader_roots.clone(),
         shader_compiler: options.shader_compiler.clone(),
+        metal_packed_measured: options.metal_packed_measured,
     });
     app.insert_non_send(Driver {
         inner: driver,

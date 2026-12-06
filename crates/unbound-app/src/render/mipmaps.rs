@@ -37,9 +37,14 @@ struct Vertex { @builtin(position) position: vec4<f32>, @location(0) @interpolat
 
 #[derive(Default)]
 pub struct Mipmaps {
-    pipelines: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<(wgpu::TextureFormat, wgpu::MetalPackedFormat, bool), wgpu::RenderPipeline>,
     levels: HashMap<
-        (wgpu::Texture, wgpu::TextureFormat, u32),
+        (
+            wgpu::Texture,
+            wgpu::TextureFormat,
+            wgpu::MetalPackedFormat,
+            u32,
+        ),
         Vec<(wgpu::BindGroup, wgpu::TextureView)>,
     >,
 }
@@ -50,95 +55,106 @@ impl Mipmaps {
         device: &wgpu::Device,
         texture: &wgpu::Texture,
         format: wgpu::TextureFormat,
+        packed: wgpu::MetalPackedFormat,
     ) {
         if texture.mip_level_count() <= 1 {
             return;
         }
         let volume = texture.dimension() == wgpu::TextureDimension::D3;
-        let pipeline = self.pipelines.entry((format, volume)).or_insert_with(|| {
-            // Area filtering uses texel loads, including non-filterable float storage.
-            let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("unbound mip filter"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: if volume {
-                            wgpu::TextureViewDimension::D3
-                        } else {
-                            wgpu::TextureViewDimension::D2
+        let pipeline = self
+            .pipelines
+            .entry((format, packed, volume))
+            .or_insert_with(|| {
+                // Area filtering uses texel loads, including non-filterable float storage.
+                let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("unbound mip filter"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: if volume {
+                                wgpu::TextureViewDimension::D3
+                            } else {
+                                wgpu::TextureViewDimension::D2
+                            },
+                            multisampled: false,
                         },
-                        multisampled: false,
+                        count: None,
+                    }],
+                });
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("unbound mip filter"),
+                    bind_group_layouts: &[Some(&bindings)],
+                    immediate_size: 0,
+                });
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("unbound mip filter"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        FILTER
+                            .replace(
+                                "SOURCE_TYPE",
+                                if volume { "texture_3d" } else { "texture_2d" },
+                            )
+                            .replace(
+                                "SOURCE_SIZE",
+                                if volume {
+                                    "textureDimensions(source)"
+                                } else {
+                                    "vec3u(textureDimensions(source), 1u)"
+                                },
+                            )
+                            .replace(
+                                "SOURCE_LOAD",
+                                if volume {
+                                    "textureLoad(source, vec3i(coordinate), 0)"
+                                } else {
+                                    "textureLoad(source, vec2i(coordinate.xy), 0)"
+                                },
+                            )
+                            .into(),
+                    ),
+                });
+                let desc = wgpu::RenderPipelineDescriptor {
+                    label: Some("unbound mip filter"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
                     },
-                    count: None,
-                }],
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fragment"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                };
+                if packed != wgpu::MetalPackedFormat::None {
+                    device
+                        .create_render_pipeline_metal_packed(&desc, &[packed])
+                        .unwrap_or_else(|| device.create_render_pipeline(&desc))
+                } else {
+                    device.create_render_pipeline(&desc)
+                }
             });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("unbound mip filter"),
-                bind_group_layouts: &[Some(&bindings)],
-                immediate_size: 0,
-            });
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("unbound mip filter"),
-                source: wgpu::ShaderSource::Wgsl(
-                    FILTER
-                        .replace(
-                            "SOURCE_TYPE",
-                            if volume { "texture_3d" } else { "texture_2d" },
-                        )
-                        .replace(
-                            "SOURCE_SIZE",
-                            if volume {
-                                "textureDimensions(source)"
-                            } else {
-                                "vec3u(textureDimensions(source), 1u)"
-                            },
-                        )
-                        .replace(
-                            "SOURCE_LOAD",
-                            if volume {
-                                "textureLoad(source, vec3i(coordinate), 0)"
-                            } else {
-                                "textureLoad(source, vec2i(coordinate.xy), 0)"
-                            },
-                        )
-                        .into(),
-                ),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("unbound mip filter"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
         let layers = if volume {
             1
         } else {
             texture.depth_or_array_layers()
         };
         for layer in 0..layers {
-            let key = (texture.clone(), format, layer);
+            let key = (texture.clone(), format, packed, layer);
             if self.levels.contains_key(&key) {
                 continue;
             }
@@ -178,7 +194,7 @@ impl Mipmaps {
     }
 
     pub fn release(&mut self, texture: &wgpu::Texture) {
-        self.levels.retain(|(source, _, _), _| source != texture);
+        self.levels.retain(|(source, _, _, _), _| source != texture);
     }
 
     pub fn encode(
@@ -186,6 +202,7 @@ impl Mipmaps {
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
         format: wgpu::TextureFormat,
+        packed: wgpu::MetalPackedFormat,
         first_layer: u32,
         layers: u32,
     ) {
@@ -193,14 +210,14 @@ impl Mipmaps {
             return;
         }
         let volume = texture.dimension() == wgpu::TextureDimension::D3;
-        let pipeline = &self.pipelines[&(format, volume)];
+        let pipeline = &self.pipelines[&(format, packed, volume)];
         let range = if volume {
             0..1
         } else {
             first_layer..first_layer + layers
         };
         for layer in range {
-            for (level, (group, target)) in self.levels[&(texture.clone(), format, layer)]
+            for (level, (group, target)) in self.levels[&(texture.clone(), format, packed, layer)]
                 .iter()
                 .enumerate()
             {

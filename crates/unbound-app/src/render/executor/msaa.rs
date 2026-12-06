@@ -72,7 +72,7 @@ impl UnityRenderer {
                 let format = gpu.texture.format();
                 let srgb = gpu.srgb_view.is_some().then_some(format.add_srgb_suffix());
                 let formats = [srgb.unwrap_or(format)];
-                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                let desc = wgpu::TextureDescriptor {
                     label: Some("unbound retained resolve"),
                     size: gpu.texture.size(),
                     mip_level_count: gpu.texture.mip_level_count(),
@@ -83,7 +83,14 @@ impl UnityRenderer {
                         | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: if srgb.is_some() { &formats } else { &[] },
-                });
+                };
+                let texture = if gpu.native_packed != wgpu::MetalPackedFormat::None {
+                    self.device
+                        .create_texture_metal_packed(&desc, gpu.native_packed)
+                        .unwrap_or_else(|| self.device.create_texture(&desc))
+                } else {
+                    self.device.create_texture(&desc)
+                };
                 let view = wgpu::TextureViewDescriptor {
                     dimension: if gpu.cube {
                         Some(wgpu::TextureViewDimension::Cube)

@@ -36,6 +36,7 @@ enum Pending {
 trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
     fn execute(&mut self, commands: Vec<Command>);
+    fn flush_deferred(&mut self) {}
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
     #[cfg(target_os = "macos")]
     fn metal_timing_ring(
@@ -55,6 +56,10 @@ impl Rendering for UnityRenderer {
 
     fn execute(&mut self, commands: Vec<Command>) {
         UnityRenderer::execute(self, commands);
+    }
+
+    fn flush_deferred(&mut self) {
+        UnityRenderer::flush_deferred(self);
     }
 
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String> {
@@ -234,8 +239,12 @@ impl<R: Rendering> Worker<R> {
                     unbound_runtime::plugin_api::while_rendering(|| renderer.execute(commands));
                     worker_queue.complete_frames(end_frames);
                 }
-                RenderMsg::Call(op) => op(&mut renderer),
+                RenderMsg::Call(op) => {
+                    renderer.flush_deferred();
+                    op(&mut renderer);
+                }
                 RenderMsg::Lend { take_tx, return_rx } => {
+                    renderer.flush_deferred();
                     if take_tx.send(renderer).is_err() {
                         return;
                     }
@@ -245,9 +254,11 @@ impl<R: Rendering> Worker<R> {
                     }
                 }
                 RenderMsg::Flush(reply) => {
+                    renderer.flush_deferred();
                     let _ = reply.send(());
                 }
                 RenderMsg::Shutdown(reply) => {
+                    renderer.flush_deferred();
                     drop(renderer);
                     worker_queue.close();
                     let _ = reply.send(());

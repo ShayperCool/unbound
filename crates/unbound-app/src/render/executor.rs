@@ -566,10 +566,12 @@ struct Target {
     /// The single-sample texture (and layer) holding what is drawn, which copies read.
     texture: Option<(wgpu::Texture, u32, u32)>,
     auto_mips: bool,
-    defer_mips: Option<wgpu::TextureFormat>,
+    defer_mips: Option<(wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
     /// The channel bits its texture keeps of what is drawn (`owned::PACKED_*`; 0: none, the
     /// screen's case).
     packed: u8,
+    /// Native Metal 16-bit packed pixel format when active on the primary color attachment.
+    native_packed: wgpu::MetalPackedFormat,
 }
 
 /// A further color of a target.
@@ -582,8 +584,9 @@ struct ExtraColor {
     alpha_one: bool,
     texture: Option<(wgpu::Texture, u32, u32)>,
     auto_mips: bool,
-    defer_mips: Option<wgpu::TextureFormat>,
+    defer_mips: Option<(wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
     packed: u8,
+    native_packed: wgpu::MetalPackedFormat,
 }
 
 impl Target {
@@ -594,6 +597,24 @@ impl Target {
             *slot = Some(e.format);
         }
         formats
+    }
+
+    /// Native Metal 16-bit packed pixel formats for color slots `0..8`.
+    pub(super) fn packed_formats(&self) -> [wgpu::MetalPackedFormat; 8] {
+        let mut packed = [wgpu::MetalPackedFormat::None; 8];
+        packed[0] = self.native_packed;
+        for (slot, e) in packed[1..].iter_mut().zip(&self.extra) {
+            *slot = e.native_packed;
+        }
+        packed
+    }
+
+    fn has_native_packed(&self) -> bool {
+        self.native_packed != wgpu::MetalPackedFormat::None
+            || self
+                .extra
+                .iter()
+                .any(|e| e.native_packed != wgpu::MetalPackedFormat::None)
     }
 }
 
@@ -914,7 +935,12 @@ enum Op {
     IndirectArgs(ArgsCopy),
     /// A draw's instance data window, where it could not be hoisted before the draw's pass.
     Window(WindowCopy),
-    Mips(wgpu::Texture, wgpu::TextureFormat, u32),
+    Mips(
+        wgpu::Texture,
+        wgpu::TextureFormat,
+        wgpu::MetalPackedFormat,
+        u32,
+    ),
 }
 
 /// An indirect draw's arguments copied on the GPU, after the work before the draw, into its
@@ -1146,7 +1172,7 @@ const DOTS_INSTANCE_DATA: &str = "unity_DOTSInstanceData";
 /// the renderer holds beside it: its pending automatic mips and its retained resolve.
 struct FullResolution {
     gpu: GpuTexture,
-    mips: Option<wgpu::TextureFormat>,
+    mips: Option<(wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
     resolve: Option<msaa::ResolveHistory>,
 }
 
@@ -1198,7 +1224,14 @@ pub struct UnityRenderer {
     resolver: Resolver,
     pipelines: Pipelines,
     mipmaps: mipmaps::Mipmaps,
-    pending_mips: HashMap<wgpu::Texture, wgpu::TextureFormat>,
+    pending_mips: HashMap<wgpu::Texture, (wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
+    /// An open native Metal 16-bit packed render pass held across CPU-only material updates so
+    /// consecutive draws into the same packed target share one render pass encoder (preserving
+    /// unquantized tile-memory blending, matching the Unity 6000.0.71f1 macOS Metal Editor,
+    /// `tests/projects/samplerstates`).
+    deferred_passes: Vec<Op>,
+    deferred_open: bool,
+    deferred_depth_mark: usize,
     /// Packed targets drawn into since their texels were last packed (`mark_packed`): by
     /// texture, mip and layer, their size and kind.
     pending_packed: HashMap<(wgpu::Texture, u32, u32), (wgpu::Extent3d, CopyKind)>,
@@ -1269,7 +1302,7 @@ pub struct UnityRenderer {
     /// ([`Self::feedback_view`]), made before it.
     pre_copies: Vec<Copy>,
     /// The copy each such texture is sampled through, by handle.
-    feedback_copies: HashMap<u64, wgpu::Texture>,
+    feedback_copies: HashMap<u64, (wgpu::Texture, wgpu::MetalPackedFormat)>,
     /// Render targets whose depth element the draw being planned samples, and whether their depth
     /// copy must be brought up to date before it (made just now, or the current target's).
     depth_reads: HashMap<u64, bool>,
@@ -1412,6 +1445,9 @@ impl UnityRenderer {
             fence_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mipmaps: Default::default(),
             pending_mips: Default::default(),
+            deferred_passes: Vec::new(),
+            deferred_open: false,
+            deferred_depth_mark: 0,
             pending_packed: Default::default(),
             resolve_history: Default::default(),
             resolve_targets: Default::default(),
@@ -1566,11 +1602,19 @@ impl UnityRenderer {
             }
         }
         if gpu.render_target && !resources::is_integer(gpu.texture.format()) {
-            self.mipmaps
-                .prepare(&device, &gpu.texture, gpu.target_format(0));
+            self.mipmaps.prepare(
+                &device,
+                &gpu.texture,
+                gpu.target_format(0),
+                gpu.native_packed,
+            );
             if gpu.srgb_view.is_some() {
-                self.mipmaps
-                    .prepare(&device, &gpu.texture, gpu.target_format(1));
+                self.mipmaps.prepare(
+                    &device,
+                    &gpu.texture,
+                    gpu.target_format(1),
+                    gpu.native_packed,
+                );
             }
         }
         self.prepare_resolve_history(&gpu, packet.retain_resolve, packet.dimension);
@@ -1696,8 +1740,29 @@ impl UnityRenderer {
         buffer.map(|(b, _)| b)
     }
 
+    /// Encodes and submits any open native Metal packed render pass that was deferred across
+    /// CPU-only material updates.
+    pub fn flush_deferred(&mut self) {
+        if self.deferred_passes.is_empty() {
+            return;
+        }
+        let mut passes = std::mem::take(&mut self.deferred_passes);
+        self.deferred_open = false;
+        let depth_mark = self.deferred_depth_mark;
+        self.copy_depth(&mut passes, depth_mark);
+        self.process_packed(&mut passes);
+        self.encode(passes);
+    }
+
+    fn last_pass_is_native_packed(passes: &[Op]) -> bool {
+        matches!(passes.last(), Some(Op::Pass(pass)) if pass.target.has_native_packed())
+    }
+
     /// Applies a resource change.
     pub fn apply(&mut self, upload: Upload) {
+        if !matches!(upload, Upload::UpdateMaterial(_, _)) {
+            self.flush_deferred();
+        }
         if self.is_gles {
             let device = self.device.clone();
             super::gl_interop::deferring_forgets(|| {
@@ -1805,8 +1870,15 @@ impl UnityRenderer {
                         self.full_resolution.insert(handle, full);
                     }
                 }
-                let gpu =
-                    resources::upload_texture(&device, &self.queue, old, &texture, self.generation);
+                let gpu = resources::upload_texture_with_packed(
+                    &device,
+                    &self.queue,
+                    old,
+                    &texture,
+                    self.generation,
+                    self.conventions.native_metal_packed,
+                    &mut |desc| device.create_texture(desc),
+                );
                 // What it had when it was scaled, if it is the one kept: its pending automatic
                 // mips and its retained resolve (a multisampled texture's published image).
                 if let Some((_, mips, resolve)) =
@@ -2055,18 +2127,20 @@ impl UnityRenderer {
             });
             return None;
         }
-        let (source, srgb) = (t.texture.clone(), t.srgb_view.is_some());
+        let (source, srgb, native_packed) =
+            (t.texture.clone(), t.srgb_view.is_some(), t.native_packed);
         // The copy's sRGB view takes the source's channel order (a screen camera's stand-in is
         // stored blue first where the screen is).
         let srgb_format = source.format().add_srgb_suffix();
-        let fits = self.feedback_copies.get(&handle).is_some_and(|c| {
+        let fits = self.feedback_copies.get(&handle).is_some_and(|(c, p)| {
             c.size() == source.size()
                 && c.format() == source.format()
                 && c.mip_level_count() == source.mip_level_count()
+                && *p == native_packed
         });
         if !fits {
             let srgb_formats = [srgb_format];
-            let copy = self.device.create_texture(&wgpu::TextureDescriptor {
+            let desc = wgpu::TextureDescriptor {
                 label: Some("unbound feedback copy"),
                 size: source.size(),
                 mip_level_count: source.mip_level_count(),
@@ -2075,10 +2149,17 @@ impl UnityRenderer {
                 format: source.format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: if srgb { &srgb_formats } else { &[] },
-            });
-            self.feedback_copies.insert(handle, copy);
+            };
+            let copy = if native_packed != wgpu::MetalPackedFormat::None {
+                self.device
+                    .create_texture_metal_packed(&desc, native_packed)
+                    .unwrap_or_else(|| self.device.create_texture(&desc))
+            } else {
+                self.device.create_texture(&desc)
+            };
+            self.feedback_copies.insert(handle, (copy, native_packed));
         }
-        let copy = self.feedback_copies[&handle].clone();
+        let copy = self.feedback_copies[&handle].0.clone();
         for mip in 0..source.mip_level_count() {
             self.pre_copies.push(Copy {
                 channels: None,
@@ -3995,6 +4076,7 @@ impl UnityRenderer {
             auto_mips: false,
             defer_mips: None,
             packed: 0,
+            native_packed: wgpu::MetalPackedFormat::None,
         }
     }
 
@@ -4087,6 +4169,7 @@ impl UnityRenderer {
                     auto_mips: false,
                     defer_mips: None,
                     packed: 0,
+                    native_packed: wgpu::MetalPackedFormat::None,
                 }
             } else {
                 let view = if t.volume {
@@ -4141,8 +4224,9 @@ impl UnityRenderer {
                     texture: Some((t.texture.clone(), layer, mip)),
                     auto_mips: generate_mips && !t.defer_mips,
                     defer_mips: (generate_mips && t.defer_mips)
-                        .then_some(t.target_format(self.color_space)),
+                        .then_some((t.target_format(self.color_space), t.native_packed)),
                     packed: t.packed,
+                    native_packed: t.native_packed,
                 }
             }
         };
@@ -4187,10 +4271,14 @@ impl UnityRenderer {
     /// Pending automatic updates become visible when drawing prepares new attachments,
     /// including a new slice of a volume (renderapi volumeMore.* and volumeAuto.*).
     fn process_mips(&mut self, operations: &mut Vec<Op>) {
-        operations.extend(self.pending_mips.drain().map(|(texture, format)| {
-            let layers = texture.depth_or_array_layers();
-            Op::Mips(texture, format, layers)
-        }));
+        operations.extend(
+            self.pending_mips
+                .drain()
+                .map(|(texture, (format, packed))| {
+                    let layers = texture.depth_or_array_layers();
+                    Op::Mips(texture, format, packed, layers)
+                }),
+        );
     }
 
     fn defer_target_mips(&mut self) {
@@ -4217,9 +4305,16 @@ impl UnityRenderer {
             height: target.height,
             depth_or_array_layers: 1,
         };
-        let colors = std::iter::once((target.packed, &target.texture))
-            .chain(target.extra.iter().map(|e| (e.packed, &e.texture)));
-        for (packed, image) in colors {
+        let colors = std::iter::once((target.packed, target.native_packed, &target.texture)).chain(
+            target
+                .extra
+                .iter()
+                .map(|e| (e.packed, e.native_packed, &e.texture)),
+        );
+        for (packed, native_packed, image) in colors {
+            if native_packed != wgpu::MetalPackedFormat::None {
+                continue;
+            }
             let kind = match packed {
                 owned::PACKED_565 => CopyKind::Packed565,
                 owned::PACKED_5551 => CopyKind::Packed5551,
@@ -4350,21 +4445,28 @@ impl UnityRenderer {
         // to the presenting thread well below wgpu-hal's context lock timeout.
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
-        self.uniforms.clear();
-        self.compute_bindings.begin();
-        self.compiled.begin_frame();
+        let resuming = !self.deferred_passes.is_empty();
+        if !resuming {
+            self.uniforms.clear();
+            self.compute_bindings.begin();
+            self.compiled.begin_frame();
+        }
         let time = self.started.elapsed().as_secs_f32();
         let device = self.device.clone();
         let pin_gles = self.is_gles && !commands.iter().any(|c| matches!(c, Command::Plugin(_)));
-        let mut passes: Vec<Op> = Vec::new();
+        let mut passes: Vec<Op> = std::mem::take(&mut self.deferred_passes);
         // Whether the last pass is still open for the current target.
-        let mut open = false;
+        let mut open = std::mem::take(&mut self.deferred_open);
         let mut end_frame = false;
         #[cfg(target_os = "macos")]
         let mut end_frames_seen = 0usize;
         let mut draws = 0usize;
         // The position (`op_position`) where the ops into the depth target being drawn start.
-        let mut depth_mark = self.encoded_ops;
+        let mut depth_mark = if resuming {
+            self.deferred_depth_mark
+        } else {
+            self.encoded_ops
+        };
         // The instances an instance multiplier adds to a mesh-instancing call, drawn after its
         // last instance, from its draw, before the next command (`multiplied_instances`).
         let mut added: Option<(MeshInstanceSlot, Box<commands::Draw>)> = None;
@@ -4498,6 +4600,7 @@ impl UnityRenderer {
                                 passes.push(Op::Mips(
                                     t.texture.clone(),
                                     t.target_format(self.color_space),
+                                    t.native_packed,
                                     t.layers,
                                 ));
                             } else {
@@ -4574,6 +4677,7 @@ impl UnityRenderer {
                         slice,
                         extra,
                     } => {
+                        let before_ops = passes.len();
                         #[cfg(target_os = "macos")]
                         {
                             self.plugin_target_drawn = false;
@@ -4587,6 +4691,11 @@ impl UnityRenderer {
                         });
                         depth_mark = self.op_position(&passes);
                         let changed = !self.same_target(color, depth, mip, slice, &extra);
+                        let keep_open = !changed
+                            && open
+                            && self.conventions.native_metal_packed
+                            && passes.len() == before_ops
+                            && Self::last_pass_is_native_packed(&passes);
                         self.framebuffer_dirty |= changed;
                         self.target_handles = (color, depth);
                         self.plugins.target = (mip, slice);
@@ -4631,6 +4740,7 @@ impl UnityRenderer {
                                     auto_mips: t.auto_mips,
                                     defer_mips: t.defer_mips,
                                     packed: t.packed,
+                                    native_packed: t.native_packed,
                                 });
                             }
                             let target = self.state.target.as_mut().unwrap();
@@ -4641,7 +4751,7 @@ impl UnityRenderer {
                         if let Some(t) = &self.state.target {
                             self.state.viewport = [0.0, 0.0, t.width as f32, t.height as f32];
                         }
-                        open = false;
+                        open = keep_open && passes.len() == before_ops;
                     }
                     Command::Viewport(v) => self.state.viewport = v,
                     Command::MeshInstance { index, count } => {
@@ -4862,8 +4972,12 @@ impl UnityRenderer {
                             self.mark_msaa_written(&target);
                         }
                         let color = match target.format {
-                            Some(format) => resources::unorm8_clear(format, color),
-                            None => color,
+                            Some(format)
+                                if target.native_packed == wgpu::MetalPackedFormat::None =>
+                            {
+                                resources::unorm8_clear(format, color)
+                            }
+                            _ => color,
                         };
                         let clear_depth =
                             flags & (commands::clear::DEPTH | commands::clear::STENCIL) != 0;
@@ -4904,24 +5018,31 @@ impl UnityRenderer {
                                 ClearKey {
                                     format: target.format,
                                     extra: target.extra_formats(),
+                                    packed: target.packed_formats(),
                                     depth: target.depth_format,
                                     samples: target.samples,
                                     color: clear_color,
                                     clear_depth,
                                 },
                             );
-                            // The clear program writes one color: the first color's packing.
-                            let mut color = packed_clear(
-                                conventions,
-                                target.packed,
-                                level_of(&target.texture),
-                                color,
-                            );
+                            // The clear program writes one color: the first color's packing
+                            // (native Metal packed targets quantize in hardware).
+                            let mut color = if target.native_packed != wgpu::MetalPackedFormat::None
+                            {
+                                color
+                            } else {
+                                packed_clear(
+                                    conventions,
+                                    target.packed,
+                                    level_of(&target.texture),
+                                    color,
+                                )
+                            };
                             if target.alpha_one {
                                 color[3] = 1.0;
                             }
                             let color = if let Some(format) = target.format.filter(|_| integer) {
-                                let c = resources::integer_clear(
+                                let c = resources::integer_clear_with_mode(
                                     format,
                                     wgpu::Color {
                                         r: color[0] as f64,
@@ -4929,6 +5050,7 @@ impl UnityRenderer {
                                         b: color[2] as f64,
                                         a: color[3] as f64,
                                     },
+                                    conventions.integer_clear_truncates_float,
                                 );
                                 let signed = format.sample_type(None, None)
                                     == Some(wgpu::TextureSampleType::Sint);
@@ -5409,6 +5531,19 @@ impl UnityRenderer {
                     );
                 }
             }
+            // On Metal with native 16-bit packed targets, keep an open packed pass deferred across
+            // CPU-only material updates so consecutive draws into the same packed target share one
+            // render pass encoder (preserving unquantized tile-memory blending).
+            if !end_frame
+                && open
+                && self.conventions.native_metal_packed
+                && Self::last_pass_is_native_packed(&passes)
+            {
+                self.deferred_passes = std::mem::take(&mut passes);
+                self.deferred_open = true;
+                self.deferred_depth_mark = depth_mark;
+                return true;
+            }
             // A depth-only target still being drawn: read back before the next submission.
             self.copy_depth(&mut passes, depth_mark);
             self.process_packed(&mut passes);
@@ -5839,6 +5974,7 @@ impl UnityRenderer {
                     target.texture.clone(),
                     (target.width, target.height),
                     target.alpha_one,
+                    target.native_packed,
                 ) {
                     planned.push(Planned::Grab(copy));
                 }
@@ -6027,6 +6163,7 @@ impl UnityRenderer {
                 samples: target.samples,
                 depth_bias: self.state.depth_bias.map(f32::to_bits),
                 extra: target.extra_formats(),
+                packed: target.packed_formats(),
             };
             if trace_render() {
                 tracing::info!(
@@ -6076,12 +6213,17 @@ impl UnityRenderer {
                 }
                 for index in (0..unbound_shaders::fetch::TARGETS).filter(|i| reads & 1 << i != 0) {
                     // A multisampled target's samples themselves (its color view's texture).
-                    let (texture, alpha_one) = match index {
+                    let (texture, alpha_one, native_packed) = match index {
                         0 if target.samples > 1 => (
                             target.color.as_ref().map(|c| (c.texture().clone(), 0, 0)),
                             target.alpha_one,
+                            target.native_packed,
                         ),
-                        0 => (target.texture.clone(), target.alpha_one),
+                        0 => (
+                            target.texture.clone(),
+                            target.alpha_one,
+                            target.native_packed,
+                        ),
                         _ => {
                             let e = &target.extra[index as usize - 1];
                             let texture = if target.samples > 1 {
@@ -6089,11 +6231,17 @@ impl UnityRenderer {
                             } else {
                                 e.texture.clone()
                             };
-                            (texture, e.alpha_one)
+                            (texture, e.alpha_one, e.native_packed)
                         }
                     };
                     let name = unbound_shaders::fetch::texture(index);
-                    match self.grab(name, texture, (target.width, target.height), alpha_one) {
+                    match self.grab(
+                        name,
+                        texture,
+                        (target.width, target.height),
+                        alpha_one,
+                        native_packed,
+                    ) {
                         Some(copy) => planned.push(Planned::Grab(copy)),
                         None => {
                             // Not an earlier draw's copy: nothing.
@@ -6378,6 +6526,7 @@ impl UnityRenderer {
         texture: Option<(wgpu::Texture, u32, u32)>,
         (width, height): (u32, u32),
         alpha_one: bool,
+        native_packed: wgpu::MetalPackedFormat,
     ) -> Option<Copy> {
         // `_GrabTexture` and the framebuffer fetch copies are made for every draw.
         if name != "_GrabTexture"
@@ -6423,6 +6572,7 @@ impl UnityRenderer {
                 && t.height == height
                 && same_storage(t.texture.format(), source.format())
                 && t.samples == samples
+                && t.native_packed == native_packed
         });
         if !fits {
             self.generation += 1;
@@ -6458,19 +6608,22 @@ impl UnityRenderer {
             // so the copy stays a copy of its texels. The texture is rewritten in place only in
             // the source's storage: the packet's format code is the same for both orders.
             let stored = source.format().remove_srgb_suffix();
-            let old = self
-                .textures
-                .remove(&handle)
-                .filter(|t| same_storage(t.texture.format(), stored));
+            let old = self.textures.remove(&handle).filter(|t| {
+                same_storage(t.texture.format(), stored) && t.native_packed == native_packed
+            });
             let device = self.device.clone();
-            let gpu = resources::upload_texture_with(
+            let mut gpu = resources::upload_texture_with(
                 &self.device,
                 &self.queue,
                 old,
                 &texture,
                 self.generation,
                 &mut |desc| {
-                    if stored == wgpu::TextureFormat::Bgra8Unorm
+                    if native_packed != wgpu::MetalPackedFormat::None {
+                        device
+                            .create_texture_metal_packed(desc, native_packed)
+                            .unwrap_or_else(|| device.create_texture(desc))
+                    } else if stored == wgpu::TextureFormat::Bgra8Unorm
                         && desc.format == wgpu::TextureFormat::Rgba8Unorm
                     {
                         device.create_texture(&wgpu::TextureDescriptor {
@@ -6483,6 +6636,7 @@ impl UnityRenderer {
                     }
                 },
             );
+            gpu.native_packed = native_packed;
             self.textures.insert(handle, gpu);
         }
         let destination = match (samples > 1, &self.textures[&handle].msaa) {
@@ -6753,6 +6907,17 @@ impl UnityRenderer {
             });
             return None;
         }
+        let native_packed = |handle| {
+            self.textures
+                .get(&handle)
+                .map_or(wgpu::MetalPackedFormat::None, |t| t.native_packed)
+        };
+        if native_packed(source) != native_packed(destination) {
+            self.warn_once(format!("copypacked-{source}-{destination}"), || {
+                "CopyTexture between differing native packed formats: skipped".into()
+            });
+            return None;
+        }
         let opaque = |handle| {
             self.textures
                 .get(&handle)
@@ -7002,9 +7167,9 @@ impl UnityRenderer {
         for op in &passes {
             let pass = match op {
                 Op::Pass(pass) => pass,
-                Op::Mips(texture, format, layers) => {
+                Op::Mips(texture, format, packed, layers) => {
                     self.mipmaps
-                        .encode(&mut encoder, texture, *format, 0, *layers);
+                        .encode(&mut encoder, texture, *format, *packed, 0, *layers);
                     continue;
                 }
                 Op::Dispatch(d) => {
@@ -7208,31 +7373,40 @@ impl UnityRenderer {
                 );
             }
             // The first color, then the further ones (cleared or loaded alike; integer ones
-            // store the clear color's bits, packed ones round it as their device does).
+            // store the clear color's bits or truncate floats as their device does, packed ones
+            // round it as their device does).
             let conventions = self.conventions;
-            let load = |format, alpha_one, packed, level| match pass.color_load {
+            let load = |format, alpha_one, packed, native_packed, level| match pass.color_load {
                 wgpu::LoadOp::Clear(mut c) => {
                     if alpha_one {
                         c.a = 1.0;
                     }
-                    let c = resources::unorm8_clear_color(format, c);
-                    let [r, g, b, a] = packed_clear(
-                        conventions,
-                        packed,
-                        level,
-                        [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
-                    );
-                    let c = if packed == 0 {
+                    let c = if native_packed != wgpu::MetalPackedFormat::None {
                         c
                     } else {
-                        wgpu::Color {
-                            r: r as f64,
-                            g: g as f64,
-                            b: b as f64,
-                            a: a as f64,
+                        let c = resources::unorm8_clear_color(format, c);
+                        let [r, g, b, a] = packed_clear(
+                            conventions,
+                            packed,
+                            level,
+                            [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
+                        );
+                        if packed == 0 {
+                            c
+                        } else {
+                            wgpu::Color {
+                                r: r as f64,
+                                g: g as f64,
+                                b: b as f64,
+                                a: a as f64,
+                            }
                         }
                     };
-                    wgpu::LoadOp::Clear(resources::integer_clear(format, c))
+                    wgpu::LoadOp::Clear(resources::integer_clear_with_mode(
+                        format,
+                        c,
+                        conventions.integer_clear_truncates_float,
+                    ))
                 }
                 load => load,
             };
@@ -7251,6 +7425,7 @@ impl UnityRenderer {
                                 format,
                                 pass.target.alpha_one,
                                 pass.target.packed,
+                                pass.target.native_packed,
                                 level_of(&pass.target.texture),
                             ),
                             store: wgpu::StoreOp::Store,
@@ -7264,7 +7439,13 @@ impl UnityRenderer {
                         depth_slice: e.depth_slice,
                         resolve_target: e.resolve.as_ref(),
                         ops: wgpu::Operations {
-                            load: load(e.format, e.alpha_one, e.packed, level_of(&e.texture)),
+                            load: load(
+                                e.format,
+                                e.alpha_one,
+                                e.packed,
+                                e.native_packed,
+                                level_of(&e.texture),
+                            ),
                             store: wgpu::StoreOp::Store,
                         },
                     })
@@ -7453,15 +7634,27 @@ impl UnityRenderer {
                 if let (Some((texture, layer, _)), Some(format)) =
                     (&pass.target.texture, pass.target.format)
                 {
-                    self.mipmaps
-                        .encode(&mut encoder, texture, format, *layer, 1);
+                    self.mipmaps.encode(
+                        &mut encoder,
+                        texture,
+                        format,
+                        pass.target.native_packed,
+                        *layer,
+                        1,
+                    );
                 }
             }
             for extra in &pass.target.extra {
                 if extra.auto_mips {
                     if let Some((texture, layer, _)) = &extra.texture {
-                        self.mipmaps
-                            .encode(&mut encoder, texture, extra.format, *layer, 1);
+                        self.mipmaps.encode(
+                            &mut encoder,
+                            texture,
+                            extra.format,
+                            extra.native_packed,
+                            *layer,
+                            1,
+                        );
                     }
                 }
             }
@@ -7547,11 +7740,19 @@ impl UnityRenderer {
         rect: [i32; 4],
         options: TextureReadOptions,
     ) -> Option<Vec<u8>> {
+        self.flush_deferred();
         let TextureReadOptions {
             float,
             current_attachment,
             unorm16_reciprocal,
         } = options;
+        let native_packed = if texture == 0 {
+            wgpu::MetalPackedFormat::None
+        } else {
+            self.textures
+                .get(&texture)
+                .map_or(wgpu::MetalPackedFormat::None, |g| g.native_packed)
+        };
         let source = if texture == 0 {
             if self.screen_touched {
                 self.screens[self.screen_slot].as_ref()?.texture.clone()
@@ -7649,6 +7850,19 @@ impl UnityRenderer {
                 for r in 0..h as usize {
                     let r = if top_down { h as usize - 1 - r } else { r };
                     let line = &data[r * row as usize..r * row as usize + (w * texel) as usize];
+                    if native_packed != wgpu::MetalPackedFormat::None {
+                        for pixel in line.chunks_exact(2) {
+                            let rgba = resources::unpack_metal_packed_texel(native_packed, pixel);
+                            for v in rgba {
+                                if float {
+                                    out.extend_from_slice(&v.to_le_bytes());
+                                } else {
+                                    out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     match format {
                         wgpu::TextureFormat::Rgba8Unorm
                         | wgpu::TextureFormat::Rgba8UnormSrgb

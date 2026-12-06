@@ -152,6 +152,12 @@ pub struct DeviceConventions {
     /// Copies between `RG8_UNorm` and fallback `RGBA8_SRGB` (`R8G8_SRGB`) convert sRGB on the GPU
     /// (`GraphicsDevice::copies_rg8_srgb_converted`).
     pub rg8_srgb_copies_convert: bool,
+    /// Native 16-bit packed Metal render targets (`MTLPixelFormatB5G6R5Unorm`, `A1BGR5Unorm`,
+    /// `ABGR4Unorm`) with same-pass coalescing across `UpdateMaterial` (Metal 6000.0).
+    pub native_metal_packed: bool,
+    /// Integer render target clears truncate float color components instead of reinterpreting
+    /// their IEEE-754 float bits (Metal 6000.0).
+    pub integer_clear_truncates_float: bool,
 }
 
 impl DeviceConventions {
@@ -176,7 +182,24 @@ impl DeviceConventions {
             indirect_instance_id_from_start: device.indirect_instance_id_from_start(),
             bgra_copies_bytes: device.stores_bgra_blue_first(),
             rg8_srgb_copies_convert: device.copies_rg8_srgb_converted(),
+            native_metal_packed: false,
+            integer_clear_truncates_float: false,
         }
+    }
+
+    /// Enables Metal 6000.0 measured native packed target storage and integer-clear float
+    /// truncation when running on a measured Unity 6000.0 project and capable Metal device.
+    pub fn with_metal_measured(
+        mut self,
+        device: GraphicsDevice,
+        measured_6000_0: bool,
+        supports_metal_packed: bool,
+    ) -> Self {
+        self.native_metal_packed =
+            measured_6000_0 && device.native_packed_targets() && supports_metal_packed;
+        self.integer_clear_truncates_float =
+            measured_6000_0 && device.integer_clear_truncates_float();
+        self
     }
 
     /// The format the screen's color is stored in.
@@ -362,5 +385,50 @@ mod tests {
         );
         assert_eq!(mirror_compare(4), 7);
         assert_eq!(mirror_compare(8), 8);
+    }
+
+    #[test]
+    fn metal_measured_conventions_gate_packed_and_integer_clears() {
+        let metal_measured = DeviceConventions::of(GraphicsDevice::Metal).with_metal_measured(
+            GraphicsDevice::Metal,
+            true,
+            true,
+        );
+        assert!(metal_measured.native_metal_packed);
+        assert!(metal_measured.integer_clear_truncates_float);
+
+        // Unmeasured release families keep portable 8-bit packed fallback and non-Metal integer clears.
+        let metal_unmeasured = DeviceConventions::of(GraphicsDevice::Metal).with_metal_measured(
+            GraphicsDevice::Metal,
+            false,
+            true,
+        );
+        assert!(!metal_unmeasured.native_metal_packed);
+        assert!(!metal_unmeasured.integer_clear_truncates_float);
+
+        // Hardware without format_b5 support disables native packed targets even when measured.
+        let metal_no_b5 = DeviceConventions::of(GraphicsDevice::Metal).with_metal_measured(
+            GraphicsDevice::Metal,
+            true,
+            false,
+        );
+        assert!(!metal_no_b5.native_metal_packed);
+        assert!(metal_no_b5.integer_clear_truncates_float);
+
+        // OpenGL Core and Vulkan never enable Metal-specific conventions.
+        let gl = DeviceConventions::of(GraphicsDevice::OpenGLCore).with_metal_measured(
+            GraphicsDevice::OpenGLCore,
+            true,
+            true,
+        );
+        assert!(!gl.native_metal_packed);
+        assert!(!gl.integer_clear_truncates_float);
+        let vk = DeviceConventions::of(GraphicsDevice::Vulkan).with_metal_measured(
+            GraphicsDevice::Vulkan,
+            true,
+            true,
+        );
+        assert!(!vk.native_metal_packed);
+        assert!(!vk.integer_clear_truncates_float);
     }
 }

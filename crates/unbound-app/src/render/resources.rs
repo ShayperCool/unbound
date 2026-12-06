@@ -600,6 +600,9 @@ pub struct GpuTexture {
     pub blue_first: bool,
     /// The channel bits drawn values keep (`owned::PACKED_*`; 0: none).
     pub packed: u8,
+    /// Native 16-bit packed Metal pixel format when stored natively (`MetalPackedFormat::None`
+    /// for ordinary formats or non-Metal devices).
+    pub native_packed: wgpu::MetalPackedFormat,
     pub format: i32,
     pub mip_count: u32,
     /// The top mips the quality level's texture mipmap limit drops: `view` and `srgb_view` start
@@ -883,6 +886,43 @@ pub fn packed_bits(packed: u8) -> Option<[u32; 4]> {
     }
 }
 
+/// The native Metal 16-bit packed pixel format of a render target's packed kind (`owned::PACKED_*`).
+pub fn metal_packed_format(packed: u8) -> wgpu::MetalPackedFormat {
+    match packed {
+        owned::PACKED_565 => wgpu::MetalPackedFormat::B5g6r5Unorm,
+        owned::PACKED_5551 => wgpu::MetalPackedFormat::A1bgr5Unorm,
+        owned::PACKED_4444 => wgpu::MetalPackedFormat::Abgr4Unorm,
+        _ => wgpu::MetalPackedFormat::None,
+    }
+}
+
+/// Unpacks a little-endian 16-bit native Metal packed texel (`B5G6R5Unorm`, `A1BGR5Unorm`, or
+/// `ABGR4Unorm`) into normalized RGBA floats `level / (2^bits - 1)` (missing alpha 1).
+pub fn unpack_metal_packed_texel(packed: wgpu::MetalPackedFormat, bytes: &[u8]) -> [f32; 4] {
+    let w = u16::from_le_bytes([bytes[0], bytes[1]]);
+    match packed {
+        wgpu::MetalPackedFormat::B5g6r5Unorm => [
+            ((w >> 11) & 0x1f) as f32 / 31.0,
+            ((w >> 5) & 0x3f) as f32 / 63.0,
+            (w & 0x1f) as f32 / 31.0,
+            1.0,
+        ],
+        wgpu::MetalPackedFormat::A1bgr5Unorm => [
+            ((w >> 11) & 0x1f) as f32 / 31.0,
+            ((w >> 6) & 0x1f) as f32 / 31.0,
+            ((w >> 1) & 0x1f) as f32 / 31.0,
+            (w & 0x1) as f32,
+        ],
+        wgpu::MetalPackedFormat::Abgr4Unorm => [
+            ((w >> 12) & 0xf) as f32 / 15.0,
+            ((w >> 8) & 0xf) as f32 / 15.0,
+            ((w >> 4) & 0xf) as f32 / 15.0,
+            (w & 0xf) as f32 / 15.0,
+        ],
+        wgpu::MetalPackedFormat::None => [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
 /// A clear color of a packed target on a device whose clears round to its channels' `bits`
 /// (`DeviceConventions::packed_clears_round`; 0 bits: no channel, which reads 1), as the 8-bit
 /// value its store then keeps: the level's bits repeated, or, where the device's writes round
@@ -928,11 +968,21 @@ pub fn unorm8_clear_color(format: wgpu::TextureFormat, color: wgpu::Color) -> wg
     wgpu::Color { r, g, b, a }
 }
 
-/// A clear color as an integer target stores it: each channel's float bits as a signed or
-/// unsigned integer, clamped to the channel's range (measured on the Editor's OpenGLCore device:
-/// 3.0 clears R32_SInt to 0x40400000 and R8_SInt to 127, tests/projects/textureformats
-/// `rt.*.clear.load`). Other formats keep the color.
+/// A clear color as an integer target stores it: on OpenGL Core and Vulkan (`truncates_float`
+/// false) each channel's float bits as a signed or unsigned integer, clamped to the channel's
+/// range (3.0 clears R32_SInt to 0x40400000 and R8_SInt to 127, tests/projects/textureformats
+/// `rt.*.clear.load`); on Metal 6000.0 (`truncates_float` true) each channel truncated from its
+/// float value and clamped to the channel's range (3.0 clears to 3, -2.0 to -2, 1000.5 to 127 in
+/// R8_SInt or 1000 in R16_SInt/R32_SInt). Other formats keep the color.
 pub fn integer_clear(format: wgpu::TextureFormat, color: wgpu::Color) -> wgpu::Color {
+    integer_clear_with_mode(format, color, false)
+}
+
+pub fn integer_clear_with_mode(
+    format: wgpu::TextureFormat,
+    color: wgpu::Color,
+    truncates_float: bool,
+) -> wgpu::Color {
     let signed = match format.sample_type(None, None) {
         Some(wgpu::TextureSampleType::Sint) => true,
         Some(wgpu::TextureSampleType::Uint) => false,
@@ -941,6 +991,32 @@ pub fn integer_clear(format: wgpu::TextureFormat, color: wgpu::Color) -> wgpu::C
     let channels = format.components() as u32;
     let bits = format.block_copy_size(None).unwrap_or(4) * 8 / channels.max(1);
     let store = |v: f64, bits: u32| {
+        if truncates_float {
+            if signed {
+                let max = (1i64 << (bits - 1)) - 1;
+                let min = -max - 1;
+                let n = if v.is_nan() {
+                    0
+                } else if v >= max as f64 {
+                    max
+                } else if v <= min as f64 {
+                    min
+                } else {
+                    v.trunc() as i64
+                };
+                return n.clamp(min, max) as f64;
+            } else {
+                let max = (1u64 << bits) - 1;
+                let n = if v.is_nan() || v <= 0.0 {
+                    0
+                } else if v >= max as f64 {
+                    max
+                } else {
+                    v.trunc() as u64
+                };
+                return n.min(max) as f64;
+            }
+        }
         let raw = (v as f32).to_bits();
         if signed {
             let max = (1i64 << (bits - 1)) - 1;
@@ -1698,7 +1774,7 @@ pub fn upload_texture(
     t: &owned::Texture,
     generation: u64,
 ) -> GpuTexture {
-    upload_texture_with(device, queue, existing, t, generation, &mut |desc| {
+    upload_texture_with_packed(device, queue, existing, t, generation, false, &mut |desc| {
         device.create_texture(desc)
     })
 }
@@ -1712,6 +1788,20 @@ pub fn upload_texture_with(
     existing: Option<GpuTexture>,
     t: &owned::Texture,
     generation: u64,
+    allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
+) -> GpuTexture {
+    upload_texture_with_packed(device, queue, existing, t, generation, false, allocate)
+}
+
+/// [`upload_texture_with`] with optional native 16-bit packed Metal target storage
+/// (`DeviceConventions::native_metal_packed`).
+pub fn upload_texture_with_packed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    existing: Option<GpuTexture>,
+    t: &owned::Texture,
+    generation: u64,
+    native_metal_packed: bool,
     allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
 ) -> GpuTexture {
     // A packet without pixels only changes the sampler state: a block-compressed import (whose
@@ -1777,11 +1867,22 @@ pub fn upload_texture_with(
     if let Some(fallback) = &storage.fallback {
         report_fallback(t.format, fallback);
     }
-    let (format, bytes_per_pixel) = (
-        screen_ordered(storage.format, t.screen_order),
-        storage.bytes_per_pixel,
-    );
-    let color = t.format == 0 || texture_format::block_color(t.format);
+    let native_packed = if native_metal_packed && render_target && !t.random_write && t.packed != 0
+    {
+        metal_packed_format(t.packed)
+    } else {
+        wgpu::MetalPackedFormat::None
+    };
+    let (format, bytes_per_pixel) = if native_packed != wgpu::MetalPackedFormat::None {
+        (wgpu::TextureFormat::Rg8Unorm, 2)
+    } else {
+        (
+            screen_ordered(storage.format, t.screen_order),
+            storage.bytes_per_pixel,
+        )
+    };
+    let color = (t.format == 0 || texture_format::block_color(t.format))
+        && native_packed == wgpu::MetalPackedFormat::None;
     let srgb_format = match compressed {
         Some(format) => format.add_srgb_suffix(),
         None if format == wgpu::TextureFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8UnormSrgb,
@@ -1810,6 +1911,8 @@ pub fn upload_texture_with(
             && e.render_target == render_target
             && e.random_write == t.random_write
             && e.screen_order == t.screen_order
+            && e.packed == t.packed
+            && e.native_packed == native_packed
             && e.depth_format() == (t.depth_bits != 0).then(|| depth_format(device, t.depth_bits))
     });
     let mut gpu = match reuse {
@@ -1842,7 +1945,7 @@ pub fn upload_texture_with(
             } else {
                 &[]
             };
-            let texture = allocate(&wgpu::TextureDescriptor {
+            let color_desc = wgpu::TextureDescriptor {
                 label: Some(if depth_only {
                     "unbound depth-only placeholder"
                 } else {
@@ -1867,7 +1970,14 @@ pub fn upload_texture_with(
                 },
                 usage,
                 view_formats,
-            });
+            };
+            let texture = if !depth_only && native_packed != wgpu::MetalPackedFormat::None {
+                device
+                    .create_texture_metal_packed(&color_desc, native_packed)
+                    .unwrap_or_else(|| allocate(&color_desc))
+            } else {
+                allocate(&color_desc)
+            };
             // A borrowed allocation can have a different physical channel order.
             let srgb_format = texture.format().add_srgb_suffix();
             let view_dimension = if depth_only {
@@ -1957,7 +2067,7 @@ pub fn upload_texture_with(
                 })
             });
             let msaa = (samples > 1).then(|| {
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                let msaa_desc = wgpu::TextureDescriptor {
                     label: Some("unbound render texture msaa"),
                     size: wgpu::Extent3d {
                         width,
@@ -1972,7 +2082,14 @@ pub fn upload_texture_with(
                     // Keep GL storage as a texture for native plugin interop.
                     usage: multisample_color_usage(device, t.bind_ms),
                     view_formats,
-                });
+                };
+                let texture = if native_packed != wgpu::MetalPackedFormat::None {
+                    device
+                        .create_texture_metal_packed(&msaa_desc, native_packed)
+                        .unwrap_or_else(|| device.create_texture(&msaa_desc))
+                } else {
+                    device.create_texture(&msaa_desc)
+                };
                 let raw = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let srgb = color.then(|| {
                     texture.create_view(&wgpu::TextureViewDescriptor {
@@ -2108,6 +2225,7 @@ pub fn upload_texture_with(
                 screen_order: t.screen_order,
                 blue_first: t.blue_first,
                 packed: t.packed,
+                native_packed,
                 format: t.format,
                 mip_count,
                 mip_base: 0,
@@ -3631,5 +3749,44 @@ mod tests {
             unorm8_clear(F::Rg8Unorm, half),
             [64.0 / 255.0, 127.0 / 255.0, 1.0, 0.0]
         );
+    }
+
+    #[test]
+    fn metal_packed_texels_unpack_and_integer_clears_truncate() {
+        use wgpu::MetalPackedFormat as P;
+        use wgpu::TextureFormat as F;
+
+        assert_eq!(metal_packed_format(owned::PACKED_565), P::B5g6r5Unorm);
+        assert_eq!(metal_packed_format(owned::PACKED_5551), P::A1bgr5Unorm);
+        assert_eq!(metal_packed_format(owned::PACKED_4444), P::Abgr4Unorm);
+        assert_eq!(metal_packed_format(0), P::None);
+
+        // B5G6R5: R[15:11]=8, G[10:5]=32, B[4:0]=9 -> 0x4409 (little-endian [0x09, 0x44]).
+        let rgb565 = unpack_metal_packed_texel(P::B5g6r5Unorm, &[0x09, 0x44]);
+        assert_eq!(rgb565, [8.0 / 31.0, 32.0 / 63.0, 9.0 / 31.0, 1.0]);
+
+        // A1BGR5: R[15:11]=8, G[10:6]=16, B[5:1]=9, A[0]=1 -> (8<<11)|(16<<6)|(9<<1)|1 = 0x4413.
+        let argb1555 = unpack_metal_packed_texel(P::A1bgr5Unorm, &0x4413u16.to_le_bytes());
+        assert_eq!(argb1555, [8.0 / 31.0, 16.0 / 31.0, 9.0 / 31.0, 1.0]);
+
+        // ABGR4: R[15:12]=4, G[11:8]=8, B[7:4]=5, A[3:0]=11 -> 0x485B (little-endian [0x5B, 0x48]).
+        let argb4444 = unpack_metal_packed_texel(P::Abgr4Unorm, &[0x5B, 0x48]);
+        assert_eq!(argb4444, [4.0 / 15.0, 8.0 / 15.0, 5.0 / 15.0, 11.0 / 15.0]);
+
+        // Metal integer clear truncates floats and clamps to channel bit width.
+        let color = wgpu::Color {
+            r: 3.0,
+            g: -2.9,
+            b: 1000.5,
+            a: 0.5,
+        };
+        let r8 = integer_clear_with_mode(F::Rgba8Sint, color, true);
+        assert_eq!((r8.r, r8.g, r8.b, r8.a), (3.0, -2.0, 127.0, 0.0));
+        let r16 = integer_clear_with_mode(F::Rgba16Sint, color, true);
+        assert_eq!((r16.r, r16.g, r16.b, r16.a), (3.0, -2.0, 1000.0, 0.0));
+        let r32 = integer_clear_with_mode(F::Rgba32Sint, color, true);
+        assert_eq!((r32.r, r32.g, r32.b, r32.a), (3.0, -2.0, 1000.0, 0.0));
+        let u8c = integer_clear_with_mode(F::Rgba8Uint, color, true);
+        assert_eq!((u8c.r, u8c.g, u8c.b, u8c.a), (3.0, 0.0, 255.0, 0.0));
     }
 }

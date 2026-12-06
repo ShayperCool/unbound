@@ -25,6 +25,8 @@ pub struct PipelineKey {
     pub depth_bias: [u32; 2],
     /// The formats of the target's further colors (multiple render targets), in output order.
     pub extra: [Option<wgpu::TextureFormat>; 7],
+    /// Native 16-bit packed Metal pixel format overrides per color attachment (slot 0..7).
+    pub packed: [wgpu::MetalPackedFormat; 8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +35,8 @@ pub struct ClearKey {
     pub format: Option<wgpu::TextureFormat>,
     /// The target's further colors: a viewport clear clears the first (Unbound), leaving them.
     pub extra: [Option<wgpu::TextureFormat>; 7],
+    /// Native 16-bit packed Metal pixel format overrides per color attachment (slot 0..7).
+    pub packed: [wgpu::MetalPackedFormat; 8],
     pub depth: Option<wgpu::TextureFormat>,
     pub color: bool,
     pub clear_depth: bool,
@@ -231,7 +235,7 @@ impl Pipelines {
                 })
             }))
             .collect();
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let desc = wgpu::RenderPipelineDescriptor {
             label: Some("unbound viewport clear"),
             layout: Some(&self.clear_layout),
             vertex: wgpu::VertexState {
@@ -281,7 +285,18 @@ impl Pipelines {
             }),
             multiview_mask: None,
             cache: None,
-        });
+        };
+        let pipeline = if key
+            .packed
+            .iter()
+            .any(|&p| p != wgpu::MetalPackedFormat::None)
+        {
+            device
+                .create_render_pipeline_metal_packed(&desc, &key.packed)
+                .unwrap_or_else(|| device.create_render_pipeline(&desc))
+        } else {
+            device.create_render_pipeline(&desc)
+        };
         self.clears.insert(key, pipeline.clone());
         pipeline
     }
@@ -416,7 +431,37 @@ pub fn create_pipeline(
     });
     let triangles = key.topology == Topology::Triangles;
     let buffers = [Some(vertex_layout()), Some(extra_vertex_layout())];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let targets: Vec<_> = key
+        .format
+        .into_iter()
+        .map(|format| {
+            let written = outputs & 1 != 0;
+            let (blend, write_mask) = target(0);
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: blend.filter(|_| written && !super::resources::is_integer(format)),
+                write_mask: if written {
+                    write_mask
+                } else {
+                    wgpu::ColorWrites::empty()
+                },
+            })
+        })
+        .chain(key.extra.iter().flatten().enumerate().map(|(i, &format)| {
+            let written = outputs & (1 << (i + 1)) != 0;
+            let (blend, write_mask) = target((i + 1).min(crate::shaderlab::MAX_TARGETS - 1));
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: blend.filter(|_| written && !super::resources::is_integer(format)),
+                write_mask: if written {
+                    write_mask
+                } else {
+                    wgpu::ColorWrites::empty()
+                },
+            })
+        }))
+        .collect();
+    let desc = wgpu::RenderPipelineDescriptor {
         label: Some("unbound draw"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -467,41 +512,22 @@ pub fn create_pipeline(
             // mask of nothing, as WebGPU requires). Depth-only targets (`key.format == None`)
             // attach no color targets.
             // Integer targets do not blend (OpenGL ignores blending for them).
-            targets: &key
-                .format
-                .into_iter()
-                .map(|format| {
-                    let written = outputs & 1 != 0;
-                    let (blend, write_mask) = target(0);
-                    Some(wgpu::ColorTargetState {
-                        format,
-                        blend: blend.filter(|_| written && !super::resources::is_integer(format)),
-                        write_mask: if written {
-                            write_mask
-                        } else {
-                            wgpu::ColorWrites::empty()
-                        },
-                    })
-                })
-                .chain(key.extra.iter().flatten().enumerate().map(|(i, &format)| {
-                    let written = outputs & (1 << (i + 1)) != 0;
-                    let (blend, write_mask) =
-                        target((i + 1).min(crate::shaderlab::MAX_TARGETS - 1));
-                    Some(wgpu::ColorTargetState {
-                        format,
-                        blend: blend.filter(|_| written && !super::resources::is_integer(format)),
-                        write_mask: if written {
-                            write_mask
-                        } else {
-                            wgpu::ColorWrites::empty()
-                        },
-                    })
-                }))
-                .collect::<Vec<_>>(),
+            targets: &targets,
         }),
         multiview_mask: None,
         cache: None,
-    })
+    };
+    if key
+        .packed
+        .iter()
+        .any(|&p| p != wgpu::MetalPackedFormat::None)
+    {
+        device
+            .create_render_pipeline_metal_packed(&desc, &key.packed)
+            .unwrap_or_else(|| device.create_render_pipeline(&desc))
+    } else {
+        device.create_render_pipeline(&desc)
+    }
 }
 
 /// The color outputs a compiled fragment program writes, as a mask of locations: the members of

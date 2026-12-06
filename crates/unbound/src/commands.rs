@@ -1550,6 +1550,8 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 linux_warp_measured: project.version.measured_family()
                     == Some(unbound_compat::MeasuredFamily::Unity6000_0),
                 ime_supported,
+                metal_packed_measured: project.version.measured_family()
+                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
             },
         )?;
         let code = *exit.lock().unwrap();
@@ -1840,6 +1842,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             linux_warp_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
             ime_supported,
+            metal_packed_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
         },
     )
 }

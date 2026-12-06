@@ -289,6 +289,20 @@ impl GraphicsDevice {
         matches!(self, Self::Metal)
     }
 
+    /// Whether the device stores 16-bit packed render targets (`B5G6R5`, `A1BGR5`, `ABGR4`)
+    /// natively on the GPU (macOS arm64 Metal, measured in Unity 6000.0.71f1:
+    /// `tests/projects/samplerstates` `metal.jsonl` `Packed.*`).
+    pub fn native_packed_targets(self) -> bool {
+        matches!(self, Self::Metal)
+    }
+
+    /// Whether clearing an integer render target truncates float color values to integers instead
+    /// of reinterpreting their IEEE-754 bit patterns: true on Metal (measured on Unity 6000.0.71f1
+    /// macOS arm64 Metal), false on OpenGL Core and Vulkan (raw float bits clamped).
+    pub fn integer_clear_truncates_float(self) -> bool {
+        matches!(self, Self::Metal)
+    }
+
     /// Whether a graphics program samples a texture through the texture's own sampler state
     /// whatever sampler it names, an inline one or another texture's: OpenGL Core, where the
     /// state is the texture's. The other devices sample through the sampler a program names

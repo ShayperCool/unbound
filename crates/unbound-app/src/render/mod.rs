@@ -40,6 +40,8 @@ pub struct UnityRenderPlugin {
     pub shader_roots: Vec<PathBuf>,
     /// How shader programs compile (none: nothing draws).
     pub shader_compiler: Option<unbound_shaders::Settings>,
+    /// Whether Metal 6000.0 native packed target and integer clear parity is enabled.
+    pub metal_packed_measured: bool,
 }
 
 /// A capture of the window's image ([`WindowCaptures`]).
@@ -154,6 +156,12 @@ impl Plugin for UnityRenderPlugin {
             device.wgpu_device().features(),
         ));
         let wgpu_queue: wgpu::Queue = std::ops::Deref::deref(&queue).clone();
+        let gfx_device = unbound_runtime::graphics_device::get();
+        let conventions = device::DeviceConventions::of(gfx_device).with_metal_measured(
+            gfx_device,
+            self.metal_packed_measured,
+            device.wgpu_device().supports_metal_packed_formats(),
+        );
         self.backend.install(UnityRenderer::new(
             (**render_app.world().resource::<RenderAdapter>()).clone(),
             device.wgpu_device().clone(),
@@ -161,7 +169,7 @@ impl Plugin for UnityRenderPlugin {
             resolver,
             compiled::CompiledPrograms::new(self.shader_compiler.clone()),
             latest.clone(),
-            device::DeviceConventions::of(unbound_runtime::graphics_device::get()),
+            conventions,
         ));
         let sampler = device
             .wgpu_device()
