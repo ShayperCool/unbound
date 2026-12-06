@@ -10,14 +10,25 @@ namespace Unbound.Box2D.Dynamics.Contacts
     internal class ChainAndPolygonContact : Contact
     {
         readonly EdgeShape edge = new EdgeShape();
+        readonly PolygonShape segment = new PolygonShape();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal override void Evaluate(ref Manifold manifold, in Transform xfA, Transform xfB)
         {
             var chain = (ChainShape)FixtureA.Shape;
+            var poly = (PolygonShape)FixtureB.Shape;
+
+            if (Unbound.Runtime.Physics2DWorld.MeasuredCastContacts
+                && (chain.Radius > Settings.PolygonRadius || poly.Radius > Settings.PolygonRadius))
+            {
+                segment.SetSegment(chain.Vertices[ChildIndexA], chain.Vertices[ChildIndexA + 1], chain.Radius);
+                CollisionUtils.CollidePolygons(ref manifold, segment, xfA, poly, xfB,
+                    0.1f * Settings.LinearSlop, false, out _, rounded: true);
+                return;
+            }
 
             chain.GetChildEdge(edge, ChildIndexA);
-            CollisionUtils.CollideEdgeAndPolygon(ref manifold, edge, xfA, (PolygonShape)FixtureB.Shape, xfB);
+            CollisionUtils.CollideEdgeAndPolygon(ref manifold, edge, xfA, poly, xfB);
         }
     }
 

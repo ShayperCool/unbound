@@ -286,7 +286,8 @@ namespace UnityEngine.Tests
             };
             TimeOfImpact.ComputeTimeOfImpact(out var simulationHit, toi);
             Assert.Equal(ToiOutput.ToiState.Touching, simulationHit.State);
-            float solverTarget = 1f - 3f * contactOffset * .5f;
+            float linearSlop = Unbound.Runtime.Compat.Physics2DSimulationMeasured ? 0.005f : contactOffset * .5f;
+            float solverTarget = 1f - 3f * linearSlop;
             Assert.InRange(Math.Abs(simulationHit.Time - (5f - solverTarget) / 10f), 0f, 1e-6f);
             Assert.False(TimeOfImpact.StartsInside(proxy, proxy, .99f, B2Settings.LinearCastSlop));
             Assert.True(TimeOfImpact.StartsInside(proxy, proxy, .98f, B2Settings.LinearCastSlop));

@@ -139,9 +139,14 @@ namespace UnityEngine
         /// <summary>Box2D's tuning values from the settings.</summary>
         internal static void ApplyTuning()
         {
-            float offset = Mathf.Max(0.0001f, s_DefaultContactOffset);
+            bool measured = Compat.Physics2DSimulationMeasured;
+            float offset = measured
+                ? Mathf.Clamp(s_DefaultContactOffset, 0.0001f, 1.0f)
+                : Mathf.Max(0.0001f, s_DefaultContactOffset);
+            if (measured) s_DefaultContactOffset = offset;
             B2Settings.PolygonRadius = offset;
-            B2Settings.LinearSlop = offset * 0.5f;
+            // Unity 6000.0 keeps Box2D's linear slop constant while defaultContactOffset tunes polygon skin.
+            B2Settings.LinearSlop = measured ? 0.005f : offset * 0.5f;
             B2Settings.VelocityThreshold = Mathf.Max(0f, s_BounceThreshold);
             B2Settings.MaxLinearCorrection = Mathf.Max(0.0001f, s_MaxLinearCorrection);
             B2Settings.MaxAngularCorrection = Mathf.Max(0.0001f, s_MaxAngularCorrection) * Mathf.Deg2Rad;
@@ -245,7 +250,18 @@ namespace UnityEngine
         public static float maxAngularCorrection { get { EnsureSettings(); return s_MaxAngularCorrection; } set { EnsureSettings(); s_MaxAngularCorrection = Mathf.Max(0.0001f, value); ApplyTuning(); } }
         public static float maxTranslationSpeed { get { EnsureSettings(); return s_MaxTranslationSpeed; } set { EnsureSettings(); s_MaxTranslationSpeed = Mathf.Max(0.0001f, value); ApplyTuning(); } }
         public static float maxRotationSpeed { get { EnsureSettings(); return s_MaxRotationSpeed; } set { EnsureSettings(); s_MaxRotationSpeed = Mathf.Max(0.0001f, value); ApplyTuning(); } }
-        public static float defaultContactOffset { get { EnsureSettings(); return s_DefaultContactOffset; } set { EnsureSettings(); s_DefaultContactOffset = Mathf.Max(0.0001f, value); ApplyTuning(); } }
+        public static float defaultContactOffset
+        {
+            get { EnsureSettings(); return s_DefaultContactOffset; }
+            set
+            {
+                EnsureSettings();
+                s_DefaultContactOffset = Compat.Physics2DSimulationMeasured
+                    ? Mathf.Clamp(value, 0.0001f, 1.0f)
+                    : Mathf.Max(0.0001f, value);
+                ApplyTuning();
+            }
+        }
         public static float baumgarteScale { get { EnsureSettings(); return s_BaumgarteScale; } set { EnsureSettings(); s_BaumgarteScale = Mathf.Max(0f, value); ApplyTuning(); } }
         public static float baumgarteTOIScale { get { EnsureSettings(); return s_BaumgarteTOIScale; } set { EnsureSettings(); s_BaumgarteTOIScale = Mathf.Max(0f, value); ApplyTuning(); } }
         public static float timeToSleep { get { EnsureSettings(); return s_TimeToSleep; } set { EnsureSettings(); s_TimeToSleep = Mathf.Max(0f, value); ApplyTuning(); } }

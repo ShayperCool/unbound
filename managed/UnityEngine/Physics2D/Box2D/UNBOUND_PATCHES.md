@@ -46,3 +46,31 @@ the shape's existing array. This removes the per-cast arrays from repeated Slide
 queries. The point-cloud overload keeps its existing copy ownership. Confirmed
 by the physics2dadvanced query hits, the existing query/skin probes, and the
 managed repeated-compound-Slide allocation control.
+
+## Rounded polygon point tests, contacts, and cast surface witnesses
+
+`Collision/Shapes/PolygonShape.cs`, `TestPoint`: when a polygon's `Radius` exceeds
+`Settings.PolygonRadius` on the measured Unity 6000.0 family, points outside a face
+within `Radius - Settings.PolygonRadius` of that edge segment test inside. Confirmed
+by `tests/projects/nonboxskin2d` (`boundary/boxEdgeR/*`, `boundary/staleDown_box/*`,
+`boundary/staleDown_poly/*`).
+
+`Dynamics/Contacts/PolygonContact.cs`, `Evaluate`: pass `rounded: true` to
+`CollisionUtils.CollidePolygons` when either polygon's `Radius` exceeds
+`Settings.PolygonRadius` on the measured Unity 6000.0 family so rounded and
+stale-skin polygons clip against core side bounds rather than extended skin bounds.
+Confirmed by `tests/projects/nonboxskin2d`.
+
+`Dynamics/Contacts/ChainAndPolygonContact.cs`, `Evaluate`, and `Collision/Shapes/ChainShape.cs`,
+`QuerySegment`: when either the chain's or polygon's `Radius` exceeds `Settings.PolygonRadius`
+on the measured Unity 6000.0 family, evaluate the chain child segment as a two-vertex rounded
+polygon via `CollisionUtils.CollidePolygons(..., rounded: true)` using reusable per-contact /
+per-chain scratch shapes (zero allocation). Confirmed by `tests/projects/nonboxskin2d`
+(`dyn/capsuleHOnEdge_010/*`, `dyn/polyOnCompOutR_001/*`) and `tests/projects/physics2dadvanced`.
+
+`Collision/DistanceAlgorithm.cs`, `SurfaceContact`, and `Collision/CollisionUtils.cs`,
+`TryGetFaceContact`: allow the caller to pass the cast separation averaging tolerance
+(`Settings.CastContactSeparationTolerance`) and `minimumRadius = 0` on the measured
+Unity 6000.0 family so casts involving small circles or stale-skin non-Box shapes use
+actual shape radii and consistent near-parallel face averaging. Confirmed by
+`tests/projects/nonboxskin2d` (`comp/Outlines/*`, `poly/*/circleCast`, `round/circleSmall/*`).

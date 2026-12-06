@@ -33,6 +33,8 @@ namespace UnityEngine.Tilemaps
             internal Tile.ColliderType Collider;
             /// <summary>The fixtures the cell made when the shapes were last built (-1: unknown).</summary>
             internal int ShapeCount = -1;
+            /// <summary>The contact offset captured when this cell's shapes were created.</summary>
+            internal float CapturedSkin;
         }
 
         /// <summary>The cells' shapes in Unity's order: all cells in z, y, x order when built
@@ -61,7 +63,9 @@ namespace UnityEngine.Tilemaps
             get => m_UseDelaunayMesh;
             set
             {
+                if (Compat.Physics2DCastContactsMeasured && m_UseDelaunayMesh == value) return;
                 m_UseDelaunayMesh = value;
+                CaptureSkin();
                 GeometrySettingChanged();
             }
         }
@@ -77,7 +81,10 @@ namespace UnityEngine.Tilemaps
             get => m_ExtrusionFactor;
             set
             {
-                m_ExtrusionFactor = Mathf.Max(0f, value);
+                value = Mathf.Max(0f, value);
+                if (Compat.Physics2DCastContactsMeasured && m_ExtrusionFactor == value) return;
+                m_ExtrusionFactor = value;
+                CaptureSkin();
                 GeometrySettingChanged();
             }
         }
@@ -108,12 +115,14 @@ namespace UnityEngine.Tilemaps
             if (map == null) return;
             // One trace per sprite in a pass: texels cannot change while it runs.
             m_PassOutlines.Clear();
-            if (!m_Processed || map.m_ShapeChanges.Count > m_MaximumTileChangeCount)
+            bool fullRebuild = !m_Processed || map.m_ShapeChanges.Count > m_MaximumTileChangeCount;
+            if (fullRebuild)
             {
                 m_Cells.Clear();
                 foreach (var pair in map.m_Cells) Outline(map, pair.Key, pair.Value);
                 m_HashPending = false;
                 m_HashSteps.Clear();
+                CaptureSkin();
             }
             else
             {
@@ -255,7 +264,7 @@ namespace UnityEngine.Tilemaps
                     outlines.Add(new[] { new Vector2(max.x, min.y), max, new Vector2(min.x, max.y), min });
                 }
             }
-            m_Cells.Add(new CellShape { Position = position, Outlines = outlines, Transform = cell.Transform, Sprite = cell.Sprite, Collider = cell.Collider });
+            m_Cells.Add(new CellShape { Position = position, Outlines = outlines, Transform = cell.Transform, Sprite = cell.Sprite, Collider = cell.Collider, CapturedSkin = Physics2D.defaultContactOffset });
             return true;
         }
 
@@ -323,12 +332,18 @@ namespace UnityEngine.Tilemaps
                 BuildLegacyShapes(toBody, shapes);
                 return;
             }
-            // A full rebuild takes the cells in z, y, x order; an incremental pass keeps its order.
+            // A full rebuild takes the cells in z, y, x order; an incremental pass keeps its order
+            // and retains each unchanged cell's captured contact skin.
+            bool incremental = m_HashPending && Compat.Physics2DCastContactsMeasured;
             if (!m_HashPending) m_Cells.Sort((a, b) => Tilemap.CellOrder.Instance.Compare(a.Position, b.Position));
+            float fullSkin = CapturedSkin;
             int dropped = 0, cellIndex = 0;
             foreach (var cell in CellGeometry())
             {
                 int before = shapes.Count;
+                var cellShape = m_Cells[cellIndex];
+                float cellSkin = incremental && cellShape.CapturedSkin > 0f ? cellShape.CapturedSkin : fullSkin;
+                cellShape.CapturedSkin = cellSkin;
                 var contours = new List<IReadOnlyList<System.Numerics.Vector2>>(cell.Outlines.Count);
                 foreach (var outline in cell.Outlines)
                 {
@@ -351,9 +366,11 @@ namespace UnityEngine.Tilemaps
                     }
                     var shape = valid ? ConvexShape(piece) : null;
                     if (shape == null) { dropped++; continue; }
+                    shape.Radius = cellSkin;
                     shapes.Add(shape);
                 }
-                m_Cells[cellIndex++].ShapeCount = shapes.Count - before;
+                cellShape.ShapeCount = shapes.Count - before;
+                cellIndex++;
             }
             m_ErrorState = dropped > 0 ? ColliderErrorState2D.RemovedShapes : ColliderErrorState2D.None;
         }

@@ -182,7 +182,7 @@ namespace Unbound.Box2D.Collision
         /// surfaces; where they touch along parallel features (two faces), at the middle of the
         /// part they share.
         /// </summary>
-        public static (Vector2 Point, Vector2 Normal) SurfaceContact(DistanceProxy a, Transform xfA, DistanceProxy b, Transform xfB, Vector2 point, Vector2 normal, float minimumRadius)
+        public static (Vector2 Point, Vector2 Normal) SurfaceContact(DistanceProxy a, Transform xfA, DistanceProxy b, Transform xfB, Vector2 point, Vector2 normal, float minimumRadius, float faceSeparationTolerance = Settings.Epsilon)
         {
             var input = new DistanceInput { ProxyA = a, ProxyB = b, TransformA = xfA, TransformB = xfB, UseRadii = false };
             var cache = new SimplexCache();
@@ -190,7 +190,7 @@ namespace Unbound.Box2D.Collision
             var n = core.PointB - core.PointA;
             if (core.Distance <= 1e-6f || n.LengthSquared() <= 0f) return (point, normal);
             n = Vector2.Normalize(n);
-            if (CollisionUtils.TryGetFaceContact(a, xfA, b, xfB, cache, out var clippedPoint, out var clippedNormal))
+            if (CollisionUtils.TryGetFaceContact(a, xfA, b, xfB, cache, faceSeparationTolerance, out var clippedPoint, out var clippedNormal))
                 return (clippedPoint, clippedNormal);
             float rA = Math.Max(a.Radius, minimumRadius);
             float rB = Math.Max(b.Radius, minimumRadius);
