@@ -269,6 +269,8 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         RecordDiagFixture("DiagValidGuidWarningsTpl");
         RecordDiagFixture("DiagRenamedFragAndFolderTpl");
         RecordDiagFixture("DiagLeadingSlashTpl");
+        RecordDiagFixture("DiagRefTypeTpl");
+        RecordDiagFixture("DiagRootedValidGuidTpl");
         RecordDiagFixture("DiagAliasDupCols");
     }
 
