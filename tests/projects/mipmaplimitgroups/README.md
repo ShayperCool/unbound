@@ -3,7 +3,8 @@
 Measures `TextureMipmapLimitGroups`, `QualitySettings.GetTextureMipmapLimitSettings`,
 `QualitySettings.SetTextureMipmapLimitSettings`, `MipmapLimitDescriptor` constructors on
 `Texture2D` and `Texture2DArray`, and per-group GPU mip sampling against Unity 6000.0.71f1
-(two agreeing batch Linux GPU Editor captures in `Reference/unity-6000.0.71f1/`). Exact match
+(agreeing batch Linux GPU Editor captures in `Reference/unity-6000.0.71f1/` and macOS arm64 Metal
+Editor captures in `Reference/unity-6000.0.71f1/metal/`, identical 77/77 values). Exact match
 (tolerance `0`).
 
 Uses `ProjectSettings/QualitySettings.asset` with serialized groups `UI` and `Env` across two

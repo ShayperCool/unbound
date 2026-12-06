@@ -27,16 +27,19 @@ again (a script limit is kept by the level it was set on), then `Texture.masterT
 and the quality level's limit 0 (`textureLimits.*`: the quality level's, `masterTextureLimit` and
 `globalMipmapLimit`).
 
-Measured (Unity 6000.0.71f1, Linux; OpenGL Core and Vulkan, and the Android target, all the same
-limits): a texture with mips that does not ignore the limit drops `min(limit, mipmapCount - 1)`
-top mips, but never so many that its smaller side falls below 8 texels; arrays, Lightmap and
-Sprite types and script textures follow the same rule; `width`/`height` stay the full size; a
-negative limit reads 0. `Texture.masterTextureLimit` (and `globalMipmapLimit`) is the limit
-textures are sampled under: the quality level's sets it, setting it leaves the level's value. A
-texture made unreadable keeps the mips dropped when it was uploaded; its `activeMipmapLimit`
-follows the limit. On the Android target Unbound's own block encoder and lightmap encoding give
-other colours (`residuals-android.json`). Not measured: textures whose sides are not powers of
-two, mipmap limit groups, the Metal device.
+Measured (Unity 6000.0.71f1, Linux OpenGL Core and Vulkan, macOS arm64 Metal, and the Android
+target, all the same limits): a texture with mips that does not ignore the limit drops
+`min(limit, mipmapCount - 1)` top mips, but never so many that its smaller side falls below 8
+texels; arrays, Lightmap and Sprite types and script textures follow the same rule;
+`width`/`height` stay the full size; a negative limit reads 0. `Texture.masterTextureLimit` (and
+`globalMipmapLimit`) is the limit textures are sampled under: the quality level's sets it, setting
+it leaves the level's value. A texture made unreadable keeps the mips dropped when it was uploaded;
+its `activeMipmapLimit` follows the limit. On macOS arm64 Metal, BC1 block-compressed PNG samples
+(`*.pngCompressed.pixels`) differ from NVIDIA OpenGL Core/Vulkan by 1-3/255 in GPU interpolation,
+so macOS gates against `Reference/unity-6000.0.71f1/metal/values.jsonl` (1538/1538 exact). On the
+Android target Unbound's own block encoder and lightmap encoding give other colours
+(`residuals-android.json`). Not measured: textures whose sides are not powers of two (mipmap limit
+groups are measured separately in `tests/projects/mipmaplimitgroups`).
 
 Record twice with the Unity Editor (batch mode on the GPU), publish when the captures agree, and
 compare Unbound:
@@ -44,7 +47,7 @@ compare Unbound:
     python3 tests/projects/mipmaplimit/run.py record --label a [--device vulkan | --profile android]
     python3 tests/projects/mipmaplimit/run.py record --label b [--device vulkan | --profile android]
     python3 tests/projects/mipmaplimit/run.py publish a b [--device vulkan | --profile android]
-    python3 tests/projects/mipmaplimit/run.py gate     # every reference: OpenGL, Vulkan, Android
+    python3 tests/projects/mipmaplimit/run.py gate     # Linux: OpenGL, Vulkan, Android; macOS arm64: Metal
 
 `ProbeSetup.Create` authors the textures and the scene; run it in a scratch copy of the probe
 (`-executeMethod ProbeSetup.Create -quit`) and copy `Assets/` and

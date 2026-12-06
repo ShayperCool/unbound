@@ -13,4 +13,4 @@ BASE = ('Assets/Editor', 'Assets/Scenes', 'Packages', 'ProjectSettings')
 if __name__ == '__main__':
     sys.exit(value_probe.main(PROBE, 'ProbeRunner.Record', 'MIPMAP_LIMIT_GROUPS_OUT', tolerance=0,
                               engine_args=['--frames', '10', '--size', '96x64'], batch=True, record_timeout=180,
-                              base=(PROBE.parent/'video', BASE)))
+                              base=(PROBE.parent/'video', BASE), metal=True))
