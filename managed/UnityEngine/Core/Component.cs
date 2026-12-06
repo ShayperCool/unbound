@@ -206,6 +206,8 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("set_enabled");
                 ThrowIfDestroyed();
+                // In Unity 6000.0.71f1 (tests/projects/nonboxskin2d), CompositeCollider2D ignores enabled writes.
+                if (this is CompositeCollider2D && Unbound.Runtime.Compat.Physics2DGeneratedGeometryMeasured) return;
                 if (m_Enabled == value) return;
                 m_Enabled = value;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);

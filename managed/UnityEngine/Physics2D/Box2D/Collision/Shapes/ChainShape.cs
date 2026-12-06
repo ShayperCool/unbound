@@ -24,6 +24,7 @@ namespace Unbound.Box2D.Collision.Shapes
         public bool HasPrevVertex, HasNextVertex;
         readonly EdgeShape rayEdge = new EdgeShape();
         readonly EdgeShape queryEdgeA = new EdgeShape(), queryEdgeB = new EdgeShape();
+        readonly PolygonShape querySegmentA = new PolygonShape(), querySegmentB = new PolygonShape();
 
         public Vector2 PrevVertex;
 
@@ -145,6 +146,13 @@ namespace Unbound.Box2D.Collision.Shapes
             var edge = second ? queryEdgeB : queryEdgeA;
             GetChildEdge(edge, index);
             return edge;
+        }
+
+        internal PolygonShape QuerySegment(int index, bool second = false)
+        {
+            var segment = second ? querySegmentB : querySegmentA;
+            segment.SetSegment(Vertices[index], Vertices[index + 1], Radius);
+            return segment;
         }
 
         /// <summary>Fill a reusable child edge, including connectivity at the chain ends.</summary>

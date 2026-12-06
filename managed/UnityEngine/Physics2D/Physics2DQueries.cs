@@ -234,7 +234,7 @@ namespace Unbound.Runtime
 
         /// <summary>Casts the shapes of colliders (at their bodies, or at <paramref name="pose"/>):
         /// the colliders themselves and those of <paramref name="ignoreBody"/> are not hit.</summary>
-        internal static List<RaycastHit2D> CastColliders(IReadOnlyList<Collider2D> colliders, B2Transform? pose, Vector2 direction, float distance, ContactFilter2D filter, Rigidbody2D ignoreBody, CastScratch scratch = null)
+        internal static List<RaycastHit2D> CastColliders(IReadOnlyList<Collider2D> colliders, B2Transform? pose, Vector2 direction, float distance, ContactFilter2D filter, Rigidbody2D ignoreBody, CastScratch scratch = null, bool ignoreSameBody = false)
         {
             using var target = InSpaceOf(colliders.Count > 0 ? colliders[0] : null);
             W.PrepareQuery();
@@ -247,8 +247,9 @@ namespace Unbound.Runtime
                 foreach (var f in c.m_Fixtures)
                 {
                     var xf = pose ?? f.Body.GetTransform();
+                    var ignoreB2Body = ignoreSameBody && W.MeasuredCastContacts ? f.Body : null;
                     for (int child = 0; child < f.Shape.GetChildCount(); child++)
-                        CastShape(f.Shape, xf, direction, distance, filter, scratch.Best, scratch.Exclude, ignoreBody, scratch.Skipped, child, scratch.Query);
+                        CastShape(f.Shape, xf, direction, distance, filter, scratch.Best, scratch.Exclude, ignoreBody, scratch.Skipped, child, scratch.Query, ignoreB2Body);
                 }
             }
             int index = 0;
@@ -263,7 +264,7 @@ namespace Unbound.Runtime
         const float CastReferenceEdgeTolerance = .0005f;
 
         static void CastShape(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter,
-            Dictionary<Collider2D, RaycastHit2D> best, HashSet<Collider2D> exclude, Rigidbody2D ignoreBody, HashSet<Collider2D> skipped, int childIndex = 0, AabbQuery query = null)
+            Dictionary<Collider2D, RaycastHit2D> best, HashSet<Collider2D> exclude, Rigidbody2D ignoreBody, HashSet<Collider2D> skipped, int childIndex = 0, AabbQuery query = null, Unbound.Box2D.Dynamics.Body ignoreB2Body = null)
         {
             if (float.IsNaN(distance) || distance < 0f) distance = 0f;
             var dir = direction.normalized;
@@ -292,6 +293,7 @@ namespace Unbound.Runtime
                 var c = f.UserData as Collider2D;
                 if (c == null || !Passes(c, filter)) continue;
                 if (exclude != null && exclude.Contains(c)) continue;
+                if (ignoreB2Body != null && ReferenceEquals(f.Body, ignoreB2Body)) continue;
                 if (ignoreBody != null && ReferenceEquals(c.m_AttachedBody, ignoreBody)) continue;
                 if (skipped.Contains(c)) continue;
                 var xfA = f.Body.GetTransform();
@@ -306,9 +308,13 @@ namespace Unbound.Runtime
                 {
                     if (!Physics2D.s_QueriesStartInColliders)
                     {
-                        // A cast that starts in a collider does not see it at all.
-                        skipped.Add(c);
-                        best.Remove(c);
+                        // In Unity 6000.0.71f1 (tests/projects/nonboxskin2d), skipping an initially
+                        // overlapping child proxy leaves remaining children of a chain castable.
+                        if (!W.MeasuredCastContacts)
+                        {
+                            skipped.Add(c);
+                            best.Remove(c);
+                        }
                         continue;
                     }
                     // Unity's hit is the contact's: the normal that separates the shapes
@@ -329,7 +335,9 @@ namespace Unbound.Runtime
                 // Unity's casts stop a linear slop deeper than Box2D's target separation.
                 if (!TimeOfImpact.LinearCast(out var output, cast, B2Settings.LinearCastSlop)) continue;
                 var hitPose = new B2Transform(pose.Position + output.Lambda * translation, pose.Rotation);
-                var (b2Point, b2Normal) = DistanceAlgorithm.SurfaceContact(proxyA, xfA, proxyB, hitPose, output.Point, output.Normal, B2Settings.PolygonRadius);
+                float minRadius = W.MeasuredCastContacts ? 0f : B2Settings.PolygonRadius;
+                float faceTolerance = W.MeasuredCastContacts ? B2Settings.CastContactSeparationTolerance : B2Settings.Epsilon;
+                var (b2Point, b2Normal) = DistanceAlgorithm.SurfaceContact(proxyA, xfA, proxyB, hitPose, output.Point, output.Normal, minRadius, faceTolerance);
                 if (f.Shape is PolygonShape polygonA && shape is PolygonShape polygonB
                     && (W.MeasuredCastContacts || (polygonA.Count == 2 || polygonA.Radius <= B2Settings.PolygonRadius
                         || c is BoxCollider2D box && box.edgeRadius == 0f)
@@ -367,13 +375,19 @@ namespace Unbound.Runtime
             point = default;
             if (a is ChainShape chainA)
             {
-                var edge = chainA.QueryChild(childA);
-                a = edge;
+                if (W.MeasuredCastContacts && b is PolygonShape pb0
+                    && (chainA.Radius > B2Settings.PolygonRadius || pb0.Radius > B2Settings.PolygonRadius))
+                    a = chainA.QuerySegment(childA);
+                else
+                    a = chainA.QueryChild(childA);
             }
             if (b is ChainShape chainB)
             {
-                var edge = chainB.QueryChild(childB, true);
-                b = edge;
+                if (W.MeasuredCastContacts && a is PolygonShape pa0
+                    && (chainB.Radius > B2Settings.PolygonRadius || pa0.Radius > B2Settings.PolygonRadius))
+                    b = chainB.QuerySegment(childB, true);
+                else
+                    b = chainB.QueryChild(childB, true);
             }
             var manifold = new Manifold();
             bool flip = false;
@@ -388,7 +402,15 @@ namespace Unbound.Runtime
                 case (CircleShape ca, PolygonShape pb): CollisionUtils.CollidePolygonAndCircle(ref manifold, pb, xfB, ca, xfA, querySegmentCoincidence: true); flip = true; break;
                 case (PolygonShape pa, CapsuleShape cb) when pa is not CapsuleShape:
                     CollisionUtils.CollidePolygons(ref manifold, pa, xfA, cb, xfB); break;
-                case (PolygonShape pa, PolygonShape pb): CollisionUtils.CollidePolygons(ref manifold, pb, xfB, pa, xfA); flip = true; break;
+                case (PolygonShape pa, PolygonShape pb):
+                {
+                    bool rounded = W.MeasuredCastContacts &&
+                        (pa.Radius > B2Settings.PolygonRadius || pb.Radius > B2Settings.PolygonRadius);
+                    CollisionUtils.CollidePolygons(ref manifold, pb, xfB, pa, xfA,
+                        0.1f * B2Settings.LinearSlop, false, out _, rounded);
+                    flip = true;
+                    break;
+                }
                 case (EdgeShape ea, CircleShape cb): CollisionUtils.CollideEdgeAndCircle(ref manifold, ea, xfA, cb, xfB); break;
                 case (EdgeShape ea, PolygonShape pb): CollisionUtils.CollideEdgeAndPolygon(ref manifold, ea, xfA, pb, xfB); break;
                 case (CircleShape ca, EdgeShape eb): CollisionUtils.CollideEdgeAndCircle(ref manifold, eb, xfB, ca, xfA); flip = true; break;
@@ -575,8 +597,13 @@ namespace Unbound.Runtime
                     CollisionUtils.CollidePolygonAndCircle(ref manifold, pa, xfFirst, cb, xfSecond);
                     break;
                 case PolygonShape pa when second is PolygonShape pb:
-                    CollisionUtils.CollidePolygons(ref manifold, pa, xfFirst, pb, xfSecond);
+                {
+                    bool rounded = W.MeasuredCastContacts &&
+                        (pa.Radius > B2Settings.PolygonRadius || pb.Radius > B2Settings.PolygonRadius);
+                    CollisionUtils.CollidePolygons(ref manifold, pa, xfFirst, pb, xfSecond,
+                        0.1f * B2Settings.LinearSlop, false, out _, rounded);
                     break;
+                }
                 case EdgeShape ea when second is CircleShape cb:
                     CollisionUtils.CollideEdgeAndCircle(ref manifold, ea, xfFirst, cb, xfSecond);
                     break;
@@ -591,8 +618,17 @@ namespace Unbound.Runtime
                 }
                 case ChainShape chain when second is PolygonShape pb:
                 {
-                    var edge = chain.QueryChild(indexFirst);
-                    CollisionUtils.CollideEdgeAndPolygon(ref manifold, edge, xfFirst, pb, xfSecond);
+                    if (W.MeasuredCastContacts && (chain.Radius > B2Settings.PolygonRadius || pb.Radius > B2Settings.PolygonRadius))
+                    {
+                        var segment = chain.QuerySegment(indexFirst);
+                        CollisionUtils.CollidePolygons(ref manifold, segment, xfFirst, pb, xfSecond,
+                            0.1f * B2Settings.LinearSlop, false, out _, rounded: true);
+                    }
+                    else
+                    {
+                        var edge = chain.QueryChild(indexFirst);
+                        CollisionUtils.CollideEdgeAndPolygon(ref manifold, edge, xfFirst, pb, xfSecond);
+                    }
                     break;
                 }
                 default:

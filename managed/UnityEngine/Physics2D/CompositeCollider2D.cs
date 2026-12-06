@@ -44,6 +44,7 @@ namespace UnityEngine
             get => m_GeometryType;
             set
             {
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_GeometryType == value) return;
                 m_GeometryType = value;
                 GeneratedSettingChanged();
             }
@@ -54,8 +55,13 @@ namespace UnityEngine
             get => m_GenerationType;
             set
             {
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_GenerationType == value) return;
                 m_GenerationType = value;
-                if (value == GenerationType.Synchronous) ShapeChanged();
+                if (value == GenerationType.Synchronous)
+                {
+                    CaptureSkin();
+                    ShapeChanged();
+                }
             }
         }
 
@@ -64,6 +70,7 @@ namespace UnityEngine
             get => m_UseDelaunayMesh;
             set
             {
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_UseDelaunayMesh == value) return;
                 m_UseDelaunayMesh = value;
                 GeneratedSettingChanged();
             }
@@ -74,7 +81,9 @@ namespace UnityEngine
             get => m_VertexDistance;
             set
             {
-                m_VertexDistance = Mathf.Max(value, 1e-5f);
+                value = Mathf.Max(value, 1e-5f);
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_VertexDistance == value) return;
+                m_VertexDistance = value;
                 Regenerate();
             }
         }
@@ -84,7 +93,9 @@ namespace UnityEngine
             get => m_EdgeRadius;
             set
             {
-                m_EdgeRadius = Mathf.Max(0f, value);
+                value = Mathf.Max(0f, value);
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_EdgeRadius == value) return;
+                m_EdgeRadius = value;
                 GeneratedSettingChanged();
             }
         }
@@ -94,7 +105,9 @@ namespace UnityEngine
             get => m_OffsetDistance;
             set
             {
-                m_OffsetDistance = Mathf.Max(0f, value);
+                value = Mathf.Max(0f, value);
+                if (Compat.Physics2DGeneratedGeometryMeasured && m_OffsetDistance == value) return;
+                m_OffsetDistance = value;
                 Regenerate();
             }
         }
@@ -117,6 +130,7 @@ namespace UnityEngine
             if (m_GenerationType == GenerationType.Synchronous)
             {
                 m_HavePaths = false;
+                CaptureSkin();
                 ShapeChanged();
             }
         }
@@ -126,6 +140,7 @@ namespace UnityEngine
         {
             if (m_GenerationType == GenerationType.Manual && m_HavePaths) return;
             m_HavePaths = false;
+            CaptureSkin();
             ShapeChanged();
         }
 
@@ -186,6 +201,7 @@ namespace UnityEngine
         public void GenerateGeometry()
         {
             m_HavePaths = false;
+            CaptureSkin();
             if (m_Registered)
             {
                 W.MarkShapeDirty(this);
@@ -278,17 +294,36 @@ namespace UnityEngine
             float radius = measured ? m_GeneratedEdgeRadius : m_EdgeRadius;
             if (!measured)
                 Stubs.Ignored("CompositeCollider2D generated geometry", "this release is unmeasured; using the legacy contour frame, ear partition, polygon radius and outline point-overlap policy");
+            float skin = CapturedSkin;
+            var offset = ToBody(toBody, m_Offset);
             int made = 0, dropped = 0;
             if (geometryType == GeometryType.Outlines)
             {
+                float minDistSq = measured
+                    ? Math.Max(m_VertexDistance * m_VertexDistance, B2Settings.LinearSlop * B2Settings.LinearSlop)
+                    : 0f;
+                var filtered = new List<System.Numerics.Vector2>();
                 foreach (var path in m_Paths)
                 {
-                    var points = new System.Numerics.Vector2[path.Length];
-                    for (int i = 0; i < points.Length; i++) points[i] = measured ? W.ToB2(path[i]) : ToBody(toBody, path[i]);
-                    if (points.Length < 3) { dropped++; continue; }
+                    if (path.Length < 3) { dropped++; continue; }
+                    filtered.Clear();
+                    for (int i = 0; i < path.Length; i++)
+                    {
+                        var pt = measured ? W.ToB2(path[i]) + offset : ToBody(toBody, path[i] + m_Offset);
+                        if (!measured || filtered.Count == 0
+                            || System.Numerics.Vector2.DistanceSquared(filtered[filtered.Count - 1], pt) > minDistSq)
+                            filtered.Add(pt);
+                    }
+                    if (measured)
+                    {
+                        while (filtered.Count >= 3
+                            && System.Numerics.Vector2.DistanceSquared(filtered[0], filtered[filtered.Count - 1]) <= minDistSq)
+                            filtered.RemoveAt(filtered.Count - 1);
+                    }
+                    if (filtered.Count < 3) { dropped++; continue; }
                     var chain = new ChainShape { OneSided = !measured };
-                    chain.CreateLoop(points);
-                    chain.Radius = B2Settings.PolygonRadius + radius;
+                    chain.CreateLoop(filtered.ToArray());
+                    chain.Radius = skin + radius;
                     shapes.Add(chain);
                     made++;
                 }
@@ -299,7 +334,7 @@ namespace UnityEngine
                 foreach (var path in m_Paths)
                 {
                     var points = new List<System.Numerics.Vector2>(path.Length);
-                    foreach (var p in path) points.Add(measured ? W.ToB2(p) : ToBody(toBody, p));
+                    foreach (var p in path) points.Add(measured ? W.ToB2(p) + offset : ToBody(toBody, p + m_Offset));
                     body.Add(points);
                 }
                 List<List<System.Numerics.Vector2>> pieces;
@@ -312,7 +347,7 @@ namespace UnityEngine
                 {
                     var shape = ConvexShape(piece);
                     if (shape == null) { dropped++; continue; }
-                    if (!measured && radius > 0f) shape.Radius += radius;
+                    shape.Radius = !measured && radius > 0f ? B2Settings.PolygonRadius + radius : skin;
                     shapes.Add(shape);
                     made++;
                 }

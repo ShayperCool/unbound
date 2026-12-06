@@ -140,7 +140,7 @@ namespace Unbound.Box2D.Collision
         // its face contact using the same incident-edge selection as manifolds.
         public static bool TryGetFaceContact(in DistanceProxy a, in Transform xfA,
             in DistanceProxy b, in Transform xfB, in SimplexCache cache,
-            out Vector2 point, out Vector2 normal)
+            float separationTolerance, out Vector2 point, out Vector2 normal)
         {
             point = normal = default;
             if (cache.Count != 2 || a.Count < 2 || b.Count < 2) return false;
@@ -165,7 +165,7 @@ namespace Unbound.Box2D.Collision
             float hi = Math.Max(Vector2.Dot(v0, tangent), Vector2.Dot(v1, tangent));
             if (!ClipSegmentToInterval(q0, q1, tangent, lo, hi, out var lower, out var upper)) return false;
             float d0 = Vector2.Dot(lower - v0, n), d1 = Vector2.Dot(upper - v0, n);
-            var q = WorldManifold.SelectPoint(lower, upper, d0, d1, Math.Abs(d0 - d1), Settings.Epsilon,
+            var q = WorldManifold.SelectPoint(lower, upper, d0, d1, Math.Abs(d0 - d1), separationTolerance,
                 out float separation);
             point = q + 0.5f * (reference.Radius - incident.Radius - separation) * n;
             normal = edgeA ? n : -n;

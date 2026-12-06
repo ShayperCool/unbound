@@ -12,12 +12,20 @@ namespace Unbound.Box2D.Dynamics.Contacts
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal override void Evaluate(ref Manifold manifold, in Transform xfA, Transform xfB)
         {
+            var polyA = (PolygonShape)FixtureA.Shape;
+            var polyB = (PolygonShape)FixtureB.Shape;
+            bool rounded = Unbound.Runtime.Physics2DWorld.MeasuredCastContacts
+                && (polyA.Radius > Settings.PolygonRadius || polyB.Radius > Settings.PolygonRadius);
             CollisionUtils.CollidePolygons(
                 ref manifold,
-                (PolygonShape)FixtureA.Shape,
+                polyA,
                 xfA,
-                (PolygonShape)FixtureB.Shape,
-                xfB);
+                polyB,
+                xfB,
+                0.1f * Settings.LinearSlop,
+                false,
+                out _,
+                rounded);
         }
     }
 

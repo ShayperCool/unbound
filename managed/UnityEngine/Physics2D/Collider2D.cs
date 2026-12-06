@@ -151,9 +151,13 @@ namespace UnityEngine
         /// <summary>A setting that shapes the geometry (offset, extrusion) changed.</summary>
         internal virtual void GeometrySettingChanged() { }
 
-        // A box's skin is captured by geometry/registration changes, independently of
-        // later global contact-offset tuning. Other collider kinds remain unmeasured.
-        internal virtual void CaptureSkin() { }
+        // Skinned collider types (Box, Polygon, Edge, Composite, Tilemap) capture defaultContactOffset
+        // when their fixtures are created or rebuilt, independently of later global contact-offset tuning
+        // (matches the Unity 6000.0.71f1 Editor, tests/projects/colliderskin2d and nonboxskin2d).
+        internal float m_CapturedSkin;
+        internal virtual void CaptureSkin() => m_CapturedSkin = Physics2D.defaultContactOffset;
+        internal float CapturedSkin =>
+            Compat.Physics2DCastContactsMeasured && m_CapturedSkin > 0f ? m_CapturedSkin : B2Settings.PolygonRadius;
 
         /// <summary>The scales a body-frame matrix applies along the collider's own X and Y axes.</summary>
         internal static Vector2 AxisScales(Matrix4x4 m) =>
@@ -270,7 +274,14 @@ namespace UnityEngine
             get => m_Offset;
             set
             {
-                if (m_Offset != value) CaptureSkin();
+                if (m_Offset == value)
+                {
+                    if (Compat.Physics2DCastContactsMeasured) return;
+                }
+                else
+                {
+                    CaptureSkin();
+                }
                 m_Offset = value;
                 GeometrySettingChanged();
                 ShapeChanged();
@@ -568,7 +579,7 @@ namespace UnityEngine
 
         public int Cast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance, bool ignoreSiblingColliders)
         {
-            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null);
+            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
             return Physics2DQueries.CopyHits(hits, results);
         }
 
@@ -577,7 +588,7 @@ namespace UnityEngine
 
         public int Cast(Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
         {
-            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null);
+            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
             return Physics2DQueries.CopyHits(hits, results);
         }
 
@@ -587,7 +598,7 @@ namespace UnityEngine
         public int Cast(Vector2 position, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
         {
             var pose = new Unbound.Box2D.Common.Transform(W.ToB2(position), angle * Mathf.Deg2Rad);
-            var hits = Physics2DQueries.CastColliders(new[] { this }, pose, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null);
+            var hits = Physics2DQueries.CastColliders(new[] { this }, pose, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
             return Physics2DQueries.CopyHits(hits, results);
         }
 
@@ -753,15 +764,6 @@ namespace UnityEngine
         float m_EdgeRadius;
         bool m_AutoTiling;
 
-        float m_CapturedSkin;
-        internal override void CaptureSkin() => m_CapturedSkin = Physics2D.defaultContactOffset;
-        internal bool SkinDiffersFromFixtures()
-        {
-            foreach (var fixture in m_Fixtures)
-                if (fixture.Shape.Radius != m_CapturedSkin + m_EdgeRadius) return true;
-            return false;
-        }
-
         public BoxCollider2D() { }
 
         public Vector2 size
@@ -834,7 +836,7 @@ namespace UnityEngine
                 return;
             }
             // Unity does not scale the edge radius with the transform.
-            shape.Radius = m_CapturedSkin + m_EdgeRadius;
+            shape.Radius = (m_CapturedSkin > 0f ? m_CapturedSkin : B2Settings.PolygonRadius) + m_EdgeRadius;
             shapes.Add(shape);
         }
 
@@ -1029,7 +1031,16 @@ namespace UnityEngine
         public bool useDelaunayMesh
         {
             get => m_UseDelaunayMesh;
-            set => m_UseDelaunayMesh = value;
+            set
+            {
+                if (m_UseDelaunayMesh == value) return;
+                m_UseDelaunayMesh = value;
+                if (Compat.Physics2DCastContactsMeasured)
+                {
+                    CaptureSkin();
+                    ShapeChanged();
+                }
+            }
         }
 
         public bool autoTiling
@@ -1046,6 +1057,7 @@ namespace UnityEngine
                 if (value == null) throw new ArgumentNullException(nameof(value));
                 if (m_Paths.Count == 0) m_Paths.Add(null);
                 m_Paths[0] = (Vector2[])value.Clone();
+                CaptureSkin();
                 ShapeChanged();
             }
         }
@@ -1058,6 +1070,7 @@ namespace UnityEngine
                 int count = Math.Max(0, value);
                 while (m_Paths.Count > count) m_Paths.RemoveAt(m_Paths.Count - 1);
                 while (m_Paths.Count < count) m_Paths.Add(Array.Empty<Vector2>());
+                CaptureSkin();
                 ShapeChanged();
             }
         }
@@ -1092,6 +1105,7 @@ namespace UnityEngine
             if (index < 0) throw new ArgumentOutOfRangeException(nameof(index));
             while (m_Paths.Count <= index) m_Paths.Add(Array.Empty<Vector2>());
             m_Paths[index] = (Vector2[])points.Clone();
+            CaptureSkin();
             ShapeChanged();
         }
 
@@ -1113,6 +1127,7 @@ namespace UnityEngine
                 return;
             }
             m_Paths = new List<Vector2[]> { RegularPolygon(sides, scale, offset) };
+            CaptureSkin();
             ShapeChanged();
         }
 
@@ -1131,6 +1146,7 @@ namespace UnityEngine
         internal override void BuildShapes(Matrix4x4 toBody, List<Shape> shapes)
         {
             int made = 0, dropped = 0;
+            float skin = CapturedSkin;
             foreach (var path in m_Paths)
             {
                 if (path == null || path.Length < 3) continue;
@@ -1140,6 +1156,7 @@ namespace UnityEngine
                 {
                     var shape = ConvexShape(piece);
                     if (shape == null) { dropped++; continue; }
+                    shape.Radius = skin;
                     shapes.Add(shape);
                     made++;
                 }
@@ -1203,7 +1220,10 @@ namespace UnityEngine
             get => m_EdgeRadius;
             set
             {
-                m_EdgeRadius = Mathf.Max(0f, value);
+                value = Mathf.Max(0f, value);
+                if (Compat.Physics2DCastContactsMeasured && m_EdgeRadius == value) return;
+                m_EdgeRadius = value;
+                CaptureSkin();
                 ShapeChanged();
             }
         }
@@ -1252,18 +1272,41 @@ namespace UnityEngine
                     return;
                 }
                 m_Points = (Vector2[])value.Clone();
+                CaptureSkin();
                 ShapeChanged();
             }
         }
 
-        // The adjacent points shape the collision at the chain ends, so they rebuild it.
+        // In Unity 6000.0.71f1 (tests/projects/nonboxskin2d), adjacent start/end point changes
+        // update the existing ChainShape ghost vertices in place without recreating fixtures or
+        // refreshing the captured contact skin.
+        void UpdateAdjacentVerticesInPlace()
+        {
+            if (!Compat.Physics2DGeneratedGeometryMeasured)
+            {
+                ShapeChanged();
+                return;
+            }
+            if (!m_Registered || m_ShapeDirty) return;
+            for (int i = 0; i < m_Fixtures.Count; i++)
+            {
+                if (m_Fixtures[i].Shape is ChainShape chain)
+                {
+                    chain.HasPrevVertex = m_UseAdjacentStartPoint;
+                    chain.HasNextVertex = m_UseAdjacentEndPoint;
+                    if (m_UseAdjacentStartPoint) chain.PrevVertex = ToBody(m_ShapeMatrix, m_AdjacentStartPoint + m_Offset);
+                    if (m_UseAdjacentEndPoint) chain.NextVertex = ToBody(m_ShapeMatrix, m_AdjacentEndPoint + m_Offset);
+                }
+            }
+        }
+
         public bool useAdjacentStartPoint
         {
             get => m_UseAdjacentStartPoint;
             set
             {
                 m_UseAdjacentStartPoint = value;
-                ShapeChanged();
+                UpdateAdjacentVerticesInPlace();
             }
         }
 
@@ -1273,7 +1316,7 @@ namespace UnityEngine
             set
             {
                 m_UseAdjacentEndPoint = value;
-                ShapeChanged();
+                UpdateAdjacentVerticesInPlace();
             }
         }
 
@@ -1283,7 +1326,7 @@ namespace UnityEngine
             set
             {
                 m_AdjacentStartPoint = value;
-                ShapeChanged();
+                UpdateAdjacentVerticesInPlace();
             }
         }
 
@@ -1293,7 +1336,7 @@ namespace UnityEngine
             set
             {
                 m_AdjacentEndPoint = value;
-                ShapeChanged();
+                UpdateAdjacentVerticesInPlace();
             }
         }
 
@@ -1301,6 +1344,7 @@ namespace UnityEngine
         {
             m_Points = new[] { new Vector2(-0.5f, 0f), new Vector2(0.5f, 0f) };
             m_EdgeRadius = 0f;
+            CaptureSkin();
             ShapeChanged();
         }
 
@@ -1317,6 +1361,7 @@ namespace UnityEngine
             if (points == null) throw new ArgumentNullException(nameof(points));
             if (points.Count < 2) return false;
             m_Points = points.ToArray();
+            CaptureSkin();
             ShapeChanged();
             return true;
         }
@@ -1346,7 +1391,7 @@ namespace UnityEngine
                 m_ErrorState = ColliderErrorState2D.NoShapes;
                 return;
             }
-            var chain = new ChainShape { OneSided = false, Radius = B2Settings.PolygonRadius + m_EdgeRadius };
+            var chain = new ChainShape { OneSided = false, Radius = CapturedSkin + m_EdgeRadius };
             chain.CreateChain(points.ToArray(), points.Count, default, default);
             chain.HasPrevVertex = m_UseAdjacentStartPoint;
             chain.HasNextVertex = m_UseAdjacentEndPoint;

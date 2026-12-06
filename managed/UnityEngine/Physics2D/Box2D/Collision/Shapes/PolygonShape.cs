@@ -225,10 +225,41 @@ namespace Unbound.Box2D.Collision.Shapes
             }
         }
 
+        /// <summary>Populate this polygon as a two-vertex rounded segment without allocating.</summary>
+        internal void SetSegment(in Vector2 p1, in Vector2 p2, float radius)
+        {
+            Count = 2;
+            Vertices[0] = p1;
+            Vertices[1] = p2;
+            var axis = p2 - p1;
+            var length = axis.Length();
+            var n = length > Settings.Epsilon ? new Vector2(axis.Y, -axis.X) * (1.0f / length) : new Vector2(1.0f, 0.0f);
+            Normals[0] = n;
+            Normals[1] = -n;
+            Centroid = 0.5f * (p1 + p2);
+            Radius = radius;
+        }
+
         /// @see b2Shape::TestPoint
         public override bool TestPoint(in Transform transform, in Vector2 p)
         {
             var pLocal = MathUtils.MulT(transform.Rotation, p - transform.Position);
+
+            if (Radius > Settings.PolygonRadius && Unbound.Runtime.Compat.Physics2DCastContactsMeasured)
+            {
+                for (var i = 0; i < Count; ++i)
+                {
+                    var dot = Vector2.Dot(Normals[i], pLocal - Vertices[i]);
+                    if (dot > 0.0f)
+                    {
+                        var next = i + 1 < Count ? i + 1 : 0;
+                        float margin = Radius - Settings.PolygonRadius;
+                        return MathUtils.DistanceSquaredToSegment(pLocal, Vertices[i], Vertices[next]) <= margin * margin;
+                    }
+                }
+
+                return true;
+            }
 
             for (var i = 0; i < Count; ++i)
             {
