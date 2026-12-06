@@ -565,5 +565,142 @@ namespace UnityEngine.Tests
             Assert.Equal((float)unmeasured, unmeasured);
             Assert.NotEqual(unmeasured, measured);
         }
+
+        [Fact]
+        public void EmitCountSeedsInitialTrailPointWhileEmitParamsDoesNotOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+
+            ParticleSystem MakeOne(string name)
+            {
+                var go = new GameObject(name);
+                go.SetActive(false);
+                var ps = go.AddComponent<ParticleSystem>();
+                var main = ps.main;
+                main.playOnAwake = false;
+                main.startLifetime = 2f;
+                main.startSpeed = 3f;
+                main.startSize = 0.5f;
+                var emission = ps.emission;
+                emission.enabled = false;
+                var shape = ps.shape;
+                shape.enabled = false;
+                var trails = ps.trails;
+                trails.enabled = true;
+                trails.lifetime = 1f;
+                trails.minVertexDistance = 0.05f;
+                go.SetActive(true);
+                return ps;
+            }
+
+            var byCount = MakeOne("emit-count-trail");
+            var byParams = MakeOne("emit-params-trail");
+            try
+            {
+                byCount.Emit(1);
+                byParams.Emit(new ParticleSystem.EmitParams
+                {
+                    position = Vector3.zero,
+                    velocity = new Vector3(0f, 0f, 3f),
+                    startSize = 0.5f,
+                    startLifetime = 2f,
+                    startColor = Color.white,
+                }, 1);
+
+                var countBefore = Bake(byCount, scene.Camera);
+                var paramsBefore = Bake(byParams, scene.Camera);
+                Assert.Equal(4, countBefore.Vertices.Length);
+                Assert.Equal(6, countBefore.Indices.Length);
+                Assert.Empty(paramsBefore.Vertices);
+
+                for (int i = 0; i < 3; i++)
+                {
+                    byCount.Simulate(0.05f, false, false, false);
+                    byParams.Simulate(0.05f, false, false, false);
+                }
+                Assert.Equal(42, Bake(byCount, scene.Camera).Indices.Length);
+                Assert.Equal(36, Bake(byParams, scene.Camera).Indices.Length);
+            }
+            finally
+            {
+                Object.DestroyImmediate(byCount.gameObject);
+                Object.DestroyImmediate(byParams.gameObject);
+            }
+        }
+
+        [Fact]
+        public void PlayAndSimulateReserveCapacityForRateOverTimeAndDistanceOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var goDist = new GameObject("reserve-dist");
+            var goSim = new GameObject("reserve-sim");
+            try
+            {
+                goDist.SetActive(false);
+                var psDist = goDist.AddComponent<ParticleSystem>();
+                var md = psDist.main; md.playOnAwake = false; md.maxParticles = 300; md.startLifetime = 2f;
+                var ed = psDist.emission; ed.enabled = true; ed.rateOverTime = 0f; ed.rateOverDistance = 50f;
+                var td = psDist.trails; td.enabled = true;
+                goDist.SetActive(true);
+                psDist.Play();
+                psDist.Emit(1);
+                var bufDist = new ParticleSystem.Trails();
+                Assert.Equal(512, psDist.GetTrails(ref bufDist));
+
+                goSim.SetActive(false);
+                var psSim = goSim.AddComponent<ParticleSystem>();
+                var ms = psSim.main; ms.playOnAwake = false; ms.maxParticles = 300; ms.startLifetime = 2f;
+                var es = psSim.emission; es.enabled = true; es.rateOverTime = 50f; es.rateOverDistance = 0f;
+                var ts = psSim.trails; ts.enabled = true;
+                goSim.SetActive(true);
+                psSim.Simulate(0.021f, false, true, false);
+                var bufSim = new ParticleSystem.Trails();
+                Assert.Equal(512, psSim.GetTrails(ref bufSim));
+            }
+            finally
+            {
+                Object.DestroyImmediate(goDist);
+                Object.DestroyImmediate(goSim);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredTrailPointExpirationKeepsFloatBoundaryWhile6000UsesDouble()
+        {
+            static int PointsLeftAtBoundary(string release)
+            {
+                using var _ = TestRelease.Pin(release);
+                var go = new GameObject("trail-expiry-boundary");
+                go.SetActive(false);
+                var ps = go.AddComponent<ParticleSystem>();
+                var main = ps.main; main.playOnAwake = false; main.startLifetime = 5f; main.startSpeed = 0f;
+                var emission = ps.emission; emission.enabled = false;
+                var trails = ps.trails; trails.enabled = true; trails.lifetime = 0.9f; trails.minVertexDistance = 10f;
+                go.SetActive(true);
+                try
+                {
+                    ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 5f }, 1);
+                    int link = ps.m_Particles[0].m_TrailId;
+                    var trail = ps.m_TrailList[link - 1];
+                    trail.Lifetime = 0.9f;
+                    trail.Points.Clear();
+                    trail.Times.Clear();
+                    trail.Points.Add(Vector3.zero);
+                    trail.Times.Add(0.1f);
+                    // Make it an orphan trail so expiration is observed directly without live restart.
+                    // 0.96875 and 0.03125 are exact binary floats summing to 1.0 in both float and double.
+                    trail.Orphan = true;
+                    ps.m_TrailTime = 0.96875;
+                    ps.Simulate(0.03125f, false, false, false);
+                    return trail.Points.Count;
+                }
+                finally { Object.DestroyImmediate(go); }
+            }
+
+            // In float: (1.0f - 0.1f) == 0.9f (kept); in double: (1.0 - (double)0.1f) > (double)0.9f (expired).
+            Assert.Equal(1, PointsLeftAtBoundary(TestRelease.Unmeasured));
+            Assert.Equal(0, PointsLeftAtBoundary(TestRelease.Measured));
+        }
     }
 }
