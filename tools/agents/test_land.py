@@ -2410,6 +2410,20 @@ class ManagedTestResultTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gate.managed_tests(root/'target')
 
+    def test_probe_runtime_refreshes_stale_display_auth(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'gate.log').write_text('')
+            gate = land.Gate(root, 'base', [], False, root/'gate.log',
+                             environment={'DISPLAY': ':0', 'XAUTHORITY': '/stale/auth', 'PATH': '/usr/bin'})
+            gate.probe_runtime = root/'runtime'
+            with mock.patch.object(land, 'probe_path', return_value='/usr/bin'), \
+                 mock.patch.object(land, 'refresh_display_env',
+                                   side_effect=lambda env: {**env, 'XAUTHORITY': '/live/auth'}) as refresh:
+                gate.use_probe_runtime()
+            refresh.assert_called_once()
+            self.assertEqual(gate.env['XAUTHORITY'], '/live/auth')
+
 
 if __name__ == '__main__':
     unittest.main()

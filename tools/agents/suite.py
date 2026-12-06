@@ -132,7 +132,7 @@ from probe_runtime import (NO_EDITOR, EDITOR_EXIT, EDITOR_MARK, EDITOR_WATCH, Tr
                            stop_tree, require_process_watch, default_release, probe_release,
                            python_with_pil, probe_path, checkout_state, checkout_writes)
 sys.path.insert(0, str(REPO/'tests'))
-from probe_paths import metal_counterpart, project_copy  # noqa: E402
+from probe_paths import metal_counterpart, project_copy, refresh_display_env  # noqa: E402
 from runtime_snapshot import (snapshot_runtime, managed_for as snapshot_managed_for,
                               retain, release_reference, cleanup, task_owner, atomic_json)
 
@@ -1695,7 +1695,7 @@ def main():
                UNBOUND_RUNTIME=str(runtime), LD_LIBRARY_PATH=libraries, PYTHONDONTWRITEBYTECODE='1',
                **{NO_EDITOR: '1'})
     env['PATH'] = probe_path(env, AGENTS/'python')
-    env.setdefault('DISPLAY', ':0')
+    env = refresh_display_env(env, default_display=':0')
     context = {'work_root': work_root, 'env': env,
                'values': {'cli': str(cli), 'managed': str(managed), 'runtime': str(runtime), 'repo': str(REPO),
                           'projects': str(PROJECTS), 'label': run_label({'label': label}),

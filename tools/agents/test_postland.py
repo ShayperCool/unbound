@@ -618,6 +618,29 @@ class RequestTests(unittest.TestCase):
                     land.request_postland(main)
                 self.assertIn('the next landing covers this range', errors.getvalue())
 
+    def test_postland_and_request_refresh_stale_xauthority(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            main = Path(temporary)
+            (main/'tools/agents').mkdir(parents=True)
+            (main/'tools/agents/postland.py').write_text('')
+            refreshed = {'DISPLAY': ':0', 'XAUTHORITY': '/live/.mutter-Xwaylandauth.NEW', 'CARGO_TARGET_DIR': '/drop'}
+            with mock.patch.object(land, 'STATE', main/'state'), \
+                 mock.patch.object(land, 'integration_root', return_value=main/'trains'), \
+                 mock.patch.object(land, 'refresh_display_env', return_value=refreshed) as refresh, \
+                 mock.patch.object(subprocess, 'run') as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                land.request_postland(main)
+                command = run.call_args_list[0].args[0]
+                self.assertIn('--setenv=XAUTHORITY=/live/.mutter-Xwaylandauth.NEW', command)
+                checker = postland.Checker(main)
+                env = checker.environment()
+                self.assertEqual(env['XAUTHORITY'], '/live/.mutter-Xwaylandauth.NEW')
+                self.assertNotIn('CARGO_TARGET_DIR', env)
+                checker.land_revert()
+                revert_command = run.call_args_list[1].args[0]
+                self.assertIn('--setenv=XAUTHORITY=/live/.mutter-Xwaylandauth.NEW', revert_command)
+            self.assertEqual(refresh.call_count, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

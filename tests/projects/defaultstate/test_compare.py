@@ -286,5 +286,40 @@ class InventoryCheckTests(unittest.TestCase):
             self.assertEqual(changed, [True]*6 + [False])
 
 
+class EngineDisplayTests(unittest.TestCase):
+    def test_engine_refreshes_display_env_and_warns_on_opengl_fallback(self):
+        import io
+        import contextlib
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical = root/'Reference/unity-6000.0.71f1'
+            canonical.mkdir(parents=True)
+            (canonical/'inventory.json').write_text(json.dumps({'types': []}))
+            seen = {}
+
+            def fake_run(command, cwd, env, stdout, stderr):
+                seen['env'] = dict(env)
+                stdout.write('WARN unbound::commands: the OpenGLCore graphics device did not start; trying the next one\n')
+                (root/'runs/lbl/values.jsonl').write_text('')
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(capture_runner, 'WORK', root/'runs'), \
+                 mock.patch.object(capture_runner, 'inventory', return_value={'types': []}), \
+                 mock.patch.object(capture_runner, 'reference_root', return_value=canonical), \
+                 mock.patch.object(capture_runner, 'project_at', return_value=root/'proj'), \
+                 mock.patch.object(capture_runner, 'MACOS_ARM64', False), \
+                 mock.patch.object(capture_runner, 'refresh_display_env',
+                                   return_value={'DISPLAY': ':0', 'XAUTHORITY': '/live/auth'}) as refresh, \
+                 mock.patch.object(capture_runner.subprocess, 'run', side_effect=fake_run), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()) as errors:
+                (root/'runs/lbl').mkdir(parents=True)
+                code = capture_runner.engine('lbl')
+            self.assertEqual(code, 0)
+            refresh.assert_called_once()
+            self.assertEqual(seen['env']['XAUTHORITY'], '/live/auth')
+            self.assertIn('OpenGLCore did not start', errors.getvalue())
+
+
 if __name__ == '__main__': unittest.main()
 

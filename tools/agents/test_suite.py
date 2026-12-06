@@ -893,6 +893,30 @@ class PerProbeReleaseTests(unittest.TestCase):
                     self.assertEqual(results[name]['release'], expected)
                     self.assertEqual(results[name]['summary'], expected)
 
+    def test_suite_refreshes_display_env_for_probes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/'tests/projects/p/Reference').mkdir(parents=True)
+            cli = root/'cli'
+            cli.symlink_to(sys.executable)
+            recipes = lambda release: {'p': [suite.Step('compare', [sys.executable, '-c',
+                'import os; print(os.environ.get("DISPLAY"), os.environ.get("XAUTHORITY"))'], summary=r':0 /live/auth')]}
+            argv = ['suite.py', '--cli', str(cli), '--label', 'xauth', '--against', 'none']
+            with unittest.mock.patch.multiple(suite, REPO=root, PROJECTS=root/'tests/projects',
+                                              CACHE=root/'cache', AGENTS=root/'agents'), \
+                 unittest.mock.patch.object(sys, 'argv', argv), \
+                 unittest.mock.patch.object(suite, 'recipes', recipes), \
+                 unittest.mock.patch.object(suite, 'managed_for', return_value=root), \
+                 unittest.mock.patch.object(suite, 'make_runtime', return_value=root), \
+                 unittest.mock.patch.object(suite, 'refresh_display_env',
+                                            side_effect=lambda env, default_display=None: {**env, 'DISPLAY': ':0', 'XAUTHORITY': '/live/auth'}) as refresh, \
+                 unittest.mock.patch.object(suite.signal, 'signal'), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(suite.main(), 0)
+            refresh.assert_called_once()
+            summary = json.loads((root/'agents/suite/xauth/summary.json').read_text())
+            self.assertEqual(summary['probes']['p']['summary'], ':0 /live/auth')
+
     def test_a_probe_that_writes_into_the_checkout_fails_the_run(self):
         with tempfile.TemporaryDirectory() as temp, unittest.mock.patch.dict(os.environ):
             os.environ.pop(land.RELEASE_VARIABLE, None)

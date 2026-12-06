@@ -221,7 +221,7 @@ class Checker:
         self.git('switch', '--quiet', '--detach', commit, cwd=self.worktree)
 
     def environment(self):
-        environment = dict(os.environ)
+        environment = land.refresh_display_env(os.environ)
         for key in BUILD_ENVIRONMENT:
             environment.pop(key, None)
         return environment
@@ -349,7 +349,8 @@ class Checker:
 
     def land_revert(self):
         """land.py for the revert branch, at normal priority: it may lead other workers' train."""
-        settings = [f'--setenv={key}={os.environ[key]}' for key in land.POSTLAND_ENVIRONMENT if key in os.environ]
+        env = land.refresh_display_env(os.environ)
+        settings = [f'--setenv={key}={env[key]}' for key in land.POSTLAND_ENVIRONMENT if key in env]
         return subprocess.run(['systemd-run', '--user', '--wait', '--pipe', '--quiet', '--collect',
                                f'--unit=unbound-postland-revert-{time.time_ns()}',
                                f'--working-directory={self.worktree}', *settings,

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -201,3 +202,73 @@ def shared_runtime(cli, destination, managed=None, manifest=None):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools/agents'))
     from runtime_snapshot import snapshot_runtime, managed_for
     return snapshot_runtime(cli, managed or managed_for(cli, prefer_environment=False), destination, expected=manifest)
+
+
+def xwayland_auth(display=':0', proc=Path('/proc')):
+    """The live Xauthority path of this user's Xwayland serving `display` on Linux, else None."""
+    if sys.platform != 'linux' or not display:
+        return None
+    proc = Path(proc)
+    if not proc.is_dir():
+        return None
+    target = os.fsencode(display.split('.', 1)[0])
+    uid = os.getuid()
+    best = None
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return None
+    for process in entries:
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            raw = (process/'cmdline').read_bytes()
+        except OSError:
+            continue
+        argv = raw.split(b'\0')
+        if argv and argv[-1] == b'':
+            argv.pop()
+        if not argv or os.path.basename(argv[0]) != b'Xwayland':
+            continue
+        if target not in argv[1:] or b'-auth' not in argv[1:]:
+            continue
+        auth_index = argv.index(b'-auth', 1)
+        if auth_index + 1 >= len(argv) or not argv[auth_index + 1]:
+            continue
+        auth = os.fsdecode(argv[auth_index + 1])
+        try:
+            info = Path(auth).stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if best is None or info.st_mtime_ns > best[0]:
+            best = (info.st_mtime_ns, auth)
+    return best[1] if best is not None else None
+
+
+def refresh_display_env(environment=None, *, default_display=None, proc=Path('/proc')):
+    """Return a copy of `environment` with a live Linux Xwayland XAUTHORITY when needed.
+
+    Long-lived shells and background services can inherit a deleted or superseded mutter
+    Xwayland auth file after a session restart; without a live cookie, OpenGL Core cannot open
+    the X11 EGL display and falls back to Vulkan. Leaves non-Linux hosts, private displays
+    without a matching Xwayland, and existing non-mutter XAUTHORITY files untouched."""
+    env = dict(os.environ if environment is None else environment)
+    if sys.platform != 'linux':
+        return env
+    if default_display is not None and not env.get('DISPLAY'):
+        env['DISPLAY'] = default_display
+    display = env.get('DISPLAY')
+    if not display:
+        return env
+    current = env.get('XAUTHORITY')
+    needs_refresh = (not current or not Path(current).is_file()
+                     or Path(current).name.startswith('.mutter-Xwaylandauth.'))
+    if needs_refresh:
+        live = xwayland_auth(display, proc=proc)
+        if live:
+            env['XAUTHORITY'] = live
+    return env

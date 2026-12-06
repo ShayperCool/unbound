@@ -468,6 +468,13 @@ class MacosRunTest(unittest.TestCase):
         self.assertFalse(er.gpu_renderer({'renderer': 'Metal: Apple M2 Pro'}))
         self.assertFalse(er.gpu_renderer({'device': 'metal', 'renderer': 'NVIDIA GeForce RTX 4060/PCIe/SSE2'}))
 
+    def test_vulkan_display_env_uses_shared_xwayland_lookup(self):
+        with patch.object(er, 'xwayland_auth', return_value='/run/user/1000/.mutter-Xwaylandauth.LIVE'):
+            self.assertEqual(er.vulkan_display_env(),
+                             {'DISPLAY': ':0', 'XAUTHORITY': '/run/user/1000/.mutter-Xwaylandauth.LIVE'})
+        with patch.object(er, 'xwayland_auth', return_value=None), self.assertRaises(SystemExit):
+            er.vulkan_display_env()
+
 
 if __name__ == '__main__':
     unittest.main()

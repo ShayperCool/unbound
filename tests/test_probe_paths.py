@@ -177,5 +177,85 @@ class ProjectCopyTests(unittest.TestCase):
         self.assertFalse(probe_paths.checkout_project(self.source))
 
 
+class DisplayEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.proc = self.root/'proc'
+        self.proc.mkdir()
+
+    def add_proc(self, pid, argv):
+        entry = self.proc/str(pid)
+        entry.mkdir()
+        (entry/'cmdline').write_bytes(b'\0'.join(a.encode() for a in argv) + b'\0')
+        return entry
+
+    def test_xwayland_auth_finds_newest_live_cookie_for_display(self):
+        old_auth = self.root/'.mutter-Xwaylandauth.OLD'
+        live_auth = self.root/'.mutter-Xwaylandauth.LIVE'
+        old_auth.write_text('old')
+        live_auth.write_text('live')
+        import os
+        os.utime(old_auth, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(live_auth, ns=(2_000_000_000, 2_000_000_000))
+        self.add_proc(100, ['/usr/bin/notXwayland', ':0', '-auth', str(live_auth)])
+        self.add_proc(101, ['/usr/bin/Xwayland', ':1', '-auth', str(old_auth)])
+        self.add_proc(102, ['/usr/bin/Xwayland', ':0', '-auth', str(self.root/'deleted')])
+        self.add_proc(103, ['/usr/bin/Xwayland', ':0', '-auth'])
+        self.add_proc(104, ['/usr/bin/Xwayland', ':0', '-rootless', '-auth', str(old_auth)])
+        self.add_proc(105, ['/usr/bin/Xwayland', ':0', '-rootless', '-auth', str(live_auth)])
+        with patch.object(probe_paths.sys, 'platform', 'linux'):
+            self.assertEqual(probe_paths.xwayland_auth(':0', proc=self.proc), str(live_auth))
+            self.assertEqual(probe_paths.xwayland_auth(':0.0', proc=self.proc), str(live_auth))
+            self.assertEqual(probe_paths.xwayland_auth(':1', proc=self.proc), str(old_auth))
+            self.assertIsNone(probe_paths.xwayland_auth(':99', proc=self.proc))
+            self.assertIsNone(probe_paths.xwayland_auth('', proc=self.proc))
+
+    def test_xwayland_auth_ignores_other_users_and_non_linux(self):
+        live_auth = self.root/'.mutter-Xwaylandauth.LIVE'
+        live_auth.write_text('live')
+        self.add_proc(200, ['/usr/bin/Xwayland', ':0', '-auth', str(live_auth)])
+        with patch.object(probe_paths.sys, 'platform', 'linux'), patch.object(probe_paths.os, 'getuid', return_value=999999):
+            self.assertIsNone(probe_paths.xwayland_auth(':0', proc=self.proc))
+        with patch.object(probe_paths.sys, 'platform', 'darwin'):
+            self.assertIsNone(probe_paths.xwayland_auth(':0', proc=self.proc))
+
+    def test_refresh_display_env_replaces_missing_deleted_or_stale_mutter_auth(self):
+        live_auth = self.root/'.mutter-Xwaylandauth.LIVE'
+        orphan_mutter = self.root/'.mutter-Xwaylandauth.ORPHAN'
+        custom_auth = self.root/'custom.xauth'
+        for path in (live_auth, orphan_mutter, custom_auth):
+            path.write_text('cookie')
+        self.add_proc(300, ['/usr/bin/Xwayland', ':0', '-auth', str(live_auth)])
+        with patch.object(probe_paths.sys, 'platform', 'linux'):
+            # Deleted XAUTHORITY is refreshed.
+            env = probe_paths.refresh_display_env(
+                {'DISPLAY': ':0', 'XAUTHORITY': str(self.root/'.mutter-Xwaylandauth.GONE')}, proc=self.proc)
+            self.assertEqual(env['XAUTHORITY'], str(live_auth))
+            # Unset XAUTHORITY is populated.
+            env = probe_paths.refresh_display_env({'DISPLAY': ':0'}, proc=self.proc)
+            self.assertEqual(env['XAUTHORITY'], str(live_auth))
+            # Orphaned existing mutter auth file is replaced with the live Xwayland's.
+            env = probe_paths.refresh_display_env(
+                {'DISPLAY': ':0', 'XAUTHORITY': str(orphan_mutter)}, proc=self.proc)
+            self.assertEqual(env['XAUTHORITY'], str(live_auth))
+            # Existing custom non-mutter XAUTHORITY is preserved.
+            env = probe_paths.refresh_display_env(
+                {'DISPLAY': ':0', 'XAUTHORITY': str(custom_auth)}, proc=self.proc)
+            self.assertEqual(env['XAUTHORITY'], str(custom_auth))
+            # Private display without a matching Xwayland stays untouched.
+            env = probe_paths.refresh_display_env({'DISPLAY': ':99'}, proc=self.proc)
+            self.assertNotIn('XAUTHORITY', env)
+            # Unset DISPLAY stays unset unless default_display is requested.
+            self.assertEqual(probe_paths.refresh_display_env({}, proc=self.proc), {})
+            self.assertEqual(probe_paths.refresh_display_env({}, default_display=':0', proc=self.proc),
+                             {'DISPLAY': ':0', 'XAUTHORITY': str(live_auth)})
+        # Non-Linux hosts are untouched.
+        with patch.object(probe_paths.sys, 'platform', 'darwin'):
+            original = {'DISPLAY': ':0', 'XAUTHORITY': str(self.root/'gone')}
+            self.assertEqual(probe_paths.refresh_display_env(original, default_display=':0', proc=self.proc), original)
+
+
 if __name__ == '__main__':
     unittest.main()

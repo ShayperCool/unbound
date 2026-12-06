@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 sys.path.insert(0, str(REPO/'tests'))
 import editor_runner
-from probe_paths import MACOS_ARM64, project_copy, device_reference, reference_root, run_root, unity_version, cache_artifact_path
+from probe_paths import (MACOS_ARM64, project_copy, device_reference, reference_root, run_root,
+                         unity_version, cache_artifact_path, refresh_display_env)
 from compare import rows, entries, compare, check_constructor_stores, host_decided, matches, validate_controls
 
 WORK = run_root(ROOT, 'runs')
@@ -182,9 +183,13 @@ def engine(label):
     project = project_at(out)
     command = [str(HEAVY), '--kind', 'engine-gpu', 'timeout', '900', cli(), 'run', '-p', str(project),
                '--no-watch', '--frames', '4000', '--size', '640x480']
+    env = {**refresh_display_env(os.environ, default_display=':0'), **environment(out)}
     with (out/'engine.log').open('w') as log:
-        code = subprocess.run(command, cwd=REPO, env=dict(os.environ, **environment(out)), stdout=log, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(command, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     print('engine exit', code, 'log', out/'engine.log')
+    if code == 0 and not MACOS_ARM64 and 'the OpenGLCore graphics device did not start' in (out/'engine.log').read_text(errors='replace'):
+        print('defaultstate: OpenGLCore did not start (fell back to another device); check DISPLAY/XAUTHORITY and engine.log',
+              file=sys.stderr)
     return code or int(not (out/'values.jsonl').is_file())
 
 
