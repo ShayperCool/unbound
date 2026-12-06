@@ -183,6 +183,7 @@ namespace UnityEngine.U2D
         {
             CheckAttributeTypeMatchesAndThrow<T>(channel);
             CheckSprite(sprite);
+            sprite.RetainSharedGeometry();
             var data = sprite.MeshData();
             var buffer = data.EnsureChannel(channel);
             int count = Math.Min(src.Length, data.VertexCount);
@@ -204,6 +205,7 @@ namespace UnityEngine.U2D
         public static void SetBindPoses(this Sprite sprite, NativeArray<Matrix4x4> src)
         {
             CheckSprite(sprite);
+            sprite.RetainSharedGeometry();
             sprite.MeshData().SetBindPoses((Matrix4x4*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(src), src.Length);
             sprite.MeshDataChanged();
         }
@@ -220,6 +222,7 @@ namespace UnityEngine.U2D
         public static void SetIndices(this Sprite sprite, NativeArray<ushort> src)
         {
             CheckSprite(sprite);
+            sprite.RetainSharedGeometry();
             sprite.MeshData().SetIndices((ushort*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(src), src.Length);
             sprite.MeshDataChanged();
         }
@@ -234,7 +237,7 @@ namespace UnityEngine.U2D
         {
             CheckSprite(sprite);
             sprite.m_Bones = src != null ? (SpriteBone[])src.Clone() : Array.Empty<SpriteBone>();
-            sprite.MarkGeometryStorageUnmeasured();
+            sprite.RecordProfilerBones(sprite.m_Bones.Length);
         }
 
         public static bool HasVertexAttribute(this Sprite sprite, VertexAttribute channel)
@@ -249,6 +252,7 @@ namespace UnityEngine.U2D
         {
             CheckSprite(sprite);
             if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+            sprite.RetainSharedGeometry();
             var data = sprite.MeshData();
             data.Resize(count);
             data.EnsureChannel(VertexAttribute.Position);
@@ -364,7 +368,13 @@ namespace UnityEngine
                 m_Tangents = new Vector4[m_Vertices.Length];
                 Array.Fill(m_Tangents, new Vector4(1f, 0f, 0f, -1f));
             }
-            if (pixelBones == null || pixelBones.Length == 0) return;
+            if (pixelBones == null || pixelBones.Length == 0)
+            {
+                if (m_Tangents != null) m_ProfilerVertexChannels |= (ushort)(1 << (int)Rendering.VertexAttribute.Tangent);
+                if (m_BoneWeights != null) m_ProfilerVertexChannels |= (ushort)(1 << (int)Rendering.VertexAttribute.BlendWeight);
+                ResetImportedProfilerStorage();
+                return;
+            }
             var bones = new SpriteBone[pixelBones.Length];
             var world = new Matrix4x4[bones.Length];
             m_BindPoses = new Matrix4x4[bones.Length];
@@ -387,6 +397,9 @@ namespace UnityEngine
                 m_BindPoses[i] = world[i].inverseDoublePrecision;
             }
             m_Bones = bones;
+            if (m_Tangents != null) m_ProfilerVertexChannels |= (ushort)(1 << (int)Rendering.VertexAttribute.Tangent);
+            if (m_BoneWeights != null) m_ProfilerVertexChannels |= (ushort)(1 << (int)Rendering.VertexAttribute.BlendWeight);
+            ResetImportedProfilerStorage();
         }
 
         /// <summary>The data access view of the mesh, made from the sprite's geometry and channels
@@ -458,7 +471,6 @@ namespace UnityEngine
         /// <summary>Takes what was set through the data access API as the sprite's geometry.</summary>
         internal unsafe void MeshDataChanged()
         {
-            MarkGeometryStorageUnmeasured();
             var data = m_MeshData;
             var positions = (Vector3*)data.Channel(Rendering.VertexAttribute.Position);
             var uvs = (Vector2*)data.Channel(Rendering.VertexAttribute.TexCoord0);
@@ -486,6 +498,15 @@ namespace UnityEngine
             m_TexCoords = texCoords;
             m_BindPoses = new Matrix4x4[data.BindPoseCount];
             for (int i = 0; i < data.BindPoseCount; i++) m_BindPoses[i] = data.BindPoses[i];
+            if (ProfilerGeometryStorage != GeometryStorage.Unmeasured)
+            {
+                ushort channels = 0;
+                foreach (var ch in data.Channels.Keys)
+                    if ((int)ch < 16) channels |= (ushort)(1 << (int)ch);
+                m_ProfilerVertexChannels = channels;
+                m_ProfilerIndexSlots = Math.Max(m_ProfilerIndexSlots, m_Triangles.Length);
+                m_ProfilerBindPoseSlots = Math.Max(m_ProfilerBindPoseSlots, m_BindPoses.Length);
+            }
             m_Mesh = null;
         }
 

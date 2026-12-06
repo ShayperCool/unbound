@@ -40,10 +40,13 @@ namespace Unbound.Runtime
         const long TransformBytes = 296, RectTransformBytes = 368, TransformChildSlotBytes = 16;
         const long PackedHierarchyHeader = 176, PackedHierarchySlotBytes = 104, PackedHierarchyExtraBlockBytes = 16;
         const long HierarchyPairUnits = 5, ExtraBlockUnits = 8;
-        // Script-created sprite geometry (tests/projects/spritememory, Unity 6000.0.71f1).
-        const long SpriteHeader = 1368, SpriteSharedGeometryBytes = 580;
-        const long SpriteSourceVertexBytes = 20, SpriteSourceRemainderBytes = 4, SpriteSourceVertexGroup = 4;
-        const long SpriteCameraVertexBytes = 20, SpriteIndexBytes = 2;
+        // Sprite geometry, physics shapes, secondary textures and data access storage
+        // (tests/projects/spritememory, tests/projects/profilermemoryrest, Unity 6000.0.71f1).
+        const long SpriteHeader = 1352, SpriteVertexDataHeader = 16, SpriteAssetIdBytes = 33;
+        const long SpriteSharedGeometryHeader = 488;
+        const long SpriteIndexBytes = 2, SpriteBindPoseBytes = 64, SpriteBoneBytes = 120;
+        const long SpritePhysicsShapeSlotBytes = 32, SpritePhysicsPointBytes = 8;
+        const long SpriteSecondaryTextureBytes = 96;
         // Unity 6000.0.71f1, tests/projects/textassetmemory: byte storage changes past 31 bytes.
         const long TextAssetHeader = 160, TextAssetInlineBytes = 31;
         static readonly object s_AstcFallbackLock = new();
@@ -128,15 +131,31 @@ namespace Unbound.Runtime
             var storage = sprite.ProfilerGeometryStorage;
             if (storage == Sprite.GeometryStorage.Unmeasured) return null;
             long vertices = sprite.ProfilerVertexCount;
-            long sourceVertices = vertices * SpriteSourceVertexBytes
-                + vertices % SpriteSourceVertexGroup * SpriteSourceRemainderBytes;
+            long sourceVertices = vertices > 0
+                ? SpriteVertexDataHeader + Sprite.SourceVertexPayloadBytes(vertices, sprite.ProfilerVertexChannels)
+                : 0;
             var cameraGeometry = sprite.ProfilerCameraGeometry;
-            long cameraBytes = cameraGeometry.Vertices * SpriteCameraVertexBytes
-                + cameraGeometry.Indices * SpriteIndexBytes;
-            return SpriteHeader + sourceVertices + sprite.ProfilerIndexSlots * SpriteIndexBytes
-                + (storage == Sprite.GeometryStorage.Shared ? SpriteSharedGeometryBytes : 0)
+            long cameraBytes = (long)cameraGeometry.Vertices * cameraGeometry.Stride
+                + (long)cameraGeometry.Indices * SpriteIndexBytes;
+            long physicsBytes = (long)sprite.ProfilerPhysicsShapeSlots * SpritePhysicsShapeSlotBytes
+                + (long)sprite.ProfilerPhysicsPointCount * SpritePhysicsPointBytes;
+            long secondaryBytes = (long)sprite.ProfilerSecondaryCount * SpriteSecondaryTextureBytes
+                + sprite.ProfilerSecondaryNameBytes;
+            return SpriteHeader
+                + (sprite.ProfilerHasAssetId ? SpriteAssetIdBytes : 0)
+                + sourceVertices
+                + (long)sprite.ProfilerIndexSlots * SpriteIndexBytes
+                + (long)sprite.ProfilerBindPoseSlots * SpriteBindPoseBytes
+                + (long)sprite.ProfilerBoneSlots * SpriteBoneBytes
+                + physicsBytes
+                + secondaryBytes
+                + (storage == Sprite.GeometryStorage.Shared ? sprite.ProfilerSharedGeometryBytes : 0)
                 + cameraBytes;
         }
+
+        internal static long SpriteSharedGeometryOverhead(int vertices, ushort vertexChannels, int indices) =>
+            SpriteSharedGeometryHeader + Sprite.SourceVertexPayloadBytes(vertices, vertexChannels)
+            + (long)indices * SpriteIndexBytes;
 
         static long TransformSize(Transform transform)
         {

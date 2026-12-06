@@ -29,8 +29,17 @@ namespace UnityEngine
             internal bool m_DrawnWithoutTexture;
             internal Mesh m_ShapeMesh;
             internal GeometryStorage m_ProfilerGeometryStorage;
+            internal bool m_ProfilerHasAssetId;
+            internal ushort m_ProfilerVertexChannels = DefaultVertexChannels;
             internal int m_ProfilerIndexSlots;
-            internal (int Vertices, int Indices) m_ProfilerCameraGeometry;
+            internal int m_ProfilerBindPoseSlots;
+            internal int m_ProfilerBoneSlots;
+            internal int m_ProfilerPhysicsShapeSlots;
+            internal int m_ProfilerPhysicsPointCount;
+            internal int m_ProfilerSecondaryCount;
+            internal long m_ProfilerSecondaryNameBytes;
+            internal long m_ProfilerSharedGeometryBytes;
+            internal (int Vertices, int Indices, int Stride) m_ProfilerCameraGeometry;
             internal SecondarySpriteTexture[] m_SecondaryTextures;
             internal (string Name, string Guid)[] m_SecondaryGuids;
             internal Dictionary<int, object> m_SecondaryProperties;
@@ -84,16 +93,111 @@ namespace UnityEngine
         internal bool m_DrawnWithoutTexture { get => m_State.m_DrawnWithoutTexture; set => m_State.m_DrawnWithoutTexture = value; }
         /// <summary>The geometry the particle Shape module samples (see ParticleShapeMesh).</summary>
         Mesh m_ShapeMesh { get => m_State.m_ShapeMesh; set => m_State.m_ShapeMesh = value; }
+        internal const ushort DefaultVertexChannels =
+            (1 << (int)Rendering.VertexAttribute.Position) | (1 << (int)Rendering.VertexAttribute.TexCoord0);
+        const int InlineSecondaryNameBytes = 31;
+
         internal enum GeometryStorage : byte { Unmeasured, Created, Shared }
         GeometryStorage m_ProfilerGeometryStorage { get => m_State.m_ProfilerGeometryStorage; set => m_State.m_ProfilerGeometryStorage = value; }
-        int m_ProfilerIndexSlots { get => m_State.m_ProfilerIndexSlots; set => m_State.m_ProfilerIndexSlots = value; }
-        (int Vertices, int Indices) m_ProfilerCameraGeometry { get => m_State.m_ProfilerCameraGeometry; set => m_State.m_ProfilerCameraGeometry = value; }
-        internal GeometryStorage ProfilerGeometryStorage => IsPersistentAsset
-            ? GeometryStorage.Unmeasured : m_ProfilerGeometryStorage;
+        bool m_ProfilerHasAssetId { get => m_State.m_ProfilerHasAssetId; set => m_State.m_ProfilerHasAssetId = value; }
+        internal ushort m_ProfilerVertexChannels { get => m_State.m_ProfilerVertexChannels; set => m_State.m_ProfilerVertexChannels = value; }
+        internal int m_ProfilerIndexSlots { get => m_State.m_ProfilerIndexSlots; set => m_State.m_ProfilerIndexSlots = value; }
+        internal int m_ProfilerBindPoseSlots { get => m_State.m_ProfilerBindPoseSlots; set => m_State.m_ProfilerBindPoseSlots = value; }
+        internal int m_ProfilerBoneSlots { get => m_State.m_ProfilerBoneSlots; set => m_State.m_ProfilerBoneSlots = value; }
+        int m_ProfilerPhysicsShapeSlots { get => m_State.m_ProfilerPhysicsShapeSlots; set => m_State.m_ProfilerPhysicsShapeSlots = value; }
+        int m_ProfilerPhysicsPointCount { get => m_State.m_ProfilerPhysicsPointCount; set => m_State.m_ProfilerPhysicsPointCount = value; }
+        int m_ProfilerSecondaryCount { get => m_State.m_ProfilerSecondaryCount; set => m_State.m_ProfilerSecondaryCount = value; }
+        long m_ProfilerSecondaryNameBytes { get => m_State.m_ProfilerSecondaryNameBytes; set => m_State.m_ProfilerSecondaryNameBytes = value; }
+        internal long m_ProfilerSharedGeometryBytes { get => m_State.m_ProfilerSharedGeometryBytes; set => m_State.m_ProfilerSharedGeometryBytes = value; }
+        (int Vertices, int Indices, int Stride) m_ProfilerCameraGeometry { get => m_State.m_ProfilerCameraGeometry; set => m_State.m_ProfilerCameraGeometry = value; }
+        internal GeometryStorage ProfilerGeometryStorage => m_ProfilerGeometryStorage;
+        internal bool ProfilerHasAssetId => m_ProfilerHasAssetId || IsPersistentAsset;
+        internal ushort ProfilerVertexChannels => m_ProfilerVertexChannels;
         internal int ProfilerVertexCount => m_Vertices.Length;
         internal int ProfilerIndexSlots => m_ProfilerIndexSlots;
-        internal (int Vertices, int Indices) ProfilerCameraGeometry => m_ProfilerCameraGeometry;
-        internal void MarkGeometryStorageUnmeasured() => m_ProfilerGeometryStorage = GeometryStorage.Unmeasured;
+        internal int ProfilerBindPoseSlots => m_ProfilerBindPoseSlots;
+        internal int ProfilerBoneSlots => m_ProfilerBoneSlots;
+        internal int ProfilerPhysicsShapeSlots => m_ProfilerPhysicsShapeSlots;
+        internal int ProfilerPhysicsPointCount => m_ProfilerPhysicsPointCount;
+        internal int ProfilerSecondaryCount => m_ProfilerSecondaryCount;
+        internal long ProfilerSecondaryNameBytes => m_ProfilerSecondaryNameBytes;
+        internal long ProfilerSharedGeometryBytes => m_ProfilerSharedGeometryBytes;
+        internal (int Vertices, int Indices, int Stride) ProfilerCameraGeometry => m_ProfilerCameraGeometry;
+
+        internal static void StreamStrides(ushort channels, out int stream0, out int stream1)
+        {
+            stream0 = 0;
+            if ((channels & (1 << (int)Rendering.VertexAttribute.Position)) != 0) stream0 += 12;
+            if ((channels & (1 << (int)Rendering.VertexAttribute.Normal)) != 0) stream0 += 12;
+            if ((channels & (1 << (int)Rendering.VertexAttribute.Tangent)) != 0) stream0 += 16;
+
+            stream1 = 0;
+            if ((channels & (1 << (int)Rendering.VertexAttribute.Color)) != 0) stream1 += 4;
+            for (int i = (int)Rendering.VertexAttribute.TexCoord0; i <= (int)Rendering.VertexAttribute.TexCoord7; i++)
+                if ((channels & (1 << i)) != 0) stream1 += 8;
+            if ((channels & ((1 << (int)Rendering.VertexAttribute.BlendWeight) | (1 << (int)Rendering.VertexAttribute.BlendIndices))) != 0)
+                stream1 += 32;
+        }
+
+        internal static long SourceVertexPayloadBytes(long vertices, ushort channels)
+        {
+            if (vertices <= 0) return 0;
+            StreamStrides(channels, out int stream0, out int stream1);
+            if (stream0 > 0 && stream1 > 0)
+                return ((vertices * stream0 + 15) & ~15L) + vertices * stream1;
+            return vertices * (stream0 + stream1);
+        }
+
+        internal static int VertexStride(ushort channels)
+        {
+            StreamStrides(channels, out int stream0, out int stream1);
+            return stream0 + stream1;
+        }
+
+        internal void RecordProfilerBones(int count)
+        {
+            if (m_ProfilerGeometryStorage != GeometryStorage.Unmeasured)
+                m_ProfilerBoneSlots = Math.Max(m_ProfilerBoneSlots, count);
+        }
+
+        internal void ResetImportedProfilerStorage()
+        {
+            if (!Compat.SpriteGeometryMemoryMeasured)
+            {
+                m_ProfilerGeometryStorage = GeometryStorage.Unmeasured;
+                return;
+            }
+            m_ProfilerGeometryStorage = GeometryStorage.Created;
+            m_ProfilerSharedGeometryBytes = 0;
+            m_ProfilerIndexSlots = m_Triangles.Length;
+            m_ProfilerBindPoseSlots = m_BindPoses.Length;
+            m_ProfilerBoneSlots = m_Bones.Length;
+        }
+
+        void SetProfilerPhysicsShapes(Vector2[][] shapes, bool preserveOuterSlots)
+        {
+            int count = shapes?.Length ?? 0;
+            int points = 0;
+            if (shapes != null)
+                for (int i = 0; i < shapes.Length; i++)
+                    if (shapes[i] != null) points += shapes[i].Length;
+            m_ProfilerPhysicsShapeSlots = preserveOuterSlots ? Math.Max(m_ProfilerPhysicsShapeSlots, count) : count;
+            m_ProfilerPhysicsPointCount = points;
+        }
+
+        static long ImportedSecondaryNameBytes((string Name, string Guid)[] textures)
+        {
+            if (textures == null) return 0;
+            long total = 0;
+            for (int i = 0; i < textures.Length; i++)
+            {
+                var name = textures[i].Name;
+                if (string.IsNullOrEmpty(name)) continue;
+                int bytes = System.Text.Encoding.UTF8.GetByteCount(name);
+                if (bytes > InlineSecondaryNameBytes) total += 2L * (bytes + 1);
+            }
+            return total;
+        }
         /// <summary>The secondary textures (an imported sprite's are loaded when first asked for).</summary>
         SecondarySpriteTexture[] m_SecondaryTextures { get => m_State.m_SecondaryTextures; set => m_State.m_SecondaryTextures = value; }
         (string Name, string Guid)[] m_SecondaryGuids { get => m_State.m_SecondaryGuids; set => m_State.m_SecondaryGuids = value; }
@@ -123,11 +227,16 @@ namespace UnityEngine
             copy.m_MeshData = null;
             // Its own scriptable object list (measured: adding to a copy leaves the original).
             if (m_ScriptableObjects != null) copy.m_ScriptableObjects = new List<ScriptableObject>(m_ScriptableObjects);
+            copy.m_ProfilerHasAssetId = m_ProfilerHasAssetId || IsPersistentAsset;
             copy.m_ProfilerGeometryStorage = ProfilerGeometryStorage == GeometryStorage.Unmeasured
                 ? GeometryStorage.Unmeasured : GeometryStorage.Created;
             if (copy.m_ProfilerGeometryStorage == GeometryStorage.Created)
             {
+                copy.m_ProfilerSharedGeometryBytes = 0;
                 copy.m_ProfilerIndexSlots = m_Triangles.Length;
+                copy.m_ProfilerBindPoseSlots = m_BindPoses.Length;
+                copy.m_ProfilerBoneSlots = m_Bones.Length;
+                copy.SetProfilerPhysicsShapes(m_PhysicsShape, preserveOuterSlots: false);
                 copy.m_ProfilerCameraGeometry = default;
                 RetainSharedGeometry();
             }
@@ -155,7 +264,7 @@ namespace UnityEngine
                 m_MeshType = meshType,
                 m_Extrude = extrude,
                 m_Name = texture.name,
-                m_ProfilerGeometryStorage = !generateFallbackPhysicsShape && Compat.SpriteGeometryMemoryMeasured
+                m_ProfilerGeometryStorage = Compat.SpriteGeometryMemoryMeasured
                     ? GeometryStorage.Created : GeometryStorage.Unmeasured,
             };
             sprite.BuildGeometry();
@@ -163,7 +272,10 @@ namespace UnityEngine
             bool tight = meshType == SpriteMeshType.Tight && rect.width >= TightMinimumSide && rect.height >= TightMinimumSide;
             if (tight || generateFallbackPhysicsShape) sprite.Trace(tight, generateFallbackPhysicsShape);
             if (sprite.m_ProfilerGeometryStorage != GeometryStorage.Unmeasured)
+            {
                 sprite.m_ProfilerIndexSlots = sprite.m_Triangles.Length;
+                sprite.SetProfilerPhysicsShapes(sprite.m_PhysicsShape, preserveOuterSlots: false);
+            }
             return sprite;
         }
 
@@ -295,7 +407,8 @@ namespace UnityEngine
             if (sprite != null && secondaryTextures != null && secondaryTextures.Length > 0)
             {
                 sprite.m_SecondaryTextures = (SecondarySpriteTexture[])secondaryTextures.Clone();
-                sprite.m_ProfilerGeometryStorage = GeometryStorage.Unmeasured;
+                sprite.m_ProfilerSecondaryCount = secondaryTextures.Length;
+                sprite.m_ProfilerSecondaryNameBytes = 0;
             }
             return sprite;
         }
@@ -360,6 +473,13 @@ namespace UnityEngine
             }
             else
                 sprite.BuildGeometry();
+            sprite.m_ProfilerHasAssetId = true;
+            if (Compat.SpriteGeometryMemoryMeasured)
+            {
+                sprite.m_ProfilerGeometryStorage = GeometryStorage.Created;
+                sprite.m_ProfilerIndexSlots = sprite.m_Triangles.Length;
+                sprite.SetProfilerPhysicsShapes(sprite.m_PhysicsShape, preserveOuterSlots: false);
+            }
             return sprite;
         }
 
@@ -399,7 +519,12 @@ namespace UnityEngine
         }
 
         /// <summary>An imported sprite's secondary textures, by shader property name and texture GUID.</summary>
-        internal void SetImportedSecondaryTextures((string Name, string Guid)[] textures) => m_SecondaryGuids = textures;
+        internal void SetImportedSecondaryTextures((string Name, string Guid)[] textures)
+        {
+            m_SecondaryGuids = textures;
+            m_ProfilerSecondaryCount = textures?.Length ?? 0;
+            m_ProfilerSecondaryNameBytes = ImportedSecondaryNameBytes(textures);
+        }
 
         /// <summary>Assigns secondary textures directly (e.g. from <c>TextureGenerator.GenerateTexture</c>),
         /// preserving entry order, duplicates and null textures and normalizing null names to <c>""</c>
@@ -414,12 +539,16 @@ namespace UnityEngine
             if (textures == null || textures.Length == 0)
             {
                 m_SecondaryTextures = null;
+                m_ProfilerSecondaryCount = 0;
+                m_ProfilerSecondaryNameBytes = 0;
                 return;
             }
             var copy = new SecondarySpriteTexture[textures.Length];
             for (int i = 0; i < textures.Length; i++)
                 copy[i] = new SecondarySpriteTexture { name = textures[i].name ?? "", texture = textures[i].texture };
             m_SecondaryTextures = copy;
+            m_ProfilerSecondaryCount = copy.Length;
+            m_ProfilerSecondaryNameBytes = 0;
         }
 
         SecondarySpriteTexture[] SecondaryTextures
@@ -678,6 +807,8 @@ namespace UnityEngine
             for (int i = 0; i < shapes.Length; i++)
                 shapes[i] = Array.ConvertAll(physicsShapes[i], p => new Vector2((p.x - m_Pivot.x) / m_PixelsPerUnit, (p.y - m_Pivot.y) / m_PixelsPerUnit));
             m_PhysicsShape = shapes;
+            if (m_ProfilerGeometryStorage != GeometryStorage.Unmeasured)
+                SetProfilerPhysicsShapes(shapes, preserveOuterSlots: true);
         }
 
         public void OverrideGeometry(Vector2[] vertices, ushort[] triangles)
@@ -688,6 +819,8 @@ namespace UnityEngine
                     Debug.LogError(FormattableString.Invariant($"Invalid vertex array. Some vertices are outside of the Sprite rectangle: ({m_Rect.width:F6}, {m_Rect.height:F6})."));
                     return;
                 }
+            if (ProfilerGeometryStorage != GeometryStorage.Unmeasured)
+                RetainSharedGeometry();
             m_Vertices = new Vector2[vertices.Length];
             m_UV = new Vector2[vertices.Length];
             for (int i = 0; i < vertices.Length; i++)
@@ -712,8 +845,8 @@ namespace UnityEngine
             m_Triangles = (ushort[])triangles.Clone();
             if (ProfilerGeometryStorage != GeometryStorage.Unmeasured)
             {
+                m_ProfilerVertexChannels = DefaultVertexChannels;
                 m_ProfilerIndexSlots = Math.Max(m_ProfilerIndexSlots, m_Triangles.Length);
-                RetainSharedGeometry();
             }
             m_GeometryOverridden = true;
             m_Mesh = null;
@@ -762,10 +895,14 @@ namespace UnityEngine
             return m_ShapeMesh;
         }
 
-        void RetainSharedGeometry()
+        internal void RetainSharedGeometry()
         {
             if (ProfilerGeometryStorage == GeometryStorage.Created)
+            {
+                m_ProfilerSharedGeometryBytes = MemorySizes.SpriteSharedGeometryOverhead(
+                    m_Vertices.Length, m_ProfilerVertexChannels, m_Triangles.Length);
                 m_ProfilerGeometryStorage = GeometryStorage.Shared;
+            }
         }
 
         /// <summary>A visible Simple renderer or Sprite-mode mask retains its sprite's camera
@@ -780,7 +917,8 @@ namespace UnityEngine
             };
             if (sprite == null || sprite.ProfilerGeometryStorage == GeometryStorage.Unmeasured) return;
             sprite.RetainSharedGeometry();
-            sprite.m_ProfilerCameraGeometry = (sprite.m_Vertices.Length, sprite.m_Triangles.Length);
+            sprite.m_ProfilerCameraGeometry = (sprite.m_Vertices.Length, sprite.m_Triangles.Length,
+                VertexStride(sprite.m_ProfilerVertexChannels));
         }
 
         /// <summary>A mesh of the sprite's vertices (units from the pivot), UVs (channel 0) and
