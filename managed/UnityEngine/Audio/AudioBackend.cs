@@ -564,6 +564,7 @@ namespace Unbound.Runtime
             internal long StartAt;
             internal long EndAt = long.MaxValue;
             internal bool Paused;
+            internal int StreamToken;
         }
 
         sealed class Source
@@ -574,6 +575,7 @@ namespace Unbound.Runtime
             internal Voice Main;
             internal readonly List<Voice> OneShots = new List<Voice>();
             internal double Pending;
+            internal double SavedSeek;
             internal bool TwoDInput = true;
             internal VirtualAudioPlugin SpatializerDsp;
             internal float[] SpatializerValues;
@@ -751,6 +753,7 @@ namespace Unbound.Runtime
             {
                 source.Main = null;
                 source.Pending = 0;
+                source.SavedSeek = 0;
                 rejected = true;
             }
             int retained = 0;
@@ -826,6 +829,7 @@ namespace Unbound.Runtime
                     if (source.Main != null && source.Main.Paused)
                     {
                         source.Main.Paused = false;
+                        if (command.StreamToken != 0) source.Main.StreamToken = command.StreamToken;
                         foreach (var v in source.OneShots) v.Paused = false;
                         return true;
                     }
@@ -837,17 +841,19 @@ namespace Unbound.Runtime
                     double position = source.Pending;
                     source.Pending = 0;
                     if (position == 0 && source.Params.Pitch < 0 && !clip.Stream) position = clip.Frames;
-                    source.Main = new Voice { Clip = source.Params.Clip, Position = position, StartAt = Start(command.Time) };
+                    source.Main = new Voice { Clip = source.Params.Clip, Position = position, StartAt = Start(command.Time), StreamToken = command.StreamToken };
                     break;
                 }
                 case AudioCommandKind.Stop:
                     source.Main = null;
                     source.OneShots.Clear();
                     source.Pending = 0;
+                    source.SavedSeek = 0;
                     break;
                 case AudioCommandKind.StopMain:
                     source.Main = null;
                     source.Pending = 0;
+                    source.SavedSeek = 0;
                     break;
                 case AudioCommandKind.Pause:
                     if (source.Main != null) source.Main.Paused = true;
@@ -859,13 +865,14 @@ namespace Unbound.Runtime
                     break;
                 case AudioCommandKind.PlayOneShot:
                     if (!m_Clips.TryGetValue(command.Clip, out var shot)) return false;
-                    source.OneShots.Add(new Voice { Clip = command.Clip, Position = source.Params.Pitch < 0 ? shot.Frames : 0, StartAt = now });
+                    source.OneShots.Add(new Voice { Clip = command.Clip, Position = source.Params.Pitch < 0 ? shot.Frames : 0, StartAt = now, StreamToken = command.StreamToken });
                     break;
                 case AudioCommandKind.Seek:
                 {
                     ulong clipHandle = source.Main?.Clip ?? source.Params.Clip;
                     double frames = m_Clips.TryGetValue(clipHandle, out var c) ? c.Frames : 0;
                     double position = Math.Clamp(command.Time, 0, frames);
+                    if (Compat.StreamingClipBufferLifetimeMeasured) source.SavedSeek = position;
                     if (source.Main != null) source.Main.Position = position;
                     else source.Pending = position;
                     break;
@@ -891,6 +898,7 @@ namespace Unbound.Runtime
             if (source.Main != null)
             {
                 state.Main = source.Main.Paused ? AudioVoiceState.Paused : m_Frames < source.Main.StartAt ? AudioVoiceState.Scheduled : AudioVoiceState.Playing;
+                state.HasChannel = 1;
                 state.Position = source.Main.Position;
             }
             return state;
@@ -936,10 +944,20 @@ namespace Unbound.Runtime
                 bool loop = (source.Params.Flags & AudioSourceFlags.Loop) != 0;
                 if (source.Main != null && AdvanceVoice(source.Main, t0, t1, pitch, loop))
                 {
+                    int token = source.Main.StreamToken;
                     source.Main = null;
-                    source.Pending = 0;
+                    source.Pending = Compat.StreamingClipBufferLifetimeMeasured ? source.SavedSeek : 0;
+                    if (token != 0) AudioClip.ReleaseStreamBufferForToken(token);
                 }
-                source.OneShots.RemoveAll(v => AdvanceVoice(v, t0, t1, pitch, false));
+                for (int i = source.OneShots.Count - 1; i >= 0; i--)
+                {
+                    var shot = source.OneShots[i];
+                    if (AdvanceVoice(shot, t0, t1, pitch, false))
+                    {
+                        source.OneShots.RemoveAt(i);
+                        if (shot.StreamToken != 0) AudioClip.ReleaseStreamBufferForToken(shot.StreamToken);
+                    }
+                }
             }
             m_Frames = t1;
         }
@@ -994,6 +1012,7 @@ namespace Unbound.Runtime
                 source.Main = null;
                 source.OneShots.Clear();
                 source.Pending = 0;
+                source.SavedSeek = 0;
                 source.SpatializerDsp = null;
                 source.SpatializerValues = null;
             }

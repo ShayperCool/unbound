@@ -15,6 +15,11 @@ pub struct AudioOutputRules {
     /// SIX_LAYOUTS.md, SIX_SPATIAL.md, INPUT_CONTEXTS.md and VOICE_INPUT.md). Wider clips and
     /// spatial voices in Prologic output are refused.
     pub multichannel_voices: bool,
+    /// Measured Unity 6000.0.71f1 streamed and decoded completion rules
+    /// (tests/projects/mixersuspend): natural and scheduled completion restore the last explicit
+    /// seek position on the following audio update and release the clip's stream-buffer ownership
+    /// token. Other families retain zero-reset completion.
+    pub stream_completion: bool,
 }
 
 impl AudioOutputRules {
@@ -26,6 +31,7 @@ impl AudioOutputRules {
             requested_buffer_sizes: measured,
             scheduled_start_times: measured,
             multichannel_voices: measured,
+            stream_completion: measured,
         }
     }
 
@@ -79,6 +85,7 @@ mod tests {
         let measured = AudioOutputRules::for_version(UnityVersion::new(6000, 0, 71));
         assert!(measured.scheduled_start_times);
         assert!(measured.multichannel_voices);
+        assert!(measured.stream_completion);
         for size in [1, 16, 31, 32, 33, 64, 340, 8192] {
             assert_eq!(measured.buffer_size(size), size);
         }
@@ -98,6 +105,7 @@ mod tests {
             let other = AudioOutputRules::for_version(version);
             assert!(!other.scheduled_start_times);
             assert!(!other.multichannel_voices);
+            assert!(!other.stream_completion);
             assert_eq!(other.buffer_size(32), 64);
             assert_eq!(other.buffer_size(340), 340);
         }

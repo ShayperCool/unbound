@@ -124,6 +124,11 @@ namespace UnityEngine
                     Debug.LogWarning("Attempt to set pitch to an invalid value", this);
                     return;
                 }
+                if (value < 0f && Compat.StreamingClipBufferLifetimeMeasured && m_Clip != null && m_Clip.DisallowsNegativePitch)
+                {
+                    LogNegativePitchIgnored();
+                    return;
+                }
                 float clamped = Mathf.Clamp(value, -3f, 3f);
                 // Unity 6000.0.71f1 compares pre-clamp pitch against m_Pitch before marking dirty
                 // (measured: tests/projects/prefabdirtyapi clamped.same audPitch=True).
@@ -134,13 +139,18 @@ namespace UnityEngine
             }
         }
 
+        void LogNegativePitchIgnored() =>
+            Debug.LogWarning("Attempt to set pitch to a negative value in AudioSource::SetPitch ignored! This is only supported for AudioClips which are stored in an uncompressed format or will be decompressed at load time.", this);
+
         public float time
         {
             get
             { MainThreadCheck.Check("get_time");
                 var clip = m_Clip;
                 if (clip == null || clip.m_Frequency <= 0) return 0f;
-                return (float)(State("get_time").Position / clip.m_Frequency);
+                var state = State("get_time");
+                if (Compat.StreamingClipBufferLifetimeMeasured && state.HasChannel == 0) return 0f;
+                return (float)(state.Position / clip.m_Frequency);
             }
             set
             { MainThreadCheck.Check("set_time");
@@ -559,9 +569,12 @@ namespace UnityEngine
             // audio update. Submit its callback identity with the Play command.
             bool hasFilter = AudioFilters.Update(Handle, m_GameObject);
             if (m_HasFilter != hasFilter) { m_HasFilter = hasFilter; m_Dirty = true; }
+            if (m_Clip != null && m_Pitch < 0f && Compat.StreamingClipBufferLifetimeMeasured && m_Clip.DisallowsNegativePitch)
+                LogNegativePitchIgnored();
             Flush();
-            if (Command(new AudioSourceCommand { Kind = AudioCommandKind.Play, Time = time }))
-                m_Clip?.ClaimStreamBuffer(this, main: true);
+            int streamToken = m_Clip != null && m_Clip.TracksStreamBuffer ? AudioClip.AllocateStreamToken() : 0;
+            if (Command(new AudioSourceCommand { Kind = AudioCommandKind.Play, Time = time, StreamToken = streamToken }))
+                m_Clip?.ClaimStreamBuffer(this, main: true, streamToken);
             if (Trace.AudioOn) Trace.Audio($"{api} '{m_Clip?.m_Name}' ({m_Clip?.length:F2}s) on '{m_GameObject.m_Name}' at {time:F3}, loop {m_Loop}, volume {m_Volume}, group '{m_OutputGroup?.m_Name}'");
         }
 
@@ -622,8 +635,9 @@ namespace UnityEngine
             // A one-shot also makes the next bypass change reconnect the filter chain.
             m_ReconnectOnChange = true;
             Flush();
-            if (Command(new AudioSourceCommand { Kind = AudioCommandKind.PlayOneShot, Clip = clip.m_Handle, VolumeScale = volumeScale }))
-                clip.ClaimStreamBuffer(this, main: false);
+            int streamToken = clip.TracksStreamBuffer ? AudioClip.AllocateStreamToken() : 0;
+            if (Command(new AudioSourceCommand { Kind = AudioCommandKind.PlayOneShot, Clip = clip.m_Handle, VolumeScale = volumeScale, StreamToken = streamToken }))
+                clip.ClaimStreamBuffer(this, main: false, streamToken);
             if (Trace.AudioOn) Trace.Audio($"PlayOneShot '{clip.m_Name}' on '{m_GameObject.m_Name}'");
         }
 
@@ -909,7 +923,7 @@ namespace UnityEngine
                 ListenerUp = m_ListenerPose.Up,
                 DopplerListenerPosition = m_DopplerListenerPosition,
                 Volume = volume,
-                Pitch = m_Pitch,
+                Pitch = Compat.StreamingClipBufferLifetimeMeasured && clip != null && clip.DisallowsNegativePitch && m_Pitch < 0f ? 1f : m_Pitch,
                 PanStereo = m_PanStereo,
                 SpatialBlend = blendValue,
                 Spread = spreadValue * 360f,

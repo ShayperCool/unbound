@@ -1103,6 +1103,13 @@ impl StreamState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompletedVoice {
+    end: u64,
+    stream_token: i32,
+    stream_released: bool,
+}
+
 #[derive(Debug)]
 struct Voice {
     clip: u64,
@@ -1115,6 +1122,8 @@ struct Voice {
     /// The audio update has not yet published the initial scheduled start.
     start_pending: bool,
     volume_scale: f32,
+    /// Non-zero monotonic token tracking a streamed clip's buffer ownership.
+    stream_token: i32,
     /// The previous gain matrix, indexed by output and the voice's input width.
     matrix: Matrix,
     fresh: bool,
@@ -1141,6 +1150,7 @@ impl Voice {
             submitted: true,
             start_pending: false,
             volume_scale,
+            stream_token: 0,
             matrix: [0.0; MATRIX_ENTRIES],
             fresh: true,
             fade_frames: 0,
@@ -1149,6 +1159,17 @@ impl Voice {
             stream: None,
             zone_send: ZoneSendState::default(),
             rendered: false,
+        }
+    }
+
+    /// The voice's clip-frame position at completion, including a script stream's origin.
+    fn completion_position(&self, clip: Option<&Clip>) -> f64 {
+        match (&self.stream, clip) {
+            (Some(stream), Some(clip)) if clip.frames > 0 => {
+                (stream.origin as f64 + self.position).min(clip.frames as f64)
+            }
+            (Some(stream), _) => stream.origin as f64 + self.position,
+            _ => self.position,
         }
     }
 
@@ -1210,6 +1231,8 @@ pub struct Source {
     one_shots: Vec<Voice>,
     /// Where the next `Play` starts (`time` set while stopped).
     pending_position: f64,
+    /// Last explicit seek position, restored on natural/scheduled completion (6000.0).
+    saved_seek_position: f64,
     is_virtual: bool,
     output: Option<Ring>,
     generator: GeneratorState,
@@ -1224,8 +1247,8 @@ pub struct Source {
     bypass_dry: Vec<f32>,
     filtered_offset: usize,
     component_playback: bool,
-    completed_shots: Vec<u64>,
-    completed_main: Option<u64>,
+    completed_shots: Vec<CompletedVoice>,
+    completed_main: Option<CompletedVoice>,
     /// A render-side admission failure awaiting a control-thread diagnostic.
     input_rejected: bool,
     completion_frontier: u64,
@@ -1658,6 +1681,8 @@ pub struct Mixer {
     sources: HashMap<u64, Source>,
     /// Capacity grows only when a source is registered on the control thread.
     voice_priority: Vec<(u64, i32, f32)>,
+    /// Main-thread scratch buffer of stream tokens retired during `update_suspension`.
+    completed_stream_tokens: Vec<(u64, i32)>,
     groups: HashMap<u64, Group>,
     group_nodes: HashMap<u64, GroupNode>,
     group_order: Vec<u64>,
@@ -1855,6 +1880,7 @@ impl Mixer {
             clips: HashMap::new(),
             sources: HashMap::new(),
             voice_priority: Vec::new(),
+            completed_stream_tokens: Vec::new(),
             groups: HashMap::new(),
             group_nodes: HashMap::new(),
             group_order: Vec::new(),
@@ -2056,6 +2082,7 @@ impl Mixer {
             source.completed_shots.clear();
             source.completed_main = None;
             source.pending_position = 0.0;
+            source.saved_seek_position = 0.0;
             source.generator = GeneratorState::restarted(std::mem::take(&mut source.generator));
             source.generator_gain = None;
             if !source.bypass_dry.is_empty() {
@@ -2400,6 +2427,7 @@ impl Mixer {
         {
             source.main = None;
             source.pending_position = 0.0;
+            source.saved_seek_position = 0.0;
             source.completed_main = None;
             rejected = true;
         }
@@ -2685,16 +2713,41 @@ impl Mixer {
     pub fn update_suspension(&mut self) {
         // Public Play can wake a mixer immediately, but its routed voice is submitted by
         // the audio update. Burst renders without updates do not submit a new voice.
-        for source in self.sources.values_mut() {
+        self.completed_stream_tokens.clear();
+        for (&handle, source) in &mut self.sources {
             // Component completion is published on the audio update. A decoded
             // main keeps its final position until that update, while retirement
             // of the real voice and completed one-shots follows the DSP frontier.
-            source.completed_shots.retain(|end| self.frames <= *end);
-            if let Some(end) = source.completed_main {
-                if self.frames >= end {
-                    source.pending_position = 0.0;
+            for shot in &mut source.completed_shots {
+                if !shot.stream_released && self.frames >= shot.end {
+                    shot.stream_released = true;
+                    if shot.stream_token != 0 {
+                        self.completed_stream_tokens
+                            .push((handle, shot.stream_token));
+                    }
                 }
-                if self.frames > end {
+            }
+            source
+                .completed_shots
+                .retain(|shot| self.frames <= shot.end);
+            if let Some(main) = &mut source.completed_main {
+                if self.frames >= main.end {
+                    if !main.stream_released {
+                        main.stream_released = true;
+                        source.pending_position = if self.output_rules.stream_completion {
+                            source.saved_seek_position
+                        } else {
+                            0.0
+                        };
+                        if main.stream_token != 0 {
+                            self.completed_stream_tokens
+                                .push((handle, main.stream_token));
+                        }
+                    } else if !self.output_rules.stream_completion {
+                        source.pending_position = 0.0;
+                    }
+                }
+                if self.frames > main.end {
                     source.completed_main = None;
                 }
             }
@@ -2704,6 +2757,18 @@ impl Mixer {
             }
             for voice in &mut source.one_shots {
                 voice.submitted = true;
+            }
+        }
+        if let Some(cb) = self.callback {
+            for &(handle, token) in &self.completed_stream_tokens {
+                cb(
+                    callback::STREAM_VOICE_COMPLETED,
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    token as i64,
+                );
             }
         }
         self.refresh_active_mixer_roots();
@@ -2838,6 +2903,9 @@ impl Mixer {
                     && main.paused
                 {
                     main.paused = false;
+                    if cmd.stream_token != 0 {
+                        main.stream_token = cmd.stream_token;
+                    }
                     source.filter_paused = false;
                     source.one_shots.iter_mut().for_each(|v| v.paused = false);
                     return true;
@@ -2906,6 +2974,7 @@ impl Mixer {
                 let mut voice = Voice::new(clip_handle, position, start_frame(cmd.time), 1.0);
                 voice.submitted = !deferred || restart_pending;
                 voice.start_pending = deferred;
+                voice.stream_token = cmd.stream_token;
                 if clip.stream {
                     voice.position = 0.0;
                     voice.stream = Some(StreamState::at((position as usize).min(clip.frames)));
@@ -2928,6 +2997,7 @@ impl Mixer {
                 source.completed_shots.clear();
                 source.completed_main = None;
                 source.pending_position = 0.0;
+                source.saved_seek_position = 0.0;
                 source.generator = GeneratorState::restarted(std::mem::take(&mut source.generator));
                 source.filtered.clear();
                 source.filtered_offset = 0;
@@ -2951,6 +3021,7 @@ impl Mixer {
                 source.completed_main = None;
                 source.main = None;
                 source.pending_position = 0.0;
+                source.saved_seek_position = 0.0;
             }
             command::PAUSE => {
                 source.filter_paused = true;
@@ -2980,15 +3051,20 @@ impl Mixer {
                 source.filter_paused = false;
                 let mut voice = Voice::new(cmd.clip, position, now, cmd.volume_scale);
                 voice.submitted = !deferred;
+                voice.stream_token = cmd.stream_token;
                 if clip.stream {
                     voice.stream = Some(StreamState::default());
                 }
                 source.one_shots.push(voice);
+                source.completed_shots.reserve(1);
             }
             command::SEEK => {
                 let clip_handle = source.main.as_ref().map_or(source.params.clip, |v| v.clip);
                 let frames = clips.get(&clip_handle).map_or(0, |c| c.frames) as f64;
                 let position = cmd.time.clamp(0.0, frames);
+                if output_rules.stream_completion {
+                    source.saved_seek_position = position;
+                }
                 match &mut source.main {
                     Some(main) => {
                         if let Some(stream) = &mut main.stream {
@@ -3044,7 +3120,10 @@ impl Mixer {
                     && source.completed_shots.is_empty()
                     && source.completed_main.is_none()
                     && (source.params.clip != 0 || source.played))) as i32,
-            _pad: 0,
+            has_channel: (source.main.is_some()
+                || source
+                    .completed_main
+                    .is_some_and(|main| !main.stream_released)) as i32,
             position: source.pending_position,
         };
         if let Some(main) = &source.main {
@@ -4342,14 +4421,18 @@ impl Mixer {
                                                 callback,
                                             )
                                         {
+                                            let end_position = main.completion_position(Some(clip));
                                             source.pending_position = if source.component_playback {
-                                                main.position
+                                                end_position
                                             } else {
                                                 0.0
                                             };
                                             if source.component_playback {
-                                                source.completed_main =
-                                                    Some(source.completion_frontier);
+                                                source.completed_main = Some(CompletedVoice {
+                                                    end: source.completion_frontier,
+                                                    stream_token: main.stream_token,
+                                                    stream_released: false,
+                                                });
                                             }
                                             source.main = None;
                                         }
@@ -5598,7 +5681,11 @@ fn render_one_shot_voices(
         if let Some(end) = finished {
             finished_at = Some(finished_at.map_or(end, |previous| previous.max(end)));
             if source.component_playback {
-                source.completed_shots.push(source.completion_frontier);
+                source.completed_shots.push(CompletedVoice {
+                    end: source.completion_frontier,
+                    stream_token: voice.stream_token,
+                    stream_released: false,
+                });
             }
         }
         finished.is_none()
@@ -5633,6 +5720,7 @@ fn render_source_voices(
     if source.main.is_some() && main_target.is_none() {
         source.main = None;
         source.pending_position = 0.0;
+        source.saved_seek_position = 0.0;
         source.completed_main = None;
         source.input_rejected = true;
     }
@@ -5659,13 +5747,18 @@ fn render_source_voices(
             extra.as_deref_mut().filter(|_| audible),
         ) {
             finished_at = Some(end);
+            let end_position = main.completion_position(clips.get(&main.clip));
             source.pending_position = if source.component_playback {
-                main.position
+                end_position
             } else {
                 0.0
             };
             if source.component_playback {
-                source.completed_main = Some(source.completion_frontier);
+                source.completed_main = Some(CompletedVoice {
+                    end: source.completion_frontier,
+                    stream_token: main.stream_token,
+                    stream_released: false,
+                });
             }
             source.main = None;
         }
@@ -11349,5 +11442,199 @@ mod tests {
         play(&mut m, 7, command::PLAY, 0.0);
         m.render(&mut out, 2);
         assert_eq!(out, fresh);
+    }
+
+    #[test]
+    fn stream_completion_notifies_tokens_and_restores_seek_in_measured_family() {
+        use std::cell::RefCell;
+        thread_local! {
+            static EVENTS: RefCell<Vec<(i32, u64, i64)>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "C" fn record_cb(
+            kind: i32,
+            handle: u64,
+            data: *mut f32,
+            frames: i32,
+            channels: i32,
+            arg: i64,
+        ) {
+            if kind == callback::PCM_READ && !data.is_null() && frames > 0 && channels > 0 {
+                let slice =
+                    unsafe { std::slice::from_raw_parts_mut(data, (frames * channels) as usize) };
+                slice.fill(0.25);
+                return;
+            }
+            if kind == callback::STREAM_VOICE_COMPLETED {
+                EVENTS.with(|e| e.borrow_mut().push((kind, handle, arg)));
+            }
+        }
+        EVENTS.with(|e| e.borrow_mut().clear());
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.defer_voice_submission = true;
+        m.output_rules = unbound_compat::AudioOutputRules::for_version(
+            unbound_compat::UnityVersion::new(6000, 0, 71),
+        );
+        m.set_callback(Some(record_cb));
+        m.add_clip(1, Clip::new(2, 48000, vec![0.125; 36000 * 2]));
+        m.add_clip(
+            2,
+            Clip {
+                channels: 1,
+                rate: 48000,
+                frames: 11265,
+                samples: Vec::new(),
+                stream: true,
+                provider: None,
+                ambisonic: false,
+            },
+        );
+        source_with(&mut m, 7, 1, |_| {});
+
+        // Main voice seek before play -> completes at b3 (36000), next update restores seek and fires token.
+        m.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::SEEK,
+                time: 31904.0,
+                ..Default::default()
+            },
+        );
+        m.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                stream_token: 42,
+                ..Default::default()
+            },
+        );
+        m.update_suspension();
+        let mut out = vec![0.0; 1024 * 2];
+        for _ in 0..3 {
+            m.render(&mut out, 2);
+            m.update_suspension();
+        }
+        assert_eq!(m.source_state(7).main, voice_state::PLAYING);
+        assert_eq!(m.source_state(7).position, 34976.0);
+        // Completing render (b3): reports final clip position and active channel before update.
+        m.render(&mut out, 2);
+        assert_eq!(m.source_state(7).main, voice_state::NONE);
+        assert_eq!(m.source_state(7).has_channel, 1);
+        assert_eq!(m.source_state(7).position, 36000.0);
+        assert!(EVENTS.with(|e| e.borrow().is_empty()));
+        // Following audio update: retires channel, restores saved seek position and emits token once.
+        m.update_suspension();
+        assert_eq!(m.source_state(7).has_channel, 0);
+        assert_eq!(m.source_state(7).position, 31904.0);
+        assert_eq!(
+            EVENTS.with(|e| e.borrow().clone()),
+            vec![(callback::STREAM_VOICE_COMPLETED, 7, 42)]
+        );
+        // A second update does not emit a duplicate completion notification.
+        m.update_suspension();
+        assert_eq!(EVENTS.with(|e| e.borrow().len()), 1);
+
+        // Stop clears saved seek position.
+        m.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        );
+        assert_eq!(m.source_state(7).position, 0.0);
+
+        // PlayOneShot keeps one_shots == 1 for one extra frontier period after token release.
+        EVENTS.with(|e| e.borrow_mut().clear());
+        m.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 1,
+                volume_scale: 1.0,
+                stream_token: 99,
+                ..Default::default()
+            },
+        );
+        m.update_suspension();
+        for _ in 0..36 {
+            m.render(&mut out, 2);
+            if m.source_state(7).one_shots == 1 && EVENTS.with(|e| !e.borrow().is_empty()) {
+                break;
+            }
+            m.update_suspension();
+        }
+        // After b35 + update (b36 pre): token released while one_shots is still 1.
+        assert_eq!(
+            EVENTS.with(|e| e.borrow().clone()),
+            vec![(callback::STREAM_VOICE_COMPLETED, 7, 99)]
+        );
+        assert_eq!(m.source_state(7).one_shots, 1);
+        // After b36 + update (b37 pre): one_shots retires to 0 without duplicate token.
+        m.render(&mut out, 2);
+        m.update_suspension();
+        assert_eq!(m.source_state(7).one_shots, 0);
+        assert_eq!(EVENTS.with(|e| e.borrow().len()), 1);
+
+        // Script-created streamed clip (origin > 0) reports clip.frames at completion and restores seek.
+        source_with(&mut m, 8, 2, |_| {});
+        m.command(
+            8,
+            &AudioSourceCommand {
+                kind: command::SEEK,
+                time: 4096.0,
+                ..Default::default()
+            },
+        );
+        m.command(
+            8,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        m.update_suspension();
+        for _ in 0..7 {
+            m.render(&mut out, 2);
+            m.update_suspension();
+        }
+        assert_eq!(m.source_state(8).main, voice_state::PLAYING);
+        assert_eq!(m.source_state(8).position, 11264.0);
+        m.render(&mut out, 2);
+        assert_eq!(m.source_state(8).main, voice_state::NONE);
+        assert_eq!(m.source_state(8).position, 11265.0);
+        m.update_suspension();
+        assert_eq!(m.source_state(8).position, 4096.0);
+
+        // Unmeasured family (6000.3.0) retains zero-reset after completion.
+        let mut legacy = Mixer::new(MixerConfig::default());
+        legacy.defer_voice_submission = true;
+        legacy.output_rules = unbound_compat::AudioOutputRules::for_version(
+            unbound_compat::UnityVersion::new(6000, 3, 0),
+        );
+        legacy.add_clip(1, Clip::new(2, 48000, vec![0.125; 36000 * 2]));
+        source_with(&mut legacy, 7, 1, |_| {});
+        legacy.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::SEEK,
+                time: 31904.0,
+                ..Default::default()
+            },
+        );
+        legacy.command(
+            7,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        legacy.update_suspension();
+        for _ in 0..4 {
+            legacy.render(&mut out, 2);
+            legacy.update_suspension();
+        }
+        assert_eq!(legacy.source_state(7).main, voice_state::NONE);
+        assert_eq!(legacy.source_state(7).position, 0.0);
     }
 }

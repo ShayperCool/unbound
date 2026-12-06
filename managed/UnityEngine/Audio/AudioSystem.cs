@@ -689,6 +689,7 @@ namespace Unbound.Runtime
             s_WarnedNoListener = false;
             AudioFilterChain.ResetForTests();
             AudioFilters.ResetListenerPlansForTests();
+            AudioClip.ResetStreamTokensForTests();
         }
     }
 
@@ -880,6 +881,12 @@ namespace Unbound.Runtime
         [UnmanagedCallersOnly]
         internal static void Invoke(int kind, ulong handle, float* data, int frames, int channels, long arg)
         {
+            if (kind == AudioCallbackKind.StreamVoiceCompleted)
+            {
+                try { AudioClip.ReleaseStreamBufferForToken((int)arg); }
+                catch (Exception e) { Debug.LogException(e); }
+                return;
+            }
             bool was = MainThreadCheck.t_InAudioCallback;
             MainThreadCheck.t_InAudioCallback = true;
             try
@@ -958,6 +965,9 @@ namespace Unbound.Runtime
                 }
                 case AudioCallbackKind.PcmSetPosition:
                     AudioClip.WithCallbacks(handle)?.InvokePCMSetPosition((int)arg);
+                    break;
+                case AudioCallbackKind.StreamVoiceCompleted:
+                    AudioClip.ReleaseStreamBufferForToken((int)arg);
                     break;
             }
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine.Audio;
 
@@ -49,6 +50,7 @@ namespace UnityEngine
             internal AudioClip m_StreamBufferPrevious;
             internal AudioClip m_StreamBufferNext;
             internal bool m_StreamBufferMain;
+            internal int m_StreamBufferToken;
             internal DownloadedForm m_Download;
             internal string m_ImportedFrom;
             internal SharedClipData m_SharedData;
@@ -87,14 +89,51 @@ namespace UnityEngine
         internal AudioClip m_StreamBufferPrevious { get => m_State.m_StreamBufferPrevious; set => m_State.m_StreamBufferPrevious = value; }
         internal AudioClip m_StreamBufferNext { get => m_State.m_StreamBufferNext; set => m_State.m_StreamBufferNext = value; }
         internal bool m_StreamBufferMain { get => m_State.m_StreamBufferMain; set => m_State.m_StreamBufferMain = value; }
+        internal int m_StreamBufferToken { get => m_State.m_StreamBufferToken; set => m_State.m_StreamBufferToken = value; }
 
-        internal bool TracksStreamBuffer => m_IsAsset && m_LoadType == AudioClipLoadType.Streaming && Compat.StreamingClipBufferLifetimeMeasured;
+        static int s_NextStreamToken;
+        static readonly Dictionary<int, AudioClip> s_StreamTokens = new Dictionary<int, AudioClip>();
 
-        internal void ClaimStreamBuffer(AudioSource source, bool main)
+        /// <summary>Mono and stereo Streaming assets shorter than 0.5 s keep decoded or
+        /// compressed-in-memory storage instead of a stream buffer (Unity 6000.0.71f1,
+        /// tests/projects/mixersuspend).</summary>
+        internal bool IsShortNonStreamedAsset =>
+            m_IsAsset && m_LoadType == AudioClipLoadType.Streaming
+            && m_Channels > 0 && m_Channels < 3
+            && m_Frequency > 0 && (long)m_Samples * 2 < m_Frequency;
+
+        /// <summary>Compressed-in-memory assets with three or more non-PCM channels use a stream
+        /// buffer (Unity 6000.0.71f1, tests/projects/mixersuspend).</summary>
+        internal bool IsMultichannelCompressedStream =>
+            m_IsAsset && m_LoadType == AudioClipLoadType.CompressedInMemory
+            && m_Channels >= 3 && m_CompressionFormat != (int)AudioCompressionFormat.PCM;
+
+        internal bool UsesAssetStreamBuffer =>
+            m_IsAsset && ((m_LoadType == AudioClipLoadType.Streaming && !IsShortNonStreamedAsset)
+                || IsMultichannelCompressedStream);
+
+        /// <summary>Compressed assets not decompressed on load ignore negative AudioSource.pitch
+        /// (Unity 6000.0.71f1, tests/projects/mixersuspend).</summary>
+        internal bool DisallowsNegativePitch =>
+            m_IsAsset && m_LoadType != AudioClipLoadType.DecompressOnLoad
+            && m_CompressionFormat != (int)AudioCompressionFormat.PCM;
+
+        internal bool TracksStreamBuffer => Compat.StreamingClipBufferLifetimeMeasured && UsesAssetStreamBuffer;
+
+        internal static int AllocateStreamToken()
+        {
+            int token = unchecked(++s_NextStreamToken);
+            if (token == 0) token = unchecked(++s_NextStreamToken);
+            return token;
+        }
+
+        internal void ClaimStreamBuffer(AudioSource source, bool main, int token = 0)
         {
             if (!TracksStreamBuffer) return;
             DetachStreamBuffer();
             m_StreamBufferOwner = source; m_StreamBufferMain = main;
+            m_StreamBufferToken = token;
+            if (token != 0) s_StreamTokens[token] = this;
             m_StreamBufferNext = source.m_StreamBuffers;
             if (!ReferenceEquals(m_StreamBufferNext, null)) m_StreamBufferNext.m_StreamBufferPrevious = this;
             source.m_StreamBuffers = this;
@@ -102,6 +141,11 @@ namespace UnityEngine
 
         internal void DetachStreamBuffer()
         {
+            if (m_StreamBufferToken != 0)
+            {
+                s_StreamTokens.Remove(m_StreamBufferToken);
+                m_StreamBufferToken = 0;
+            }
             if (ReferenceEquals(m_StreamBufferOwner, null)) return;
             if (!ReferenceEquals(m_StreamBufferPrevious, null)) m_StreamBufferPrevious.m_StreamBufferNext = m_StreamBufferNext;
             else m_StreamBufferOwner.m_StreamBuffers = m_StreamBufferNext;
@@ -112,6 +156,18 @@ namespace UnityEngine
         internal void ReleaseStreamBuffer()
         {
             DetachStreamBuffer(); m_LoadState = AudioDataLoadState.Unloaded;
+        }
+
+        internal static void ReleaseStreamBufferForToken(int token)
+        {
+            if (token != 0 && s_StreamTokens.TryGetValue(token, out var clip) && clip.m_StreamBufferToken == token)
+                clip.ReleaseStreamBuffer();
+        }
+
+        internal static void ResetStreamTokensForTests()
+        {
+            s_StreamTokens.Clear();
+            s_NextStreamToken = 0;
         }
 
         event PCMReaderCallback m_PCMReaderCallback = null;
@@ -137,7 +193,9 @@ namespace UnityEngine
 
         public AudioClipLoadType loadType => m_LoadType;
 
-        internal bool UsesStreamingInput => m_Stream || m_LoadType == AudioClipLoadType.Streaming || m_Download == DownloadedForm.Streamed;
+        internal bool UsesStreamingInput => m_Stream
+            || m_Download == DownloadedForm.Streamed
+            || (Compat.StreamingClipBufferLifetimeMeasured ? UsesAssetStreamBuffer : m_LoadType == AudioClipLoadType.Streaming);
 
         public bool preloadAudioData => m_PreloadAudioData;
 
@@ -190,7 +248,9 @@ namespace UnityEngine
             ThrowIfDestroyed();
             if (!m_IsAsset) return false;
             DetachStreamBuffer();
-            if (m_OwnsLoadStatus || m_SharedData == null || m_SharedData.References == 1 || m_LoadType == AudioClipLoadType.Streaming)
+            if (m_OwnsLoadStatus || m_SharedData == null || m_SharedData.References == 1
+                || m_LoadType == AudioClipLoadType.Streaming
+                || (Compat.StreamingClipBufferLifetimeMeasured && IsMultichannelCompressedStream))
                 m_LoadState = AudioDataLoadState.Unloaded;
             return true;
         }
@@ -268,7 +328,9 @@ namespace UnityEngine
                 return false;
             }
             // Compressed data stays compressed in memory: only PCM reads back.
-            bool compressedAsset = m_IsAsset && m_LoadType == AudioClipLoadType.CompressedInMemory
+            bool compressedAsset = m_IsAsset
+                && (m_LoadType == AudioClipLoadType.CompressedInMemory
+                    || (Compat.StreamingClipBufferLifetimeMeasured && IsShortNonStreamedAsset))
                 && m_CompressionFormat != (int)AudioCompressionFormat.PCM;
             if (compressedAsset || m_Download == DownloadedForm.Compressed)
             {
@@ -294,7 +356,9 @@ namespace UnityEngine
                 Debug.LogError($"Cannot set data on shared sample for audio clip \"{DataName}\"", this);
                 return false;
             }
-            bool compressedAsset = m_IsAsset && m_LoadType == AudioClipLoadType.CompressedInMemory
+            bool compressedAsset = m_IsAsset
+                && (m_LoadType == AudioClipLoadType.CompressedInMemory
+                    || (Compat.StreamingClipBufferLifetimeMeasured && IsShortNonStreamedAsset))
                 && m_CompressionFormat != (int)AudioCompressionFormat.PCM;
             if (compressedAsset || m_Download == DownloadedForm.Compressed)
             {

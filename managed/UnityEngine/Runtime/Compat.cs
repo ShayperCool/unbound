@@ -1306,10 +1306,13 @@ namespace Unbound.Runtime
         /// 6000.0.71f1 (tests/projects/mixersuspend). Other releases retain end-of-frame cleanup.</summary>
         internal static bool AudioSourceDestroyRequestMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>A streamed clip's cached buffer is owned by the most recent voice
-        /// that starts it; stopping its source releases the buffer. Measured on
-        /// 6000.0.71f1 (tests/projects/mixersuspend). Other releases keep their previous
-        /// loading and stop behavior until measured.</summary>
+        /// <summary>Streamed AudioClip buffer lifetime and completion semantics measured on
+        /// 6000.0.71f1 (tests/projects/mixersuspend): mono/stereo Streaming assets shorter than
+        /// 0.5 s skip stream buffers, non-PCM CompressedInMemory assets with 3+ channels use a
+        /// stream buffer, the most recent voice owns the buffer and releases it on Stop or
+        /// completion, timeSamples restores its explicit seek position after completion while time
+        /// returns 0 without an active channel, and compressed non-DecompressOnLoad clips ignore
+        /// negative pitch. Other releases keep prior loading, stop and pitch behavior.</summary>
         internal static bool StreamingClipBufferLifetimeMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Send/Receive routing, startup and Duck Volume detector state, measured on

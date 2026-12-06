@@ -169,7 +169,8 @@ namespace Unbound.Runtime
         internal double Time;
         internal ulong Clip;
         internal float VolumeScale;
-        internal int Pad2;
+        /// <summary>Non-zero monotonic token tracking a streamed clip's buffer ownership.</summary>
+        internal int StreamToken;
     }
 
     internal static class AudioVoiceState
@@ -186,7 +187,8 @@ namespace Unbound.Runtime
         internal int Main;
         internal int OneShots;
         internal int IsVirtual;
-        internal int Pad;
+        /// <summary>1 while the source holds an active or unretired main voice channel.</summary>
+        internal int HasChannel;
         /// <summary>Clip frames.</summary>
         internal double Position;
     }
@@ -250,5 +252,6 @@ namespace Unbound.Runtime
         internal const int PrepareRenderBuffer = 5;
         internal const int RenderBufferScope = 6;
         internal const int ReleaseRenderBuffers = 7;
+        internal const int StreamVoiceCompleted = 8;
     }
 }

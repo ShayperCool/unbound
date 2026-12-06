@@ -234,7 +234,8 @@ pub struct AudioSourceCommand {
     pub time: f64,
     pub clip: u64,
     pub volume_scale: f32,
-    pub _pad2: i32,
+    /// Non-zero monotonic token tracking a streamed clip's buffer ownership.
+    pub stream_token: i32,
 }
 
 /// `AudioSourceState.main`.
@@ -255,7 +256,8 @@ pub struct AudioSourceState {
     pub one_shots: i32,
     /// Playing but not heard: beyond the real voice count.
     pub is_virtual: i32,
-    pub _pad: i32,
+    /// 1 while the source holds an active or unretired main voice channel.
+    pub has_channel: i32,
     /// The main voice's position in clip frames (or where the next `Play` starts).
     pub position: f64,
 }
@@ -360,6 +362,9 @@ pub mod callback {
     pub const RENDER_BUFFER_SCOPE: i32 = 6;
     /// Retire a render token's managed arrays on the control thread.
     pub const RELEASE_RENDER_BUFFERS: i32 = 7;
+    /// Main-thread notification from `update_suspension` that a voice carrying `stream_token`
+    /// (`arg`) finished and its clip may release its stream buffer if still owned by that token.
+    pub const STREAM_VOICE_COMPLETED: i32 = 8;
 }
 
 #[cfg(test)]
