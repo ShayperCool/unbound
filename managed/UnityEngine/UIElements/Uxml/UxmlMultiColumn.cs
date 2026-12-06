@@ -36,6 +36,22 @@ namespace Unbound.UIElements
         static readonly Uri s_ProjectRootUri = new UriBuilder("project", string.Empty).Uri;
         [ThreadStatic] static HashSet<VisualTreeAsset> s_ActiveColumnTemplates;
 
+        internal readonly struct TemplateScope : IDisposable
+        {
+            readonly HashSet<VisualTreeAsset> m_Previous;
+
+            internal TemplateScope(HashSet<VisualTreeAsset> previous) => m_Previous = previous;
+
+            public void Dispose() => s_ActiveColumnTemplates = m_Previous;
+        }
+
+        internal static TemplateScope FreshTemplateScope()
+        {
+            var previous = s_ActiveColumnTemplates;
+            s_ActiveColumnTemplates = null;
+            return new TemplateScope(previous);
+        }
+
         internal static bool IsMultiColumnObjectType(Type type) =>
             type != null && (typeof(Columns).IsAssignableFrom(type)
                 || typeof(Column).IsAssignableFrom(type)
@@ -629,7 +645,7 @@ namespace Unbound.UIElements
         {
             var active = s_ActiveColumnTemplates ??= new HashSet<VisualTreeAsset>(ReferenceEqualityComparer.Instance);
             if (!active.Add(tpl)) return new TemplateContainer(tpl.name, tpl);
-            try { return tpl.Instantiate(); }
+            try { return tpl.InstantiateDeclarative(); }
             finally { active.Remove(tpl); }
         }
 

@@ -813,6 +813,40 @@ namespace UnityEngine.Tests
                 BoundedNestedCloneElement.s_Asset = null;
                 BoundedNestedCloneElement.s_Remaining = 0;
             }
+
+            // Document A uses B as a column header, and a custom element in B calls A.Instantiate()
+            // once: the public Instantiate() starts a fresh traversal so nested A's column header
+            // still renders B's content.
+            var headerDocB = ImportUxml("NestedHeaderB", @"
+                <UnityEngine.Tests.BoundedNestedCloneElement name=""nestHost"" />
+                <ui:Label name=""hdrMarker"" text=""HeaderBody"" />");
+            var outerDocA = ImportUxml("NestedOuterA", @"
+                <ui:MultiColumnListView name=""mlvNested"">
+                    <ui:Columns>
+                        <ui:Column name=""c0"" header-template=""HeaderB"" />
+                    </ui:Columns>
+                </ui:MultiColumnListView>",
+                new Dictionary<string, VisualTreeAsset> { ["HeaderB"] = headerDocB });
+            BoundedNestedCloneElement.s_Asset = outerDocA;
+            BoundedNestedCloneElement.s_Remaining = 1;
+            try
+            {
+                var outerTree = outerDocA.Instantiate();
+                var outerMlv = outerTree.Q<MultiColumnListView>("mlvNested");
+                Assert.NotNull(outerMlv);
+                var nestHost = outerMlv.Q<BoundedNestedCloneElement>("nestHost");
+                Assert.NotNull(nestHost);
+                var nestedMlv = nestHost.Q<MultiColumnListView>("mlvNested");
+                Assert.NotNull(nestedMlv);
+                var nestedHdrLabel = nestedMlv.Q<Label>("hdrMarker");
+                Assert.NotNull(nestedHdrLabel);
+                Assert.Equal("HeaderBody", nestedHdrLabel.text);
+            }
+            finally
+            {
+                BoundedNestedCloneElement.s_Asset = null;
+                BoundedNestedCloneElement.s_Remaining = 0;
+            }
         }
 
         [Fact]
