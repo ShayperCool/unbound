@@ -1232,6 +1232,61 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
         .filter(|n| n.starts_with("KW_"))
         .collect();
     assert_eq!(mine, ["KW_FIRST", "KW_GBUFFER_ONLY", "KW_LAST"], "{answer}");
+
+    // A runnable UsePass (project or built-in) sharing a dropped built-in LightMode with an
+    // excluded pass in the same SubShader is also dropped from declaration queries.
+    let scratch2 = Scratch::new("decl-usepass-sibling");
+    let data2 = scratch2.0.join("install");
+    scratch2.write("install/Resources/unity_builtin_extra", "stand-in");
+    scratch2.write("install/Resources/unity default resources", "stand-in");
+    scratch2.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    scratch2.write(
+        "Assets/Donor.shader",
+        "Shader \"Tests/DonorPB\" { SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
+    );
+    scratch2.write(
+        "Assets/MixedUp.shader",
+        "Shader \"Tests/MixedUpDecl\" { SubShader {\n\
+         Pass { Name \"DropPB\" Tags { \"LightMode\"=\"PrepassBase\" } HLSLPROGRAM\n#pragma only_renderers d3d11\n#pragma vertex vert\nENDHLSL }\n\
+         UsePass \"Tests/DonorPB/PB\"\n\
+         UsePass \"Tests/BuiltinPB/BUILTINPB\"\n\
+         Pass { Name \"KeepPF\" Tags { \"LightMode\"=\"PrepassFinal\" } }\n\
+         } }",
+    );
+    let provider2 = Provider::new(inputs(
+        &scratch2,
+        scratch2.0.join("CGIncludes"),
+        data2.clone(),
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let mut map2 = unbound_assets::builtin_shaders::DeclarationMap::new();
+    map2.insert(
+        "Tests/BuiltinPB".into(),
+        unbound_assets::builtin_shaders::Declarations {
+            subshaders: vec![unbound_assets::builtin_shaders::DeclaredSubShader {
+                tags: Vec::new(),
+                passes: vec![unbound_assets::builtin_shaders::DeclaredPass {
+                    name: "BUILTINPB".into(),
+                    tags: vec![("LIGHTMODE".into(), "PREPASSBASE".into())],
+                    use_pass: String::new(),
+                    is_grab_pass: false,
+                }],
+                lod: 0,
+            }],
+            ..Default::default()
+        },
+    );
+    let seen2 = stamp(&unbound_assets::builtin_shaders::declaration_sources(
+        &data2,
+    ))
+    .unwrap();
+    provider2.state.lock().unwrap().builtin = Some((Arc::new(map2), seen2));
+    let ans2 = ask(&provider2, "Tests/MixedUpDecl");
+    assert_eq!(ans2["subshaders_known"], true, "{ans2}");
+    let subs2 = ans2["subshaders"].as_array().unwrap();
+    assert_eq!(names(&subs2[0]), ["KeepPF"], "{ans2}");
 }
 
 #[test]
