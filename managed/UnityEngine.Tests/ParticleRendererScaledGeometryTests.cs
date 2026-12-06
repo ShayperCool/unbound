@@ -475,6 +475,7 @@ namespace UnityEngine.Tests
         [Theory]
         [InlineData(0.001f)]
         [InlineData(0.0003f)]
+        [InlineData(200000f)]
         public void SmallNonzeroHierarchyScalePreservesMeshNormalsAndTangentsOn6000(float scale)
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);

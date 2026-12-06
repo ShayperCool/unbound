@@ -1225,8 +1225,8 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             }
         }
 
-        // 2h2. Small nonzero Hierarchy scale (0.001, 0.0003) preserves unit normals and tangents on Local-aligned Mesh
-        foreach (var (sTag, sVal) in new[] { ("0001", 0.001f), ("00003", 0.0003f) })
+        // 2h2. Small and large nonzero Hierarchy scales (0.001, 0.0003, 200000) preserve unit normals and tangents on Local-aligned Mesh
+        foreach (var (sTag, sVal) in new[] { ("0001", 0.001f), ("00003", 0.0003f), ("200000", 200000f) })
         {
             var ps = MakeSystem("bakemesh_small_scale_" + sTag, (s, r) =>
             {
