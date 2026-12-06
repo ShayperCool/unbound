@@ -239,21 +239,14 @@ pub fn corner_angle(map: &HalfEdgeMesh, edge: u32) -> f64 {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Metrics(pub [f32; 4]);
 
-/// Mean and area-weighted mean of per-corner values (the weighted sum taken in pairs).
+/// Mean and area-weighted mean of per-corner values.
 fn corner_means(values: &[f64], areas: &dyn Fn(usize) -> f64) -> (f32, f32) {
     let n = values.len();
     let (mut weighted, mut total) = (0.0, 0.0);
-    let mut i = 0;
-    while i + 1 < n {
-        let (a0, a1) = (areas(i / 3), areas((i + 1) / 3));
-        weighted = values[i + 1] * a1 + values[i] * a0 + weighted;
-        total = total + a0 + a1;
-        i += 2;
-    }
-    if i < n {
+    for (i, &v) in values.iter().enumerate() {
         let a = areas(i / 3);
+        weighted += v * a;
         total += a;
-        weighted += a * values[i];
     }
     let mut sum = 0.0;
     for &v in values {
@@ -429,15 +422,9 @@ impl Chart {
         let (angle_mean, angle_weighted) = corner_means(&relative, &|i| areas3[i]);
         let ratios: Vec<f64> = (0..f).map(|i| areas3[i] / areas2[i]).collect();
         let (mut ratio_sum, mut uv_total) = (0.0, 0.0);
-        let mut i = 0;
-        while i + 1 < f {
-            ratio_sum = ratios[i + 1] + ratios[i] + ratio_sum;
-            uv_total = uv_total + areas2[i] + areas2[i + 1];
-            i += 2;
-        }
-        if i < f {
-            uv_total += areas2[i];
-            ratio_sum += ratios[i];
+        for (&ratio, &area) in ratios.iter().zip(&areas2) {
+            ratio_sum += ratio;
+            uv_total += area;
         }
         let mean = ratio_sum / f as f64;
         let mut area_error = 0.0;
@@ -774,13 +761,9 @@ impl<'a> Parametrization<'a> {
                     builder.add(i, j, ci * cj * (w * w));
                 }
             }
-            let (mut fixed, mut k) = (0.0, 0);
-            while k + 1 < row.fixed.len() {
-                fixed = row.fixed[k + 1] * row.values[k + 1] + row.fixed[k] * row.values[k] + fixed;
-                k += 2;
-            }
-            if k < row.fixed.len() {
-                fixed += row.fixed[k] * row.values[k];
+            let mut fixed = 0.0;
+            for (&c, &v) in row.fixed.iter().zip(&row.values) {
+                fixed += c * v;
             }
             for &(i, ci) in &row.free {
                 rhs[i as usize] -= ci * (w * w * fixed);

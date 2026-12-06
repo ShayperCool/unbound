@@ -107,17 +107,10 @@ pub fn smallest_box(points: &[[f64; 2]]) -> ([[f64; 2]; 2], [f64; 2]) {
     }
     let term = |a: [f64; 2], b: [f64; 2]| (b[1] * a[0] - b[0] * a[1]).abs() * 0.5;
     let mut area = (hull[0][1] * hull[k - 1][0] - hull[k - 1][1] * hull[0][0]).abs() * 0.5;
-    let terms = k - 1;
-    let (mut i, mut prev) = (1, hull[0]);
-    for _ in 0..terms / 2 {
-        let a = term(prev, hull[i]);
-        let b = term(hull[i], hull[i + 1]);
-        area = b + a + area;
-        prev = hull[i + 1];
-        i += 2;
-    }
-    if terms % 2 == 1 {
-        area += term(prev, hull[i]);
+    let mut prev = hull[0];
+    for &p in &hull[1..] {
+        area += term(prev, p);
+        prev = p;
     }
     if area < 1e-10 {
         return (axes, [0.0, 0.0]);
@@ -343,16 +336,8 @@ pub fn pack(charts: &mut [Chart], margin: f32) -> (bool, bool) {
     let mut margin = f64::from(margin);
     let n = rects.len();
     let mut total = 0.0;
-    let mut i = 0;
-    while i + 1 < n {
-        let (a, b) = (&rects[i], &rects[i + 1]);
-        total = (b.size[1] + margin) * (b.size[0] + margin)
-            + (a.size[1] + margin) * (a.size[0] + margin)
-            + total;
-        i += 2;
-    }
-    if i < n {
-        total += (rects[i].size[1] + margin) * (rects[i].size[0] + margin);
+    for r in &rects {
+        total += (r.size[1] + margin) * (r.size[0] + margin);
     }
     let mut scale = 1.0 / if 0.0 < total { total.sqrt() } else { 0.0 };
     let mut fit = 1.0;

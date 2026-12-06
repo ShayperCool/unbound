@@ -768,3 +768,119 @@ fn simplifies_a_large_part_as_before() {
     assert_eq!(simplified.current().len(), 200);
     assert!(labels.iter().all(|&l| (0..3).contains(&l)));
 }
+
+#[test]
+fn mirror_symmetric_equal_sized_charts_pack_in_editor_order() {
+    // Two disconnected mirror-symmetric triangles outside the probe's Organic fixture.
+    // Summing fixed least-squares terms sequentially determines the last-bit box extent tie
+    // between the two charts and selects which chart packs in the lower strip, matching the
+    // Unity 6000.0.71f1 Editor (Unwrapping.GeneratePerTriangleUV with default UnwrapParam).
+    let positions = [
+        [0.2, 0.1, 0.0],
+        [0.25, 0.15, 0.05],
+        [0.35, 0.95, 0.45],
+        [-0.2, 0.1, 0.0],
+        [-0.35, 0.95, 0.45],
+        [-0.25, 0.15, 0.05],
+    ];
+    let triangles = [[0, 1, 2], [3, 4, 5]];
+    let input = UnwrapInput {
+        positions: &positions,
+        triangles: &triangles,
+        polygons: &[0, 1],
+        uvs: None,
+        sort: EditorSort::LibStdCxx,
+    };
+    let params = UnwrapParams {
+        angle_error: 0.08,
+        area_error: 0.15,
+        hard_angle: 88.0,
+        pack_margin: 0.04,
+        sort: EditorSort::LibStdCxx,
+    };
+    let got = generate_with_params(&input, &params).unwrap();
+    let expected: [[[f32; 2]; 3]; 2] = [
+        [
+            [0.9747030138969421, 0.03999999910593033],
+            [0.9031822085380554, 0.08243070542812347],
+            [0.03999999910593033, 0.03999999910593033],
+        ],
+        [
+            [0.03999999910593033, 0.1224307045340538],
+            [0.9747030138969421, 0.1224307045340538],
+            [0.11152082681655884, 0.16486139595508575],
+        ],
+    ];
+    assert_eq!(got, expected);
+    // Triangle 0 packs in the lower strip; reversing fixed-term summation swaps the two charts.
+    assert!(got[0].iter().all(|uv| uv[1] < 0.1));
+    assert!(got[1].iter().all(|uv| uv[1] > 0.1));
+}
+
+#[test]
+fn equal_sized_charts_with_degenerate_and_coincident_geometry_pack_cleanly() {
+    // Four congruent unit-square charts (exact box ties) plus a collinear degenerate triangle
+    // and coincident vertices: all triangles unwrap to finite UV2s in [0, 1]^2 and the four
+    // non-degenerate charts keep non-overlapping boxes in deterministic order.
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    for k in 0..4 {
+        let x = k as f32 * 2.0;
+        let base = positions.len() as u32;
+        positions.extend_from_slice(&[
+            [x, 0.0, 0.0],
+            [x + 1.0, 0.0, 0.0],
+            [x + 1.0, 1.0, 0.0],
+            [x, 1.0, 0.0],
+        ]);
+        triangles.push([base, base + 1, base + 2]);
+        triangles.push([base, base + 2, base + 3]);
+    }
+    // Coincident copy of the first chart's first edge forming a zero-area degenerate triangle.
+    let dbase = positions.len() as u32;
+    positions.extend_from_slice(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, 0.0]]);
+    triangles.push([dbase, dbase + 1, dbase + 2]);
+
+    let out = unwrap_default(&positions, &triangles).unwrap();
+    assert_eq!(out.len(), triangles.len());
+    for (i, tri) in out.iter().enumerate() {
+        for uv in tri {
+            assert!(
+                uv[0].is_finite()
+                    && uv[1].is_finite()
+                    && (0.0..=1.0).contains(&uv[0])
+                    && (0.0..=1.0).contains(&uv[1]),
+                "triangle {i}: {tri:?}"
+            );
+        }
+    }
+    let boxes: Vec<([f32; 2], [f32; 2])> = (0..4)
+        .map(|k| {
+            let mut min = [f32::INFINITY; 2];
+            let mut max = [f32::NEG_INFINITY; 2];
+            for t in &out[2 * k..2 * k + 2] {
+                for uv in t {
+                    min[0] = min[0].min(uv[0]);
+                    min[1] = min[1].min(uv[1]);
+                    max[0] = max[0].max(uv[0]);
+                    max[1] = max[1].max(uv[1]);
+                }
+            }
+            assert!(max[0] > min[0] && max[1] > min[1], "chart {k} empty box");
+            (min, max)
+        })
+        .collect();
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            let separated = boxes[i].1[0] <= boxes[j].0[0]
+                || boxes[j].1[0] <= boxes[i].0[0]
+                || boxes[i].1[1] <= boxes[j].0[1]
+                || boxes[j].1[1] <= boxes[i].0[1];
+            assert!(
+                separated,
+                "charts {i} and {j} overlap: {:?} vs {:?}",
+                boxes[i], boxes[j]
+            );
+        }
+    }
+}

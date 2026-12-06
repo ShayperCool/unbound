@@ -1089,7 +1089,8 @@ impl Importer for ModelImporter {
     // 65: `source_avatar` also reads Unity 6000.0 `lastHumanDescriptionAvatarSource`.
     // 66: FBX cameras, lights, CameraDescription/LightDescription, takes, and animated user properties.
     // 67: sliced native animated user-property curves and warnings for animated camera/light properties.
-    const VERSION: u32 = 67;
+    // 68: sequential floating-point summation in lightmap UV parametrization, metrics, and chart packing.
+    const VERSION: u32 = 68;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
