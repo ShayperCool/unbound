@@ -75,6 +75,9 @@ HARD_STOP_FREE_GIB = 10
 RETAINED_NAMES = ('sheriff', 'baseline')
 # Times the link walk lists again the places that changed while it walked them.
 RECHECK_ROUNDS = 3
+# Kernel pseudo-filesystems (Linux procfs/sysfs/devtmpfs, macOS devfs): they hold no cache
+# references, and dynamic entries such as /proc/<pid>/net raise EINVAL when listed.
+VIRTUAL_FILESYSTEMS = ('/proc', '/sys', '/dev')
 
 
 # The macOS launchd agent's label (install_janitor.py).
@@ -302,6 +305,21 @@ def unreadable_error(error):
     return isinstance(error, PermissionError) or error.errno in (errno.EACCES, errno.EPERM)
 
 
+def is_virtual_filesystem(path):
+    return any(inside(path, root) for root in VIRTUAL_FILESYSTEMS)
+
+
+def process_exited(process):
+    """Whether a Linux /proc/<pid> directory has vanished or is in zombie/dead state."""
+    try:
+        text = (process/'stat').read_text()
+    except OSError as error:
+        return gone(error)
+    _, sep, rest = text.rpartition(')')
+    state = rest.split(None, 1)
+    return bool(sep and state and state[0] in ('Z', 'X', 'x'))
+
+
 def children(path):
     try:
         return sorted(path.iterdir())
@@ -373,6 +391,8 @@ def process_paths(proc=Path('/proc'), *, uid=None, privileged=True, exclude_pid=
         except OSError as error:
             if gone(error) or not process.exists():
                 continue
+            if error.errno == errno.EINVAL and process_exited(process):
+                continue
             if isinstance(error, PermissionError) and privileged:
                 # Some same-uid container processes are not dumpable. Inspect paths
                 # with a narrow read-only helper if passwordless sudo is available;
@@ -402,6 +422,8 @@ def link_target(path):
         except OSError as error:
             if gone(error) or error.errno in (errno.ELOOP, errno.ENAMETOOLONG):
                 return lexical, resolved, False, None
+            if error.errno == errno.EINVAL and (is_virtual_filesystem(lexical) or is_virtual_filesystem(resolved)):
+                return lexical, resolved, False, None
             if unreadable_error(error):
                 return lexical, resolved, False, error
             return error
@@ -427,7 +449,8 @@ def link_walk(roots, *, excluded=(), seconds=300, index_root=None, prune=True):
     """Every link at any depth under roots, following links to directories: ([(link, destination)],
     places still changing after the last recheck, unreadable paths skipped), with the lexical and
     the resolved destination of each link (lexical paths protect the intermediate links of a chain).
-    Installations and compiler stores are excluded.
+    Installations, compiler stores and kernel virtual filesystems (/proc, /sys, /dev) are excluded,
+    and symlinks to a filesystem root (/) are recorded without descending into it.
 
     Workers write meanwhile. A directory that vanishes is skipped, and one that changes while it
     is listed is listed directly; after the walk, the nearest listed place above each vanished
@@ -442,6 +465,12 @@ def link_walk(roots, *, excluded=(), seconds=300, index_root=None, prune=True):
     excluded = {os.fspath(Path(p).resolve()) for p in excluded}
     roots = list(dict.fromkeys(os.fspath(Path(p).absolute()) for p in roots))
     root_set = set(roots)
+    # Never descend into kernel virtual filesystems unless a caller explicitly passed a root inside one.
+    for virtual in VIRTUAL_FILESYSTEMS:
+        resolved_virtual = os.fspath(Path(virtual).resolve())
+        if not any(inside(root, virtual) or inside(root, resolved_virtual) for root in roots):
+            excluded.add(virtual)
+            excluded.add(resolved_virtual)
     # One shared index of listings for every scan root; no index files in checkouts.
     index = DirectoryIndex(Path(index_root or roots[0]), seconds=seconds)
     found, visited, pending, known, changed, unreadable = [], {}, list(roots), set(), set(), set()
@@ -496,7 +525,7 @@ def link_walk(roots, *, excluded=(), seconds=300, index_root=None, prune=True):
             found.append((link, os.fspath(target)))
             if target_unreadable is not None:
                 unreadable.add(link)
-            elif is_dir and not any(inside(target, path) for path in excluded):
+            elif is_dir and target.parent != target and not any(inside(target, path) for path in excluded):
                 pending.append(os.fspath(target))
         pending.extend(entry.path for entries in listed for entry in entries
                        if entry.kind == 'dir' and entry.path not in excluded)
