@@ -1041,8 +1041,10 @@ namespace Unbound.Runtime
 
         /// <summary>The order of activation callbacks: OnDisable in hierarchy post-order, scripts
         /// activated in execution order then by descending instance ID, a loaded scene's by ascending
-        /// instance ID, measured by activationcontrols on 6000.0.71f1. Other releases keep the
-        /// hierarchy pre-order (execution order, then the hierarchy), unmeasured.</summary>
+        /// instance ID, plus batch GameObject main-thread checks and per-copy default-scene
+        /// resolution, measured by activationcontrols and batchgoops on 6000.0.71f1. Other releases
+        /// keep the hierarchy pre-order (execution order, then the hierarchy) and the prior batch
+        /// fallbacks, unmeasured.</summary>
         internal static bool ActivationOrderMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Automatic rendering follows the public player loop and precedes end-of-frame

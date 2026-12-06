@@ -56,7 +56,7 @@ namespace Unbound.Runtime
             var scene = TargetScene(parent, parameters.scene);
             var clone = Prepare(original, sourceGo, scene, "(Clone)");
             Place(clone, parent, scene, parameters.worldSpace, !parameters.worldSpace, position, rotation);
-            Activate(new[] { clone });
+            Activate(clone);
             return clone.Result;
         }
 
@@ -76,7 +76,7 @@ namespace Unbound.Runtime
             var scene = TargetScene(parent, default);
             var clone = Prepare(original, sourceGo, scene, "(Clone)");
             Place(clone, parent, scene, instantiateInWorldSpace, false, position, rotation);
-            Activate(new[] { clone });
+            Activate(clone);
             return clone.Result;
         }
 
@@ -90,7 +90,7 @@ namespace Unbound.Runtime
             var clone = Prepare(original, original, target, "");
             Place(clone, parent, target, false, false, null, null);
             linked?.Invoke(clone.Map);
-            Activate(new[] { clone });
+            Activate(clone);
             return clone.RootGo;
         }
 
@@ -379,23 +379,43 @@ namespace Unbound.Runtime
                 UnityEditor.EditorApplication.MarkHierarchyDirty(root.m_GameObject);
         }
 
+        /// <summary>Wakes a single placed copy without allocating a wrapper array or component list.</summary>
+        internal static void Activate(Prepared clone)
+        {
+            if (clone.RootGo.activeInHierarchy)
+            {
+                using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
+                var pairs = clone.Pairs;
+                for (int j = 0; j < pairs.Count; j++)
+                {
+                    var dst = pairs[j].Clone;
+                    if (!dst.m_Destroyed && dst.m_GameObject.activeInHierarchy)
+                        components.Add(dst);
+                }
+                if (components.Count > 0) Lifecycle.Activate(components);
+            }
+            if (clone.Parent != null)
+                Messaging.SendFast(clone.Parent.m_GameObject, "OnTransformChildrenChanged");
+        }
+
         /// <summary>Wakes placed copies together: Awake and OnEnable go through the copies object by
         /// object of the original, each object of every copy before the next object.</summary>
         internal static void Activate(IReadOnlyList<Prepared> clones)
         {
-            var components = new List<Component>();
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
             int count = clones.Count == 0 ? 0 : clones[0].Pairs.Count;
             for (int j = 0; j < count; j++)
-                foreach (var clone in clones)
+                for (int i = 0; i < clones.Count; i++)
                 {
+                    var clone = clones[i];
                     var dst = clone.Pairs[j].Clone;
                     if (clone.RootGo.activeInHierarchy && !dst.m_Destroyed && dst.m_GameObject.activeInHierarchy)
                         components.Add(dst);
                 }
             if (components.Count > 0) Lifecycle.Activate(components);
-            foreach (var clone in clones)
-                if (clone.Parent != null)
-                    Messaging.SendFast(clone.Parent.m_GameObject, "OnTransformChildrenChanged");
+            for (int i = 0; i < clones.Count; i++)
+                if (clones[i].Parent != null)
+                    Messaging.SendFast(clones[i].Parent.m_GameObject, "OnTransformChildrenChanged");
         }
 
         /// <summary>Drops a prepared copy that was never placed: it never woke, so it gets no messages.</summary>
@@ -732,6 +752,7 @@ namespace Unbound.Runtime
             else all.Add(root);
             if (root.activeInHierarchy)
             {
+                if (Compat.DestroyPhasesMeasured) root.m_IsActive = false;
                 var active = new List<Component>();
                 if (Compat.DestroyPhasesMeasured && root.m_Transform != null) Lifecycle.CollectActivePostOrder(root.m_Transform, active, includeRoot: true);
                 else
