@@ -259,6 +259,8 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         RecordDiagFixture("DiagSelfTpl");
         RecordDiagFixture("DiagSelfDotTpl");
         RecordDiagFixture("DiagStaleSelfHintTpl");
+        RecordDiagFixture("DiagDotUrlTpl");
+        RecordDiagFixture("DiagRootRelTpl");
         RecordDiagFixture("DiagAliasDupCols");
     }
 

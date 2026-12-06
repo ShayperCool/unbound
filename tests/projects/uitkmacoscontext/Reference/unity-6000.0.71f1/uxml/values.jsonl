@@ -132,6 +132,22 @@
 {"k":"uxml.diag.DiagStaleSelfHintTpl.cols","v":1}
 {"k":"uxml.diag.DiagStaleSelfHintTpl.sorts","v":0}
 {"k":"uxml.diag.DiagStaleSelfHintTpl.col0","v":"ht=HeaderCell|ct=<null>|mh=True|mc=False"}
+{"k":"uxml.diag.DiagDotUrlTpl.loaded","v":true}
+{"k":"uxml.diag.DiagDotUrlTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagDotUrlTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagDotUrlTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagDotUrlTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagDotUrlTpl.cols","v":1}
+{"k":"uxml.diag.DiagDotUrlTpl.sorts","v":0}
+{"k":"uxml.diag.DiagDotUrlTpl.col0","v":"ht=HeaderCell|ct=<null>|mh=True|mc=False"}
+{"k":"uxml.diag.DiagRootRelTpl.loaded","v":true}
+{"k":"uxml.diag.DiagRootRelTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagRootRelTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagRootRelTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRootRelTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRootRelTpl.cols","v":1}
+{"k":"uxml.diag.DiagRootRelTpl.sorts","v":0}
+{"k":"uxml.diag.DiagRootRelTpl.col0","v":"ht=HeaderCell|ct=RowCell|mh=True|mc=True"}
 {"k":"uxml.diag.DiagAliasDupCols.loaded","v":true}
 {"k":"uxml.diag.DiagAliasDupCols.importLogCount","v":2}
 {"k":"uxml.diag.DiagAliasDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}
