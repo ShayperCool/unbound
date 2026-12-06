@@ -1477,6 +1477,7 @@ impl State {
                     ));
                 } else if let Some(target) = &pass.use_pass {
                     let entries = self.use_pass_metas(inputs, target, 0)?;
+                    let entry_count = entries.len();
                     let needs_builtin_programs = entries.iter().any(|e| e.pass.is_none());
                     let builtin_programs = if needs_builtin_programs {
                         Some(self.use_pass_programs(inputs, target, 0))
@@ -1494,28 +1495,29 @@ impl State {
                         {
                             continue;
                         }
-                        let (choices, stage_keywords, stages, source_code) =
-                            if let Some(resolved_pass) = &entry.pass {
-                                self.pass_program_metadata_direct(inputs, resolved_pass)
-                            } else {
-                                match builtin_programs.as_ref() {
-                                    Some(Ok(list)) => {
-                                        match list.get(idx).or_else(|| list.first()) {
-                                            Some(p) => self.pass_program_metadata_direct(inputs, p),
-                                            None => (
-                                                Err(Unknown::fixed(format!(
-                                                    "its UsePass \"{target}\" names no pass"
-                                                ))),
-                                                None,
-                                                None,
-                                                None,
-                                            ),
-                                        }
-                                    }
-                                    Some(Err(u)) => (Err(u.clone()), None, None, None),
-                                    None => unreachable!(),
+                        let (choices, stage_keywords, stages, source_code) = if let Some(
+                            resolved_pass,
+                        ) = &entry.pass
+                        {
+                            self.pass_program_metadata_direct(inputs, resolved_pass)
+                        } else {
+                            match builtin_programs.as_ref() {
+                                Some(Ok(list)) if list.len() == entry_count => {
+                                    self.pass_program_metadata_direct(inputs, &list[idx])
                                 }
-                            };
+                                Some(Ok(list)) => (
+                                    Err(Unknown::fixed(format!(
+                                        "its UsePass \"{target}\" source pass count ({}) does not match serialized pass count ({entry_count})",
+                                        list.len()
+                                    ))),
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                Some(Err(u)) => (Err(u.clone()), None, None, None),
+                                None => unreachable!(),
+                            }
+                        };
                         passes.push(pass_json(
                             &entry.name,
                             &entry.tags,
