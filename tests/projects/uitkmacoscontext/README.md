@@ -11,7 +11,8 @@ Records and compares Unity 6000.0.71f1 Play-mode and Editor-panel behaviour for:
   `column-name`, `column-index`, `direction`, `sorting-mode` vs deprecated `sorting-enabled`,
   duplicate UXML object children (first kept, import-time warning count and zero clone-time
   warnings, including `[UxmlElement]` alias subclasses even when shadowed by an unregistered
-  `VisualElement` class), missing/empty/whitespace/wrong-type/self-referencing/dot-segment
+  `VisualElement` class), missing/empty/whitespace/wrong-type/self-referencing/dot-segment/
+  percent-encoded/case-insensitive-scheme/doubled-slash/hidden-file/root-query/unknown-GUID
   (`project://database/...`, root-relative `/...`, relative `../...`, and stale-path-hint +
   valid-GUID URLs) `header-template` and `cell-template` import-time vs clone-time diagnostics, mismatched children inside `<Columns>`, UXML objects
   under plain `VisualElement`, and runtime default sorting + cell creation from UXML.
