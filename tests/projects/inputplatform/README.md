@@ -36,7 +36,7 @@ null, cross-property reads/writes and calls from another thread.
 | [dpi](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Screen-dpi.html) | Physical density, zero if unknown; Android reports a logical density bucket | Zero on both displays, which report no physical dimensions. Scaled logical density is not substituted. |
 | [mainWindowDisplayInfo](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Screen-mainWindowDisplayInfo.html) / [GetDisplayLayout](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Screen.GetDisplayLayout.html) | Desktop standalone support; allocation guarantee excludes the Editor | Real host name, desktop size, work area and unreduced mode-clock/total ratio. Host: 173000000/2885120 and work area [0,32,1920,960]. Xvfb: 0/1 and [0,0,1280,720]. Null list throws ArgumentNullException. |
 | [Display.displays](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Display-displays.html) | Player display enumeration; initial display is primary | One active Game view display; system and rendering sizes both equal the Game view, 640x360, on either desktop. |
-| [Mouse.WarpCursorPosition](https://docs.unity3d.com/Packages/com.unity.inputsystem@1.19/api/UnityEngine.InputSystem.Mouse.html#UnityEngine_InputSystem_Mouse_WarpCursorPosition_UnityEngine_Vector2_) | Player window coordinates; platform restrictions apply | Asynchronous. On focused private Game views both input backends move together with the requested displacement. The Editor's fit scale/toolbar contributes a constant offset. The host Game view did not honor either warp in these captures. No public Cursor.WarpCursorPosition or Input.WarpMousePosition exists in this release. |
+| [Mouse.WarpCursorPosition](https://docs.unity3d.com/Packages/com.unity.inputsystem@1.19/api/UnityEngine.InputSystem.Mouse.html#UnityEngine_InputSystem_Mouse_WarpCursorPosition_UnityEngine_Vector2_) | Player window coordinates; platform restrictions apply | Asynchronous. On focused Linux X11 Game views, warps apply floor pixel rounding in X11 top-left coordinates (including outside-window targets clamped only by the X11 root screen, without warning), report displacement deltas in both backends and `Mouse X`/`Mouse Y` when unlocked, freeze reported position outside the X11 window unless a mouse button is held (re-entry reports jump delta), leave `CursorLockMode.Confined` unconfined in Editor Play mode, and keep `CursorLockMode.Locked` centered with `1.0x` `Mouse.current.delta` and `0.25x` legacy `Input.mousePositionDelta`. The Editor's fit scale/toolbar contributes a constant offset. The host Game view did not honor either warp in the earlier `run.py` host captures. No public `Cursor.WarpCursorPosition` or `Input.WarpMousePosition` exists in this release. |
 | [imeCompositionMode](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Input-imeCompositionMode.html) | Auto enables IME for selected text fields; On/Off force composition availability | Initial Auto, empty composition, zero cursor position, false selection. On/Off/Auto and cursor position round-trip. Composition remains empty and selection false. |
 
 The comparator reports every missing, extra or different record. Display-dependent values
@@ -106,6 +106,36 @@ a live CoreGraphics interposer trace verifying that unlocked/`Confined` warps ca
 cursor disassociated until unlock; post-warp locked motion is verified on Unbound's host path with
 injected `CGEvent` mouse-move events and has no live hardware Editor reference capture) on macOS,
 and reports not applicable with 0 failures on other operating systems.
+
+## Linux X11 Mouse.WarpCursorPosition, outside-window motion, and locked-cursor capture
+
+`linux_warp.py` records and checks Linux X11 Unity 6000.0.71f1 `Mouse.current.WarpCursorPosition`,
+outside-window pointer motion/warps/drags, and `CursorLockMode.Confined`/`Locked` in windowed
+Play mode on a private `1920x1080x24` Xvfb with VirtualGL (`Reference/unity-6000.0.71f1/linux-warp/values.jsonl`),
+published from two independent byte-identical GPU Editor runs.
+
+```
+python3 tests/projects/inputplatform/linux_warp.py editor --release 6000.0.71f1 --label L
+python3 tests/projects/inputplatform/linux_warp.py publish --release 6000.0.71f1 --label L
+UNBOUND=/path/to/unbound python3 tests/projects/inputplatform/linux_warp.py check --release 6000.0.71f1
+```
+
+The Editor parity capture covers asynchronous timing (immediate same-frame position, delta, axis,
+and OS X11 pointer coordinates unchanged), in-window warps, positive and negative fractional floor
+rounding (`(180.1, 110.1)`/`(180.9, 110.9)` and `(-40.1, -30.1)`/`(-40.9, -30.9)`), outside-Game-View
+warps on all four sides (`(-40, 80)`, `(120, -30)`, `(680, 140)`, `(240, 400)`), returning inside and
+repeated same-position warps, unlocked X11 pointer motion inside, outside the Game View, outside the
+entire X11 window (OS pointer moves while reported position freezes with zero delta), re-entry jump
+delta, mouse-button drag outside the entire X11 window, `CursorLockMode.Confined` (unconfined in
+Editor Play mode per Unity 6000.0 `Cursor.lockState` docs), `CursorLockMode.Locked` (same-frame
+lock-before-warp, settled in-window/outside-window/root-clamped warps, post-warp X11 relative motion
+deltas at `1.0x` in `Mouse.current.delta` and `0.25x` in `Input.mousePositionDelta` / `Mouse X`/`Y`,
+view-center pinning), unlocking after warp, and zero warnings/errors. `linux_warp.py check` runs
+both the Editor parity capture (against Unbound at `1200x680` with `640x360` 1:1 custom rendering
+resolution) and a bare `640x360` standalone window verification pass (verifying exact absolute
+targets, outside-640x360-window OS X11 cursor warps with zero warnings, outside-window freeze and
+re-entry, locked center `[320, 180]`, locked motion, and same-frame unlock + outside-window warp)
+on Linux, and reports not applicable with 0 failures on other operating systems.
 
 ## Limits and follow-ups
 

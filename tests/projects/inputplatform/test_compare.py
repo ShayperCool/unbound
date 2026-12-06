@@ -440,6 +440,142 @@ class ComparatorTests(unittest.TestCase):
         ])
         self.assertTrue(any('ended disassociated' in e for e in end_locked_errors), end_locked_errors)
 
+    def test_linux_warp_reference_matches_and_catches_differences(self):
+        import linux_warp
+
+        ref_path = Path(__file__).parent / 'Reference/unity-6000.0.71f1/linux-warp/values.jsonl'
+        if not ref_path.is_file():
+            self.skipTest('linux-warp reference not yet published')
+        ref = read(ref_path)
+        cand = copy.deepcopy(ref)
+        # Normalize candidate to Unbound's zero-toolbar-offset geometry for exact candidate checks.
+        cand['warp.in1.next.legacy'] = cand['warp.in1.next.mouse'] = [120, 80]
+        cand['warp.in1.settled.legacy'] = cand['warp.in1.settled.mouse'] = [120, 80]
+        cand['warp.in2.next.legacy'] = cand['warp.in2.next.mouse'] = [240, 140]
+        cand['warp.in2.settled.legacy'] = cand['warp.in2.settled.mouse'] = [240, 140]
+        cand['warp.fracPosLow.next.legacy'] = cand['warp.fracPosLow.next.mouse'] = [180, 111]
+        cand['warp.fracPosLow.settled.legacy'] = cand['warp.fracPosLow.settled.mouse'] = [180, 111]
+        cand['warp.fracPosHigh.next.legacy'] = cand['warp.fracPosHigh.next.mouse'] = [180, 111]
+        cand['warp.fracPosHigh.settled.legacy'] = cand['warp.fracPosHigh.settled.mouse'] = [180, 111]
+        cand['warp.fracNegLow.next.legacy'] = cand['warp.fracNegLow.next.mouse'] = [-41, -30]
+        cand['warp.fracNegLow.settled.legacy'] = cand['warp.fracNegLow.settled.mouse'] = [-41, -30]
+        cand['warp.fracNegHigh.next.legacy'] = cand['warp.fracNegHigh.next.mouse'] = [-41, -30]
+        cand['warp.fracNegHigh.settled.legacy'] = cand['warp.fracNegHigh.settled.mouse'] = [-41, -30]
+        cand['warp.outNegX.next.legacy'] = cand['warp.outNegX.next.mouse'] = [-40, 80]
+        cand['warp.outNegX.settled.legacy'] = cand['warp.outNegX.settled.mouse'] = [-40, 80]
+        cand['warp.outNegY.next.legacy'] = cand['warp.outNegY.next.mouse'] = [120, -30]
+        cand['warp.outNegY.settled.legacy'] = cand['warp.outNegY.settled.mouse'] = [120, -30]
+        cand['warp.outPosX.next.legacy'] = cand['warp.outPosX.next.mouse'] = [680, 140]
+        cand['warp.outPosX.settled.legacy'] = cand['warp.outPosX.settled.mouse'] = [680, 140]
+        cand['warp.outPosY.next.legacy'] = cand['warp.outPosY.next.mouse'] = [240, 400]
+        cand['warp.outPosY.settled.legacy'] = cand['warp.outPosY.settled.mouse'] = [240, 400]
+        cand['warp.backIn.next.legacy'] = cand['warp.backIn.next.mouse'] = [160, 100]
+        cand['warp.backIn.settled.legacy'] = cand['warp.backIn.settled.mouse'] = [160, 100]
+        cand['warp.samePos.next.legacy'] = cand['warp.samePos.next.mouse'] = [160, 100]
+        cand['warp.samePos.settled.legacy'] = cand['warp.samePos.settled.mouse'] = [160, 100]
+        cand['warp.reenter.next.legacy'] = cand['warp.reenter.next.mouse'] = [200, 180]
+        cand['warp.reenter.settled.legacy'] = cand['warp.reenter.settled.mouse'] = [200, 180]
+        cand['sameFrameLock.next.mouse'] = [320, 180]
+        for k in ('lockedIn1', 'lockedIn2', 'lockedOut', 'lockedOutRoot'):
+            cand[f'warp.{k}.next.legacy'] = cand[f'warp.{k}.next.mouse'] = [320, 180]
+            cand[f'warp.{k}.settled.legacy'] = cand[f'warp.{k}.settled.mouse'] = [320, 180]
+        cand['warp.lockedIn1.next.delta'] = [-140, -90]
+        cand['warp.lockedIn1.next.legacyDelta'] = [-35, -22.5]
+        cand['warp.lockedIn1.next.axis'] = [-3.5, -2.25]
+        cand['warp.lockedIn2.next.delta'] = [-20, -10]
+        cand['warp.lockedIn2.next.legacyDelta'] = [-5, -2.5]
+        cand['warp.lockedIn2.next.axis'] = [-0.5, -0.25]
+        cand['warp.lockedOut.next.delta'] = [-350, -90]
+        cand['warp.lockedOut.next.legacyDelta'] = [-87.5, -22.5]
+        cand['warp.lockedOut.next.axis'] = [-8.75, -2.25]
+        cand['warp.lockedOutRoot.next.delta'] = [-cand['locked.centerX11'][0], -90]
+        cand['warp.lockedOutRoot.next.legacyDelta'] = [-cand['locked.centerX11'][0] * 0.25, -22.5]
+        cand['warp.lockedOutRoot.next.axis'] = [-cand['locked.centerX11'][0] * 0.025, -2.25]
+        cand['warp.afterUnlock.next.legacy'] = cand['warp.afterUnlock.next.mouse'] = [150, 110]
+        cand['warp.afterUnlock.settled.legacy'] = cand['warp.afterUnlock.settled.mouse'] = [150, 110]
+        cand['warp.afterUnlock.next.delta'] = [-170, -70]
+        cand['warp.afterUnlock.next.legacyDelta'] = [-170, -70]
+        cand['warp.afterUnlock.next.axis'] = [-17, -7]
+        self.assertEqual([], linux_warp.compare_windowed(ref, cand))
+
+        # Catch missing key, wrong locked scaling, wrong locked outside delta, and non-empty logs.
+        bad = copy.deepcopy(cand)
+        del bad['lockedMotion1.next.delta']
+        bad['warp.lockedIn1.next.legacyDelta'] = [-140, -90]
+        bad['warp.lockedOut.next.delta'] = [-320, -90]
+        bad['warp.logs'] = ['Warning: outside window']
+        errors = linux_warp.compare_windowed(ref, bad)
+        self.assertTrue(any('lockedMotion1.next.delta' in e for e in errors), errors)
+        self.assertTrue(any('warp.lockedIn1.next.legacyDelta' in e for e in errors), errors)
+        self.assertTrue(any('lockedOut-lockedIn1' in e for e in errors), errors)
+        self.assertTrue(any('warp.logs' in e for e in errors), errors)
+
+    def test_linux_warp_standalone_verifier(self):
+        import linux_warp
+
+        good = {
+            'standalone.screen': [640, 360],
+            'standalone.in1.legacy': [120, 80],
+            'standalone.in1.mouse': [120, 80],
+            'standalone.in1.x11': [520, 480],
+            'standalone.in2.legacy': [240, 140],
+            'standalone.in2.mouse': [240, 140],
+            'standalone.in2.delta': [120, 60],
+            'standalone.in2.legacyDelta': [120, 60],
+            'standalone.in2.axis': [12, 6],
+            'standalone.in2.x11': [640, 420],
+            'standalone.frac.legacy': [180, 111],
+            'standalone.frac.mouse': [180, 111],
+            'standalone.outNegX.x11': [360, 480],
+            'standalone.outNegX.frozen': True,
+            'standalone.outNegX.delta': [0, 0],
+            'standalone.outNegX.legacyDelta': [0, 0],
+            'standalone.outNegY.x11': [520, 590],
+            'standalone.outNegY.frozen': True,
+            'standalone.outNegY.delta': [0, 0],
+            'standalone.outNegY.legacyDelta': [0, 0],
+            'standalone.outPosX.x11': [1080, 420],
+            'standalone.outPosX.frozen': True,
+            'standalone.outPosX.delta': [0, 0],
+            'standalone.outPosX.legacyDelta': [0, 0],
+            'standalone.outPosY.x11': [640, 160],
+            'standalone.outPosY.frozen': True,
+            'standalone.outPosY.delta': [0, 0],
+            'standalone.outPosY.legacyDelta': [0, 0],
+            'standalone.reenter.legacy': [200, 120],
+            'standalone.reenter.mouse': [200, 120],
+            'standalone.reenter.delta': [20, 9],
+            'standalone.reenter.legacyDelta': [20, 9],
+            'standalone.sameFrameLock.legacy': [320, 180],
+            'standalone.sameFrameLock.mouse': [320, 180],
+            'standalone.sameFrameLock.delta': [60, 30],
+            'standalone.sameFrameLock.legacyDelta': [15, 7.5],
+            'standalone.sameFrameLock.x11': [720, 380],
+            'standalone.lockedOut.legacy': [320, 180],
+            'standalone.lockedOut.mouse': [320, 180],
+            'standalone.lockedOut.delta': [-350, -90],
+            'standalone.lockedOut.legacyDelta': [-87.5, -22.5],
+            'standalone.lockedOut.x11': [720, 380],
+            'standalone.lockedMotion.delta': [16, 8],
+            'standalone.lockedMotion.legacyDelta': [4, 2],
+            'standalone.lockedMotion.axis': [0.4, 0.2],
+            'standalone.lockedMotion.x11': [720, 380],
+            'standalone.sameFrameUnlockOut.lock': 0,
+            'standalone.sameFrameUnlockOut.x11': [360, 480],
+            'standalone.logs': [],
+            'complete': True,
+        }
+        failures, count = linux_warp.verify_standalone(good)
+        self.assertEqual([], failures)
+        self.assertEqual(50, count)
+
+        bad = copy.deepcopy(good)
+        bad['standalone.sameFrameUnlockOut.x11'] = [400, 480]  # clamped to window left edge!
+        bad['standalone.extra'] = 1
+        del bad['standalone.outNegX.x11']
+        bad_failures, _ = linux_warp.verify_standalone(bad)
+        self.assertEqual(3, len(bad_failures), bad_failures)
+
 
 if __name__ == '__main__':
     unittest.main()

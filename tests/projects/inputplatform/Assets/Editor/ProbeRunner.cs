@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -84,6 +85,7 @@ public static class ProbeRunner
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1") return;
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP") == "1") return;
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP_HOST_VERIFY") == "1") return;
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_LINUX_WARP_STANDALONE") == "1") return;
         if (SessionState.GetBool("InputPlatformProbe.finished", false))
         {
             if (!EditorApplication.isPlayingOrWillChangePlaymode)
@@ -119,6 +121,18 @@ public static class ProbeRunner
     static void Begin()
     {
         SessionState.SetBool("InputPlatformProbe.started", true);
+        bool linuxWarp = Environment.GetEnvironmentVariable("INPUTPLATFORM_LINUX_WARP") == "1";
+        if (linuxWarp)
+        {
+            var containerType = typeof(EditorWindow).Assembly.GetType("UnityEditor.ContainerWindow");
+            foreach (var container in Resources.FindObjectsOfTypeAll(containerType))
+            {
+                var showMode = containerType.GetProperty("showMode", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (showMode != null && Convert.ToInt32(showMode.GetValue(container)) != 4) continue;
+                containerType.GetProperty("position", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                    .SetValue(container, new Rect(0, 0, 1400, 860));
+            }
+        }
         int ticks = 0;
         EditorApplication.CallbackFunction wait = null;
         wait = () =>
@@ -131,6 +145,14 @@ public static class ProbeRunner
                 EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
                 PlayModeWindow.SetCustomRenderingResolution(640, 360, "InputPlatformProbe");
                 PlayModeWindow.SetPlayModeFocused(true);
+                if (linuxWarp)
+                {
+                    var gvType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
+                    var gameView = EditorWindow.GetWindow(gvType);
+                    gameView.maximized = true;
+                    var snapZoom = gvType.GetMethod("SnapZoom", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    snapZoom?.Invoke(gameView, new object[] { 1.0f });
+                }
                 Debug.Log("[inputplatform] entering Play mode");
                 EditorApplication.EnterPlaymode();
             }
