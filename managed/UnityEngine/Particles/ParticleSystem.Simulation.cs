@@ -330,7 +330,8 @@ namespace UnityEngine
         internal void Step(float dt, float distance)
         {
             s_StepSerial++;
-            if (m_Trails.enabled || HasAliveTrails) m_TrailTime += dt;
+            if (m_Trails.enabled || HasAliveTrails)
+                m_TrailTime = Compat.ParticleTrailsAndBakeMeasured ? m_TrailTime + dt : (float)((float)m_TrailTime + dt);
             m_LastStepDt = dt;
             m_CustomStartRun = false;
             m_CustomRun++;
