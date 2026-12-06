@@ -123,6 +123,17 @@ def publish(labels):
     return code
 
 
+def _is_vec2(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(
+            isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)
+            for c in value
+        )
+    )
+
+
 def compare_windowed(reference, candidate):
     """Compare windowed macOS warp records with exact checks on status, locks, deltas, and targets."""
     # Only fractional targets may differ by 1 physical pixel on 2x Retina displays due to
@@ -142,23 +153,160 @@ def compare_windowed(reference, candidate):
             for phase in ('next', 'settled')
             for backend in ('legacy', 'mouse')
         ]
-        if any(k not in reference or k not in candidate for k in step_keys):
-            continue
+        # Check backend and next/settled consistency for every available pair independently so a
+        # single missing fractional key never hides other fractional failures.
         for source_label, source in (('reference', reference), ('candidate', candidate)):
             for phase in ('next', 'settled'):
-                leg = source[f'warp.{name}.{phase}.legacy']
-                mus = source[f'warp.{name}.{phase}.mouse']
-                if leg != mus:
-                    failures.append(f'{source_label}: warp.{name}.{phase}: legacy {leg} != mouse {mus}')
-            if source[f'warp.{name}.next.legacy'] != source[f'warp.{name}.settled.legacy']:
+                lk = f'warp.{name}.{phase}.legacy'
+                mk = f'warp.{name}.{phase}.mouse'
+                if lk in source and mk in source and source[lk] != source[mk]:
+                    failures.append(f'{source_label}: warp.{name}.{phase}: legacy {source[lk]} != mouse {source[mk]}')
+            for backend in ('legacy', 'mouse'):
+                nk = f'warp.{name}.next.{backend}'
+                sk = f'warp.{name}.settled.{backend}'
+                if nk in source and sk in source and source[nk] != source[sk]:
+                    failures.append(
+                        f'{source_label}: warp.{name}.{backend}: next {source[nk]} != settled {source[sk]}'
+                    )
+        # Check every available fractional key independently against the 1px backing-scale tolerance.
+        for key in step_keys:
+            if key not in reference or key not in candidate:
+                continue
+            ref_pos = reference[key]
+            cand_pos = candidate[key]
+            if not _is_vec2(ref_pos):
+                failures.append(f'reference: {key}: malformed position {ref_pos!r}')
+            elif not _is_vec2(cand_pos):
+                failures.append(f'{key}: malformed position {cand_pos!r}')
+            elif any(abs(c - r) > 1.0 for c, r in zip(cand_pos, ref_pos)):
+                failures.append(f'{key}: expected {ref_pos} (tol 1.0px for backing scale), got {cand_pos}')
+    return failures
+
+
+CG_TRACE_C = r'''
+#include <CoreGraphics/CoreGraphics.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void log_line(const char *kind, double a, double b, int has_b) {
+    const char *path = getenv("INPUTPLATFORM_CG_TRACE_LOG");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    if (has_b) fprintf(f, "%s %.2f %.2f\n", kind, a, b);
+    else fprintf(f, "%s %d\n", kind, (int)a);
+    fclose(f);
+}
+
+static CGError traced_warp(CGPoint pt) {
+    CGError err = CGWarpMouseCursorPosition(pt);
+    if (err == kCGErrorSuccess) log_line("warp", pt.x, pt.y, 1);
+    return err;
+}
+
+static CGError traced_associate(boolean_t connected) {
+    CGError err = CGAssociateMouseAndMouseCursorPosition(connected);
+    if (err == kCGErrorSuccess) log_line("assoc", connected ? 1 : 0, 0, 0);
+    return err;
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static struct { const void *replacement; const void *original; } interpose_cg[] = {
+    { (const void *)traced_warp, (const void *)CGWarpMouseCursorPosition },
+    { (const void *)traced_associate, (const void *)CGAssociateMouseAndMouseCursorPosition },
+};
+'''
+
+
+CG_EXEC_C = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *dylib = getenv("INPUTPLATFORM_CG_TRACE_DYLIB");
+    if (dylib && *dylib) setenv("DYLD_INSERT_LIBRARIES", dylib, 1);
+    execv(argv[1], argv + 1);
+    perror("execv");
+    return 127;
+}
+'''
+
+
+def build_cg_trace_tools(out):
+    src = out / 'cg_trace.c'
+    dylib = out / 'cg_trace.dylib'
+    src.write_text(CG_TRACE_C, encoding='utf-8')
+    subprocess.run(
+        ['clang', '-shared', '-fPIC', '-O2', str(src), '-framework', 'CoreGraphics', '-o', str(dylib)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    exec_src = out / 'cg_exec.c'
+    exec_bin = out / 'cg_exec'
+    exec_src.write_text(CG_EXEC_C, encoding='utf-8')
+    subprocess.run(
+        ['clang', '-O2', str(exec_src), '-o', str(exec_bin)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return exec_bin, dylib
+
+
+def verify_cg_trace(lines):
+    """Verify live CoreGraphics calls: unlocked warps re-associate; locked warp keeps cursor disassociated."""
+    events = []
+    for raw in lines:
+        parts = raw.strip().split()
+        if not parts:
+            continue
+        if parts[0] in ('assoc', 'marker') and len(parts) >= 2:
+            events.append(f'{parts[0]} {parts[1]}')
+        else:
+            events.append(parts[0])
+    failures = []
+    if 'marker before_unlock' not in events:
+        failures.append(f'cg-trace: missing marker before_unlock (events={events!r})')
+        return failures
+    marker_idx = events.index('marker before_unlock')
+    before_unlock = events[:marker_idx]
+    after_unlock = events[marker_idx + 1:]
+
+    locked = False
+    unlocked_warps = 0
+    locked_warps = 0
+    for idx, ev in enumerate(before_unlock):
+        if ev == 'assoc 0':
+            locked = True
+        elif ev == 'assoc 1':
+            if locked:
                 failures.append(
-                    f'{source_label}: warp.{name}: next {source[f"warp.{name}.next.legacy"]} != '
-                    f'settled {source[f"warp.{name}.settled.legacy"]}'
+                    f'cg-trace: unexpected assoc 1 while locked at index {idx} before unlock '
+                    f'(events={events!r})'
                 )
-        ref_pos = reference[f'warp.{name}.settled.legacy']
-        cand_pos = candidate[f'warp.{name}.settled.legacy']
-        if len(cand_pos) != 2 or any(not math.isfinite(c) or abs(c - r) > 1.0 for c, r in zip(cand_pos, ref_pos)):
-            failures.append(f'warp.{name}: expected {ref_pos} (tol 1.0px for backing scale), got {cand_pos}')
+            locked = False
+        elif ev == 'warp':
+            nxt = before_unlock[idx + 1] if idx + 1 < len(before_unlock) else None
+            if locked:
+                locked_warps += 1
+            else:
+                unlocked_warps += 1
+                if nxt != 'assoc 1':
+                    failures.append(
+                        f'cg-trace: unlocked warp at index {idx} did not cancel suppression via '
+                        f'assoc 1 (next={nxt!r})'
+                    )
+    if unlocked_warps < 3:
+        failures.append(f'cg-trace: expected at least 3 unlocked warps, got {unlocked_warps} (events={events!r})')
+    if locked_warps < 1:
+        failures.append(f'cg-trace: expected at least 1 locked warp while disassociated, got {locked_warps} (events={events!r})')
+    if not locked:
+        failures.append(f'cg-trace: cursor was not disassociated at before_unlock marker (events={events!r})')
+    if 'assoc 1' not in after_unlock:
+        failures.append(f'cg-trace: expected assoc 1 after before_unlock marker, got {after_unlock!r}')
     return failures
 
 
@@ -170,8 +318,10 @@ def verify_host_capture(actual):
         'hidpi.in1.next.legacy', 'hidpi.in1.next.mouse', 'hidpi.in1.next.delta', 'hidpi.in1.next.legacyDelta', 'hidpi.in1.hostPoints',
         'hidpi.in2.next.legacy', 'hidpi.in2.next.mouse', 'hidpi.in2.next.delta', 'hidpi.in2.next.legacyDelta', 'hidpi.in2.hostPoints',
         'hidpi.outNegX.next.legacy', 'hidpi.outNegX.next.mouse', 'hidpi.outNegX.next.delta', 'hidpi.outNegX.next.legacyDelta', 'hidpi.outNegX.hostPoints',
+        'unlockedMotion.after.legacy', 'unlockedMotion.after.mouse', 'unlockedMotion.after.delta', 'unlockedMotion.after.legacyDelta',
         'lockedMotion.warped.legacy', 'lockedMotion.warped.mouse', 'lockedMotion.warped.delta', 'lockedMotion.warped.legacyDelta', 'lockedMotion.warped.lock',
         'lockedMotion.after.lock', 'lockedMotion.after.legacy', 'lockedMotion.after.mouse', 'lockedMotion.after.delta', 'lockedMotion.after.legacyDelta',
+        'lockedMotion.second.delta', 'lockedMotion.second.legacyDelta',
         'hostVerify.logs',
     ]
     for key in required:
@@ -181,7 +331,7 @@ def verify_host_capture(actual):
         return failures
 
     scale = actual['hidpi.scale']
-    if not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+    if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0:
         failures.append(f'host-verify: invalid hidpi.scale {scale!r}')
         return failures
     if actual['hidpi.available'] and scale < 2.0:
@@ -200,12 +350,33 @@ def verify_host_capture(actual):
 
     # Actual host OS cursor displacement in AppKit points must scale by 1 / backingScaleFactor.
     for prev_name, next_name in (('in1', 'in2'), ('in2', 'outNegX')):
+        p0 = actual[f'hidpi.{prev_name}.hostPoints']
+        p1 = actual[f'hidpi.{next_name}.hostPoints']
+        if not (_is_vec2(p0) and _is_vec2(p1)):
+            failures.append(f'host-verify: malformed hostPoints {prev_name}={p0!r}, {next_name}={p1!r}')
+            continue
         expected_pts = [(b - a) / scale for a, b in zip(targets[prev_name], targets[next_name])]
-        got_pts = [b - a for a, b in zip(actual[f'hidpi.{prev_name}.hostPoints'], actual[f'hidpi.{next_name}.hostPoints'])]
-        if len(got_pts) != 2 or any(not math.isfinite(g) or abs(g - e) > 0.5 for g, e in zip(got_pts, expected_pts)):
+        got_pts = [b - a for a, b in zip(p0, p1)]
+        if any(abs(g - e) > 0.5 for g, e in zip(got_pts, expected_pts)):
             failures.append(
                 f'host-verify: hostPoints displacement {prev_name}->{next_name} at scale {scale}: '
                 f'expected {expected_pts}, got {got_pts}'
+            )
+
+    # Immediate unlocked HID move (+10, -6) Quartz points after hidpi.in2 ([240, 140]).
+    expected_unlocked_delta = [round(10.0 * scale), round(6.0 * scale)]
+    expected_unlocked_pos = [240 + expected_unlocked_delta[0], 140 + expected_unlocked_delta[1]]
+    for backend in ('legacy', 'mouse'):
+        got = actual[f'unlockedMotion.after.{backend}']
+        if got != expected_unlocked_pos:
+            failures.append(
+                f'host-verify: unlockedMotion.after.{backend}: expected {expected_unlocked_pos}, got {got}'
+            )
+    for dkey in ('delta', 'legacyDelta'):
+        got = actual[f'unlockedMotion.after.{dkey}']
+        if got != expected_unlocked_delta:
+            failures.append(
+                f'host-verify: unlockedMotion.after.{dkey}: expected {expected_unlocked_delta}, got {got}'
             )
 
     if actual['lockedMotion.warped.lock'] != 1:
@@ -225,28 +396,39 @@ def verify_host_capture(actual):
     for dkey in ('delta', 'legacyDelta'):
         if actual[f'lockedMotion.after.{dkey}'] != [12, 7]:
             failures.append(f'host-verify: lockedMotion.after.{dkey} expected [12, 7], got {actual[f"lockedMotion.after.{dkey}"]}')
+    for dkey in ('delta', 'legacyDelta'):
+        if actual[f'lockedMotion.second.{dkey}'] != [5, 3]:
+            failures.append(f'host-verify: lockedMotion.second.{dkey} expected [5, 3], got {actual[f"lockedMotion.second.{dkey}"]}')
     if actual['hostVerify.logs'] != []:
         failures.append(f'host-verify: unexpected logs {actual["hostVerify.logs"]!r}')
     return failures
 
 
-def run_engine(cli, mode_label='windowed', extra_env=None):
+def run_engine(cli, mode_label='windowed', extra_env=None, trace_cg=False):
     out = run_root(P, f'macos-warp-check-{mode_label}-{time.time_ns()}')
     out.mkdir(parents=True, exist_ok=True)
     project = project_copy(P, out / 'project', package_cache=True)
     launcher = [str(LAUNCHER), '--kind', 'engine-gpu'] if LAUNCHER.is_file() else []
-    command = [*launcher, 'timeout', '300', str(Path(cli).resolve()), 'run', '-p', str(project), '--no-watch', '--size', '640x360', '--frames', '1800']
     env = {**os.environ, 'INPUTPLATFORM_OUT': str(out), **(extra_env or {'INPUTPLATFORM_MAC_WARP': '1'})}
+    trace_log = None
+    exec_prefix = []
+    if trace_cg:
+        exec_bin, dylib = build_cg_trace_tools(out)
+        trace_log = out / 'cg-trace.log'
+        env['INPUTPLATFORM_CG_TRACE_DYLIB'] = str(dylib)
+        env['INPUTPLATFORM_CG_TRACE_LOG'] = str(trace_log)
+        exec_prefix = [str(exec_bin)]
+    command = [*launcher, 'timeout', '300', *exec_prefix, str(Path(cli).resolve()), 'run', '-p', str(project), '--no-watch', '--size', '640x360', '--frames', '1800']
     with (out / 'unbound.log').open('w') as log:
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
     if result.returncode:
         print(f'FAIL {mode_label}: engine exit {result.returncode}, see {out / "unbound.log"}')
-        return None, out
+        return None, out, trace_log
     try:
-        return read(out / OUT), out
+        return read(out / OUT), out, trace_log
     except (OSError, ValueError, KeyError) as error:
         print(f'FAIL {mode_label}: invalid capture: {error} ({out})')
-        return None, out
+        return None, out, trace_log
 
 
 def check(cli):
@@ -258,7 +440,7 @@ def check(cli):
     total_records = len(ref)
     total_failures = 0
     try:
-        actual, out = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
+        actual, out, _ = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
         if actual is None:
             total_failures += len(ref)
         else:
@@ -268,13 +450,19 @@ def check(cli):
             total_failures += len(failures)
             print(f'[parity] {len(ref) - len(failures)}/{len(ref)} records match; {len(failures)} failures; {out}')
 
-        host_actual, host_out = run_engine(cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'})
-        host_checks = 29
+        host_actual, host_out, trace_log = run_engine(
+            cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'}, trace_cg=True
+        )
+        host_checks = 36
         total_records += host_checks
         if host_actual is None:
             total_failures += host_checks
         else:
             host_failures = verify_host_capture(host_actual)
+            if trace_log is not None and trace_log.is_file():
+                host_failures.extend(verify_cg_trace(trace_log.read_text(encoding='utf-8').splitlines()))
+            else:
+                host_failures.append('cg-trace: missing cg-trace.log')
             for failure in host_failures:
                 print(f'FAIL {failure}')
             total_failures += len(host_failures)

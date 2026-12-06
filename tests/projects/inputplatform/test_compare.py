@@ -123,11 +123,19 @@ class ComparatorTests(unittest.TestCase):
         cand_both = copy.deepcopy(cand_bad_frac)
         cand_both['warp.in1.next.legacy'] = [121, 80]
         both_errors = macos_warp.compare_windowed(ref, cand_both)
-        self.assertEqual(2, len(both_errors))
         self.assertTrue(any('warp.in1.next.legacy' in e for e in both_errors))
-        self.assertTrue(any('warp.frac:' in e for e in both_errors))
+        self.assertTrue(any('warp.frac.next.legacy' in e for e in both_errors))
+        self.assertTrue(any('warp.frac.settled.legacy' in e for e in both_errors))
 
-        # Each missing fractional key is reported exactly once.
+        # Deleting one fractional key must NOT hide a wrong value in another fractional key.
+        cand_missing_plus_wrong = copy.deepcopy(ref)
+        del cand_missing_plus_wrong['warp.frac.next.legacy']
+        cand_missing_plus_wrong['warp.frac.settled.legacy'] = [0, 0]
+        mpw_errors = macos_warp.compare_windowed(ref, cand_missing_plus_wrong)
+        self.assertTrue(any('warp.frac.next.legacy' in e and 'missing' in e for e in mpw_errors), mpw_errors)
+        self.assertTrue(any('warp.frac.settled.legacy' in e and '[0, 0]' in e for e in mpw_errors), mpw_errors)
+
+        # A lone missing fractional key is reported once (not duplicated).
         cand_missing_frac = copy.deepcopy(ref)
         del cand_missing_frac['warp.frac.next.legacy']
         missing_errors = macos_warp.compare_windowed(ref, cand_missing_frac)
@@ -144,24 +152,13 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(any('warp.lockedIn1.next.delta' in e for e in errors))
         self.assertTrue(any('warp.afterUnlock.settled.mouse' in e for e in errors))
 
-        # Simultaneous integer and fractional mismatches must both be reported, and a missing
-        # fractional key must be reported once (not duplicated).
-        cand_both = copy.deepcopy(ref)
-        cand_both['warp.in1.next.legacy'] = [0, 0]
-        cand_both['warp.frac.next.legacy'] = [180, 115]
-        cand_both['warp.frac.next.mouse'] = [180, 115]
-        cand_both['warp.frac.settled.legacy'] = [180, 115]
-        cand_both['warp.frac.settled.mouse'] = [180, 115]
-        both_errors = macos_warp.compare_windowed(ref, cand_both)
-        self.assertEqual(2, len(both_errors))
-        self.assertTrue(any('warp.in1.next.legacy' in e for e in both_errors))
-        self.assertTrue(any('warp.frac' in e for e in both_errors))
-
-        cand_missing_frac = copy.deepcopy(ref)
-        del cand_missing_frac['warp.frac.next.legacy']
-        missing_errors = macos_warp.compare_windowed(ref, cand_missing_frac)
-        self.assertEqual(1, len(missing_errors))
-        self.assertIn('warp.frac.next.legacy', missing_errors[0])
+        # Malformed/non-list/bool/NaN fractional coordinates must report failures without raising TypeError.
+        for bad_val in (None, 42, ['bad', 1], [True, 1], [float('nan'), 1]):
+            cand_malformed = copy.deepcopy(ref)
+            for k in ('warp.frac.next.legacy', 'warp.frac.next.mouse', 'warp.frac.settled.legacy', 'warp.frac.settled.mouse'):
+                cand_malformed[k] = bad_val
+            malformed_errors = macos_warp.compare_windowed(ref, cand_malformed)
+            self.assertTrue(any('warp.frac' in e for e in malformed_errors), f'bad_val={bad_val!r}: {malformed_errors}')
 
     def test_macos_warp_host_verify_checks_hidpi_scale_and_locked_motion(self):
         import macos_warp
@@ -185,6 +182,10 @@ class ComparatorTests(unittest.TestCase):
             'hidpi.outNegX.next.delta': [0, 0],
             'hidpi.outNegX.next.legacyDelta': [0, 0],
             'hidpi.outNegX.hostPoints': [-1452, 120],
+            'unlockedMotion.after.legacy': [260, 152],
+            'unlockedMotion.after.mouse': [260, 152],
+            'unlockedMotion.after.delta': [20, 12],
+            'unlockedMotion.after.legacyDelta': [20, 12],
             'lockedMotion.warped.legacy': [200, 110],
             'lockedMotion.warped.mouse': [200, 110],
             'lockedMotion.warped.delta': [0, 0],
@@ -195,6 +196,8 @@ class ComparatorTests(unittest.TestCase):
             'lockedMotion.after.mouse': [200, 110],
             'lockedMotion.after.delta': [12, 7],
             'lockedMotion.after.legacyDelta': [12, 7],
+            'lockedMotion.second.delta': [5, 3],
+            'lockedMotion.second.legacyDelta': [5, 3],
             'hostVerify.logs': [],
         }
         self.assertEqual([], macos_warp.verify_host_capture(good))
@@ -208,6 +211,38 @@ class ComparatorTests(unittest.TestCase):
         bad_locked = copy.deepcopy(good)
         bad_locked['lockedMotion.after.delta'] = [0, 0]
         self.assertTrue(any('lockedMotion.after.delta' in e for e in macos_warp.verify_host_capture(bad_locked)))
+
+        # CoreGraphics call trace verification: unlocked warps re-associate; locked warp does not.
+        good_trace = [
+            'warp -1372.00 1320.00', 'assoc 1',
+            'warp -1312.00 1290.00', 'assoc 1',
+            'warp -1452.00 1320.00', 'assoc 1',
+            'assoc 0',
+            'warp -1332.00 1305.00',
+            'marker before_unlock',
+            'assoc 1',
+        ]
+        self.assertEqual([], macos_warp.verify_cg_trace(good_trace))
+        # Unlocked warps omitting assoc 1 fail.
+        self.assertTrue(macos_warp.verify_cg_trace([
+            'warp -1372.00 1320.00',
+            'warp -1312.00 1290.00',
+            'warp -1452.00 1320.00',
+            'assoc 0', 'warp -1332.00 1305.00', 'marker before_unlock', 'assoc 1',
+        ]))
+        # Locked warp calling assoc 1 before before_unlock fails (even with no second assoc 1).
+        self.assertTrue(macos_warp.verify_cg_trace([
+            'warp -1372.00 1320.00', 'assoc 1',
+            'warp -1312.00 1290.00', 'assoc 1',
+            'warp -1452.00 1320.00', 'assoc 1',
+            'assoc 0', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock', 'assoc 1',
+        ]))
+        self.assertTrue(macos_warp.verify_cg_trace([
+            'warp -1372.00 1320.00', 'assoc 1',
+            'warp -1312.00 1290.00', 'assoc 1',
+            'warp -1452.00 1320.00', 'assoc 1',
+            'assoc 0', 'warp -1332.00 1305.00', 'assoc 1', 'marker before_unlock',
+        ]))
 
 
 if __name__ == '__main__':

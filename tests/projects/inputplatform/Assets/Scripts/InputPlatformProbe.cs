@@ -34,6 +34,7 @@ public class InputPlatformProbe : MonoBehaviour
     [DllImport(MacCG)] static extern CGPoint CGEventGetLocation(IntPtr ev);
     [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, CGPoint mouseCursorPosition, uint mouseButton);
     [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
+    [DllImport(MacCG)] static extern void CGEventPost(uint tap, IntPtr ev);
     [DllImport(MacCG)] static extern void CGEventPostToPid(int pid, IntPtr ev);
     [DllImport(MacCF)] static extern void CFRelease(IntPtr cf);
 
@@ -90,6 +91,27 @@ public class InputPlatformProbe : MonoBehaviour
             }
         }
         return false;
+    }
+
+    static void PostMacUnlockedHostMove(double dxPoints, double dyPoints)
+    {
+        IntPtr probeEv = CGEventCreate(IntPtr.Zero);
+        if (probeEv == IntPtr.Zero) return;
+        CGPoint loc = CGEventGetLocation(probeEv);
+        CFRelease(probeEv);
+        // kCGEventMouseMoved = 5; kCGHIDEventTap = 0.
+        var target = new CGPoint { x = loc.x + dxPoints, y = loc.y + dyPoints };
+        IntPtr ev = CGEventCreateMouseEvent(IntPtr.Zero, 5u, target, 0u);
+        if (ev == IntPtr.Zero) return;
+        CGEventPost(0u, ev);
+        CFRelease(ev);
+    }
+
+    static void AppendCgTraceMarker(string label)
+    {
+        string path = Environment.GetEnvironmentVariable("INPUTPLATFORM_CG_TRACE_LOG");
+        if (string.IsNullOrEmpty(path)) return;
+        File.AppendAllText(path, "marker " + label + "\n");
     }
 
     static void PostMacLockedMouseDelta(int dx, int dy)
@@ -498,24 +520,51 @@ public class InputPlatformProbe : MonoBehaviour
                 Add("hidpi." + name + ".next.delta", V(Mouse.current.delta.ReadValue()));
                 Add("hidpi." + name + ".next.legacyDelta", V(Input.mousePositionDelta));
                 Add("hidpi." + name + ".hostPoints", V(ReadMacHostMousePoints()));
+                if (name == "in2")
+                {
+                    // Immediately after an unlocked warp (well inside Quartz's 250ms default
+                    // suppression window), move through the system HID event tap by (+10, -6)
+                    // Quartz points (+10*scale, +6*scale in Unity pixels) and verify immediate
+                    // unlocked motion reaches both backends.
+                    PostMacUnlockedHostMove(10.0, -6.0);
+                    Vector2 uDelta = Vector2.zero;
+                    Vector2 uLegacyDelta = Vector2.zero;
+                    for (int i = 0; i < 15; i++)
+                    {
+                        yield return null;
+                        uDelta += Mouse.current.delta.ReadValue();
+                        uLegacyDelta += (Vector2)Input.mousePositionDelta;
+                        if (uDelta != Vector2.zero && uLegacyDelta != Vector2.zero) break;
+                    }
+                    Add("unlockedMotion.after.legacy", V(Input.mousePosition));
+                    Add("unlockedMotion.after.mouse", V(Mouse.current.position.ReadValue()));
+                    Add("unlockedMotion.after.delta", V(uDelta));
+                    Add("unlockedMotion.after.legacyDelta", V(uLegacyDelta));
+                }
                 yield return null;
             }
 
-            // Locked cursor: warp, confirm position and zero delta, then inject physical mouse delta
-            // and verify both backends receive it while the cursor stays locked at the warped position.
+            // Locked cursor: warp, confirm position and zero delta, then inject the Quartz-style
+            // first post-warp event (warp jump + physical delta (12, -7)) followed by a second
+            // physical delta (5, -3) and verify both backends subtract the warp jump once while
+            // keeping the cursor locked at the warped position.
+            Vector2 beforeLockPoints = ReadMacHostMousePoints();
             Cursor.lockState = CursorLockMode.Locked;
             yield return null;
             yield return null;
             Mouse.current.WarpCursorPosition(new Vector2(200, 110));
             yield return null;
+            Vector2 afterLockPoints = ReadMacHostMousePoints();
             Add("lockedMotion.warped.legacy", V(Input.mousePosition));
             Add("lockedMotion.warped.mouse", V(Mouse.current.position.ReadValue()));
             Add("lockedMotion.warped.delta", V(Mouse.current.delta.ReadValue()));
             Add("lockedMotion.warped.legacyDelta", V(Input.mousePositionDelta));
             Add("lockedMotion.warped.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            int quartzJumpX = Mathf.RoundToInt(afterLockPoints.x - beforeLockPoints.x);
+            int quartzJumpY = Mathf.RoundToInt(beforeLockPoints.y - afterLockPoints.y);
             Vector2 motionDelta = Vector2.zero;
             Vector2 legacyMotionDelta = Vector2.zero;
-            PostMacLockedMouseDelta(12, -7);
+            PostMacLockedMouseDelta(quartzJumpX + 12, quartzJumpY - 7);
             for (int i = 0; i < 15; i++)
             {
                 yield return null;
@@ -528,6 +577,23 @@ public class InputPlatformProbe : MonoBehaviour
             Add("lockedMotion.after.mouse", V(Mouse.current.position.ReadValue()));
             Add("lockedMotion.after.delta", V(motionDelta));
             Add("lockedMotion.after.legacyDelta", V(legacyMotionDelta));
+
+            Vector2 secondDelta = Vector2.zero;
+            Vector2 secondLegacyDelta = Vector2.zero;
+            PostMacLockedMouseDelta(5, -3);
+            for (int i = 0; i < 15; i++)
+            {
+                yield return null;
+                secondDelta += Mouse.current.delta.ReadValue();
+                secondLegacyDelta += (Vector2)Input.mousePositionDelta;
+                if (secondDelta != Vector2.zero && secondLegacyDelta != Vector2.zero) break;
+            }
+            Add("lockedMotion.second.delta", V(secondDelta));
+            Add("lockedMotion.second.legacyDelta", V(secondLegacyDelta));
+            AppendCgTraceMarker("before_unlock");
+            Cursor.lockState = CursorLockMode.None;
+            yield return null;
+            yield return null;
         }
         finally
         {
