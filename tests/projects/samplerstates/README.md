@@ -86,13 +86,15 @@ its packed values (`.mip.generated`). A RenderTextureDescriptor of ARGB4444 fall
 as the RenderTexture constructor does, with the same warning.
 
 Unbound: `run.py check` compares an Unbound capture (`--force-glcore`, or `--force-vulkan` with
-`--device vulkan`) with the device's reference. `residuals.json`, `residuals-vulkan.json` and
-`residuals-metal.json` list the remaining cases and their causes. Texture-owned non-comparing depth state now reads
-stored depth on the measured NVIDIA devices. Vulkan has no remaining scalar residuals; OpenGL
+`--device vulkan`, or Metal on macOS with `--device metal`) with the device's reference.
+`residuals.json`, `residuals-vulkan.json` and `residuals-metal.json` list any remaining cases and
+their causes. Texture-owned non-comparing depth state now reads stored depth on the measured NVIDIA
+devices. Vulkan and Metal have no remaining scalar residuals (Metal uses native 16-bit packed render
+targets and coalesces consecutive draws in the same packed pass, matching 665/665 records); OpenGL
 Core retains six comparison-lane residuals across comparison-only and comparison-plus-Load kernels.
 The mixed compute kernels now compile and their raw Load lanes match in all four cases;
 the mapLinear mixed case matches completely. Current scalar results are OpenGL Core
-639/645 with six declared residuals and Vulkan 645/645.
+639/645 with six declared residuals, Vulkan 645/645, and Metal 665/665.
 D16 uses a normalized 16-bit color copy so its linear filtering keeps the measured depth
 precision. OpenGL Core and Vulkan use native mirror-clamp-to-edge where the device enables it. A depth buffer of 16 bits is stored as 16 bits
 without stencil, as in the Editor.

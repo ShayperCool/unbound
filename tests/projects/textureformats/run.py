@@ -75,6 +75,8 @@ DEVICE = 'opengl'
 VULKAN_CASES = 'rt.partial,rt.readControl,rt.R16_SNorm,rt.R16G16_SNorm,rt.R16G16B16_SNorm,rt.R16G16B16A16_SNorm,rt.A2B10G10R10_UIntPack32,feedback.integer'
 # The Metal reference's cases: reading targets back whatever their ReadPixels usage answers.
 METAL_CASES = 'readback'
+METAL_SIGNED_CASE = 'metalSigned'
+METAL_DEVICES = {'metal': METAL_CASES, 'metal-signed': METAL_SIGNED_CASE}
 MACOS = sys.platform == 'darwin' and platform.machine() == 'arm64'
 
 
@@ -86,19 +88,21 @@ def device_cases():
         return R8_SRGB_CASE
     if DEVICE in RESOLVE_DEVICES:
         return RESOLVE_CASES
-    return {'vulkan': VULKAN_CASES, 'metal': METAL_CASES}.get(DEVICE)
+    if DEVICE in METAL_DEVICES:
+        return METAL_DEVICES[DEVICE]
+    return {'vulkan': VULKAN_CASES}.get(DEVICE)
 
 
 def reference():
     if DEVICE == 'opengl':
         return reference_file(PROBE, 'jsonl')
-    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES:
+    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES or DEVICE in METAL_DEVICES:
         return reference_root(PROBE)/f'{DEVICE}.jsonl'
-    return reference_root(PROBE)/('vulkan-q58.jsonl' if DEVICE == 'vulkan' else 'metal.jsonl')
+    return reference_root(PROBE)/'vulkan-q58.jsonl'
 
 
 def residuals():
-    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES:
+    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES or DEVICE == 'metal-signed':
         return None
     if DEVICE == 'opengl' and sys.platform == 'linux':
         return None
@@ -150,12 +154,20 @@ def capture_problem(directory, publishing=False):
         if values.get('tex.r8srgb.colorSpace') != 'Linear':
             return 'the capture did not run in Linear color space'
         return None
+    if DEVICE == 'metal-signed':
+        if values.get('metalSigned.device') != 'Metal':
+            return 'the capture did not record the Metal device'
+        if values.get('metalSigned.release') != unity_version():
+            return 'the capture did not record the requested Unity release'
+        return None
     if publishing:
         r16_prefixes = tuple(case + '.' for case in R16_CONVERSIONS)
         if any(key.startswith(r16_prefixes) for key in values):
             return 'R16 readback records belong in a dedicated Linux profile'
         if any(key.startswith(R8_SRGB_CASE + '.') for key in values):
             return 'R8 sRGB view records belong in a dedicated Linux profile'
+        if any(key.startswith(METAL_SIGNED_CASE + '.') for key in values):
+            return 'Metal signed/packed records belong in the metal-signed profile'
     return None
 
 
@@ -194,7 +206,7 @@ def r16_capture_problem(values):
 
 
 def editor(work, release):
-    if DEVICE == 'metal':
+    if DEVICE in METAL_DEVICES:
         codes = []
         for repeat in REPEATS:
             project, out = work/'projects'/repeat, work/repeat
@@ -202,7 +214,7 @@ def editor(work, release):
             fresh_output(out)
             codes.append(macos_editor.capture(project, out, ['-executeMethod', 'TexFormatsRunner.Record'],
                                               {'TEXTURE_FORMATS_PROBE_OUT': str(out/OUTPUT),
-                                               'TEXTURE_FORMATS_PROBE_ONLY': METAL_CASES}, timeout=900))
+                                               'TEXTURE_FORMATS_PROBE_ONLY': METAL_DEVICES[DEVICE]}, timeout=900))
             print(repeat, 'exit', codes[-1], capture_problem(out) or 'complete')
         return int(any(codes))
     jobs = []
@@ -253,7 +265,7 @@ def publish(work, append=False):
             shutil.copyfile(first/OUTPUT, target)
         print('published', target)
     target = reference()
-    if DEVICE == 'metal':
+    if DEVICE in METAL_DEVICES:
         if append:
             raise SystemExit('the Metal reference is published whole')
         for repeat in REPEATS:
@@ -310,7 +322,7 @@ def verify(work, release, cases):
     residual_file = residuals()
     if residual_file is not None:
         command.extend(['--residuals', str(residual_file)])
-    if only and DEVICE not in R16_DEVICES and DEVICE not in R8_SRGB_DEVICES and DEVICE not in RESOLVE_DEVICES:
+    if only and DEVICE not in R16_DEVICES and DEVICE not in R8_SRGB_DEVICES and DEVICE not in RESOLVE_DEVICES and DEVICE != 'metal-signed':
         command.extend(['--only', only])
     return subprocess.run(command).returncode
 
@@ -321,7 +333,7 @@ def main():
     parser.add_argument('--cases', choices=('supported', 'all'), default='supported', help='verify: which cases')
     parser.add_argument('--label', required=True)
     parser.add_argument('--release', required=True)
-    parser.add_argument('--device', choices=('opengl', *RESOLVE_DEVICES, 'vulkan', 'metal', *R16_DEVICES, *R8_SRGB_DEVICES), default='opengl')
+    parser.add_argument('--device', choices=('opengl', *RESOLVE_DEVICES, 'vulkan', *METAL_DEVICES, *R16_DEVICES, *R8_SRGB_DEVICES), default='opengl')
     parser.add_argument('--append', action='store_true', help='publish: append new keys, preserving every existing record')
     args = parser.parse_args()
     if not args.label or Path(args.label).name != args.label or args.label in ('.', '..'):
@@ -338,14 +350,17 @@ def main():
             print('textureformats: OpenGL Core resolve profile requires Linux')
             return 0
         parser.error('the OpenGL Core resolve profile runs on Linux')
-    if MACOS and DEVICE != 'metal' and args.mode not in ('unbound', 'verify'):
-        parser.error(f'the {DEVICE} Editor runs on Linux; on macOS record --device metal')
+    if MACOS and DEVICE not in METAL_DEVICES and args.mode not in ('unbound', 'verify'):
+        parser.error(f'the {DEVICE} Editor runs on Linux; on macOS record --device metal or --device metal-signed')
     if MACOS and DEVICE == 'vulkan':
         print('textureformats: macOS has no Vulkan device; checking the Metal reference instead')
         DEVICE = 'metal'
-    if DEVICE == 'metal' and not MACOS:
-        parser.error('--device metal runs on macOS arm64 only')
-    if (DEVICE in ('vulkan', 'metal') or DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES) and args.cases == 'all':
+    if DEVICE in METAL_DEVICES and not MACOS:
+        if DEVICE == 'metal-signed' and args.mode == 'verify':
+            print('textureformats: the metal-signed profile requires macOS arm64')
+            return 0
+        parser.error(f'--device {DEVICE} runs on macOS arm64 only')
+    if (DEVICE in ('vulkan', *METAL_DEVICES) or DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES) and args.cases == 'all':
         parser.error(f'the {DEVICE} reference covers its own cases; --cases all is not recorded')
     os.environ['UNBOUND_PROBE_UNITY_VERSION'] = args.release
     work = run_root(PROBE, args.label)

@@ -2046,6 +2046,220 @@ public static class TexFormatsProbe
         }
     }
 
+    // ------------------------------------------------------------------ Metal signed & packed controls
+
+    /// <summary>Metal 6000.0 signed normalized and signed integer render-target/texture controls
+    /// plus packed render-target switched-blend / copy controls (<c>--device metal-signed</c>,
+    /// prefix <c>metalSigned</c>).</summary>
+    static void MetalSignedControls()
+    {
+        const string root = "metalSigned";
+        Value(root + ".device", Json(SystemInfo.graphicsDeviceType.ToString()));
+        Value(root + ".release", Json(Application.unityVersion));
+
+        // 1. SNorm8 & SNorm16 render targets: clear, sample, ReadPixels & AsyncGPUReadback into
+        //    UNorm8, UNorm16, SNorm8, SNorm16, RGBAFloat (positive, negative, +1.0, out-of-range).
+        var snormRtFormats = new[]
+        {
+            GraphicsFormat.R8_SNorm, GraphicsFormat.R8G8_SNorm, GraphicsFormat.R8G8B8A8_SNorm,
+            GraphicsFormat.B8G8R8A8_SNorm, GraphicsFormat.R16_SNorm, GraphicsFormat.R16G16_SNorm,
+            GraphicsFormat.R16G16B16A16_SNorm,
+        };
+        var readbackDsts = new[]
+        {
+            TextureFormat.RGBA32, TextureFormat.RGBA64,
+            TextureFormat.RGBA32_SIGNED, TextureFormat.RGBA64_SIGNED, TextureFormat.RGBAFloat,
+        };
+        var snormPos = new Color(0.25f, 0.5f, 0.75f, 0.625f);
+        var snormEdge = new Color(-1.25f, -1f, -0.5f, 1f);
+        foreach (var fmt in snormRtFormats)
+        {
+            string key = root + ".rt." + fmt;
+            Support(key, fmt);
+            if (!SystemInfo.IsFormatSupported(fmt, GraphicsFormatUsage.Render)) continue;
+            var rt = Own(new RenderTexture(2, 1, fmt, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            Value(key + ".create", B2(rt.Create()));
+            s_Mat.SetVector("_Color", snormPos);
+            s_Mat.SetVector("_Color2", snormEdge);
+            Graphics.Blit(null, rt, s_Mat, 2);
+            Value(key + ".sample", Sampled(rt, false));
+            foreach (var dst in readbackDsts)
+            {
+                Value(key + ".read." + dst, Logged(() =>
+                {
+                    var t = Own(new Texture2D(2, 1, dst, false, true));
+                    var prev = RenderTexture.active;
+                    RenderTexture.active = rt;
+                    t.ReadPixels(new Rect(0, 0, 2, 1), 0, 0);
+                    t.Apply();
+                    RenderTexture.active = prev;
+                    return Hex(t.GetRawTextureData());
+                }));
+            }
+            Value(key + ".async.own", Logged(() => Readback(AsyncGPUReadback.Request(rt))));
+            foreach (var dst in readbackDsts)
+                Value(key + ".async." + dst, Logged(() => Readback(AsyncGPUReadback.Request(rt, 0, dst))));
+        }
+
+        // 2. Boundary sweep on R8G8B8A8_SNorm and R16G16B16A16_SNorm (exact rounding/shift boundaries).
+        {
+            sbyte[] s8Vals = { -128, -127, -65, -64, -2, -1, 0, 1, 2, 3, 15, 16, 32, 63, 64, 127 };
+            var src8 = Own(new Texture2D(s8Vals.Length, 1, TextureFormat.RGBA32_SIGNED, false, true) { filterMode = FilterMode.Point });
+            var raw8 = new byte[s8Vals.Length * 4];
+            for (int i = 0; i < s8Vals.Length; i++)
+                for (int c = 0; c < 4; c++) raw8[i * 4 + c] = unchecked((byte)s8Vals[i]);
+            src8.LoadRawTextureData(raw8);
+            src8.Apply();
+            var rt8 = Own(new RenderTexture(s8Vals.Length, 1, GraphicsFormat.R8G8B8A8_SNorm, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            rt8.Create();
+            Graphics.Blit(src8, rt8);
+            foreach (var dst in new[] { TextureFormat.RGBA32, TextureFormat.RGB24, TextureFormat.R8, TextureFormat.RGBA64, TextureFormat.RGBA32_SIGNED, TextureFormat.RGBA64_SIGNED })
+            {
+                var t = Own(new Texture2D(s8Vals.Length, 1, dst, false, true));
+                var prev = RenderTexture.active;
+                RenderTexture.active = rt8;
+                t.ReadPixels(new Rect(0, 0, s8Vals.Length, 1), 0, 0);
+                t.Apply();
+                RenderTexture.active = prev;
+                Value(root + ".sweep8.read." + dst, Hex(t.GetRawTextureData()));
+                Value(root + ".sweep8.async." + dst, Readback(AsyncGPUReadback.Request(rt8, 0, dst)));
+            }
+
+            short[] s16Vals = { -32768, -32767, -16384, -130, -129, -1, 0, 1, 64, 65, 129, 130, 192, 193, 16383, 16384, 32702, 32703, 32767 };
+            var src16 = Own(new Texture2D(s16Vals.Length, 1, TextureFormat.RGBA64_SIGNED, false, true) { filterMode = FilterMode.Point });
+            var raw16 = new byte[s16Vals.Length * 8];
+            for (int i = 0; i < s16Vals.Length; i++)
+                for (int c = 0; c < 4; c++) BitConverter.TryWriteBytes(raw16.AsSpan(i * 8 + c * 2, 2), s16Vals[i]);
+            src16.LoadRawTextureData(raw16);
+            src16.Apply();
+            var rt16 = Own(new RenderTexture(s16Vals.Length, 1, GraphicsFormat.R16G16B16A16_SNorm, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            rt16.Create();
+            Graphics.Blit(src16, rt16);
+            foreach (var dst in new[] { TextureFormat.RGBA32, TextureFormat.RGBA64, TextureFormat.RGBA32_SIGNED, TextureFormat.RGBA64_SIGNED })
+            {
+                var t = Own(new Texture2D(s16Vals.Length, 1, dst, false, true));
+                var prev = RenderTexture.active;
+                RenderTexture.active = rt16;
+                t.ReadPixels(new Rect(0, 0, s16Vals.Length, 1), 0, 0);
+                t.Apply();
+                RenderTexture.active = prev;
+                Value(root + ".sweep16.read." + dst, Hex(t.GetRawTextureData()));
+                Value(root + ".sweep16.async." + dst, Readback(AsyncGPUReadback.Request(rt16, 0, dst)));
+            }
+        }
+
+        // 3. Texture2D *_SIGNED: SetPixel, SetPixels32, GetPixel, GetPixels32, LoadRawTextureData (-128/-32768), GPU sample.
+        var texSignedFormats = new[]
+        {
+            (TextureFormat.R8_SIGNED, 1, false), (TextureFormat.RG16_SIGNED, 2, false),
+            (TextureFormat.RGB24_SIGNED, 3, false), (TextureFormat.RGBA32_SIGNED, 4, false),
+            (TextureFormat.R16_SIGNED, 1, true), (TextureFormat.RG32_SIGNED, 2, true),
+            (TextureFormat.RGB48_SIGNED, 3, true), (TextureFormat.RGBA64_SIGNED, 4, true),
+        };
+        foreach (var (tf, ch, is16) in texSignedFormats)
+        {
+            string key = root + ".tex." + tf;
+            var t = Own(new Texture2D(2, 1, tf, false, true) { filterMode = FilterMode.Point });
+            t.SetPixel(0, 0, snormPos);
+            t.SetPixel(1, 0, snormEdge);
+            t.Apply();
+            Value(key + ".setpixel.raw", Hex(t.GetRawTextureData()));
+            Value(key + ".setpixel.get", Texels(t));
+            var p32 = t.GetPixels32();
+            Value(key + ".setpixel.get32", Hex(new byte[] { p32[0].r, p32[0].g, p32[0].b, p32[0].a, p32[1].r, p32[1].g, p32[1].b, p32[1].a }));
+            Value(key + ".setpixel.sample", Sampled(t, false));
+
+            // Raw minimum (-128 / -32768) vs -127 / -32767.
+            var minBytes = new byte[2 * ch * (is16 ? 2 : 1)];
+            for (int c = 0; c < ch; c++)
+            {
+                if (is16)
+                {
+                    BitConverter.TryWriteBytes(minBytes.AsSpan(c * 2, 2), short.MinValue);
+                    BitConverter.TryWriteBytes(minBytes.AsSpan((ch + c) * 2, 2), (short)-32767);
+                }
+                else
+                {
+                    minBytes[c] = 0x80;
+                    minBytes[ch + c] = 0x81;
+                }
+            }
+            t.LoadRawTextureData(minBytes);
+            t.Apply();
+            Value(key + ".minraw.get", Texels(t));
+            Value(key + ".minraw.sample", Sampled(t, false));
+        }
+
+        // SetPixel midpoint rounding & SetPixels32 byte conversion on RGBA32_SIGNED and RGBA64_SIGNED.
+        {
+            float[] mids = { -3.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 3.5f };
+            var t8 = Own(new Texture2D(mids.Length, 1, TextureFormat.RGBA32_SIGNED, false, true));
+            var t16 = Own(new Texture2D(mids.Length, 1, TextureFormat.RGBA64_SIGNED, false, true));
+            for (int i = 0; i < mids.Length; i++)
+            {
+                t8.SetPixel(i, 0, new Color(mids[i] / 127f, 0f, 0f, 0f));
+                t16.SetPixel(i, 0, new Color(mids[i] / 32767f, 0f, 0f, 0f));
+            }
+            Value(root + ".tex.mid8", Hex(t8.GetRawTextureData()));
+            Value(root + ".tex.mid16", Hex(t16.GetRawTextureData()));
+
+            var c32 = new[] { new Color32(0, 1, 2, 3), new Color32(127, 128, 254, 255) };
+            var s8 = Own(new Texture2D(2, 1, TextureFormat.RGBA32_SIGNED, false, true));
+            s8.SetPixels32(c32);
+            Value(root + ".tex.setpixels32.snorm8", Hex(s8.GetRawTextureData()));
+            var s16 = Own(new Texture2D(2, 1, TextureFormat.RGBA64_SIGNED, false, true));
+            s16.SetPixels32(c32);
+            Value(root + ".tex.setpixels32.snorm16", Hex(s16.GetRawTextureData()));
+        }
+
+        // 4. SInt RenderTextures: float-truncating GL.Clear & shader Load.
+        var sintRts = new[]
+        {
+            (GraphicsFormat.R8_SInt, 6), (GraphicsFormat.R8G8B8A8_SInt, 6),
+            (GraphicsFormat.R16_SInt, 8), (GraphicsFormat.R16G16B16A16_SInt, 8),
+            (GraphicsFormat.R32_SInt, 10), (GraphicsFormat.R32G32B32A32_SInt, 10),
+        };
+        foreach (var (fmt, writePass) in sintRts)
+        {
+            string key = root + ".sint." + fmt;
+            var rt = Own(new RenderTexture(2, 1, fmt, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            Value(key + ".create", B2(rt.Create()));
+            Clear(rt, new Color(3f, -2.9f, 1000.5f, 0.5f));
+            s_Load.SetTexture("_IntTex", rt);
+            Graphics.Blit(null, s_Out2, s_Load, 4);
+            Value(key + ".clear.load", Floats(s_Out2));
+            Graphics.Blit(null, rt, s_Mat, writePass);
+            s_Load.SetTexture("_IntTex", rt);
+            Graphics.Blit(null, s_Out2, s_Load, 4);
+            Value(key + ".draw.load", Floats(s_Out2));
+        }
+
+        // 5. Packed 16-bit targets: switched-target blend (quantizes between draws) vs CopyTexture.
+        var dummy = Own(new RenderTexture(2, 1, GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormat.None));
+        dummy.Create();
+        foreach (var fmt in new[]
+        {
+            GraphicsFormat.B4G4R4A4_UNormPack16, GraphicsFormat.R4G4B4A4_UNormPack16,
+            GraphicsFormat.B5G6R5_UNormPack16, GraphicsFormat.R5G6B5_UNormPack16,
+        })
+        {
+            string key = root + ".packed." + fmt;
+            var rt = Own(new RenderTexture(2, 1, fmt, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            var dst = Own(new RenderTexture(2, 1, fmt, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            rt.Create();
+            dst.Create();
+            s_Mat.SetVector("_Color", new Color(0.25f, 0.5f, 0.3f, 0.7f));
+            Graphics.Blit(null, rt, s_Mat, 0);
+            // Switch target so the packed render pass ends and stores quantized values before blending.
+            Clear(dummy, Color.black);
+            s_Mat.SetVector("_Color", new Color(0.1f, 0.2f, 0.3f, 0.5f));
+            Graphics.Blit(null, rt, s_Mat, 1);
+            Value(key + ".switchedBlend.sample", Sampled(rt, false));
+            Graphics.CopyTexture(rt, dst);
+            Value(key + ".copy.sample", Sampled(dst, false));
+        }
+    }
+
     public static void Record()
     {
         Rows.Clear();
@@ -2053,6 +2267,12 @@ public static class TexFormatsProbe
         var requestedCases = s_Only?.Split(',') ?? Array.Empty<string>();
         var readbackCases = new[] { (name: "rt.unorm16Byte", floats: false), (name: "rt.unorm16Readback", floats: true) };
         var device = SystemInfo.graphicsDeviceType;
+        if (device != GraphicsDeviceType.Metal && Array.IndexOf(requestedCases, "metalSigned") >= 0)
+        {
+            Value("fatal", Json($"The requested Metal signed/packed controls require Metal. Active API is {device}."));
+            WriteCapture();
+            return;
+        }
         if (device is not (GraphicsDeviceType.OpenGLCore or GraphicsDeviceType.Vulkan) &&
             (Array.Exists(readbackCases, item => Array.IndexOf(requestedCases, item.name) >= 0) ||
              Array.IndexOf(requestedCases, "tex.r8srgb") >= 0))
@@ -2070,6 +2290,13 @@ public static class TexFormatsProbe
         s_Out1 = Own(new RenderTexture(1, 1, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear));
         try
         {
+            if (Array.IndexOf(requestedCases, "metalSigned") >= 0)
+            {
+                Application.LogCallback log = (message, stack, type) => { if (type != LogType.Log) s_Logs.Add(type + ": " + message); };
+                Application.logMessageReceived += log;
+                try { MetalSignedControls(); }
+                finally { Application.logMessageReceived -= log; }
+            }
             if (Array.IndexOf(requestedCases, "tex.r8srgb") >= 0)
             {
                 R8SrgbViews();

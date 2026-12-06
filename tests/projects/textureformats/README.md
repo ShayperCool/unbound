@@ -268,9 +268,38 @@ target each code over 1023 at 8 bits (512 reads 128/255), from Unbound's store
 `residuals-metal.json` lists the one remaining difference, B10G11R11's alpha into RGBA32 (Unbound
 184/185 on Metal). Shaders sampling a 4444 target read 8-bit values on the Linux devices; a 5-6-5 or 1-5-5-5 target
 keeps its channels' bits there (tests/projects/samplerstates Packed.*, GraphicsDeviceProfile
-PackedTargetsKeepChannelBits); unmeasured on Metal, where Unbound's 8-bit store is sampled.
+PackedTargetsKeepChannelBits). On Metal (`6000.0` measured family on Apple Silicon), Unbound uses
+native 16-bit packed render targets (`B5G6R5Unorm`, `A1BGR5Unorm`, `ABGR4Unorm`) and coalesces
+consecutive draws into the same packed pass, matching 665/665 in `tests/projects/samplerstates`.
 Whether the Vulkan Editor's ReadPixels reads a B8G8R8A8
 target is unmeasured; Unbound keeps refusing every target without ReadPixels usage there.
+
+## Signed formats and packed controls on Metal (`metal-signed`)
+
+`--device metal-signed` runs the `metalSigned.*` controls on macOS arm64 (220 records, two
+byte-identical Unity 6000.0.71f1 macOS Metal Editor captures on an Apple M2 Pro; skips on non-macOS
+in `verify` mode). Other release families remain unmeasured.
+
+- Signed normalized render targets (`R8_SNorm`, `R8G8_SNorm`, `R8G8B8A8_SNorm`, `B8G8R8A8_SNorm`,
+  `R16_SNorm`, `R16G16_SNorm`, `R16G16B16A16_SNorm`): `ReadPixels` and `AsyncGPUReadback` into
+  `UNorm8`, `UNorm16`, `SNorm8`, `SNorm16` and `RGBAFloat` match exact boundary sweeps:
+  - `SNorm8 -> UNorm8`: negative clamps to `0`, positive shifts left by 1 (`127 -> 254`).
+  - `SNorm8 -> UNorm16`: shifts left by 1 into a byte and replicates high/low bytes (`127 -> 0xFEFE`).
+  - `SNorm8 -> SNorm16`: bit-replicates magnitude (`(|s| << 8) | (|s| << 1) | |s|`), negated with `+1`
+    for negative values (`-127 -> -32766`).
+  - `SNorm16 -> UNorm8`: rounds (`(s * 255 + 16383) / 32767`, `64 -> 0`, `65 -> 1`, `32703 -> 255`).
+  - `SNorm16 -> UNorm16`: negative clamps to `0`, positive shifts left by 1 (`32767 -> 0xFFFE`).
+  - `SNorm16 -> SNorm8`: symmetric nearest rounding across `[-32767, 32767] -> [-127, 127]`.
+- `Texture2D.*_SIGNED` (`R8_SIGNED`..`RGBA64_SIGNED`): `SetPixel` rounds ties away from zero except
+  `-0.5 -> 0`; `GetPixel` returns raw `s / 127f` or `s / 32767f` unclamped (`-128 -> -1.007874`,
+  `-32768 -> -1.00003052`); `GetPixels32` uses `SNorm8ToUNorm8` / `SNorm16ToUNorm8`; `SetPixels32`
+  writes `b >> 1` for `SNorm8` and `b << 7` (RGB) / `(b * 257) >> 1` (A) for `SNorm16`; GPU sampling
+  clamps `-128` / `-32768` to `-1` (except `RGB48_SIGNED` which uploads as float on Metal).
+- Signed integer render targets (`R8_SInt`, `R8G8B8A8_SInt`, `R16_SInt`, `R16G16B16A16_SInt`,
+  `R32_SInt`, `R32G32B32A32_SInt`): `GL.Clear` truncates floats to integers clamped to the channel
+  bit width on Metal (rather than reinterpreting IEEE-754 float bits as on Linux OpenGL Core/Vulkan).
+- Packed 16-bit render targets (`B4G4R4A4`, `R4G4B4A4`, `B5G6R5`, `R5G6B5`): switching render target
+  between draws quantizes before blending, and `Graphics.CopyTexture` preserves packed texels.
 
 ## R8 and RG16 sRGB views (`opengl-r8-srgb`, `vulkan-r8-srgb`)
 
