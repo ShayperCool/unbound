@@ -154,3 +154,23 @@ after clearing `excludeLayers`, trigger overlaps, and `Discrete`/`Continuous`/`C
 `ContinuousSpeculative` CCD (including live switching from `Discrete` to `Continuous`, dynamic
 `Discrete` wall penetration vs `ContinuousDynamic`/`ContinuousSpeculative` stopping, and
 prismatic child-link CCD).
+
+The `articulation-nonconvex` profile (32 values from two byte-identical Linux Unity 6000.0.71f1
+batch Editor captures) measures nonconvex `MeshCollider` (`convex = false`) and `TerrainCollider`
+behavior on `ArticulationBody` and `Rigidbody` hierarchies: rejection on movable and immovable
+roots, child links, and child `GameObject`s (no raycast/dynamic hit, `attachedArticulationBody == null`,
+`attachedRigidbody == null`, `GeometryType.Invalid`, empty bounds, exact diagnostic text logged once
+per mesh and re-logged on `sharedMesh` swap), `convex` toggling with automatic `centerOfMass`
+updates, `isTrigger`/`convex` error guards, same-`GameObject` `TerrainCollider` + `ArticulationBody`/
+`Rigidbody` component conflict diagnostics, tree-collider rejection on child `TerrainCollider`s, and
+ancestor disable/re-enable vs shapeless-reparent lifecycle transitions.
+
+The `articulation-topology` profile (66 values from two byte-identical Linux Unity 6000.0.71f1 batch
+Editor captures) measures live joint-type and axis-lock edits (`FixedJoint -> RevoluteJoint ->
+PrismaticJoint` X/Y/Z + `LimitedMotion -> SphericalJoint` 3/2/1 DOFs `-> FixedJoint`, sleeping tree
+wake-up, and all-axes-locked fallback on Revolute/Prismatic/Spherical joints), live hierarchy
+reparenting (`SetParent` detaching a subtree to a movable root, attaching a root/subtree to another
+stepped tree preserving link order, velocity, and built parent anchors, same-tree reparenting with
+`matchAnchors = true` vs `false` controls, and cross-tree reparenting), and runtime `AddComponent`,
+`enabled` toggling, `SetActive`, `DestroyImmediate`, and deferred `Destroy` across `index`, `isRoot`,
+`dofCount`, `GetDofStartIndices`, `GetJointPositions`, `GetDenseJacobian`, and `GetJointGravityForces`.

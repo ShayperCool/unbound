@@ -267,7 +267,7 @@ namespace UnityEngine.Tests
             var localScene = SceneManager.CreateScene("ArtBatchEdge", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
             m_Scenes.Add(localScene);
 
-            // 1. Single locked revolute child (0 total DOFs): GetDriveTargets == 0, SetDriveTargets([]) succeeds.
+            // 1. Single fixed child (0 total DOFs): GetDriveTargets == 0, SetDriveTargets([]) succeeds.
             var lockOnlyRootGo = new GameObject("LockOnlyRoot");
             SceneManager.MoveGameObjectToScene(lockOnlyRootGo, localScene);
             lockOnlyRootGo.AddComponent<BoxCollider>();
@@ -279,8 +279,7 @@ namespace UnityEngine.Tests
             lockOnlyChildGo.transform.localPosition = new Vector3(0f, -1f, 0f);
             lockOnlyChildGo.AddComponent<BoxCollider>();
             var lockOnlyChild = lockOnlyChildGo.AddComponent<ArticulationBody>();
-            lockOnlyChild.jointType = ArticulationJointType.RevoluteJoint;
-            lockOnlyChild.twistLock = ArticulationDofLock.LockedMotion;
+            lockOnlyChild.jointType = ArticulationJointType.FixedJoint;
 
             Assert.Equal(0, lockOnlyChild.dofCount);
             var emptyBuf = new List<float>();
@@ -289,7 +288,15 @@ namespace UnityEngine.Tests
             lockOnlyRoot.SetDriveTargets(new List<float>());
             lockOnlyRoot.SetDriveTargetVelocities(new List<float>());
 
-            // 2. Locked revolute followed by unlocked revolute (1 total DOF): indices align without throwing.
+            // 1b. RevoluteJoint with twistLock == LockedMotion falls back to 1 free twist DOF in 6000.0
+            //     (matches Unity 6000.0.71f1, tests/projects/jointprojection articulation-topology alllocked/*).
+            lockOnlyChild.jointType = ArticulationJointType.RevoluteJoint;
+            lockOnlyChild.twistLock = ArticulationDofLock.LockedMotion;
+            Assert.Equal(1, lockOnlyChild.dofCount);
+            lockOnlyChild.jointType = ArticulationJointType.FixedJoint;
+            Assert.Equal(0, lockOnlyChild.dofCount);
+
+            // 2. Fixed child followed by unlocked revolute (1 total DOF): indices align without throwing.
             var unlockedChildGo = new GameObject("UnlockedChild");
             unlockedChildGo.transform.SetParent(lockOnlyChildGo.transform, false);
             unlockedChildGo.transform.localPosition = new Vector3(0f, -1f, 0f);

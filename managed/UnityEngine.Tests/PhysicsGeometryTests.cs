@@ -336,9 +336,21 @@ namespace UnityEngine.Tests
                 Assert.Equal(GeometryType.Terrain, tcStatic.GeometryHolder.Type);
 
                 terrainBodyGo.AddComponent<Rigidbody>();
-                var tcBody = terrainBodyGo.AddComponent<TerrainCollider>();
-                tcBody.terrainData = td;
-                Assert.Equal(GeometryType.Invalid, tcBody.GeometryHolder.Type);
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    Assert.Null(terrainBodyGo.AddComponent<TerrainCollider>());
+                    var terrainChildGo = new GameObject("GeomTerrainChild");
+                    terrainChildGo.transform.SetParent(terrainBodyGo.transform, false);
+                    var tcBody = terrainChildGo.AddComponent<TerrainCollider>();
+                    tcBody.terrainData = td;
+                    Assert.Equal(GeometryType.Invalid, tcBody.GeometryHolder.Type);
+                }
+                else
+                {
+                    var tcBody = terrainBodyGo.AddComponent<TerrainCollider>();
+                    tcBody.terrainData = td;
+                    Assert.Equal(GeometryType.Invalid, tcBody.GeometryHolder.Type);
+                }
 
                 var wc = go.AddComponent<WheelCollider>();
                 Assert.Equal(GeometryType.Invalid, wc.GeometryHolder.Type);
