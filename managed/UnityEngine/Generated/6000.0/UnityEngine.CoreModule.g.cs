@@ -324,40 +324,12 @@ namespace UnityEngine
     unsafe partial class AsyncInstantiateOperation
     {
         [global::Unbound.Stub] internal static global::System.Threading.CancellationTokenSource s_GlobalCancellation;
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AsyncInstantiateOperation ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperation.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AsyncInstantiateOperation obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperation.BindingsMarshaller.ConvertToNative"); return default; }
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class AsyncInstantiateOperationHelper
     {
         [global::Unbound.Stub] public static global::UnityEngine.Object[] CreateAsyncInstantiateOperationResultArray(global::UnityEngine.AsyncInstantiateOperation op, int size) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperationHelper.CreateAsyncInstantiateOperationResultArray"); return global::System.Array.Empty<global::UnityEngine.Object>(); }
         [global::Unbound.Stub] public AsyncInstantiateOperationHelper() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperationHelper.ctor"); }
-    }
-    unsafe partial class AsyncInstantiateOperation<T>
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AsyncInstantiateOperation<T> ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperation<T>.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AsyncInstantiateOperation<T> obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncInstantiateOperation<T>.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
-    unsafe partial class AsyncOperation
-    {
-        [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;
-        [global::Unbound.Stub] protected AsyncOperation(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncOperation.ctor"); }
-        [global::Unbound.Stub] internal void InvokeCompletionEvent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncOperation.InvokeCompletionEvent"); }
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AsyncOperation ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncOperation.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AsyncOperation asyncOperation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AsyncOperation.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-        public AsyncOperation() { }
     }
     [global::Unbound.Stub]
     internal unsafe partial class AttributeHelperEngine
@@ -593,15 +565,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] public void SetRayTracingAccelerationStructure(int kernelIndex, int nameID, global::UnityEngine.Rendering.RayTracingAccelerationStructure accelerationStructure) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ComputeShader.SetRayTracingAccelerationStructure"); }
         [global::Unbound.Stub] public void SetRayTracingAccelerationStructure(int kernelIndex, string name, global::UnityEngine.Rendering.RayTracingAccelerationStructure accelerationStructure) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ComputeShader.SetRayTracingAccelerationStructure"); }
-    }
-    unsafe partial class Coroutine
-    {
-        [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Coroutine coroutine) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Coroutine.BindingsMarshaller.ConvertToNative"); return default; }
-        }
     }
     [global::Unbound.Stub]
     public unsafe sealed partial class CrashReport
@@ -1349,16 +1312,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] internal static void UpdateGIMaterialsForRenderer(global::UnityEngine.Renderer renderer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RendererExtensions.UpdateGIMaterialsForRenderer"); }
     }
-    unsafe partial class ResourceRequest
-    {
-        [global::Unbound.Stub] protected ResourceRequest(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ResourceRequest.ctor"); }
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.ResourceRequest ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ResourceRequest.BindingsMarshaller.ConvertToManaged"); return default; }
-        }
-        public ResourceRequest() { }
-    }
     unsafe partial class Resources
     {
         [global::Unbound.Stub] internal static T[] ConvertObjects<T>(global::UnityEngine.Object[] rawObjects) where T : global::UnityEngine.Object { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Resources.ConvertObjects"); return global::System.Array.Empty<T>(); }
@@ -1937,10 +1890,6 @@ namespace UnityEngine
         Low = 1,
         Medium = 2,
         High = 3,
-    }
-    unsafe partial class WaitWhile
-    {
-        [global::Unbound.Stub] public WaitWhile(global::System.Func<bool> predicate, global::System.TimeSpan timeout, global::System.Action onTimeout, global::UnityEngine.WaitTimeoutMode timeoutMode = (global::UnityEngine.WaitTimeoutMode)0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.WaitWhile.ctor"); }
     }
     [global::System.Obsolete("iPhone class is deprecated. Please use iOS.Device instead (UnityUpgradable) -> UnityEngine.iOS.Device")]
     [global::Unbound.Stub]

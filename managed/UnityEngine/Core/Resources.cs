@@ -56,7 +56,8 @@ namespace UnityEngine
         public static ResourceRequest LoadAsync(string path, Type type)
         {
             var request = new ResourceRequest { m_Path = path, m_Type = type };
-            request.m_Asset = Load(path, type);
+            var asset = Load(path, type);
+            AsyncOperation.BindState(request, new ResourceRequestState { Asset = asset });
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
         }
@@ -230,11 +231,20 @@ namespace UnityEngine
         public static Object LoadAssetAtPath(string assetPath, Type type) => null;
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class ResourceRequest : AsyncOperation
     {
         internal string m_Path;
         internal Type m_Type;
-        internal Object m_Asset;
+
+        public ResourceRequest() { }
+
+        protected ResourceRequest(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static ResourceRequest ConvertToManaged(IntPtr ptr) => new ResourceRequest(ptr);
+        }
 
         public Object asset => GetResult();
 
@@ -242,13 +252,19 @@ namespace UnityEngine
         {
             // The public result getter remains virtual, including on a zero-constructed request.
             if (Compat.UncreatedObjectWrappersMeasured && m_Path == null) throw new ArgumentNullException("path");
-            return m_Asset;
+            if (TryGetState<ResourceRequestState>() is { } state) return state.Asset;
+            return m_Path != null && m_Type != null ? Resources.Load(m_Path, m_Type) : null;
         }
     }
 }
 
 namespace Unbound.Runtime
 {
+    internal sealed class ResourceRequestState : AsyncOperationState
+    {
+        internal UnityEngine.Object Asset;
+    }
+
     /// <summary>Operations that finish on the next frame, as Unity's asynchronous loads do at best.</summary>
     internal static class AsyncOperations
     {
@@ -271,7 +287,7 @@ namespace Unbound.Runtime
         internal static void CompleteNextFrame(UnityEngine.AsyncOperation op)
         {
             if (!op.HasOperation) UnityEngine.AsyncOperation.Bind(op);
-            op.m_Progress = 0.9f;
+            op.ProgressInternal = 0.9f;
             s_Pending.Add(op);
         }
 

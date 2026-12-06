@@ -166,7 +166,9 @@ namespace UnityEngine
 
         static AssetBundleCreateRequest Request(AssetBundle bundle)
         {
-            var request = AsyncOperation.Bind(new AssetBundleCreateRequest { m_AssetBundle = bundle }, completionProgress: bundle == null ? 0f : 1f);
+            var request = AsyncOperation.BindState(new AssetBundleCreateRequest(),
+                new AssetBundleCreateRequestState { AssetBundle = bundle },
+                completionProgress: bundle == null ? 0f : 1f);
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
         }
@@ -429,7 +431,8 @@ namespace UnityEngine
         static AssetBundleRequest AssetRequest(Func<Object[]> load)
         {
             var objects = load() ?? Array.Empty<Object>();
-            var request = new AssetBundleRequest { m_AllAssets = objects, m_Asset = objects.Length > 0 ? objects[0] : null };
+            var request = AsyncOperation.BindState(new AssetBundleRequest(),
+                new AssetBundleRequestState { AllAssets = objects, Asset = objects.Length > 0 ? objects[0] : null });
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
         }
@@ -510,55 +513,85 @@ namespace UnityEngine
         internal static AssetBundleRecompressOperation RecompressAssetBundleAsync_Internal(string inputPath, string outputPath, BuildCompression method, uint expectedCRC, ThreadPriority priority)
         {
             Debug.LogWarning("Unbound: AssetBundle.RecompressAssetBundleAsync is not supported; the bundle is left as it is.");
-            var op = new AssetBundleRecompressOperation { m_InputPath = inputPath, m_OutputPath = outputPath, m_Result = AssetBundleLoadResult.FailedWrite };
+            var op = AsyncOperation.BindState(new AssetBundleRecompressOperation(),
+                new AssetBundleRecompressState { InputPath = inputPath, OutputPath = outputPath, Result = AssetBundleLoadResult.FailedWrite });
             AsyncOperations.CompleteNextFrame(op);
             return op;
         }
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class AssetBundleCreateRequest : AsyncOperation
     {
-        internal AssetBundle m_AssetBundle;
-
         public AssetBundleCreateRequest() { }
 
-        public AssetBundle assetBundle { get { RequireOperation(); return m_AssetBundle; } }
+        AssetBundleCreateRequest(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AssetBundleCreateRequest ConvertToManaged(IntPtr ptr) => new AssetBundleCreateRequest(ptr);
+            public static IntPtr ConvertToNative(AssetBundleCreateRequest assetBundleCreateRequest) => assetBundleCreateRequest.m_Ptr;
+        }
+
+        public AssetBundle assetBundle => RequireState<AssetBundleCreateRequestState>()?.AssetBundle;
 
         internal void DisableCompatibilityChecks() { }
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class AssetBundleRequest : ResourceRequest
     {
-        internal Object[] m_AllAssets = Array.Empty<Object>();
-
         public AssetBundleRequest() { }
 
-        protected override Object GetResult() { RequireOperation(); return m_Asset; }
+        AssetBundleRequest(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AssetBundleRequest ConvertToManaged(IntPtr ptr) => new AssetBundleRequest(ptr);
+            public static IntPtr ConvertToNative(AssetBundleRequest request) => request.m_Ptr;
+        }
+
+        protected override Object GetResult() => RequireState<AssetBundleRequestState>()?.Asset;
 
         public new Object asset => GetResult();
 
-        public Object[] allAssets { get { RequireOperation(); return m_AllAssets; } }
+        public Object[] allAssets => RequireState<AssetBundleRequestState>()?.AllAssets ?? Array.Empty<Object>();
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class AssetBundleUnloadOperation : AsyncOperation
     {
         public AssetBundleUnloadOperation() { }
 
+        AssetBundleUnloadOperation(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AssetBundleUnloadOperation ConvertToManaged(IntPtr ptr) => new AssetBundleUnloadOperation(ptr);
+            public static IntPtr ConvertToNative(AssetBundleUnloadOperation assetBundleUnloadOperation) => assetBundleUnloadOperation.m_Ptr;
+        }
+
         public void WaitForCompletion() { RequireOperation(); Complete(); }
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
     public partial class AssetBundleRecompressOperation : AsyncOperation
     {
-        internal string m_InputPath, m_OutputPath;
-        internal AssetBundleLoadResult m_Result;
-
         public AssetBundleRecompressOperation() { }
 
-        public string humanReadableResult { get { RequireOperation(); return m_Result.ToString(); } }
-        public string inputPath { get { RequireOperation(); return m_InputPath; } }
-        public string outputPath { get { RequireOperation(); return m_OutputPath; } }
-        public AssetBundleLoadResult result { get { RequireOperation(); return m_Result; } }
-        public bool success { get { RequireOperation(); return m_Result == AssetBundleLoadResult.Success; } }
+        AssetBundleRecompressOperation(IntPtr ptr) : base(ptr) { }
+
+        internal new static partial class BindingsMarshaller
+        {
+            public static AssetBundleRecompressOperation ConvertToManaged(IntPtr ptr) => new AssetBundleRecompressOperation(ptr);
+            public static IntPtr ConvertToNative(AssetBundleRecompressOperation op) => op.m_Ptr;
+        }
+
+        public string humanReadableResult => (RequireState<AssetBundleRecompressState>()?.Result ?? default).ToString();
+        public string inputPath => RequireState<AssetBundleRecompressState>()?.InputPath;
+        public string outputPath => RequireState<AssetBundleRecompressState>()?.OutputPath;
+        public AssetBundleLoadResult result => RequireState<AssetBundleRecompressState>()?.Result ?? default;
+        public bool success => (RequireState<AssetBundleRecompressState>()?.Result ?? default) == AssetBundleLoadResult.Success;
     }
 
     /// <summary>A bundle build's manifest: the bundles, their hashes and dependencies.</summary>
@@ -845,6 +878,29 @@ namespace UnityEngine
         Normal = 3,
         High = 4,
         Maximum = 5,
+    }
+}
+
+namespace Unbound.Runtime
+{
+    using UnityEngine;
+
+    internal sealed class AssetBundleCreateRequestState : AsyncOperationState
+    {
+        internal AssetBundle AssetBundle;
+    }
+
+    internal sealed class AssetBundleRequestState : AsyncOperationState
+    {
+        internal Object Asset;
+        internal Object[] AllAssets = Array.Empty<Object>();
+    }
+
+    internal sealed class AssetBundleRecompressState : AsyncOperationState
+    {
+        internal string InputPath;
+        internal string OutputPath;
+        internal AssetBundleLoadResult Result;
     }
 }
 

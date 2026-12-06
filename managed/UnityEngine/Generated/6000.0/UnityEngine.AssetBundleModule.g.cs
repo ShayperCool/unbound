@@ -7,15 +7,6 @@
 
 namespace UnityEngine
 {
-    unsafe partial class AssetBundleCreateRequest
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AssetBundleCreateRequest ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleCreateRequest.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AssetBundleCreateRequest assetBundleCreateRequest) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleCreateRequest.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
     [global::System.Serializable]
     [global::Unbound.Stub]
     internal unsafe static partial class AssetBundleLoadingCache
@@ -26,33 +17,6 @@ namespace UnityEngine
         internal static uint blockCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleLoadingCache.blockCount"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleLoadingCache.blockCount"); } }
         internal static uint blockSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleLoadingCache.blockSize"); return default; } }
         internal static uint memoryBudgetKB { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleLoadingCache.memoryBudgetKB"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleLoadingCache.memoryBudgetKB"); } }
-    }
-    unsafe partial class AssetBundleRecompressOperation
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AssetBundleRecompressOperation ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleRecompressOperation.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AssetBundleRecompressOperation op) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleRecompressOperation.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
-    unsafe partial class AssetBundleRequest
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AssetBundleRequest ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleRequest.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AssetBundleRequest request) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleRequest.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
-    unsafe partial class AssetBundleUnloadOperation
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.AssetBundleUnloadOperation ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleUnloadOperation.BindingsMarshaller.ConvertToManaged"); return default; }
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.AssetBundleUnloadOperation assetBundleUnloadOperation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.AssetBundleUnloadOperation.BindingsMarshaller.ConvertToNative"); return default; }
-        }
     }
 }
 namespace UnityEngine.Experimental.AssetBundlePatching

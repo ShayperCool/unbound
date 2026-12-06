@@ -135,14 +135,6 @@ namespace UnityEngine.Networking
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Networking.UnityWebRequest unityWebRequest) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.UnityWebRequest.BindingsMarshaller.ConvertToNative"); return default; }
         }
     }
-    unsafe partial class UnityWebRequestAsyncOperation
-    {
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.Networking.UnityWebRequestAsyncOperation ConvertToManaged(global::System.IntPtr ptr) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Networking.UnityWebRequestAsyncOperation.BindingsMarshaller.ConvertToManaged"); return default; }
-        }
-    }
     unsafe partial class UploadHandler
     {
         [global::Unbound.Stub] internal global::System.IntPtr m_Ptr;

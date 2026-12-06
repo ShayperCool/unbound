@@ -193,7 +193,7 @@ namespace UnityEngine.SceneManagement
             if (!request.Load) return;
             try { request.PrepareWork?.Invoke(); }
             catch (Exception e) { Debug.LogException(e); }
-            request.Operation.m_Progress = ReadyProgress;
+            request.Operation.ProgressInternal = ReadyProgress;
         }
 
         internal void Process(int frame)
@@ -253,7 +253,7 @@ namespace UnityEngine.SceneManagement
                 if (request.Forced && frame < request.ForcedFrame) break;
                 if (!request.Forced && request.Load && !request.Operation.allowSceneActivation)
                 {
-                    request.Operation.m_Progress = ReadyProgress;
+                    request.Operation.ProgressInternal = ReadyProgress;
                     break;
                 }
                 Integrate(request);
