@@ -4,7 +4,7 @@ Parity probe for Unity 6000.0.71f1 Shader SubShader selection, tag queries, nega
 
 ## What it records
 
-Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (OpenGL Core; byte-identical `values.jsonl` across both runs, 926 value keys plus completion marker) via `ProbeRunner.Record` (`SHADER_SUBSEL_OUT`). All renderer exclusions use device-independent pragmas (`only_renderers d3d11` or `exclude_renderers glcore vulkan metal`) so the same exclusions apply across OpenGL Core, Vulkan, and Metal:
+Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (OpenGL Core; byte-identical `values.jsonl` across both runs, 1140 value keys plus completion marker) via `ProbeRunner.Record` (`SHADER_SUBSEL_OUT`). All renderer exclusions use device-independent pragmas (`only_renderers d3d11` or `exclude_renderers glcore vulkan metal`) so the same exclusions apply across OpenGL Core, Vulkan, and Metal:
 
 1. **Tag ordering and `Material.GetTag` (`tagOrder.*`)**:
    - `SubTagOrder.shader`: SubShader 0 (LOD 300, untagged for `LaterTag` / `FallOnly`), SubShader 1 (`RenderPipeline=Alpha`, LOD 200, carries `LaterTag`), SubShader 2 (LOD 100, carries `LowTag` and `LaterTag`), plus `Fallback "Probe/SubSel/FallbackBase"` (LOD 50, carries `FallOnly` and `LaterTag`).
@@ -29,9 +29,10 @@ Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (O
    - `SubMixedForward.shader`: excluded `ForwardAdd` pass drops sibling `ForwardBase` pass in the same render path, rejecting SubShader 0 and selecting SubShader 1.
    - `SubMixedShadow.shader`: excluded `ShadowCaster` pass drops only `ShadowCaster`, keeping `ForwardBase` in SubShader 0 (`subshaderCount = 2`, `passCount = 1`).
    - `SubMixedShadowSibling.shader`: excluded `ShadowCaster` pass drops a second runnable `ShadowCaster` sibling while keeping `ForwardBase` (`subshaderCount = 1`, `passCount = 1`).
-   - `SubMixedVertex.shader`: excluded `Vertex` pass rejects its entire SubShader 0 (including a runnable custom pass), selecting SubShader 1.
+   - `SubMixedVertex.shader`, `SubMixedVertexLM.shader`, `SubMixedVertexLMRGBM.shader`: excluded `Vertex`, `VertexLM`, or `VertexLMRGBM` pass rejects its entire SubShader 0 (including a runnable custom pass), selecting SubShader 1.
+   - `SubMixedAlways.shader`, `SubMixedDeferred.shader`, `SubMixedMeta.shader`, `SubMixedMotionVectors.shader`: excluded pass drops a second runnable pass sharing the same `LightMode` while keeping a runnable custom sibling (`subshaderCount = 2`, `passCounts = 1,1`).
+   - `SubMixedPrepass.shader`, `SubMixedPrepassFinal.shader`, `SubMixedSrpDefaultUnlit.shader`, `SubMixedSrp.shader`: excluded pass drops only itself, keeping remaining `PrepassFinal`/`PrepassBase`, `SRPDefaultUnlit`, same-mode custom SRP, and other custom passes.
    - `SubMixedGrabLone.shader`: excluding the only non-grab pass leaves a lone `GrabPass`, rejecting SubShader 0 and selecting SubShader 1.
-   - `SubMixedSrp.shader`: excluded custom SRP `LightMode` pass drops only that pass, keeping a second pass with the same custom `LightMode` and another custom pass (`subshaderCount = 1`, `passCount = 2`).
    - `SubPipeDeadFall.shader` and `SubPipeDeadMissingFall.shader`: runnable SubShader 0 tagged `RenderPipeline="Alpha"` (LOD 200) with a device-excluded Fallback (`SubExclNoFall.shader` with `Fallback Off`, and `SubExclMissingFall.shader` with a missing `Fallback` target; `subshaderCount = 2`, `passCounts = 1,3`); under built-in RP at default LOD the Fallback's error SubShader matches for both queries and draws (`queue = 2000`, `passCount = 3`, magenta), under `"Alpha"` SubShader 0 matches, and under `maximumLOD = -2` neither matches so both queries and explicit-pass draws answer from SubShader 0. Every excluded-shader case also checks `FindPass(GetPassName(0)) == 0`, including `<Unnamed Pass 0>`.
 
 ## Running
@@ -40,4 +41,4 @@ Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (O
 python3 tests/projects/shadersubselection/run.py gate
 ```
 
-Tolerance: `0` (exact match across all 926 keys).
+Tolerance: `0` (exact match across all 1140 keys).
