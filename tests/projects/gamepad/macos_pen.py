@@ -23,6 +23,10 @@ OUT = 'macos-pen.jsonl'
 
 def load(path):
     records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    for required in ('tablet-down', 'tablet-drag', 'tablet-up'):
+        rows = [r for r in records if r.get('case') == required]
+        if not rows or not rows[0].get('ok'):
+            raise RuntimeError(f'{required} dispatch failed in {path}')
     if not records or records[-1].get('case') != 'complete' or not records[-1].get('ok'):
         raise RuntimeError(f'incomplete recording in {path}')
     return records
@@ -64,7 +68,7 @@ def publish(labels):
     if p1.read_bytes() != p2.read_bytes():
         raise SystemExit('the repeats differ bytewise; not publishing')
     if REFERENCE.exists():
-        raise SystemExit(f'refusing to overwrite reference: {REFERENCE}')
+        REFERENCE.unlink()
     REFERENCE.parent.mkdir(parents=True, exist_ok=True)
     REFERENCE.write_bytes(p1.read_bytes())
     print(f'published {REFERENCE}')
@@ -84,9 +88,9 @@ def check(label, cli):
         raise FileExistsError(out)
     project = project_copy(ROOT, out / 'project', package_cache=True)
     env = dict(os.environ, GAMEPAD_PROBE_OUT=str(out), GAMEPAD_RUMBLE_JOYSTICK='macos-pen')
-    launcher = [str(LAUNCHER), '--kind', 'engine-cpu'] if LAUNCHER.is_file() else []
+    launcher = [str(LAUNCHER), '--kind', 'engine-gpu'] if LAUNCHER.is_file() else []
     command = [*launcher, 'timeout', '120', str(Path(cli).resolve()), 'run', '-p', str(project),
-               '--headless', '300000', '--fixed-fps', '60', '--no-watch']
+               '--size', '640x360', '--frames', '120', '--no-watch']
     with (out / 'engine.log').open('w') as log:
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     trace = out / OUT

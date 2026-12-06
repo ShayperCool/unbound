@@ -33,6 +33,12 @@ namespace Unbound.Runtime
         /// unmeasured.</summary>
         internal static bool LegacyPenMeasured => (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>macOS 6000.0.71f1 legacy pen capability main-thread checks
+        /// (tests/projects/gamepad macos_pen.py: Input.stylusTouchSupported and
+        /// Input.touchPressureSupported enforce the main thread). Other platforms and release
+        /// families keep the prior unmeasured behavior.</summary>
+        internal static bool MacPenMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 
