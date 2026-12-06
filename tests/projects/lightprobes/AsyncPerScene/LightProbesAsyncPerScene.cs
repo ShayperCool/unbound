@@ -387,6 +387,30 @@ public class LightProbesAsyncPerScene : MonoBehaviour
         LightProbes.Tetrahedralize();
         Record("part5.shared_ref.after_both_unload_counts", Counts(LightmapSettings.lightProbes));
 
+        // Cross-scene SH/occlusion overwrite control: load Extra, instantiate it, move its 8 probes
+        // onto Main's first 8 probe positions (+0.02 m, < 0.05 m), and verify count, SH and occlusion.
+        var loadECross = SceneManager.LoadSceneAsync("Extra", LoadSceneMode.Additive);
+        while (!loadECross.isDone) yield return null;
+        var extraCross = SceneManager.GetSceneByName("Extra");
+        var extraCrossShared = LightProbes.GetSharedLightProbesForScene(extraCross);
+        float extraProbe0SH = extraCrossShared.bakedProbes[0][0, 0];
+        float mainProbe0SH = mainShared0.bakedProbes[0][0, 0];
+        var extraCrossInst = LightProbes.GetInstantiatedLightProbesForScene(extraCross);
+        var overlapMain = new Vector3[extraCrossInst.countSelf];
+        for (int i = 0; i < overlapMain.Length; i++) overlapMain[i] = mainOrigPos[i] + new Vector3(0.02f, 0f, 0f);
+        extraCrossInst.SetPositionsSelf(overlapMain, true);
+        LightProbes.Tetrahedralize();
+        Record("part5.dup_cross.counts", Counts(LightmapSettings.lightProbes));
+        Record("part5.dup_cross.main_p0_sh", F4(mainProbe0SH));
+        Record("part5.dup_cross.extra_p0_sh", F4(extraProbe0SH));
+        Record("part5.dup_cross.combined_p0_sh", F4(LightmapSettings.lightProbes.bakedProbes[0][0, 0]));
+        var crossOcc = new Vector4[1];
+        LightProbes.CalculateInterpolatedLightAndOcclusionProbes(new[] { mainOrigPos[0] }, null, crossOcc);
+        Record("part5.dup_cross.combined_p0_occ", $"{F4(crossOcc[0].x)} {F4(crossOcc[0].y)} {F4(crossOcc[0].z)} {F4(crossOcc[0].w)}");
+        var unloadECross = SceneManager.UnloadSceneAsync(extraCross);
+        while (!unloadECross.isDone) yield return null;
+        LightProbes.Tetrahedralize();
+
         RestoreLoop();
         string output = s_Out;
         s_Out = null;

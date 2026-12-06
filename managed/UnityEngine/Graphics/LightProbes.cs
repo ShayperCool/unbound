@@ -346,14 +346,16 @@ namespace UnityEngine
             return least switch { 0 => c.N0, 1 => c.N1, _ => c.N2 };
         }
 
+        static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+
         static bool HasOuterMatrix(in Cell c) =>
             (c.R0 != Vector3.zero || c.R1 != Vector3.zero || c.R2 != Vector3.zero || c.T != Vector3.zero)
-            && float.IsFinite(c.R0.x) && float.IsFinite(c.R1.x) && float.IsFinite(c.R2.x) && float.IsFinite(c.T.x);
+            && IsFinite(c.R0) && IsFinite(c.R1) && IsFinite(c.R2) && IsFinite(c.T);
 
         /// <summary>Evaluates an outer cell's precomputed 3x4 polynomial matrix at
         /// <paramref name="p"/> and solves for the ray parameter t (matches the Unity 6000.0.71f1
         /// Editor, tests/projects/lightprobes).</summary>
-        static float OuterRayParameter(in Cell c, Vector3 p)
+        internal static float OuterRayParameter(in Cell c, Vector3 p)
         {
             float c0 = ((c.R0.x * p.x + c.R0.y * p.y) + c.R0.z * p.z) + c.T.x;
             float c1 = ((c.R1.x * p.x + c.R1.y * p.y) + c.R1.z * p.z) + c.T.y;
@@ -369,7 +371,8 @@ namespace UnityEngine
                 double disc = pCoeff * pCoeff * pCoeff + qCoeff * qCoeff;
                 if (disc > 0.0)
                 {
-                    double r = Math.Sqrt(disc) - qCoeff;
+                    double sqrtDisc = Math.Sqrt(disc);
+                    double r = qCoeff > 0.0 ? -(sqrtDisc + qCoeff) : sqrtDisc - qCoeff;
                     double u = r > 0.0 ? Math.Pow(r, OneThird) : r < 0.0 ? -Math.Pow(-r, OneThird) : 0.0;
                     double root = u != 0.0 ? (-a - pCoeff / u) + u : -a;
                     return (float)root;
@@ -657,15 +660,8 @@ namespace UnityEngine
                     Debug.LogError($"Coefficients array must have probeCount ({target.Positions.Length}) elements.");
                     return;
                 }
-                if (Compat.LightProbesRuntimeMeasured)
-                {
-                    if (ReferenceEquals(this, LightmapSettings.lightProbes))
-                        s_RenderSet.SetBaked(value);
-                    else
-                        m_Set.SetBaked(value);
-                    return;
-                }
-                m_Set.SetBaked(value);
+                if (!ReferenceEquals(target, ProbeSet.Empty))
+                    target.SetBaked(value);
             }
         }
 
@@ -713,8 +709,10 @@ namespace UnityEngine
                 Debug.LogError($"LightProbes.SetPositionsSelf failed because the number of positions ({next.Length}) does not match the number of light probes ({m_Self.Positions.Length}).");
                 return false;
             }
-            m_Self.Positions = (Vector3[])next.Clone();
-            m_Self.UpdateBounds();
+            var updated = m_Self.CloneData();
+            updated.Positions = (Vector3[])next.Clone();
+            updated.UpdateBounds();
+            m_Self = updated;
             m_PositionsDirty = true;
             needsRetetrahedralization?.Invoke();
             return true;
@@ -986,9 +984,7 @@ namespace UnityEngine
                 return staged[0].m_Self;
             var sets = new List<ProbeSet>(staged.Count);
             for (int i = 0; i < staged.Count; i++) sets.Add(staged[i].m_Self);
-            var combined = ProbeTetrahedralization.Combine(sets, deduplicate);
-            if (staged.Count == 1) staged[0].m_PositionsDirty = false;
-            return combined;
+            return ProbeTetrahedralization.Combine(sets, deduplicate);
         }
 
         /// <summary>The current probes take those of every loaded scene: a scene's own baked cells
@@ -996,6 +992,7 @@ namespace UnityEngine
         /// tetrahedralized together.</summary>
         static void Retetrahedralize()
         {
+            s_PendingAsync.Clear();
             if (!Compat.LightProbesRuntimeMeasured)
             {
                 var current = LightmapSettings.lightProbes;
@@ -1041,13 +1038,12 @@ namespace UnityEngine
             if (staged.Count == 0)
             {
                 var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
-                var snap = current != null ? current.m_Self.CloneData() : ProbeSet.Empty;
-                s_PendingAsync.Enqueue(Task.FromResult(snap));
+                s_PendingAsync.Enqueue(Task.FromResult(current != null ? current.m_Self : ProbeSet.Empty));
                 return;
             }
             if (staged.Count == 1 && !staged[0].m_PositionsDirty)
             {
-                s_PendingAsync.Enqueue(Task.FromResult(staged[0].m_Self.CloneData()));
+                s_PendingAsync.Enqueue(Task.FromResult(staged[0].m_Self));
                 return;
             }
             var snapshots = new List<ProbeSet>(staged.Count);

@@ -429,7 +429,7 @@ Unity 6000.0 contracts checked for this work:
 ### Async tetrahedralization, per-scene instantiation, active empty scene, and runtime deduplication (`async-perscene.jsonl`)
 
 `AsyncPerScene/LightProbesAsyncPerScene.cs` (`run.py async-perscene`, `run.py async-perscene-publish`,
-`run.py async-perscene-unbound`, compared with `compare_async_perscene.py`) records 71 deterministic
+`run.py async-perscene-unbound`, compared with `compare_async_perscene.py`) records 76 deterministic
 controls from two byte-identical Unity 6000.0.71f1 GPU Editor captures (Renderer: NVIDIA GeForce RTX 4060):
 
 * Active empty scene (`part1.*`): `GetSharedLightProbesForScene` and
@@ -458,11 +458,13 @@ controls from two byte-identical Unity 6000.0.71f1 GPU Editor captures (Renderer
   `Tetrahedralize` picks up +50 m.
 * Runtime deduplication and shared-scene reference counting (`part5.*`): combining two scenes with
   distinct `LightProbes` objects deduplicates probes strictly closer than 0.05 m (0 m and 0.04 m
-  stay at 18 probes / 73 cells; 0.06 m keeps 36 probes). Loading the same shared `LightProbes`
-  object a second time increments its staging reference count without raising
-  `needsRetetrahedralization`, and unloading one copy raises no event until the last copy unloads.
+  stay at 18 probes / 73 cells; 0.06 m keeps 36 probes), and overlapping `Extra` onto `Main` at
+  0.02 m overwrites probe 0's SH with `Extra`'s (`0.4809` -> `0.0301`) while keeping 18 probes / 73
+  cells. Loading the same shared `LightProbes` object a second time increments its staging
+  reference count without raising `needsRetetrahedralization`, and unloading one copy raises no
+  event until the last copy unloads.
 
-Unbound matches 71/71 keys in `async-perscene.jsonl`, 583/625 keys in `probe.jsonl` (all 57600
+Unbound matches 76/76 keys in `async-perscene.jsonl`, 583/625 keys in `probe.jsonl` (all 57600
 pixels of `probe.png` exact; exact `SphericalHarmonicsL2.AddDirectionalLight`, `AmbientMode.Trilight`
 2x2 cubemap projection, outer-cell 3x4 polynomial matrix evaluation with dominant-axis barycentric
 projection, and mean-cell search-start optimization in `ProbeTetrahedralization.Build`; the 42

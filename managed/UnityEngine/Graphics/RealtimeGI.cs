@@ -659,7 +659,8 @@ namespace UnityEngine
                 read = Native.Api.GiReadProbes(scene.Handle, coefficients, scene.ProbeCoefficients.Length);
             if (read <= 0) return;
             ApplyProbes(set, scene.ProbeCoefficients, read);
-            if (LightmapSettings.lightProbes is LightProbes current && current.m_Set != set)
+            var current = LightProbes.CurrentRenderSet;
+            if (!ReferenceEquals(current, ProbeSet.Empty) && !ReferenceEquals(current, set))
                 Warn("probes-not-current", "light probes of a scene loaded beside others are lit by its precomputed realtime GI but are not the current light probes, which keep their own lighting (unmeasured).");
         }
 

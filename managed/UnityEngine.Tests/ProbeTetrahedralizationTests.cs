@@ -490,5 +490,46 @@ namespace Unbound.Tests
                 Assert.True(float.IsFinite(sh[0, 0]));
             }
         }
+
+        [Fact]
+        public void OuterRayParameterHandlesNonCancellingCubicRootsAndNonFiniteMatrixComponents()
+        {
+            // t^3 + 2 = 0 (c0 = 0, c1 = 0, c2 = 2 -> pCoeff = 0, qCoeff = 1): real root is -cbrt(2).
+            var zeroP = new ProbeSet.Cell
+            {
+                I3 = -1,
+                R0 = Vector3.zero,
+                R1 = Vector3.zero,
+                R2 = Vector3.zero,
+                T = new Vector3(0f, 0f, 2f),
+            };
+            Assert.Equal(-MathF.Cbrt(2f), ProbeSet.OuterRayParameter(in zeroP, Vector3.zero), 5);
+
+            // Tiny positive pCoeff with positive qCoeff must not suffer catastrophic cancellation.
+            var tinyP = new ProbeSet.Cell
+            {
+                I3 = -1,
+                R0 = Vector3.zero,
+                R1 = Vector3.zero,
+                R2 = Vector3.zero,
+                T = new Vector3(0f, 3e-6f, 2f),
+            };
+            float tTiny = ProbeSet.OuterRayParameter(in tinyP, Vector3.zero);
+            Assert.InRange(MathF.Abs(tTiny * tTiny * tTiny + 3e-6f * tTiny + 2f), 0f, 1e-5f);
+
+            // A NaN in a non-x component of the outer matrix must fall back cleanly instead of producing NaN weights.
+            var set = new ProbeSet
+            {
+                Positions = Positions,
+                Probes = new UnityEngine.Rendering.SphericalHarmonicsL2[Positions.Length],
+            };
+            for (int i = 0; i < Positions.Length; i++) set.Probes[i][0, 0] = 3f;
+            ProbeTetrahedralization.Build(set);
+            int outerIdx = Array.FindIndex(set.Cells, c => c.I3 < 0);
+            set.Cells[outerIdx].R1 = new Vector3(set.Cells[outerIdx].R1.x, float.NaN, set.Cells[outerIdx].R1.z);
+            int cell = outerIdx;
+            Assert.True(set.Interpolate(new Vector3(8f, 1.3f, 0f), ref cell, out var sh));
+            Assert.True(float.IsFinite(sh[0, 0]));
+        }
     }
 }

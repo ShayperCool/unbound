@@ -69,4 +69,9 @@
 {"k":"part5.shared_ref.after_one_unload_counts","v":"26 18 121 73"}
 {"k":"part5.shared_ref.unload_second_needs_delta","v":"1"}
 {"k":"part5.shared_ref.after_both_unload_counts","v":"18 18 73 73"}
+{"k":"part5.dup_cross.counts","v":"18 18 73 73"}
+{"k":"part5.dup_cross.main_p0_sh","v":"0.4809"}
+{"k":"part5.dup_cross.extra_p0_sh","v":"0.0301"}
+{"k":"part5.dup_cross.combined_p0_sh","v":"0.0301"}
+{"k":"part5.dup_cross.combined_p0_occ","v":"1 1 1 1"}
 {"k":"complete","v":true}

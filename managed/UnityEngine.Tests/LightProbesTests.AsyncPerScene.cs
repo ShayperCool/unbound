@@ -246,10 +246,123 @@ namespace Unbound.Tests
                 LightProbes.ExecuteMainThreadJobs();
                 Assert.Equal(2, done);
                 Assert.Equal(origExtraX0 + 50f, LightmapSettings.lightProbes.positions[8].x, 4);
+
+                // Synchronous Tetrahedralize supersedes any older queued TetrahedralizeAsync.
+                Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(10f, 0f, 0f)), true));
+                LightProbes.TetrahedralizeAsync();
+                Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(30f, 0f, 0f)), true));
+                LightProbes.Tetrahedralize();
+                Assert.Equal(3, done);
+                Assert.Equal(origExtraX0 + 30f, LightmapSettings.lightProbes.positions[8].x, 4);
+                LightProbes.ExecuteMainThreadJobs();
+                Assert.Equal(3, done);
+                Assert.Equal(origExtraX0 + 30f, LightmapSettings.lightProbes.positions[8].x, 4);
             }
             finally
             {
                 LightProbes.tetrahedralizationCompleted -= onDone;
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void SetPositionsSelfDoesNotMutateActiveRenderSetBeforeTetrahedralizeAndSurvivesRepeatedBuilds()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var shared = Tetrahedralized(MainBox, 2f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), shared);
+
+                // Mutating shared directly must NOT alter the live render probes before Tetrahedralize().
+                float origX0 = MainBox[0].x;
+                var scaled = MainBox.Select(p => new Vector3(p.x * 2f + 10f, p.y, p.z)).ToArray();
+                Assert.True(shared.SetPositionsSelf(scaled, true));
+                Assert.Equal(origX0, LightmapSettings.lightProbes.positions[0].x);
+
+                // First and second Tetrahedralize(), plus TetrahedralizeAsync(), must keep rebuilt cells valid.
+                var insideScaled = new Vector3(12f, 1.2f, 0.1f);
+                var outsideScaled = new Vector3(16f, 1.2f, 0.1f);
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    if (pass < 2) LightProbes.Tetrahedralize();
+                    else { LightProbes.TetrahedralizeAsync(); LightProbes.ExecuteMainThreadJobs(); }
+
+                    Assert.Equal(scaled[0].x, LightmapSettings.lightProbes.positions[0].x, 4);
+                    LightProbes.GetInterpolatedProbe(insideScaled, null, out var shIn);
+                    Assert.Equal(2f, shIn[0, 0], 4);
+                    int cell = -1;
+                    Assert.True(LightProbes.CurrentRenderSet.Interpolate(outsideScaled, ref cell, out var shOut));
+                    Assert.True(LightProbes.CurrentRenderSet.IsOuterCell(cell));
+                    Assert.Equal(2f, shOut[0, 0], 4);
+                }
+            }
+            finally
+            {
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void ProxyVolumeAutomaticRefreshSeesTetrahedralizeAndAsyncUpdates()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            var go = new GameObject("LPPV");
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var extraScene = scenes.Loaded("Extra", UniqueScenePath());
+                var main = Tetrahedralized(MainBox, 1f);
+                var extra = Tetrahedralized(Box, 5f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), main);
+
+                go.transform.position = new Vector3(5f, 1.2f, 0.1f);
+                var volume = go.AddComponent<LightProbeProxyVolume>();
+                volume.boundingBoxMode = LightProbeProxyVolume.BoundingBoxMode.Custom;
+                volume.sizeCustom = Vector3.one;
+                volume.resolutionMode = LightProbeProxyVolume.ResolutionMode.Custom;
+                volume.gridResolutionX = volume.gridResolutionY = volume.gridResolutionZ = 1;
+                volume.refreshMode = LightProbeProxyVolume.RefreshMode.Automatic;
+
+                // Before Extra is tetrahedralized, (5, 1.2, 0.1) is outside Main's bounds (ambient).
+                volume.dataFormat = LightProbeProxyVolume.DataFormat.Float;
+                LightProbeProxyVolume.RefreshAll();
+                var props = new Dictionary<int, object>();
+                volume.Apply(props);
+                var texId = Shader.PropertyToID("unity_ProbeVolumeSH");
+                var before = (Texture3D)props[texId];
+                Assert.NotNull(before);
+                float beforeDc = before.GetPixels()[0].a;
+
+                // Activating an empty scene keeps CurrentRenderSet unchanged (no rebuild needed).
+                var emptyScene = scenes.Loaded("EmptyLppv");
+                SceneManager.SetActiveScene(new Scene(emptyScene.Handle));
+                LightProbeProxyVolume.RefreshAll();
+                Assert.Equal(beforeDc, before.GetPixels()[0].a);
+
+                // Combining Extra via TetrahedralizeAsync updates CurrentRenderSet and refreshes Automatic LPPV.
+                SceneManager.SetActiveScene(new Scene(mainScene.Handle));
+                LightProbes.SceneLoaded(extraScene.Handle.Value, NewLightingData(), extra);
+                LightProbes.TetrahedralizeAsync();
+                LightProbes.ExecuteMainThreadJobs();
+                LightProbeProxyVolume.RefreshAll();
+
+                props.Clear();
+                volume.Apply(props);
+                var after = (Texture3D)props[texId];
+                Assert.NotNull(after);
+                float afterDc = after.GetPixels()[0].a;
+                Assert.NotEqual(beforeDc, afterDc);
+                Assert.Equal(5f, afterDc, 3);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
                 LightmapSettings.Reset();
             }
         }
