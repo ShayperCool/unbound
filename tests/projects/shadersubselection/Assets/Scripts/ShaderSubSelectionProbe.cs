@@ -406,7 +406,9 @@ public class ShaderSubSelectionProbe : MonoBehaviour
                 Row(p + ".findPass." + (pn.Length == 0 ? "<empty>" : pn), mat.FindPass(pn));
             if (shader.passCount > 0)
             {
-                Row(p + ".passName0", mat.GetPassName(0));
+                var passName0 = mat.GetPassName(0);
+                Row(p + ".passName0", passName0);
+                Row(p + ".findPass.roundTrip0", mat.FindPass(passName0));
                 Row(p + ".activePass0.LightMode", shader.FindPassTagValue(0, new ShaderTagId("LightMode")));
                 Row(p + ".activePass0.PassRole", shader.FindPassTagValue(0, new ShaderTagId("PassRole")));
             }
@@ -415,18 +417,24 @@ public class ShaderSubSelectionProbe : MonoBehaviour
         }
 
         // Control: runnable SubShader tagged for another pipeline ("Alpha") with a device-excluded
-        // Fallback ("Probe/SubSel/ExclNoFall"), probed under built-in RP, "Alpha", and negative LOD.
-        var pipeDead = Shader.Find("Probe/SubSel/PipeDeadFall");
-        Row("excluded.PipeDeadFall.found", pipeDead != null);
-        if (pipeDead != null)
+        // Fallback (both ending at Fallback Off and ending at a missing Fallback name), probed
+        // under built-in RP, "Alpha", and negative LOD.
+        foreach (var (shortName, shaderName, ownPass) in new[]
         {
+            ("PipeDeadFall", "Probe/SubSel/PipeDeadFall", "PipeDeadP0"),
+            ("PipeDeadMissingFall", "Probe/SubSel/PipeDeadMissingFall", "PipeDeadMissingP0"),
+        })
+        {
+            var pipeDead = Shader.Find(shaderName);
+            Row("excluded." + shortName + ".found", pipeDead != null);
+            if (pipeDead == null) continue;
             var prevPipe = Shader.globalRenderPipeline;
             var mat = new Material(pipeDead);
             try
             {
-                Row("excluded.PipeDeadFall.isSupported", pipeDead.isSupported);
-                Row("excluded.PipeDeadFall.subshaderCount", pipeDead.subshaderCount);
-                Row("excluded.PipeDeadFall.passCounts", string.Join(",", Enumerable.Range(0, pipeDead.subshaderCount).Select(i => pipeDead.GetPassCountInSubshader(i))));
+                Row("excluded." + shortName + ".isSupported", pipeDead.isSupported);
+                Row("excluded." + shortName + ".subshaderCount", pipeDead.subshaderCount);
+                Row("excluded." + shortName + ".passCounts", string.Join(",", Enumerable.Range(0, pipeDead.subshaderCount).Select(i => pipeDead.GetPassCountInSubshader(i))));
                 foreach (var (label, pipe, lod) in new[]
                 {
                     ("builtin", "", -1),
@@ -437,14 +445,16 @@ public class ShaderSubSelectionProbe : MonoBehaviour
                 {
                     Shader.globalRenderPipeline = pipe;
                     pipeDead.maximumLOD = lod;
-                    var p = "excluded.PipeDeadFall." + label;
+                    var p = "excluded." + shortName + "." + label;
                     Row(p + ".queue", pipeDead.renderQueue);
                     Row(p + ".passCount", pipeDead.passCount);
                     Row(p + ".mat.passCount", mat.passCount);
                     Row(p + ".tag.SubId.noFb", mat.GetTag("SubId", false, "def"));
                     Row(p + ".tag.SubId.fb", mat.GetTag("SubId", true, "def"));
-                    Row(p + ".findPass.PipeDeadP0", mat.FindPass("PipeDeadP0"));
-                    Row(p + ".passName0", mat.GetPassName(0));
+                    Row(p + ".findPass." + ownPass, mat.FindPass(ownPass));
+                    var passName0 = mat.GetPassName(0);
+                    Row(p + ".passName0", passName0);
+                    Row(p + ".findPass.roundTrip0", mat.FindPass(passName0));
                     Row(p + ".activePass0.LightMode", pipeDead.FindPassTagValue(0, new ShaderTagId("LightMode")));
                     Row(p + ".drawn", Drawn(mat));
                 }
