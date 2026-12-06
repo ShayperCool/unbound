@@ -14,7 +14,7 @@ REPO = ROOT.parents[2]
 sys.path.insert(0, str(REPO / 'tests'))
 import macos_editor  # noqa: E402
 from probe_paths import project_copy, run_root, unity_version  # noqa: E402
-from rumble_and_joystick import compare  # noqa: E402
+from rumble_and_joystick import compare_values  # noqa: E402
 
 RELEASE = '6000.0.71f1'
 REF_DIR = ROOT / 'Reference' / f'unity-{RELEASE}'
@@ -59,6 +59,30 @@ PROFILES = {
 }
 
 
+def compare(mode, expected, actual):
+    """Compare all expected and actual rows, reporting every mismatch and trailing row."""
+    errors = []
+    if len(expected) != len(actual):
+        errors.append(f'{mode}: expected {len(expected)} rows, got {len(actual)}')
+    common = min(len(expected), len(actual))
+    for i in range(common):
+        want, got = expected[i], actual[i]
+        case = want.get('case', f'row[{i}]')
+        errors.extend(compare_values(f'{mode}.{case}', want, got))
+    for i in range(common, len(expected)):
+        want = expected[i]
+        case = want.get('case', f'row[{i}]')
+        errors.append(f'{mode}.{case}: missing row {want!r}')
+    for i in range(common, len(actual)):
+        got = actual[i]
+        case = got.get('case', f'row[{i}]')
+        errors.append(f'{mode}.{case}: extra row {got!r}')
+    for err in errors:
+        print('DIFF', err)
+    print(f'{mode}: {len(expected)} rows, {len(errors)} failures')
+    return len(errors)
+
+
 def set_active_input_handler(project, handler):
     settings = Path(project) / 'ProjectSettings' / 'ProjectSettings.asset'
     text = settings.read_text(encoding='utf-8')
@@ -84,7 +108,7 @@ def load(profile_name, path):
     elif profile_name == 'inputsystem':
         for required in (
             'ev-prox-in', 'ev-tip-down', 'ev-barrel', 'ev-tip-up',
-            'ev-eraser-prox', 'ev-eraser-down', 'ev-prox-out', 'ev-post-rset-tip',
+            'ev-interleaved', 'ev-eraser-down', 'ev-prox-out', 'ev-post-rset-tip',
         ):
             rows = [r for r in records if r.get('case') == required]
             if not rows or not rows[0].get('ok'):

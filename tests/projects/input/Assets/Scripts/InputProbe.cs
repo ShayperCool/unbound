@@ -25,8 +25,9 @@ public class InputProbe : MonoBehaviour
     public PlayerInput unityEventsPlayer;
     public PlayerInput csharpPlayer;
 
-    /// <summary>The last frame recorded.</summary>
+    /// <summary>The last frame recorded (overridable via INPUT_PROBE_END_FRAME for startup-only captures).</summary>
     public const int EndFrame = 300;
+    static int s_EndFrame = EndFrame;
 
     /// <summary>A scripted input step: at <see cref="frame"/> (Time.frameCount) the input is seen.
     /// Positions are game-view pixels from the top left of a 960x540 screen.</summary>
@@ -97,6 +98,8 @@ public class InputProbe : MonoBehaviour
 
     void Awake()
     {
+        if (int.TryParse(Environment.GetEnvironmentVariable("INPUT_PROBE_END_FRAME"), out int customEnd) && customEnd > 0)
+            s_EndFrame = customEnd;
         Application.targetFrameRate = 60;
         QualitySettings.vSyncCount = 0;
         var type = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("ProbeDriver")).FirstOrDefault(t => t != null);
@@ -116,7 +119,7 @@ public class InputProbe : MonoBehaviour
 
     static void FrameStart()
     {
-        if (Time.frameCount > EndFrame) return;
+        if (Time.frameCount > s_EndFrame) return;
         var rational = Time.timeAsRational;
         ProbeLog.Add("frame", "realtime", ProbeLog.F(Time.realtimeSinceStartupAsDouble), "unscaled", ProbeLog.F(Time.unscaledTimeAsDouble),
             "time", ProbeLog.F(Time.timeAsDouble), "rational", ProbeLog.Q($"{rational.Count}/{rational.Ticks.Numerator}/{rational.Ticks.Denominator}"),
@@ -149,7 +152,7 @@ public class InputProbe : MonoBehaviour
 
         InputSystem.onBeforeUpdate += () =>
         {
-            if (Time.frameCount <= EndFrame) ProbeLog.Add("update", "type", ProbeLog.Q(InputState.currentUpdateType.ToString()), "fixed", Time.inFixedTimeStep ? "true" : "false");
+            if (Time.frameCount <= s_EndFrame) ProbeLog.Add("update", "type", ProbeLog.Q(InputState.currentUpdateType.ToString()), "fixed", Time.inFixedTimeStep ? "true" : "false");
         };
         InputSystem.onEvent += OnEvent;
         InputSystem.onDeviceChange += (device, change) =>
@@ -206,7 +209,7 @@ public class InputProbe : MonoBehaviour
 
     static bool OnInputForUI(object ev)
     {
-        if (Time.frameCount <= EndFrame) ProbeLog.Add("inputForUI", "event", ProbeLog.Q(ev.ToString()));
+        if (Time.frameCount <= s_EndFrame) ProbeLog.Add("inputForUI", "event", ProbeLog.Q(ev.ToString()));
         return false;
     }
 
@@ -397,7 +400,7 @@ public class InputProbe : MonoBehaviour
     void Update()
     {
         int frame = Time.frameCount;
-        if (frame > EndFrame)
+        if (frame > s_EndFrame)
         {
             if (!m_Done)
             {

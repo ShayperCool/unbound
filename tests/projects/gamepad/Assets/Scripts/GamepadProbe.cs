@@ -258,6 +258,7 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacCG)] static extern uint CGMainDisplayID();
     [DllImport(MacCG)] static extern MacCGRect CGDisplayBounds(uint display);
     [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, MacCGPoint pos, uint mouseButton);
+    [DllImport(MacCG)] static extern void CGEventPostToPid(int pid, IntPtr ev);
     [DllImport(MacCG)] static extern void CGEventSetType(IntPtr ev, uint type);
     [DllImport(MacCG)] static extern void CGEventSetTimestamp(IntPtr ev, ulong timestamp);
     [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
@@ -279,11 +280,14 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] [return: MarshalAs(UnmanagedType.I1)] static extern bool MacSendBoolPtr(IntPtr obj, IntPtr sel, IntPtr a1);
     [DllImport("/usr/lib/libSystem.B.dylib")] static extern ulong clock_gettime_nsec_np(int clockId);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGRect MacSendRect(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern double MacSendDouble(IntPtr obj, IntPtr sel);
 
     bool m_MacDownReceived;
     bool m_MacUpReceived;
     InputAction[] m_PenActions;
     Vector2 m_PenPeakDelta;
+    Vector2 m_PenPosBase;
+    Vector2 m_MacPixelsPerPoint = Vector2.one;
 
     void OnGUI()
     {
@@ -320,12 +324,31 @@ public class GamepadProbe : MonoBehaviour
             }
             if (foundRect)
             {
-                // Aim below the GameView toolbar into the Play Mode viewport.
+                // Aim at the center of the GameView render target when available.
                 var center = new MacCGPoint
                 {
                     X = gameRect.x + gameRect.width * 0.5,
                     Y = gameRect.y + Math.Min(gameRect.height - 20.0, Math.Max(60.0, gameRect.height * 0.6)),
                 };
+                var gvType = typeof(UnityEditor.EditorWindow).Assembly.GetType("UnityEditor.GameView");
+                if (gvType != null)
+                {
+                    var views = Resources.FindObjectsOfTypeAll(gvType);
+                    if (views.Length > 0 && views[0] is UnityEditor.EditorWindow gv)
+                    {
+                        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                        var tProp = gvType.GetProperty("targetInView", flags);
+                        if (tProp?.GetValue(gv) is Rect targetInView
+                            && targetInView.width > 1f && targetInView.height > 1f)
+                        {
+                            center = new MacCGPoint
+                            {
+                                X = gv.position.x + targetInView.x + targetInView.width * 0.5,
+                                Y = gv.position.y + targetInView.y + targetInView.height * 0.5,
+                            };
+                        }
+                    }
+                }
                 IntPtr windows = MacSendPtr(nsApp, sel_registerName("windows"));
                 ulong count = windows != IntPtr.Zero ? MacSendULong(windows, sel_registerName("count")) : 0;
                 for (ulong i = 0; i < count; i++)
@@ -504,6 +527,55 @@ public class GamepadProbe : MonoBehaviour
         }
     }
 
+    static Vector2 MacPixelsPerPoint(IntPtr win)
+    {
+        double backing = win != IntPtr.Zero ? MacSendDouble(win, sel_registerName("backingScaleFactor")) : 1.0;
+        if (backing <= 0.0) backing = 1.0;
+        bool isUnbound = typeof(Camera).Assembly.GetType("Unbound.Runtime.FrameBuilder") != null;
+#if UNITY_EDITOR
+        if (!isUnbound)
+        {
+            var gvType = typeof(UnityEditor.EditorWindow).Assembly.GetType("UnityEditor.GameView");
+            if (gvType != null)
+            {
+                var views = Resources.FindObjectsOfTypeAll(gvType);
+                if (views.Length > 0)
+                {
+                    var prop = gvType.GetProperty("targetInView", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    if (prop != null && prop.GetValue(views[0]) is Rect target && target.width > 1f && target.height > 1f)
+                        return new Vector2(Screen.width / target.width, Screen.height / target.height);
+                }
+            }
+        }
+#endif
+        return new Vector2((float)backing, (float)backing);
+    }
+
+    static bool PostMacRegularMouseMoved(double offsetX, double offsetY, double dx, double dy)
+    {
+        IntPtr nsAppClass = objc_getClass("NSApplication");
+        IntPtr nsEventClass = objc_getClass("NSEvent");
+        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
+        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
+        if (nsApp == IntPtr.Zero) return false;
+        double screenH = CGDisplayBounds(CGMainDisplayID()).H;
+        if (!TryFindMacTargetWindow(nsApp, screenH, out IntPtr win, out MacCGPoint basePt)) return false;
+        long winNum = MacSendLong(win, sel_registerName("windowNumber"));
+        if (winNum <= 0) return false;
+        var pt = new MacCGPoint { X = basePt.X + offsetX, Y = basePt.Y + offsetY };
+        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, 5 /*MouseMoved*/, pt, 0);
+        if (cgEv == IntPtr.Zero) return false;
+        try
+        {
+            CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
+            CGEventSetIntegerValueField(cgEv, 4, (long)dx);
+            CGEventSetIntegerValueField(cgEv, 5, (long)dy);
+            CGEventPostToPid(System.Diagnostics.Process.GetCurrentProcess().Id, cgEv);
+            return true;
+        }
+        finally { CFRelease(cgEv); }
+    }
+
     static bool PostMacTabletProximity(bool entering, int pointingDeviceType)
     {
         IntPtr nsAppClass = objc_getClass("NSApplication");
@@ -521,7 +593,6 @@ public class GamepadProbe : MonoBehaviour
         {
             CGEventSetType(cgEv, 24); // kCGEventTabletProximity
             CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
-            CGEventSetIntegerValueField(cgEv, 51, winNum);
             CGEventSetIntegerValueField(cgEv, 38, entering ? 1 : 0); // kCGTabletProximityEventEnterProximity
             CGEventSetIntegerValueField(cgEv, 37, pointingDeviceType); // kCGTabletProximityEventPointerType
             IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
@@ -529,13 +600,13 @@ public class GamepadProbe : MonoBehaviour
             if (MacSendULong(nsEv, sel_registerName("type")) != 24) return false;
             if (MacSendBool(nsEv, sel_registerName("isEnteringProximity")) != entering) return false;
             if ((int)MacSendULong(nsEv, sel_registerName("pointingDeviceType")) != pointingDeviceType) return false;
-            MacSendVoidPtrBool(nsApp, sel_registerName("postEvent:atStart:"), nsEv, false);
+            CGEventPostToPid(System.Diagnostics.Process.GetCurrentProcess().Id, cgEv);
             return true;
         }
         finally { CFRelease(cgEv); }
     }
 
-    static bool PostMacTabletPoint(int buttons, double pressure, double tiltX, double tiltY, double rotation, double dx, double dy)
+    bool PostMacTabletPoint(int buttons, double pressure, double tiltX, double tiltY, double rotation, double dx, double dy, double offsetX = 0.0, double offsetY = 0.0)
     {
         IntPtr nsAppClass = objc_getClass("NSApplication");
         IntPtr nsEventClass = objc_getClass("NSEvent");
@@ -544,14 +615,13 @@ public class GamepadProbe : MonoBehaviour
         if (nsApp == IntPtr.Zero) return false;
         double screenH = CGDisplayBounds(CGMainDisplayID()).H;
         if (!TryFindMacTargetWindow(nsApp, screenH, out IntPtr win, out MacCGPoint basePt)) return false;
-        long winNum = MacSendLong(win, sel_registerName("windowNumber"));
-        if (winNum <= 0) return false;
-        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, 5 /*MouseMoved*/, basePt, 0);
+        m_MacPixelsPerPoint = MacPixelsPerPoint(win);
+        var pt = new MacCGPoint { X = basePt.X + offsetX, Y = basePt.Y + offsetY };
+        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, 5 /*MouseMoved*/, pt, 0);
         if (cgEv == IntPtr.Zero) return false;
         try
         {
             CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
-            CGEventSetIntegerValueField(cgEv, 51, winNum);
             CGEventSetIntegerValueField(cgEv, 7, 1);         // kCGEventMouseSubtypeTabletPoint
             CGEventSetIntegerValueField(cgEv, 4, (long)dx);  // kCGMouseEventDeltaX
             CGEventSetIntegerValueField(cgEv, 5, (long)dy);  // kCGMouseEventDeltaY
@@ -563,7 +633,7 @@ public class GamepadProbe : MonoBehaviour
             IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
             if (nsEv == IntPtr.Zero) return false;
             if (MacSendShort(nsEv, sel_registerName("subtype")) != 1) return false;
-            MacSendVoidPtrBool(nsApp, sel_registerName("postEvent:atStart:"), nsEv, false);
+            CGEventPostToPid(System.Diagnostics.Process.GetCurrentProcess().Id, cgEv);
             return true;
         }
         finally { CFRelease(cgEv); }
@@ -670,7 +740,7 @@ public class GamepadProbe : MonoBehaviour
             $"\"workerMousePos\":{J(WorkerCall(() => { _ = Input.mousePosition; }))}");
     }
 
-    string MacPenStateSnapshot(bool recordPeakDelta)
+    string MacPenStateSnapshot(bool recordPeakDelta, bool recordPosDelta = false)
     {
         var pen = Pen.current;
         if (pen == null) return "null";
@@ -679,7 +749,15 @@ public class GamepadProbe : MonoBehaviour
         var delta = pen.delta.ReadValue();
         var tilt = pen.tilt.ReadValue();
         var peakPart = recordPeakDelta ? $"\"peakDelta\":[{F(m_PenPeakDelta.x)},{F(m_PenPeakDelta.y)}]," : "";
-        return $"{{\"posChanged\":{B(pos != Vector2.zero)},\"posZero\":{B(pos == Vector2.zero)},{peakPart}" +
+        var posDeltaPart = "";
+        if (recordPosDelta)
+        {
+            var rel = pos - m_PenPosBase;
+            float dxPt = m_MacPixelsPerPoint.x > 0f ? rel.x / m_MacPixelsPerPoint.x : rel.x;
+            float dyPt = m_MacPixelsPerPoint.y > 0f ? rel.y / m_MacPixelsPerPoint.y : rel.y;
+            posDeltaPart = $"\"posDeltaPt\":[{F(Mathf.Round(dxPt * 2f) * 0.5f)},{F(Mathf.Round(dyPt * 2f) * 0.5f)}],";
+        }
+        return $"{{\"posChanged\":{B(pos != Vector2.zero)},\"posZero\":{B(pos == Vector2.zero)},{posDeltaPart}{peakPart}" +
                $"\"settledDelta\":[{F(delta.x)},{F(delta.y)}],\"tilt\":[{F(tilt.x)},{F(tilt.y)}]," +
                $"\"pressure\":{F(pen.pressure.ReadValue())},\"twist\":{F(pen.twist.ReadValue())}," +
                $"\"tip\":{B(pen.tip.isPressed)},\"press\":{B(pen.press.isPressed)},\"eraser\":{B(pen.eraser.isPressed)}," +
@@ -711,41 +789,54 @@ public class GamepadProbe : MonoBehaviour
                 break;
             case 10:
                 m_PenPeakDelta = Vector2.zero;
-                Record("ev-tip-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.75, 0.25, -0.5, 90.0, 8, -4))}");
+                Record("ev-tip-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.75, 0.25, -0.5, 90.0, 8, -4, 0.0, 0.0))}");
                 break;
             case 13:
+                if (curPen != null) m_PenPosBase = curPen.position.ReadValue();
                 Record("state-tip-down", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: true)}");
                 break;
             case 14:
                 m_PenPeakDelta = Vector2.zero;
-                Record("ev-barrel", $"\"ok\":{B(PostMacTabletPoint(7, 0.5, -0.25, 0.5, 180.0, 4, 4))}");
+                Record("ev-barrel", $"\"ok\":{B(PostMacTabletPoint(7, 0.5, -0.25, 0.5, 180.0, 4, 4, 30.0, -20.0))}");
                 break;
             case 17:
-                Record("state-barrel", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: true)}");
+                Record("state-barrel", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: true, recordPosDelta: true)}");
                 break;
             case 18:
                 m_PenPeakDelta = Vector2.zero;
-                Record("ev-tip-up", $"\"ok\":{B(PostMacTabletPoint(0, 0.0, 0.0, 0.0, 0.0, 0, 0))}");
+                Record("ev-tip-up", $"\"ok\":{B(PostMacTabletPoint(0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0))}");
                 break;
             case 21:
-                Record("state-tip-up", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                Record("state-tip-up", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false, recordPosDelta: true)}");
                 break;
             case 22:
-                Record("ev-eraser-prox", $"\"ok\":{B(PostMacTabletProximity(true, 3))}");
+            {
+                // Interleave a regular MouseMoved, a pen-mode TabletPoint at a second distinct
+                // target point (-16, +10 pt), and an eraser-enter TabletProximity in one frame to
+                // verify strict FIFO ordering across mouse and tablet events.
+                m_PenPeakDelta = Vector2.zero;
+                bool okMouse = PostMacRegularMouseMoved(15.0, -10.0, 6.0, -4.0);
+                bool okPoint = PostMacTabletPoint(1, 0.4, 0.2, -0.3, 45.0, 0, 0, -16.0, 10.0);
+                bool okEraserProx = PostMacTabletProximity(true, 3);
+                Record("ev-interleaved", $"\"ok\":{B(okMouse && okPoint && okEraserProx)}");
                 break;
+            }
             case 25:
-                Record("ev-eraser-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.6, 0.1, 0.2, 270.0, 0, 0))}");
+                Record("state-interleaved", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false, recordPosDelta: true)}");
                 break;
-            case 28:
-                Record("state-eraser-down", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+            case 26:
+                Record("ev-eraser-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.6, 0.1, 0.2, 270.0, 0, 0, 30.0, -20.0))}");
                 break;
             case 29:
+                Record("state-eraser-down", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false, recordPosDelta: true)}");
+                break;
+            case 30:
                 Record("ev-prox-out", $"\"ok\":{B(PostMacTabletProximity(false, 3))}");
                 break;
-            case 32:
+            case 33:
                 Record("state-prox-out", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
                 break;
-            case 33:
+            case 34:
             {
                 long rc = -99;
                 if (Pen.current != null)
@@ -756,17 +847,17 @@ public class GamepadProbe : MonoBehaviour
                 Record("ev-rset", $"\"rc\":{rc}");
                 break;
             }
-            case 36:
+            case 37:
                 Record("state-after-rset", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
                 break;
-            case 37:
+            case 38:
                 m_PenPeakDelta = Vector2.zero;
-                Record("ev-post-rset-tip", $"\"ok\":{B(PostMacTabletPoint(1, 0.5, 0.0, 0.0, 0.0, 0, 0))}");
+                Record("ev-post-rset-tip", $"\"ok\":{B(PostMacTabletPoint(1, 0.5, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0))}");
                 break;
-            case 40:
-                Record("state-post-rset-tip", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+            case 41:
+                Record("state-post-rset-tip", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false, recordPosDelta: true)}");
                 break;
-            case 42:
+            case 43:
                 Record("complete", "\"ok\":true");
                 Finish("macos-pen-inputsystem.jsonl");
                 break;

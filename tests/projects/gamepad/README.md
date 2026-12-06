@@ -119,8 +119,11 @@ independent byte-identical macOS Editor captures):
   main thread and `UnityException` on worker threads), and live posted Cocoa tablet events
   (`NSEventTypeTabletProximity` enter/leave for pen and eraser, `NSEventSubtypeTabletPoint` tip,
   barrel1/barrel2, pressure, tilt with negated Y, rotation normalized by `/ 360.0` to `twist`,
-  scaled `delta` `(dx * 0.25, dy * -0.25)` resetting to `[0, 0]` on the next frame, eraser routing,
-  `'RSET'` clearing both state and eraser mode, and post-`'RSET'` tip routing).
+  scaled `delta` `(dx * 0.25, dy * -0.25)` resetting to `[0, 0]` on the next frame, exact
+  Retina-scaled position deltas across distinct target points `[30, 20]` and `[-16, -10]` pt,
+  same-frame interleaved regular `MouseMoved` + pen-mode `TabletPoint` + eraser `TabletProximity`
+  FIFO ordering, eraser routing, `'RSET'` clearing both state and eraser mode, and post-`'RSET'`
+  tip routing).
 - `batch-h1` (`Reference/unity-6000.0.71f1/macos-pen-batch-h1.jsonl`, `-batchmode`,
   `activeInputHandler == 1`), `legacy-only` (`macos-pen-legacy-only.jsonl`, `-batchmode`,
   `activeInputHandler == 0`), and `both-batch` (`macos-pen-both-batch.jsonl`, `-batchmode`,

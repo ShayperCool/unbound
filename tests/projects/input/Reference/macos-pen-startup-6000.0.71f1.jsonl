@@ -1,0 +1,16 @@
+{"k":"meta","unity":"6000.0.71f1","inputSystem":"1.19.0"}
+{"k":"device","id":3,"name":"Pen","layout":"Pen","native":true,"description":"{\n    \"interface\": \"OSX\",\n    \"type\": \"Pen\",\n    \"product\": \"\",\n    \"serial\": \"\",\n    \"version\": \"\",\n    \"manufacturer\": \"\",\n    \"capabilities\": \"\"\n}","usages":"","canRunInBackground":false,"enabled":true,"updateBeforeRender":false,"stateSize":52}
+{"k":"ioctl","device":"Pen","type":"QENB","result":-1,"payload":"false"}
+{"k":"ioctl","device":"Pen","type":"QRIB","result":-1,"payload":"false"}
+{"k":"ioctl","device":"Pen","type":"KBLT","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"DIMS","result":-1,"payload":"[0,0]"}
+{"k":"ioctl","device":"Pen","type":"SMPL","result":-1,"payload":"0"}
+{"k":"ioctl","device":"Pen","type":"EWPS","result":-1,"payload":"[100,100]"}
+{"k":"ioctl","device":"Pen","type":"SYNC","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"ZZZZ","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"IMEM","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"IMEM-off","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"IMEP","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"ENBL","result":-1,"payload":""}
+{"k":"ioctl","device":"Pen","type":"RSET","result":1,"payload":""}
+{"f":1,"k":"deviceChange","device":"Pen","change":"SoftReset"}

@@ -24,12 +24,15 @@ public static class ProbeRunner
         {
             if (state == PlayModeStateChange.EnteredPlayMode) ProbeLog.Add("playMode", "state", ProbeLog.Q(state.ToString()));
         };
-        if (Environment.GetEnvironmentVariable("INPUT_PROBE_DRIVE") != "1" || Application.isBatchMode) return;
-        if (SessionState.GetBool("InputProbe.finished", false) && !EditorApplication.isPlayingOrWillChangePlaymode)
+        if (Environment.GetEnvironmentVariable("INPUT_PROBE_DRIVE") == "1" || Environment.GetEnvironmentVariable("INPUT_PROBE_MAC_STARTUP") == "1")
         {
-            EditorApplication.delayCall += () => EditorApplication.Exit(0);
-            return;
+            if (SessionState.GetBool("InputProbe.finished", false) && !EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                EditorApplication.delayCall += () => EditorApplication.Exit(0);
+                return;
+            }
         }
+        if (Environment.GetEnvironmentVariable("INPUT_PROBE_DRIVE") != "1" || Application.isBatchMode) return;
         if (!EditorApplication.isPlayingOrWillChangePlaymode)
             EditorApplication.delayCall += Begin;
     }
@@ -60,6 +63,17 @@ public static class ProbeRunner
         EditorApplication.update += wait;
     }
 
+    public static void RecordMacPenStartup()
+    {
+        PlayerSettings.runInBackground = true;
+        Application.runInBackground = true;
+        EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
+        PlayModeWindow.SetCustomRenderingResolution(960, 540, "Probe");
+        PlayModeWindow.SetPlayModeFocused(true);
+        EditorApplication.isPaused = false;
+        EditorApplication.EnterPlaymode();
+    }
+
     static void Enter()
     {
         EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
@@ -82,6 +96,19 @@ public static class ProbeDriver
 
     public static void Install()
     {
+        if (Environment.GetEnvironmentVariable("INPUT_PROBE_MAC_STARTUP") == "1")
+        {
+            InputProbe.finished = () =>
+            {
+                SessionState.SetBool("InputProbe.finished", true);
+                EditorApplication.playModeStateChanged += state =>
+                {
+                    if (state == PlayModeStateChange.EnteredEditMode) EditorApplication.Exit(0);
+                };
+                EditorApplication.ExitPlaymode();
+            };
+            return;
+        }
         if (Environment.GetEnvironmentVariable("INPUT_PROBE_DRIVE") != "1") return;
         Guess();
         InputProbe.driver = Play;

@@ -500,24 +500,27 @@ def recipes(release):
     # EditorGUIUtility.systemCopyBuffer reads the clipboard; its reference is an empty one.
     R['editorui'] = classic('EDITORUI_PROBE_OUT', 'out', [*headless, '--fixed-fps', '60'], verdict='exit',
                             private_display=True)
-    gamepad = ('"$UNBOUND" run -p "$UNBOUND_PROBE_PROJECT" --headless 300000 --fixed-fps 60')
-    R['gamepad'] = [Step('engine', ['sg', 'input', '-c', gamepad], launcher_kind='engine-cpu',
-                         env={'UNBOUND': '{cli}', 'UNBOUND_PROBE_PROJECT': '{project}',
-                              'GAMEPAD_PROBE_OUT': '{work}/out'}),
-                    py('compare.py', ref('gamepad.jsonl'), '{work}/out/gamepad.jsonl'),
-                    Step('driver', ['sg', 'input', '-c',
-                                    '"$GAMEPAD_PYTHON" "$GAMEPAD_HAT_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
-                         env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_HAT_DRIVER': '{probe}/legacy_hats.py',
-                              'GAMEPAD_RUN_LABEL': '{label}'}),
-                    Step('driver', ['sg', 'input', '-c',
-                                    '"$GAMEPAD_PYTHON" "$GAMEPAD_EXTRA_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
-                         env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_EXTRA_DRIVER': '{probe}/rumble_and_joystick.py',
-                              'GAMEPAD_RUN_LABEL': '{label}'}),
-                    Step('driver', ['sg', 'input', '-c',
-                                    '"$GAMEPAD_PYTHON" "$GAMEPAD_PEN_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
-                         env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_PEN_DRIVER': '{probe}/linux_pen.py',
-                              'GAMEPAD_RUN_LABEL': '{label}'}),
-                    driver('macos_pen.py', 'check', '--label', '{label}')]
+    if sys.platform == 'darwin':
+        R['gamepad'] = [driver('macos_pen.py', 'check', '--label', '{label}')]
+    else:
+        gamepad = ('"$UNBOUND" run -p "$UNBOUND_PROBE_PROJECT" --headless 300000 --fixed-fps 60')
+        R['gamepad'] = [Step('engine', ['sg', 'input', '-c', gamepad], launcher_kind='engine-cpu',
+                             env={'UNBOUND': '{cli}', 'UNBOUND_PROBE_PROJECT': '{project}',
+                                  'GAMEPAD_PROBE_OUT': '{work}/out'}),
+                        py('compare.py', ref('gamepad.jsonl'), '{work}/out/gamepad.jsonl'),
+                        Step('driver', ['sg', 'input', '-c',
+                                        '"$GAMEPAD_PYTHON" "$GAMEPAD_HAT_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
+                             env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_HAT_DRIVER': '{probe}/legacy_hats.py',
+                                  'GAMEPAD_RUN_LABEL': '{label}'}),
+                        Step('driver', ['sg', 'input', '-c',
+                                        '"$GAMEPAD_PYTHON" "$GAMEPAD_EXTRA_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
+                             env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_EXTRA_DRIVER': '{probe}/rumble_and_joystick.py',
+                                  'GAMEPAD_RUN_LABEL': '{label}'}),
+                        Step('driver', ['sg', 'input', '-c',
+                                        '"$GAMEPAD_PYTHON" "$GAMEPAD_PEN_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
+                             env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_PEN_DRIVER': '{probe}/linux_pen.py',
+                                  'GAMEPAD_RUN_LABEL': '{label}'}),
+                        driver('macos_pen.py', 'check', '--label', '{label}')]
     R['avoidance'] = []
     for config in sorted((PROJECTS/'avoidance/Configs').glob('*.txt')):
         scene = ['--scene', 'Assets/Scenes/Walls.unity'] if config.stem.startswith('walls-') else []

@@ -33,6 +33,13 @@ public static class ProbeRunner
         if (!UnityEngine.Application.isBatchMode)
         {
             PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
+            PlayModeWindow.SetCustomRenderingResolution(640, 360, "GamepadProbe");
+            var gvType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
+            if (gvType != null)
+            {
+                var gv = EditorWindow.GetWindow(gvType);
+                if (gv != null) gv.maximized = true;
+            }
             PlayModeWindow.SetPlayModeFocused(true);
         }
         EditorApplication.isPaused = false;

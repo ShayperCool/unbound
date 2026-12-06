@@ -32,6 +32,10 @@ written.
 RationalTime's native arithmetic, `Reference/fileids-6000.0.71f1.jsonl`
 (`-executeMethod ProbeSetup.MeasureFileIds`) the file ids of the `.inputactions` importer's objects;
 the managed tests (`managed/UnityEngine.Tests/InputTests.cs`) check Unbound against both.
+`Reference/macos-pen-startup-6000.0.71f1.jsonl` (`macos_pen_startup.py`) records the built-in macOS
+`Pen` startup device, 13 IOCTL responses, and frame-1 `SoftReset` from two identical macOS 6000.0.71f1
+Editor runs; on macOS, `compare.py` asserts those measured records alongside the Linux reference for
+6000.0 captures.
 
 ## Unbound
 

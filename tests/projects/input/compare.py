@@ -15,6 +15,7 @@ action's time is the time of the event that triggered it (a hold performs at its
 the hold time, which must fall in the frame the hold performs in).
 """
 import json
+from pathlib import Path
 import sys
 
 FIRST_FRAME = 4
@@ -148,47 +149,35 @@ def compare(reference, unbound):
             out = [r for r in out if "event" not in r]
         return out
 
-    # On macOS 6000.0 (measured in tests/projects/gamepad macos_pen.py), the native input layer
-    # also reports the built-in OSX Pen device (id 3, stateSize 52, RSET=1, SoftReset on Play
-    # mode entry) while Mouse/Keyboard stay as measured on Linux. When comparing against the Linux
-    # reference on macOS, assert those exact measured Pen records rather than ignoring them.
-    macos_pen_overlay = sys.platform == "darwin" and not any(
-        r.get("k") == "device" and r.get("name") == "Pen" for r in reference
+    # On macOS 6000.0, the native input layer also reports the built-in OSX Pen device while
+    # Mouse/Keyboard stay as measured on Linux (AGENTS.md). When running on macOS against the
+    # Linux 6000.0 reference, derive the expected Pen startup device, 13 IOCTL answers, and
+    # frame-1 SoftReset directly from the committed 2x-verified macOS 6000.0.71f1 Editor capture
+    # (`Reference/macos-pen-startup-6000.0.71f1.jsonl`).
+    ref_meta = next((r for r in reference if r.get("k") == "meta"), {})
+    ref_unity = ref_meta.get("unity", "")
+    macos_pen_ref_path = Path(__file__).resolve().parent / "Reference" / "macos-pen-startup-6000.0.71f1.jsonl"
+    macos_pen_overlay = (
+        sys.platform == "darwin"
+        and ref_unity.startswith("6000.0.")
+        and not any(r.get("k") == "device" and r.get("name") == "Pen" for r in reference)
     )
-    macos_pen_device = {
-        "k": "device",
-        "id": 3,
-        "name": "Pen",
-        "layout": "Pen",
-        "native": True,
-        "description": "{\n    \"interface\": \"OSX\",\n    \"type\": \"Pen\",\n    \"product\": \"\",\n    \"serial\": \"\",\n    \"version\": \"\",\n    \"manufacturer\": \"\",\n    \"capabilities\": \"\"\n}",
-        "usages": "",
-        "canRunInBackground": False,
-        "enabled": True,
-        "updateBeforeRender": False,
-        "stateSize": 52,
-    }
-    macos_pen_ioctls = [
-        {"k": "ioctl", "device": "Pen", "type": "QENB", "result": -1, "payload": "false"},
-        {"k": "ioctl", "device": "Pen", "type": "QRIB", "result": -1, "payload": "false"},
-        {"k": "ioctl", "device": "Pen", "type": "KBLT", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "DIMS", "result": -1, "payload": "[0,0]"},
-        {"k": "ioctl", "device": "Pen", "type": "SMPL", "result": -1, "payload": "0"},
-        {"k": "ioctl", "device": "Pen", "type": "EWPS", "result": -1, "payload": "[100,100]"},
-        {"k": "ioctl", "device": "Pen", "type": "SYNC", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "ZZZZ", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "IMEM", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "IMEM-off", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "IMEP", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "ENBL", "result": -1, "payload": ""},
-        {"k": "ioctl", "device": "Pen", "type": "RSET", "result": 1, "payload": ""},
-    ]
+    macos_pen_devices = []
+    macos_pen_ioctls = []
+    macos_pen_changes = []
+    if macos_pen_overlay:
+        if not macos_pen_ref_path.is_file():
+            raise FileNotFoundError(f"missing macOS 6000.0 Pen startup reference: {macos_pen_ref_path}")
+        pen_ref = load(macos_pen_ref_path)
+        macos_pen_devices = [r for r in pen_ref if r.get("k") == "device"]
+        macos_pen_ioctls = [r for r in pen_ref if r.get("k") == "ioctl"]
+        macos_pen_changes = [r for r in pen_ref if r.get("k") == "deviceChange"]
 
     for kind in STARTUP:
         a = startup(reference, kind)
         if macos_pen_overlay:
             if kind == "device":
-                a = a + [macos_pen_device]
+                a = a + macos_pen_devices
             elif kind == "ioctl":
                 a = a + macos_pen_ioctls
         b = startup(unbound, kind)
@@ -202,11 +191,11 @@ def compare(reference, unbound):
         kinds = ("update", "lateUpdate", "deviceChange", "playMode", "selected", "ui")
         return [strip(r, ()) for r in records if r["k"] in kinds and r["f"] <= 2]
     a, b = first_frames(reference), first_frames(unbound)
-    if macos_pen_overlay:
-        kb_reset = {"f": 1, "k": "deviceChange", "device": "Keyboard", "change": "HardReset"}
-        if kb_reset in a:
-            idx = a.index(kb_reset) + 1
-            a = a[:idx] + [{"f": 1, "k": "deviceChange", "device": "Pen", "change": "SoftReset"}] + a[idx:]
+    if macos_pen_overlay and macos_pen_changes:
+        play_mode = {"f": 1, "k": "playMode", "state": "EnteredPlayMode"}
+        if play_mode in a:
+            idx = a.index(play_mode)
+            a = a[:idx] + macos_pen_changes + a[idx:]
     if a != b:
         problems.append(f"first frames: Editor {json.dumps(a)} / Unbound {json.dumps(b)}")
     for name, records in (("Editor", reference), ("Unbound", unbound)):
