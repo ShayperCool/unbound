@@ -1342,6 +1342,31 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
                 DestroyImmediate(ps.gameObject);
             }
 
+            // Small nonzero velocities and near-parallel +Z/-Z velocities preserve orientation (vs zero/exact-Z fallback)
+            foreach (var (vTag, vel) in new[]
+            {
+                ("smallY1e8", new Vector3(0f, 1e-8f, 0f)),
+                ("smallY1e6", new Vector3(0f, 1e-6f, 0f)),
+                ("nearZpos", new Vector3(1e-5f, 2e-5f, 1f)),
+                ("nearZneg", new Vector3(1e-5f, 2e-5f, -1f)),
+                ("exactZpos", new Vector3(0f, 0f, 1f)),
+                ("exactZneg", new Vector3(0f, 0f, -1f)),
+            })
+            {
+                var ps = MakeSystem("bakemesh_vel_edge_" + vTag, (s, r) =>
+                {
+                    var m = s.main; m.startSpeed = 0f; m.startSize = 2f;
+                    r.renderMode = ParticleSystemRenderMode.Billboard;
+                    r.alignment = ParticleSystemRenderSpace.Velocity;
+                });
+                Emit(ps, Vector3.zero, vel, size: 2f, seed: 445u);
+                var mesh = new Mesh();
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(mesh, cam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh("bakemesh.billVelocity.edge." + vTag, mesh);
+                DestroyImmediate(mesh);
+                DestroyImmediate(ps.gameObject);
+            }
+
             // 2l. Spherical normalDirection blend across World, Velocity, View, Horizontal and Vertical with zero and nonzero pivot
             var sphereCases = new (string, ParticleSystemRenderMode, ParticleSystemRenderSpace, Vector3)[]
             {
