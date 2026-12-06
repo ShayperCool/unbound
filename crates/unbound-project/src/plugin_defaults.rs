@@ -84,10 +84,21 @@ pub struct Entry {
 /// The importer settings the Editor gives a plug-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defaults {
+    /// A native `AudioPlugin*` / `libAudioPlugin*` library defaults to Load on startup (`isPreloaded: 1`),
+    /// matching the Unity 6000.0.71f1 Editor.
+    pub preloaded: bool,
     /// A package's plug-in may be overridden by one of the same name in the project.
     pub overridable: bool,
     /// In ordinal order of their platforms, as the Editor writes them.
     pub entries: Vec<Entry>,
+}
+
+/// Whether `path`'s file name uses Unity's case-insensitive `audioplugin` prefix (with or without
+/// a leading `lib`).
+fn is_audio_plugin_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let trimmed = name.strip_prefix("lib").unwrap_or(&name);
+    trimmed.starts_with("audioplugin")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +324,7 @@ pub fn defaults(path: &str, managed: bool, android_module: bool) -> Option<Defau
     }
     entries.sort_by(|a, b| a.platform.cmp(b.platform));
     Some(Defaults {
+        preloaded: !managed && is_audio_plugin_file(path),
         overridable: parts.first() == Some(&"Packages"),
         entries,
     })
@@ -342,9 +354,10 @@ impl Entry {
 impl Defaults {
     /// The PluginImporter section of a `.meta` as the Editor writes it with these settings.
     pub fn section(&self) -> String {
-        let mut out = String::from(
-            "PluginImporter:\n  externalObjects: {}\n  serializedVersion: 3\n  iconMap: {}\n  \
-             executionOrder: {}\n  defineConstraints: []\n  isPreloaded: 0\n",
+        let mut out = format!(
+            "PluginImporter:\n  externalObjects: {{}}\n  serializedVersion: 3\n  iconMap: {{}}\n  \
+             executionOrder: {{}}\n  defineConstraints: []\n  isPreloaded: {}\n",
+            self.preloaded as u8
         );
         out.push_str(&format!(
             "  isOverridable: {}\n  isExplicitlyReferenced: 0\n  validateReferences: 1\n  platformData:\n",
@@ -950,5 +963,36 @@ mod tests {
         )
         .unwrap();
         assert!(!section_holds_only_defaults(&user_data, &found));
+    }
+
+    #[test]
+    fn audioplugin_native_libraries_default_to_preloaded() {
+        for path in [
+            "Assets/Plugins/macOS/AudioPluginSpatial.bundle",
+            "Assets/Plugins/macOS/libAudioPluginSpatial.bundle",
+            "Assets/Plugins/macOS/audiopluginLower.bundle",
+            "Assets/Plugins/macOS/AudioPluginSpatial.dylib",
+            "Assets/Plugins/macOS/libAudioPluginSpatial.dylib",
+            "Assets/Plugins/macOS/LIBAudioPluginUpper.dylib",
+            "Assets/Plugins/x86_64/libAudioPluginSpatial.so",
+            "Assets/Plugins/x86_64/AudioPluginWin.dll",
+        ] {
+            let d = defaults(path, false, false).expect(path);
+            assert!(d.preloaded, "{path} should default to isPreloaded: 1");
+            assert!(d.section().contains("isPreloaded: 1\n"), "{path}");
+        }
+        for path in [
+            "Assets/Plugins/macOS/NonPrefix.bundle",
+            "Assets/Plugins/macOS/libNonPrefix.dylib",
+            "Assets/Plugins/x86_64/libNonPrefix.so",
+        ] {
+            let d = defaults(path, false, false).expect(path);
+            assert!(!d.preloaded, "{path} should default to isPreloaded: 0");
+            assert!(d.section().contains("isPreloaded: 0\n"), "{path}");
+        }
+        // Managed assemblies never default to preloaded even with an AudioPlugin prefix.
+        let managed = defaults("Assets/Plugins/AudioPluginManaged.dll", true, false).unwrap();
+        assert!(!managed.preloaded);
+        assert!(managed.section().contains("isPreloaded: 0\n"));
     }
 }

@@ -106,21 +106,6 @@ pub fn native_plugin(file: &Path, path: &str) -> Option<Plugin> {
     Some(native_plugin_from_meta(file, path, &meta))
 }
 
-/// Whether a native plugin's importer loads it on startup ("Load on startup", `isPreloaded`):
-/// the Editor loads it before Play mode, before any script calls it.
-pub fn native_plugin_preloaded(file: &Path) -> bool {
-    let Ok(meta) = std::fs::read_to_string(format!("{}.meta", file.display())) else {
-        return false;
-    };
-    let Ok(meta) = unbound_yaml::parse_value(&meta) else {
-        return false;
-    };
-    meta.get("PluginImporter")
-        .and_then(|importer| importer.get("isPreloaded"))
-        .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
-        .is_some_and(|value| value != 0)
-}
-
 /// [`native_plugin`] from a `.meta` already read.
 pub fn native_plugin_from_meta(file: &Path, path: &str, meta: &Value) -> Plugin {
     let (importer, settings_defaulted) = importer_settings(meta, path, false);
@@ -173,6 +158,16 @@ impl Plugin {
     /// CPU.
     pub fn loads_in_editor(&self) -> bool {
         self.compatible_with("Editor") && self.editor_machine_allowed()
+    }
+
+    /// Whether the plugin's importer loads it on startup ("Load on startup", `isPreloaded`):
+    /// explicit `isPreloaded` from its `.meta`, else the Editor's default (`true` for native
+    /// `AudioPlugin*` / `libAudioPlugin*` libraries whose `.meta` has no platform settings).
+    pub fn is_preloaded(&self) -> bool {
+        self.importer
+            .get("isPreloaded")
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+            .is_some_and(|value| value != 0)
     }
 
     /// Whether the plugin's Editor settings allow this machine: its OS (`OS: Linux|OSX|AnyOS`) and
@@ -464,5 +459,44 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         assert_eq!(native_library_file(&file), Some(file.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn native_plugin_preloaded_uses_explicit_setting_else_audioplugin_default() {
+        let guid_only = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let explicit_zero = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nPluginImporter:\n  isPreloaded: 0\n  platformData:\n    Editor:\n      enabled: 1\n",
+        )
+        .unwrap();
+        let explicit_platforms_no_key = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nPluginImporter:\n  platformData:\n    Editor:\n      enabled: 1\n",
+        )
+        .unwrap();
+        let explicit_one = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nPluginImporter:\n  isPreloaded: 1\n  platformData:\n    Editor:\n      enabled: 1\n",
+        )
+        .unwrap();
+
+        let p = |path: &str, meta: &Value| {
+            native_plugin_from_meta(Path::new(path), path, meta).is_preloaded()
+        };
+        assert!(p("Assets/Plugins/macOS/AudioPluginTest.bundle", &guid_only));
+        assert!(p(
+            "Assets/Plugins/macOS/libAudioPluginTest.dylib",
+            &guid_only
+        ));
+        assert!(!p("Assets/Plugins/macOS/NonPrefix.bundle", &guid_only));
+        assert!(!p(
+            "Assets/Plugins/macOS/AudioPluginTest.bundle",
+            &explicit_zero
+        ));
+        assert!(!p(
+            "Assets/Plugins/macOS/AudioPluginTest.dylib",
+            &explicit_platforms_no_key
+        ));
+        assert!(p("Assets/Plugins/macOS/NonPrefix.bundle", &explicit_one));
     }
 }
