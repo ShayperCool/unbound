@@ -516,7 +516,8 @@ def recipes(release):
                     Step('driver', ['sg', 'input', '-c',
                                     '"$GAMEPAD_PYTHON" "$GAMEPAD_PEN_DRIVER" check --label "$GAMEPAD_RUN_LABEL"'],
                          env={'GAMEPAD_PYTHON': '{python}', 'GAMEPAD_PEN_DRIVER': '{probe}/linux_pen.py',
-                              'GAMEPAD_RUN_LABEL': '{label}'})]
+                              'GAMEPAD_RUN_LABEL': '{label}'}),
+                    driver('macos_pen.py', 'check', '--label', '{label}')]
     R['avoidance'] = []
     for config in sorted((PROJECTS/'avoidance/Configs').glob('*.txt')):
         scene = ['--scene', 'Assets/Scenes/Walls.unity'] if config.stem.startswith('walls-') else []
