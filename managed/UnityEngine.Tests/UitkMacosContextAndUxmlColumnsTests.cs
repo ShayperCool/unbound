@@ -14,6 +14,9 @@ using Xunit;
 //   [measured] tests/projects/uitkmacoscontext (Unity 6000.0.71f1 Editor, uxml & macos profiles).
 namespace UnityEngine.Tests
 {
+    [UxmlElement("CustomAliasMlv")]
+    public partial class TestAliasMultiColumnView : MultiColumnListView { }
+
     [Collection("UXML custom controls")]
     public class UitkMacosContextAndUxmlColumnsTests
     {
@@ -569,6 +572,41 @@ namespace UnityEngine.Tests
             var dupSortCloneLogs = CaptureLogs(() => dupSortVta.CloneTree(new VisualElement()));
             Assert.Equal(2, dupSortImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions")));
             Assert.Empty(dupSortCloneLogs);
+
+            // Self-referencing header-template / cell-template imports and clones silently without recursing.
+            VisualTreeAsset selfVta = null;
+            var selfImportLogs = CaptureLogs(() => selfVta = ImportUxml("SelfTemplateRef", @"
+                <ui:MultiColumnListView name=""mlv"">
+                    <ui:Columns>
+                        <ui:Column name=""self"" header-template=""SelfTemplateRef.uxml"" cell-template=""project://database/Assets/UI/SelfTemplateRef.uxml"" />
+                    </ui:Columns>
+                </ui:MultiColumnListView>"));
+            var selfRoot = new VisualElement();
+            var selfCloneLogs = CaptureLogs(() => selfVta.CloneTree(selfRoot));
+            var selfMlv = selfRoot.Q<MultiColumnListView>("mlv");
+            Assert.Single(selfMlv.columns);
+            Assert.Null(selfMlv.columns[0].headerTemplate);
+            Assert.Null(selfMlv.columns[0].makeHeader);
+            Assert.Null(selfMlv.columns[0].cellTemplate);
+            Assert.Null(selfMlv.columns[0].makeCell);
+            Assert.Empty(selfImportLogs);
+            Assert.Empty(selfCloneLogs);
+
+            // Custom [UxmlElement] alias subclass of MultiColumnListView emits the same duplicate warnings on import.
+            VisualTreeAsset aliasVta = null;
+            var aliasImportLogs = CaptureLogs(() => aliasVta = ImportUxml("AliasDupCols", @"
+                <UnityEngine.Tests.CustomAliasMlv name=""mlv"">
+                    <ui:Columns><ui:Column name=""a"" /></ui:Columns>
+                    <ui:Columns><ui:Column name=""b"" /></ui:Columns>
+                </UnityEngine.Tests.CustomAliasMlv>"));
+            var aliasRoot = new VisualElement();
+            var aliasCloneLogs = CaptureLogs(() => aliasVta.CloneTree(aliasRoot));
+            var aliasMlv = aliasRoot.Q<TestAliasMultiColumnView>("mlv");
+            Assert.NotNull(aliasMlv);
+            Assert.Single(aliasMlv.columns);
+            Assert.Equal("a", aliasMlv.columns[0].name);
+            Assert.Equal(2, aliasImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns")));
+            Assert.Empty(aliasCloneLogs);
         }
 
         [Fact]
