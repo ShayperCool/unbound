@@ -307,6 +307,8 @@ fn tags_are_stored_as_unity_stores_them() {
     assert_eq!(canonical_tags(tags.iter()), want);
     // The canonical probe.Probe/KwFixed.passLightModes `ALWAYS`; a pipeline's and the vertex
     // lit modes as written (`UniversalForward`, `Vertex`).
+    // Unmeasured canonical_tags preserves PrepassBase/PrepassFinal/SRPDefaultUnlit as written,
+    // while measured 6000.0 rules upper-case them.
     for (raw, expected) in [
         ("PrepassBase", "PREPASSBASE"),
         ("PrepassFinal", "PREPASSFINAL"),
@@ -314,6 +316,13 @@ fn tags_are_stored_as_unity_stores_them() {
     ] {
         assert_eq!(
             canonical_tags([(&"LightMode".to_string(), &raw.to_string())].into_iter()),
+            vec![("LIGHTMODE".to_string(), raw.to_string())]
+        );
+        assert_eq!(
+            canonical_tags_for_rules(
+                [(&"LightMode".to_string(), &raw.to_string())].into_iter(),
+                true
+            ),
             vec![("LIGHTMODE".to_string(), expected.to_string())]
         );
     }
