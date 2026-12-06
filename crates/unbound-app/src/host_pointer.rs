@@ -37,20 +37,59 @@ pub(crate) fn position(window: PointerWindow) -> Option<(f64, f64)> {
     }
 }
 
+/// Result of a host-side macOS cursor warp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WarpOutcome {
+    /// Post-warp cursor position in window physical pixels from the top left.
+    pub(crate) landed_pixels: (f64, f64),
+    /// Warp displacement `(new_qx - old_qx, new_qy - old_qy)` in Quartz display points (right and
+    /// down), matching AppKit `NSEvent.deltaX`/`deltaY` coordinates.
+    pub(crate) quartz_jump: (f64, f64),
+}
+
 /// Moves the system pointer to Unity's window coordinates (`x`, `y` in physical pixels from the
-/// window's bottom left) on macOS via AppKit/CoreGraphics, preserving cursor-lock mouse
-/// association and allowing coordinates outside the window (matches the macOS Unity 6000.0.71f1
-/// Editor, `tests/projects/inputplatform` `macos_warp.py`). Returns `None` on platforms that do
-/// not use this path (Linux, no window). Called on the main thread (AppKit).
-pub(crate) fn warp(window: PointerWindow, x: f64, y: f64) -> Option<bool> {
+/// window's bottom left) on macOS via AppKit/CoreGraphics, allowing coordinates outside the window
+/// (matches the macOS Unity 6000.0.71f1 Editor, `tests/projects/inputplatform` `macos_warp.py`).
+/// When `locked` is false, cancels Quartz's default local-event suppression interval via
+/// `CGAssociateMouseAndMouseCursorPosition(true)`; when `locked` is true, keeps mouse movement
+/// disassociated from the cursor. Returns `None` on platforms that do not use this path (Linux,
+/// no window). Called on the main thread (AppKit).
+pub(crate) fn warp(
+    window: PointerWindow,
+    x: f64,
+    y: f64,
+    locked: bool,
+) -> Option<Option<WarpOutcome>> {
     match window {
         #[cfg(target_os = "macos")]
-        PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y)),
+        PointerWindow::AppKit(view) => Some(appkit_warp(view, x, y, locked)),
         PointerWindow::None => {
-            let _ = (x, y);
+            let _ = (x, y, locked);
             None
         }
     }
+}
+
+/// Whether `CGAssociateMouseAndMouseCursorPosition(true)` should follow `CGWarpMouseCursorPosition`
+/// to cancel Quartz's default local-event suppression interval.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn perform_quartz_warp(
+    old_quartz: (f64, f64),
+    target_quartz: (f64, f64),
+    locked: bool,
+    cg_warp: impl FnOnce(f64, f64) -> i32,
+    cg_associate: impl FnOnce(bool) -> i32,
+    read_actual_quartz: impl FnOnce() -> (f64, f64),
+) -> Result<(f64, f64), i32> {
+    let status = cg_warp(target_quartz.0, target_quartz.1);
+    if status != 0 {
+        return Err(status);
+    }
+    if !locked {
+        let _ = cg_associate(true);
+    }
+    let actual = read_actual_quartz();
+    Ok((actual.0 - old_quartz.0, actual.1 - old_quartz.1))
 }
 
 /// A point in a view's coordinates (points; from the bottom left unless the view is flipped) as
@@ -104,9 +143,9 @@ pub(crate) fn appkit_screen_to_quartz(
 }
 
 #[cfg(target_os = "macos")]
-fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64) -> bool {
+fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64, locked: bool) -> Option<WarpOutcome> {
     use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     #[repr(C)]
@@ -132,17 +171,29 @@ fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64) -> bool {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     }
 
+    let raw_view = view;
     let view = view.cast::<AnyObject>();
     if view.is_null() {
-        return false;
+        return None;
     }
     objc2::rc::autoreleasepool(|_| {
         let window: *mut AnyObject = unsafe { msg_send![view, window] };
         if window.is_null() {
-            return false;
+            return None;
         }
+        static NS_EVENT: std::sync::OnceLock<Option<&'static AnyClass>> =
+            std::sync::OnceLock::new();
+        let event_class = (*NS_EVENT.get_or_init(|| AnyClass::get(c"NSEvent")))?;
+        let main_height = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height;
+        let read_quartz = || {
+            let pt: NSPoint = unsafe { msg_send![event_class, mouseLocation] };
+            appkit_screen_to_quartz(pt.x, pt.y, main_height)
+        };
+        let old_quartz = read_quartz();
+
         let bounds: NSRect = unsafe { msg_send![view, bounds] };
         let flipped: bool = unsafe { msg_send![view, isFlipped] };
         let scale: f64 = unsafe { msg_send![window, backingScaleFactor] };
@@ -156,20 +207,30 @@ fn appkit_warp(view: *mut std::ffi::c_void, x: f64, y: f64) -> bool {
                 convertRectToScreen: NSRect::new(in_window, NSSize::new(1.0, 1.0))
             ]
         };
-        let main_bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-        let (qx, qy) = appkit_screen_to_quartz(
-            screen_rect.origin.x,
-            screen_rect.origin.y,
-            main_bounds.size.height,
-        );
-        let status = unsafe { CGWarpMouseCursorPosition(CGPoint { x: qx, y: qy }) };
-        if status != 0 {
-            tracing::warn!(
-                "Mouse.WarpCursorPosition({x}, {y}): CGWarpMouseCursorPosition failed with status {status}"
-            );
-            return false;
-        }
-        true
+        let target_quartz =
+            appkit_screen_to_quartz(screen_rect.origin.x, screen_rect.origin.y, main_height);
+        let quartz_jump = match perform_quartz_warp(
+            old_quartz,
+            target_quartz,
+            locked,
+            |qx, qy| unsafe { CGWarpMouseCursorPosition(CGPoint { x: qx, y: qy }) },
+            |connected| unsafe { CGAssociateMouseAndMouseCursorPosition(connected) },
+            read_quartz,
+        ) {
+            Ok(jump) => jump,
+            Err(status) => {
+                tracing::warn!(
+                    "Mouse.WarpCursorPosition({x}, {y}): CGWarpMouseCursorPosition failed with status {status}"
+                );
+                return None;
+            }
+        };
+        let landed_pixels =
+            appkit_position(raw_view).unwrap_or((x, bounds.size.height * scale - y));
+        Some(WarpOutcome {
+            landed_pixels,
+            quartz_jump,
+        })
     })
 }
 
@@ -210,7 +271,10 @@ fn appkit_position(view: *mut std::ffi::c_void) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{appkit_screen_to_quartz, unity_pixels_to_view_point, view_point_to_pixels};
+    use super::{
+        appkit_screen_to_quartz, perform_quartz_warp, unity_pixels_to_view_point,
+        view_point_to_pixels,
+    };
 
     #[test]
     fn view_points_become_pixels_from_the_top_left() {
@@ -265,5 +329,54 @@ mod tests {
             appkit_screen_to_quartz(-320.0, 1600.0, 1440.0),
             (-320.0, -160.0)
         );
+    }
+
+    #[test]
+    fn unlocked_quartz_warp_reassociates_and_locked_warp_does_not() {
+        let mut assoc_calls = Vec::new();
+        let jump_unlocked = perform_quartz_warp(
+            (100.0, 200.0),
+            (250.0, 120.0),
+            false,
+            |_, _| 0,
+            |connected| {
+                assoc_calls.push(connected);
+                0
+            },
+            || (250.0, 120.0),
+        )
+        .unwrap();
+        assert_eq!(jump_unlocked, (150.0, -80.0));
+        assert_eq!(assoc_calls, vec![true]);
+
+        assoc_calls.clear();
+        let jump_locked = perform_quartz_warp(
+            (250.0, 120.0),
+            (180.0, 300.0),
+            true,
+            |_, _| 0,
+            |connected| {
+                assoc_calls.push(connected);
+                0
+            },
+            || (180.0, 300.0),
+        )
+        .unwrap();
+        assert_eq!(jump_locked, (-70.0, 180.0));
+        assert!(assoc_calls.is_empty());
+
+        let err = perform_quartz_warp(
+            (0.0, 0.0),
+            (10.0, 10.0),
+            false,
+            |_, _| -1,
+            |connected| {
+                assoc_calls.push(connected);
+                0
+            },
+            || (10.0, 10.0),
+        );
+        assert_eq!(err, Err(-1));
+        assert!(assoc_calls.is_empty());
     }
 }
