@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/particlecollisioncache/run.py gate"
+  ],
+  "summary": "particlecollisioncache: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Particles/ParticleSystem.Collision.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.CollisionCache.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.Simulation.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.cs",
+    "managed/UnityEngine/Particles/ParticleSystemModules.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
+  ]
+}
