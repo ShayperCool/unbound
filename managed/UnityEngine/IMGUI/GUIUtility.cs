@@ -256,7 +256,14 @@ namespace UnityEngine
         public static int keyboardControl
         {
             get => s_KeyboardControl;
-            set => s_KeyboardControl = value;
+            set
+            {
+                if (s_KeyboardControl != value)
+                {
+                    s_KeyboardControl = value;
+                    textFieldInput = false;
+                }
+            }
         }
 
         /// <summary>The input method's composition, the IME mode and the IME window position: the

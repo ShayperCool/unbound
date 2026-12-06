@@ -139,12 +139,7 @@ namespace UnityEngine.Tests
                 warp = Command(NativeInput.KeyboardId, Warp, 10f, 20f);
             });
             for (int i = 0; i < answers.Count; i++)
-            {
-                long expected = Compat.MacImeMeasured && answers[i].Label is "IMEM" or "IMEM-off" or "IMEP"
-                    ? 1L
-                    : answers[i].Result;
-                Assert.True(expected == results[i], $"Keyboard {answers[i].Label}: expected {expected}, Unbound {results[i]}");
-            }
+                Assert.True(answers[i].Result == results[i], $"Keyboard {answers[i].Label}: the Editor answered {answers[i].Result}, Unbound {results[i]}");
             Assert.Equal(-1, warp);
             Assert.Empty(warps);
         }

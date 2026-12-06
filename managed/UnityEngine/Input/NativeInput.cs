@@ -252,13 +252,13 @@ namespace Unbound.Runtime
                 }
                 case EnableImeCompositionCommand:
                 {
-                    if (!Compat.MacImeMeasured || sizeInBytes < 1) return GenericFailure;
+                    if (!Compat.MacImeMeasured || !Input.ImeAvailable || sizeInBytes < 1) return GenericFailure;
                     Input.SetTextFieldInput(((byte*)data)[0] != 0);
                     return GenericSuccess;
                 }
                 case SetImeCursorPositionCommand:
                 {
-                    if (!Compat.MacImeMeasured || sizeInBytes < 8) return GenericFailure;
+                    if (!Compat.MacImeMeasured || !Input.ImeAvailable || sizeInBytes < 8) return GenericFailure;
                     var pos = new Vector2(((float*)data)[0], ((float*)data)[1]);
                     Input.SetCompositionCursorPos(pos, warn: false);
                     return GenericSuccess;

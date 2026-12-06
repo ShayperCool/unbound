@@ -770,8 +770,9 @@ namespace UnityEngine
                 s_MouseDelta = new Vector2(input->RawMotionX, -input->RawMotionY);
             s_Scroll = new Vector2(input->ScrollX, input->ScrollY);
             if (Trace.InputOn && s_KeysDown[(int)KeyCode.Mouse0]) Trace.Pointer(s_MousePosition);
-            // Return types "\r" (measured). On macOS 6000.0, IME insertText commits reach IMGUI
-            // and the Input System without populating Input.inputString (tests/projects/macime).
+            // Return types "\r" (measured). On macOS 6000.0, IME insertText commits populate
+            // Input.inputString when an IME input source is selected and omit it under a plain
+            // keyboard layout (tests/projects/macime).
             s_InputString = ReadInputString(input);
             UpdateAxes();
             UpdateSimulatedTouch();
@@ -791,7 +792,7 @@ namespace UnityEngine
                 var k = input->KeyEvents[i];
                 if (k.IsImeCommit && k.TextLength > 0) { hasImeCommit = true; break; }
             }
-            if (!hasImeCommit)
+            if (!hasImeCommit || ImeSelectedInternal)
                 return System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength);
             int total = input->TextLength;
             int cursor = 0;
@@ -1065,10 +1066,14 @@ namespace UnityEngine
         static int s_ImeFrame;
         static bool s_ImeHostFailed;
         static bool s_ImeAvailable;
+        static bool s_ImeSilentUnavailable;
         static string s_Composition = "";
         static bool s_ImeSelected;
         static bool s_ImeWarned;
         static string s_ImeUnavailableReason;
+        static bool s_HasSentImeRequest;
+        static bool s_LastSentImeEnabled;
+        static Vector2 s_LastSentImeCursorPos;
 
         /// <summary>The IME's host calls (method, JSON request) → JSON answer; tests replace it.</summary>
         static readonly Func<string, string, string> s_NativeImeHost = Native.Call;
@@ -1151,6 +1156,17 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Whether a windowed host IME backend is attached (false in headless/batchmode
+        /// or without a host window).</summary>
+        internal static bool ImeAvailable
+        {
+            get
+            {
+                PollIme();
+                return s_ImeAvailable;
+            }
+        }
+
         /// <summary>The IME selection state for the engine's own polling (Input System): no warning.</summary>
         internal static bool ImeSelectedInternal
         {
@@ -1193,6 +1209,7 @@ namespace UnityEngine
             s_ImePolled = true;
             s_ImeFrame = frame;
             s_ImeAvailable = false;
+            s_ImeSilentUnavailable = false;
             s_Composition = "";
             s_ImeSelected = false;
             if (s_ImeHostFailed) return;
@@ -1202,6 +1219,7 @@ namespace UnityEngine
                 var root = document.RootElement;
                 if (!root.GetProperty("available").GetBoolean())
                 {
+                    s_ImeSilentUnavailable = root.TryGetProperty("silent", out var silent) && silent.GetBoolean();
                     s_ImeUnavailableReason = "composition is unsupported until an Editor reference with a configured input method is available";
                     return;
                 }
@@ -1225,19 +1243,28 @@ namespace UnityEngine
             {
                 bool enabled = s_ImeCompositionMode == IMECompositionMode.On
                     || (s_ImeCompositionMode == IMECompositionMode.Auto && s_TextFieldInput);
-                string json = "{\"enabled\":" + (enabled ? "true" : "false") + ",\"position\":["
-                    + ImeCoordinate(s_CompositionCursorPos.x) + "," + ImeCoordinate(s_CompositionCursorPos.y) + "]}";
-                try
+                if (!s_HasSentImeRequest || s_LastSentImeEnabled != enabled
+                    || !s_LastSentImeCursorPos.x.Equals(s_CompositionCursorPos.x)
+                    || !s_LastSentImeCursorPos.y.Equals(s_CompositionCursorPos.y))
                 {
-                    ImeHost("ime-request", json);
-                }
-                catch (Exception e)
-                {
-                    s_ImeHostFailed = true;
-                    s_ImeAvailable = false;
-                    s_Composition = "";
-                    s_ImeSelected = false;
-                    s_ImeUnavailableReason = "the host takes no IME request: " + e.Message;
+                    s_HasSentImeRequest = true;
+                    s_LastSentImeEnabled = enabled;
+                    s_LastSentImeCursorPos = s_CompositionCursorPos;
+                    string json = "{\"enabled\":" + (enabled ? "true" : "false") + ",\"position\":["
+                        + ImeCoordinate(s_CompositionCursorPos.x) + "," + ImeCoordinate(s_CompositionCursorPos.y) + "]}";
+                    try
+                    {
+                        ImeHost("ime-request", json);
+                    }
+                    catch (Exception e)
+                    {
+                        s_ImeHostFailed = true;
+                        s_ImeAvailable = false;
+                        s_ImeSilentUnavailable = false;
+                        s_Composition = "";
+                        s_ImeSelected = false;
+                        s_ImeUnavailableReason = "the host takes no IME request: " + e.Message;
+                    }
                 }
             }
             PollIme();
@@ -1251,7 +1278,7 @@ namespace UnityEngine
 
         static void WarnIfImeUnavailable()
         {
-            if (s_ImeAvailable || s_ImeWarned) return;
+            if (s_ImeAvailable || s_ImeSilentUnavailable || s_ImeWarned) return;
             s_ImeWarned = true;
             Debug.LogWarning("Unbound: IME input is not available (" + s_ImeUnavailableReason
                 + "): Input.compositionString stays \"\" and Input.imeIsSelected false");
@@ -1267,10 +1294,14 @@ namespace UnityEngine
             s_ImeFrame = 0;
             s_ImeHostFailed = false;
             s_ImeAvailable = false;
+            s_ImeSilentUnavailable = false;
             s_Composition = "";
             s_ImeSelected = false;
             s_ImeWarned = false;
             s_ImeUnavailableReason = null;
+            s_HasSentImeRequest = false;
+            s_LastSentImeEnabled = false;
+            s_LastSentImeCursorPos = default;
             ImeHost = s_NativeImeHost;
             s_ImeReadVersion = null;
             s_ImeHostVersion = 0;

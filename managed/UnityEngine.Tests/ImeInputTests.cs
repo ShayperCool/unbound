@@ -228,6 +228,48 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void FocusedImguiTextFieldDoesNotChurnImeRequestsAcrossFrames()
+        {
+            NextFrame();
+            m_State = Available("", true);
+            var rect = new Rect(40, 60, 240, 30);
+            int id = 4243;
+            var content = new GUIContent("hello");
+            var style = new GUIStyle();
+
+            GUIClip.Begin(new Rect(0, 0, 640, 360));
+            try
+            {
+                GUIUtility.keyboardControl = id;
+                Event.current = new Event { type = EventType.Repaint };
+                GUI.DoTextField(rect, id, content, false, -1, style);
+                int countAfterFirstFrame = Requests().Count;
+                Assert.True(GUIUtility.textFieldInput);
+
+                // Subsequent Repaint frames while still focused must send zero additional requests.
+                for (int i = 0; i < 3; i++)
+                {
+                    NextFrame();
+                    Event.current = new Event { type = EventType.Repaint };
+                    GUI.DoTextField(rect, id, content, false, -1, style);
+                }
+                Assert.Equal(countAfterFirstFrame, Requests().Count);
+
+                // Blurring clears textFieldInput and sends one disable request.
+                GUIUtility.keyboardControl = 0;
+                Assert.False(GUIUtility.textFieldInput);
+                Assert.Equal(countAfterFirstFrame + 1, Requests().Count);
+                Assert.Contains("\"enabled\":false", Requests()[^1]);
+            }
+            finally
+            {
+                GUIUtility.keyboardControl = 0;
+                Event.current = null;
+                GUIClip.End();
+            }
+        }
+
+        [Fact]
         public void ImguiTextFieldIntegratesWithImeUnderAutoMode()
         {
             NextFrame();
@@ -326,7 +368,22 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.NativeInput.Enabled = true;
                 try
                 {
+                    // Without an attached windowed IME backend (headless/batchmode), IMEM/IMEP fail.
+                    NextFrame();
+                    m_State = "{\"available\":false,\"silent\":true,\"composition\":\"\",\"cursor\":null,\"selected\":false}";
                     byte enableFlag = 1;
+                    Assert.Equal(-1L, Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D454D, (IntPtr)(&enableFlag), 1));
+                    Vector2 pos = new Vector2(77.5f, 88.25f);
+                    Assert.Equal(-1L, Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D4550, (IntPtr)(&pos), sizeof(Vector2)));
+                    Assert.Equal("", Input.compositionString);
+                    Assert.False(Input.imeIsSelected);
+                    Assert.Empty(ImeWarnings());
+
+                    // With an attached macOS windowed IME backend, IMEM/IMEP succeed and return 1.
+                    NextFrame();
+                    m_State = Available("", false);
                     long r1 = Unbound.Runtime.NativeInput.DeviceCommand(
                         Unbound.Runtime.NativeInput.KeyboardId, 0x494D454D, (IntPtr)(&enableFlag), 1);
                     Assert.Equal(1L, r1);
@@ -339,7 +396,6 @@ namespace UnityEngine.Tests
                     Assert.Equal(1L, r2);
                     Assert.False(GUIUtility.textFieldInput);
 
-                    Vector2 pos = new Vector2(77.5f, 88.25f);
                     long r3 = Unbound.Runtime.NativeInput.DeviceCommand(
                         Unbound.Runtime.NativeInput.KeyboardId, 0x494D4550, (IntPtr)(&pos), sizeof(Vector2));
                     Assert.Equal(1L, r3);
@@ -348,6 +404,59 @@ namespace UnityEngine.Tests
                 finally
                 {
                     Unbound.Runtime.NativeInput.Enabled = prevEnabled;
+                }
+            }
+        }
+
+        [Fact]
+        public unsafe void UnmappedPhysicalKeyDoesNotEmitSpuriousImguiKeyDownWhileImeCompositionSentinelDoes()
+        {
+            var unmapped = new[]
+            {
+                new Unbound.Runtime.KeyEvent { Key = 0, Pressed = 1, TextStart = 0, TextLength = 0 },
+            };
+            var composition = new[]
+            {
+                new Unbound.Runtime.KeyEvent { Key = -3, Pressed = 1, TextStart = 0, TextLength = 0 },
+            };
+            fixed (Unbound.Runtime.KeyEvent* unmappedPtr = unmapped)
+            fixed (Unbound.Runtime.KeyEvent* compPtr = composition)
+            {
+                var unmappedFrame = new Unbound.Runtime.FrameInput
+                {
+                    ScreenWidth = 640,
+                    ScreenHeight = 360,
+                    KeyEvents = unmappedPtr,
+                    KeyEventCount = 1,
+                };
+                var compFrame = new Unbound.Runtime.FrameInput
+                {
+                    ScreenWidth = 640,
+                    ScreenHeight = 360,
+                    KeyEvents = compPtr,
+                    KeyEventCount = 1,
+                };
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Input.BeginFrame(&unmappedFrame);
+                    Assert.DoesNotContain(Unbound.Runtime.GuiEvents.Frame, e => e.type == EventType.KeyDown);
+
+                    Input.BeginFrame(&compFrame);
+                    if (OperatingSystem.IsMacOS())
+                    {
+                        var kd = Assert.Single(Unbound.Runtime.GuiEvents.Frame, e => e.type == EventType.KeyDown);
+                        Assert.Equal(KeyCode.None, kd.keyCode);
+                        Assert.Equal('\0', kd.character);
+                    }
+                    else
+                    {
+                        Assert.DoesNotContain(Unbound.Runtime.GuiEvents.Frame, e => e.type == EventType.KeyDown);
+                    }
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Input.BeginFrame(&compFrame);
+                    Assert.DoesNotContain(Unbound.Runtime.GuiEvents.Frame, e => e.type == EventType.KeyDown);
                 }
             }
         }
@@ -380,12 +489,21 @@ namespace UnityEngine.Tests
                         KeyEvents = eventPtr,
                         KeyEventCount = events.Length,
                     };
+                    // Under a plain keyboard layout (selected=false), IME insertText commits stay out of inputString.
+                    NextFrame();
+                    m_State = Available("", false);
                     Input.BeginFrame(&frame);
                     Assert.Equal("ab", Input.inputString);
                     var chars = new List<char>();
                     foreach (var e in Unbound.Runtime.GuiEvents.Frame)
                         if (e.type == EventType.KeyDown && e.character != '\0') chars.Add(e.character);
                     Assert.Equal(new[] { 'a', '漢', '字', 'b' }, chars);
+
+                    // Under an active IME input source (selected=true), IME insertText commits populate inputString.
+                    NextFrame();
+                    m_State = Available("", true);
+                    Input.BeginFrame(&frame);
+                    Assert.Equal("a漢字b", Input.inputString);
                 }
             }
         }
