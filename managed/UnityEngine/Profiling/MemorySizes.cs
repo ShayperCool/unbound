@@ -211,6 +211,9 @@ namespace Unbound.Runtime
             return size * faces;
         }
 
+        internal static ulong SurfaceBytes(int w, int h, GraphicsFormat format) =>
+            w <= 0 || h <= 0 || format == GraphicsFormat.None ? 0UL : (ulong)Surface(w, h, format);
+
         static long Surface(int w, int h, GraphicsFormat format)
         {
             long bw = Math.Max(1u, GraphicsFormatUtility.GetBlockWidth(format));

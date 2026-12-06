@@ -331,6 +331,7 @@ namespace UnityEngine
             if (toSync == null) return;
             for (int i = 0; i < toSync.Count; i++)
                 toSync[i].SyncMipmapLimit();
+            TextureStreamingManager.OnAllMipmapLimitsChanged();
         }
 
         internal int EffectiveActiveMipmapLimit =>
@@ -439,6 +440,7 @@ namespace UnityEngine
                 Unbound.Runtime.Stubs.Ignored("the texture mipmap limit on Metal", "keeps the 8-texel floor measured on Unity 6000.0.71f1 (tests/projects/mipmaplimit); this release's Metal device is not measured");
             Unbound.Runtime.GfxStream.MipmapLimit(s_ActiveMipmapLimit);
             ResyncGroupedTextures(null);
+            TextureStreamingManager.OnAllMipmapLimitsChanged();
         }
 
         [global::System.@ObsoleteAttribute("masterTextureLimit has been deprecated. Use globalMipmapLimit instead (UnityUpgradable) -> globalMipmapLimit", false)] public static int masterTextureLimit { get => s_ActiveMipmapLimit; set => SetActiveMipmapLimit(value); }
@@ -458,10 +460,182 @@ namespace UnityEngine
             }
         }
         public static bool allowThreadedTextureCreation { get; set; } = true;
-        public static bool streamingTextureForceLoadAll { get; set; }
-        public static bool streamingTextureDiscardUnusedMips { get; set; }
-        public static ulong totalTextureMemory { get { Unbound.Runtime.Stubs.Ignored("Texture.totalTextureMemory", "is not tracked yet: it answers 0"); return 0; } }
-        public static ulong currentTextureMemory { get { Unbound.Runtime.Stubs.Ignored("Texture.currentTextureMemory", "is not tracked yet: it answers 0"); return 0; } }
+        static bool s_StreamingTextureForceLoadAll;
+        static bool s_StreamingTextureDiscardUnusedMips;
+
+        public static bool streamingTextureForceLoadAll
+        {
+            get => s_StreamingTextureForceLoadAll;
+            set
+            {
+                s_StreamingTextureForceLoadAll = value;
+                TextureStreamingManager.SetForceLoadAll(value);
+            }
+        }
+
+        public static bool streamingTextureDiscardUnusedMips
+        {
+            get => s_StreamingTextureDiscardUnusedMips;
+            set
+            {
+                s_StreamingTextureDiscardUnusedMips = value;
+                TextureStreamingManager.SetDiscardUnusedMips(value);
+            }
+        }
+
+        public static ulong totalTextureMemory
+        {
+            get
+            {
+                MainThreadCheck.Check("get_totalTextureMemory");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.Ignored("Texture.totalTextureMemory", "is not tracked yet: it answers 0");
+                    return 0;
+                }
+                return TextureStreamingManager.GetTotalTextureMemory();
+            }
+        }
+
+        public static ulong currentTextureMemory
+        {
+            get
+            {
+                MainThreadCheck.Check("get_currentTextureMemory");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.Ignored("Texture.currentTextureMemory", "is not tracked yet: it answers 0");
+                    return 0;
+                }
+                return TextureStreamingManager.GetCurrentTextureMemory();
+            }
+        }
+
+        public static ulong desiredTextureMemory
+        {
+            get
+            {
+                MainThreadCheck.Check("get_desiredTextureMemory");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.desiredTextureMemory");
+                    return 0;
+                }
+                return TextureStreamingManager.GetDesiredTextureMemory();
+            }
+        }
+
+        public static ulong targetTextureMemory
+        {
+            get
+            {
+                MainThreadCheck.Check("get_targetTextureMemory");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.targetTextureMemory");
+                    return 0;
+                }
+                return TextureStreamingManager.GetTargetTextureMemory();
+            }
+        }
+
+        public static ulong nonStreamingTextureMemory
+        {
+            get
+            {
+                MainThreadCheck.Check("get_nonStreamingTextureMemory");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.nonStreamingTextureMemory");
+                    return 0;
+                }
+                return TextureStreamingManager.GetNonStreamingTextureMemory();
+            }
+        }
+
+        public static ulong streamingMipmapUploadCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_streamingMipmapUploadCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.streamingMipmapUploadCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetStreamingMipmapUploadCount();
+            }
+        }
+
+        public static ulong streamingRendererCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_streamingRendererCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.streamingRendererCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetStreamingRendererCount();
+            }
+        }
+
+        public static ulong streamingTextureCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_streamingTextureCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.streamingTextureCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetStreamingTextureCount();
+            }
+        }
+
+        public static ulong nonStreamingTextureCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_nonStreamingTextureCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.nonStreamingTextureCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetNonStreamingTextureCount();
+            }
+        }
+
+        public static ulong streamingTexturePendingLoadCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_streamingTexturePendingLoadCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.streamingTexturePendingLoadCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetStreamingTexturePendingLoadCount();
+            }
+        }
+
+        public static ulong streamingTextureLoadingCount
+        {
+            get
+            {
+                MainThreadCheck.Check("get_streamingTextureLoadingCount");
+                if (!Compat.MipmapStreamingMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Texture.streamingTextureLoadingCount");
+                    return 0;
+                }
+                return TextureStreamingManager.GetStreamingTextureLoadingCount();
+            }
+        }
 
         /// <summary>The forced minimum (ForceEnable) and the maximum anisotropic level; -1 keeps
         /// the default (9, 16).</summary>

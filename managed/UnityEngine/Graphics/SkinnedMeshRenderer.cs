@@ -117,6 +117,8 @@ namespace UnityEngine
             if (Compat.DefaultConstructorStateMeasured) rayTracingMode = UnityEngine.Experimental.Rendering.RayTracingMode.DynamicGeometry;
         }
 
+        internal override Mesh StreamingMesh => m_Mesh;
+
         public Mesh sharedMesh
         {
             get => m_Mesh;

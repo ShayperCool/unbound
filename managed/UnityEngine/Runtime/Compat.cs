@@ -2021,6 +2021,13 @@ namespace Unbound.Runtime
         /// <c>Stubs.NotImplemented</c>.</summary>
         internal static bool MipmapLimitGroupsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Texture mipmap streaming calculation (<see cref="UnityEngine.Texture2D.calculatedMipmapLevel"/>,
+        /// <see cref="UnityEngine.Texture2D.desiredMipmapLevel"/>, <see cref="UnityEngine.Texture2D.loadedMipmapLevel"/>),
+        /// <see cref="UnityEngine.StreamingController"/>, streaming counters, and texture memory totals
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/mipstreaming</c>). Other release families
+        /// keep the previous unmeasured fallbacks and loud notices.</summary>
+        internal static bool MipmapStreamingMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>In-place <see cref="UnityEditor.TextureImporter"/> and
         /// <see cref="UnityEditor.ModelImporter"/> reimports (via <c>SaveAndReimport</c>,
         /// <c>AssetDatabase.Refresh</c>, and <c>AssetDatabase.ImportAsset</c>, preserving object
