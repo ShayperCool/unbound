@@ -15,7 +15,7 @@ from probe_paths import project_copy, reference_root, run_root  # noqa: E402
 from compare import compare_fields, read  # noqa: E402
 from clipboard_control import (  # noqa: E402
     get_macos_clipboard_change_count,
-    restore_macos_clipboard,
+    restore_macos_clipboard_if_unchanged,
     save_macos_clipboard,
 )
 
@@ -53,19 +53,29 @@ def restore_if_unchanged(
     saved,
     expected_change_count,
     get_change_count=get_macos_clipboard_change_count,
-    restore=restore_macos_clipboard,
+    restore=None,
 ):
     """Restore the pre-run clipboard snapshot only if no external write occurred since the probe's last write."""
+    if restore is not None:
+        current = get_change_count()
+        if current != expected_change_count:
+            print(
+                f'note: macOS clipboard changed externally during/after run '
+                f'(changeCount {expected_change_count} -> {current}); preserving newer clipboard contents',
+                flush=True,
+            )
+            return False
+        restore(saved)
+        return True
+    if restore_macos_clipboard_if_unchanged(saved, expected_change_count):
+        return True
     current = get_change_count()
-    if current != expected_change_count:
-        print(
-            f'note: macOS clipboard changed externally during/after run '
-            f'(changeCount {expected_change_count} -> {current}); preserving newer clipboard contents',
-            flush=True,
-        )
-        return False
-    restore(saved)
-    return True
+    print(
+        f'note: macOS clipboard changed externally during/after run '
+        f'(changeCount {expected_change_count} -> {current}); preserving newer clipboard contents',
+        flush=True,
+    )
+    return False
 
 
 def record(label, batch=False):

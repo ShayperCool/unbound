@@ -109,6 +109,39 @@ def _record_macos_change_count(msg, pb):
             f.write(f'{count}\n')
 
 
+def restore_macos_clipboard_if_unchanged(saved, expected_change_count):
+    """Restore `saved` only when NSPasteboard.changeCount still equals `expected_change_count`.
+
+    Checks `changeCount` immediately before `clearContents` inside one runtime call to keep the
+    window as narrow as AppKit allows. Returns True if restored, False if a newer external copy
+    was detected and preserved.
+    """
+    objc, _, msg = _macos_runtime()
+    pb = msg(objc.objc_getClass(b'NSPasteboard'), b'generalPasteboard')
+    current = msg(pb, b'changeCount', ctypes.c_long)
+    if expected_change_count is None or current != expected_change_count:
+        return False
+    ns_data = objc.objc_getClass(b'NSData')
+    ns_item = objc.objc_getClass(b'NSPasteboardItem')
+    ns_marray = objc.objc_getClass(b'NSMutableArray')
+    msg(pb, b'clearContents', ctypes.c_long)
+    if not saved:
+        return True
+    arr = msg(ns_marray, b'array')
+    for entries in saved:
+        item = msg(msg(ns_item, b'alloc'), b'init')
+        for tname, raw in entries:
+            t = _macos_nsstr(objc, msg, tname)
+            data = msg(ns_data, b'dataWithBytes:length:', ctypes.c_void_p,
+                       (ctypes.c_char_p, ctypes.c_ulong), raw, len(raw))
+            msg(item, b'setData:forType:', ctypes.c_bool, (ctypes.c_void_p, ctypes.c_void_p), data, t)
+            msg(t, b'release', None)
+        msg(arr, b'addObject:', None, (ctypes.c_void_p,), item)
+        msg(item, b'release', None)
+    msg(pb, b'writeObjects:', ctypes.c_bool, (ctypes.c_void_p,), arr)
+    return True
+
+
 def _run_macos(mode):
     objc, appkit, msg = _macos_runtime()
     pb = msg(objc.objc_getClass(b'NSPasteboard'), b'generalPasteboard')
@@ -119,6 +152,8 @@ def _run_macos(mode):
         data = _macos_from_nsstr(msg, obj)
         if data is not None:
             sys.stdout.buffer.write(data)
+    elif mode == 'mark':
+        _record_change_count(msg(pb, b'changeCount', ctypes.c_long))
     elif mode == 'clear':
         msg(pb, b'clearContents', ctypes.c_long)
         _record_macos_change_count(msg, pb)
