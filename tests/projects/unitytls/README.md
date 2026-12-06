@@ -44,10 +44,12 @@ not called. The ClientHello offers Mbed TLS 3's default cipher suites and signat
 SHA-512 first. A failed handshake reports "internal error" with the peer
 certificate's verification flags (8 not trusted, 4 name mismatch), or 0x80000000 ("not done")
 when none was verified. In steps, the step that finishes the handshake returns a step, the next
-call finishes it. DTLS sends one record a datagram and needs no hello verification. Residual (residuals.json): the
-handshake state of a DTLS client without user data. Not recorded: the system's trusted roots on
-Linux (Unbound reads the system's PEM bundle there), cookies (`unitytls_client_set_cookie_info`), the log callback, timeouts and retransmission, MTU,
-added cipher suites, and Unity Transport itself.
+call finishes it. DTLS sends one record a datagram and needs no hello verification. All 631 measured
+values match Unity 6000.0.71f1 with 0 residuals. Not recorded here: the system's trusted roots on
+Linux (Unbound reads the system's PEM bundle there), the log callback, retransmission timeouts, MTU,
+added cipher suites; end-to-end Unity Transport DTLS/TLS, mutual TLS client hostname verification,
+expired certificates, post-handshake read error state, and `unitytls_client_set_cookie_info` are
+recorded in `tests/projects/transporttls`.
 
 Record and gate:
 

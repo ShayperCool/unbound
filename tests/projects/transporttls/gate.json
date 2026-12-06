@@ -1,0 +1,13 @@
+{
+  "commands": [
+    "python3 tests/projects/transporttls/run.py gate"
+  ],
+  "summary": "transporttls: .*",
+  "engine_paths": [
+    "native/unbound_tls.c",
+    "native/mbedtls/source.py",
+    "managed/UnityEngine/TLS/Binding.cs",
+    "managed/UnityEngine/Baselib/BaselibNet.cs",
+    "managed/UnityEngine/Baselib/Binding.cs"
+  ]
+}
