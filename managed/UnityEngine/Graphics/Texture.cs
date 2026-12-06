@@ -397,8 +397,8 @@ namespace UnityEngine
         internal static void SetActiveMipmapLimit(int limit)
         {
             s_ActiveMipmapLimit = Math.Max(0, limit);
-            if (s_ActiveMipmapLimit > 0 && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal)
-                Unbound.Runtime.Stubs.Ignored("the texture mipmap limit on Metal", "keeps the 8-texel floor measured on OpenGL Core and Vulkan (tests/projects/mipmaplimit); the Metal device's is not measured");
+            if (s_ActiveMipmapLimit > 0 && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal && !Unbound.Runtime.Compat.TextureMipmapLimitMetalMeasured)
+                Unbound.Runtime.Stubs.Ignored("the texture mipmap limit on Metal", "keeps the 8-texel floor measured on Unity 6000.0.71f1 (tests/projects/mipmaplimit); this release's Metal device is not measured");
             Unbound.Runtime.GfxStream.MipmapLimit(s_ActiveMipmapLimit);
             ResyncGroupedTextures(null);
         }
