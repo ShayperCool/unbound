@@ -436,11 +436,89 @@ def creation_ownership_publish(work):
                             report=work/'publication.json')
 
 
+ASYNC_PERSCENE = 'async-perscene.jsonl'
+
+
+def async_perscene_project(dest):
+    project = copy_project(dest)
+    for name in ('LightProbesProbe.cs', 'LightProbesProbe.cs.meta'):
+        (project/'Assets/Scripts'/name).unlink()
+    for name in ('LightProbesAsyncPerScene.cs', 'LightProbesAsyncPerScene.cs.meta'):
+        shutil.copyfile(PROBE/'AsyncPerScene'/name, project/'Assets/Scripts'/name)
+    return project
+
+
+def async_perscene_problem(directory):
+    result = editor_runner.load_result(directory)
+    if result is None:
+        return 'no Editor result'
+    if result.get('forced_exit'):
+        return f"forced exit ({result['forced_exit']}: {result.get('forced_detail')})"
+    return editor_runner.result_problem(directory, gpu=True) or editor_runner.jsonl_complete(ASYNC_PERSCENE)(directory)
+
+
+def async_perscene(work, release):
+    jobs = []
+    for repeat in ('native1', 'native2'):
+        out = work/repeat
+        if (out/ASYNC_PERSCENE).exists() or (out/editor_runner.RESULT).exists():
+            sys.exit(f'refusing to overwrite capture: {out}')
+        project = async_perscene_project(work/'projects'/repeat)
+        out.mkdir(parents=True, exist_ok=True)
+        inputs = {'release': release, 'paths': {
+            'project/Assets': str(project/'Assets'), 'project/Packages': str(project/'Packages'),
+            'project/ProjectSettings': str(project/'ProjectSettings'),
+            'probe/AsyncPerScene': str(PROBE/'AsyncPerScene'), 'probe/run.py': str(PROBE/'run.py'),
+            'tests/editor_runner.py': str(REPO/'tests/editor_runner.py'),
+            'tests/probe_paths.py': str(REPO/'tests/probe_paths.py'),
+            'profile': str(REPO/'data/profiles'/('unity-'+'.'.join(release.split('.')[:2])+'.json'))}}
+        jobs.append(editor_runner.EditorJob(
+            project, out/'editor.log', out, ['-buildTarget', 'Standalone', '-executeMethod', 'ProbeRunner.Record'],
+            batch=True, env={'LIGHT_PROBES_ASYNC_OUT': str(out/ASYNC_PERSCENE)}, timeout=LIFECYCLE_TIMEOUT,
+            progress_files=[out/ASYNC_PERSCENE], progress_timeout=LIFECYCLE_PROGRESS, label='async-perscene-'+repeat,
+            launch_inputs=inputs))
+    results = editor_runner.run_parallel(jobs)
+    for result in results:
+        print(editor_runner.summary(result))
+    problems = [async_perscene_problem(work/r) for r in ('native1', 'native2')]
+    for repeat, problem in zip(('native1', 'native2'), problems):
+        print(repeat, problem or 'complete, exit 0, no forced exit')
+    return int(any(problems))
+
+
+def async_perscene_publish(work):
+    for repeat in ('native1', 'native2'):
+        problem = async_perscene_problem(work/repeat)
+        if problem:
+            sys.exit(f'{repeat}: {problem}; not publishing')
+    return editor_runner.publish(
+        [work/'native1', work/'native2'], reference_root(PROBE)/ASYNC_PERSCENE, lambda d: [ASYNC_PERSCENE],
+        lambda target, first: (shutil.copyfile(first/ASYNC_PERSCENE, target), print('published', target)),
+        complete=[editor_runner.jsonl_complete(ASYNC_PERSCENE)], gpu=True)
+
+
+def async_perscene_unbound(work):
+    cli = os.environ.get('UNBOUND_CLI', str(REPO/'target/release/unbound'))
+    out = work/'unbound'
+    if out.exists():
+        sys.exit(f'refusing to overwrite capture: {out}')
+    project = async_perscene_project(work/'projects'/'unbound')
+    out.mkdir(parents=True)
+    env = dict(os.environ, LIGHT_PROBES_ASYNC_OUT=str(out/ASYNC_PERSCENE))
+    with (out/'unbound.log').open('w') as log:
+        result = subprocess.run([str(LAUNCHER), 'timeout', '600', cli, 'run', '-p', str(project),
+                                 '--target', 'Standalone', '--no-watch', '--frames', '300', '--size', '320x180'],
+                                env=env, stdout=log, stderr=subprocess.STDOUT)
+    print('unbound exit', result.returncode, out/ASYNC_PERSCENE)
+    return result.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('mode', choices=('create', 'editor', 'publish', 'unbound', 'lifecycle', 'lifecycle-publish',
                                          'lifecycle-unbound', 'creation-ownership', 'creation-ownership-publish',
-                                         'creation-ownership-unbound'))
+                                         'creation-ownership-unbound', 'async-perscene', 'async-perscene-publish',
+                                         'async-perscene-unbound'))
     parser.add_argument('--label', required=True)
     parser.add_argument('--release', required=True)
     args = parser.parse_args()
@@ -460,6 +538,12 @@ def main():
         return creation_ownership_publish(work)
     if args.mode == 'creation-ownership-unbound':
         return creation_ownership_unbound(work)
+    if args.mode == 'async-perscene':
+        return async_perscene(work, args.release)
+    if args.mode == 'async-perscene-publish':
+        return async_perscene_publish(work)
+    if args.mode == 'async-perscene-unbound':
+        return async_perscene_unbound(work)
     return {'create': create, 'editor': editor, 'publish': publish, 'unbound': unbound}[args.mode](work)
 
 
