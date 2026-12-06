@@ -184,7 +184,10 @@ namespace Unbound.Tests
         public void DefaultWorldBoundsCullAsOriginPointForRenderMeshPrimitivesAndIndirectOnMeasured()
         {
             var mesh = NewMesh();
-            var args = NewBuffer(1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+            var argsNonIndexed = NewBuffer(1, GraphicsBuffer.IndirectDrawArgs.size);
+            var argsIndexed = NewBuffer(1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+            var indices = new GraphicsBuffer(GraphicsBuffer.Target.Index, 3, 2);
+            m_Buffers.Add(indices);
             var rp = new RenderParams(NewMaterial());
             Assert.Equal(default(Bounds), rp.worldBounds);
 
@@ -193,14 +196,18 @@ namespace Unbound.Tests
             using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
             {
                 Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
-                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
-                Assert.Equal(2, Collect().Count);
+                Graphics.RenderMeshIndirect(rp, mesh, argsIndexed, 1);
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, argsNonIndexed, 1);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, indices, argsIndexed, 1);
+                Assert.Equal(4, Collect().Count);
                 Immediate.Queued.Clear();
 
                 // Camera at (50, 50, -10) looking +Z does not see origin (0,0,0), so default(Bounds) culls.
                 m_Camera.transform.position = new Vector3(50f, 50f, -10f);
                 Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
-                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
+                Graphics.RenderMeshIndirect(rp, mesh, argsIndexed, 1);
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, argsNonIndexed, 1);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, indices, argsIndexed, 1);
                 Assert.Empty(Collect());
                 Immediate.Queued.Clear();
             }
@@ -209,8 +216,10 @@ namespace Unbound.Tests
             using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
             {
                 Graphics.RenderMeshPrimitives(rp, mesh, 0, 1);
-                Graphics.RenderMeshIndirect(rp, mesh, args, 1);
-                Assert.Equal(2, Collect().Count);
+                Graphics.RenderMeshIndirect(rp, mesh, argsIndexed, 1);
+                Graphics.RenderPrimitivesIndirect(rp, MeshTopology.Triangles, argsNonIndexed, 1);
+                Graphics.RenderPrimitivesIndexedIndirect(rp, MeshTopology.Triangles, indices, argsIndexed, 1);
+                Assert.Equal(4, Collect().Count);
             }
         }
 

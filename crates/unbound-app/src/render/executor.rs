@@ -5032,6 +5032,13 @@ impl UnityRenderer {
                                         _ => true,
                                     });
                                 if !zero_start_instance && !zero_first_vertex {
+                                    // End the open pass if an earlier draw wrote buffers, so the
+                                    // indirect read gets a pass boundary after any UAV writes.
+                                    if open
+                                        && matches!(passes.last(), Some(Op::Pass(pass)) if pass.writes_buffers)
+                                    {
+                                        open = false;
+                                    }
                                     // When neither field needs rewriting, draw straight from the
                                     // caller's buffer (every GPU buffer carries INDIRECT usage).
                                     buffer = Some(source);
