@@ -1,9 +1,10 @@
 {
   "commands": [
+    "python3 tests/projects/speedtree7/run.py gate --profile synthetic",
     "python3 tests/projects/speedtree7/run.py gate --if-staged",
     "python3 tests/projects/speedtree7/run.py gate --if-staged --profile fresh"
   ],
-  "summary": "speedtree7: .*",
+  "summary": "speedtree7( \\w+)?: .*",
   "engine_paths": [
     "crates/unbound-assets/src/new_meta.rs",
     "crates/unbound-assets/src/speedtree7_meta.rs",
@@ -11,6 +12,7 @@
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-runtime/src/imported_prefabs.rs",
     "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/ImportedPrefabDocuments.cs",
     "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
     "managed/UnityEngine/Editor/SpeedTree8/",
@@ -18,6 +20,8 @@
     "managed/UnityEngine/Graphics/LODGroup.cs",
     "managed/UnityEngine/Graphics/Mesh.cs",
     "managed/UnityEngine/Graphics/Renderer.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/Terrain/SpeedTreeWind.cs"
   ]
 }

@@ -1,0 +1,1318 @@
+{"k":"pipeline","v":"builtin"}
+{"k":"synth/CorruptChecksum.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/CorruptChecksum.spm/importer/LODHeights","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/CorruptChecksum.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/CorruptChecksum.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/CorruptChecksum.spm/importer/castShadows","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/CorruptChecksum.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/CorruptChecksum.spm/importer/enableBump","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/enableHue","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/CorruptChecksum.spm/importer/enableSettingOverride","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/enableSubsurface","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/CorruptChecksum.spm/importer/generateColliders","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/hasBillboard","v":"False"}
+{"k":"synth/CorruptChecksum.spm/importer/hasImported","v":"False"}
+{"k":"synth/CorruptChecksum.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/CorruptChecksum.spm/importer/isV8","v":"False"}
+{"k":"synth/CorruptChecksum.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/CorruptChecksum.spm/importer/materialFolderPath","v":"Assets/Trees/synth/CorruptChecksum Materials"}
+{"k":"synth/CorruptChecksum.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/CorruptChecksum.spm/importer/receiveShadows","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/reflectionProbeUsages","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/CorruptChecksum.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"synth/CorruptChecksum.spm/importer/selectedWindQuality","v":"-1"}
+{"k":"synth/CorruptChecksum.spm/importer/useLightProbes","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/CorruptChecksum.spm/importer/windQualities","v":"[]"}
+{"k":"synth/CorruptChecksum.spm/main","v":"DefaultAsset CorruptChecksum"}
+{"k":"synth/CorruptChecksum.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: -1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 0\n  lODSettings: []\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/CorruptChecksum.spm/mainType","v":"UnityEditor.DefaultAsset"}
+{"k":"synth/CorruptChecksum.spm/prefabType","v":"NotAPrefab"}
+{"k":"synth/CorruptChecksum.spm/object/ImportLog/Import Logs","v":"2400844187752362338 hide HideInHierarchy"}
+{"k":"synth/CorruptChecksum.spm/objects","v":"1"}
+{"k":"synth/CorruptEmpty.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/CorruptEmpty.spm/importer/LODHeights","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/CorruptEmpty.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/CorruptEmpty.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/CorruptEmpty.spm/importer/castShadows","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/CorruptEmpty.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/CorruptEmpty.spm/importer/enableBump","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/enableHue","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/CorruptEmpty.spm/importer/enableSettingOverride","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/enableSubsurface","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/CorruptEmpty.spm/importer/generateColliders","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/hasBillboard","v":"False"}
+{"k":"synth/CorruptEmpty.spm/importer/hasImported","v":"False"}
+{"k":"synth/CorruptEmpty.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/CorruptEmpty.spm/importer/isV8","v":"False"}
+{"k":"synth/CorruptEmpty.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/CorruptEmpty.spm/importer/materialFolderPath","v":"Assets/Trees/synth/CorruptEmpty Materials"}
+{"k":"synth/CorruptEmpty.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/CorruptEmpty.spm/importer/receiveShadows","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/reflectionProbeUsages","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/CorruptEmpty.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"synth/CorruptEmpty.spm/importer/selectedWindQuality","v":"-1"}
+{"k":"synth/CorruptEmpty.spm/importer/useLightProbes","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/CorruptEmpty.spm/importer/windQualities","v":"[]"}
+{"k":"synth/CorruptEmpty.spm/main","v":"DefaultAsset CorruptEmpty"}
+{"k":"synth/CorruptEmpty.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: -1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 0\n  lODSettings: []\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/CorruptEmpty.spm/mainType","v":"UnityEditor.DefaultAsset"}
+{"k":"synth/CorruptEmpty.spm/prefabType","v":"NotAPrefab"}
+{"k":"synth/CorruptEmpty.spm/object/ImportLog/Import Logs","v":"2400844187752362338 hide HideInHierarchy"}
+{"k":"synth/CorruptEmpty.spm/objects","v":"1"}
+{"k":"synth/CorruptText.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/CorruptText.spm/importer/LODHeights","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/CorruptText.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/CorruptText.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/CorruptText.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/CorruptText.spm/importer/castShadows","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/CorruptText.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/CorruptText.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/CorruptText.spm/importer/enableBump","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/CorruptText.spm/importer/enableHue","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/CorruptText.spm/importer/enableSettingOverride","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/CorruptText.spm/importer/enableSubsurface","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/CorruptText.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/CorruptText.spm/importer/generateColliders","v":"True"}
+{"k":"synth/CorruptText.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/CorruptText.spm/importer/hasBillboard","v":"False"}
+{"k":"synth/CorruptText.spm/importer/hasImported","v":"False"}
+{"k":"synth/CorruptText.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/CorruptText.spm/importer/isV8","v":"False"}
+{"k":"synth/CorruptText.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/CorruptText.spm/importer/materialFolderPath","v":"Assets/Trees/synth/CorruptText Materials"}
+{"k":"synth/CorruptText.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/CorruptText.spm/importer/receiveShadows","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/CorruptText.spm/importer/reflectionProbeUsages","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/CorruptText.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"synth/CorruptText.spm/importer/selectedWindQuality","v":"-1"}
+{"k":"synth/CorruptText.spm/importer/useLightProbes","v":"[]"}
+{"k":"synth/CorruptText.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/CorruptText.spm/importer/windQualities","v":"[]"}
+{"k":"synth/CorruptText.spm/main","v":"DefaultAsset CorruptText"}
+{"k":"synth/CorruptText.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: -1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 0\n  lODSettings: []\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/CorruptText.spm/mainType","v":"UnityEditor.DefaultAsset"}
+{"k":"synth/CorruptText.spm/prefabType","v":"NotAPrefab"}
+{"k":"synth/CorruptText.spm/object/ImportLog/Import Logs","v":"2400844187752362338 hide HideInHierarchy"}
+{"k":"synth/CorruptText.spm/objects","v":"1"}
+{"k":"synth/CorruptTruncated.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/CorruptTruncated.spm/importer/LODHeights","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/CorruptTruncated.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/CorruptTruncated.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/CorruptTruncated.spm/importer/castShadows","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/CorruptTruncated.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/CorruptTruncated.spm/importer/enableBump","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/enableHue","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/CorruptTruncated.spm/importer/enableSettingOverride","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/enableSubsurface","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/CorruptTruncated.spm/importer/generateColliders","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/hasBillboard","v":"False"}
+{"k":"synth/CorruptTruncated.spm/importer/hasImported","v":"False"}
+{"k":"synth/CorruptTruncated.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/CorruptTruncated.spm/importer/isV8","v":"False"}
+{"k":"synth/CorruptTruncated.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/CorruptTruncated.spm/importer/materialFolderPath","v":"Assets/Trees/synth/CorruptTruncated Materials"}
+{"k":"synth/CorruptTruncated.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/CorruptTruncated.spm/importer/receiveShadows","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/reflectionProbeUsages","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/CorruptTruncated.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"synth/CorruptTruncated.spm/importer/selectedWindQuality","v":"-1"}
+{"k":"synth/CorruptTruncated.spm/importer/useLightProbes","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/CorruptTruncated.spm/importer/windQualities","v":"[]"}
+{"k":"synth/CorruptTruncated.spm/main","v":"DefaultAsset CorruptTruncated"}
+{"k":"synth/CorruptTruncated.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: -1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 0\n  lODSettings: []\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/CorruptTruncated.spm/mainType","v":"UnityEditor.DefaultAsset"}
+{"k":"synth/CorruptTruncated.spm/prefabType","v":"NotAPrefab"}
+{"k":"synth/CorruptTruncated.spm/object/ImportLog/Import Logs","v":"2400844187752362338 hide HideInHierarchy"}
+{"k":"synth/CorruptTruncated.spm/objects","v":"1"}
+{"k":"synth/Fresh/SynthFresh.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/LODHeights","v":"[3f000000,3e800000,3c23d70a]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/castShadows","v":"[True,True,True]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableBump","v":"[True,True,True]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableHue","v":"[False,False,False]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableSettingOverride","v":"[False,False,True]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableSubsurface","v":"[True,True,True]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/generateColliders","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/hasBillboard","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/hasImported","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/isV8","v":"False"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/materialFolderPath","v":"Assets/Trees/synth/Fresh/SynthFresh Materials"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/receiveShadows","v":"[True,True,True]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,Off]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/selectedWindQuality","v":"4"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/useLightProbes","v":"[True,True,False]"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/Fresh/SynthFresh.spm/importer/windQualities","v":"[4,4,1]"}
+{"k":"synth/Fresh/SynthFresh.spm/main","v":"GameObject SynthFresh"}
+{"k":"synth/Fresh/SynthFresh.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: 4\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/Fresh/SynthFresh.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"synth/Fresh/SynthFresh.spm/prefabType","v":"Model"}
+{"k":"synth/Fresh/SynthFresh.spm/object/BillboardAsset/SynthFresh_Billboard","v":"1748303685342181069 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/BillboardRenderer/SynthFresh/SynthFresh_Billboard:BillboardRenderer","v":"1687845127262778133 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/CapsuleCollider/SynthFresh/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh","v":"919132149155446097 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh/SynthFresh_Billboard","v":"-8761648779495957943 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh/SynthFresh_LOD0","v":"6758182318653489008 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/GameObject/SynthFresh/SynthFresh_LOD1","v":"-1509113931586287816 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/LODGroup/SynthFresh:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/FacingLeaves_3","v":"1332501012406285939 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/Fronds_1","v":"438372841613660159 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/Leaves_2","v":"946961957302982211 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Material/Meshes_4","v":"-3397202140383040602 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Mesh/SynthFresh_LOD0","v":"-6487881267296908131 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Mesh/SynthFresh_LOD1","v":"-2956941993343026824 hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/MeshFilter/SynthFresh/SynthFresh_LOD0:MeshFilter","v":"-7105110810792461632 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/MeshFilter/SynthFresh/SynthFresh_LOD1:MeshFilter","v":"-4019953930499093520 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/MeshRenderer/SynthFresh/SynthFresh_LOD0:MeshRenderer","v":"-1355002762688975376 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/MeshRenderer/SynthFresh/SynthFresh_LOD1:MeshRenderer","v":"-1762608678421252187 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Rigidbody/SynthFresh:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"synth/Fresh/SynthFresh.spm/object/SphereCollider/SynthFresh/CollisionObject1:SphereCollider","v":"-3615617855620665947 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh/SynthFresh_Billboard:Transform","v":"2875351812339897169 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh/SynthFresh_LOD0:Transform","v":"8376427707783619023 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh/SynthFresh_LOD1:Transform","v":"-7316491854823274767 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Transform/SynthFresh:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Tree/SynthFresh/SynthFresh_Billboard:Tree","v":"4115417409871339856 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Tree/SynthFresh/SynthFresh_LOD0:Tree","v":"-1144514835755565090 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/object/Tree/SynthFresh/SynthFresh_LOD1:Tree","v":"-2189474656925311863 hide HideInHierarchy, NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/objects","v":"34"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/components","v":"Transform LODGroup Rigidbody"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/children","v":"CollisionObject0 CollisionObject1 SynthFresh_Billboard SynthFresh_LOD0 SynthFresh_LOD1"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/LODGroup","v":"SpeedTree animate True billboard True size 404cd35b ref 00000000 3fb95183 00000000 count 3 enabled True"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/LODGroup/lod0","v":"3f000000 fade 00000000 renderers SynthFresh_LOD0"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/LODGroup/lod1","v":"3e800000 fade 00000000 renderers SynthFresh_LOD1"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/LODGroup/lod2","v":"3c23d70a fade 00000000 renderers SynthFresh_Billboard"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject0/transform","v":"00000000 3f6a161e 00000000 80000000 80000000 3f3504f4 3f3504f4 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject0/CapsuleCollider","v":"3e1c0ebf height 40088ce7 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject1/transform","v":"00000000 401c0ebf 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject1/components","v":"Transform SphereCollider"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject1/SphereCollider","v":"3e9c0ebf center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 3fb95183 00000000 3f9c0ebf 3fccd35b 3f9c0ebf billboard SynthFresh_Billboard"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/MeshFilter","v":"SynthFresh_LOD0"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/MeshRenderer","v":"Branches_0,Fronds_1,Leaves_2,FacingLeaves_3,Meshes_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 3d3b44e4 3f9ff584 3df9b132 3eb3775c 3f9ff584 3df9b132"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/MeshFilter","v":"SynthFresh_LOD1"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/MeshRenderer","v":"Branches_0 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 00000000 3e9c0ebf 3d9c0ebf 3e9c0ebf 3e9c0ebf 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/Fresh/SynthFresh.spm/billboard/SynthFresh_Billboard","v":"width 401c0ebf height 404cd35b bottom be1c0ebf images 2 vertices 4 indices 6 material Billboard"}
+{"k":"synth/Fresh/SynthFresh.spm/billboard/SynthFresh_Billboard/imageTexCoords","v":"a9445a17f4ea8fd8"}
+{"k":"synth/Fresh/SynthFresh.spm/billboard/SynthFresh_Billboard/vertices","v":"2b73a913c135cf65"}
+{"k":"synth/Fresh/SynthFresh.spm/billboard/SynthFresh_Billboard/indices","v":"35a6e0de0de8da87"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0","v":"vertices 15 submeshes 5 index UInt16 readable True bounds 3d3b44e4 3f9ff584 3df9b132 3eb3775c 3f9ff584 3df9b132 streams 1"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3e9c0ebf 3d9c0ebf 3e9c0ebf 3e9c0ebf 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh1","v":"Triangles start 3 count 3 base 0 first 3 vcount 3 bounds 00000000 3f6a161e 3d9c0ebf 3e9c0ebf 3e9c0ebf 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh1/indices","v":"6ca58f80afe7b127"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh2","v":"Triangles start 6 count 3 base 0 first 6 vcount 3 bounds 00000000 3fc3126e 3d9c0ebf 3e9c0ebf 3e9c0ebe 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh2/indices","v":"01b18dea152400cc"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh3","v":"Triangles start 9 count 3 base 0 first 9 vcount 3 bounds 3dbb44e5 400c73ac 3e2ba9d2 3e9c0ebf 3e9c0ec0 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh3/indices","v":"af3a5440b2905c9d"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh4","v":"Triangles start 12 count 3 base 0 first 12 vcount 3 bounds 00000000 3f1c0ebf 3d9c0ebf 3e9c0ebf 3e9c0ebe 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/submesh4/indices","v":"cb703562750be8ca"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/positions","v":"f0de9917d57d07a6"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/normals","v":"74631820baf39fe8"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/tangents","v":"4570798442205355"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/colors32","v":"9060948a97c86e81"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/uv0","v":"ec1cffb94974b11b"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/uv1","v":"9ccd2e09911f0e7e"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/uv2","v":"f2d330036de7010a"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD0/uv3","v":"475eeb8845cc82cf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1","v":"vertices 3 submeshes 1 index UInt16 readable True bounds 00000000 3e9c0ebf 3d9c0ebf 3e9c0ebf 3e9c0ebf 3d9c0ebf streams 1"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3e9c0ebf 3d9c0ebf 3e9c0ebf 3e9c0ebf 3d9c0ebf"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/positions","v":"1e042315d24347a2"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/normals","v":"7ce656229a057e88"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/tangents","v":"73da6061926a1d95"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/colors32","v":"bff82fe0b54b166c"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/uv0","v":"b72077680394afcb"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/uv1","v":"ecfc4d2cab170c6a"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/uv2","v":"a09d945a1cd8d6e5"}
+{"k":"synth/Fresh/SynthFresh.spm/mesh/SynthFresh_LOD1/uv3","v":"a09d945a1cd8d6e5"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/Fresh/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_MainTex","v":"SynthBark Assets/Trees/synth/Fresh/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Branches_0/prop/_WindQuality","v":"40800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/Fresh/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_Cull","v":"00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/FacingLeaves_3/prop/_WindQuality","v":"40800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/Fresh/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_Cull","v":"00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Fronds_1/prop/_WindQuality","v":"40800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/Fresh/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_Cull","v":"00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Leaves_2/prop/_WindQuality","v":"40800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/Fresh/SynthFresh.spm hide NotEditable"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_MESH"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_MainTex","v":"SynthBark Assets/Trees/synth/Fresh/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_Cull","v":"40000000"}
+{"k":"synth/Fresh/SynthFresh.spm/material/Meshes_4/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPostEdited.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/SynthPostEdited.spm/importer/LODHeights","v":"[3f000000,3e800000,3c23d70a]"}
+{"k":"synth/SynthPostEdited.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/SynthPostEdited.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/SynthPostEdited.spm/importer/castShadows","v":"[True,True,True]"}
+{"k":"synth/SynthPostEdited.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/SynthPostEdited.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/SynthPostEdited.spm/importer/enableBump","v":"[True,True,True]"}
+{"k":"synth/SynthPostEdited.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/enableHue","v":"[False,False,False]"}
+{"k":"synth/SynthPostEdited.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/SynthPostEdited.spm/importer/enableSettingOverride","v":"[False,False,True]"}
+{"k":"synth/SynthPostEdited.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/enableSubsurface","v":"[True,True,True]"}
+{"k":"synth/SynthPostEdited.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/SynthPostEdited.spm/importer/generateColliders","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/hasBillboard","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/hasImported","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/importer/isV8","v":"False"}
+{"k":"synth/SynthPostEdited.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/importer/materialFolderPath","v":"Assets/Trees/synth/SynthPostEdited Materials"}
+{"k":"synth/SynthPostEdited.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/SynthPostEdited.spm/importer/receiveShadows","v":"[True,True,True]"}
+{"k":"synth/SynthPostEdited.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,Off]"}
+{"k":"synth/SynthPostEdited.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/SynthPostEdited.spm/importer/scaleFactor","v":"3f000000"}
+{"k":"synth/SynthPostEdited.spm/importer/selectedWindQuality","v":"4"}
+{"k":"synth/SynthPostEdited.spm/importer/useLightProbes","v":"[True,True,False]"}
+{"k":"synth/SynthPostEdited.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/SynthPostEdited.spm/importer/windQualities","v":"[4,4,1]"}
+{"k":"synth/SynthPostEdited.spm/main","v":"GameObject SynthPostEdited"}
+{"k":"synth/SynthPostEdited.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: 4\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.5\n  unitConversionEnumValue: 4\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/SynthPostEdited.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"synth/SynthPostEdited.spm/prefabType","v":"Model"}
+{"k":"synth/SynthPostEdited.spm/object/BillboardAsset/SynthPostEdited_Billboard","v":"5797650236683154988 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/BillboardRenderer/SynthPostEdited/SynthPostEdited_Billboard:BillboardRenderer","v":"9154750054067445838 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/BoxCollider/SynthPostEdited/AAA_AddedChild:BoxCollider","v":"-1686398365467467401 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/CapsuleCollider/SynthPostEdited/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited","v":"919132149155446097 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/AAA_AddedChild","v":"-168233411618876503 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/SynthPostEdited_Billboard","v":"8927968339876403527 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/SynthPostEdited_LOD0","v":"7932934731385406532 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/GameObject/SynthPostEdited/SynthPostEdited_LOD1","v":"-8253165615749579781 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/LODGroup/SynthPostEdited:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/FacingLeaves_3","v":"1332501012406285939 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/Fronds_1","v":"438372841613660159 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/Leaves_2","v":"946961957302982211 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Material/Meshes_4","v":"-3397202140383040602 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Mesh/SynthPostEdited_LOD0","v":"7033720930741570337 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Mesh/SynthPostEdited_LOD1","v":"-4693599800495849097 hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/MeshFilter/SynthPostEdited/SynthPostEdited_LOD0:MeshFilter","v":"219494086719004730 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/MeshFilter/SynthPostEdited/SynthPostEdited_LOD1:MeshFilter","v":"-7472889209203022500 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/MeshRenderer/SynthPostEdited/SynthPostEdited_LOD0:MeshRenderer","v":"189654106541685763 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/MeshRenderer/SynthPostEdited/SynthPostEdited_LOD1:MeshRenderer","v":"9150460755588367386 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Rigidbody/SynthPostEdited:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"synth/SynthPostEdited.spm/object/SphereCollider/SynthPostEdited/CollisionObject1:SphereCollider","v":"-3615617855620665947 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/AAA_AddedChild:Transform","v":"3383267260136759629 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/SynthPostEdited_Billboard:Transform","v":"7199643717215188580 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/SynthPostEdited_LOD0:Transform","v":"-8093251478873719179 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited/SynthPostEdited_LOD1:Transform","v":"6769312340027818332 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Transform/SynthPostEdited:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Tree/SynthPostEdited/SynthPostEdited_Billboard:Tree","v":"775155724366648019 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Tree/SynthPostEdited/SynthPostEdited_LOD0:Tree","v":"3035032400401787203 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/object/Tree/SynthPostEdited/SynthPostEdited_LOD1:Tree","v":"8530475831663252470 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPostEdited.spm/objects","v":"37"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited","v":"active layer 0 tag Player static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/components","v":"Transform LODGroup Rigidbody"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/children","v":"AAA_AddedChild CollisionObject0 CollisionObject1 SynthPostEdited_Billboard SynthPostEdited_LOD0 SynthPostEdited_LOD1"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/LODGroup","v":"SpeedTree animate True billboard True size 40a80000 ref 00000000 40180000 00000000 count 3 enabled True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/LODGroup/lod0","v":"3f000000 fade 00000000 renderers SynthPostEdited_LOD0"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/LODGroup/lod1","v":"3e800000 fade 00000000 renderers SynthPostEdited_LOD1"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/LODGroup/lod2","v":"3c23d70a fade 00000000 renderers SynthPostEdited_Billboard"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/AAA_AddedChild","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/AAA_AddedChild/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/AAA_AddedChild/components","v":"Transform BoxCollider"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/AAA_AddedChild/BoxCollider","v":"3f800000 40000000 40400000 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject0/transform","v":"00000000 3fc00000 00000000 80000000 80000000 3f3504f4 3f3504f4 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject0/CapsuleCollider","v":"3e800000 height 40600000 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject1/transform","v":"00000000 40800000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject1/components","v":"Transform SphereCollider"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject1/SphereCollider","v":"3f000000 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 40180000 00000000 40000000 40280000 40000000 billboard SynthPostEdited_Billboard"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/MeshFilter","v":"SynthPostEdited_LOD0"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/MeshRenderer","v":"Branches_0,Fronds_1,Leaves_2,FacingLeaves_3,Meshes_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/MeshFilter","v":"SynthPostEdited_LOD1"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/MeshRenderer","v":"Branches_0 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPostEdited.spm/billboard/SynthPostEdited_Billboard","v":"width 40800000 height 40a80000 bottom be800000 images 2 vertices 4 indices 6 material Billboard"}
+{"k":"synth/SynthPostEdited.spm/billboard/SynthPostEdited_Billboard/imageTexCoords","v":"a9445a17f4ea8fd8"}
+{"k":"synth/SynthPostEdited.spm/billboard/SynthPostEdited_Billboard/vertices","v":"2b73a913c135cf65"}
+{"k":"synth/SynthPostEdited.spm/billboard/SynthPostEdited_Billboard/indices","v":"35a6e0de0de8da87"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0","v":"vertices 15 submeshes 5 index UInt16 readable True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd streams 1"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh1","v":"Triangles start 3 count 3 base 0 first 3 vcount 3 bounds 00000000 3fc00000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh1/indices","v":"6ca58f80afe7b127"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh2","v":"Triangles start 6 count 3 base 0 first 6 vcount 3 bounds 00000000 40200000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh2/indices","v":"01b18dea152400cc"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh3","v":"Triangles start 9 count 3 base 0 first 9 vcount 3 bounds 3e199999 40666666 3e8ccccd 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh3/indices","v":"af3a5440b2905c9d"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh4","v":"Triangles start 12 count 3 base 0 first 12 vcount 3 bounds 00000000 3f800000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/submesh4/indices","v":"cb703562750be8ca"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/positions","v":"fc8c5f85022a7b2d"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/normals","v":"74631820baf39fe8"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/tangents","v":"4570798442205355"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/colors32","v":"9060948a97c86e81"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/uv0","v":"ec1cffb94974b11b"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/uv1","v":"640b92f2e96c951f"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/uv2","v":"f2d330036de7010a"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD0/uv3","v":"cf5ee7893871e107"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1","v":"vertices 3 submeshes 1 index UInt16 readable True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000 streams 1"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/positions","v":"988920ff29015002"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/normals","v":"7ce656229a057e88"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/tangents","v":"73da6061926a1d95"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/colors32","v":"bff82fe0b54b166c"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/uv0","v":"b72077680394afcb"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/uv1","v":"225b3a79bea2fcca"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/uv2","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthPostEdited.spm/mesh/SynthPostEdited_LOD1/uv3","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_BumpMap","v":"SynthBark_Normal Assets/Trees/synth/SynthBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthPostEdited.spm/material/Branches_0/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPostEdited.spm/material/FacingLeaves_3/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Fronds_1/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Leaves_2/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPostEdited.spm hide NotEditable"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_MESH"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthPostEdited.spm/material/Meshes_4/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthPreEdited.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/SynthPreEdited.spm/importer/LODHeights","v":"[3f000000,3e800000,3c23d70a]"}
+{"k":"synth/SynthPreEdited.spm/importer/alphaTestRef","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/importer/animateCrossFading","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/SynthPreEdited.spm/importer/billboardTransitionCrossFadeWidth","v":"3eb33333"}
+{"k":"synth/SynthPreEdited.spm/importer/castShadows","v":"[True,True,True]"}
+{"k":"synth/SynthPreEdited.spm/importer/castShadowsByDefault","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/SynthPreEdited.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/SynthPreEdited.spm/importer/enableBump","v":"[True,True,True]"}
+{"k":"synth/SynthPreEdited.spm/importer/enableBumpByDefault","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/enableHue","v":"[False,False,False]"}
+{"k":"synth/SynthPreEdited.spm/importer/enableHueByDefault","v":"True"}
+{"k":"synth/SynthPreEdited.spm/importer/enableSettingOverride","v":"[False,False,True]"}
+{"k":"synth/SynthPreEdited.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/SynthPreEdited.spm/importer/enableSubsurface","v":"[True,True,True]"}
+{"k":"synth/SynthPreEdited.spm/importer/enableSubsurfaceByDefault","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/fadeOutWidth","v":"3ee66666"}
+{"k":"synth/SynthPreEdited.spm/importer/generateColliders","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/generateRigidbody","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/hasBillboard","v":"True"}
+{"k":"synth/SynthPreEdited.spm/importer/hasImported","v":"True"}
+{"k":"synth/SynthPreEdited.spm/importer/hueVariation","v":"3e4ccccd 3ecccccd 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/importer/isV8","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/mainColor","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/importer/materialFolderPath","v":"Assets/Trees/synth/SynthPreEdited Materials"}
+{"k":"synth/SynthPreEdited.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/SynthPreEdited.spm/importer/receiveShadows","v":"[True,True,True]"}
+{"k":"synth/SynthPreEdited.spm/importer/receiveShadowsByDefault","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,Off]"}
+{"k":"synth/SynthPreEdited.spm/importer/reflectionProbeUsagesByDefault","v":"0"}
+{"k":"synth/SynthPreEdited.spm/importer/scaleFactor","v":"3fa00000"}
+{"k":"synth/SynthPreEdited.spm/importer/selectedWindQuality","v":"2"}
+{"k":"synth/SynthPreEdited.spm/importer/useLightProbes","v":"[True,True,False]"}
+{"k":"synth/SynthPreEdited.spm/importer/useLightProbesByDefault","v":"False"}
+{"k":"synth/SynthPreEdited.spm/importer/windQualities","v":"[4,4,1]"}
+{"k":"synth/SynthPreEdited.spm/main","v":"GameObject SynthPreEdited"}
+{"k":"synth/SynthPreEdited.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 0.8, g: 0.9, b: 0.7, a: 1}\n  hueVariation: {r: 0.2, g: 0.4, b: 0.6, a: 0.3}\n  alphaTestRef: 0.42\n  enableHueVariation: 1\n  enableBumpMapping: 0\n  enableSubsurfaceScattering: 0\n  bestWindQuality: 4\n  selectedWindQuality: 2\n  enableShadowCasting: 0\n  enableShadowReceiving: 0\n  enableLightProbes: 0\n  reflectionProbeEnumValue: 0\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 0\n  billboardTransitionCrossFadeWidth: 0.35\n  fadeOutWidth: 0.45\n  scaleFactor: 1.25\n  unitConversionEnumValue: 4\n  motionVectorModeEnumValue: -1\n  generateColliders: 0\n  generateRigidbody: 0\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: preprocessed-v7\n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/SynthPreEdited.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"synth/SynthPreEdited.spm/prefabType","v":"Model"}
+{"k":"synth/SynthPreEdited.spm/object/BillboardAsset/SynthPreEdited_Billboard","v":"-1968179342238034962 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/BillboardRenderer/SynthPreEdited/SynthPreEdited_Billboard:BillboardRenderer","v":"-1208929542810567086 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/GameObject/SynthPreEdited","v":"919132149155446097 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/GameObject/SynthPreEdited/SynthPreEdited_Billboard","v":"6883264999725269074 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/GameObject/SynthPreEdited/SynthPreEdited_LOD0","v":"-785518671634200694 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/GameObject/SynthPreEdited/SynthPreEdited_LOD1","v":"3965965040337299910 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/LODGroup/SynthPreEdited:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/FacingLeaves_3","v":"1332501012406285939 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/Fronds_1","v":"438372841613660159 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/Leaves_2","v":"946961957302982211 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Material/Meshes_4","v":"-3397202140383040602 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Mesh/SynthPreEdited_LOD0","v":"-973914156714230939 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Mesh/SynthPreEdited_LOD1","v":"-1197462816597293814 hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/MeshFilter/SynthPreEdited/SynthPreEdited_LOD0:MeshFilter","v":"6180426099515804787 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/MeshFilter/SynthPreEdited/SynthPreEdited_LOD1:MeshFilter","v":"1693957118065971379 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/MeshRenderer/SynthPreEdited/SynthPreEdited_LOD0:MeshRenderer","v":"-6000666132980214692 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/MeshRenderer/SynthPreEdited/SynthPreEdited_LOD1:MeshRenderer","v":"8539724325652540275 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"synth/SynthPreEdited.spm/object/Transform/SynthPreEdited/SynthPreEdited_Billboard:Transform","v":"-3778140870166276173 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Transform/SynthPreEdited/SynthPreEdited_LOD0:Transform","v":"4126897545350728156 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Transform/SynthPreEdited/SynthPreEdited_LOD1:Transform","v":"-1265932878858011140 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Transform/SynthPreEdited:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Tree/SynthPreEdited/SynthPreEdited_Billboard:Tree","v":"-2332609962197931429 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Tree/SynthPreEdited/SynthPreEdited_LOD0:Tree","v":"-3381862722055526665 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/object/Tree/SynthPreEdited/SynthPreEdited_LOD1:Tree","v":"-3414459436100288554 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthPreEdited.spm/objects","v":"27"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/components","v":"Transform LODGroup"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/children","v":"SynthPreEdited_Billboard SynthPreEdited_LOD0 SynthPreEdited_LOD1"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/LODGroup","v":"SpeedTree animate False billboard True size 41520000 ref 00000000 40be0000 00000000 count 3 enabled True"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/LODGroup/lod0","v":"3f000000 fade 00000000 renderers SynthPreEdited_LOD0"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/LODGroup/lod1","v":"3e800000 fade 3eb33333 renderers SynthPreEdited_LOD1"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/LODGroup/lod2","v":"3c23d70a fade 3ee66666 renderers SynthPreEdited_Billboard"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 40be0000 00000000 40a00000 40d20000 40a00000 billboard SynthPreEdited_Billboard"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/MeshFilter","v":"SynthPreEdited_LOD0"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/MeshRenderer","v":"Branches_0,Fronds_1,Leaves_2,FacingLeaves_3,Meshes_4 cast Off receive False probes Off reflection Off motion 3 layerMask 1 enabled True bounds 3e400000 40a40000 3f000000 3fb80000 40a40000 3f000000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/MeshFilter","v":"SynthPreEdited_LOD1"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/MeshRenderer","v":"Branches_0 cast Off receive False probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 3fa00000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthPreEdited.spm/billboard/SynthPreEdited_Billboard","v":"width 41200000 height 41520000 bottom bf200000 images 2 vertices 4 indices 6 material Billboard"}
+{"k":"synth/SynthPreEdited.spm/billboard/SynthPreEdited_Billboard/imageTexCoords","v":"a9445a17f4ea8fd8"}
+{"k":"synth/SynthPreEdited.spm/billboard/SynthPreEdited_Billboard/vertices","v":"2b73a913c135cf65"}
+{"k":"synth/SynthPreEdited.spm/billboard/SynthPreEdited_Billboard/indices","v":"35a6e0de0de8da87"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0","v":"vertices 15 submeshes 5 index UInt16 readable True bounds 3e400000 40a40000 3f000000 3fb80000 40a40000 3f000000 streams 1"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3fa00000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh1","v":"Triangles start 3 count 3 base 0 first 3 vcount 3 bounds 00000000 40700000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh1/indices","v":"6ca58f80afe7b127"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh2","v":"Triangles start 6 count 3 base 0 first 6 vcount 3 bounds 00000000 40c80000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh2/indices","v":"01b18dea152400cc"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh3","v":"Triangles start 9 count 3 base 0 first 9 vcount 3 bounds 3ec00000 41100000 3f300000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh3/indices","v":"af3a5440b2905c9d"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh4","v":"Triangles start 12 count 3 base 0 first 12 vcount 3 bounds 00000000 40200000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/submesh4/indices","v":"cb703562750be8ca"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/positions","v":"0a3d771b87000859"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/normals","v":"74631820baf39fe8"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/tangents","v":"4570798442205355"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/colors32","v":"9060948a97c86e81"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/uv0","v":"ec1cffb94974b11b"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/uv1","v":"c64d1155d3297e55"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/uv2","v":"f2d330036de7010a"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD0/uv3","v":"610bc8651083ca0b"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1","v":"vertices 3 submeshes 1 index UInt16 readable True bounds 00000000 3fa00000 3ea00000 3fa00000 3fa00000 3ea00000 streams 1"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3fa00000 3ea00000 3fa00000 3fa00000 3ea00000"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/positions","v":"fd2da16e5c36cfc8"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/normals","v":"7ce656229a057e88"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/tangents","v":"73da6061926a1d95"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/colors32","v":"bff82fe0b54b166c"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/uv0","v":"b72077680394afcb"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/uv1","v":"a2bc0c80d6a21818"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/uv2","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthPreEdited.spm/mesh/SynthPreEdited_LOD1/uv3","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/keywords","v":"EFFECT_HUE_VARIATION GEOM_TYPE_BRANCH"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_BumpMap","v":"SynthBark_Normal Assets/Trees/synth/SynthBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/Branches_0/prop/_WindQuality","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/keywords","v":"EFFECT_HUE_VARIATION GEOM_TYPE_LEAF"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPreEdited.spm/material/FacingLeaves_3/prop/_WindQuality","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/keywords","v":"EFFECT_HUE_VARIATION GEOM_TYPE_FROND"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Fronds_1/prop/_WindQuality","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/keywords","v":"EFFECT_HUE_VARIATION GEOM_TYPE_LEAF"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Leaves_2/prop/_WindQuality","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthPreEdited.spm hide NotEditable"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/keywords","v":"EFFECT_HUE_VARIATION GEOM_TYPE_MESH"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_Color","v":"3f4ccccd 3f666666 3f333333 3f800000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_HueVariation","v":"3e4cccca 3ecccccc 3f19999a 3e99999a"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_Cutoff","v":"3ed70a3d"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthPreEdited.spm/material/Meshes_4/prop/_WindQuality","v":"40000000"}
+{"k":"synth/SynthReimport.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/SynthReimport.spm/importer/LODHeights","v":"[3f000000,3e800000,3c23d70a]"}
+{"k":"synth/SynthReimport.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/SynthReimport.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/SynthReimport.spm/importer/castShadows","v":"[True,True,True]"}
+{"k":"synth/SynthReimport.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/SynthReimport.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/SynthReimport.spm/importer/enableBump","v":"[True,True,True]"}
+{"k":"synth/SynthReimport.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/enableHue","v":"[False,False,False]"}
+{"k":"synth/SynthReimport.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/SynthReimport.spm/importer/enableSettingOverride","v":"[False,False,True]"}
+{"k":"synth/SynthReimport.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/enableSubsurface","v":"[True,True,True]"}
+{"k":"synth/SynthReimport.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/SynthReimport.spm/importer/generateColliders","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/hasBillboard","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/hasImported","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/importer/isV8","v":"False"}
+{"k":"synth/SynthReimport.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/importer/materialFolderPath","v":"Assets/Trees/synth/SynthReimport Materials"}
+{"k":"synth/SynthReimport.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/SynthReimport.spm/importer/receiveShadows","v":"[True,True,True]"}
+{"k":"synth/SynthReimport.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,Off]"}
+{"k":"synth/SynthReimport.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/SynthReimport.spm/importer/scaleFactor","v":"3f000000"}
+{"k":"synth/SynthReimport.spm/importer/selectedWindQuality","v":"4"}
+{"k":"synth/SynthReimport.spm/importer/useLightProbes","v":"[True,True,False]"}
+{"k":"synth/SynthReimport.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/SynthReimport.spm/importer/windQualities","v":"[4,4,1]"}
+{"k":"synth/SynthReimport.spm/main","v":"GameObject SynthReimport"}
+{"k":"synth/SynthReimport.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: 4\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.5\n  unitConversionEnumValue: 4\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/SynthReimport.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"synth/SynthReimport.spm/prefabType","v":"Model"}
+{"k":"synth/SynthReimport.spm/object/BillboardAsset/SynthReimport_Billboard","v":"-3454815261051544574 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/BillboardRenderer/SynthReimport/SynthReimport_Billboard:BillboardRenderer","v":"-1552854937672453591 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/CapsuleCollider/SynthReimport/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport","v":"919132149155446097 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport/SynthReimport_Billboard","v":"-7530244511468425760 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport/SynthReimport_LOD0","v":"3434311886593588919 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/GameObject/SynthReimport/SynthReimport_LOD1","v":"-2262208062538562838 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/LODGroup/SynthReimport:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/FacingLeaves_3","v":"1332501012406285939 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/Fronds_1","v":"438372841613660159 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/Leaves_2","v":"946961957302982211 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Material/Meshes_4","v":"-3397202140383040602 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Mesh/SynthReimport_LOD0","v":"3888860220905970343 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Mesh/SynthReimport_LOD1","v":"7991802936026649403 hide NotEditable"}
+{"k":"synth/SynthReimport.spm/object/MeshFilter/SynthReimport/SynthReimport_LOD0:MeshFilter","v":"-58588589082400235 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/MeshFilter/SynthReimport/SynthReimport_LOD1:MeshFilter","v":"-4754376854988731930 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/MeshRenderer/SynthReimport/SynthReimport_LOD0:MeshRenderer","v":"2745719545883328129 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/MeshRenderer/SynthReimport/SynthReimport_LOD1:MeshRenderer","v":"-2512603577131781900 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Rigidbody/SynthReimport:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"synth/SynthReimport.spm/object/SphereCollider/SynthReimport/CollisionObject1:SphereCollider","v":"-3615617855620665947 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport/SynthReimport_Billboard:Transform","v":"1166223347742121164 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport/SynthReimport_LOD0:Transform","v":"2176088842815705214 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport/SynthReimport_LOD1:Transform","v":"-3937439083414588276 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Transform/SynthReimport:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Tree/SynthReimport/SynthReimport_Billboard:Tree","v":"3656175345931519033 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Tree/SynthReimport/SynthReimport_LOD0:Tree","v":"-7886513961523396069 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/object/Tree/SynthReimport/SynthReimport_LOD1:Tree","v":"-9055304644659105172 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthReimport.spm/objects","v":"34"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/components","v":"Transform LODGroup Rigidbody"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/children","v":"CollisionObject0 CollisionObject1 SynthReimport_Billboard SynthReimport_LOD0 SynthReimport_LOD1"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/LODGroup","v":"SpeedTree animate True billboard True size 40a80000 ref 00000000 40180000 00000000 count 3 enabled True"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/LODGroup/lod0","v":"3f000000 fade 00000000 renderers SynthReimport_LOD0"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/LODGroup/lod1","v":"3e800000 fade 00000000 renderers SynthReimport_LOD1"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/LODGroup/lod2","v":"3c23d70a fade 00000000 renderers SynthReimport_Billboard"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject0/transform","v":"00000000 3fc00000 00000000 80000000 80000000 3f3504f4 3f3504f4 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject0/CapsuleCollider","v":"3e800000 height 40600000 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject1/transform","v":"00000000 40800000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject1/components","v":"Transform SphereCollider"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/CollisionObject1/SphereCollider","v":"3f000000 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 40180000 00000000 40000000 40280000 40000000 billboard SynthReimport_Billboard"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/MeshFilter","v":"SynthReimport_LOD0"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/MeshRenderer","v":"Branches_0,Fronds_1,Leaves_2,FacingLeaves_3,Meshes_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/MeshFilter","v":"SynthReimport_LOD1"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/MeshRenderer","v":"Branches_0 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthReimport.spm/billboard/SynthReimport_Billboard","v":"width 40800000 height 40a80000 bottom be800000 images 2 vertices 4 indices 6 material Billboard"}
+{"k":"synth/SynthReimport.spm/billboard/SynthReimport_Billboard/imageTexCoords","v":"a9445a17f4ea8fd8"}
+{"k":"synth/SynthReimport.spm/billboard/SynthReimport_Billboard/vertices","v":"2b73a913c135cf65"}
+{"k":"synth/SynthReimport.spm/billboard/SynthReimport_Billboard/indices","v":"35a6e0de0de8da87"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0","v":"vertices 15 submeshes 5 index UInt16 readable True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd streams 1"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh1","v":"Triangles start 3 count 3 base 0 first 3 vcount 3 bounds 00000000 3fc00000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh1/indices","v":"6ca58f80afe7b127"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh2","v":"Triangles start 6 count 3 base 0 first 6 vcount 3 bounds 00000000 40200000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh2/indices","v":"01b18dea152400cc"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh3","v":"Triangles start 9 count 3 base 0 first 9 vcount 3 bounds 3e199999 40666666 3e8ccccd 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh3/indices","v":"af3a5440b2905c9d"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh4","v":"Triangles start 12 count 3 base 0 first 12 vcount 3 bounds 00000000 3f800000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/submesh4/indices","v":"cb703562750be8ca"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/positions","v":"fc8c5f85022a7b2d"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/normals","v":"74631820baf39fe8"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/tangents","v":"4570798442205355"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/colors32","v":"9060948a97c86e81"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/uv0","v":"ec1cffb94974b11b"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/uv1","v":"640b92f2e96c951f"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/uv2","v":"f2d330036de7010a"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD0/uv3","v":"cf5ee7893871e107"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1","v":"vertices 3 submeshes 1 index UInt16 readable True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000 streams 1"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/positions","v":"988920ff29015002"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/normals","v":"7ce656229a057e88"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/tangents","v":"73da6061926a1d95"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/colors32","v":"bff82fe0b54b166c"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/uv0","v":"b72077680394afcb"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/uv1","v":"225b3a79bea2fcca"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/uv2","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthReimport.spm/mesh/SynthReimport_LOD1/uv3","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthReimport.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_BumpMap","v":"SynthBark_Normal Assets/Trees/synth/SynthBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthReimport.spm/material/Branches_0/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthReimport.spm/material/FacingLeaves_3/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthReimport.spm/material/Fronds_1/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthReimport.spm/material/Leaves_2/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthReimport.spm hide NotEditable"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_MESH"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthReimport.spm/material/Meshes_4/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthTree.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"synth/SynthTree.spm/importer/LODHeights","v":"[3f000000,3e800000,3c23d70a]"}
+{"k":"synth/SynthTree.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/importer/animateCrossFading","v":"True"}
+{"k":"synth/SynthTree.spm/importer/bestWindQuality","v":"4"}
+{"k":"synth/SynthTree.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"synth/SynthTree.spm/importer/castShadows","v":"[True,True,True]"}
+{"k":"synth/SynthTree.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"synth/SynthTree.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"synth/SynthTree.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"synth/SynthTree.spm/importer/enableBump","v":"[True,True,True]"}
+{"k":"synth/SynthTree.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"synth/SynthTree.spm/importer/enableHue","v":"[False,False,False]"}
+{"k":"synth/SynthTree.spm/importer/enableHueByDefault","v":"False"}
+{"k":"synth/SynthTree.spm/importer/enableSettingOverride","v":"[False,False,True]"}
+{"k":"synth/SynthTree.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"synth/SynthTree.spm/importer/enableSubsurface","v":"[True,True,True]"}
+{"k":"synth/SynthTree.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"synth/SynthTree.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"synth/SynthTree.spm/importer/generateColliders","v":"True"}
+{"k":"synth/SynthTree.spm/importer/generateRigidbody","v":"True"}
+{"k":"synth/SynthTree.spm/importer/hasBillboard","v":"True"}
+{"k":"synth/SynthTree.spm/importer/hasImported","v":"True"}
+{"k":"synth/SynthTree.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/importer/isV8","v":"False"}
+{"k":"synth/SynthTree.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/importer/materialFolderPath","v":"Assets/Trees/synth/SynthTree Materials"}
+{"k":"synth/SynthTree.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"synth/SynthTree.spm/importer/receiveShadows","v":"[True,True,True]"}
+{"k":"synth/SynthTree.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"synth/SynthTree.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,Off]"}
+{"k":"synth/SynthTree.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"synth/SynthTree.spm/importer/scaleFactor","v":"3f000000"}
+{"k":"synth/SynthTree.spm/importer/selectedWindQuality","v":"4"}
+{"k":"synth/SynthTree.spm/importer/useLightProbes","v":"[True,True,False]"}
+{"k":"synth/SynthTree.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"synth/SynthTree.spm/importer/windQualities","v":"[4,4,1]"}
+{"k":"synth/SynthTree.spm/main","v":"GameObject SynthTree"}
+{"k":"synth/SynthTree.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: 4\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 4\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.5\n  unitConversionEnumValue: 4\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"synth/SynthTree.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"synth/SynthTree.spm/prefabType","v":"Model"}
+{"k":"synth/SynthTree.spm/object/BillboardAsset/SynthTree_Billboard","v":"-3360376324452071112 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/BillboardRenderer/SynthTree/SynthTree_Billboard:BillboardRenderer","v":"4117443285555026254 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/CapsuleCollider/SynthTree/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree","v":"919132149155446097 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree/SynthTree_Billboard","v":"-6246223525876061550 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree/SynthTree_LOD0","v":"5357892899970316094 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/GameObject/SynthTree/SynthTree_LOD1","v":"-8453144427367064319 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/LODGroup/SynthTree:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/FacingLeaves_3","v":"1332501012406285939 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/Fronds_1","v":"438372841613660159 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/Leaves_2","v":"946961957302982211 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Material/Meshes_4","v":"-3397202140383040602 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Mesh/SynthTree_LOD0","v":"-1655590933555695648 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/Mesh/SynthTree_LOD1","v":"-9052185523555462189 hide NotEditable"}
+{"k":"synth/SynthTree.spm/object/MeshFilter/SynthTree/SynthTree_LOD0:MeshFilter","v":"731035487528875202 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/MeshFilter/SynthTree/SynthTree_LOD1:MeshFilter","v":"-4616838852494841486 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/MeshRenderer/SynthTree/SynthTree_LOD0:MeshRenderer","v":"-9169574640114944759 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/MeshRenderer/SynthTree/SynthTree_LOD1:MeshRenderer","v":"5895122068632809930 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Rigidbody/SynthTree:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"synth/SynthTree.spm/object/SphereCollider/SynthTree/CollisionObject1:SphereCollider","v":"-3615617855620665947 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree/SynthTree_Billboard:Transform","v":"3801719631529532475 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree/SynthTree_LOD0:Transform","v":"-8590077386210122169 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree/SynthTree_LOD1:Transform","v":"8955445726271126960 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Transform/SynthTree:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Tree/SynthTree/SynthTree_Billboard:Tree","v":"5398487488902094324 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Tree/SynthTree/SynthTree_LOD0:Tree","v":"6582071400747221113 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/object/Tree/SynthTree/SynthTree_LOD1:Tree","v":"-2167206627600984591 hide HideInHierarchy, NotEditable"}
+{"k":"synth/SynthTree.spm/objects","v":"34"}
+{"k":"synth/SynthTree.spm/go/SynthTree","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/components","v":"Transform LODGroup Rigidbody"}
+{"k":"synth/SynthTree.spm/go/SynthTree/children","v":"CollisionObject0 CollisionObject1 SynthTree_Billboard SynthTree_LOD0 SynthTree_LOD1"}
+{"k":"synth/SynthTree.spm/go/SynthTree/LODGroup","v":"SpeedTree animate True billboard True size 40a80000 ref 00000000 40180000 00000000 count 3 enabled True"}
+{"k":"synth/SynthTree.spm/go/SynthTree/LODGroup/lod0","v":"3f000000 fade 00000000 renderers SynthTree_LOD0"}
+{"k":"synth/SynthTree.spm/go/SynthTree/LODGroup/lod1","v":"3e800000 fade 00000000 renderers SynthTree_LOD1"}
+{"k":"synth/SynthTree.spm/go/SynthTree/LODGroup/lod2","v":"3c23d70a fade 00000000 renderers SynthTree_Billboard"}
+{"k":"synth/SynthTree.spm/go/SynthTree/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject0/transform","v":"00000000 3fc00000 00000000 80000000 80000000 3f3504f4 3f3504f4 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject0/CapsuleCollider","v":"3e800000 height 40600000 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject1/transform","v":"00000000 40800000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject1/components","v":"Transform SphereCollider"}
+{"k":"synth/SynthTree.spm/go/SynthTree/CollisionObject1/SphereCollider","v":"3f000000 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 40180000 00000000 40000000 40280000 40000000 billboard SynthTree_Billboard"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/MeshFilter","v":"SynthTree_LOD0"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/MeshRenderer","v":"Branches_0,Fronds_1,Leaves_2,FacingLeaves_3,Meshes_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/MeshFilter","v":"SynthTree_LOD1"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/MeshRenderer","v":"Branches_0 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"synth/SynthTree.spm/billboard/SynthTree_Billboard","v":"width 40800000 height 40a80000 bottom be800000 images 2 vertices 4 indices 6 material Billboard"}
+{"k":"synth/SynthTree.spm/billboard/SynthTree_Billboard/imageTexCoords","v":"a9445a17f4ea8fd8"}
+{"k":"synth/SynthTree.spm/billboard/SynthTree_Billboard/vertices","v":"2b73a913c135cf65"}
+{"k":"synth/SynthTree.spm/billboard/SynthTree_Billboard/indices","v":"35a6e0de0de8da87"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0","v":"vertices 15 submeshes 5 index UInt16 readable True bounds 3d999998 40033333 3e4ccccd 3f133333 40033333 3e4ccccd streams 1"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh1","v":"Triangles start 3 count 3 base 0 first 3 vcount 3 bounds 00000000 3fc00000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh1/indices","v":"6ca58f80afe7b127"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh2","v":"Triangles start 6 count 3 base 0 first 6 vcount 3 bounds 00000000 40200000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh2/indices","v":"01b18dea152400cc"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh3","v":"Triangles start 9 count 3 base 0 first 9 vcount 3 bounds 3e199999 40666666 3e8ccccd 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh3/indices","v":"af3a5440b2905c9d"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh4","v":"Triangles start 12 count 3 base 0 first 12 vcount 3 bounds 00000000 3f800000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/submesh4/indices","v":"cb703562750be8ca"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/positions","v":"fc8c5f85022a7b2d"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/normals","v":"74631820baf39fe8"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/tangents","v":"4570798442205355"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/colors32","v":"9060948a97c86e81"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/uv0","v":"ec1cffb94974b11b"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/uv1","v":"640b92f2e96c951f"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/uv2","v":"f2d330036de7010a"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD0/uv3","v":"cf5ee7893871e107"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1","v":"vertices 3 submeshes 1 index UInt16 readable True bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000 streams 1"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/submesh0","v":"Triangles start 0 count 3 base 0 first 0 vcount 3 bounds 00000000 3f000000 3e000000 3f000000 3f000000 3e000000"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/submesh0/indices","v":"f26292e3dcb93c46"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/positions","v":"988920ff29015002"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/normals","v":"7ce656229a057e88"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/tangents","v":"73da6061926a1d95"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/colors32","v":"bff82fe0b54b166c"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/uv0","v":"b72077680394afcb"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/uv1","v":"225b3a79bea2fcca"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/uv2","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthTree.spm/mesh/SynthTree_LOD1/uv3","v":"a09d945a1cd8d6e5"}
+{"k":"synth/SynthTree.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"synth/SynthTree.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_BumpMap","v":"SynthBark_Normal Assets/Trees/synth/SynthBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthTree.spm/material/Branches_0/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthTree.spm/material/FacingLeaves_3/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthTree.spm/material/Fronds_1/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_MainTex","v":"SynthAtlas Assets/Trees/synth/SynthAtlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_BumpMap","v":"SynthAtlas_Normal Assets/Trees/synth/SynthAtlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_Cull","v":"00000000"}
+{"k":"synth/SynthTree.spm/material/Leaves_2/prop/_WindQuality","v":"40800000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/synth/SynthTree.spm hide NotEditable"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_MESH"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_MainTex","v":"SynthBark Assets/Trees/synth/SynthBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_BumpMap","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_Cull","v":"40000000"}
+{"k":"synth/SynthTree.spm/material/Meshes_4/prop/_WindQuality","v":"40800000"}
+{"k":"texture/synth/Fresh/SynthAtlas.tga","v":"Default srgb True alpha FromInput transparency True mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/Fresh/SynthAtlas.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 1\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 1\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/Fresh/SynthAtlas.tga/metafile.platforms","v":"the installed modules"}
+{"k":"texture/synth/Fresh/SynthBark.tga","v":"Default srgb True alpha FromInput transparency False mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/Fresh/SynthBark.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 0\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 0\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/Fresh/SynthBark.tga/metafile.platforms","v":"differ: "}
+{"k":"texture/synth/SynthAtlas.tga","v":"Default srgb True alpha FromInput transparency True mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/SynthAtlas.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 1\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 1\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/SynthAtlas.tga/metafile.platforms","v":"differ: "}
+{"k":"texture/synth/SynthAtlas_Normal.tga","v":"Default srgb True alpha FromInput transparency False mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/SynthAtlas_Normal.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 0\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 0\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/SynthAtlas_Normal.tga/metafile.platforms","v":"differ: "}
+{"k":"texture/synth/SynthBark.tga","v":"Default srgb True alpha FromInput transparency False mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/SynthBark.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 0\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 0\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/SynthBark.tga/metafile.platforms","v":"differ: "}
+{"k":"texture/synth/SynthBark_Normal.tga","v":"Default srgb True alpha FromInput transparency False mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/SynthBark_Normal.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 0\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 0\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/SynthBark_Normal.tga/metafile.platforms","v":"differ: "}
+{"k":"texture/synth/SynthDetail.tga","v":"Default srgb True alpha FromInput transparency True mips True wrap Repeat filter Bilinear max 2048 readable False"}
+{"k":"texture/synth/SynthDetail.tga/metafile","v":"fileFormatVersion: 2\nguid: (new)\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 1\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: -1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 1\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 1\n  swizzle: 50462976\n  cookieLightType: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 1\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"texture/synth/SynthDetail.tga/metafile.platforms","v":"differ: "}
+{"k":"synth/CorruptChecksum.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree"}
+{"k":"synth/CorruptChecksum.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/CorruptChecksum.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/CorruptEmpty.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree"}
+{"k":"synth/CorruptEmpty.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/CorruptEmpty.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/CorruptText.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree"}
+{"k":"synth/CorruptText.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/CorruptText.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/CorruptTruncated.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree"}
+{"k":"synth/CorruptTruncated.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/CorruptTruncated.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthFresh[Transform,LODGroup,Rigidbody] SynthFresh_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthFresh_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthFresh_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,SphereCollider]"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/Fresh/SynthFresh.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthFresh[Transform,LODGroup,Rigidbody] SynthFresh_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthFresh_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthFresh_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,SphereCollider]"}
+{"k":"synth/SynthPostEdited.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"synth/SynthPostEdited.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/SynthPostEdited.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/SynthPostEdited.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthPostEdited[Transform,LODGroup,Rigidbody] SynthPostEdited_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthPostEdited_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthPostEdited_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,SphereCollider]"}
+{"k":"synth/SynthPreEdited.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"synth/SynthPreEdited.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/SynthPreEdited.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/SynthPreEdited.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthPreEdited[Transform,LODGroup] SynthPreEdited_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthPreEdited_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthPreEdited_Billboard[Transform,BillboardRenderer,Tree]"}
+{"k":"synth/SynthReimport.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"synth/SynthReimport.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/SynthReimport.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/SynthReimport.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthReimport[Transform,LODGroup,Rigidbody] SynthReimport_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthReimport_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthReimport_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,SphereCollider]"}
+{"k":"synth/SynthTree.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"synth/SynthTree.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"synth/SynthTree.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"synth/SynthTree.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False SynthTree[Transform,LODGroup,Rigidbody] SynthTree_LOD0[Transform,MeshFilter,MeshRenderer,Tree] SynthTree_LOD1[Transform,MeshFilter,MeshRenderer,Tree] SynthTree_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,SphereCollider]"}
+{"k":"find/GameObject","v":"Assets/Trees/synth/Fresh/SynthFresh.spm,Assets/Trees/synth/SynthPostEdited.spm,Assets/Trees/synth/SynthPreEdited.spm,Assets/Trees/synth/SynthReimport.spm,Assets/Trees/synth/SynthTree.spm"}
+{"k":"find/DefaultAsset","v":"Assets/Trees/synth/CorruptChecksum.spm,Assets/Trees/synth/CorruptEmpty.spm,Assets/Trees/synth/CorruptText.spm,Assets/Trees/synth/CorruptTruncated.spm"}
+{"k":"reimport/nullArray","v":"ArgumentException: Array size mismatch."}
+{"k":"reimport/shortArray","v":"ArgumentException: Array size mismatch."}
+{"k":"reimport/SynthReimport.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"reimport/SynthReimport.spm/importer/LODHeights","v":"[3f19999a,3e99999a,3d4ccccd]"}
+{"k":"reimport/SynthReimport.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"reimport/SynthReimport.spm/importer/animateCrossFading","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/bestWindQuality","v":"4"}
+{"k":"reimport/SynthReimport.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"reimport/SynthReimport.spm/importer/castShadows","v":"[False,True,False]"}
+{"k":"reimport/SynthReimport.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"reimport/SynthReimport.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"reimport/SynthReimport.spm/importer/enableBump","v":"[False,True,False]"}
+{"k":"reimport/SynthReimport.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/enableHue","v":"[True,False,True]"}
+{"k":"reimport/SynthReimport.spm/importer/enableHueByDefault","v":"False"}
+{"k":"reimport/SynthReimport.spm/importer/enableSettingOverride","v":"[True,False,True]"}
+{"k":"reimport/SynthReimport.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/enableSubsurface","v":"[False,True,False]"}
+{"k":"reimport/SynthReimport.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"reimport/SynthReimport.spm/importer/generateColliders","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/generateRigidbody","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/hasBillboard","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/hasImported","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"reimport/SynthReimport.spm/importer/isV8","v":"False"}
+{"k":"reimport/SynthReimport.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/importer/materialFolderPath","v":"Assets/Trees/synth/SynthReimport Materials"}
+{"k":"reimport/SynthReimport.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"reimport/SynthReimport.spm/importer/receiveShadows","v":"[False,True,False]"}
+{"k":"reimport/SynthReimport.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/reflectionProbeUsages","v":"[Off,Simple,Off]"}
+{"k":"reimport/SynthReimport.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"reimport/SynthReimport.spm/importer/scaleFactor","v":"40000000"}
+{"k":"reimport/SynthReimport.spm/importer/selectedWindQuality","v":"4"}
+{"k":"reimport/SynthReimport.spm/importer/useLightProbes","v":"[False,True,False]"}
+{"k":"reimport/SynthReimport.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"reimport/SynthReimport.spm/importer/windQualities","v":"[1,3,0]"}
+{"k":"reimport/SynthReimport.spm/importer/userData","v":"reimported-v7"}
+{"k":"reimport/SynthReimport.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 4\n  selectedWindQuality: 4\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 1\n    height: 0.6\n    castShadows: 0\n    receiveShadows: 0\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 0\n    enableHue: 1\n    enableSubsurface: 0\n    windQuality: 1\n  - enableSettingOverride: 0\n    height: 0.3\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 3\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 3\n  - enableSettingOverride: 1\n    height: 0.05\n    castShadows: 0\n    receiveShadows: 0\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 0\n    enableHue: 1\n    enableSubsurface: 0\n    windQuality: 0\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 2\n  unitConversionEnumValue: 4\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: reimported-v7\n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/components","v":"Transform LODGroup Rigidbody"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/children","v":"CollisionObject0 CollisionObject1 SynthReimport_Billboard SynthReimport_LOD0 SynthReimport_LOD1"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/LODGroup","v":"SpeedTree animate True billboard True size 41a80000 ref 00000000 41180000 00000000 count 3 enabled True"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/LODGroup/lod0","v":"3f19999a fade 00000000 renderers SynthReimport_LOD0"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/LODGroup/lod1","v":"3e99999a fade 00000000 renderers SynthReimport_LOD1"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/LODGroup/lod2","v":"3d4ccccd fade 00000000 renderers SynthReimport_Billboard"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject0/transform","v":"00000000 40c00000 00000000 80000000 80000000 3f3504f4 3f3504f4 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject0/CapsuleCollider","v":"3f800000 height 41600000 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject1/transform","v":"00000000 41800000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject1/components","v":"Transform SphereCollider"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/CollisionObject1/SphereCollider","v":"40000000 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast Off receive False probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 41180000 00000000 41000000 41280000 41000000 billboard SynthReimport_Billboard"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/MeshFilter","v":"SynthReimport_LOD0"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/MeshRenderer","v":"Branches_0_LOD0,Fronds_1_LOD0,Leaves_2_LOD0,FacingLeaves_3_LOD0,Meshes_4_LOD0 cast Off receive False probes Off reflection Off motion 3 layerMask 1 enabled True bounds 3e999998 41033333 3f4ccccd 40133333 41033333 3f4ccccd"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/MeshFilter","v":"SynthReimport_LOD1"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/MeshRenderer","v":"Branches_0 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds 00000000 40000000 3f000000 40000000 40000000 3f000000"}
+{"k":"reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"complete","v":true}

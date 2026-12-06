@@ -1,0 +1,42 @@
+{
+ "Reparenting a child with Transform.parent keeps a local rotation of (0, 0, 0, 1) where the Editor gives (-0, -0, -0, 1) under an unrotated parent, and a collision capsule rotated under it keeps a +0 x where the Editor has -0 (signed zeros only; Transform arithmetic follow-up, as in tests/projects/speedtree8 and tests/projects/speedtree9)": [
+  "reimport/SynthReimport.spm/go/SynthReimport/CollisionObject0/transform",
+  "reimport/SynthReimport.spm/go/SynthReimport/CollisionObject1/transform",
+  "reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/transform",
+  "reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/transform",
+  "reimport/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/transform",
+  "synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject0/transform",
+  "synth/Fresh/SynthFresh.spm/go/SynthFresh/CollisionObject1/transform",
+  "synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_Billboard/transform",
+  "synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD0/transform",
+  "synth/Fresh/SynthFresh.spm/go/SynthFresh/SynthFresh_LOD1/transform",
+  "synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject0/transform",
+  "synth/SynthPostEdited.spm/go/SynthPostEdited/CollisionObject1/transform",
+  "synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_Billboard/transform",
+  "synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD0/transform",
+  "synth/SynthPostEdited.spm/go/SynthPostEdited/SynthPostEdited_LOD1/transform",
+  "synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_Billboard/transform",
+  "synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD0/transform",
+  "synth/SynthPreEdited.spm/go/SynthPreEdited/SynthPreEdited_LOD1/transform",
+  "synth/SynthReimport.spm/go/SynthReimport/CollisionObject0/transform",
+  "synth/SynthReimport.spm/go/SynthReimport/CollisionObject1/transform",
+  "synth/SynthReimport.spm/go/SynthReimport/SynthReimport_Billboard/transform",
+  "synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD0/transform",
+  "synth/SynthReimport.spm/go/SynthReimport/SynthReimport_LOD1/transform",
+  "synth/SynthTree.spm/go/SynthTree/CollisionObject0/transform",
+  "synth/SynthTree.spm/go/SynthTree/CollisionObject1/transform",
+  "synth/SynthTree.spm/go/SynthTree/SynthTree_Billboard/transform",
+  "synth/SynthTree.spm/go/SynthTree/SynthTree_LOD0/transform",
+  "synth/SynthTree.spm/go/SynthTree/SynthTree_LOD1/transform"
+ ],
+ "Unbound does not attach ImportLog sub-assets to assets whose import logs errors (same known ImportLog follow-up as tests/projects/brokenmodel and tests/projects/assetpostprocessors)": [
+  "synth/CorruptChecksum.spm/object/ImportLog/Import Logs",
+  "synth/CorruptChecksum.spm/objects",
+  "synth/CorruptEmpty.spm/object/ImportLog/Import Logs",
+  "synth/CorruptEmpty.spm/objects",
+  "synth/CorruptText.spm/object/ImportLog/Import Logs",
+  "synth/CorruptText.spm/objects",
+  "synth/CorruptTruncated.spm/object/ImportLog/Import Logs",
+  "synth/CorruptTruncated.spm/objects"
+ ]
+}
