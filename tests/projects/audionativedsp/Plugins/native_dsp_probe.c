@@ -6,6 +6,8 @@
  *   3: ProbeMixerNoBuf       (plain mixer DSP without getfloatbuffer)
  *   4: ProbeMultiSpatializer (IS_SPATIALIZER: Gain, Mode + setposition, multi-channel capable)
  *   5: ProbeMultiAmbisonic   (IS_AMBISONIC_DECODER | USE_OUTPUT_CHANNEL_COUNT + setposition)
+ *   6: ProbeMixerFixed2Ch    (plain mixer DSP declaring def.channels = 2)
+ *   7: ProbeSpatFixed2Ch     (IS_SPATIALIZER declaring def.channels = 2)
  */
 #include <math.h>
 #include <pthread.h>
@@ -123,7 +125,7 @@ typedef struct UnityAudioEffectDefinition {
     UnityAudioEffect_GetFloatBufferCallback getfloatbuffer;
 } UnityAudioEffectDefinition;
 
-#define NUM_KINDS 6
+#define NUM_KINDS 8
 #define MAX_SETPOS_HISTORY 16
 
 typedef struct NativeDspStats {
@@ -205,6 +207,8 @@ static UNITY_AUDIODSP_RESULT sd_create(UnityAudioEffectState* s) { return make_i
 static UNITY_AUDIODSP_RESULT nobuf_create(UnityAudioEffectState* s) { return make_instance(s, 3, 1, 1.0f, 0.0f, 0.0f); }
 static UNITY_AUDIODSP_RESULT spat_create(UnityAudioEffectState* s) { return make_instance(s, 4, 2, 1.0f, 0.0f, 0.0f); }
 static UNITY_AUDIODSP_RESULT ambi_create(UnityAudioEffectState* s) { return make_instance(s, 5, 1, 1.0f, 0.0f, 0.0f); }
+static UNITY_AUDIODSP_RESULT fixed2_mixer_create(UnityAudioEffectState* s) { return make_instance(s, 6, 1, 0.5f, 0.0f, 0.0f); }
+static UNITY_AUDIODSP_RESULT fixed2_spat_create(UnityAudioEffectState* s) { return make_instance(s, 7, 1, 1.0f, 0.0f, 0.0f); }
 
 static UNITY_AUDIODSP_RESULT common_release(UnityAudioEffectState* state) {
     EffectInstance* inst = (EffectInstance*)state->effectdata;
@@ -295,6 +299,13 @@ static UNITY_AUDIODSP_RESULT gain_get_float_buffer(UnityAudioEffectState* state,
             buffer[i] = vals[i];
         }
         return UNITY_AUDIODSP_ERR_UNSUPPORTED;
+    }
+    if (strcmp(name, "NonFinite") == 0) {
+        float vals[4] = { NAN, -INFINITY, INFINITY, 0.25f };
+        for (int i = 0; i < numsamples && i < 4; i++) {
+            buffer[i] = vals[i];
+        }
+        return UNITY_AUDIODSP_OK;
     }
     return UNITY_AUDIODSP_ERR_UNSUPPORTED;
 }
@@ -521,6 +532,40 @@ static UNITY_AUDIODSP_RESULT ambi_process(UnityAudioEffectState* state, float* i
     return UNITY_AUDIODSP_OK;
 }
 
+static UNITY_AUDIODSP_RESULT fixed2_process_common(UnityAudioEffectState* state, float* inbuf, float* outbuf, unsigned int length, int inchannels, int outchannels, int kind) {
+    EffectInstance* inst = (EffectInstance*)state->effectdata;
+    float gain = inst ? inst->p[0] : 1.0f;
+    float in_mean[8], in_max[8];
+    measure_buffer_channels(inbuf, length, inchannels, in_mean, in_max);
+
+    for (unsigned int f = 0; f < length; f++) {
+        for (int c = 0; c < outchannels; c++) {
+            float s = (c < inchannels) ? inbuf[f * (unsigned int)inchannels + (unsigned int)c] : 0.0f;
+            outbuf[f * (unsigned int)outchannels + (unsigned int)c] = s * gain;
+        }
+    }
+
+    pthread_mutex_lock(&g_mutex);
+    NativeDspStats* st = &g_stats[kind];
+    st->process_calls++;
+    record_common(st, state);
+    st->inchannels = inchannels;
+    st->outchannels = outchannels;
+    st->length = length;
+    memcpy(st->in_mean, in_mean, sizeof(in_mean));
+    memcpy(st->in_max, in_max, sizeof(in_max));
+    pthread_mutex_unlock(&g_mutex);
+    return UNITY_AUDIODSP_OK;
+}
+
+static UNITY_AUDIODSP_RESULT fixed2_mixer_process(UnityAudioEffectState* s, float* i, float* o, unsigned int l, int ic, int oc) {
+    return fixed2_process_common(s, i, o, l, ic, oc, 6);
+}
+
+static UNITY_AUDIODSP_RESULT fixed2_spat_process(UnityAudioEffectState* s, float* i, float* o, unsigned int l, int ic, int oc) {
+    return fixed2_process_common(s, i, o, l, ic, oc, 7);
+}
+
 static UnityAudioParameterDefinition g_gain_params[3] = {
     { "Gain", "", "Linear gain", 0.0f, 4.0f, 0.5f, 1.0f, 1.0f },
     { "Bias", "", "DC bias", -1.0f, 1.0f, 0.0f, 1.0f, 1.0f },
@@ -542,6 +587,12 @@ static UnityAudioParameterDefinition g_spat_params[2] = {
 };
 static UnityAudioParameterDefinition g_ambi_params[1] = {
     { "Gain", "", "Ambisonic gain", 0.0f, 2.0f, 1.0f, 1.0f, 1.0f },
+};
+static UnityAudioParameterDefinition g_fixed2_mixer_params[1] = {
+    { "Gain", "", "Fixed2 mixer gain", 0.0f, 2.0f, 0.5f, 1.0f, 1.0f },
+};
+static UnityAudioParameterDefinition g_fixed2_spat_params[1] = {
+    { "Gain", "", "Fixed2 spat gain", 0.0f, 2.0f, 1.0f, 1.0f, 1.0f },
 };
 
 static UnityAudioEffectDefinition g_defs[NUM_KINDS];
@@ -585,6 +636,10 @@ EXPORT_API int UnityGetAudioEffectDefinitions(UnityAudioEffectDefinition*** defi
     init_def(&g_defs[3], "ProbeMixerNoBuf", 0, 1, g_nobuf_params, nobuf_create, nobuf_process, NULL, NULL);
     init_def(&g_defs[4], "ProbeMultiSpatializer", Flag_IsSpatializer, 2, g_spat_params, spat_create, spat_process, common_set_position, NULL);
     init_def(&g_defs[5], "ProbeMultiAmbisonic", Flag_IsAmbisonicDecoder | Flag_UseOutputChannelCount, 1, g_ambi_params, ambi_create, ambi_process, common_set_position, NULL);
+    init_def(&g_defs[6], "ProbeMixerFixed2Ch", 0, 1, g_fixed2_mixer_params, fixed2_mixer_create, fixed2_mixer_process, NULL, NULL);
+    g_defs[6].channels = 2;
+    init_def(&g_defs[7], "ProbeSpatFixed2Ch", Flag_IsSpatializer, 1, g_fixed2_spat_params, fixed2_spat_create, fixed2_spat_process, NULL, NULL);
+    g_defs[7].channels = 2;
     for (int i = 0; i < NUM_KINDS; i++) {
         g_def_ptrs[i] = &g_defs[i];
     }
