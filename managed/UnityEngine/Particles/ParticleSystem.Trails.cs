@@ -61,7 +61,9 @@ namespace UnityEngine
             /// had none.</summary>
             internal readonly List<Trail> Slots = new List<Trail>();
             /// <summary>The trail clock at the capture (point times are taken relative to it).</summary>
-            internal float TrailTime;
+            internal double TrailTime;
+            /// <summary>The storage dimensions captured for GetTrails/SetTrails.</summary>
+            internal int StorageParticles, StoragePoints;
         }
 
         /// <summary>The capture each Trails value holds, keyed by the storage list GetTrails gives it
@@ -76,8 +78,33 @@ namespace UnityEngine
         /// <summary>Trails by id (a particle's m_TrailId − 1); null slots are free.</summary>
         internal readonly List<Trail> m_TrailList = new List<Trail>();
         readonly Stack<int> m_FreeTrails = new Stack<int>();
-        internal float m_TrailTime;
+        internal double m_TrailTime;
+        /// <summary>High-water particle buffer capacity reserved by Play/Emit/Simulate (multiple of 32),
+        /// used to size per-particle trail storage as in Unity 6000.0.71f1.</summary>
+        internal int m_ParticleBufferCapacity;
         internal bool HasAliveTrails => m_TrailList.Count > m_FreeTrails.Count;
+
+        internal void ReservePlayParticleCapacity()
+        {
+            float maxLife = Mathf.Max(0f, m_Main.startLifetime.MaxValue);
+            float rate = m_Emission.enabled ? Mathf.Max(0f, m_Emission.rateOverTime.MaxValue) : 0f;
+            double estimated = Math.Ceiling(rate * maxLife);
+            if (m_Emission.enabled && m_Emission.bursts != null)
+            {
+                for (int i = 0; i < m_Emission.bursts.Count; i++)
+                {
+                    var bc = m_Emission.bursts[i].m_Count;
+                    estimated += Math.Max(0f, Math.Max(bc.constantMin, bc.constantMax));
+                }
+            }
+            int est = estimated > 50000d ? 50000 : (int)estimated;
+            int limit = m_Main.ringBufferMode != ParticleSystemRingBufferMode.Disabled
+                ? Math.Min(50000, m_Main.maxParticles * 2)
+                : Math.Min(50000, m_Main.maxParticles);
+            int target = Math.Min(est, limit);
+            int aligned = (target + 31) & ~31;
+            if (aligned > m_ParticleBufferCapacity) m_ParticleBufferCapacity = aligned;
+        }
 
         bool TrailsEnabled => m_Trails.enabled;
 
@@ -165,7 +192,7 @@ namespace UnityEngine
         void UpdateTrailHead(ref Particle p, Trail trail)
         {
             trail.Head = TrailSpacePoint(p.m_Position);
-            trail.HeadTime = m_TrailTime;
+            trail.HeadTime = (float)m_TrailTime;
             var size = CurrentSize3D(ref p);
             float width = size.x;
             if (hasNonUniformParticleSizes)
@@ -184,8 +211,12 @@ namespace UnityEngine
         void UpdateTrails()
         {
             if (m_TrailList.Count == 0) return;
-            m_TrailStorageParticles = Math.Max(m_TrailStorageParticles, m_Count);
+            int stepSlots = Math.Max(MinTrailStorageParticles, (m_Count + 31) & ~31);
+            if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured && m_ParticleBufferCapacity > stepSlots)
+                stepSlots = m_ParticleBufferCapacity;
+            m_TrailStorageParticles = Math.Max(m_TrailStorageParticles, stepSlots);
             float minDistance = Mathf.Max(m_Trails.minVertexDistance, 0f);
+            double now = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured ? m_TrailTime : (float)m_TrailTime;
             for (int i = 0; i < m_Count; i++)
             {
                 ref var p = ref m_Particles[i];
@@ -199,7 +230,7 @@ namespace UnityEngine
                 // distance it has not covered since) restarts its trail at its head: the expired
                 // points go, without a cut tail, and a point is taken whatever the distance
                 // (6000.0.71f1, tests/projects/particletrails cap/*/die0ntmv0.29, 3 and 0.31 alike).
-                bool stale = newest >= 0 && m_TrailTime - trail.Times[newest] > trail.Lifetime;
+                bool stale = newest >= 0 && now - trail.Times[newest] > trail.Lifetime;
                 if (stale)
                 {
                     trail.Points.Clear();
@@ -210,7 +241,7 @@ namespace UnityEngine
                     // Automatic births keep their emission coordinate in the first scheduled
                     // sample, even when newborn integration already moved the live head.
                     trail.Points.Add(trail.BirthPosition ?? trail.Head);
-                    trail.Times.Add(m_TrailTime);
+                    trail.Times.Add((float)m_TrailTime);
                     trail.BirthPosition = null;
                 }
             }
@@ -220,7 +251,7 @@ namespace UnityEngine
                 if (trail == null) continue;
                 if (trail.Spent) continue;
                 int expired = 0;
-                while (expired < trail.Times.Count && m_TrailTime - trail.Times[expired] > trail.Lifetime) expired++;
+                while (expired < trail.Times.Count && now - trail.Times[expired] > trail.Lifetime) expired++;
                 if (expired == trail.Times.Count && trail.Orphan)
                 {
                     trail.Points.Clear();
@@ -325,16 +356,25 @@ namespace UnityEngine
         /// trails so far: the trail storage Unity grows and never shrinks, which GetTrails reports.</summary>
         internal int m_TrailStorageParticles, m_TrailStoragePoints;
 
-        /// <summary>The trail storage size GetTrails returns and sets as the Trails' capacity:
-        /// slots for the particles (at least 32, a power of two) times points per trail (at least 4,
-        /// a power of two), the largest so far; 0 in Ribbon mode (6000.0.71f1,
-        /// tests/projects/particletrails api/*).</summary>
-        int TrailStorageSize()
+        /// <summary>The trail storage slot count (particles capacity, multiple of 32 when allocated)
+        /// and point count per trail (at least 4, power of two); 0 in Ribbon mode or when cleared to
+        /// empty (6000.0.71f1, tests/projects/particletrails api/*, particletrailsbake trails.*).</summary>
+        int TrailStorageSlotCount()
         {
             if (!m_Trails.enabled || m_Trails.mode != ParticleSystemTrailMode.PerParticle) return 0;
-            return Math.Max(MinTrailStorageParticles, NextPowerOfTwo(m_TrailStorageParticles))
-                * Math.Max(MinTrailStoragePoints, NextPowerOfTwo(m_TrailStoragePoints));
+            if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured)
+                return m_TrailStorageParticles > 0 ? Math.Max(MinTrailStorageParticles, m_TrailStorageParticles) : 0;
+            return Math.Max(MinTrailStorageParticles, NextPowerOfTwo(m_TrailStorageParticles));
         }
+
+        int TrailStoragePointCount()
+        {
+            if (!m_Trails.enabled || m_Trails.mode != ParticleSystemTrailMode.PerParticle) return 0;
+            if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured && m_TrailStorageParticles == 0) return 0;
+            return Math.Max(MinTrailStoragePoints, NextPowerOfTwo(m_TrailStoragePoints));
+        }
+
+        int TrailStorageSize() => TrailStorageSlotCount() * TrailStoragePointCount();
 
         const int MinTrailStorageParticles = 32, MinTrailStoragePoints = 4;
 
@@ -353,6 +393,8 @@ namespace UnityEngine
             var capture = s_TrailCaptures.GetValue(trailData.positions, _ => new TrailCapture());
             capture.Slots.Clear();
             capture.TrailTime = m_TrailTime;
+            capture.StorageParticles = m_TrailStorageParticles;
+            capture.StoragePoints = m_TrailStoragePoints;
             if (m_Trails.mode != ParticleSystemTrailMode.PerParticle) return;
             for (int i = 0; i < m_Count; i++)
             {
@@ -366,25 +408,44 @@ namespace UnityEngine
         /// api/rt): the particle at index i takes the trail captured at index i, or none if the
         /// particle there had none, whatever particle held it then, so a capture also restores into
         /// another system, and after SetParticles moved or dropped particles the trails stay with
-        /// the indices. Indices past either count are left as they are. Lifetime, width and color
-        /// draws stay the particle's own; point times keep their age.</summary>
+        /// the indices. Passing an initialized empty Trails clears all active trails (6000.0.71f1,
+        /// tests/projects/particletrailsbake trails.presizedEmpty.*).</summary>
         internal void RestoreTrails(in Trails trailData)
         {
+            if (!m_Trails.enabled || m_Trails.mode != ParticleSystemTrailMode.PerParticle) return;
             var capture = CaptureOf(trailData);
-            if (capture == null || !m_Trails.enabled || m_Trails.mode != ParticleSystemTrailMode.PerParticle) return;
-            // The trail clock goes back to the capture's, so restored points keep their exact
-            // times; trails not restored keep their ages.
-            float shift = capture.TrailTime - m_TrailTime;
-            m_TrailTime = capture.TrailTime;
-            int n = Math.Min(m_Count, capture.Slots.Count);
-            for (int i = n; i < m_Count; i++)
+            if (capture == null || (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured && trailData.positions.Count == 0 && capture.Slots.Count == 0))
             {
-                int kept = m_Particles[i].m_TrailId;
-                var other = kept > 0 && kept <= m_TrailList.Count ? m_TrailList[kept - 1] : null;
-                if (other == null) continue;
-                for (int t = 0; t < other.Times.Count; t++) other.Times[t] += shift;
-                other.HeadTime += shift;
+                if (!Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured) return;
+                foreach (var t in m_TrailList) RecycleTrail(t);
+                m_TrailList.Clear();
+                m_FreeTrails.Clear();
+                for (int i = 0; i < m_Count; i++) m_Particles[i].m_TrailId = 0;
+                m_TrailStorageParticles = 0;
+                m_TrailStoragePoints = 0;
+                return;
             }
+            if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured)
+            {
+                m_TrailStorageParticles = capture.StorageParticles;
+                m_TrailStoragePoints = capture.StoragePoints;
+            }
+            else
+            {
+                // Unmeasured fallback: rewind the trail clock to the capture's.
+                double shift = capture.TrailTime - m_TrailTime;
+                m_TrailTime = capture.TrailTime;
+                int legacyN = Math.Min(m_Count, capture.Slots.Count);
+                for (int i = legacyN; i < m_Count; i++)
+                {
+                    int kept = m_Particles[i].m_TrailId;
+                    var other = kept > 0 && kept <= m_TrailList.Count ? m_TrailList[kept - 1] : null;
+                    if (other == null) continue;
+                    for (int t = 0; t < other.Times.Count; t++) other.Times[t] += (float)shift;
+                    other.HeadTime += (float)shift;
+                }
+            }
+            int n = Math.Min(m_Count, capture.Slots.Count);
             for (int i = 0; i < n; i++)
             {
                 ref var p = ref m_Particles[i];
@@ -476,7 +537,7 @@ namespace UnityEngine
                 foreach (int i in m_RibbonOrder)
                 {
                     UpdateTrailHead(ref m_Particles[i], trail);
-                    trail.Points.Add(trail.Head); trail.Times.Add(m_TrailTime);
+                    trail.Points.Add(trail.Head); trail.Times.Add((float)m_TrailTime);
                     trail.Widths.Add(trail.Width); trail.Colors.Add(trail.Color);
                 }
                 if (trail.Points.Count > 1) { into.Add(trail); used++; }

@@ -81,7 +81,9 @@ namespace UnityEngine
             int records = perVertex ? geometry.VertexCount : trails ? geometry.VertexCount / 2 : geometry.ParticleCount;
             int recordFloats = !perVertex && mesh ? geometry.MeshParticleFloats : stride;
             int floats = records * recordFloats;
-            int most = trails ? 0 : ps.m_MostParticles;
+            int most = trails
+                ? (Compat.ParticleTrailsAndBakeMeasured ? ps.m_ParticleBufferCapacity * 2 : 0)
+                : (Compat.ParticleTrailsAndBakeMeasured ? Math.Max(ps.m_MostParticles, ps.m_ParticleBufferCapacity) : ps.m_MostParticles);
             int capacity = RoundUp(Math.Max(1, Math.Max(records, most)), BakedVertexRecordStep) + 1;
             // Room as for vertex records; mesh particle records are larger than a vertex, so the
             // room also covers them all (the measured bakes fit; larger ones are not measured).
@@ -100,19 +102,28 @@ namespace UnityEngine
                 for (int k = 0; k < geometry.ParticleCount; k++) geometry.PackMeshParticle(k, s_BakeVertices, ref at);
             else
                 for (int k = 0; k < geometry.ParticleCount; k++) geometry.PackVertex(geometry.ParticleFirst[k], s_BakeVertices, ref at);
-            WriteFloats(ref verticesTexture, width, height, TextureFormat.RFloat, s_BakeVertices, width * height);
+            int writeVertexFloats = Compat.ParticleTrailsAndBakeMeasured ? at : width * height;
+            WriteFloats(ref verticesTexture, width, height, TextureFormat.RFloat, s_BakeVertices, width * height, writeVertexFloats);
 
             if (withIndices)
             {
                 bool particleIndices = !trails && (options & ParticleSystemBakeTextureOptions.IncludeParticleIndices) != 0;
                 int channels = particleIndices ? 2 : 1;
-                int indexCapacity = RoundUp(Math.Max(1, Math.Max(geometry.IndexCount, most)), trails ? BakedTrailIndexStep : BakedIndexStep) + 1;
+                int indexMost = trails
+                    ? (Compat.ParticleTrailsAndBakeMeasured ? ps.m_ParticleBufferCapacity * 3 : 0)
+                    : most;
+                int indexCapacity = RoundUp(Math.Max(1, Math.Max(geometry.IndexCount, indexMost)), trails ? BakedTrailIndexStep : BakedIndexStep) + 1;
                 int indexWidth = CeilSqrt(indexCapacity);
                 int indexHeight = (indexCapacity + indexWidth - 1) / indexWidth;
                 int indexTexels = indexWidth * indexHeight;
                 if (s_BakeIndices.Length < indexTexels * channels) s_BakeIndices = new float[indexTexels * channels];
                 Array.Clear(s_BakeIndices, 0, indexTexels * channels);
-                if (particleIndices) geometry.PackParticleIndices(s_BakeIndices);
+                int writtenIndices;
+                if (particleIndices)
+                {
+                    geometry.PackParticleIndices(s_BakeIndices, mesh);
+                    writtenIndices = geometry.IndexCount * 2;
+                }
                 else if (mesh && perVertex && !geometry.Index32 && Compat.ParticleMeshBakeTextureReadsIndexPairs)
                 {
                     // The Editor fills the texels from the bake's 16-bit index buffer read as
@@ -121,19 +132,23 @@ namespace UnityEngine
                     // becomes the nearest float, as an unsigned value (measured only below 96 for
                     // the second index).
                     int n = geometry.IndexCount;
+                    int pairs = (n + 1) / 2;
                     for (int i = 0; 2 * i < n; i++)
                     {
                         uint low = (uint)geometry.Indices[2 * i], high = 2 * i + 1 < n ? (uint)geometry.Indices[2 * i + 1] : 0u;
                         s_BakeIndices[i] = low | high << 16;
                     }
+                    writtenIndices = pairs;
                 }
                 else
                 {
                     int n = perVertex || trails ? geometry.IndexCount : geometry.FirstParticleIndexCount;
                     for (int i = 0; i < n; i++) s_BakeIndices[i] = geometry.Indices[i];
+                    writtenIndices = n;
                 }
+                int writeIndexFloats = Compat.ParticleTrailsAndBakeMeasured ? writtenIndices : indexTexels * channels;
                 WriteFloats(ref indicesTexture, indexWidth, indexHeight, particleIndices ? TextureFormat.RGFloat : TextureFormat.RFloat,
-                    s_BakeIndices, indexTexels * channels);
+                    s_BakeIndices, indexTexels * channels, writeIndexFloats);
             }
             return geometry.IndexCount;
         }
@@ -146,23 +161,27 @@ namespace UnityEngine
         }
 
         /// <summary>Writes the floats' bytes into the texture: created at the size, or
-        /// reinitialized (keeping its format) when it has fewer bytes; a larger texture keeps its
-        /// size and only its first bytes change.</summary>
-        static void WriteFloats(ref Texture2D texture, int width, int height, TextureFormat format, float[] data, int count)
+        /// reinitialized (keeping its format) when it has fewer bytes than <paramref name="requiredCount"/>;
+        /// a larger texture keeps its size and only its first <paramref name="writeCount"/> floats change.</summary>
+        static void WriteFloats(ref Texture2D texture, int width, int height, TextureFormat format, float[] data, int requiredCount, int writeCount)
         {
-            int bytes = count * sizeof(float);
-            if (texture == null) texture = new Texture2D(width, height, format, false);
+            int requiredBytes = requiredCount * sizeof(float);
+            int writeBytes = writeCount * sizeof(float);
+            bool allocated = texture == null;
+            if (allocated) texture = new Texture2D(width, height, format, false);
             var raw = texture.GetRawTextureData<byte>();
-            if (raw.Length < bytes)
+            if (raw.Length < requiredBytes)
             {
                 texture.ReinitializeForEngine(width, height, texture.format, false);
                 raw = texture.GetRawTextureData<byte>();
+                allocated = true;
             }
             int size = raw.Length;
             if (s_BakeBytes.Length < size) s_BakeBytes = new byte[size];
-            for (int i = 0; i < size; i++) s_BakeBytes[i] = raw[i];
-            var source = global::System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan(0, count));
-            source.Slice(0, Math.Min(bytes, size)).CopyTo(s_BakeBytes);
+            if (allocated) Array.Clear(s_BakeBytes, 0, size);
+            else for (int i = 0; i < size; i++) s_BakeBytes[i] = raw[i];
+            var source = global::System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan(0, writeCount));
+            source.Slice(0, Math.Min(writeBytes, size)).CopyTo(s_BakeBytes);
             texture.SetPixelData(s_BakeBytes, 0);
             texture.Apply(false);
         }
@@ -240,14 +259,14 @@ namespace UnityEngine
 
             /// <summary>Each particle's own vertex indices and its index, as RG pairs: a quad's
             /// two triangles as 0 1 2 2 3 0, a mesh's as the mesh lists them.</summary>
-            internal void PackParticleIndices(float[] into)
+            internal void PackParticleIndices(float[] into, bool mesh)
             {
                 int at = 0;
                 for (int k = 0; k < ParticleCount; k++)
                 {
                     int first = ParticleFirst[k];
                     int next = k + 1 < ParticleCount ? ParticleFirst[k + 1] : VertexCount;
-                    if (next - first == 4)
+                    if (!mesh && next - first == 4)
                     {
                         foreach (int local in s_QuadParticleIndices) { into[at++] = local; into[at++] = k; }
                         continue;

@@ -1578,6 +1578,15 @@ namespace Unbound.Runtime
         /// releases write one index a texel, as for billboards, until measured.</summary>
         internal static bool ParticleMeshBakeTextureReadsIndexPairs => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>ParticleSystem GetTrails/SetTrails (Trails capacity validation, uninitialized
+        /// SetTrails NullReferenceException, presized empty SetTrails clearing, disabled-trails
+        /// preservation, double-precision trail clock and Play-time storage reservation) and
+        /// ParticleSystemRenderer BakeMesh/BakeTrailsMesh/BakeTexture (obsolete useTransform
+        /// option, non-uniform and negative scale transforms, mesh pivot/flip/tangent handling,
+        /// and preserving pre-allocated texture tail bytes), measured on 6000.0.71f1
+        /// (tests/projects/particletrailsbake). Other families keep the prior unmeasured paths.</summary>
+        internal static bool ParticleTrailsAndBakeMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>6000.0's BakeTrailsMesh joins ribbon strips in its index count and rejects
         /// the resulting out-of-bounds indices. Regular ribbon rendering is unaffected.</summary>
         internal static bool ParticleRibbonBakeRejectsMultipleStrips => Major >= 6000;
