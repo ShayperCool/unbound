@@ -12,4 +12,4 @@ BASE = (PROBE.parent / 'rendersettingssun', ('Assets/Scenes', 'Assets/Scenes.met
 if __name__ == '__main__':
     sys.exit(value_probe.main(PROBE, 'ProbeRunner.Record', 'TEXPLAYABLES_DRAW_OUT',
                               tolerance=1e-2, engine_args=['--frames', '30', '--size', '64x64'],
-                              batch=True, base=BASE))
+                              batch=True, base=BASE, metal=True))

@@ -7,6 +7,7 @@ using System.Text;
 using UnityEngine;
 using UnityEngine.Experimental.Playables;
 using UnityEngine.Playables;
+using UnityEngine.Rendering;
 
 /// <summary>
 /// Measures Experimental.Playables.TexturePlayableOutput drawing (CameraPlayable,
@@ -50,6 +51,31 @@ public class TexPlayablesDrawProbe : MonoBehaviour
         RenderTexture.active = rt;
         GL.Clear(true, true, c);
         RenderTexture.active = prev;
+    }
+
+    static void FillTopBottom(RenderTexture rt, Color bottomColor, Color topColor)
+    {
+        var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBA32, false, false);
+        for (int y = 0; y < rt.height; y++)
+            for (int x = 0; x < rt.width; x++)
+                tex.SetPixel(x, y, y < rt.height / 2 ? bottomColor : topColor);
+        tex.Apply(false, false);
+        Graphics.Blit(tex, rt);
+        DestroyImmediate(tex);
+    }
+
+    static (Color bot, Color top) ReadBotTop(RenderTexture rt)
+    {
+        var prev = RenderTexture.active;
+        RenderTexture.active = rt;
+        var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAFloat, false, true);
+        tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+        tex.Apply(false, false);
+        var bot = tex.GetPixel(rt.width / 2, 1);
+        var top = tex.GetPixel(rt.width / 2, rt.height - 2);
+        DestroyImmediate(tex);
+        RenderTexture.active = prev;
+        return (bot, top);
     }
 
     Color ReadCenter(RenderTexture rt)
@@ -447,6 +473,101 @@ public class TexPlayablesDrawProbe : MonoBehaviour
                 RecStr("loop.playing", FmtColor(ReadCenter(rtOut8)));
             }
             finally { g.Destroy(); }
+        }
+
+        // --- 5. Metal-specific DefaultFormat.LDR (BGRA) and top-down Y-orientation checks ---
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal)
+        {
+            var rtDefA = MakeRt(8, 8, RenderTextureFormat.Default);
+            var rtDefB = MakeRt(8, 8, RenderTextureFormat.Default);
+            var rtDefOut8 = MakeRt(8, 8, RenderTextureFormat.Default);
+            var rtDefOut16 = MakeRt(16, 16, RenderTextureFormat.Default);
+
+            FillRt(rtDefA, new Color(0.8f, 0.2f, 0.4f, 1.0f));
+            var camDefA = new GameObject("CamDefA").AddComponent<Camera>(); m_Owned.Add(camDefA.gameObject);
+            camDefA.enabled = false;
+            camDefA.targetTexture = rtDefA;
+            var camDefB = new GameObject("CamDefB").AddComponent<Camera>(); m_Owned.Add(camDefB.gameObject);
+            camDefB.enabled = false;
+            camDefB.targetTexture = rtDefB;
+
+            // Default (B8G8R8A8_SRGB) targets preserve RGB without channel swap on both same-size copy and resize blit.
+            var gDef = PlayableGraph.Create("MetalDefaultFmt");
+            try
+            {
+                var cp = CameraPlayable.Create(gDef, camDefA);
+                var output = TexturePlayableOutput.Create(gDef, "Out", rtDefOut8);
+                output.SetSourcePlayable(cp);
+                FillRt(rtDefOut8, Color.magenta);
+                gDef.Evaluate();
+                RecStr("metal.defaultFmt.camSame", FmtColor(ReadCenter(rtDefOut8)));
+
+                output.SetTarget(rtDefOut16);
+                FillRt(rtDefOut16, Color.magenta);
+                gDef.Evaluate();
+                RecStr("metal.defaultFmt.camDiff", FmtColor(ReadCenter(rtDefOut16)));
+            }
+            finally { gDef.Destroy(); }
+
+            // Non-uniform top/bottom targets verify Y-orientation across CameraPlayable, MaterialEffectPlayable, and TextureMixerPlayable.
+            FillTopBottom(rtDefA, new Color(0.8f, 0.1f, 0.2f, 1.0f), new Color(0.1f, 0.8f, 0.3f, 1.0f));
+            FillTopBottom(rtDefB, new Color(0.2f, 0.2f, 0.9f, 1.0f), new Color(0.9f, 0.9f, 0.1f, 1.0f));
+
+            var gOrient = PlayableGraph.Create("MetalOrient");
+            try
+            {
+                var cpCam = CameraPlayable.Create(gOrient, camDefA);
+                var output = TexturePlayableOutput.Create(gOrient, "Out", rtDefOut8);
+                output.SetSourcePlayable(cpCam);
+                gOrient.Evaluate();
+                var (cb, ct) = ReadBotTop(rtDefOut8);
+                RecStr("metal.orient.camSame.bot", FmtColor(cb));
+                RecStr("metal.orient.camSame.top", FmtColor(ct));
+
+                output.SetTarget(rtDefOut16);
+                gOrient.Evaluate();
+                var (cdb, cdt) = ReadBotTop(rtDefOut16);
+                RecStr("metal.orient.camDiff.bot", FmtColor(cdb));
+                RecStr("metal.orient.camDiff.top", FmtColor(cdt));
+
+                var cpMat = CameraPlayable.Create(gOrient, camDefA);
+                var eff = MaterialEffectPlayable.Create(gOrient, matTint, 0);
+                eff.SetInputCount(1);
+                gOrient.Connect(cpMat, 0, eff, 0);
+                output.SetSourcePlayable(eff);
+                output.SetTarget(rtDefOut8);
+                gOrient.Evaluate();
+                var (mb, mt) = ReadBotTop(rtDefOut8);
+                RecStr("metal.orient.matSame.bot", FmtColor(mb));
+                RecStr("metal.orient.matSame.top", FmtColor(mt));
+
+                output.SetTarget(rtDefOut16);
+                gOrient.Evaluate();
+                var (mdb, mdt) = ReadBotTop(rtDefOut16);
+                RecStr("metal.orient.matDiff.bot", FmtColor(mdb));
+                RecStr("metal.orient.matDiff.top", FmtColor(mdt));
+
+                var cpMixA = CameraPlayable.Create(gOrient, camDefA);
+                var cpMixB = CameraPlayable.Create(gOrient, camDefB);
+                var mix = TextureMixerPlayable.Create(gOrient);
+                gOrient.Connect(cpMixA, 0, mix, 0);
+                gOrient.Connect(cpMixB, 0, mix, 1);
+                mix.SetInputWeight(0, 0.5f);
+                mix.SetInputWeight(1, 0.5f);
+                output.SetSourcePlayable(mix);
+                output.SetTarget(rtDefOut8);
+                gOrient.Evaluate();
+                var (xb, xt) = ReadBotTop(rtDefOut8);
+                RecStr("metal.orient.mixSame.bot", FmtColor(xb));
+                RecStr("metal.orient.mixSame.top", FmtColor(xt));
+
+                output.SetTarget(rtDefOut16);
+                gOrient.Evaluate();
+                var (xdb, xdt) = ReadBotTop(rtDefOut16);
+                RecStr("metal.orient.mixDiff.bot", FmtColor(xdb));
+                RecStr("metal.orient.mixDiff.top", FmtColor(xdt));
+            }
+            finally { gOrient.Destroy(); }
         }
     }
 }
