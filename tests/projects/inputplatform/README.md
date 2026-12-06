@@ -130,11 +130,15 @@ delta, mouse-button drag outside the entire X11 window, `CursorLockMode.Confined
 Editor Play mode per Unity 6000.0 `Cursor.lockState` docs), `CursorLockMode.Locked` (same-frame
 lock-before-warp, settled in-window/outside-window/root-clamped warps, post-warp X11 relative motion
 deltas at `1.0x` in `Mouse.current.delta` and `0.25x` in `Input.mousePositionDelta` / `Mouse X`/`Y`,
-view-center pinning), unlocking after warp, and zero warnings/errors. `linux_warp.py check` runs
-both the Editor parity capture (against Unbound at `1200x680` with `640x360` 1:1 custom rendering
-resolution) and a bare `640x360` standalone window verification pass (verifying exact absolute
-targets, outside-640x360-window OS X11 cursor warps with zero warnings, outside-window freeze and
-re-entry, locked center `[320, 180]`, locked motion, and same-frame unlock + outside-window warp)
+view-center pinning), unlocking after warp, and zero warnings/errors. In the Linux Editor reference,
+locked `Input.mousePosition` reports the GTK container center (`[700, 450]`, so the first post-unlock
+legacy `Input.mousePositionDelta` measures from that container center rather than the Game View
+center), whereas Unbound reports the Game View center (`[320, 180]`) consistently for both backends.
+`linux_warp.py check` runs both the Editor parity capture (583 records against Unbound at `1200x680`
+with `640x360` 1:1 custom rendering resolution) and a bare `640x360` standalone window verification
+pass (53 checks: exact absolute targets, outside-640x360-window OS X11 cursor warps with zero
+warnings, outside-window freeze and re-entry, locked center `[320, 180]`, locked motion,
+`Cursor.visible` controls across lock/unlock, and same-frame unlock + outside-window warp; 636 total)
 on Linux, and reports not applicable with 0 failures on other operating systems.
 
 ## Limits and follow-ups
