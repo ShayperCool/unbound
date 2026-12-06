@@ -187,7 +187,15 @@ namespace UnityEngine.Tests
             return events;
         }
 
-        static void StepFrame(float unityX, float unityY, int width = 640, int height = 360, float rawX = 0f, float rawY = 0f, int rawMotion = 1)
+        static void StepFrame(
+            float unityX,
+            float unityY,
+            int width = 640,
+            int height = 360,
+            float rawX = 0f,
+            float rawY = 0f,
+            int rawMotion = 1,
+            Vector2? hostWarpUnity = null)
         {
             var keys = new byte[64];
             fixed (byte* k = keys)
@@ -203,6 +211,9 @@ namespace UnityEngine.Tests
                     RawMotion = rawMotion,
                     RawMotionX = rawX,
                     RawMotionY = rawY,
+                    WarpApplied = hostWarpUnity.HasValue ? 1 : 0,
+                    WarpX = hostWarpUnity.HasValue ? hostWarpUnity.Value.x : 0f,
+                    WarpY = hostWarpUnity.HasValue ? height - hostWarpUnity.Value.y : 0f,
                 };
                 Screen.BeginFrame(&input);
                 Input.BeginFrame(&input);
@@ -213,11 +224,13 @@ namespace UnityEngine.Tests
         [Theory]
         [InlineData(TestRelease.Measured)]
         [InlineData(TestRelease.Unmeasured)]
-        public void MacWarpProducesZeroDeltaForInWindowOutsideWindowSamePositionAndLocked(string release)
+        public void HostConfirmedWarpExcludesWarpJumpPreservesPhysicalMotionAndHandlesFocusTiming(string release)
         {
             using var pinned = TestRelease.Pin(release);
             bool expectMacMeasured = OperatingSystem.IsMacOS() && release == TestRelease.Measured;
             Assert.Equal(expectMacMeasured, Compat.MacWarpCursorMeasured);
+            var payload = NativeInput.WarpPayload(new Vector2(120f, 80f));
+            Assert.Equal(expectMacMeasured, payload.Contains("\"mac_measured\":true", StringComparison.Ordinal));
 
             bool prevDisabled = Input.s_InputManagerDisabled;
             bool prevReports = NativeInput.ReportsUnmovedPointer;
@@ -244,10 +257,19 @@ namespace UnityEngine.Tests
                     StepFrame(100f, 50f);
                     TakeEvents();
 
-                    // In-window warp: (100, 50) -> (240, 140)
+                    // Warp requested from OnApplicationFocus(true) BEFORE BeginFrame of frame 3:
+                    // frame 3 still runs with WarpApplied=0 (old cursor), then the host applies the
+                    // warp after frame 3 and confirms WarpApplied=1 on frame 4.
                     Assert.Equal(1, Command(NativeInput.MouseId, Warp, 240f, 140f));
                     Time.s_FrameCount = 3;
-                    StepFrame(240f, 140f);
+                    StepFrame(100f, 50f);
+                    Assert.Empty(TakeEvents());
+                    Assert.Equal(new Vector2(100f, 50f), (Vector2)Input.mousePosition);
+                    Assert.Equal(Vector2.zero, (Vector2)Input.mousePositionDelta);
+
+                    // Frame 4: host confirmed warp landed at (240, 140), cursor stationary -> delta (0, 0).
+                    Time.s_FrameCount = 4;
+                    StepFrame(240f, 140f, hostWarpUnity: expectMacMeasured ? new Vector2(240f, 140f) : null);
                     var evIn = Assert.Single(TakeEvents());
                     Assert.Equal(new Vector2(240f, 140f), (Vector2)Input.mousePosition);
                     Assert.Equal(new Vector2(240f, 140f), new Vector2(BitConverter.ToSingle(evIn, 24), BitConverter.ToSingle(evIn, 28)));
@@ -255,28 +277,40 @@ namespace UnityEngine.Tests
                     Assert.Equal(expectedDeltaIn, (Vector2)Input.mousePositionDelta);
                     Assert.Equal(expectedDeltaIn, new Vector2(BitConverter.ToSingle(evIn, 32), BitConverter.ToSingle(evIn, 36)));
 
-                    // Subsequent non-warp move must still produce a normal delta (warp suppression is one-shot).
-                    Time.s_FrameCount = 4;
-                    StepFrame(250f, 155f);
+                    // Unlocked warp + genuine physical mouse movement (+12, +5) arriving before next frame:
+                    // the warp jump (240, 140) -> (200, 100) is excluded, while (+12, +5) is preserved in both backends.
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, 200f, 100f));
+                    Time.s_FrameCount = 5;
+                    StepFrame(212f, 105f, hostWarpUnity: expectMacMeasured ? new Vector2(200f, 100f) : null);
+                    var evWarpPlusMove = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(212f, 105f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(212f, 105f), new Vector2(BitConverter.ToSingle(evWarpPlusMove, 24), BitConverter.ToSingle(evWarpPlusMove, 28)));
+                    var expectedWarpPlusMoveDelta = expectMacMeasured ? new Vector2(12f, 5f) : new Vector2(-28f, -35f);
+                    Assert.Equal(expectedWarpPlusMoveDelta, (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(expectedWarpPlusMoveDelta, new Vector2(BitConverter.ToSingle(evWarpPlusMove, 32), BitConverter.ToSingle(evWarpPlusMove, 36)));
+
+                    // Subsequent non-warp move must produce a normal delta.
+                    Time.s_FrameCount = 6;
+                    StepFrame(222f, 120f);
                     var evMove = Assert.Single(TakeEvents());
                     Assert.Equal(new Vector2(10f, 15f), (Vector2)Input.mousePositionDelta);
                     Assert.Equal(new Vector2(10f, 15f), new Vector2(BitConverter.ToSingle(evMove, 32), BitConverter.ToSingle(evMove, 36)));
 
                     // Outside-window warp: (-40, 400)
                     Assert.Equal(1, Command(NativeInput.MouseId, Warp, -40f, 400f));
-                    Time.s_FrameCount = 5;
-                    StepFrame(-40f, 400f);
+                    Time.s_FrameCount = 7;
+                    StepFrame(-40f, 400f, hostWarpUnity: expectMacMeasured ? new Vector2(-40f, 400f) : null);
                     var evOut = Assert.Single(TakeEvents());
                     Assert.Equal(new Vector2(-40f, 400f), (Vector2)Input.mousePosition);
                     Assert.Equal(new Vector2(-40f, 400f), new Vector2(BitConverter.ToSingle(evOut, 24), BitConverter.ToSingle(evOut, 28)));
-                    var expectedDeltaOut = expectMacMeasured ? Vector2.zero : new Vector2(-290f, 245f);
+                    var expectedDeltaOut = expectMacMeasured ? Vector2.zero : new Vector2(-262f, 280f);
                     Assert.Equal(expectedDeltaOut, (Vector2)Input.mousePositionDelta);
                     Assert.Equal(expectedDeltaOut, new Vector2(BitConverter.ToSingle(evOut, 32), BitConverter.ToSingle(evOut, 36)));
 
                     // Same-position warp: (-40, 400) -> (-40, 400)
                     Assert.Equal(1, Command(NativeInput.MouseId, Warp, -40f, 400f));
-                    Time.s_FrameCount = 6;
-                    StepFrame(-40f, 400f);
+                    Time.s_FrameCount = 8;
+                    StepFrame(-40f, 400f, hostWarpUnity: expectMacMeasured ? new Vector2(-40f, 400f) : null);
                     var evSame = TakeEvents();
                     Assert.Equal(Vector2.zero, (Vector2)Input.mousePositionDelta);
                     if (expectMacMeasured)
@@ -293,21 +327,21 @@ namespace UnityEngine.Tests
                     // Locked cursor warp: (180, 90) with zero raw motion -> delta (0, 0); with raw motion -> raw motion.
                     Cursor.lockState = CursorLockMode.Locked;
                     Assert.Equal(1, Command(NativeInput.MouseId, Warp, 180f, 90f));
-                    Time.s_FrameCount = 7;
-                    StepFrame(180f, 90f, rawX: 0f, rawY: 0f);
+                    Time.s_FrameCount = 9;
+                    StepFrame(180f, 90f, rawX: 0f, rawY: 0f, hostWarpUnity: expectMacMeasured ? new Vector2(180f, 90f) : null);
                     var evLocked = Assert.Single(TakeEvents());
                     Assert.Equal(new Vector2(180f, 90f), (Vector2)Input.mousePosition);
                     Assert.Equal(new Vector2(180f, 90f), new Vector2(BitConverter.ToSingle(evLocked, 24), BitConverter.ToSingle(evLocked, 28)));
                     Assert.Equal(Vector2.zero, (Vector2)Input.mousePositionDelta);
                     Assert.Equal(Vector2.zero, new Vector2(BitConverter.ToSingle(evLocked, 32), BitConverter.ToSingle(evLocked, 36)));
 
-                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, 300f, 170f));
-                    Time.s_FrameCount = 8;
-                    StepFrame(300f, 170f, rawX: 5f, rawY: -3f);
-                    var evLockedRaw = Assert.Single(TakeEvents());
-                    Assert.Equal(new Vector2(300f, 170f), (Vector2)Input.mousePosition);
-                    Assert.Equal(new Vector2(5f, 3f), (Vector2)Input.mousePositionDelta);
-                    Assert.Equal(new Vector2(5f, 3f), new Vector2(BitConverter.ToSingle(evLockedRaw, 32), BitConverter.ToSingle(evLockedRaw, 36)));
+                    // Locked physical motion after warp produces delta while position remains at (180, 90).
+                    Time.s_FrameCount = 10;
+                    StepFrame(180f, 90f, rawX: 12f, rawY: -7f);
+                    var evLockedMotion = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(180f, 90f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(12f, 7f), (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(new Vector2(12f, 7f), new Vector2(BitConverter.ToSingle(evLockedMotion, 32), BitConverter.ToSingle(evLockedMotion, 36)));
                 });
             }
             finally

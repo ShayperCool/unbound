@@ -78,7 +78,6 @@ namespace Unbound.Runtime
         static bool s_HaveWindowMouse;
         static Vector2 s_WindowMouse;
         static int s_MouseFrames;
-        static bool s_WarpPending;
 
         sealed class Pad
         {
@@ -291,33 +290,34 @@ namespace Unbound.Runtime
         /// moves the system's cursor after the frame; the new position arrives on the next frame,
         /// so <c>Pointer.position</c> does not change at once, as the package documents. On macOS
         /// 6000.0 (<c>Compat.MacWarpCursorMeasured</c>, <c>tests/projects/inputplatform</c>
-        /// <c>macos_warp.py</c>), the warp updates position with zero synthetic delta in both
-        /// backends; elsewhere, the move carries a delta like any other (unmeasured).</summary>
+        /// <c>macos_warp.py</c>), the host confirms the post-warp baseline on the next frame so
+        /// both backends exclude the warp jump while preserving subsequent physical motion;
+        /// elsewhere, the move carries a delta like any other (unmeasured).</summary>
         static long MouseCommand(int code, byte* data, int sizeInBytes)
         {
             if (code != WarpMousePositionCommand || sizeInBytes < 8) return GenericFailure;
             var position = new Vector2(((float*)data)[0], ((float*)data)[1]);
             // No screen position is NaN or infinite (Unbound's choice: refused, unmeasured).
             if (!float.IsFinite(position.x) || !float.IsFinite(position.y)) return GenericFailure;
-            if (!RequestWarp(position)) return GenericFailure;
-            if (Compat.MacWarpCursorMeasured)
-            {
-                s_WarpPending = true;
-                Input.MarkCursorWarpPending();
-            }
-            return GenericSuccess;
+            return RequestWarp(position) ? GenericSuccess : GenericFailure;
         }
 
         /// <summary>Hands a warp to the window; tests replace it.</summary>
         internal static Func<Vector2, bool> RequestWarp = SendWarp;
 
+        internal static string WarpPayload(Vector2 position)
+        {
+            position = Screen.RenderingToWindow(position);
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            var macFlag = Compat.MacWarpCursorMeasured ? ",\"mac_measured\":true" : "";
+            return "{\"warp\":[" + position.x.ToString("R", culture) + "," + position.y.ToString("R", culture) + "]" + macFlag + "}";
+        }
+
         /// <summary>The warp through the window's cursor control call (one-shot: the window
         /// applies it once, keeping the cursor's lock, visibility and image).</summary>
         static bool SendWarp(Vector2 position)
         {
-            position = Screen.RenderingToWindow(position);
-            var culture = System.Globalization.CultureInfo.InvariantCulture;
-            var json = "{\"warp\":[" + position.x.ToString("R", culture) + "," + position.y.ToString("R", culture) + "]}";
+            var json = WarpPayload(position);
             try
             {
                 Native.Call("cursor", json);
@@ -742,14 +742,10 @@ namespace Unbound.Runtime
             s_WindowMouse = Vector2.zero;
             s_MousePosition = Vector2.zero;
             s_MouseFrames = 0;
-            s_WarpPending = false;
-            Input.ResetCursorWarpForTests();
         }
 
         static void MouseMove(FrameInput* input, double time)
         {
-            bool warped = s_WarpPending;
-            s_WarpPending = false;
             // The host reports the system pointer, also outside the window, when it knows it.
             var window = new Vector2(input->MouseX, input->MouseY);
             // The first frame tells where the pointer is, not that it moved. On macOS the second
@@ -757,14 +753,16 @@ namespace Unbound.Runtime
             // without motion; on Linux a pointer that never moves sends nothing (see
             // ReportsUnmovedPointer). Without a current host position for the pointer nothing is sent.
             s_MouseFrames++;
-            if (warped)
+            if (input->WarpApplied != 0)
             {
                 s_HaveWindowMouse = true;
                 s_WindowMouse = window;
-                s_MousePosition = new Vector2(window.x, input->ScreenHeight - window.y);
+                var position = new Vector2(window.x, input->ScreenHeight - window.y);
+                var baseline = new Vector2(input->WarpX, input->ScreenHeight - input->WarpY);
+                s_MousePosition = position;
                 var delta = Cursor.lockState == CursorLockMode.Locked && input->RawMotion != 0
                     ? new Vector2(input->RawMotionX, -input->RawMotionY)
-                    : Vector2.zero;
+                    : position - baseline;
                 QueueMouseState(delta, Vector2.zero, time);
                 return;
             }
