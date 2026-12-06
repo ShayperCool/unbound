@@ -25,23 +25,65 @@ namespace UnityEngine
     /// </summary>
     internal static class ProbeTetrahedralization
     {
-        internal static ProbeSet Combine(List<ProbeSet> sets)
+        /// <summary>Squared distance threshold (0.05 m) below which a probe from a later scene
+        /// deduplicates onto an earlier scene's probe during runtime combination (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/lightprobes async-perscene.jsonl).</summary>
+        internal const float DuplicateDistance = 0.05f;
+        const float DuplicateDistanceSquared = DuplicateDistance * DuplicateDistance;
+
+        /// <summary>Whether any pair of positions lies strictly closer than
+        /// <see cref="DuplicateDistance"/>.</summary>
+        internal static bool HasDuplicatePositions(Vector3[] positions)
+        {
+            for (int i = 0; i < positions.Length; i++)
+            {
+                Vector3 pi = positions[i];
+                for (int j = i + 1; j < positions.Length; j++)
+                    if ((positions[j] - pi).sqrMagnitude < DuplicateDistanceSquared) return true;
+            }
+            return false;
+        }
+
+        internal static ProbeSet Combine(List<ProbeSet> sets, bool deduplicate = false)
         {
             var positions = new List<Vector3>();
             var probes = new List<SphericalHarmonicsL2>();
             var occlusion = new List<Vector4>();
             var occlusionChannels = new List<byte>();
-            foreach (var set in sets)
+            for (int s = 0; s < sets.Count; s++)
             {
-                positions.AddRange(set.Positions);
-                // The baked coefficients (none: zeros): realtime GI's lighting stays with the set
-                // it lights.
-                if (set.Baked) probes.AddRange(set.BakedAlone ?? set.Probes);
-                else probes.AddRange(new SphericalHarmonicsL2[set.Positions.Length]);
+                var set = sets[s];
+                var baked = set.Baked ? (set.BakedAlone ?? set.Probes) : null;
+                int existingCount = positions.Count;
                 for (int i = 0; i < set.Positions.Length; i++)
                 {
-                    occlusion.Add(i < set.Occlusion.Length ? set.Occlusion[i] : Vector4.one);
-                    occlusionChannels.Add(set.OcclusionChannels == null ? (byte)15 : set.OcclusionChannels[i]);
+                    Vector3 pos = set.Positions[i];
+                    SphericalHarmonicsL2 sh = baked != null && i < baked.Length ? baked[i] : default;
+                    Vector4 occ = i < set.Occlusion.Length ? set.Occlusion[i] : Vector4.one;
+                    byte ch = set.OcclusionChannels == null ? (byte)15 : set.OcclusionChannels[i];
+                    if (deduplicate && existingCount > 0)
+                    {
+                        int dup = -1;
+                        for (int j = 0; j < existingCount; j++)
+                        {
+                            if ((positions[j] - pos).sqrMagnitude < DuplicateDistanceSquared)
+                            {
+                                dup = j;
+                                break;
+                            }
+                        }
+                        if (dup >= 0)
+                        {
+                            probes[dup] = sh;
+                            occlusion[dup] = occ;
+                            occlusionChannels[dup] = ch;
+                            continue;
+                        }
+                    }
+                    positions.Add(pos);
+                    probes.Add(sh);
+                    occlusion.Add(occ);
+                    occlusionChannels.Add(ch);
                 }
             }
             // A combination with any baked set reports every probe, zeros for realtime-only sets
@@ -294,35 +336,83 @@ namespace UnityEngine
                 });
             }
 
-            // Outer cells: across each hull edge, the hull triangle sharing it.
+            // Outer cells: orient each hull triangle outward, build hull rays, outer cubic
+            // matrices, and neighbor links across each hull edge.
+            var outward = new List<int[]>(hull.Count);
+            foreach (var (tri, _, apex) in hull) outward.Add(Outward(p, tri, apex));
+            set.HullRays = HullRays(p, outward);
+
             var edges = new Dictionary<(int, int), List<int>>();
-            for (int h = 0; h < hull.Count; h++)
+            for (int h = 0; h < outward.Count; h++)
                 for (int k = 0; k < 3; k++)
                 {
-                    var tri = hull[h].Tri;
+                    var tri = outward[h];
                     var e = Edge(tri[(k + 1) % 3], tri[(k + 2) % 3]);
                     if (!edges.TryGetValue(e, out var list)) edges[e] = list = new List<int>();
                     list.Add(h);
                 }
-            for (int h = 0; h < hull.Count; h++)
+            for (int h = 0; h < outward.Count; h++)
             {
-                var (tri, cell, _) = hull[h];
-                var across = new int[3];
-                for (int k = 0; k < 3; k++)
-                {
-                    across[k] = -1;
-                    foreach (var o in edges[Edge(tri[(k + 1) % 3], tri[(k + 2) % 3])]) if (o != h) across[k] = inner.Count + o;
-                }
+                var tri = outward[h];
+                int cell = hull[h].Inner;
+                int n0 = -1, n1 = -1, n2 = -1;
+                foreach (var o in edges[Edge(tri[1], tri[2])]) if (o != h) n0 = inner.Count + o;
+                foreach (var o in edges[Edge(tri[2], tri[0])]) if (o != h) n1 = inner.Count + o;
+                foreach (var o in edges[Edge(tri[0], tri[1])]) if (o != h) n2 = inner.Count + o;
+                bool regular = OuterMatrix(p, set.HullRays, tri, out var m);
                 cells.Add(new ProbeSet.Cell
                 {
-                    I0 = tri[0], I1 = tri[1], I2 = tri[2], I3 = -1,
-                    N0 = across[0], N1 = across[1], N2 = across[2], N3 = cell,
+                    I0 = tri[0], I1 = tri[1], I2 = tri[2], I3 = regular ? -1 : -2,
+                    N0 = n0, N1 = n1, N2 = n2, N3 = cell,
+                    R0 = new Vector3(m[0], m[1], m[2]),
+                    R1 = new Vector3(m[4], m[5], m[6]),
+                    R2 = new Vector3(m[8], m[9], m[10]),
+                    T = new Vector3(m[3], m[7], m[11]),
                 });
             }
-            var outward = new List<int[]>(hull.Count);
-            foreach (var (tri, _, apex) in hull) outward.Add(Outward(p, tri, apex));
-            set.HullRays = HullRays(p, outward);
-            set.Cells = cells.ToArray();
+            var cellArray = cells.ToArray();
+            if (n > 3 && inner.Count > 0)
+            {
+                Vector3 mean = MeanPosition(p);
+                int k = Containing(p, cellArray, inner.Count, mean);
+                if (k > 0)
+                {
+                    (cellArray[0], cellArray[k]) = (cellArray[k], cellArray[0]);
+                    for (int c = 0; c < cellArray.Length; c++)
+                    {
+                        ref var cell = ref cellArray[c];
+                        cell.N0 = SwapIndex(cell.N0, k);
+                        cell.N1 = SwapIndex(cell.N1, k);
+                        cell.N2 = SwapIndex(cell.N2, k);
+                        cell.N3 = SwapIndex(cell.N3, k);
+                    }
+                }
+            }
+            set.Cells = cellArray;
+        }
+
+        static int SwapIndex(int index, int other) => index == 0 ? other : index == other ? 0 : index;
+
+        static Vector3 MeanPosition(Vector3[] p)
+        {
+            Vector3 sum = Vector3.zero;
+            foreach (var q in p) sum = new Vector3(sum.x + q.x, sum.y + q.y, sum.z + q.z);
+            float count = p.Length;
+            return new Vector3(sum.x / count, sum.y / count, sum.z / count);
+        }
+
+        static int Containing(Vector3[] p, ProbeSet.Cell[] cells, int inner, Vector3 x)
+        {
+            for (int c = 0; c < inner; c++)
+            {
+                ref readonly var cell = ref cells[c];
+                Vector3 d = x - p[cell.I3];
+                float w0 = (cell.R0.x * d.x + cell.R0.y * d.y) + cell.R0.z * d.z;
+                float w1 = (cell.R1.x * d.x + cell.R1.y * d.y) + cell.R1.z * d.z;
+                float w2 = (cell.R2.x * d.x + cell.R2.y * d.y) + cell.R2.z * d.z;
+                if (Math.Min(w0, Math.Min(w1, w2)) >= 0f && 1f - ((w0 + w1) + w2) >= 0f) return c;
+            }
+            return 0;
         }
 
         /// <summary>A hull triangle with its corners in the order whose (p2 − p0) × (p1 − p0)
@@ -503,10 +593,7 @@ namespace UnityEngine
             }
             if (p.Length > 3 && n > 0)
             {
-                Vector3 sum = Vector3.zero;
-                foreach (var q in p) sum = new Vector3(sum.x + q.x, sum.y + q.y, sum.z + q.z);
-                float count = p.Length;
-                var mean = new Vector3(sum.x / count, sum.y / count, sum.z / count);
+                var mean = MeanPosition(p);
                 int k = Containing(p, w, n, mean);
                 if (k > 0)
                 {
@@ -516,7 +603,7 @@ namespace UnityEngine
                     (w.Valid[0], w.Valid[k]) = (w.Valid[k], w.Valid[0]);
                     foreach (var nb in w.Neighbors)
                         for (int j = 0; j < 4; j++)
-                            nb[j] = nb[j] == 0 ? k : nb[j] == k ? 0 : nb[j];
+                            nb[j] = SwapIndex(nb[j], k);
                 }
             }
             return w;

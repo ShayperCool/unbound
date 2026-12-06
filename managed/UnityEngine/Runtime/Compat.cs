@@ -62,6 +62,16 @@ namespace Unbound.Runtime
         // 6000.0.71f1 (tests/projects/lightmappinghooks).
         internal static bool LightmappingHooksMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>LightProbes runtime semantics measured on Unity 6000.0.71f1
+        /// (tests/projects/lightprobes async-perscene.jsonl, creation-ownership.jsonl):
+        /// TetrahedralizeAsync call-time snapshotting and EarlyUpdate.ExecuteMainThreadJobs
+        /// completion, active-scene LightmapSettings.lightProbes lookup with global render-probe
+        /// interpolation, null GetSharedLightProbesForScene for unbaked scenes,
+        /// GetInstantiatedLightProbesForScene cloning, shared-object staging refcounting, and
+        /// runtime &lt; 0.05 m duplicate-probe deduplication. Other families retain prior
+        /// unmeasured paths.</summary>
+        internal static bool LightProbesRuntimeMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // Persistent asset instance IDs remembered across Resources.UnloadAsset (reload and
         // non-loading metadata queries) and forgotten on Object.DestroyImmediate(asset, true),
         // measured on 6000.0.71f1 (tests/projects/assetloaded).

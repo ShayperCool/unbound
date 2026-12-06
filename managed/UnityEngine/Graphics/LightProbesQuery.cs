@@ -32,7 +32,7 @@ namespace UnityEngine
         {
             var context = new Context
             {
-                Probes = (LightmapSettings.lightProbes?.m_Set ?? ProbeSet.Empty).Snapshot(),
+                Probes = LightProbes.CurrentRenderSet.Snapshot(),
                 Ambient = RenderSettings.ambientProbe,
             };
             m_LightProbeContextWrapper = GCHandle.ToIntPtr(GCHandle.Alloc(context));

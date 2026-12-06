@@ -38,6 +38,7 @@ namespace UnityEngine
         static LightmapData[] s_Lightmaps = Array.Empty<LightmapData>();
         static LightmapsMode s_Mode = LightmapsMode.CombinedDirectional;
         static LightProbes s_LightProbes;
+        static readonly Dictionary<int, LightProbes> s_SceneOverrides = new Dictionary<int, LightProbes>();
 
         public static LightmapData[] lightmaps
         {
@@ -49,10 +50,28 @@ namespace UnityEngine
 
         public static LightProbes lightProbes
         {
-            get => s_LightProbes;
+            get
+            {
+                if (!Compat.LightProbesRuntimeMeasured) return s_LightProbes;
+                var active = SceneRegistry.Active;
+                if (active != null)
+                {
+                    int handle = active.Handle.Value;
+                    if (s_SceneOverrides.TryGetValue(handle, out var assigned)) return assigned;
+                    if (LightProbes.TryGetSharedForScene(handle, out var shared)) return shared;
+                    // Preserve direct test assignments or unregistered scene-handle loads that are
+                    // not bound to another registered scene.
+                    if (s_LightProbes != null && !LightProbes.IsOwnedByRegisteredScene(s_LightProbes)) return s_LightProbes;
+                    return null;
+                }
+                return s_LightProbes;
+            }
             set
             {
                 s_LightProbes = value;
+                if (Compat.LightProbesRuntimeMeasured && SceneRegistry.Active is { } active)
+                    s_SceneOverrides[active.Handle.Value] = value;
+                LightProbes.SetRenderProbes(value);
                 LightProbes.RaiseUpdated();
             }
         }
@@ -61,11 +80,16 @@ namespace UnityEngine
         /// (measured: none after a scene load, tests/projects/lightprobes).</summary>
         internal static void SetLightProbes(LightProbes probes) => s_LightProbes = probes;
 
+        internal static LightProbes FallbackLightProbes => s_LightProbes;
+
+        internal static void SceneForgotten(int scene) => s_SceneOverrides.Remove(scene);
+
         internal static void Reset()
         {
             s_Lightmaps = Array.Empty<LightmapData>();
             s_Mode = LightmapsMode.CombinedDirectional;
             s_LightProbes = null;
+            s_SceneOverrides.Clear();
             LightProbes.ResetScenes();
         }
 
@@ -323,10 +347,10 @@ namespace UnityEngine
             var anchor = renderer.probeAnchor;
             var position = anchor != null ? anchor.position : renderer.bounds.center;
             if (renderer.m_ProbeOcclusionFrame == Time.frameCount && renderer.m_ProbeOcclusionAt == position) return renderer.m_ProbeOcclusion;
-            var lightProbes = LightmapSettings.lightProbes;
-            if (lightProbes == null || lightProbes.count == 0) return Vector4.one;
+            var renderSet = LightProbes.CurrentRenderSet;
+            if (renderSet.Positions.Length == 0) return Vector4.one;
             int cell = renderer.m_ProbeCell;
-            if (!lightProbes.Interpolate(position, ref cell, out _, out var occlusion)) return Vector4.one;
+            if (!renderSet.Interpolate(position, ref cell, out _, out var occlusion)) return Vector4.one;
             renderer.m_ProbeCell = cell;
             KeepOcclusion(renderer, occlusion, position);
             return occlusion;
@@ -510,14 +534,14 @@ namespace UnityEngine
                 volume.Apply(properties);
                 return properties;
             }
-            var lightProbes = LightmapSettings.lightProbes;
-            if (!probes || lightProbes == null || lightProbes.count == 0
+            var renderSet = LightProbes.CurrentRenderSet;
+            if (!probes || renderSet.Positions.Length == 0
                 || (renderer.lightProbeUsage != LightProbeUsage.BlendProbes && renderer.lightProbeUsage != LightProbeUsage.UseProxyVolume))
                 return properties;
             var anchor = renderer.probeAnchor;
             var position = anchor != null ? anchor.position : renderer.bounds.center;
             int cell = renderer.m_ProbeCell;
-            if (!lightProbes.Interpolate(position, ref cell, out var sh, out var occlusion)) return properties;
+            if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion)) return properties;
             renderer.m_ProbeCell = cell;
             KeepOcclusion(renderer, occlusion, position);
             properties = WithProbe(sh, properties, owner: renderer);
@@ -585,10 +609,10 @@ namespace UnityEngine
         /// ambient alone).</summary>
         internal static Dictionary<int, object> ApplyProbes(Vector3 position, Dictionary<int, object> properties)
         {
-            var lightProbes = LightmapSettings.lightProbes;
-            if (lightProbes == null || lightProbes.count == 0) return properties;
-            if (!lightProbes.Interpolate(position, ref s_ImmediateCell, out var sh)) return properties;
-            if (lightProbes.IsOuterCell(s_ImmediateCell)) return properties;
+            var renderSet = LightProbes.CurrentRenderSet;
+            if (renderSet.Positions.Length == 0) return properties;
+            if (!renderSet.Interpolate(position, ref s_ImmediateCell, out var sh)) return properties;
+            if (renderSet.IsOuterCell(s_ImmediateCell)) return properties;
             return WithProbe(sh, properties);
         }
 

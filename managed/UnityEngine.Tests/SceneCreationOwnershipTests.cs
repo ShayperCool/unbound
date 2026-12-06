@@ -609,9 +609,10 @@ namespace Unbound.Tests
             Assert.Null(mainScene.path);
         }
 
-        /// <summary>The public closing-scene query must not change the existing unmeasured
-        /// global-probe fallback for an internally loaded scene with no bake. A closed scene
-        /// that remains publicly listed has still lost its internal ownership, as before.</summary>
+        /// <summary>On 6000.0 (tests/projects/lightprobes Reference async-perscene.jsonl
+        /// part1.empty.shared), an unbaked scene returns null from GetSharedLightProbesForScene;
+        /// on unmeasured release families, the public closing-scene query preserves the existing
+        /// unmeasured global-probe fallback for an internally loaded scene with no bake.</summary>
         [Fact]
         public void PublicClosingStatePreservesTheExistingUnbakedProbeFallback()
         {
@@ -626,14 +627,20 @@ namespace Unbound.Tests
                 using var json = System.Text.Json.JsonDocument.Parse("{\"positions\":[],\"coefficients\":[],\"hullRays\":[],\"tetrahedra\":[]}");
                 probes = LightProbes.FromJson(json.RootElement);
                 LightmapSettings.SetLightProbes(probes);
-                Assert.Same(probes, LightProbes.GetSharedLightProbesForScene(scene));
+                if (Compat.LightProbesRuntimeMeasured)
+                    Assert.Null(LightProbes.GetSharedLightProbesForScene(scene));
+                else
+                    Assert.Same(probes, LightProbes.GetSharedLightProbesForScene(scene));
 
                 var outer = SceneRegistry.BeginSingleLoadTeardown(incoming);
                 try
                 {
                     SceneRegistry.Teardown.Closing = main;
                     Assert.False(scene.isLoaded);
-                    Assert.Same(probes, LightProbes.GetSharedLightProbesForScene(scene));
+                    if (Compat.LightProbesRuntimeMeasured)
+                        Assert.Null(LightProbes.GetSharedLightProbesForScene(scene));
+                    else
+                        Assert.Same(probes, LightProbes.GetSharedLightProbesForScene(scene));
                     // A scene whose data is still loading keeps the previous null fallback.
                     main.LoadingState = Scene.LoadingState.Loading;
                     Assert.Null(LightProbes.GetSharedLightProbesForScene(scene));

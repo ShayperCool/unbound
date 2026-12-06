@@ -147,6 +147,7 @@ namespace Unbound.Runtime
         static PlayerLoopDriver()
         {
             Register(typeof(PL.TimeUpdate.WaitForLastPresentationAndUpdateTime), UpdateTime);
+            Register(typeof(PL.EarlyUpdate.ExecuteMainThreadJobs), LightProbes.ExecuteMainThreadJobs);
             Register(typeof(PL.EarlyUpdate.UpdatePreloading), SceneManagerInternal.ProcessPending);
             Register(typeof(PL.EarlyUpdate.RendererNotifyInvisible), Renderer.NotifyInvisible);
             Register(typeof(PL.EarlyUpdate.UpdateInputManager), UpdateInput);
