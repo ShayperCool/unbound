@@ -9,8 +9,8 @@ namespace UnityEngine.Experimental.Playables
 {
     // The experimental texture playables, as graph nodes and an output (measured:
     // tests/projects/texplayables for structure/casts/getters, tests/projects/texplayablesdraw
-    // for drawing on Unity 6000.0.71f1 Linux OpenGLCore Play mode). Unmeasured release families
-    // keep the not-implemented notice on evaluation.
+    // for drawing on Unity 6000.0.71f1 Linux OpenGLCore and macOS Metal Play mode). Unmeasured
+    // release families keep the not-implemented notice on evaluation.
 
     /// <summary>A playable that renders a camera into the texture output it feeds.</summary>
     public partial struct CameraPlayable : IPlayable, IEquatable<CameraPlayable>
@@ -211,6 +211,12 @@ namespace Unbound.Runtime.Playables
     {
         public Camera Camera;
 
+        static bool IsMeasuredCameraFormat(GraphicsFormat src, GraphicsFormat dst) =>
+            src == dst
+            || (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal
+                && ((dst == GraphicsFormat.B8G8R8A8_SRGB && src == GraphicsFormat.R8G8B8A8_SRGB)
+                    || (dst == GraphicsFormat.B8G8R8A8_UNorm && src == GraphicsFormat.R8G8B8A8_UNorm)));
+
         internal override void Process(PlayableNode node)
         {
             var cam = Camera;
@@ -219,7 +225,7 @@ namespace Unbound.Runtime.Playables
             if (src == null) return;
             var dst = GetOutputTexture(src.width, src.height);
             if (dst == null) return;
-            if (src.graphicsFormat != dst.graphicsFormat)
+            if (!IsMeasuredCameraFormat(src.graphicsFormat, dst.graphicsFormat))
                 Stubs.Ignored("CameraPlayable non-LDR targetTexture format",
                     "CameraPlayable.Process copies into a DefaultFormat.LDR temporary render texture; non-ARGB32 camera targets are unmeasured");
             Graphics.CopyTexture(src, dst);
@@ -473,9 +479,11 @@ namespace Unbound.Runtime.Playables
                 output.Graph.DeliverNotifications(output);
                 return;
             }
-            if (output.Source != null && SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore)
-                Stubs.Ignored("TexturePlayableOutput non-OpenGLCore device",
-                    "TexturePlayableOutput drawing was measured on Linux OpenGLCore; other graphics backends use the same portable path");
+            if (output.Source != null
+                && SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore
+                && SystemInfo.graphicsDeviceType != GraphicsDeviceType.Metal)
+                Stubs.Ignored("TexturePlayableOutput unmeasured device",
+                    "TexturePlayableOutput drawing was measured on Linux OpenGLCore and macOS Metal; other graphics backends use the same portable path");
 
             var target = (output.Engine as TextureOutputState)?.Target;
             if (target != null && output.Source != null)
