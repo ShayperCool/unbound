@@ -24,8 +24,16 @@ namespace UnityEngine
         static int s_KeyboardControl;
         internal static bool textFieldInput
         {
-            get => Input.TextFieldInput;
-            set => Input.SetTextFieldInput(value);
+            get
+            {
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_textFieldInput");
+                return Input.TextFieldInput;
+            }
+            set
+            {
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("set_textFieldInput");
+                Input.SetTextFieldInput(value);
+            }
         }
         // One counter for every new control id of every GUI scope and for the permanent ids, as the
         // Editor's (tests/projects/imguicontrolids). Where it starts is not modelled: in the Editor its
@@ -271,18 +279,33 @@ namespace UnityEngine
         /// and <see cref="Input.compositionCursorPos"/> (a focused UI Toolkit text field sets the mode
         /// and Input reads it back, tests/projects/textcommands), without Input's warning when the
         /// window reads no input method.</summary>
-        internal static string compositionString => Input.CompositionString;
+        internal static string compositionString
+        {
+            get
+            {
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_compositionString");
+                return Input.CompositionString;
+            }
+        }
 
         internal static IMECompositionMode imeCompositionMode
         {
             get => Input.imeCompositionMode;
-            set => Input.SetImeCompositionMode(value, warn: false);
+            set
+            {
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("set_imeCompositionMode");
+                Input.SetImeCompositionMode(value, warn: false);
+            }
         }
 
         internal static Vector2 compositionCursorPos
         {
             get => Input.compositionCursorPos;
-            set => Input.SetCompositionCursorPos(value, warn: false);
+            set
+            {
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("set_compositionCursorPos");
+                Input.SetCompositionCursorPos(value, warn: false);
+            }
         }
 
         /// <summary>

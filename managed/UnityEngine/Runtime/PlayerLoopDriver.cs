@@ -73,6 +73,7 @@ namespace Unbound.Runtime
         internal bool IsKeyboardConfiguration => Key == -1;
         internal bool IsImeCommit => Key == -2;
         internal bool IsImeComposition => Key == -3;
+        internal bool IsLegacyInputOverride => Key == -4;
     }
 
     /// <summary>

@@ -791,15 +791,18 @@ namespace UnityEngine
         static unsafe string ReadInputString(FrameInput* input)
         {
             if (input->TextLength <= 0 || input->Text == null) return "";
-            if (!Compat.MacImeMeasured || input->KeyEvents == null || input->KeyEventCount <= 0)
+            if (input->KeyEvents == null || input->KeyEventCount <= 0)
                 return System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength);
             bool hasImeCommit = false;
+            bool hasLegacyOverride = false;
             for (int i = 0; i < input->KeyEventCount; i++)
             {
                 var k = input->KeyEvents[i];
-                if (k.IsImeCommit && k.TextLength > 0) { hasImeCommit = true; break; }
+                if (k.IsImeCommit && k.TextLength > 0) hasImeCommit = true;
+                else if (k.IsLegacyInputOverride && k.TextLength > 0) hasLegacyOverride = true;
             }
-            if (!hasImeCommit || ImeSelectedInternal)
+            bool filterMacCommit = Compat.MacImeMeasured && hasImeCommit && !ImeSelectedInternal;
+            if (!filterMacCommit && !hasLegacyOverride)
                 return System.Text.Encoding.UTF8.GetString(input->Text, input->TextLength);
             int total = input->TextLength;
             int cursor = 0;
@@ -807,15 +810,53 @@ namespace UnityEngine
             for (int i = 0; i < input->KeyEventCount; i++)
             {
                 var k = input->KeyEvents[i];
-                if (!k.IsImeCommit || k.TextLength <= 0) continue;
-                int start = Math.Clamp(k.TextStart, 0, total);
-                int end = Math.Clamp(k.TextStart + k.TextLength, start, total);
-                if (start > cursor)
+                if (filterMacCommit && k.IsImeCommit && k.TextLength > 0)
                 {
-                    sb ??= new System.Text.StringBuilder();
-                    sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, start - cursor));
+                    int start = Math.Clamp(k.TextStart, 0, total);
+                    int end = Math.Clamp(k.TextStart + k.TextLength, start, total);
+                    if (start > cursor)
+                    {
+                        sb ??= new System.Text.StringBuilder();
+                        sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, start - cursor));
+                    }
+                    if (end > cursor) cursor = end;
                 }
-                if (end > cursor) cursor = end;
+                else if (hasLegacyOverride && k.IsLegacyInputOverride && k.TextLength > 0)
+                {
+                    // On Linux X11 6000.0 (tests/projects/linuxime), dead-key commits keep the
+                    // uncomposed X11 key character in legacy Input.inputString while IMGUI and
+                    // Input System receive the composed character. On unmeasured releases, skip
+                    // the override slice so the composed text stays intact.
+                    int ovStart = Math.Clamp(k.TextStart, 0, total);
+                    int ovEnd = Math.Clamp(k.TextStart + k.TextLength, ovStart, total);
+                    if (Compat.LinuxImeMeasured && i > 0)
+                    {
+                        var prev = input->KeyEvents[i - 1];
+                        if (prev.TextLength > 0)
+                        {
+                            int pStart = Math.Clamp(prev.TextStart, 0, total);
+                            int pEnd = Math.Clamp(prev.TextStart + prev.TextLength, pStart, total);
+                            if (pStart > cursor)
+                            {
+                                sb ??= new System.Text.StringBuilder();
+                                sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, pStart - cursor));
+                            }
+                            if (ovEnd > ovStart)
+                            {
+                                sb ??= new System.Text.StringBuilder();
+                                sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + ovStart, ovEnd - ovStart));
+                            }
+                            cursor = Math.Max(cursor, Math.Max(pEnd, ovEnd));
+                            continue;
+                        }
+                    }
+                    if (ovStart > cursor)
+                    {
+                        sb ??= new System.Text.StringBuilder();
+                        sb.Append(System.Text.Encoding.UTF8.GetString(input->Text + cursor, ovStart - cursor));
+                    }
+                    if (ovEnd > cursor) cursor = ovEnd;
+                }
             }
             if (cursor < total)
             {
@@ -1069,6 +1110,7 @@ namespace UnityEngine
         static IMECompositionMode s_ImeCompositionMode = IMECompositionMode.Auto;
         static Vector2 s_CompositionCursorPos;
         static bool s_TextFieldInput;
+        static bool s_InImguiRepaint;
         static bool s_ImePolled;
         static int s_ImeFrame;
         static bool s_ImeHostFailed;
@@ -1097,12 +1139,12 @@ namespace UnityEngine
         {
             get
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_imeCompositionMode");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_imeCompositionMode");
                 return s_ImeCompositionMode;
             }
             set
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("set_imeCompositionMode");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("set_imeCompositionMode");
                 SetImeCompositionMode(value, warn: true);
             }
         }
@@ -1124,6 +1166,25 @@ namespace UnityEngine
         {
             if (s_TextFieldInput == value) return;
             s_TextFieldInput = value;
+            if (!s_InImguiRepaint && s_ImeCompositionMode == IMECompositionMode.Auto)
+                SendImeRequest(warn: false);
+        }
+
+        /// <summary>Resets <see cref="GUIUtility.textFieldInput"/> before an IMGUI Repaint pass
+        /// (matching Unity 6000.0.71f1, tests/projects/linuxime) while deferring host
+        /// <c>ime-request</c> updates until <see cref="EndImguiRepaint"/> so steady-state focused
+        /// text fields emit zero redundant requests.</summary>
+        internal static void BeginImguiRepaint()
+        {
+            s_InImguiRepaint = true;
+            s_TextFieldInput = false;
+        }
+
+        /// <summary>Flushes any <see cref="IMECompositionMode.Auto"/> IME request change after an
+        /// IMGUI Repaint pass.</summary>
+        internal static void EndImguiRepaint()
+        {
+            s_InImguiRepaint = false;
             if (s_ImeCompositionMode == IMECompositionMode.Auto)
                 SendImeRequest(warn: false);
         }
@@ -1132,7 +1193,7 @@ namespace UnityEngine
         {
             get
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_compositionString");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_compositionString");
                 PollIme();
                 WarnIfImeUnavailable();
                 return s_Composition;
@@ -1150,13 +1211,13 @@ namespace UnityEngine
         }
 
         /// <summary>Whether the user's keyboard input source is configured for IME input
-        /// (on macOS 6000.0, Carbon TIS input-source type != keyboard layout; elsewhere follows
-        /// host availability).</summary>
+        /// (on macOS 6000.0, Carbon TIS input-source type != keyboard layout; on Linux X11 6000.0,
+        /// false matching the Linux Editor; elsewhere follows host availability).</summary>
         public static bool imeIsSelected
         {
             get
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_imeIsSelected");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_imeIsSelected");
                 PollIme();
                 WarnIfImeUnavailable();
                 return s_ImeSelected;
@@ -1189,12 +1250,12 @@ namespace UnityEngine
         {
             get
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("get_compositionCursorPos");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("get_compositionCursorPos");
                 return s_CompositionCursorPos;
             }
             set
             {
-                if (Compat.MacImeMeasured) MainThreadCheck.Check("set_compositionCursorPos");
+                if (Compat.ImeMainThreadChecked) MainThreadCheck.Check("set_compositionCursorPos");
                 SetCompositionCursorPos(value, warn: true);
             }
         }
@@ -1297,6 +1358,7 @@ namespace UnityEngine
             s_ImeCompositionMode = IMECompositionMode.Auto;
             s_CompositionCursorPos = default;
             s_TextFieldInput = false;
+            s_InImguiRepaint = false;
             s_ImePolled = false;
             s_ImeFrame = 0;
             s_ImeHostFailed = false;

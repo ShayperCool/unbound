@@ -319,9 +319,9 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MainThreadCheckAppliesToInputImePropertiesOnMeasuredMacOsRelease()
+        public void MainThreadCheckAppliesToInputAndGuiUtilityImePropertiesOnMeasuredRelease()
         {
-            if (!OperatingSystem.IsMacOS()) return;
+            if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux()) return;
             var field = typeof(Unbound.Runtime.PlayerLoopDriver).GetField(
                 "s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
             var previous = field.GetValue(null);
@@ -345,16 +345,107 @@ namespace UnityEngine.Tests
                     Assert.IsType<UnityException>(OffThread(() => _ = Input.imeIsSelected));
                     Assert.IsType<UnityException>(OffThread(() => _ = Input.compositionCursorPos));
                     Assert.IsType<UnityException>(OffThread(() => Input.compositionCursorPos = Vector2.zero));
+                    Assert.IsType<UnityException>(OffThread(() => _ = GUIUtility.imeCompositionMode));
+                    Assert.IsType<UnityException>(OffThread(() => GUIUtility.imeCompositionMode = IMECompositionMode.Auto));
+                    Assert.IsType<UnityException>(OffThread(() => _ = GUIUtility.compositionString));
+                    Assert.IsType<UnityException>(OffThread(() => _ = GUIUtility.compositionCursorPos));
+                    Assert.IsType<UnityException>(OffThread(() => GUIUtility.compositionCursorPos = Vector2.zero));
+                    Assert.IsType<UnityException>(OffThread(() => _ = GUIUtility.textFieldInput));
+                    Assert.IsType<UnityException>(OffThread(() => GUIUtility.textFieldInput = false));
                 }
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     Assert.Null(OffThread(() => _ = Input.imeCompositionMode));
                     Assert.Null(OffThread(() => _ = Input.compositionCursorPos));
+                    Assert.Null(OffThread(() => _ = GUIUtility.textFieldInput));
                 }
             }
             finally
             {
                 field.SetValue(null, previous);
+            }
+        }
+
+        [Fact]
+        public unsafe void NativeInputRejectsImeCommandsOnMeasuredLinuxRelease()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                bool prevEnabled = Unbound.Runtime.NativeInput.Enabled;
+                Unbound.Runtime.NativeInput.Enabled = true;
+                try
+                {
+                    NextFrame();
+                    m_State = Available("", false);
+                    byte enableFlag = 1;
+                    Assert.Equal(-1L, Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D454D, (IntPtr)(&enableFlag), 1));
+                    Assert.False(GUIUtility.textFieldInput);
+                    Assert.Equal(IMECompositionMode.Auto, Input.imeCompositionMode);
+
+                    Vector2 pos = new Vector2(77.5f, 88.25f);
+                    Assert.Equal(-1L, Unbound.Runtime.NativeInput.DeviceCommand(
+                        Unbound.Runtime.NativeInput.KeyboardId, 0x494D4550, (IntPtr)(&pos), sizeof(Vector2)));
+                    Assert.Equal(Vector2.zero, Input.compositionCursorPos);
+                    Assert.Empty(ImeWarnings());
+                }
+                finally
+                {
+                    Unbound.Runtime.NativeInput.Enabled = prevEnabled;
+                }
+            }
+        }
+
+        [Fact]
+        public void ImguiRepaintClearsTextFieldInputWhenHiddenWithoutChurningRequests()
+        {
+            NextFrame();
+            m_State = Available("", false);
+            var rect = new Rect(40, 60, 240, 30);
+            int id = 4244;
+            var content = new GUIContent("hello");
+            var style = new GUIStyle();
+
+            GUIClip.Begin(new Rect(0, 0, 640, 360));
+            try
+            {
+                GUIUtility.keyboardControl = id;
+                // First Repaint with focused TextField: sends one enable request.
+                Input.BeginImguiRepaint();
+                Event.current = new Event { type = EventType.Repaint };
+                GUI.DoTextField(rect, id, content, false, -1, style);
+                Input.EndImguiRepaint();
+                Assert.True(GUIUtility.textFieldInput);
+                int afterFirst = Requests().Count;
+                Assert.Contains("\"enabled\":true", Requests()[^1]);
+
+                // Steady-state Repaint frames while focused: zero additional requests.
+                for (int i = 0; i < 3; i++)
+                {
+                    NextFrame();
+                    Input.BeginImguiRepaint();
+                    Event.current = new Event { type = EventType.Repaint };
+                    GUI.DoTextField(rect, id, content, false, -1, style);
+                    Input.EndImguiRepaint();
+                    Assert.True(GUIUtility.textFieldInput);
+                }
+                Assert.Equal(afterFirst, Requests().Count);
+
+                // Repaint where TextField is hidden without changing keyboardControl:
+                // textFieldInput clears to false and sends one disable request.
+                NextFrame();
+                Input.BeginImguiRepaint();
+                Input.EndImguiRepaint();
+                Assert.False(GUIUtility.textFieldInput);
+                Assert.Equal(afterFirst + 1, Requests().Count);
+                Assert.Contains("\"enabled\":false", Requests()[^1]);
+            }
+            finally
+            {
+                GUIUtility.keyboardControl = 0;
+                Event.current = null;
+                GUIClip.End();
             }
         }
 
@@ -504,6 +595,54 @@ namespace UnityEngine.Tests
                     m_State = Available("", true);
                     Input.BeginFrame(&frame);
                     Assert.Equal("a漢字b", Input.inputString);
+                }
+            }
+        }
+
+        [Fact]
+        public unsafe void LinuxDeadKeyOverrideReplacesLegacyInputStringWhileKeepingImguiComposed()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            byte[] utf8 = System.Text.Encoding.UTF8.GetBytes("aéez");
+            int composedStart = 1;
+            int composedLen = System.Text.Encoding.UTF8.GetByteCount("é");
+            int rawStart = composedStart + composedLen;
+            int rawLen = 1;
+            int zStart = rawStart + rawLen;
+            var events = new[]
+            {
+                new Unbound.Runtime.KeyEvent { Key = (int)KeyCode.A, Pressed = 1, TextStart = 0, TextLength = 1 },
+                new Unbound.Runtime.KeyEvent { Key = (int)KeyCode.E, Pressed = 1, TextStart = composedStart, TextLength = composedLen },
+                new Unbound.Runtime.KeyEvent { Key = -4, Pressed = 1, TextStart = rawStart, TextLength = rawLen },
+                new Unbound.Runtime.KeyEvent { Key = (int)KeyCode.Z, Pressed = 1, TextStart = zStart, TextLength = 1 },
+            };
+            fixed (byte* textPtr = utf8)
+            fixed (Unbound.Runtime.KeyEvent* eventPtr = events)
+            {
+                var frame = new Unbound.Runtime.FrameInput
+                {
+                    ScreenWidth = 640,
+                    ScreenHeight = 360,
+                    Text = textPtr,
+                    TextLength = utf8.Length,
+                    KeyEvents = eventPtr,
+                    KeyEventCount = events.Length,
+                };
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    NextFrame();
+                    Input.BeginFrame(&frame);
+                    Assert.Equal("aez", Input.inputString);
+                    var chars = new List<char>();
+                    foreach (var e in Unbound.Runtime.GuiEvents.Frame)
+                        if (e.type == EventType.KeyDown && e.character != '\0') chars.Add(e.character);
+                    Assert.Equal(new[] { 'a', 'é', 'z' }, chars);
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    NextFrame();
+                    Input.BeginFrame(&frame);
+                    Assert.Equal("aéz", Input.inputString);
                 }
             }
         }
