@@ -3,7 +3,8 @@
   "commands": [
     "python3 tests/projects/inputplatform/run.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\"",
     "python3 tests/projects/inputplatform/run.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\" --work-area-control",
-    "python3 tests/projects/inputplatform/run.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\" --work-area-control --work-area-delay-frames 30"
+    "python3 tests/projects/inputplatform/run.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\" --work-area-control --work-area-delay-frames 30",
+    "python3 tests/projects/inputplatform/macos_clipboard.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\""
   ],
   "summary": "\\d+/\\d+ records match.*"
 }

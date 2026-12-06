@@ -97,11 +97,165 @@ public class InputPlatformProbe : MonoBehaviour
         Add("fatal", Q(message));
         if (finished != null) finished(1); else EditorApplication.Exit(1);
     }
+    static Process BeginClipboardUtf8(string mode, string text = "")
+    {
+        var utf8 = new UTF8Encoding(false);
+        var start = new ProcessStartInfo("python3")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardInput = true,
+            StandardOutputEncoding = utf8,
+            StandardInputEncoding = utf8,
+            Arguments = "\"" + Environment.GetEnvironmentVariable("INPUTPLATFORM_CONTROL") + "\" " + mode,
+        };
+        var process = Process.Start(start);
+        process.StandardInput.Write(text);
+        process.StandardInput.Close();
+        return process;
+    }
+
+    static string ClipboardUtf8(string mode, string text = "")
+    {
+        using (var process = BeginClipboardUtf8(mode, text))
+        {
+            string result = process.StandardOutput.ReadToEnd();
+            if (!process.WaitForExit(10000) || process.ExitCode != 0) throw new Exception("clipboard helper failed: " + mode);
+            return result;
+        }
+    }
+
+    static string[] ClipboardOnlySamples() => new[] { "", "ascii\nline\r\nend\t", "cr\ronly\r\n", "héllo 世界 😀", new string('x', 1048576), null };
+
+    public static void RunClipboardBatch(string outDir)
+    {
+        var buf = new StringBuilder();
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        void WriteRow(string key, string value)
+        {
+            buf.Append("{\"k\":").Append(Q(key)).Append(",\"v\":").Append(value).Append("}\n");
+            File.WriteAllText(Path.Combine(outDir, "values.jsonl"), buf.ToString());
+        }
+        void RunWorker(string key, Func<string> f)
+        {
+            string result = null;
+            var t = new Thread(() => result = Try(f));
+            t.Start();
+            if (!t.Join(3000)) throw new Exception("worker call blocked: " + key);
+            WriteRow(key, result);
+        }
+        Application.logMessageReceived += onLog;
+        try
+        {
+            var samples = ClipboardOnlySamples();
+            for (int i = 0; i < samples.Length; i++)
+            {
+                string text = samples[i];
+                WriteRow("clipboard.set." + i, Try(() => { GUIUtility.systemCopyBuffer = text; return "true"; }));
+                string got = GUIUtility.systemCopyBuffer;
+                WriteRow("clipboard." + i, "[" + (got == text ? "true" : "false") + "," + got.Length + "," + (EditorGUIUtility.systemCopyBuffer == got ? "true" : "false") + "]");
+                string ext = ClipboardUtf8("get");
+                WriteRow("clipboard.externalRead." + i, ext == got ? "true" : "false");
+            }
+            EditorGUIUtility.systemCopyBuffer = "editor setter";
+            WriteRow("clipboard.editorSetter", Q(GUIUtility.systemCopyBuffer));
+            WriteRow("clipboard.editorSetter.externalRead", ClipboardUtf8("get") == "editor setter" ? "true" : "false");
+            ClipboardUtf8("set", "external 世界 😀\r\nline2");
+            WriteRow("clipboard.external", Q(GUIUtility.systemCopyBuffer));
+            WriteRow("clipboard.external.editorGetter", Q(EditorGUIUtility.systemCopyBuffer));
+            ClipboardUtf8("nontext");
+            WriteRow("clipboard.nontext", Q(GUIUtility.systemCopyBuffer));
+            ClipboardUtf8("clear");
+            WriteRow("clipboard.clear", Q(GUIUtility.systemCopyBuffer));
+            ClipboardUtf8("set", "");
+            WriteRow("clipboard.empty", Q(GUIUtility.systemCopyBuffer));
+            RunWorker("thread.clipboard.get", () => Q(GUIUtility.systemCopyBuffer));
+            RunWorker("thread.clipboard.set", () => { GUIUtility.systemCopyBuffer = "worker"; return "true"; });
+            RunWorker("thread.editorClipboard.get", () => Q(EditorGUIUtility.systemCopyBuffer));
+            RunWorker("thread.editorClipboard.set", () => { EditorGUIUtility.systemCopyBuffer = "worker"; return "true"; });
+        }
+        finally
+        {
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        WriteRow("clipboard.logs", "[" + string.Join(",", escapedLogs) + "]");
+        WriteRow("complete", "true");
+    }
+
+    IEnumerator RunClipboardOnly()
+    {
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        Application.logMessageReceived += onLog;
+        try
+        {
+            var samples = ClipboardOnlySamples();
+            for (int i = 0; i < samples.Length; i++)
+            {
+                string text = samples[i];
+                Add("clipboard.set." + i, Try(() => { GUIUtility.systemCopyBuffer = text; return "true"; }));
+                string got = GUIUtility.systemCopyBuffer;
+                Add("clipboard." + i, "[" + (got == text ? "true" : "false") + "," + got.Length + "," + (EditorGUIUtility.systemCopyBuffer == got ? "true" : "false") + "]");
+                using (var reader = BeginClipboardUtf8("get"))
+                {
+                    var read = reader.StandardOutput.ReadToEndAsync();
+                    var sw = Stopwatch.StartNew();
+                    while (!read.IsCompleted && sw.Elapsed.TotalSeconds < 10) yield return null;
+                    if (!read.IsCompleted || !reader.WaitForExit(1000) || reader.ExitCode != 0) throw new Exception("external clipboard reader failed");
+                    Add("clipboard.externalRead." + i, read.Result == got ? "true" : "false");
+                }
+            }
+            EditorGUIUtility.systemCopyBuffer = "editor setter";
+            Add("clipboard.editorSetter", Q(GUIUtility.systemCopyBuffer));
+            Add("clipboard.editorSetter.externalRead", ClipboardUtf8("get") == "editor setter" ? "true" : "false");
+            ClipboardUtf8("set", "external 世界 😀\r\nline2");
+            for (int i = 0; i < 5; i++) yield return null;
+            Add("clipboard.external", Q(GUIUtility.systemCopyBuffer));
+            Add("clipboard.external.editorGetter", Q(EditorGUIUtility.systemCopyBuffer));
+            ClipboardUtf8("nontext");
+            for (int i = 0; i < 5; i++) yield return null;
+            Add("clipboard.nontext", Q(GUIUtility.systemCopyBuffer));
+            ClipboardUtf8("clear");
+            for (int i = 0; i < 5; i++) yield return null;
+            Add("clipboard.clear", Q(GUIUtility.systemCopyBuffer));
+            ClipboardUtf8("set", "");
+            for (int i = 0; i < 5; i++) yield return null;
+            Add("clipboard.empty", Q(GUIUtility.systemCopyBuffer));
+            Worker("thread.clipboard.get", () => Q(GUIUtility.systemCopyBuffer));
+            Worker("thread.clipboard.set", () => { GUIUtility.systemCopyBuffer = "worker"; return "true"; });
+            Worker("thread.editorClipboard.get", () => Q(EditorGUIUtility.systemCopyBuffer));
+            Worker("thread.editorClipboard.set", () => { EditorGUIUtility.systemCopyBuffer = "worker"; return "true"; });
+        }
+        finally
+        {
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        Add("clipboard.logs", "[" + string.Join(",", escapedLogs) + "]");
+        Add("complete", "true");
+        if (finished != null) finished(0); else EditorApplication.Exit(0);
+    }
+
     IEnumerator Start()
     {
         directory = Environment.GetEnvironmentVariable("INPUTPLATFORM_OUT");
         yield return null;
         yield return null;
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1")
+        {
+            yield return RunClipboardOnly();
+            yield break;
+        }
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_ENGINE") == "1")
         {
             Clipboard("focus", Process.GetCurrentProcess().Id.ToString());

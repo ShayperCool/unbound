@@ -15,6 +15,42 @@ public static class ProbeRunner
 {
     const double WatchdogSeconds = 600;
 
+    /// <summary>Opens the probe scene and enters Play mode for macOS windowed clipboard recording.</summary>
+    public static void RecordMacClipboardWindowed()
+    {
+        PlayerSettings.runInBackground = true;
+        Application.runInBackground = true;
+        EditorSettings.asyncShaderCompilation = false;
+        EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
+        PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
+        PlayModeWindow.SetCustomRenderingResolution(640, 360, "InputPlatformProbe");
+        PlayModeWindow.SetPlayModeFocused(true);
+        EditorApplication.isPaused = false;
+        EditorApplication.EnterPlaymode();
+    }
+
+    /// <summary>Runs the clipboard probe synchronously in batchmode (-batchmode -nographics -executeMethod).</summary>
+    public static void RecordMacClipboardBatch()
+    {
+        string output = Environment.GetEnvironmentVariable("INPUTPLATFORM_OUT");
+        if (string.IsNullOrEmpty(output))
+        {
+            Debug.LogError("INPUTPLATFORM_OUT is not set");
+            EditorApplication.Exit(2);
+            return;
+        }
+        try
+        {
+            InputPlatformProbe.RunClipboardBatch(output);
+            EditorApplication.Exit(0);
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            EditorApplication.Exit(1);
+        }
+    }
+
     /// <summary>Makes the probe's empty scene (batchmode, -quit).</summary>
     public static void Create()
     {
@@ -31,6 +67,7 @@ public static class ProbeRunner
         // Unbound runs the probe by itself and quits through EditorApplication.Exit.
         bool unbound = typeof(Camera).Assembly.GetType("Unbound.Runtime.FrameBuilder") != null;
         if (output == null || Application.isBatchMode || unbound) return;
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_CLIPBOARD_ONLY") == "1") return;
         if (SessionState.GetBool("InputPlatformProbe.finished", false))
         {
             if (!EditorApplication.isPlayingOrWillChangePlaymode)
