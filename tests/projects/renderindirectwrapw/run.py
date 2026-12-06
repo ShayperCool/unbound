@@ -2,10 +2,10 @@
 """Records the RenderMeshPrimitives / IndirectDrawArgs / Texture.wrapModeW probe
 in the Unity Editor or runs it in Unbound.
 
-    run.py native --label L [--device opengl|vulkan]   two independent GPU Editor captures
-    run.py publish L-1 L-2 [--device opengl|vulkan]    two identical captures become the reference
-    run.py engine --label L [--device opengl|vulkan]   an Unbound capture
-    run.py check [--device opengl|vulkan]              an Unbound capture compared with the reference
+    run.py native --label L [--device opengl|vulkan|metal]   two independent GPU Editor captures
+    run.py publish L-1 L-2 [--device opengl|vulkan|metal]    two identical captures become the reference
+    run.py engine --label L [--device opengl|vulkan|metal]   an Unbound capture
+    run.py check [--device opengl|vulkan|metal]              an Unbound capture compared with the reference
 """
 import argparse
 import os
@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT.parent/'nativegfx'))
 from probe_paths import reference_file, reference_root, run_root, unity_version  # noqa: E402
 import compare  # noqa: E402
 import editor_runner  # noqa: E402
+import macos_editor  # noqa: E402
 
 LAUNCHER = Path.home()/'.cache/compat/with-heavy-job'
 OUT = 'capture/values.jsonl'
@@ -48,6 +49,14 @@ def stage(label):
 
 
 def native(label):
+    if DEVICE == 'metal':
+        codes = []
+        for repeat in (f'{label}-1', f'{label}-2'):
+            work, project = stage(repeat)
+            codes.append(macos_editor.capture(project, work, ['-executeMethod', 'ProbeRunner.Record'],
+                                              {'RENDER_INDIRECT_WRAPW_OUT': str(work/'capture')}, timeout=1500))
+            print(repeat, 'exit', codes[-1])
+        return 0 if not any(codes) and all((run_root(ROOT, f'{label}-{n}')/OUT).is_file() for n in (1, 2)) else 1
     jobs = []
     for repeat in (f'{label}-1', f'{label}-2'):
         work, project = stage(repeat)
@@ -84,8 +93,11 @@ def publish(labels):
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(first/OUT, path)
     fresh.unlink(missing_ok=True)
-    editor_runner.publish([run_root(ROOT, label) for label in labels], fresh, lambda d: [OUT], write,
-                          complete=[editor_runner.jsonl_complete(OUT)], gpu=True)
+    if DEVICE == 'metal':
+        write(fresh, macos_editor.agreeing([run_root(ROOT, label) for label in labels], OUT, lambda d: [OUT]))
+    else:
+        editor_runner.publish([run_root(ROOT, label) for label in labels], fresh, lambda d: [OUT], write,
+                              complete=[editor_runner.jsonl_complete(OUT)], gpu=True)
     fresh.replace(target)
     print('published', target)
     return 0
@@ -102,10 +114,17 @@ def main():
     parser.add_argument('mode', choices=['native', 'engine', 'publish', 'check'])
     parser.add_argument('labels', nargs='*')
     parser.add_argument('--label')
-    parser.add_argument('--device', choices=('opengl', 'vulkan'), default='opengl')
+    parser.add_argument('--device', choices=('opengl', 'vulkan', 'metal'), default='opengl')
     args = parser.parse_args()
     global DEVICE
     DEVICE = args.device
+    if MACOS and DEVICE != 'metal' and args.mode in ('native', 'publish'):
+        parser.error(f'the {DEVICE} Editor runs on Linux; on macOS record --device metal')
+    if MACOS and DEVICE != 'metal' and args.mode in ('engine', 'check'):
+        print(f'renderindirectwrapw: macOS draws with Metal; checking the Metal reference, not the {DEVICE} one')
+        DEVICE = 'metal'
+    if DEVICE == 'metal' and not MACOS:
+        parser.error('--device metal runs on macOS arm64 only')
     if args.mode == 'publish':
         if len(args.labels) != 2:
             parser.error('publish takes two native labels')
