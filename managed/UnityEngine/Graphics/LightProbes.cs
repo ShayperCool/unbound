@@ -615,6 +615,13 @@ namespace UnityEngine
         static ProbeSet s_RenderSet = ProbeSet.Empty;
 
         static readonly Queue<Task<ProbeSet>> s_PendingAsync = new Queue<Task<ProbeSet>>();
+        static int s_AsyncEpoch;
+
+        static void ClearPendingAsync()
+        {
+            s_PendingAsync.Clear();
+            s_AsyncEpoch++;
+        }
 
         internal static ProbeSet CurrentRenderSet
         {
@@ -709,10 +716,13 @@ namespace UnityEngine
                 Debug.LogError($"LightProbes.SetPositionsSelf failed because the number of positions ({next.Length}) does not match the number of light probes ({m_Self.Positions.Length}).");
                 return false;
             }
-            var updated = m_Self.CloneData();
+            var prevSelf = m_Self;
+            var updated = prevSelf.CloneData();
             updated.Positions = (Vector3[])next.Clone();
             updated.UpdateBounds();
             m_Self = updated;
+            if (Compat.LightProbesRuntimeMeasured && ReferenceEquals(m_Set, prevSelf))
+                m_Set = updated;
             m_PositionsDirty = true;
             needsRetetrahedralization?.Invoke();
             return true;
@@ -781,7 +791,7 @@ namespace UnityEngine
             s_Own.Clear();
             s_Instantiated.Clear();
             s_RenderSet = ProbeSet.Empty;
-            s_PendingAsync.Clear();
+            ClearPendingAsync();
         }
 
         internal static bool TryGetSharedForScene(int scene, out LightProbes probes) =>
@@ -949,7 +959,7 @@ namespace UnityEngine
         /// </summary>
         internal static void SingleLoadReplacing()
         {
-            s_PendingAsync.Clear();
+            ClearPendingAsync();
             var current = LightmapSettings.lightProbes ?? LightmapSettings.FallbackLightProbes;
             if (current != null && (s_Scenes.Exists(s => ReferenceEquals(s.Probes, current))
                 || s_Scenes.Exists(s => s_Own.TryGetValue(s.Scene, out var own) && ReferenceEquals(own, current))))
@@ -992,7 +1002,7 @@ namespace UnityEngine
         /// tetrahedralized together.</summary>
         static void Retetrahedralize()
         {
-            s_PendingAsync.Clear();
+            ClearPendingAsync();
             if (!Compat.LightProbesRuntimeMeasured)
             {
                 var current = LightmapSettings.lightProbes;
@@ -1057,7 +1067,8 @@ namespace UnityEngine
         {
             if (!Compat.LightProbesRuntimeMeasured || s_PendingAsync.Count == 0) return;
             int pending = s_PendingAsync.Count;
-            for (int i = 0; i < pending; i++)
+            int epoch = s_AsyncEpoch;
+            for (int i = 0; i < pending && s_AsyncEpoch == epoch && s_PendingAsync.Count > 0; i++)
             {
                 var task = s_PendingAsync.Dequeue();
                 if (LightmapSettings.lightProbes is { } active) active.m_Set = active.m_Self;
