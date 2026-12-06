@@ -37,15 +37,12 @@ namespace UnityEditor
         const string AllAssets = "OnPostprocessAllAssets";
 
         /// <summary>The callbacks Unbound does not run yet (<see cref="ScriptMessages.NotSent"/>,
-        /// which <c>unbound doctor</c> lists too): animated user properties and the camera and light
-        /// descriptions of models (Unbound imports neither), the 2D array and 3D texture
-        /// postprocessors, and asset bundle name changes. Each postprocessor declaring one is
-        /// reported once as the editor domain loads. SpeedTree 7 (<c>.spm</c>) and 8 (<c>.st</c>)
-        /// imports send <c>OnPreprocessSpeedTree</c> and <c>OnPostprocessSpeedTree</c>.</summary>
+        /// which <c>unbound doctor</c> lists too): asset bundle name changes. Each postprocessor
+        /// declaring one is reported once as the editor domain loads. SpeedTree 7 (<c>.spm</c>)
+        /// and 8 (<c>.st</c>) imports send <c>OnPreprocessSpeedTree</c> and
+        /// <c>OnPostprocessSpeedTree</c>.</summary>
         internal static readonly string[] Unsupported =
         {
-            "OnPostprocessGameObjectWithAnimatedUserProperties", "OnPreprocessCameraDescription", "OnPreprocessLightDescription",
-            "OnPostprocessTexture2DArray", "OnPostprocessTexture3D",
             "OnPostprocessAssetbundleNameChanged",
         };
 
@@ -497,45 +494,72 @@ namespace UnityEditor
             if (own == null && (kind != "prefab" || !HierarchyPostprocessing.Prefabs)) EndSession(path);
         }
 
+        /// <summary>Whether any postprocessor runs after the native import of an asset of
+        /// <paramref name="kind"/> (so a freshly imported asset should also load and postprocess
+        /// during <see cref="AssetDatabase.ImportAsset"/>).</summary>
+        internal static bool HasPostprocessorsFor(string kind) => kind switch
+        {
+            "texture" => Hooks("OnPostprocessTexture", typeof(Texture2D)).Count > 0
+                || Hooks("OnPostprocessSprites", typeof(Texture2D), typeof(Sprite[])).Count > 0
+                || Hooks("OnPostprocessCubemap", typeof(Cubemap)).Count > 0
+                || Hooks("OnPostprocessTexture2DArray", typeof(Texture2DArray)).Count > 0
+                || Hooks("OnPostprocessTexture3D", typeof(Texture3D)).Count > 0,
+            "audio" => Hooks("OnPostprocessAudio", typeof(AudioClip)).Count > 0,
+            "model" => HierarchyPostprocessing.Models,
+            "prefab" => HierarchyPostprocessing.Prefabs,
+            _ => false,
+        };
+
+        /// <summary>Runs <c>OnPreprocessAsset</c> on an asset that has no dedicated type-specific
+        /// preprocessor (folders, native-format assets, fonts, shaders, compute shaders, shader
+        /// includes, package manifests, text assets; matches Unity 6000.0.71f1,
+        /// <c>tests/projects/assetpostprocessors2</c>).</summary>
+        internal static void PreprocessOnImport(string path, string guid = null)
+        {
+            if (!Compat.AssetPostprocessorParityMeasured || string.IsNullOrEmpty(path)) return;
+            if (!HasUserOnPreprocessAsset()) return;
+            EndSession(path);
+            s_Preprocessed.Add(path);
+            Preprocess(path, AssetDatabase.Kind(path) ?? "", guid);
+            EndSession(path);
+        }
+
         /// <summary>Runs an asset's preprocessors once per session, before its import.</summary>
         internal static void EnsurePreprocessed(string path, string kind, string guid = null)
         {
             if (path == null || s_Preprocessed.Contains(path)) return;
             // A prefab and a text asset have no preprocessor of their own: OnPreprocessAsset alone
             // (a TextScriptImporter's, measured: tests/projects/refreshchanged refresh/events,
-            // import/txt/events).
+            // import/txt/events; on 6000.0.71f1 also shader includes, package manifests, fonts,
+            // shaders and compute shaders: tests/projects/assetpostprocessors2).
             string own = kind switch { "texture" => "OnPreprocessTexture", "model" => "OnPreprocessModel", "audio" => "OnPreprocessAudio", _ => null };
-            if (own == null && kind != "prefab" && kind != "text") return;
-            // Only a text of the TextScriptImporter's extensions: a package manifest's import is not
-            // measured (the listed importer, which follows the extension; a .meta's ScriptedImporter
-            // override is not told apart here).
-            if (kind == "text" && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
+            bool extraPreprocessKind = Compat.AssetPostprocessorParityMeasured && kind is "font" or "shader" or "compute";
+            if (own == null && kind != "prefab" && kind != "text" && !extraPreprocessKind) return;
+            if (kind == "text" && !Compat.AssetPostprocessorParityMeasured && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
             if (!s_Preprocessed.Add(path)) return;
-            if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && (kind != "model" || Hooks("OnPreprocessAnimation").Count == 0))
+            bool modelExtra = kind == "model" && !Compat.AssetPostprocessorParityMeasured && Hooks("OnPreprocessAnimation").Count > 0;
+            if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && !modelExtra)
                 return;
             Preprocess(path, kind, guid);
-            // A text asset's import has no other callback: it ends here, so the next import makes
-            // new postprocessors (as every import does: ImportSession).
-            if (kind == "text") EndSession(path);
+            // An asset with no postprocessor callback ends its session here so the next import
+            // creates fresh postprocessor instances.
+            if (kind == "text" || extraPreprocessKind) EndSession(path);
         }
 
         /// <summary>An asset's preprocessors: OnPreprocessAsset, then its type's (a model's
-        /// OnPreprocessModel, then OnPreprocessAnimation), on the asset's importer, which
-        /// <see cref="AssetImporter.GetAtPath"/> also gives. Settings they changed are handed to the
-        /// native import for this session.</summary>
+        /// OnPreprocessModel; OnPreprocessAnimation runs in <see cref="HierarchyPostprocessing"/>
+        /// on measured releases after hierarchy callbacks, or here on unmeasured families), on the
+        /// asset's importer, which <see cref="AssetImporter.GetAtPath"/> also gives. Settings they
+        /// changed are persisted to <c>.meta</c> and handed to the native import for this session.</summary>
         internal static void Preprocess(string path, string kind, string guid = null, bool importSettingsMissing = false)
         {
-            // The import takes the importer's settings as the preprocessors leave them: with what a
-            // script changed on it before (Unbound's choice, unmeasured). Without a preprocessor of
-            // the asset's kind none of this runs: such edits stay in memory, as SaveAndReimport
-            // (a stub) does not import them.
             var session = Session(path);
             var importer = session.Importer;
             string scriptedBefore = importer is ScriptedImporter scriptedImporter ? scriptedImporter.SnapshotCustomFields() : null;
             if (importer != null && importSettingsMissing) importer.m_ImportSettingsMissing = true;
             try
             {
-                using var callbacks = AssetDatabaseRuntime.ImportCallbacks(guid ?? AssetDatabase.AssetPathToGUID(path));
+                using var callbacks = AssetDatabaseRuntime.ImportCallbacks(guid ?? (Native.IsReady ? AssetDatabase.AssetPathToGUID(path) : null));
                 AssetPostprocessorHooks.Run(Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
                 switch (kind)
                 {
@@ -543,10 +567,9 @@ namespace UnityEditor
                         AssetPostprocessorHooks.Run(Hooks("OnPreprocessTexture"), session, Array.Empty<object>());
                         break;
                     case "model":
-                        // OnPreprocessAnimation follows (the Editor calls it after the hierarchy's
-                        // callbacks): the settings it sets must be known before Unbound's import.
                         AssetPostprocessorHooks.Run(Hooks("OnPreprocessModel"), session, Array.Empty<object>());
-                        AssetPostprocessorHooks.Run(Hooks("OnPreprocessAnimation"), session, Array.Empty<object>());
+                        if (!Compat.AssetPostprocessorParityMeasured)
+                            AssetPostprocessorHooks.Run(Hooks("OnPreprocessAnimation"), session, Array.Empty<object>());
                         break;
                     case "audio":
                         AssetPostprocessorHooks.Run(Hooks("OnPreprocessAudio"), session, Array.Empty<object>());
@@ -557,27 +580,38 @@ namespace UnityEditor
             {
                 if (importer != null && importSettingsMissing) importer.m_ImportSettingsMissing = false;
             }
-            if (importer == null) return;
+            PersistImporterEdits(path, guid, importer, scriptedBefore);
+        }
+
+        /// <summary>Writes any settings or common fields (including <c>userData</c>) modified on
+        /// <paramref name="importer"/> during a preprocessor into its <c>.meta</c> and pushes
+        /// changed native settings via <c>import-settings</c>. Returns true when the importer's
+        /// serialized settings JSON changed.</summary>
+        internal static bool PersistImporterEdits(string path, string guid, AssetImporter importer, string scriptedBefore = null, bool warnIfLoaded = true)
+        {
+            if (importer == null) return false;
             if (importer.UsesDirtyFlagForWrite)
             {
                 bool fieldsChanged = importer is ScriptedImporter afterScripted && afterScripted.SnapshotCustomFields() != scriptedBefore;
-                if (EditorUtility.IsDirty(importer) || importer.m_SettingsChanged || fieldsChanged)
+                if (EditorUtility.IsDirty(importer) || importer.m_SettingsChanged || importer.m_UserDataChanged || fieldsChanged)
                     ImporterMeta.Write(importer, forceCustomWrite: fieldsChanged);
-                return;
+                return false;
             }
-            if (!importer.m_SettingsChanged || importer.m_Settings == null) return;
+            bool anyChange = importer.m_SettingsChanged || importer.m_UserDataChanged || importer.m_BundleFieldsChanged;
+            if (!anyChange || importer.m_Settings == null) return false;
             // Settings set to the values they had are the .meta's: the import stays the file's.
             var settings = MetaSettings.ToJson(importer.m_Settings);
             bool settingsChanged = settings != importer.m_ImportedSettings;
-            if (!settingsChanged && !importer.m_BundleFieldsChanged) return;
+            if (!settingsChanged && !importer.m_BundleFieldsChanged && !importer.m_UserDataChanged) return false;
             // The Editor saves the settings the preprocessors changed into the .meta
-            // (tests/projects/assetpostprocessors meta.*, tests/projects/projectwrites 10.preprocessor).
+            // (tests/projects/assetpostprocessors meta.*, tests/projects/assetpostprocessors2 meta.*,
+            // tests/projects/projectwrites 10.preprocessor).
             // A save in the release's layout gives the importer the settings as written.
             if (ImporterMeta.Write(importer)) settings = MetaSettings.ToJson(importer.m_Settings);
             importer.m_ImportedSettings = settings;
-            if (!settingsChanged) return;
+            if (!settingsChanged) return false;
             guid ??= AssetDatabase.AssetPathToGUID(path);
-            if (AssetDatabaseRuntime.IsMainLoaded(guid))
+            if (warnIfLoaded && AssetDatabaseRuntime.IsMainLoaded(guid))
                 Debug.LogWarning($"Unbound: {path} loaded before its preprocessors ran; it keeps the import of its .meta's settings for this session");
             try
             {
@@ -588,6 +622,7 @@ namespace UnityEditor
             {
                 Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: the settings its preprocessors set were refused ({e.Message})");
             }
+            return true;
         }
 
         // ------------------------------------------------------------------ postprocessing at load
@@ -771,6 +806,75 @@ namespace UnityEditor
             finally
             {
                 texture.m_IsReadable = readable;
+            }
+        }
+
+        /// <summary>A 2D texture array's postprocessors as it loads: OnPostprocessTexture2DArray
+        /// with the texture readable (pixel and sampler edits are uploaded and kept, then
+        /// readability is restored; matches Unity 6000.0.71f1,
+        /// <c>tests/projects/assetpostprocessors2</c>).</summary>
+        internal static void PostprocessTexture2DArray(string path, Texture2DArray texture)
+        {
+            if (!Compat.AssetPostprocessorParityMeasured)
+            {
+                EndSession(path);
+                return;
+            }
+            if (EditorInitialization.DeferPostprocess(() => { if (texture != null) PostprocessTexture2DArray(path, texture); else EndSession(path); })) return;
+            using var callbacks = AssetDatabaseRuntime.ImportCallbacks(Native.IsReady ? AssetDatabase.AssetPathToGUID(path) : null);
+            var hooks = Hooks("OnPostprocessTexture2DArray", typeof(Texture2DArray));
+            if (hooks.Count == 0)
+            {
+                EndSession(path);
+                return;
+            }
+            var session = Session(path);
+            bool readable = texture.m_Readable;
+            texture.m_Readable = true;
+            try { AssetPostprocessorHooks.Run(hooks, session, new object[] { texture }); }
+            finally
+            {
+                if (texture.m_Pixels != null)
+                {
+                    try { texture.ApplyQuietly(false, !readable); }
+                    catch (Exception e) { Debug.LogException(e, texture); }
+                }
+                texture.m_Readable = readable;
+                EndSession(path);
+            }
+        }
+
+        /// <summary>A 3D texture's postprocessors as it loads: OnPostprocessTexture3D with the
+        /// texture readable (pixel and sampler edits are uploaded and kept, then readability is
+        /// restored; matches Unity 6000.0.71f1, <c>tests/projects/assetpostprocessors2</c>).</summary>
+        internal static void PostprocessTexture3D(string path, Texture3D texture)
+        {
+            if (!Compat.AssetPostprocessorParityMeasured)
+            {
+                EndSession(path);
+                return;
+            }
+            if (EditorInitialization.DeferPostprocess(() => { if (texture != null) PostprocessTexture3D(path, texture); else EndSession(path); })) return;
+            using var callbacks = AssetDatabaseRuntime.ImportCallbacks(Native.IsReady ? AssetDatabase.AssetPathToGUID(path) : null);
+            var hooks = Hooks("OnPostprocessTexture3D", typeof(Texture3D));
+            if (hooks.Count == 0)
+            {
+                EndSession(path);
+                return;
+            }
+            var session = Session(path);
+            bool readable = texture.m_Readable;
+            texture.m_Readable = true;
+            try { AssetPostprocessorHooks.Run(hooks, session, new object[] { texture }); }
+            finally
+            {
+                if (texture.m_Pixels != null)
+                {
+                    try { texture.ApplyQuietly(false, !readable); }
+                    catch (Exception e) { Debug.LogException(e, texture); }
+                }
+                texture.m_Readable = readable;
+                EndSession(path);
             }
         }
 

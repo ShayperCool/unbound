@@ -427,9 +427,15 @@ namespace UnityEngine.Tests
                 AssetPostprocessing.ForgetPreprocessed(path);
                 AssetPostprocessing.EnsurePreprocessed(path, "text", guid);
                 Assert.Equal(new[] { "preprocess Assets/Preprocessed.txt True", "count 1 Assets/Preprocessed.txt", "preprocess Assets/Preprocessed.txt True", "count 1 Assets/Preprocessed.txt" }, s_ImportCalls);
-                // Kinds with no measured OnPreprocessAsset get none.
+                // Shaders get OnPreprocessAsset on measured releases (tests/projects/assetpostprocessors2),
+                // not on unmeasured families; kinds with no measured OnPreprocessAsset still get none.
+                AssetPostprocessing.ForgetPreprocessed("Assets/Other.shader");
                 AssetPostprocessing.EnsurePreprocessed("Assets/Other.shader", "shader");
-                Assert.Equal(4, s_ImportCalls.Count);
+                int expectedAfterShader = Compat.AssetPostprocessorParityMeasured ? 6 : 4;
+                Assert.Equal(expectedAfterShader, s_ImportCalls.Count);
+                AssetPostprocessing.ForgetPreprocessed("Assets/Other.shader");
+                AssetPostprocessing.EnsurePreprocessed("Assets/Other.mp4", "video");
+                Assert.Equal(expectedAfterShader, s_ImportCalls.Count);
             }
             AssetPostprocessing.ForgetPreprocessed(path);
         }

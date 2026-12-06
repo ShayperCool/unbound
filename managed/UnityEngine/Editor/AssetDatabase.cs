@@ -1117,6 +1117,17 @@ namespace UnityEditor
             }
             if (!imports || NativeFormat(existing))
             {
+                // On 6000.0.71f1, importing a folder or native-format asset (.mat, .asset, .unity)
+                // invokes OnPreprocessAsset and persists any importer edits to .meta
+                // (tests/projects/assetpostprocessors2). Prefabs run OnPreprocessAsset during
+                // their own import/load path when unloaded.
+                bool ranPreprocess = false;
+                if (Compat.AssetPostprocessorParityMeasured && !Editing
+                    && (IsValidFolder(existing) || (NativeFormat(existing) && (Kind(existing) != "prefab" || AssetDatabaseRuntime.IsLoaded(guid)))))
+                {
+                    AssetPostprocessing.PreprocessOnImport(existing, guid);
+                    ranPreprocess = true;
+                }
                 // A forced import of one not loaded yet imports it now (tests/projects/toolapis
                 // imported.during).
                 if (force && !IsValidFolder(existing) && !AssetDatabaseRuntime.IsLoaded(guid))
@@ -1137,7 +1148,7 @@ namespace UnityEditor
                 // Reported imported whether or not it changed (tests/projects/scenesave
                 // session-imports plain-import, force-import).
                 SessionImports.Imported(existing);
-                if (force && !IsValidFolder(existing) && !isScript)
+                if (force && !IsValidFolder(existing) && !isScript && !ranPreprocess)
                     Stubs.Ignored("AssetDatabase.ImportAsset", "a forced import of an unchanged native-format asset or script does not import it again");
                 return;
             }
@@ -1185,7 +1196,12 @@ namespace UnityEditor
             else if (Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
                 ReimportModelFromDiskMeta(guid, path);
             else if (AssetDatabaseRuntime.LoadedRefusal(guid) is string why)
-                Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
+            {
+                if (Compat.AssetPostprocessorParityMeasured && Kind(path) == "font")
+                    AssetPostprocessing.PreprocessOnImport(path, guid);
+                else
+                    Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
+            }
             else AssetDatabaseRuntime.ReimportInPlace(guid, changed: false);
             ProjectImports.Wrote(path);
             SessionImports.Imported(path);

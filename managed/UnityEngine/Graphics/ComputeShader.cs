@@ -422,6 +422,8 @@ namespace Unbound.Runtime
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
+            if (Compat.AssetPostprocessorParityMeasured)
+                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "compute", info.Guid);
             var source = System.IO.File.ReadAllText(info.File);
             var shader = UnityEngine.ComputeShader.FromFile(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), source);
             var file = new LoadedFile { MainObject = shader };

@@ -284,8 +284,21 @@ namespace UnityEditor
             // created .meta files, so PresetManager default presets apply and their .meta keeps them).
             foreach (var path in paths)
             {
-                if (newMetas.Contains(path)) AssetPostprocessing.PreprocessNewAsset(path, Kind(path));
-                else AssetPostprocessing.EnsurePreprocessed(path, Kind(path));
+                var kind = Kind(path);
+                if (newMetas.Contains(path))
+                {
+                    AssetPostprocessing.PreprocessNewAsset(path, kind);
+                    if (Compat.AssetPostprocessorParityMeasured && AssetPostprocessing.HasPostprocessorsFor(kind))
+                    {
+                        var guid = AssetPathToGUID(path);
+                        if (!string.IsNullOrEmpty(guid))
+                        {
+                            AssetDatabaseRuntime.ImportedInSession(guid);
+                            AssetDatabaseRuntime.LoadFile(guid);
+                        }
+                    }
+                }
+                else AssetPostprocessing.EnsurePreprocessed(path, kind);
             }
         }
 

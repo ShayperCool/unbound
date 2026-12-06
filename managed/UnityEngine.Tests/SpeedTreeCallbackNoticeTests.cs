@@ -14,7 +14,7 @@ namespace UnityEngine.Tests
         {
             void OnPostprocessSpeedTree(GameObject tree) { }
             void OnPreprocessSpeedTree() { }
-            void OnPostprocessTexture3D(Texture3D texture) { }
+            void OnPostprocessAssetbundleNameChanged(string assetPath, string previousAssetBundleName, string newAssetBundleName) { }
         }
 
         static int Hits(string member) => Stubs.HitReport().FirstOrDefault(h => h.Key == member).Value;
@@ -28,14 +28,14 @@ namespace UnityEngine.Tests
             {
                 Key<TreeCallbacks>("OnPostprocessSpeedTree"),
                 Key<TreeCallbacks>("OnPreprocessSpeedTree"),
-                Key<TreeCallbacks>("OnPostprocessTexture3D"),
+                Key<TreeCallbacks>("OnPostprocessAssetbundleNameChanged"),
             };
             var before = keys.ToDictionary(k => k, Hits);
             int Added(string key) => Hits(key) - before[key];
             AssetPostprocessing.ReportUnsupported(new[] { typeof(TreeCallbacks) });
             Assert.Equal(0, Added(Key<TreeCallbacks>("OnPostprocessSpeedTree")));
             Assert.Equal(0, Added(Key<TreeCallbacks>("OnPreprocessSpeedTree")));
-            Assert.Equal(1, Added(Key<TreeCallbacks>("OnPostprocessTexture3D")));
+            Assert.Equal(1, Added(Key<TreeCallbacks>("OnPostprocessAssetbundleNameChanged")));
         }
     }
 }

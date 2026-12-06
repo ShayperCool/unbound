@@ -675,13 +675,14 @@ namespace UnityEngine
 
         TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
         internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
-        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
-        LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        internal bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
+        internal LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
         int m_Depth { get => m_State.m_Depth; set => m_State.m_Depth = value; }
         int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
         /// <summary>An imported texture whose CPU copy the importer gives on first access.</summary>
         string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
+        internal bool IsImported => m_ImportedFrom != null;
 
         [Unbound.EditorFaithful("a constant in Unity too")]
         public static int allSlices => -1;
@@ -895,6 +896,8 @@ namespace UnityEngine
                 m_Pixels = null;
             }
         }
+
+        internal void ApplyQuietly(bool updateMipmaps, bool makeNoLongerReadable) => Apply(updateMipmaps, makeNoLongerReadable);
 
         /// <summary>A Texture2DArray asset; as in Unity, an unreadable one keeps no CPU copy.</summary>
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
@@ -1185,13 +1188,14 @@ namespace UnityEngine
 
         TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
         internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
-        bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
-        LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        internal bool m_Readable { get => m_State.m_Readable; set => m_State.m_Readable = value; }
+        internal LayeredPixels m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
         int m_Depth { get => m_State.m_Depth; set => m_State.m_Depth = value; }
         int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
         /// <summary>An imported texture whose CPU copy the importer gives on first access.</summary>
         string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
+        internal bool IsImported => m_ImportedFrom != null;
 
         public static Texture3D CreateExternalTexture(int width, int height, int depth, TextureFormat format, bool mipChain, IntPtr nativeTex)
         {
@@ -1361,6 +1365,8 @@ namespace UnityEngine
                 m_Pixels = null;
             }
         }
+
+        internal void ApplyQuietly(bool updateMipmaps, bool makeNoLongerReadable) => Apply(updateMipmaps, makeNoLongerReadable);
 
         /// <summary>A Texture3D asset: its levels one after another, each all its depth slices.</summary>
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
