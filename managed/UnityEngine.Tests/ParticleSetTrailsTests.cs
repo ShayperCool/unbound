@@ -523,18 +523,27 @@ namespace UnityEngine.Tests
             using var _ = TestRelease.Pin(TestRelease.Measured);
             using var scene = new Scene();
             var ps = scene.NewSystem("trails-no-alloc");
-            var buf = new ParticleSystem.Trails();
-            int size = ps.GetTrails(ref buf);
-            Assert.True(size > 0);
-            // Warm the capture pool once.
-            Assert.Equal(size, ps.GetTrails(ref buf));
-            int last = 0;
-            long before = System.GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 8; i++)
-                last = ps.GetTrails(ref buf);
-            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
-            Assert.Equal(size, last);
-            Assert.Equal(0L, allocated);
+            // Warm JIT/type initialization on a throwaway buffer, then presize a fresh Trails
+            // buffer and assert zero allocations on both the very first capture and every refill.
+            var warmup = new ParticleSystem.Trails { capacity = 4096 };
+            int expected = ps.GetTrails(ref warmup);
+            Assert.True(expected > 0 && expected <= 4096);
+
+            var buf = new ParticleSystem.Trails { capacity = 4096 };
+            long beforeFirst = System.GC.GetAllocatedBytesForCurrentThread();
+            int first = ps.GetTrails(ref buf);
+            long firstAlloc = System.GC.GetAllocatedBytesForCurrentThread() - beforeFirst;
+
+            long beforeRefill = System.GC.GetAllocatedBytesForCurrentThread();
+            int refill = ps.GetTrails(ref buf);
+            for (int i = 0; i < 7; i++)
+                refill = ps.GetTrails(ref buf);
+            long refillAlloc = System.GC.GetAllocatedBytesForCurrentThread() - beforeRefill;
+
+            Assert.Equal(expected, first);
+            Assert.Equal(expected, refill);
+            Assert.Equal(0L, firstAlloc);
+            Assert.Equal(0L, refillAlloc);
         }
 
         [Fact]
@@ -701,6 +710,39 @@ namespace UnityEngine.Tests
             // In float: (1.0f - 0.1f) == 0.9f (kept); in double: (1.0 - (double)0.1f) > (double)0.9f (expired).
             Assert.Equal(1, PointsLeftAtBoundary(TestRelease.Unmeasured));
             Assert.Equal(0, PointsLeftAtBoundary(TestRelease.Measured));
+        }
+
+        [Fact]
+        public void RestoringTrailsAfterDroppingFirstParticlePreservesOldestPointsOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+            var ps = scene.NewSystem("trails-dropfirst-preserve");
+            var m = ps.main;
+            m.startLifetime = new ParticleSystem.MinMaxCurve(0.4f, 1.2f);
+            ps.Clear();
+            Step(ps, 30, restartFirst: true);
+            var saved = Particles(ps);
+            Assert.True(saved.Length >= 3);
+            var state = ps.GetPlaybackState();
+            var trails = ps.GetTrails();
+            int expectedVerts = Bake(ps, scene.Camera).Vertices.Length;
+
+            // Drop the first particle so trails shift onto particles with different lifetimes:
+            // Unity preserves every stored trail point (interpolating only the oldest point).
+            var fewer = saved.Skip(1).ToArray();
+            ps.SetParticles(fewer, fewer.Length);
+            ps.SetPlaybackState(state);
+            ps.SetTrails(trails);
+            int expectedForFewer = Enumerable.Range(0, fewer.Length).Sum(i => (ps.m_TrailList[ps.m_Particles[i].m_TrailId - 1].Points.Count + 1) * 2);
+            Assert.Equal(expectedForFewer, Bake(ps, scene.Camera).Vertices.Length);
+
+            // SetTrails before SetParticles refreshes live heads from the restored particles.
+            Step(ps, 3);
+            ps.SetTrails(trails);
+            ps.SetParticles(saved, saved.Length);
+            ps.SetPlaybackState(state);
+            Assert.Equal(expectedVerts, Bake(ps, scene.Camera).Vertices.Length);
         }
     }
 }

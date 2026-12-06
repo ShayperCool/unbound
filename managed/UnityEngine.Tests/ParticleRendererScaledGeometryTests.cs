@@ -322,8 +322,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(6, n);
                 var vPixels = vt.GetPixels();
                 var iPixels = it.GetPixels();
-                // Tail well past the baked records keeps its sentinel values untouched.
+                // 4 vertices × 13 floats = 52 floats = 13 RGBAFloat texels; 6 indices = 1.5 RGBAFloat
+                // texels. Checking immediately past the packed records (still well inside the rounded
+                // 65-record / 128-index bake capacity) catches regressions that zero the whole texture.
+                Assert.Equal(sentinel, vPixels[13]);
                 Assert.Equal(sentinel, vPixels[vPixels.Length - 1]);
+                Assert.Equal(sentinel, iPixels[2]);
                 Assert.Equal(sentinel, iPixels[iPixels.Length - 1]);
             }
             finally
@@ -575,6 +579,93 @@ namespace UnityEngine.Tests
                 if (it != null) Object.DestroyImmediate(it);
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(go);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void VelocityAlignedBillboardUsesVelocityDepthAxisInBothProjectionsOn6000(bool orthographic)
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var ps = Make(s =>
+            {
+                var m = s.main;
+                m.startRotation3D = true;
+                m.startSize3D = true;
+                var r = s.GetComponent<ParticleSystemRenderer>();
+                r.renderMode = ParticleSystemRenderMode.Billboard;
+                r.alignment = ParticleSystemRenderSpace.Velocity;
+                r.pivot = new Vector3(0.25f, -0.5f, 0.4f);
+            });
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                ps.transform.localScale = new Vector3(2f, 1f, 0.5f);
+                ps.Emit(new ParticleSystem.EmitParams
+                {
+                    position = Vector3.zero,
+                    velocity = new Vector3(0.1f, 3f, 0.5f),
+                    rotation3D = new Vector3(31f, 39f, 55f),
+                    startSize3D = new Vector3(1f, 2f, 0.5f),
+                    startLifetime = 5f,
+                }, 1);
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 1f, -10f);
+                cam.transform.LookAt(Vector3.zero, Vector3.up);
+                cam.orthographic = orthographic;
+                cam.orthographicSize = 5f;
+                ps.GetComponent<ParticleSystemRenderer>().BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                // Matches Unity 6000.0.71f1 (world +Z reference up, velocity depth axis, size.x pivot depth).
+                AssertNear(new Vector3(0.5208f, -0.0336f, 0.3841f), baked.vertices[0], 1e-3f);
+                AssertNear(new Vector3(-0.4590f, 0.5773f, 0.6728f), baked.normals[0], 1e-3f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OrthographicAndPerspectiveLitTrailsMatchCameraSpaceSideAndTangentOn6000(bool orthographic)
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var ps = Make(s =>
+            {
+                var t = s.trails;
+                t.enabled = true;
+                t.minVertexDistance = 0f;
+                t.generateLightingData = true;
+            });
+            var camGo = new GameObject("cam");
+            var baked = new Mesh();
+            try
+            {
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = Vector3.forward, startSize = 0.5f, startLifetime = 5f }, 1);
+                ps.Simulate(0.05f, false, false, false);
+                ps.Simulate(0.05f, false, false, false);
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 1f, -10f);
+                cam.transform.LookAt(Vector3.zero, Vector3.up);
+                cam.orthographic = orthographic;
+                cam.orthographicSize = 5f;
+                ps.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                // Both projections keep camera-space depth for the 0.01-floored side vector and tangent.
+                AssertNear(new Vector3(0.25f, 0.0025f, 0.1002f), baked.vertices[0], 1e-3f);
+                AssertNear(new Vector3(0f, 0.0995f, -0.9950f), baked.normals[0], 1e-3f);
+                AssertNear(new Vector3(0.01f, -0.9950f, -0.0995f), new Vector3(baked.tangents[0].x, baked.tangents[0].y, baked.tangents[0].z), 1e-3f);
+                Assert.Equal(1f, baked.tangents[0].w);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(ps.gameObject);
             }
         }
     }

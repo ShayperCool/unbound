@@ -635,5 +635,39 @@ namespace UnityEngine.Tests
             Assert.True(DrawsInView(renderer, camera));
             Assert.True(CullSees(camera, renderer));
         }
+
+        [Fact]
+        public void ShearedHierarchyLocalBillboardOuterCornerStaysInsideCullingBoundsOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var parent = new GameObject("shear-parent");
+            m_Objects.Add(parent);
+            parent.transform.position = kFar + new Vector3(0f, 0f, 10f);
+            parent.transform.localScale = new Vector3(10f, 1f, 1f);
+
+            var ps = Make(ParticleSystemCullingMode.Pause);
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            ps.transform.SetParent(parent.transform, false);
+            ps.transform.localPosition = Vector3.zero;
+            ps.transform.localRotation = Quaternion.Euler(0f, 0f, 45f);
+            var emission = ps.emission;
+            emission.enabled = false;
+            var main = ps.main;
+            main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+            main.startSize = 2f;
+            var renderer = RendererOf(ps);
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+            renderer.alignment = ParticleSystemRenderSpace.Local;
+            renderer.maxParticleSize = 100f;
+            ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startSize = 2f, startLifetime = 5f }, 1);
+
+            // Outer corner reaches x = 14.1421 while lossyScale-only radius was ~9.53.
+            // Position a narrow orthographic camera so only the outer corner (x = 14.14) is in view.
+            var camera = MakeCamera(orthographic: true);
+            camera.orthographicSize = 0.5f;
+            camera.transform.position = kFar + new Vector3(13.8f, 0f, 0f);
+            Assert.True(DrawsInView(renderer, camera));
+            Assert.True(CullSees(camera, renderer));
+        }
     }
 }
