@@ -96,10 +96,13 @@ outside-window targets on all four sides (`(-40, 80)`, `(120, -30)`, `(680, 140)
 returning inside the window, repeated same-position warps, `CursorLockMode.Confined` (in-window
 and outside-window), `CursorLockMode.Locked` (in-window and outside-window, preserving lock state),
 post-unlock warps, and zero warnings/errors. `macos_warp.py check` runs both the parity capture
-and a live macOS host verification pass (251 total checks: moving onto a 2x Retina display when
+and a live macOS host verification pass (258 total checks: moving onto a 2x Retina display when
 attached to verify `backingScaleFactor >= 2` and actual host AppKit cursor displacement in points,
-plus injecting `CGEvent` mouse motion after a locked warp to verify delta delivery while locked) on
-macOS, and reports not applicable with 0 failures on other operating systems.
+immediate unlocked HID motion after a warp, locked post-warp Quartz warp-jump delta subtraction and
+subsequent locked motion delivery, and a live CoreGraphics interposer trace verifying that unlocked
+warps cancel suppression via `CGAssociateMouseAndMouseCursorPosition(true)` while locked warps keep
+the cursor disassociated until unlock) on macOS, and reports not applicable with 0 failures on other
+operating systems.
 
 ## Limits and follow-ups
 
