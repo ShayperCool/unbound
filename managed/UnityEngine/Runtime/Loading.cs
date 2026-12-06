@@ -2480,13 +2480,15 @@ namespace Unbound.Runtime
         /// objects of other kinds (a material variant among them), or whose new import has other
         /// objects, keeps its loaded objects
         /// as they are, with a warning: not measured. Nothing loaded: the next load reads the file.
+        /// Returns true when the loaded objects took the new import in place, false when not loaded
+        /// or refused.
         /// </summary>
-        internal static void ReimportInPlace(string guid, bool changed = true)
+        internal static bool ReimportInPlace(string guid, bool changed = true)
         {
             if (!s_Files.TryGetValue(guid, out var loaded) || loaded == null)
             {
                 Invalidate(guid);
-                return;
+                return false;
             }
             ImportedInSession(guid);
             UnityEditor.AssetPostprocessing.ForgetPreprocessed(loaded.Path);
@@ -2540,7 +2542,7 @@ namespace Unbound.Runtime
                 string shared = texture != null && fresh != null ? TakeSharedTexture(texture, fresh) : null;
                 Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its loaded objects keep their old content{shared}: {refused}");
                 if (fresh != null) DestroyFresh(fresh, registered);
-                return;
+                return false;
             }
             TakeInPlace(kept, loaded.Path, changed);
             if (addedSprites != null || removedSprites != null)
@@ -2572,6 +2574,7 @@ namespace Unbound.Runtime
                 }
             }
             DestroyFresh(fresh, registered);
+            return true;
         }
 
         /// <summary>Reimports a loaded model asset in place, preserving surviving GameObject,

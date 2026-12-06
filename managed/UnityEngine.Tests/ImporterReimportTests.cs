@@ -307,5 +307,166 @@ namespace UnityEngine.Tests
                 UnityEngine.Object.DestroyImmediate(shader);
             }
         }
+
+        sealed class LogCapture : ILogHandler
+        {
+            internal readonly System.Collections.Generic.List<string> Lines = new System.Collections.Generic.List<string>();
+            public void LogException(Exception exception, UnityEngine.Object context) => Lines.Add("Exception: " + exception.Message);
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args) =>
+                Lines.Add(logType + ": " + string.Format(format, args));
+        }
+
+        static YNode MakeTextureSettings(int? textureShape = null) =>
+            textureShape.HasValue
+                ? new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "textureShape" },
+                    Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = textureShape.Value.ToString() } },
+                }
+                : new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() };
+
+        static TextureImporter MakeTestTextureImporter(string path, string guid, YNode settings) =>
+            (TextureImporter)AssetImporter.FromMeta(path, guid, "TextureImporter", settings);
+
+        static void RegisterLoadedAsset(string guid, string path, long fileId, UnityEngine.Object asset)
+        {
+            var file = new LoadedFile { Guid = guid, Path = path, MainObject = asset };
+            file.Objects[fileId] = asset;
+            AssetDatabaseRuntime.AddLoaded(file);
+        }
+
+        [Fact]
+        public void TextureImporterReimportInvalidatesLoadedNon2DTexturesWithoutRefusalWarning()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            const string cubeGuid = "c0de00000000000000000000000000e1";
+            const string cubeDefaultShapeGuid = "c0de00000000000000000000000000e2";
+            const string arrayGuid = "c0de00000000000000000000000000e3";
+            const string volumeGuid = "c0de00000000000000000000000000e4";
+            AssetDatabase.List(
+                "[{\"guid\":\"" + cubeGuid + "\",\"path\":\"Assets/Env/Probe.exr\",\"kind\":\"texture\"},"
+                + "{\"guid\":\"" + cubeDefaultShapeGuid + "\",\"path\":\"Assets/Guid/TexSaved.png\",\"kind\":\"texture\"},"
+                + "{\"guid\":\"" + arrayGuid + "\",\"path\":\"Assets/Tex/Arr.png\",\"kind\":\"texture\"},"
+                + "{\"guid\":\"" + volumeGuid + "\",\"path\":\"Assets/Tex/Vol.png\",\"kind\":\"texture\"}]");
+
+            var cube = new Cubemap(4, TextureFormat.RGBA32, false) { IsPersistentAsset = true };
+            var cubeDefault = new Cubemap(4, TextureFormat.RGBA32, false) { IsPersistentAsset = true };
+            var array = new Texture2DArray(4, 4, 2, TextureFormat.RGBA32, false) { IsPersistentAsset = true };
+            var volume = new Texture3D(4, 4, 4, TextureFormat.RGBA32, false) { IsPersistentAsset = true };
+
+            var cubeImporter = MakeTestTextureImporter("Assets/Env/Probe.exr", cubeGuid, MakeTextureSettings((int)TextureImporterShape.TextureCube));
+            var cubeDefaultImporter = MakeTestTextureImporter("Assets/Guid/TexSaved.png", cubeDefaultShapeGuid, MakeTextureSettings());
+            var arrayImporter = MakeTestTextureImporter("Assets/Tex/Arr.png", arrayGuid, MakeTextureSettings((int)TextureImporterShape.Texture2DArray));
+            var volumeImporter = MakeTestTextureImporter("Assets/Tex/Vol.png", volumeGuid, MakeTextureSettings((int)TextureImporterShape.Texture3D));
+
+            RegisterLoadedAsset(cubeGuid, "Assets/Env/Probe.exr", AssetImporters.CubemapFileId, cube);
+            RegisterLoadedAsset(cubeDefaultShapeGuid, "Assets/Guid/TexSaved.png", AssetImporters.CubemapFileId, cubeDefault);
+            RegisterLoadedAsset(arrayGuid, "Assets/Tex/Arr.png", AssetImporters.Texture2DArrayFileId, array);
+            RegisterLoadedAsset(volumeGuid, "Assets/Tex/Vol.png", AssetImporters.Texture3DFileId, volume);
+
+            var logs = new LogCapture();
+            var previousLogger = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = logs;
+            try
+            {
+                ImporterMeta.Reimport(cubeImporter);
+                ImporterMeta.Reimport(cubeDefaultImporter);
+                ImporterMeta.Reimport(arrayImporter);
+                ImporterMeta.Reimport(volumeImporter);
+
+                Assert.False(AssetDatabaseRuntime.IsLoaded(cubeGuid));
+                Assert.False(AssetDatabaseRuntime.IsLoaded(cubeDefaultShapeGuid));
+                Assert.False(AssetDatabaseRuntime.IsLoaded(arrayGuid));
+                Assert.False(AssetDatabaseRuntime.IsLoaded(volumeGuid));
+                Assert.DoesNotContain(logs.Lines, l => l.Contains("was imported again"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previousLogger;
+                AssetDatabaseRuntime.Invalidate(cubeGuid);
+                AssetDatabaseRuntime.Invalidate(cubeDefaultShapeGuid);
+                AssetDatabaseRuntime.Invalidate(arrayGuid);
+                AssetDatabaseRuntime.Invalidate(volumeGuid);
+                AssetDatabase.Invalidate();
+                foreach (var o in new UnityEngine.Object[] { cubeImporter, cubeDefaultImporter, arrayImporter, volumeImporter, cube, cubeDefault, array, volume })
+                    UnityEngine.Object.DestroyImmediate(o, true);
+            }
+        }
+
+        [Fact]
+        public void TextureImporterReimportInvalidatesOnShapeChangeOrInPlaceRefusal()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            const string shapeGuid = "c0de00000000000000000000000000e5";
+            const string refuseGuid = "c0de00000000000000000000000000e6";
+            AssetDatabase.List(
+                "[{\"guid\":\"" + shapeGuid + "\",\"path\":\"Assets/Tex/ShapeChange.png\",\"kind\":\"texture\"},"
+                + "{\"guid\":\"" + refuseGuid + "\",\"path\":\"Assets/Tex/Refuse2D.png\",\"kind\":\"texture\"}]");
+
+            var info = new ImportedTextureInfo { Width = 4, Height = 4, MipCount = 1, Dimension = 2, Readable = 1, Srgb = 1, FilterMode = 1 };
+            var texShape = Texture2D.FromImport(9201, shapeGuid, "ShapeChange", info);
+            var texRefuse = Texture2D.FromImport(9202, refuseGuid, "Refuse2D", info);
+            var shapeImporter = MakeTestTextureImporter("Assets/Tex/ShapeChange.png", shapeGuid, MakeTextureSettings((int)TextureImporterShape.TextureCube));
+            var refuseImporter = MakeTestTextureImporter("Assets/Tex/Refuse2D.png", refuseGuid, MakeTextureSettings((int)TextureImporterShape.Texture2D));
+
+            RegisterLoadedAsset(shapeGuid, "Assets/Tex/ShapeChange.png", AssetImporters.Texture2DFileId, texShape);
+            RegisterLoadedAsset(refuseGuid, "Assets/Tex/Refuse2D.png", AssetImporters.Texture2DFileId, texRefuse);
+
+            var logs = new LogCapture();
+            var previousLogger = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = logs;
+            try
+            {
+                // Shape changed from Texture2D to TextureCube: skips ReimportInPlace and invalidates cleanly.
+                Assert.Null(AssetDatabaseRuntime.LoadedRefusal(shapeGuid));
+                ImporterMeta.Reimport(shapeImporter);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(shapeGuid));
+                Assert.DoesNotContain(logs.Lines, l => l.Contains("was imported again"));
+
+                // Texture2D staying Texture2D where ReimportInPlace cannot reload (no native side here):
+                // falls back to invalidation instead of keeping a stale loaded entry.
+                Assert.Null(AssetDatabaseRuntime.LoadedRefusal(refuseGuid));
+                ImporterMeta.Reimport(refuseImporter);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(refuseGuid));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previousLogger;
+                AssetDatabaseRuntime.Invalidate(shapeGuid);
+                AssetDatabaseRuntime.Invalidate(refuseGuid);
+                AssetDatabase.Invalidate();
+                foreach (var o in new UnityEngine.Object[] { shapeImporter, refuseImporter, texShape, texRefuse })
+                    UnityEngine.Object.DestroyImmediate(o, true);
+            }
+        }
+
+        [Fact]
+        public void TextureImporterReimportInvalidatesInUnmeasuredRelease()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            const string guid = "c0de00000000000000000000000000e7";
+            AssetDatabase.List("[{\"guid\":\"" + guid + "\",\"path\":\"Assets/Tex/Unmeasured.png\",\"kind\":\"texture\"}]");
+            var cube = new Cubemap(4, TextureFormat.RGBA32, false) { IsPersistentAsset = true };
+            var importer = MakeTestTextureImporter("Assets/Tex/Unmeasured.png", guid, MakeTextureSettings((int)TextureImporterShape.TextureCube));
+            RegisterLoadedAsset(guid, "Assets/Tex/Unmeasured.png", AssetImporters.CubemapFileId, cube);
+            var logs = new LogCapture();
+            var previousLogger = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = logs;
+            try
+            {
+                ImporterMeta.Reimport(importer);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(guid));
+                Assert.DoesNotContain(logs.Lines, l => l.Contains("was imported again"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previousLogger;
+                AssetDatabaseRuntime.Invalidate(guid);
+                AssetDatabase.Invalidate();
+                UnityEngine.Object.DestroyImmediate(importer, true);
+                UnityEngine.Object.DestroyImmediate(cube, true);
+            }
+        }
     }
 }

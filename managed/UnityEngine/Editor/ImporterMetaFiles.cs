@@ -284,10 +284,17 @@ namespace Unbound.Runtime
             AssetDatabase.InvalidateDependencyHash(guid, path);
             AssetPostprocessing.ForgetPreprocessed(path);
             importer.Reimported();
-            if (Compat.ImporterReimportMeasured && importer is TextureImporter && AssetDatabaseRuntime.IsLoaded(guid))
+            if (Compat.ImporterReimportMeasured && importer is TextureImporter texImporter && AssetDatabaseRuntime.IsLoaded(guid))
             {
-                AssetDatabaseRuntime.ReimportInPlace(guid, changed: true);
-                return;
+                // In-place texture reimport only updates imported 2D textures (and their non-atlas
+                // sprites). Cubemaps, Texture2DArray, Texture3D, shape changes (e.g. 2D <-> Cube),
+                // and atlas-packed sprites fall back to invalidation so the next load imports the
+                // new settings instead of keeping stale objects (tests/projects/guidonlymetas
+                // save/TexSaved, tests/projects/bakeenvironment).
+                if (texImporter.textureShape == TextureImporterShape.Texture2D
+                    && AssetDatabaseRuntime.LoadedRefusal(guid) == null
+                    && AssetDatabaseRuntime.ReimportInPlace(guid, changed: true))
+                    return;
             }
             if (Compat.ImporterReimportMeasured && importer is ModelImporter && AssetDatabaseRuntime.IsLoaded(guid))
             {
