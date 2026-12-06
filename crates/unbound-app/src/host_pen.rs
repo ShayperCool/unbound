@@ -4,8 +4,8 @@
 //! Installs a single AppKit local event monitor once on measured macOS releases so both real
 //! tablet events and posted `NSEvent`s (`NSEventTypeTabletProximity`, `NSEventTypeTabletPoint`,
 //! and mouse events carrying `NSEventSubtypeTabletPoint` / `NSEventSubtypeTabletProximity`) are
-//! captured without interfering with AppKit/winit event delivery. On non-macOS targets all entry
-//! points are no-ops.
+//! captured in strict AppKit dispatch order without interfering with normal AppKit/winit event
+//! delivery. On non-macOS targets all entry points are no-ops.
 
 use crate::host_pointer::PointerWindow;
 use unbound_runtime::PenEvent;
@@ -58,11 +58,22 @@ pub(crate) fn ensure_monitor() {
 }
 
 /// Drains captured tablet events into `out`, converting Cocoa screen points into the window's
-/// physical pixels from the top left. Allocation-free when no tablet events arrived.
+/// physical pixels from the top left. Allocation-free on steady-state and idle frames.
 pub(crate) fn drain_into(window: PointerWindow, out: &mut Vec<PenEvent>) {
     out.clear();
     #[cfg(target_os = "macos")]
     macos::drain_into(window, out);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+/// Schedules a main-runloop pass between frames so `NSApplication`'s queued events (including
+/// in-process `postEvent:atStart:` tablet events) are dequeued and dispatched through
+/// `-[NSApplication sendEvent:]` in strict FIFO order while winit's `ControlFlow::Poll` timer
+/// is active, rather than sitting behind the timer or being removed/reordered out of band.
+pub(crate) fn schedule_appkit_drain(window: PointerWindow) {
+    #[cfg(target_os = "macos")]
+    macos::schedule_appkit_drain(window);
     #[cfg(not(target_os = "macos"))]
     let _ = window;
 }
@@ -74,12 +85,11 @@ mod macos {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use std::cell::RefCell;
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once, OnceLock};
     use unbound_runtime::PenEvent;
-
-    const MAX_QUEUED_EVENTS: usize = 256;
 
     const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: u64 = 1;
     const NS_EVENT_TYPE_LEFT_MOUSE_UP: u64 = 2;
@@ -98,7 +108,7 @@ mod macos {
     const NS_EVENT_SUBTYPE_TABLET_PROXIMITY: i16 = 2;
 
     #[derive(Clone, Copy)]
-    enum RawPenEvent {
+    pub(super) enum RawPenEvent {
         Proximity {
             entering: bool,
             pointing_device_type: u64,
@@ -117,29 +127,46 @@ mod macos {
     }
 
     static HAS_EVENTS: AtomicBool = AtomicBool::new(false);
-    static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+    static DRAIN_SCHEDULED: AtomicBool = AtomicBool::new(false);
     static QUEUE: OnceLock<Mutex<Vec<RawPenEvent>>> = OnceLock::new();
+
+    thread_local! {
+        static DRAIN_SCRATCH: RefCell<Vec<RawPenEvent>> = RefCell::new(Vec::with_capacity(16));
+    }
 
     fn queue() -> &'static Mutex<Vec<RawPenEvent>> {
         QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
     }
 
-    fn push_event(event: RawPenEvent) {
+    pub(super) fn push_event(event: RawPenEvent) {
         if let Ok(mut q) = queue().lock() {
-            if q.len() < MAX_QUEUED_EVENTS {
-                q.push(event);
-                HAS_EVENTS.store(true, Ordering::Release);
-            }
+            q.push(event);
+            HAS_EVENTS.store(true, Ordering::Release);
         }
-        CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Pumps queued AppKit tablet events (`TabletProximity`, `TabletPoint`, and `MouseMoved`
-    /// carrying tablet point/proximity subtypes) that may sit in `NSApplication`'s event queue
-    /// while winit's `ControlFlow::Poll` runloop timer spins. Uses a private runloop mode (neither
-    /// `NSDefaultRunLoopMode` nor `NSRunLoopCommonModes`) so `nextEventMatchingMask:` can never
-    /// execute winit's runloop observers, timers, or queued event closures re-entrantly.
-    fn pump_pending_tablet_events() {
+    unsafe extern "C" {
+        static _NSConcreteGlobalBlock: c_void;
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn pthread_main_np() -> std::ffi::c_int;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: *const c_void);
+        fn CFRunLoopWakeUp(rl: *mut c_void);
+    }
+
+    const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+    const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
+
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: usize,
+        size: usize,
+        signature: *const c_char,
+    }
+    unsafe impl Sync for BlockDescriptor {}
+
+    fn drain_appkit_events_in_order() {
+        DRAIN_SCHEDULED.store(false, Ordering::Release);
         static NS_APP_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
         static PRIVATE_MODE: OnceLock<usize> = OnceLock::new();
         let Some(app_class) = *NS_APP_CLASS.get_or_init(|| AnyClass::get(c"NSApplication")) else {
@@ -165,69 +192,20 @@ mod macos {
         if mode.is_null() {
             return;
         }
-        const TABLET_DIRECT_MASK: u64 =
-            (1u64 << NS_EVENT_TYPE_TABLET_POINT) | (1u64 << NS_EVENT_TYPE_TABLET_PROXIMITY);
-        const MOUSE_MOVED_MASK: u64 = 1u64 << NS_EVENT_TYPE_MOUSE_MOVED;
-        const COMBINED_MASK: u64 = TABLET_DIRECT_MASK | MOUSE_MOVED_MASK;
+        const NS_EVENT_MASK_ANY: u64 = u64::MAX;
+        const MAX_EVENTS_PER_PASS: usize = 4096;
         let nil_date: *mut AnyObject = std::ptr::null_mut();
 
-        // Drain tablet events in strict queue order while leaving regular MouseMoved events
-        // untouched for winit. If a regular MouseMoved sits at the head of the queue, fall
-        // through to drain any direct tablet events behind it.
-        let mut saw_regular_mouse_move = false;
-        for _ in 0..MAX_QUEUED_EVENTS {
-            let peek: *mut AnyObject = unsafe {
-                msg_send![
-                    ns_app,
-                    nextEventMatchingMask: COMBINED_MASK,
-                    untilDate: nil_date,
-                    inMode: mode,
-                    dequeue: false
-                ]
-            };
-            if peek.is_null() {
-                break;
-            }
-            let ev_type: u64 = unsafe { msg_send![peek, type] };
-            let dequeue_mask = if ev_type == NS_EVENT_TYPE_TABLET_POINT
-                || ev_type == NS_EVENT_TYPE_TABLET_PROXIMITY
-            {
-                TABLET_DIRECT_MASK
-            } else {
-                let subtype: i16 = unsafe { msg_send![peek, subtype] };
-                if subtype != NS_EVENT_SUBTYPE_TABLET_POINT
-                    && subtype != NS_EVENT_SUBTYPE_TABLET_PROXIMITY
-                {
-                    saw_regular_mouse_move = true;
+        objc2::rc::autoreleasepool(|_| {
+            for _ in 0..MAX_EVENTS_PER_PASS {
+                let running: bool = unsafe { msg_send![ns_app, isRunning] };
+                if !running {
                     break;
                 }
-                MOUSE_MOVED_MASK
-            };
-            let before = CAPTURE_SEQ.load(Ordering::Relaxed);
-            let ev: *mut AnyObject = unsafe {
-                msg_send![
-                    ns_app,
-                    nextEventMatchingMask: dequeue_mask,
-                    untilDate: nil_date,
-                    inMode: mode,
-                    dequeue: true
-                ]
-            };
-            if ev.is_null() {
-                break;
-            }
-            if CAPTURE_SEQ.load(Ordering::Relaxed) == before {
-                unsafe { capture_ns_event(ev) };
-            }
-        }
-
-        if saw_regular_mouse_move {
-            for _ in 0..MAX_QUEUED_EVENTS {
-                let before = CAPTURE_SEQ.load(Ordering::Relaxed);
                 let ev: *mut AnyObject = unsafe {
                     msg_send![
                         ns_app,
-                        nextEventMatchingMask: TABLET_DIRECT_MASK,
+                        nextEventMatchingMask: NS_EVENT_MASK_ANY,
                         untilDate: nil_date,
                         inMode: mode,
                         dequeue: true
@@ -236,10 +214,62 @@ mod macos {
                 if ev.is_null() {
                     break;
                 }
-                if CAPTURE_SEQ.load(Ordering::Relaxed) == before {
-                    unsafe { capture_ns_event(ev) };
-                }
+                let _: () = unsafe { msg_send![ns_app, sendEvent: ev] };
             }
+        });
+    }
+
+    /// Schedules a zero-allocation `GlobalBlock` on the main runloop's default mode so all queued
+    /// AppKit events are dequeued and forwarded to `-[NSApplication sendEvent:]` in strict FIFO
+    /// order between frames (outside winit's `BeforeWaiting` handler).
+    pub(super) fn schedule_appkit_drain(window: PointerWindow) {
+        let has_view = matches!(window, PointerWindow::AppKit(ptr) if !ptr.is_null());
+        if !has_view || unsafe { pthread_main_np() } == 0 {
+            return;
+        }
+        if DRAIN_SCHEDULED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        #[repr(C)]
+        struct VoidGlobalBlock {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(*mut c_void),
+            descriptor: *const BlockDescriptor,
+        }
+        unsafe impl Sync for VoidGlobalBlock {}
+
+        unsafe extern "C" fn invoke_drain(_block: *mut c_void) {
+            drain_appkit_events_in_order();
+        }
+
+        static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+            reserved: 0,
+            size: std::mem::size_of::<VoidGlobalBlock>(),
+            signature: c"v8@?0".as_ptr(),
+        };
+        static BLOCK: VoidGlobalBlock = VoidGlobalBlock {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+            reserved: 0,
+            invoke: invoke_drain,
+            descriptor: &raw const DESCRIPTOR,
+        };
+
+        unsafe {
+            let rl = CFRunLoopGetMain();
+            if rl.is_null() {
+                DRAIN_SCHEDULED.store(false, Ordering::Release);
+                return;
+            }
+            CFRunLoopPerformBlock(
+                rl,
+                kCFRunLoopDefaultMode,
+                (&raw const BLOCK).cast::<c_void>(),
+            );
+            CFRunLoopWakeUp(rl);
         }
     }
 
@@ -328,17 +358,6 @@ mod macos {
                 | (1u64 << NS_EVENT_TYPE_OTHER_MOUSE_DOWN)
                 | (1u64 << NS_EVENT_TYPE_OTHER_MOUSE_UP)
                 | (1u64 << NS_EVENT_TYPE_OTHER_MOUSE_DRAGGED);
-            const BLOCK_IS_GLOBAL: i32 = 1 << 28;
-            const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
-
-            #[repr(C)]
-            struct BlockDescriptor {
-                reserved: usize,
-                size: usize,
-                signature: *const c_char,
-            }
-            unsafe impl Sync for BlockDescriptor {}
-
             #[repr(C)]
             struct GlobalBlock {
                 isa: *const c_void,
@@ -348,10 +367,6 @@ mod macos {
                 descriptor: *const BlockDescriptor,
             }
             unsafe impl Sync for GlobalBlock {}
-
-            unsafe extern "C" {
-                static _NSConcreteGlobalBlock: c_void;
-            }
 
             unsafe extern "C" fn on_event(
                 _block: *mut c_void,
@@ -393,100 +408,94 @@ mod macos {
         });
     }
 
-    unsafe extern "C" {
-        fn pthread_main_np() -> std::ffi::c_int;
-    }
-
     pub(super) fn drain_into(window: PointerWindow, out: &mut Vec<PenEvent>) {
+        if !HAS_EVENTS.load(Ordering::Acquire) {
+            return;
+        }
         let view = match window {
             PointerWindow::AppKit(ptr) => ptr.cast::<AnyObject>(),
             PointerWindow::None => std::ptr::null_mut(),
         };
-        if !view.is_null() && unsafe { pthread_main_np() } != 0 {
-            objc2::rc::autoreleasepool(|_| pump_pending_tablet_events());
-        }
-        if !HAS_EVENTS.load(Ordering::Acquire) {
-            return;
-        }
-        let mut raw = [RawPenEvent::Proximity {
-            entering: false,
-            pointing_device_type: 0,
-        }; MAX_QUEUED_EVENTS];
-        let count = {
-            let Ok(mut q) = queue().lock() else {
+        DRAIN_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            {
+                let Ok(mut q) = queue().lock() else {
+                    return;
+                };
+                std::mem::swap(&mut *q, &mut *scratch);
+                HAS_EVENTS.store(false, Ordering::Release);
+            }
+            if scratch.is_empty() {
                 return;
-            };
-            let n = q.len().min(MAX_QUEUED_EVENTS);
-            raw[..n].copy_from_slice(&q[..n]);
-            q.clear();
-            HAS_EVENTS.store(false, Ordering::Release);
-            n
-        };
-        if count == 0 {
-            return;
-        }
-        objc2::rc::autoreleasepool(|_| {
-            let (ns_window, bounds_height, flipped, scale) = if !view.is_null() {
-                let w: *mut AnyObject = unsafe { msg_send![view, window] };
-                if !w.is_null() {
-                    let bounds: NSRect = unsafe { msg_send![view, bounds] };
-                    let flipped: bool = unsafe { msg_send![view, isFlipped] };
-                    let scale: f64 = unsafe { msg_send![w, backingScaleFactor] };
-                    (w, bounds.size.height, flipped, scale)
+            }
+            objc2::rc::autoreleasepool(|_| {
+                let (ns_window, bounds_height, flipped, scale) = if !view.is_null() {
+                    let w: *mut AnyObject = unsafe { msg_send![view, window] };
+                    if !w.is_null() {
+                        let bounds: NSRect = unsafe { msg_send![view, bounds] };
+                        let flipped: bool = unsafe { msg_send![view, isFlipped] };
+                        let scale: f64 = unsafe { msg_send![w, backingScaleFactor] };
+                        (w, bounds.size.height, flipped, scale)
+                    } else {
+                        (std::ptr::null_mut(), 0.0, false, 1.0)
+                    }
                 } else {
                     (std::ptr::null_mut(), 0.0, false, 1.0)
-                }
-            } else {
-                (std::ptr::null_mut(), 0.0, false, 1.0)
-            };
+                };
 
-            for ev in &raw[..count] {
-                match *ev {
-                    RawPenEvent::Proximity {
-                        entering,
-                        pointing_device_type,
-                    } => {
-                        out.push(make_proximity_event(entering, pointing_device_type));
-                    }
-                    RawPenEvent::Point {
-                        screen_x,
-                        screen_y,
-                        delta_x,
-                        delta_y,
-                        tilt_x,
-                        tilt_y,
-                        pressure,
-                        rotation,
-                        button_mask,
-                    } => {
-                        let pos = if !ns_window.is_null() {
-                            let on_screen = NSPoint::new(screen_x, screen_y);
-                            let in_window: NSPoint =
-                                unsafe { msg_send![ns_window, convertPointFromScreen: on_screen] };
-                            let none: *mut AnyObject = std::ptr::null_mut();
-                            let in_view: NSPoint =
-                                unsafe { msg_send![view, convertPoint: in_window, fromView: none] };
-                            view_point_to_pixels(
-                                in_view.x,
-                                in_view.y,
-                                bounds_height,
-                                flipped,
-                                scale,
-                            )
-                        } else {
-                            (screen_x, screen_y)
-                        };
-                        out.push(make_point_event(
-                            pos,
-                            (delta_x, delta_y),
-                            (tilt_x, tilt_y),
+                out.reserve(scratch.len());
+                for ev in scratch.iter() {
+                    match *ev {
+                        RawPenEvent::Proximity {
+                            entering,
+                            pointing_device_type,
+                        } => {
+                            out.push(make_proximity_event(entering, pointing_device_type));
+                        }
+                        RawPenEvent::Point {
+                            screen_x,
+                            screen_y,
+                            delta_x,
+                            delta_y,
+                            tilt_x,
+                            tilt_y,
                             pressure,
                             rotation,
                             button_mask,
-                        ));
+                        } => {
+                            let pos = if !ns_window.is_null() {
+                                let on_screen = NSPoint::new(screen_x, screen_y);
+                                let in_window: NSPoint = unsafe {
+                                    msg_send![ns_window, convertPointFromScreen: on_screen]
+                                };
+                                let none: *mut AnyObject = std::ptr::null_mut();
+                                let in_view: NSPoint = unsafe {
+                                    msg_send![view, convertPoint: in_window, fromView: none]
+                                };
+                                view_point_to_pixels(
+                                    in_view.x,
+                                    in_view.y,
+                                    bounds_height,
+                                    flipped,
+                                    scale,
+                                )
+                            } else {
+                                (screen_x, screen_y)
+                            };
+                            out.push(make_point_event(
+                                pos,
+                                (delta_x, delta_y),
+                                (tilt_x, tilt_y),
+                                pressure,
+                                rotation,
+                                button_mask,
+                            ));
+                        }
                     }
                 }
-            }
+            });
+            scratch.clear();
         });
     }
 }
@@ -534,5 +543,49 @@ mod tests {
         let mut out = vec![make_proximity_event(true, 1)];
         drain_into(PointerWindow::None, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn queue_grows_beyond_256_without_dropping_trailing_transitions() {
+        let mut drain = Vec::new();
+        drain_into(PointerWindow::None, &mut drain);
+        for i in 0..398 {
+            macos::push_event(macos::RawPenEvent::Point {
+                screen_x: i as f64,
+                screen_y: 10.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                pressure: 0.5,
+                rotation: 0.0,
+                button_mask: 1,
+            });
+        }
+        macos::push_event(macos::RawPenEvent::Point {
+            screen_x: 398.0,
+            screen_y: 10.0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            pressure: 0.0,
+            rotation: 0.0,
+            button_mask: 0,
+        });
+        macos::push_event(macos::RawPenEvent::Proximity {
+            entering: false,
+            pointing_device_type: 1,
+        });
+
+        drain_into(PointerWindow::None, &mut drain);
+        assert_eq!(drain.len(), 400);
+        assert_eq!(drain[0].pos_x, 0.0);
+        assert_eq!(drain[397].pos_x, 397.0);
+        assert_eq!(drain[398].kind, PenEvent::KIND_POINT);
+        assert_eq!(drain[398].flags, 0);
+        assert_eq!(drain[399].kind, PenEvent::KIND_PROXIMITY);
+        assert_eq!(drain[399].flags, 0);
     }
 }

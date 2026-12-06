@@ -70,7 +70,8 @@ namespace Unbound.Runtime
         /// (Player Settings' active input handling is the Input System package or both).</summary>
         internal static bool Enabled = false;
 
-        static int s_NextDeviceId = PenId + 1;
+        static int FirstDynamicDeviceId => Compat.MacPenMeasured ? PenId + 1 : KeyboardId + 1;
+        static int s_NextDeviceId;
         static bool s_DevicesReported;
         static bool s_KeyboardConfigurationRead;
         static string s_KeyboardLayout;
@@ -138,7 +139,11 @@ namespace Unbound.Runtime
 
         internal static int AllocateDeviceId()
         {
-            lock (s_Lock) return s_NextDeviceId++;
+            lock (s_Lock)
+            {
+                if (s_NextDeviceId == 0) s_NextDeviceId = FirstDynamicDeviceId;
+                return s_NextDeviceId++;
+            }
         }
 
         // ------------------------------------------------------------------ events
@@ -647,6 +652,7 @@ namespace Unbound.Runtime
             {
                 s_PendingSize = s_PendingCount = 0;
                 s_BufferSize = s_BufferCount = 0;
+                if (s_Pads.Count == 0) s_NextDeviceId = 0;
             }
             foreach (var pad in s_Pads.Values)
             {

@@ -868,6 +868,9 @@ fn drive(
         fixed_step: 0.0,
     };
     let keep_going = driver.inner.frame(&input);
+    if keep_going && driver.mac_pen_measured {
+        host_pen::schedule_appkit_drain(pointer_window);
+    }
     // The presentation follows the game's vertical sync setting.
     if let Some(vsync) = unbound_runtime::presentation::vsync()
         && let Ok(mut window) = windows.single_mut()
