@@ -270,6 +270,7 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         RecordDiagFixture("DiagRenamedFragAndFolderTpl");
         RecordDiagFixture("DiagLeadingSlashTpl");
         RecordDiagFixture("DiagRefTypeTpl");
+        RecordDiagFixture("DiagRefType2Tpl");
         RecordDiagFixture("DiagRootedValidGuidTpl");
         RecordDiagFixture("DiagAliasDupCols");
     }
@@ -277,10 +278,16 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
     static List<string> CaptureDiagnostics(Action action)
     {
         var logs = new List<string>();
+        var projectRoot = Path.GetDirectoryName(Application.dataPath)?.Replace('\\', '/').TrimEnd('/');
         Application.LogCallback cb = (msg, _, type) =>
         {
             if (type == LogType.Warning || type == LogType.Error || type == LogType.Exception)
-                logs.Add($"{type}:{msg.Trim()}");
+            {
+                var text = msg.Trim().Replace('\\', '/');
+                if (!string.IsNullOrEmpty(projectRoot))
+                    text = text.Replace(projectRoot, "<project>");
+                logs.Add($"{type}:{text}");
+            }
         };
         Application.logMessageReceived += cb;
         try { action(); }

@@ -38,9 +38,12 @@ def main():
             batch=True, base=BASE, macos_batch=True,
             editor_env=lambda _out: {PROFILE_VAR: args.profile},
         )
+        value_probe.seal_value_capture(value_probe.run_root(PROBE, label).resolve())
         return 0
 
     if args.mode == 'publish':
+        roots = [value_probe.run_root(PROBE, name).resolve() for name in args.labels]
+        value_probe.verify_sealed_value_repeats(roots)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
 
     # gate
