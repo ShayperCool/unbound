@@ -1517,7 +1517,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 unbound_compat::ShaderKeywordRules::for_release(project.version),
             ),
         );
-        let ime_supported = cfg!(target_os = "macos")
+        let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
             && project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0);
         if ime_supported {
@@ -1552,7 +1552,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         let code = *exit.lock().unwrap();
         code
     } else {
-        let ime_supported = cfg!(target_os = "macos")
+        let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
             && project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0);
         if ime_supported {
@@ -1733,12 +1733,12 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         if !run.snapshots.is_empty() {
             anyhow::bail!("--snapshot needs a window; it cannot be used with --headless");
         }
-        if cfg!(target_os = "macos")
+        if (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
             && project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0)
         {
-            // macOS 6000.0.71f1 batchmode keeps composition empty and imeIsSelected false without
-            // warnings, with no windowed IME backend attached.
+            // macOS and Linux 6000.0.71f1 batchmode keep composition empty and imeIsSelected false
+            // without warnings, with no windowed IME backend attached.
             unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
@@ -1795,7 +1795,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             unbound_compat::ShaderKeywordRules::for_release(project.version),
         ),
     );
-    let ime_supported = cfg!(target_os = "macos")
+    let ime_supported = (cfg!(target_os = "macos") || cfg!(target_os = "linux"))
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0);
     if ime_supported && remote.is_none() {
         unbound_app::initialize_ime();

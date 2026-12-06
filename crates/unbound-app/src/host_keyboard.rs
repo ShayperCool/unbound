@@ -1,7 +1,10 @@
 //! The X11 keyboard map behind the window's Input System keyboard.
 use crate::KeyEvent;
 use anyhow::{Context, Result};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 use x11rb::{
     connection::Connection as _,
     protocol::{Event, xkb, xkb::ConnectionExt as _, xproto::ConnectionExt as _},
@@ -9,7 +12,23 @@ use x11rb::{
 };
 
 static CONNECTION: Mutex<Option<RustConnection>> = Mutex::new(None);
+/// Active XKB layout's uncomposed `(unshifted, shifted)` character per Unity `KeyCode` (updated
+/// only on startup and XKB map changes; queried only on Linux X11 dead-key commits).
+static UNCOMPOSED_CHARS: Mutex<Option<HashMap<u16, (Option<char>, Option<char>)>>> =
+    Mutex::new(None);
 const CORE_KEYBOARD: xkb::DeviceSpec = 256;
+
+/// Returns the active X11 XKB layout's uncomposed character for `unity_key` at the unshifted or
+/// shifted level, or `None` if unavailable or non-printable.
+pub(crate) fn uncomposed_char(unity_key: u16, shifted: bool) -> Option<char> {
+    let map = UNCOMPOSED_CHARS.lock().unwrap();
+    let (unshifted, shift_ch) = map.as_ref()?.get(&unity_key).copied()?;
+    if shifted {
+        shift_ch.or(unshifted)
+    } else {
+        unshifted
+    }
+}
 
 pub(crate) fn initialize() {
     let has_display = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
@@ -135,6 +154,7 @@ fn refresh(connection: &RustConnection) -> Result<()> {
         .syms_rtrn
         .context("XKB did not return the key mapping")?;
     let mut labels = BTreeMap::new();
+    let mut uncomposed = HashMap::new();
     for (index, name) in names
         .value_list
         .key_names
@@ -142,9 +162,6 @@ fn refresh(connection: &RustConnection) -> Result<()> {
         .into_iter()
         .enumerate()
     {
-        let Some(key) = input_system_key(name.name) else {
-            continue;
-        };
         let code = usize::from(names.first_key) + index;
         let Some(row) = code
             .checked_sub(usize::from(mapping.first_key_sym))
@@ -152,7 +169,17 @@ fn refresh(connection: &RustConnection) -> Result<()> {
         else {
             continue;
         };
-        let Some(key_value) = unshifted_value(row, usize::from(group)) else {
+        if let Some(unity) = unity_key_from_xkb_name(name.name) {
+            let level0 = level_char(row, usize::from(group), 0);
+            let level1 = level_char(row, usize::from(group), 1);
+            if level0.is_some() || level1.is_some() {
+                uncomposed.insert(unity, (level0, level1));
+            }
+        }
+        let Some(key) = input_system_key(name.name) else {
+            continue;
+        };
+        let Some(key_value) = level_value(row, usize::from(group), 0) else {
             continue;
         };
         let Some(character) = xkeysym::Keysym::new(key_value)
@@ -174,14 +201,19 @@ fn refresh(connection: &RustConnection) -> Result<()> {
             .to_string(),
         );
     }
+    *UNCOMPOSED_CHARS.lock().unwrap() = Some(uncomposed);
     unbound_runtime::keyboard_config::publish(layout, labels);
     Ok(())
 }
 
-fn unshifted_value(row: &xkb::KeySymMap, group: usize) -> Option<u32> {
+fn level_value(row: &xkb::KeySymMap, group: usize, level: usize) -> Option<u32> {
     // The XKB group_info field holds the group count and the out-of-range group rule.
     let count = usize::from(row.group_info & 0x0f);
     if count == 0 {
+        return None;
+    }
+    let width = usize::from(row.width);
+    if level >= width {
         return None;
     }
     let effective = if group < count {
@@ -196,7 +228,44 @@ fn unshifted_value(row: &xkb::KeySymMap, group: usize) -> Option<u32> {
             _ => group % count,
         }
     };
-    row.syms.get(effective * usize::from(row.width)).copied()
+    row.syms.get(effective * width + level).copied()
+}
+
+fn level_char(row: &xkb::KeySymMap, group: usize, level: usize) -> Option<char> {
+    let sym = level_value(row, group, level)?;
+    xkeysym::Keysym::new(sym)
+        .key_char()
+        .filter(|ch| !ch.is_control())
+}
+
+fn unity_key_from_xkb_name(name: [u8; 4]) -> Option<u16> {
+    match &name {
+        b"SPCE" => return Some(32),
+        b"TLDE" => return Some(96),
+        b"AE11" => return Some(45),
+        b"AE12" => return Some(61),
+        b"AD11" => return Some(91),
+        b"AD12" => return Some(93),
+        b"BKSL" => return Some(92),
+        b"AC10" => return Some(59),
+        b"AC11" => return Some(39),
+        b"AB08" => return Some(44),
+        b"AB09" => return Some(46),
+        b"AB10" => return Some(47),
+        _ => {}
+    }
+    let [_, _, tens, ones] = name;
+    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
+        return None;
+    }
+    let index = usize::from((tens - b'0') * 10 + (ones - b'0')).checked_sub(1)?;
+    match &name[..2] {
+        b"AE" if index < 10 => Some(if index == 9 { 48 } else { 49 + index as u16 }),
+        b"AD" => b"qwertyuiop".get(index).map(|&b| u16::from(b)),
+        b"AC" => b"asdfghjkl".get(index).map(|&b| u16::from(b)),
+        b"AB" => b"zxcvbnm".get(index).map(|&b| u16::from(b)),
+        _ => None,
+    }
 }
 
 fn input_system_key(name: [u8; 4]) -> Option<u8> {
@@ -232,4 +301,21 @@ fn input_system_key(name: [u8; 4]) -> Option<u8> {
         _ => return None,
     };
     row.get(index).map(|letter| 15 + (letter - b'A'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xkb_key_names_map_to_unity_key_codes() {
+        assert_eq!(unity_key_from_xkb_name(*b"AD03"), Some(u16::from(b'e')));
+        assert_eq!(unity_key_from_xkb_name(*b"AC01"), Some(u16::from(b'a')));
+        assert_eq!(unity_key_from_xkb_name(*b"AB07"), Some(u16::from(b'm')));
+        assert_eq!(unity_key_from_xkb_name(*b"AE01"), Some(u16::from(b'1')));
+        assert_eq!(unity_key_from_xkb_name(*b"AE10"), Some(u16::from(b'0')));
+        assert_eq!(unity_key_from_xkb_name(*b"SPCE"), Some(u16::from(b' ')));
+        assert_eq!(unity_key_from_xkb_name(*b"AC11"), Some(u16::from(b'\'')));
+        assert_eq!(unity_key_from_xkb_name(*b"FK01"), None);
+    }
 }

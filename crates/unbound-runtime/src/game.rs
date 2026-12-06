@@ -192,6 +192,11 @@ impl KeyEvent {
     /// IME composition update notification for IMGUI (`KeyDown` with `KeyCode.None` and `'\0'`),
     /// distinct from unmapped physical keys (`key == 0`), measured on macOS 6000.0.
     pub const IME_COMPOSITION_KEY: i32 = -3;
+
+    /// Replaces the preceding key event's composed text slice in legacy `Input.inputString` with
+    /// the uncomposed X11 key text (measured on Linux X11 6000.0, `tests/projects/linuxime`),
+    /// while IMGUI and the Input System keep the composed text.
+    pub const LEGACY_INPUT_OVERRIDE_KEY: i32 = -4;
 }
 
 type StartFn = unsafe extern "system" fn(*const native_api::NativeApi, *const u8, i32) -> i32;

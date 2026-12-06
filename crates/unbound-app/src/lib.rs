@@ -26,13 +26,19 @@ pub fn initialize_keyboard() {
     host_keyboard::initialize();
 }
 
-/// Initializes host input-method selection state before the first frame runs (macOS).
+/// Initializes host input-method state before the first frame runs (macOS and Linux X11).
 pub fn initialize_ime() {
     #[cfg(target_os = "macos")]
     {
         host_ime::initialize();
         unbound_runtime::ime::attach(true);
         host_ime::poll_selected();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if host_ime::is_x11_session() {
+            unbound_runtime::ime::attach(true);
+        }
     }
 }
 
@@ -202,6 +208,13 @@ struct Driver {
     pending_linux_locked_warp_delta: Option<Vec2>,
     /// Unlocked Linux X11 warp deferred to `AfterLast` when unlocking on the same frame.
     deferred_x11_warp: Option<DeferredX11Warp>,
+    /// True after an X11 dead-key press on Linux 6000.0 so the next composed key press can attach
+    /// its uncomposed XKB character for legacy `Input.inputString`.
+    #[cfg(target_os = "linux")]
+    dead_key_pending: bool,
+    /// True when `XMODIFIERS` configures an external XIM server (e.g. IBus/Fcitx) on Linux X11.
+    #[cfg(target_os = "linux")]
+    linux_external_xim: bool,
 }
 
 impl Driver {
@@ -345,6 +358,10 @@ pub fn run(
         linux_locked_size: None,
         pending_linux_locked_warp_delta: None,
         deferred_x11_warp: None,
+        #[cfg(target_os = "linux")]
+        dead_key_pending: false,
+        #[cfg(target_os = "linux")]
+        linux_external_xim: host_ime::has_external_xim(),
     });
     app.insert_resource(RunSettings {
         screenshot: options.screenshot.clone(),
@@ -460,17 +477,36 @@ fn drive(
     driver.text.clear();
     driver.key_events.clear();
     #[cfg(target_os = "linux")]
-    host_keyboard::configuration_events(&mut driver.key_events);
+    {
+        let before = driver.key_events.len();
+        host_keyboard::configuration_events(&mut driver.key_events);
+        if driver.key_events.len() != before {
+            driver.dead_key_pending = false;
+        }
+    }
+    let pointer_window = handles
+        .single()
+        .ok()
+        .map(host_pointer::PointerWindow::of)
+        .unwrap_or(host_pointer::PointerWindow::None);
     // The input method is the window's own; a remote session's viewers type elsewhere.
-    // On macOS 6000.0, host IME composition and Carbon TIS input-source selection are measured
-    // against the macOS Editor. Other OSes and unmeasured release families keep legacy
-    // composition explicitly unsupported while committed text continues through normal events.
-    let ime_active =
+    // On macOS 6000.0 (tests/projects/macime), host IME composition and Carbon TIS input-source
+    // selection are active. On Linux X11 6000.0 (tests/projects/linuxime), the host attaches
+    // without warnings while compositionString stays empty and imeIsSelected stays false, and
+    // committed XIM/compose text flows through normal text events. Wayland, other OSes, and
+    // unmeasured release families keep legacy composition explicitly unsupported with a warning.
+    let mac_ime_active =
         cfg!(target_os = "macos") && settings.ime_supported && settings.remote.is_none();
-    if ime_active {
+    let linux_x11_ime_active = cfg!(target_os = "linux")
+        && settings.ime_supported
+        && settings.remote.is_none()
+        && pointer_window.is_x11();
+    if mac_ime_active {
         host_ime::initialize();
         unbound_runtime::ime::attach(true);
         host_ime::poll_selected();
+    } else if linux_x11_ime_active {
+        unbound_runtime::ime::attach(true);
     } else {
         unbound_runtime::ime::attach(false);
     }
@@ -487,6 +523,7 @@ fn drive(
             }
             WindowEvent::KeyboardInput(event) => {
                 let pressed = event.state == ButtonState::Pressed;
+                let unity_key = input::unity_key(event.key_code);
                 let start = driver.text.len() as i32;
                 if pressed && let Some(text) = &event.text {
                     let text = text.clone();
@@ -494,11 +531,41 @@ fn drive(
                 }
                 let text_length = driver.text.len() as i32 - start;
                 driver.key_events.push(KeyEvent {
-                    key: i32::from(input::unity_key(event.key_code)),
+                    key: i32::from(unity_key),
                     pressed: i32::from(pressed),
                     text_start: start,
                     text_length,
                 });
+                #[cfg(target_os = "linux")]
+                if linux_x11_ime_active && pressed {
+                    if matches!(event.logical_key, bevy::input::keyboard::Key::Dead(_)) {
+                        driver.dead_key_pending = true;
+                    } else if !is_modifier_key(event.key_code) && driver.dead_key_pending {
+                        driver.dead_key_pending = false;
+                        if let Some(composed) = &event.text
+                            && !composed.is_empty()
+                        {
+                            let shifted = keys.pressed(KeyCode::ShiftLeft)
+                                || keys.pressed(KeyCode::ShiftRight);
+                            if let Some(raw_ch) = host_keyboard::uncomposed_char(unity_key, shifted)
+                            {
+                                let mut utf8 = [0u8; 4];
+                                let raw_str = raw_ch.encode_utf8(&mut utf8);
+                                if composed.as_str() != raw_str {
+                                    let raw_start = driver.text.len() as i32;
+                                    driver.text.push_str(raw_str);
+                                    let raw_len = driver.text.len() as i32 - raw_start;
+                                    driver.key_events.push(KeyEvent {
+                                        key: KeyEvent::LEGACY_INPUT_OVERRIDE_KEY,
+                                        pressed: 1,
+                                        text_start: raw_start,
+                                        text_length: raw_len,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
             WindowEvent::MouseButtonInput(event) => {
                 let Some(bit) = MOUSE_BUTTONS.iter().position(|b| *b == event.button) else {
@@ -517,6 +584,29 @@ fn drive(
             // `Input.compositionString` and `Input.imeIsSelected`.
             WindowEvent::Ime(input) => {
                 use unbound_runtime::ime::{self, ImeEvent};
+                if linux_x11_ime_active {
+                    // On Linux X11 6000.0 (tests/projects/linuxime), Input.compositionString stays
+                    // empty and Input.imeIsSelected stays false; committed text from XIM/compose
+                    // still reaches Input.inputString, IMGUI, UI Toolkit, and Input System.
+                    if let bevy::window::Ime::Commit { value, .. } = input
+                        && !value.is_empty()
+                    {
+                        #[cfg(target_os = "linux")]
+                        {
+                            driver.dead_key_pending = false;
+                        }
+                        let start = driver.text.len() as i32;
+                        driver.text.push_str(value);
+                        let text_length = driver.text.len() as i32 - start;
+                        driver.key_events.push(KeyEvent {
+                            key: 0,
+                            pressed: 1,
+                            text_start: start,
+                            text_length,
+                        });
+                    }
+                    continue;
+                }
                 let is_preedit = matches!(input, bevy::window::Ime::Preedit { .. });
                 let is_commit = matches!(input, bevy::window::Ime::Commit { .. });
                 let event = match input {
@@ -531,11 +621,11 @@ fn drive(
                 // On macOS, Carbon TIS (`host_ime`) drives `Input.imeIsSelected` independently of
                 // winit's `Ime::Enabled` / `Ime::Disabled` composition lifecycle.
                 let (added, composition_changed) =
-                    ime::event_with_selection(event, &mut driver.text, !ime_active);
+                    ime::event_with_selection(event, &mut driver.text, !mac_ime_active);
                 // Composition changes emit a zero-character KeyDown event (matching Unity
                 // 6000.0.71f1 on macOS) so IMGUI and UI Toolkit text fields update their
                 // selection and composition preview.
-                if ime_active && is_preedit && composition_changed {
+                if mac_ime_active && is_preedit && composition_changed {
                     let start = driver.text.len() as i32;
                     driver.key_events.push(KeyEvent {
                         key: KeyEvent::IME_COMPOSITION_KEY,
@@ -550,7 +640,7 @@ fn drive(
                 // tests/projects/macime).
                 if !added.is_empty() {
                     driver.key_events.push(KeyEvent {
-                        key: if ime_active {
+                        key: if mac_ime_active {
                             KeyEvent::IME_COMMIT_KEY
                         } else {
                             0
@@ -560,11 +650,17 @@ fn drive(
                         text_length: added.len() as i32,
                     });
                 }
-                if ime_active
+                if mac_ime_active
                     && is_commit
                     && let Ok(handle) = handles.single()
                 {
                     host_ime::finish_external_commit(host_ime::ImeWindow::of(handle));
+                }
+            }
+            WindowEvent::WindowFocused(focused) if !focused.focused => {
+                #[cfg(target_os = "linux")]
+                {
+                    driver.dead_key_pending = false;
                 }
             }
             _ => {}
@@ -577,11 +673,6 @@ fn drive(
     // Bevy supplies the pointer while it is over the window, measured Linux X11 also accepts
     // unclamped `CursorMoved` events delivered during X11 drags outside the window, and AppKit
     // supplies the unlocked pointer outside the window on unmeasured macOS (Q710).
-    let pointer_window = handles
-        .single()
-        .ok()
-        .map(host_pointer::PointerWindow::of)
-        .unwrap_or(host_pointer::PointerWindow::None);
     let linux_x11_measured =
         cfg!(target_os = "linux") && driver.linux_warp_measured && pointer_window.is_x11();
     let cursor_locked = cursors
@@ -877,11 +968,23 @@ fn drive(
         && let Ok(mut window) = windows.single_mut()
     {
         let position = Vec2::from(request.position) / window.resolution.base_scale_factor();
-        if window.ime_enabled != request.enabled {
-            let disabling = window.ime_enabled && !request.enabled;
-            window.ime_enabled = request.enabled;
+        // On Linux X11 without an external XIM server (unset / `@im=local` / `@im=none`), leave
+        // winit's `ime_enabled` off so xkbcommon handles dead-key compose locally while preserving
+        // physical key events for legacy `Input.inputString` (tests/projects/linuxime). With a
+        // configured external XIM server, forward `request.enabled` and `ime_position` to XIM.
+        #[cfg(target_os = "linux")]
+        let desired_enabled = if linux_x11_ime_active && !driver.linux_external_xim {
+            false
+        } else {
+            request.enabled
+        };
+        #[cfg(not(target_os = "linux"))]
+        let desired_enabled = request.enabled;
+        if window.ime_enabled != desired_enabled {
+            let disabling = window.ime_enabled && !desired_enabled;
+            window.ime_enabled = desired_enabled;
             if disabling
-                && ime_active
+                && mac_ime_active
                 && let Ok(handle) = handles.single()
             {
                 host_ime::discard_marked_text(host_ime::ImeWindow::of(handle));
@@ -918,6 +1021,23 @@ fn flush_deferred_x11_warp(mut driver: NonSendMut<Driver>) {
 /// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
 /// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
 /// unmeasured releases and Wayland retain `cursor.visible`.
+#[cfg(target_os = "linux")]
+fn is_modifier_key(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight
+            | KeyCode::CapsLock
+            | KeyCode::NumLock
+    )
+}
+
 fn cursor_visible(cursor: &unbound_runtime::cursor::CursorState, linux_x11_measured: bool) -> bool {
     cursor.visible && !(cfg!(target_os = "linux") && linux_x11_measured && cursor.lock == 1)
 }

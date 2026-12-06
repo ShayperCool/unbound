@@ -1,10 +1,14 @@
-//! macOS input method integration (`Input.imeIsSelected` via Carbon TIS and AppKit text-input
-//! cleanup for the game window).
+//! Host input method integration (`Input.imeIsSelected` via Carbon TIS and AppKit text-input
+//! cleanup on macOS; X11 vs Wayland session detection on Linux).
 //!
 //! On macOS, `Input.imeIsSelected` reports whether the active keyboard input source's type is
 //! not a plain keyboard layout (`kTISPropertyInputSourceType != kTISTypeKeyboardLayout`),
 //! independent of `Input.imeCompositionMode` and active composition. Change notifications set a
 //! dirty flag so per-frame polling costs a single atomic swap when the input source is unchanged.
+//!
+//! On Linux X11 (Unity 6000.0.71f1, `tests/projects/linuxime`), `Input.compositionString` stays
+//! empty and `Input.imeIsSelected` stays false without warnings while committed text continues to
+//! reach text fields and input callbacks; Wayland remains explicitly unmeasured.
 
 /// The AppKit view backing the primary window, when running on macOS.
 #[derive(Clone, Copy)]
@@ -202,6 +206,57 @@ pub(crate) fn discard_marked_text(_window: ImeWindow) {}
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn finish_external_commit(_window: ImeWindow) {}
 
+/// Whether the Linux process environment selects X11 (rather than Wayland or no display),
+/// matching `winit`'s Unix backend selection before the primary window handle exists.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_x11_session() -> bool {
+    is_x11_session_from(|name| std::env::var(name).ok())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_x11_session_from(get: impl Fn(&str) -> Option<String>) -> bool {
+    let has = |name| get(name).is_some_and(|value| !value.is_empty());
+    if let Some(backend) = get("WINIT_UNIX_BACKEND") {
+        if backend.eq_ignore_ascii_case("x11") {
+            return has("DISPLAY");
+        }
+        if backend.eq_ignore_ascii_case("wayland") {
+            return false;
+        }
+    }
+    has("DISPLAY") && !has("WAYLAND_DISPLAY") && !has("WAYLAND_SOCKET")
+}
+
+/// Whether `XMODIFIERS` configures an external XIM server (such as `@im=ibus` or `@im=fcitx5`),
+/// rather than the built-in local compose table (`@im=local`, `@im=none`, `@im=`, or unset).
+#[cfg(target_os = "linux")]
+pub(crate) fn has_external_xim() -> bool {
+    has_external_xim_from(std::env::var("XMODIFIERS").ok().as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_external_xim_from(xmodifiers: Option<&str>) -> bool {
+    let Some(raw) = xmodifiers else {
+        return false;
+    };
+    for part in raw.split('@').skip(1) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if key != "im" && key != "server" {
+            continue;
+        }
+        let name = value.trim();
+        if !name.is_empty()
+            && !name.eq_ignore_ascii_case("local")
+            && !name.eq_ignore_ascii_case("none")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +265,47 @@ mod tests {
     fn none_window_helpers_are_safe_noops() {
         discard_marked_text(ImeWindow::None);
         finish_external_commit(ImeWindow::None);
+    }
+
+    #[test]
+    fn linux_x11_session_detection_respects_display_wayland_and_override() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        assert!(is_x11_session_from(env(&[("DISPLAY", ":0")])));
+        assert!(!is_x11_session_from(env(&[])));
+        assert!(!is_x11_session_from(env(&[
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ])));
+        assert!(!is_x11_session_from(env(&[
+            ("DISPLAY", ":0"),
+            ("WAYLAND_SOCKET", "3"),
+        ])));
+        assert!(is_x11_session_from(env(&[
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("WINIT_UNIX_BACKEND", "x11"),
+        ])));
+        assert!(!is_x11_session_from(env(&[
+            ("DISPLAY", ":0"),
+            ("WINIT_UNIX_BACKEND", "wayland"),
+        ])));
+    }
+
+    #[test]
+    fn external_xim_detection_distinguishes_local_and_configured_servers() {
+        assert!(!has_external_xim_from(None));
+        assert!(!has_external_xim_from(Some("")));
+        assert!(!has_external_xim_from(Some("@im=")));
+        assert!(!has_external_xim_from(Some("@im=local")));
+        assert!(!has_external_xim_from(Some("@im=none")));
+        assert!(has_external_xim_from(Some("@im=ibus")));
+        assert!(has_external_xim_from(Some("@im=fcitx5")));
+        assert!(has_external_xim_from(Some("@server=ibus")));
     }
 }
