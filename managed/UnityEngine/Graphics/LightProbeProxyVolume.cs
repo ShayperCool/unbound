@@ -138,7 +138,7 @@ namespace UnityEngine
             m_Built = false;
         }
 
-        static void RefreshAll()
+        internal static void RefreshAll()
         {
             if (!Active) return;
             for (int i = Volumes.Count - 1; i >= 0; i--)
@@ -235,7 +235,11 @@ namespace UnityEngine
             return Math.Min(cells, 32);
         }
 
-        static object CurrentProbes() => LightmapSettings.lightProbes?.m_Set;
+        static object CurrentProbes()
+        {
+            var set = LightProbes.CurrentRenderSet;
+            return ReferenceEquals(set, ProbeSet.Empty) ? null : set;
+        }
 
         /// <summary>What the volume is built from, besides the scene's probes: its box, settings and
         /// transform.</summary>
