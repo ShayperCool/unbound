@@ -43,7 +43,7 @@ namespace UnityEngine
             internal int m_SelectedQueueEpoch;
             internal Dictionary<int, ShaderPropertyInfo> m_ById;
             internal int m_ByIdCount;
-            internal (long Keys, long Words, bool MixedWords)? m_ProfilerPropertyLayout;
+            internal ShaderProfilerLayout m_ProfilerPropertyLayout;
             internal int m_ProfilerLayoutVersion;
             internal string m_AssetFile;
             internal UnityEditor.ShaderMessage[] m_CachedMessages;
@@ -142,7 +142,7 @@ namespace UnityEngine
             m_PassInfo = null;
             m_PassInfoName = null;
             ResetCachedMessages();
-            PropertiesChanged(fresh.ProfilerPropertyLayout.HasValue);
+            PropertiesChanged(fresh.ProfilerPropertyLayout != null);
             ProfilerPropertyLayout = fresh.ProfilerPropertyLayout;
             SourceKeysChanged();
             Register(this);
@@ -821,7 +821,7 @@ namespace UnityEngine
             }
         }
 
-        internal (long Keys, long Words, bool MixedWords)? ProfilerPropertyLayout { get => m_State.m_ProfilerPropertyLayout; private set => m_State.m_ProfilerPropertyLayout = value; }
+        internal ShaderProfilerLayout ProfilerPropertyLayout { get => m_State.m_ProfilerPropertyLayout; private set => m_State.m_ProfilerPropertyLayout = value; }
         internal int ProfilerLayoutVersion { get => m_State.m_ProfilerLayoutVersion; private set => m_State.m_ProfilerLayoutVersion = value; }
 
         internal void ResetRuntimeState()
@@ -847,58 +847,37 @@ namespace UnityEngine
             ProfilerPropertyLayout = layoutKnown && Compat.MaterialScalarMemoryMeasured ? MeasureProfilerPropertyLayout() : null;
         }
 
-        (long Keys, long Words, bool MixedWords)? MeasureProfilerPropertyLayout()
+        ShaderProfilerLayout MeasureProfilerPropertyLayout()
         {
-            const int VectorWords = 4;
-            const int TextureKeys = 4;
-            const int TextureWords = 21;
             // Build the shader's existing lookup here so declared writes reuse it.
             if (PropertyLookup().Count != m_Properties.Count) return null;
-            long keys = 0, words = 0;
-            bool mixedWords = false, hasTextures = false;
+            var entries = new Dictionary<ShaderProfilerKey, int>();
             foreach (var property in m_Properties)
             {
+                int id = PropertyToID(property.Name);
                 switch (property.Type)
                 {
                     case ShaderPropertyType.Float:
                     case ShaderPropertyType.Range:
-                        keys++;
-                        words++;
-                        continue;
+                        entries[new ShaderProfilerKey(ShaderProfilerPropertyType.Float, id)] = 4;
+                        break;
                     case ShaderPropertyType.Int:
-                        keys++;
-                        words++;
+                        entries[new ShaderProfilerKey(ShaderProfilerPropertyType.Int, id)] = 4;
                         break;
                     case ShaderPropertyType.Color:
                     case ShaderPropertyType.Vector:
-                        keys++;
-                        words += VectorWords;
+                        entries[new ShaderProfilerKey(ShaderProfilerPropertyType.Vector, id)] = 16;
                         break;
                     case ShaderPropertyType.Texture:
-                        hasTextures = true;
-                        keys += TextureKeys;
-                        words += TextureWords;
+                        entries[new ShaderProfilerKey(ShaderProfilerPropertyType.Texture, id)] = 36;
+                        foreach (int companionId in TextureCompanionIds(id))
+                            entries[new ShaderProfilerKey(ShaderProfilerPropertyType.Vector, companionId)] = 16;
                         break;
                     default:
                         return null;
                 }
-                mixedWords = true;
             }
-            if (hasTextures && !TextureCompanionSlotsAreDistinct()) return null;
-            return (keys, words, mixedWords);
-        }
-
-        bool TextureCompanionSlotsAreDistinct()
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in m_Properties) names.Add(property.Name);
-            foreach (var property in m_Properties)
-            {
-                if (property.Type != ShaderPropertyType.Texture) continue;
-                foreach (var suffix in TextureCompanionSuffixes)
-                    if (names.Contains(property.Name + suffix)) return false;
-            }
-            return true;
+            return new ShaderProfilerLayout(entries);
         }
 
         /// <summary>The property flagged with <paramref name="flag"/> (MainTexture, MainColor), else
@@ -1079,6 +1058,65 @@ namespace UnityEngine
         public static Matrix4x4 GetGlobalMatrix(int nameID) => s_Globals.TryGetValue(nameID, out var v) && v is Matrix4x4 m ? m : Matrix4x4.identity;
 
         public static void WarmupAllShaders() => Unbound.Runtime.ShaderWarmup.PrepareAll();
+    }
+
+    internal enum ShaderProfilerPropertyType : byte
+    {
+        Float = 0,
+        Int = 1,
+        Vector = 2,
+        Matrix = 3,
+        Texture = 4,
+        ConstantBuffer = 5,
+        Buffer = 6,
+    }
+
+    internal readonly struct ShaderProfilerKey : IEquatable<ShaderProfilerKey>
+    {
+        internal readonly ShaderProfilerPropertyType Type;
+        internal readonly int NameId;
+
+        internal ShaderProfilerKey(ShaderProfilerPropertyType type, int nameId)
+        {
+            Type = type;
+            NameId = nameId;
+        }
+
+        public bool Equals(ShaderProfilerKey other) => Type == other.Type && NameId == other.NameId;
+        public override bool Equals(object obj) => obj is ShaderProfilerKey other && Equals(other);
+        public override int GetHashCode() => HashCode.Combine((int)Type, NameId);
+    }
+
+    /// <summary>Deduplicated initial material property storage layout for a shader
+    /// (Unity 6000.0.71f1, tests/projects/materialmemory and tests/projects/profilermemoryrest).</summary>
+    internal sealed class ShaderProfilerLayout
+    {
+        internal readonly Dictionary<ShaderProfilerKey, int> Entries;
+        internal readonly long TotalBytes;
+        internal readonly bool HasMaxType;
+        internal readonly ShaderProfilerPropertyType MaxType;
+
+        internal int KeyCount => Entries.Count;
+
+        internal ShaderProfilerLayout(Dictionary<ShaderProfilerKey, int> entries)
+        {
+            Entries = entries;
+            long total = 0;
+            bool hasMax = false;
+            ShaderProfilerPropertyType maxType = default;
+            foreach (var pair in entries)
+            {
+                total += pair.Value;
+                if (!hasMax || pair.Key.Type > maxType)
+                {
+                    maxType = pair.Key.Type;
+                    hasMax = true;
+                }
+            }
+            TotalBytes = total;
+            HasMaxType = hasMax;
+            MaxType = maxType;
+        }
     }
 
     internal sealed class ShaderPropertyInfo

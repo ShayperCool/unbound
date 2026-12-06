@@ -37,8 +37,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(8f, material.GetFloat("_Parameter"));
                 Assert.Equal(1864, Profiler.GetRuntimeMemorySizeLong(material));
                 var matrix = Matrix4x4.Translate(new Vector3(1, 2, 3));
-                material.SetMatrix("_UnmeasuredMatrix", matrix);
-                Assert.Equal(matrix, material.GetMatrix("_UnmeasuredMatrix"));
+                material.SetMatrix("_MeasuredMatrix", matrix);
+                Assert.Equal(matrix, material.GetMatrix("_MeasuredMatrix"));
+                Assert.Equal(2016, Profiler.GetRuntimeMemorySizeLong(material));
+                material.SetPropertyLock("_Parameter", true);
+                Assert.True(material.IsPropertyLocked("_Parameter"));
                 Assert.Equal(0, Profiler.GetRuntimeMemorySizeLong(material));
             }
             finally
@@ -68,8 +71,33 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void TextureCompanionCollisionAndNoPropertiesShadersAreMeasured()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string collideSource = "Shader \"Tests/MaterialMemoryCollide\" { Properties { _T (\"T\", 2D) = \"white\" {} _T_ST (\"ST\", Vector) = (1, 1, 0, 0) } SubShader { Pass {} } }";
+            const string noPropsSource = "Shader \"Tests/MaterialMemoryNoProps\" { SubShader { Pass {} } }";
+            var collideShader = CreateShader(collideSource, "Tests/MaterialMemoryCollide");
+            var noPropsShader = CreateShader(noPropsSource, "Tests/MaterialMemoryNoProps");
+            var collideMat = new Material(collideShader);
+            var noPropsMat = new Material(noPropsShader);
+            try
+            {
+                Assert.Equal(2096, Profiler.GetRuntimeMemorySizeLong(collideMat));
+                collideMat.SetFloat("_ColExtra", 1f);
+                Assert.Equal(2244, Profiler.GetRuntimeMemorySizeLong(collideMat));
+                Assert.Equal(1832, Profiler.GetRuntimeMemorySizeLong(noPropsMat));
+            }
+            finally
+            {
+                Object.DestroyImmediate(noPropsMat);
+                Object.DestroyImmediate(collideMat);
+                Object.DestroyImmediate(noPropsShader);
+                Object.DestroyImmediate(collideShader);
+            }
+        }
+
         [Theory]
-        [InlineData("Shader \"Tests/MaterialMemory\" { Properties { _T (\"T\", 2D) = \"white\" {} _T_ST (\"ST\", Vector) = (1, 1, 0, 0) } SubShader { Pass {} } }")]
         [InlineData("Shader \"Tests/MaterialMemory\" { SubShader { Pass { HLSLPROGRAM\n#if 0\nProperties { _Bogus (\"Bogus\", Float) = 1 }\n#endif\nENDHLSL\n} } }")]
         public void AnAmbiguousPropertyLayoutDoesNotReportAnEstimatedSize(string source)
         {
@@ -394,6 +422,81 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(emptyMaterial);
                 Object.DestroyImmediate(floatShader);
                 Object.DestroyImmediate(emptyShader);
+            }
+        }
+
+        [Fact]
+        public void VariantsKeywordsPassesSwapsAndPersistentAssetsFollowMeasuredRules()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string richSource = "Shader \"Tests/MaterialMemoryRich\" { Properties { _F (\"F\", Float) = 1 _I (\"I\", Integer) = 2 _C (\"C\", Color) = (1,0,0,1) _V (\"V\", Vector) = (1,2,3,4) _T (\"T\", 2D) = \"white\" {} } SubShader { Pass {} } }";
+            const string pairSource = "Shader \"Tests/MaterialMemoryPair\" { Properties { _F (\"F\", Float) = 1 _G (\"G\", Float) = 2 } SubShader { Pass {} } }";
+            const string richDecls = "{\"found\":true,\"builtin\":false,\"subshaders_known\":true,\"keywords_known\":true,\"transient\":false,\"reason\":\"\",\"subshaders\":[],\"keywords\":[{\"name\":\"_FEAT_A\",\"local\":true,\"dynamic\":false}]}";
+            const string pairDecls = "{\"found\":true,\"builtin\":false,\"subshaders_known\":true,\"keywords_known\":true,\"transient\":false,\"reason\":\"\",\"subshaders\":[],\"keywords\":[]}";
+            ShaderDeclarations.ResetForTests();
+            ShaderDeclarations.s_FrameForTests = 1;
+            ShaderDeclarations.s_CallForTests = (_, json) => json.Contains("Tests/MaterialMemoryRich", StringComparison.Ordinal) ? richDecls : pairDecls;
+            var richShader = CreateShader(richSource, "Tests/MaterialMemoryRich");
+            var pairShader = CreateShader(pairSource, "Tests/MaterialMemoryPair");
+            var mat = new Material(richShader);
+            var variant = new Material(mat);
+            Material persistent = null;
+            try
+            {
+                Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.SetFloat("_Extra", 1f);
+                Assert.Equal(2508, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.shader = pairShader;
+                Assert.Equal(2304, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.shader = richShader;
+                Assert.Equal(2492, Profiler.GetRuntimeMemorySizeLong(mat));
+
+                mat.EnableKeyword("_FEAT_A");
+                Assert.Equal(2532, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.EnableKeyword("_LONG_UNKNOWN_KEYWORD_EXCEEDING_31_BYTES_01234");
+                Assert.Equal(2532 + 80 + 94, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.DisableKeyword("_LONG_UNKNOWN_KEYWORD_EXCEEDING_31_BYTES_01234");
+                Assert.Equal(2532 + 80, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.SetShaderPassEnabled("Pass1", false);
+                Assert.Equal(2532 + 84, Profiler.GetRuntimeMemorySizeLong(mat));
+                mat.SetOverrideTag("RenderType", "Transparent");
+                Assert.Equal(2532 + 84, Profiler.GetRuntimeMemorySizeLong(mat));
+
+                variant.parent = mat;
+                Assert.Equal(1416, Profiler.GetRuntimeMemorySizeLong(variant));
+                _ = variant.GetFloat("_F");
+                Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(variant));
+                variant.SetFloat("_F", 9f);
+                variant.RevertPropertyOverride("_F");
+                Assert.Equal(1416, Profiler.GetRuntimeMemorySizeLong(variant));
+                _ = variant.GetFloat("_F");
+                Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(variant));
+                variant.parent = null;
+                Assert.Equal(2272, Profiler.GetRuntimeMemorySizeLong(variant));
+
+                persistent = new Material(richShader);
+                persistent.IsPersistentAsset = true;
+                persistent.OnBecamePersistentAsset();
+                Assert.Equal(608, Profiler.GetRuntimeMemorySizeLong(persistent));
+                _ = persistent.GetFloat("_F");
+                Assert.Equal(1244, Profiler.GetRuntimeMemorySizeLong(persistent));
+                persistent.SetFloat("_AssetExtra", 1f);
+                Assert.Equal(1260, Profiler.GetRuntimeMemorySizeLong(persistent));
+            }
+            finally
+            {
+                if (persistent != null)
+                {
+                    persistent.IsPersistentAsset = false;
+                    Object.DestroyImmediate(persistent);
+                }
+                Object.DestroyImmediate(variant);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(pairShader);
+                Object.DestroyImmediate(richShader);
+                ShaderDeclarations.s_CallForTests = null;
+                ShaderDeclarations.s_FrameForTests = null;
+                ShaderDeclarations.ResetForTests();
             }
         }
 

@@ -3398,6 +3398,7 @@ namespace Unbound.Runtime
             file.Objects[fileId] = o;
             RegisterObject(file.Guid, fileId, o);
             o.IsPersistentAsset = true;
+            if (o is Material material) material.OnBecamePersistentAsset();
             RecordFileRoles(file);
         }
 

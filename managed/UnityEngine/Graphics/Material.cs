@@ -240,7 +240,7 @@ namespace UnityEngine
             internal bool m_InheritKeywords;
             internal SavedSheet m_Sheet;
             internal int? m_ProfilerLayoutVersion;
-            internal HashSet<int> m_ProfilerAddedFloats;
+            internal ProfilerExtraState m_ProfilerState;
             internal ProfilerStorage m_ProfilerStorage;
             internal Material m_ProfilerBlockSource;
         }
@@ -251,12 +251,7 @@ namespace UnityEngine
         Shader m_Shader
         {
             get => m_State.m_Shader;
-            set
-            {
-                if (m_State.m_ProfilerLayoutVersion.HasValue && !ReferenceEquals(m_State.m_Shader, value))
-                    StopMeasuringPropertyStorage();
-                m_State.m_Shader = value;
-            }
+            set => m_State.m_Shader = value;
         }
         /// <summary>The shader the Editor gives a material whose shader reference does not load.</summary>
         static Shader ErrorShader => Shader.Find("Hidden/InternalErrorShader");
@@ -423,7 +418,7 @@ namespace UnityEngine
         /// (<see cref="ForgetScriptNamesOutsideShader"/>).</summary>
         public Material(Material source) : this(source, measureProfilerAllocation: true) => ForgetScriptNamesOutsideShader();
 
-        internal Material(Material source, bool measureProfilerAllocation, bool copyLocks = false)
+        internal Material(Material source, bool measureProfilerAllocation, bool copyLocks = false, bool pendingProfiler = false)
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
             source.Inherit();
@@ -448,8 +443,8 @@ namespace UnityEngine
             m_InheritedVersion = source.m_InheritedVersion;
             // A plain runtime copy starts with its own declared property storage. The source's
             // appended scalar reservation does not carry over (tests/projects/materialmemory).
-            if (measureProfilerAllocation && source.TryGetProfilerPropertyLayout(out _))
-                StartMeasuringPropertyStorage();
+            if (measureProfilerAllocation)
+                StartMeasuringCopiedMaterial(source, pendingProfiler);
         }
 
         [global::System.@ObsoleteAttribute("Creating materials from shader source string is no longer supported. Use Shader assets instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
@@ -515,7 +510,7 @@ namespace UnityEngine
 
         internal Object CloneObject()
         {
-            var clone = new Material(this, measureProfilerAllocation: true, copyLocks: true);
+            var clone = new Material(this, measureProfilerAllocation: true, copyLocks: true, pendingProfiler: true);
             clone.ForgetScriptNamesOutsideShader();
             if (clone.m_State.m_ProfilerLayoutVersion.HasValue)
                 clone.m_State.m_ProfilerStorage = ProfilerStorage.Pending;
@@ -569,8 +564,10 @@ namespace UnityEngine
                         m_Sheet.Fill(m_Shader);
                     }
                 }
-                bool changed = value != m_Shader;
+                var previousShader = m_Shader;
+                bool changed = value != previousShader;
                 m_Shader = value;
+                if (changed) RecordProfilerShaderSwap(previousShader, value);
                 // A model's material owes the validation of the Editor's own editors only; a loaded
                 // asset is validated by the new shader's editor as the shader is set (below).
                 if (changed && PendingEditorValidation == PendingValidation.Imported && !MaterialValidation.UsesBuiltinEditor(value))
@@ -906,7 +903,7 @@ namespace UnityEngine
                 else if (oldParent == null)
                 {
                     m_Parent = nextParent;
-                    StopMeasuringPropertyStorage();
+                    ClearProfilerPropertyStorage();
                     m_Own = Differences(nextParent);
                     PruneSheetTo(m_Own);
                     m_State.m_OwnSerialized = SerializedDifferences(nextParent);
@@ -925,6 +922,7 @@ namespace UnityEngine
                     // Reparenting an existing variant keeps its override set, m_Sheet, and m_ModifiedSerializedProperties
                     // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave material-variants).
                     m_Parent = nextParent;
+                    ClearProfilerPropertyStorage();
                 }
                 m_InheritedVersion = -1;
                 MarkDirty();
@@ -1134,6 +1132,7 @@ namespace UnityEngine
         public void RevertPropertyOverride(int nameID)
         {
             if (m_Parent == null || m_Own == null || !m_Own.Remove(nameID)) return;
+            ClearProfilerPropertyStorage();
             RemoveFromSheet(nameID);
             m_ScriptSet.Remove(nameID);
             m_InheritedVersion = -1;
@@ -1149,12 +1148,14 @@ namespace UnityEngine
         public void RevertAllPropertyOverrides()
         {
             if (m_Parent == null || m_Own == null) return;
+            bool hadOverrides = m_Own.Count > 0 || m_State.m_OwnSerialized != MaterialSerializedProperty.None;
             foreach (var id in m_Own) m_ScriptSet.Remove(id);
             m_Own.Clear();
             m_Sheet = null;
             m_State.m_OwnSerialized = MaterialSerializedProperty.None;
             m_InheritQueue = m_InheritFlags = true;
             m_InheritedVersion = -1;
+            if (hadOverrides) ClearProfilerPropertyStorage();
             Inherit();
             MarkDirty();
         }
@@ -1300,7 +1301,7 @@ namespace UnityEngine
             OwnKeywords();
             if (m_Keywords.Add(keyword))
             {
-                StopMeasuringPropertyStorage();
+                RecordProfilerEnableKeyword(keyword);
                 MarkDirty();
             }
         }
@@ -1308,7 +1309,11 @@ namespace UnityEngine
         public void DisableKeyword(string keyword)
         {
             OwnKeywords();
-            if (m_Keywords.Remove(keyword)) MarkDirty();
+            if (m_Keywords.Remove(keyword))
+            {
+                RecordProfilerDisableKeyword(keyword);
+                MarkDirty();
+            }
         }
 
         /// <summary>Whether a keyword its shader declares is on: a name a known space does not
@@ -1346,7 +1351,7 @@ namespace UnityEngine
             // GPU-driven rendering keeps whether the motion vectors pass is enabled.
             if (changed)
             {
-                StopMeasuringPropertyStorage();
+                RecordProfilerPassToggle(passName, enabled);
                 ObjectDispatch.Changed(this);
             }
         }
@@ -1449,11 +1454,7 @@ namespace UnityEngine
         public void SetOverrideTag(string tag, string val)
         {
             if (string.IsNullOrEmpty(val)) m_Tags.Remove(tag);
-            else
-            {
-                m_Tags[tag] = val;
-                StopMeasuringPropertyStorage();
-            }
+            else m_Tags[tag] = val;
         }
 
         /// <summary>
@@ -1737,17 +1738,17 @@ namespace UnityEngine
         public void SetFloat(string name, float value) => SetFloat(Shader.PropertyToID(name), value);
 
         public void SetBuffer(string name, ComputeBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, ComputeBuffer value) => SetBufferObject(nameID, value);
+        public void SetBuffer(int nameID, ComputeBuffer value) => SetBufferObject(nameID, value, isConstant: false);
         public void SetBuffer(string name, GraphicsBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferObject(nameID, value);
+        public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferObject(nameID, value, isConstant: false);
         public void SetConstantBuffer(string name, ComputeBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferObject(nameID, value, offset);
+        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset);
         public void SetConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferObject(nameID, value, offset);
+        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset);
 
         static bool s_WarnedBufferOffset;
 
-        void SetBufferObject(int nameID, object buffer, int offset = 0)
+        void SetBufferObject(int nameID, object buffer, bool isConstant, int offset = 0)
         {
             if (offset != 0 && !s_WarnedBufferOffset)
             {
@@ -1756,7 +1757,8 @@ namespace UnityEngine
             }
             if (buffer == null) m_Buffers.Remove(nameID);
             else m_Buffers[nameID] = buffer;
-            StopMeasuringPropertyStorage();
+            RealizeProfilerPropertyStorage();
+            RecordProfilerPropertyWrite(nameID, isConstant ? ShaderProfilerPropertyType.ConstantBuffer : ShaderProfilerPropertyType.Buffer);
             MarkDirty();
         }
 
@@ -1779,7 +1781,7 @@ namespace UnityEngine
                 && (m_Parent == null || m_Own?.Contains(nameID) == true);
             m_RawBindings.Remove(nameID);
             m_Floats[nameID] = value;
-            RecordProfilerPropertyWrite(nameID, ShaderPropertyType.Float);
+            RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Float);
             ScriptSet(nameID);
             m_State.m_ValidatedFloats?.Remove(nameID);
             if (PendingEditorValidation != PendingValidation.None)
@@ -1823,7 +1825,7 @@ namespace UnityEngine
         {
             TouchSheet();
             m_Ints[nameID] = value;
-            RecordProfilerPropertyWrite(nameID, ShaderPropertyType.Int);
+            RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Int);
             ScriptSet(nameID);
             MarkDirty();
         }
@@ -1853,7 +1855,7 @@ namespace UnityEngine
                 var slot = Slot(texture);
                 slot.Scale = new Vector2(value.x, value.y);
                 slot.Offset = new Vector2(value.z, value.w);
-                StopMeasuringPropertyStorage();
+                RecordProfilerTextureWrite(texture);
                 ValidateDeferredEditor();
                 MarkDirty();
                 return;
@@ -1861,7 +1863,7 @@ namespace UnityEngine
             m_RawBindings.Remove(nameID);
             m_Vectors[nameID] = value;
             m_VectorsAfterTexture.Add(nameID);
-            RecordProfilerPropertyWrite(nameID, ShaderPropertyType.Vector);
+            RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Vector);
             ScriptSet(nameID);
             ValidateDeferredEditor();
             MarkDirty();
@@ -1893,7 +1895,7 @@ namespace UnityEngine
         {
             TouchSheet();
             m_Matrices[nameID] = value;
-            StopMeasuringPropertyStorage();
+            RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Matrix);
             ScriptSet(nameID);
             MarkDirty();
         }
@@ -1927,10 +1929,7 @@ namespace UnityEngine
             slot.ElementBinding = elementBinding;
             m_VectorsAfterTexture.Remove(HdrDecode.IdOf(nameID));
             if (profileAccess)
-            {
-                if (elementBinding) StopMeasuringPropertyStorage();
-                else RecordProfilerPropertyWrite(nameID, ShaderPropertyType.Texture);
-            }
+                RecordProfilerTextureWrite(nameID);
             ScriptSetTexture(nameID);
             ValidateDeferredEditor();
             MarkDirty();
@@ -2010,7 +2009,7 @@ namespace UnityEngine
             TouchSheet();
             ScriptSetScaleOffset(nameID);
             Slot(nameID).Offset = value;
-            StopMeasuringPropertyStorage();
+            RecordProfilerTextureWrite(nameID);
             MarkDirty();
         }
 
@@ -2021,7 +2020,7 @@ namespace UnityEngine
             TouchSheet();
             ScriptSetScaleOffset(nameID);
             Slot(nameID).Scale = value;
-            StopMeasuringPropertyStorage();
+            RecordProfilerTextureWrite(nameID);
             MarkDirty();
         }
 
@@ -2147,7 +2146,7 @@ namespace UnityEngine
             PropertyArrays.Set(m_Arrays, nameID, values);
             // A property of the material from here on, not an override of a variant (unmeasured).
             if (Compat.MaterialScriptNamesMeasured) m_ScriptSet.Add(nameID);
-            StopMeasuringPropertyStorage();
+            RecordProfilerArrayWrite<T>(nameID, values.Count);
             MarkDirty();
         }
 
@@ -2159,6 +2158,7 @@ namespace UnityEngine
             m_Tags.Clear();
             CopyProperties(saved);
             m_Shader = saved.m_Shader;
+            StopMeasuringPropertyStorage();
             m_State.m_UnresolvedShader = saved.m_State.m_UnresolvedShader;
             m_DoubleSidedGI = saved.m_DoubleSidedGI;
             if (Compat.MaterialReloadWrappersMeasured)
@@ -2192,6 +2192,7 @@ namespace UnityEngine
             mat.Inherit();
             Inherit();
             if (mat == this) return;
+            var snap = CaptureProfilerCopySnapshot(mat);
             // The material keeps its shader and the reference its data holds for it
             // (tests/projects/missingshader saved_after.copy_*).
             var shaderBefore = m_Shader;
@@ -2200,6 +2201,7 @@ namespace UnityEngine
             CopyFrom(mat);
             m_Shader = shaderBefore;
             m_State.m_UnresolvedShader = referenceBefore;
+            ApplyProfilerCopyPropertiesFrom(mat, snap);
         }
 
         /// <summary><see cref="CopyPropertiesFromMaterial"/> for Unbound's own materials made from
@@ -2497,7 +2499,7 @@ namespace UnityEngine
             if (m_Parent != null)
                 Unbound.Runtime.Stubs.Ignored("Material.CopyMatchingPropertiesFromMaterial into a material variant",
                     "copies the values without making them overrides: a later change of the parent can replace them");
-            StopMeasuringPropertyStorage();
+            RecordProfilerCopyMatchingPropertiesFrom(mat);
             bool Declares(int id) => Declared(id) != null;
             foreach (var p in mat.m_Floats) if (Declares(p.Key)) m_Floats[p.Key] = p.Value;
             foreach (var p in mat.m_Ints) if (Declares(p.Key)) m_Ints[p.Key] = p.Value;
@@ -2640,16 +2642,24 @@ namespace UnityEngine
             m_CustomRenderQueue = body.Int("m_CustomRenderQueue", -1);
             m_SerializedQueue = m_CustomRenderQueue;
             var keywords = body.Str("m_ShaderKeywords");
+            bool hasLegacyKeywords = !string.IsNullOrWhiteSpace(keywords);
             foreach (var k in keywords.Split(' ', StringSplitOptions.RemoveEmptyEntries)) m_Keywords.Add(k);
             // Keywords the shader does not declare are kept too (shaderKeywords lists them), as
             // often and as empty as the lists have them.
             var listed = new HashSet<string>(StringComparer.Ordinal);
+            List<string> yamlValidKeywords = null;
+            List<string> yamlInvalidKeywords = null;
             foreach (var list in new[] { "m_ValidKeywords", "m_InvalidKeywords" })
                 foreach (var k in body.Get(list)?.Seq() ?? Array.Empty<YNode>())
                 {
                     if (k.Kind != YKind.Scalar) continue;
                     if (k.Scalar.Length == 0 || !listed.Add(k.Scalar)) m_KeywordExtras.Add(k.Scalar);
-                    else m_Keywords.Add(k.Scalar);
+                    else
+                    {
+                        m_Keywords.Add(k.Scalar);
+                        if (list == "m_ValidKeywords") (yamlValidKeywords ??= new List<string>()).Add(k.Scalar);
+                        else (yamlInvalidKeywords ??= new List<string>()).Add(k.Scalar);
+                    }
                 }
             foreach (var pass in body.Get("disabledShaderPasses")?.Seq() ?? Array.Empty<YNode>())
                 if (pass.Kind == YKind.Scalar && pass.Scalar.Length > 0)
@@ -2728,6 +2738,8 @@ namespace UnityEngine
             // A material sub-asset of an imported model: made by its importer.
             if (body.Get("m_UnboundMaterialImport") is YNode import && import.Kind == YKind.Map)
                 ModelMaterialImport.Apply(this, import, resolver);
+            else
+                StartMeasuringSerializedMaterial(yamlValidKeywords, yamlInvalidKeywords, hasLegacyKeywords);
         }
 
         /// <summary>

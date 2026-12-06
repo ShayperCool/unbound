@@ -529,13 +529,25 @@ namespace Unbound.Runtime
             return false;
         }
 
+        static bool HasShaderDeclaration(string source)
+        {
+            var declaration = s_Name.Match(source);
+            if (!declaration.Success) return false;
+            var token = s_QueueScan.Match(source, declaration.Index + declaration.Length);
+            return token.Success && token.Length == 1 && source[token.Index] == '{';
+        }
+
         internal static List<ShaderPropertyInfo> Properties(string source) => Properties(source, out _);
 
         internal static List<ShaderPropertyInfo> Properties(string source, out bool layoutKnown)
         {
             var list = new List<ShaderPropertyInfo>();
             var block = PropertiesBlock(source, out int opening, out layoutKnown);
-            if (block == null) return list;
+            if (block == null)
+            {
+                layoutKnown = HasShaderDeclaration(source);
+                return list;
+            }
             layoutKnown &= IsShaderPropertiesBlock(source, opening);
             int parsedThrough = 0;
             foreach (Match m in s_Property.Matches(block))
