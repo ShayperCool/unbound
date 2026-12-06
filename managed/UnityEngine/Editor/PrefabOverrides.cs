@@ -256,7 +256,7 @@ namespace Unbound.Runtime
                 case GameObject go:
                     go.m_Name = node.Str("m_Name");
                     go.m_Layer = node.Int("m_Layer");
-                    go.m_Tag = node.Str("m_TagString", "Untagged");
+                    go.AssignSerializedTag(node.Str("m_TagString", "Untagged"));
                     go.m_NavMeshLayer = (uint)node.Long("m_NavMeshLayer");
                     go.m_StaticEditorFlags = (uint)node.Long("m_StaticEditorFlags");
                     bool active = node.Bool("m_IsActive", true);
