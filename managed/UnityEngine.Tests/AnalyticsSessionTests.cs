@@ -103,9 +103,10 @@ namespace UnityEngine.Tests
             Assert.NotEqual(user, AnalyticsSessionInfo.userId);
         }
 
-        /// <summary>With services enabled in the project's settings (unmeasured), a script's use of
-        /// the session or of RemoteSettings, subscribing included, reports it; the session every
-        /// Play mode starts does not.</summary>
+        /// <summary>On unmeasured releases, with services enabled in the project's settings, a
+        /// script's use of the session or of RemoteSettings, subscribing included, reports it;
+        /// on measured 6000.0 offline unbound projects, AnalyticsSessionInfo is supported (with
+        /// identityToken matching userId) while RemoteSettings still reports unsupported.</summary>
         [Fact]
         public void ServicesEnabledIsReportedOnUseNotAtTheSessionStart()
         {
@@ -118,52 +119,78 @@ namespace UnityEngine.Tests
             EditorServiceSettings.Configured = true;
             try
             {
-                int before = Hits(member);
-                AnalyticsSessionInfo.BeginPlaySession();
-                Assert.Equal(before, Hits(member));
-                _ = AnalyticsSessionInfo.sessionId;
-                Assert.Equal(before + 1, Hits(member));
-                // Subscribing alone is a use: such a script waits for events that never come.
-                AnalyticsSessionInfo.SessionStateChanged onState = (state, id, elapsed, changed) => { };
-                AnalyticsSessionInfo.sessionStateChanged += onState;
-                AnalyticsSessionInfo.sessionStateChanged -= onState;
-                Assert.Equal(before + 2, Hits(member));
-                AnalyticsSessionInfo.IdentityTokenChanged onToken = token => { };
-                AnalyticsSessionInfo.identityTokenChanged += onToken;
-                AnalyticsSessionInfo.identityTokenChanged -= onToken;
-                Assert.Equal(before + 3, Hits(member));
-                int remoteBefore = Hits(remote);
-                RemoteSettings.UpdatedEventHandler onUpdate = () => { };
-                RemoteSettings.Updated += onUpdate;
-                RemoteSettings.Updated -= onUpdate;
-                Assert.Equal(remoteBefore + 1, Hits(remote));
-                Action onFetch = () => { };
-                RemoteSettings.BeforeFetchFromServer += onFetch;
-                RemoteSettings.BeforeFetchFromServer -= onFetch;
-                Assert.Equal(remoteBefore + 2, Hits(remote));
-                Action<bool, bool, int> onCompleted = (server, changed, response) => { };
-                RemoteSettings.Completed += onCompleted;
-                RemoteSettings.Completed -= onCompleted;
-                Assert.Equal(remoteBefore + 3, Hits(remote));
-                // Removing is not a use.
-                RemoteSettings.Completed -= onCompleted;
-                AnalyticsSessionInfo.identityTokenChanged -= onToken;
-                Assert.Equal(remoteBefore + 3, Hits(remote));
-                Assert.Equal(before + 3, Hits(member));
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    int before = Hits(member);
+                    AnalyticsSessionInfo.BeginPlaySession();
+                    Assert.Equal(before, Hits(member));
+                    _ = AnalyticsSessionInfo.sessionId;
+                    Assert.Equal(before + 1, Hits(member));
+                    // Subscribing alone is a use: such a script waits for events that never come.
+                    AnalyticsSessionInfo.SessionStateChanged onState = (state, id, elapsed, changed) => { };
+                    AnalyticsSessionInfo.sessionStateChanged += onState;
+                    AnalyticsSessionInfo.sessionStateChanged -= onState;
+                    Assert.Equal(before + 2, Hits(member));
+                    AnalyticsSessionInfo.IdentityTokenChanged onToken = token => { };
+                    AnalyticsSessionInfo.identityTokenChanged += onToken;
+                    AnalyticsSessionInfo.identityTokenChanged -= onToken;
+                    Assert.Equal(before + 3, Hits(member));
+                    int remoteBefore = Hits(remote);
+                    RemoteSettings.UpdatedEventHandler onUpdate = () => { };
+                    RemoteSettings.Updated += onUpdate;
+                    RemoteSettings.Updated -= onUpdate;
+                    Assert.Equal(remoteBefore + 1, Hits(remote));
+                    Action onFetch = () => { };
+                    RemoteSettings.BeforeFetchFromServer += onFetch;
+                    RemoteSettings.BeforeFetchFromServer -= onFetch;
+                    Assert.Equal(remoteBefore + 2, Hits(remote));
+                    Action<bool, bool, int> onCompleted = (server, changed, response) => { };
+                    RemoteSettings.Completed += onCompleted;
+                    RemoteSettings.Completed -= onCompleted;
+                    Assert.Equal(remoteBefore + 3, Hits(remote));
+                    // Removing is not a use.
+                    RemoteSettings.Completed -= onCompleted;
+                    AnalyticsSessionInfo.identityTokenChanged -= onToken;
+                    Assert.Equal(remoteBefore + 3, Hits(remote));
+                    Assert.Equal(before + 3, Hits(member));
+                }
+
+                // On measured 6000.0 offline unbound projects, AnalyticsSessionInfo is supported
+                // and exposes identityToken == userId, while RemoteSettings still reports unsupported.
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    int sessionBefore = Hits(member);
+                    int remoteBefore = Hits(remote);
+                    AnalyticsSessionInfo.BeginPlaySession();
+                    Assert.Equal(AnalyticsSessionInfo.userId, AnalyticsSessionInfo.identityToken);
+                    Assert.Matches("^[0-9a-f]{32}$", AnalyticsSessionInfo.identityToken);
+                    Assert.Equal(sessionBefore, Hits(member));
+                    _ = RemoteSettings.GetInt("k", 5);
+                    Assert.Equal(remoteBefore + 1, Hits(remote));
+                }
+
                 EditorServiceSettings.Configured = false;
+                int afterDisableSession = Hits(member);
+                int afterDisableRemote = Hits(remote);
                 _ = AnalyticsSessionInfo.sessionId;
-                AnalyticsSessionInfo.sessionStateChanged += onState;
-                AnalyticsSessionInfo.sessionStateChanged -= onState;
-                AnalyticsSessionInfo.identityTokenChanged += onToken;
-                AnalyticsSessionInfo.identityTokenChanged -= onToken;
-                RemoteSettings.Updated += onUpdate;
-                RemoteSettings.Updated -= onUpdate;
-                RemoteSettings.BeforeFetchFromServer += onFetch;
-                RemoteSettings.BeforeFetchFromServer -= onFetch;
-                RemoteSettings.Completed += onCompleted;
-                RemoteSettings.Completed -= onCompleted;
-                Assert.Equal(before + 3, Hits(member));
-                Assert.Equal(remoteBefore + 3, Hits(remote));
+                Assert.Equal("", AnalyticsSessionInfo.identityToken);
+                AnalyticsSessionInfo.SessionStateChanged onState2 = (state, id, elapsed, changed) => { };
+                AnalyticsSessionInfo.sessionStateChanged += onState2;
+                AnalyticsSessionInfo.sessionStateChanged -= onState2;
+                AnalyticsSessionInfo.IdentityTokenChanged onToken2 = token => { };
+                AnalyticsSessionInfo.identityTokenChanged += onToken2;
+                AnalyticsSessionInfo.identityTokenChanged -= onToken2;
+                RemoteSettings.UpdatedEventHandler onUpdate2 = () => { };
+                RemoteSettings.Updated += onUpdate2;
+                RemoteSettings.Updated -= onUpdate2;
+                Action onFetch2 = () => { };
+                RemoteSettings.BeforeFetchFromServer += onFetch2;
+                RemoteSettings.BeforeFetchFromServer -= onFetch2;
+                Action<bool, bool, int> onCompleted2 = (server, changed, response) => { };
+                RemoteSettings.Completed += onCompleted2;
+                RemoteSettings.Completed -= onCompleted2;
+                Assert.Equal(afterDisableSession, Hits(member));
+                Assert.Equal(afterDisableRemote, Hits(remote));
             }
             finally
             {

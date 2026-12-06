@@ -950,6 +950,12 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.Analytics.PerformanceReportingSettings"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.Android.Extensions",
       "status": "static",
       "type": "UnityEditor.Android.AndroidExternalToolsSettings"
@@ -1619,6 +1625,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "static",
       "type": "UnityEditor.EditorAnalytics"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.EditorAnalyticsSessionInfo"
     },
     {
       "category": "class",
@@ -4379,6 +4391,12 @@
       "module": "UnityEngine.UnityAnalyticsCommonModule",
       "status": "open-generic",
       "type": "UnityEngine.Analytics.IAnalytic+DataList`1"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.PerformanceReportingModule",
+      "status": "static",
+      "type": "UnityEngine.Analytics.PerformanceReporting"
     },
     {
       "category": "component",

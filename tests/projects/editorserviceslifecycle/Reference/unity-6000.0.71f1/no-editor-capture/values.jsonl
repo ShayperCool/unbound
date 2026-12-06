@@ -1,0 +1,12 @@
+{"k":"crash.enabled.init","v":false}
+{"k":"crash.enabled.afterTrue","v":false}
+{"k":"perf.enabled.init","v":true}
+{"k":"edPerfSettings.enabled","v":false}
+{"k":"analytics.initOnStartup","v":false}
+{"k":"edSettings.initOnStartup","v":false}
+{"k":"analytics.enabled","v":true}
+{"k":"analytics.eventBeforeResume","v":"Ok"}
+{"k":"analytics.resume","v":"Ok"}
+{"k":"analytics.eventAfterResume","v":"Ok"}
+{"k":"analytics.flush","v":"Ok"}
+{"k":"complete","v":true}
