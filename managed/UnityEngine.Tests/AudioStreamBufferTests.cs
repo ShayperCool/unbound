@@ -287,17 +287,32 @@ namespace UnityEngine.Tests
         {
             var clip = Clip(frames: 36000, channels: 2, format: AudioCompressionFormat.Vorbis);
             var s1 = Source(clip); var s2 = Source(clip);
-            // Natural completion releases buffer.
+            // Natural completion keeps loadState Loaded until the next audio update releases it.
             s1.Play();
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
             m_Backend.AdvanceClock(1.0);
             Assert.False(s1.isPlaying);
+            Assert.Equal(36000, s1.timeSamples);
+            Assert.True(s1.time > 0f);
+            Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
+            AudioSystem.Update();
+            Assert.False(s1.isPlaying);
+            Assert.Equal(0, s1.timeSamples);
+            Assert.Equal(0f, s1.time);
             Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
 
-            // PlayOneShot natural completion releases buffer.
+            // PlayOneShot completion releases loadState on the first update while isPlaying stays true
+            // for one frontier buffer and turns false on the following update.
             s1.PlayOneShot(clip);
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
             m_Backend.AdvanceClock(1.0);
+            Assert.True(s1.isPlaying);
+            Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
+            AudioSystem.Update();
+            Assert.True(s1.isPlaying);
+            Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
+            m_Backend.AdvanceClock(1024.0 / 48000.0);
+            AudioSystem.Update();
             Assert.False(s1.isPlaying);
             Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
 
@@ -306,9 +321,11 @@ namespace UnityEngine.Tests
             m_Backend.AdvanceClock(0.2);
             s2.Play();
             m_Backend.AdvanceClock(0.6);
+            AudioSystem.Update();
             Assert.False(s1.isPlaying); Assert.True(s2.isPlaying);
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
             m_Backend.AdvanceClock(0.4);
+            AudioSystem.Update();
             Assert.False(s2.isPlaying);
             Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
 
@@ -317,14 +334,16 @@ namespace UnityEngine.Tests
             s2.Play();
             s2.SetScheduledEndTime(m_Backend.DspTime + 0.1);
             m_Backend.AdvanceClock(0.2);
+            AudioSystem.Update();
             Assert.True(s1.isPlaying); Assert.False(s2.isPlaying);
             Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
             s1.Stop();
         }
         [Fact]
-        public void SeekRestorationPersistsAcrossCompletionAndClearsOnStop()
+        public void SeekRestorationPersistsAcrossCompletionAndClearsOnStopOrClipReplacement()
         {
             var clip = Clip(frames: 36000, channels: 2);
+            var replacement = Clip(frames: 4000, channels: 2, stream: false);
             var source = Source(clip);
             source.timeSamples = 31904;
             Assert.Equal(31904, source.timeSamples);
@@ -332,6 +351,11 @@ namespace UnityEngine.Tests
             source.Play();
             Assert.True(source.time > 0f);
             m_Backend.AdvanceClock(0.2);
+            // Before the next audio update, timeSamples holds the completed end and time is still non-zero.
+            Assert.False(source.isPlaying);
+            Assert.Equal(36000, source.timeSamples);
+            Assert.True(source.time > 0f);
+            AudioSystem.Update();
             Assert.False(source.isPlaying);
             Assert.Equal(31904, source.timeSamples);
             Assert.Equal(0f, source.time);
@@ -343,9 +367,20 @@ namespace UnityEngine.Tests
             source.Play();
             source.timeSamples = 31904;
             m_Backend.AdvanceClock(0.2);
+            AudioSystem.Update();
             Assert.False(source.isPlaying);
             Assert.Equal(31904, source.timeSamples);
             Assert.Equal(0f, source.time);
+            // Replacing source.clip after completion clears the saved seek so the new clip starts at 0.
+            source.clip = replacement;
+            Assert.Equal(0, source.timeSamples);
+            Assert.Equal(0f, source.time);
+            source.Play();
+            Assert.True(source.isPlaying);
+            Assert.Equal(0, source.timeSamples);
+            m_Backend.AdvanceClock(1024.0 / 48000.0);
+            Assert.True(source.isPlaying);
+            Assert.Equal(1024, source.timeSamples);
         }
         [Fact]
         public void NegativePitchIsIgnoredForCompressedNonDecompressOnLoadClips()
@@ -376,6 +411,37 @@ namespace UnityEngine.Tests
                 m_Backend.AdvanceClock(1024.0 / 48000.0);
                 Assert.Equal(1024, pre.timeSamples);
 
+                // Cross-format PlayOneShot: PCM one-shot on a compressed-clip source with pre-assigned
+                // negative pitch logs the SetPitch warning and plays forward at +1x.
+                logs.Clear();
+                var pcmShort = Clip(frames: 23999, channels: 2, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.PCM);
+                var crossA = Source(null);
+                crossA.pitch = -2f;
+                crossA.clip = vorbisStream;
+                crossA.PlayOneShot(pcmShort);
+                Assert.Contains(logs, m => m.Contains("Attempt to set pitch to a negative value"));
+                Assert.Equal(1f, m_Backend.ParamsOf(crossA.Handle).Pitch);
+                m_Backend.AdvanceClock(0.6);
+                AudioSystem.Update();
+                m_Backend.AdvanceClock(1024.0 / 48000.0);
+                AudioSystem.Update();
+                Assert.False(crossA.isPlaying);
+
+                // Cross-format PlayOneShot: compressed one-shot on a PCM-clip source with negative pitch
+                // logs no warning and stalls silently instead of playing backward.
+                logs.Clear();
+                var vorbisShort = Clip(frames: 11265, channels: 2, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.Vorbis);
+                var crossB = Source(pcmShort);
+                crossB.pitch = -2f;
+                crossB.PlayOneShot(vorbisShort);
+                Assert.Empty(logs);
+                Assert.Equal(-2f, m_Backend.ParamsOf(crossB.Handle).Pitch);
+                m_Backend.AdvanceClock(0.5);
+                AudioSystem.Update();
+                Assert.True(crossB.isPlaying);
+                crossB.Stop();
+                Assert.False(crossB.isPlaying);
+
                 // Uncompressed Streaming and DecompressOnLoad Vorbis allow negative pitch.
                 logs.Clear();
                 var sPcm = Source(pcmStream); sPcm.pitch = -1f; Assert.Equal(-1f, sPcm.pitch);
@@ -383,6 +449,57 @@ namespace UnityEngine.Tests
                 Assert.Empty(logs);
             }
             finally { Application.logMessageReceived -= capture; }
+        }
+        [Fact]
+        public void CloneUnloadAudioDataIsolatesStreamBufferBackedClips()
+        {
+            var vorbis4Cim = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.Vorbis);
+            var pcm4Cim = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.PCM);
+            var pcmLong = Clip(frames: 36000, channels: 2, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.PCM);
+            Assert.True(pcmLong.LoadAudioData());
+
+            var vorbisClone = Object.Instantiate(vorbis4Cim); m_Objects.Add(vorbisClone);
+            Assert.Equal(AudioDataLoadState.Loaded, vorbis4Cim.loadState);
+            Assert.Equal(AudioDataLoadState.Loaded, vorbisClone.loadState);
+            Assert.True(vorbisClone.UnloadAudioData());
+            Assert.Equal(AudioDataLoadState.Loaded, vorbis4Cim.loadState);
+            Assert.Equal(AudioDataLoadState.Unloaded, vorbisClone.loadState);
+
+            var pcm4Clone = Object.Instantiate(pcm4Cim); m_Objects.Add(pcm4Clone);
+            Assert.Equal(AudioDataLoadState.Loaded, pcm4Cim.loadState);
+            Assert.Equal(AudioDataLoadState.Loaded, pcm4Clone.loadState);
+            Assert.True(pcm4Clone.UnloadAudioData());
+            Assert.Equal(AudioDataLoadState.Loaded, pcm4Cim.loadState);
+            Assert.Equal(AudioDataLoadState.Loaded, pcm4Clone.loadState);
+
+            var pcmLongClone = Object.Instantiate(pcmLong); m_Objects.Add(pcmLongClone);
+            Assert.Equal(AudioDataLoadState.Loaded, pcmLong.loadState);
+            Assert.Equal(AudioDataLoadState.Unloaded, pcmLongClone.loadState);
+            Assert.True(pcmLongClone.UnloadAudioData());
+            Assert.Equal(AudioDataLoadState.Loaded, pcmLong.loadState);
+            Assert.Equal(AudioDataLoadState.Unloaded, pcmLongClone.loadState);
+        }
+        [Fact]
+        public void LivePrologicMultichannelRejectionReleasesStreamBuffer()
+        {
+            var cfg = AudioSettings.GetConfiguration();
+            cfg.speakerMode = AudioSpeakerMode.Prologic;
+            Assert.True(AudioSettings.Reset(cfg));
+
+            var mainClip = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.Vorbis);
+            var shotClip = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.Vorbis);
+            var source = Source(mainClip);
+            source.spatialBlend = 0f;
+            source.Play();
+            source.PlayOneShot(shotClip);
+            Assert.Equal(AudioDataLoadState.Loaded, mainClip.loadState);
+            Assert.Equal(AudioDataLoadState.Loaded, shotClip.loadState);
+
+            source.spatialBlend = 1f;
+            AudioSystem.Update();
+            Assert.False(source.isPlaying);
+            Assert.Equal(AudioDataLoadState.Unloaded, mainClip.loadState);
+            Assert.Equal(AudioDataLoadState.Unloaded, shotClip.loadState);
         }
     }
 }

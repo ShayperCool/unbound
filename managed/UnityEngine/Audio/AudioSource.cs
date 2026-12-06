@@ -176,12 +176,19 @@ namespace UnityEngine
             set
             { MainThreadCheck.Check("set_clip");
                 if (ReferenceEquals(m_Clip, value)) return;
-                // Another clip stops the main voice (one-shots play on).
+                // Another clip stops the main voice (one-shots play on) and clears saved seek state.
                 if (m_Handle != 0 && AudioSystem.IsCallerAllowed())
                 {
-                    var state = AudioBackend.Current.State(m_Handle);
-                    if (state.Main != AudioVoiceState.None)
+                    if (Compat.StreamingClipBufferLifetimeMeasured)
+                    {
                         AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
+                    }
+                    else
+                    {
+                        var state = AudioBackend.Current.State(m_Handle);
+                        if (state.Main != AudioVoiceState.None)
+                            AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
+                    }
                 }
                 if (ReferenceEquals(m_Clip?.m_StreamBufferOwner, this) && m_Clip.m_StreamBufferMain)
                     m_Clip.ReleaseStreamBuffer();
@@ -634,6 +641,8 @@ namespace UnityEngine
             if (ResetPlaybackHistoryIfIdle()) PreparePlaybackMotion();
             // A one-shot also makes the next bypass change reconnect the filter chain.
             m_ReconnectOnChange = true;
+            if (m_Clip != null && m_Pitch < 0f && Compat.StreamingClipBufferLifetimeMeasured && m_Clip.DisallowsNegativePitch)
+                LogNegativePitchIgnored();
             Flush();
             int streamToken = clip.TracksStreamBuffer ? AudioClip.AllocateStreamToken() : 0;
             if (Command(new AudioSourceCommand { Kind = AudioCommandKind.PlayOneShot, Clip = clip.m_Handle, VolumeScale = volumeScale, StreamToken = streamToken }))

@@ -248,9 +248,7 @@ namespace UnityEngine
             ThrowIfDestroyed();
             if (!m_IsAsset) return false;
             DetachStreamBuffer();
-            if (m_OwnsLoadStatus || m_SharedData == null || m_SharedData.References == 1
-                || m_LoadType == AudioClipLoadType.Streaming
-                || (Compat.StreamingClipBufferLifetimeMeasured && IsMultichannelCompressedStream))
+            if (m_OwnsLoadStatus || m_SharedData == null || m_SharedData.References == 1 || m_LoadType == AudioClipLoadType.Streaming)
                 m_LoadState = AudioDataLoadState.Unloaded;
             return true;
         }

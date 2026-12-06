@@ -1466,6 +1466,7 @@ extern "C" fn audio_create_clip(
             samples: Vec::new(),
             stream: true,
             ambisonic: false,
+            disallows_negative_pitch: false,
             provider: None,
         }
     } else {

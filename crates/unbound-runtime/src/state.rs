@@ -3940,6 +3940,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     };
     let mut clip = crate::audio::Clip::new(info.channels as usize, info.frequency as u32, samples);
     clip.ambisonic = info.ambisonic != 0;
+    clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
     s.audio.mixer().add_clip(handle, clip);
     Ok(info)
 }

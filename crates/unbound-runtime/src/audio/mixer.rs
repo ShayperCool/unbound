@@ -523,6 +523,8 @@ pub struct Clip {
     pub provider: Option<StreamProvider>,
     /// Whether the clip's `AudioImporter` marked it as ambisonic (`AudioClip.ambisonic`).
     pub ambisonic: bool,
+    /// Compressed asset not decompressed on load: negative source pitch plays forward at +1x.
+    pub disallows_negative_pitch: bool,
 }
 
 impl Clip {
@@ -536,6 +538,7 @@ impl Clip {
             stream: false,
             provider: None,
             ambisonic: false,
+            disallows_negative_pitch: false,
         }
     }
 
@@ -1108,6 +1111,7 @@ struct CompletedVoice {
     end: u64,
     stream_token: i32,
     stream_released: bool,
+    rejected: bool,
 }
 
 #[derive(Debug)]
@@ -2420,12 +2424,18 @@ impl Mixer {
             }
         };
         let mut rejected = std::mem::take(&mut source.input_rejected);
+        self.completed_stream_tokens.clear();
         if source
             .main
             .as_ref()
             .is_some_and(|voice| rejects(self.clips.get(&voice.clip)))
         {
-            source.main = None;
+            if let Some(main) = source.main.take()
+                && main.stream_token != 0
+            {
+                self.completed_stream_tokens
+                    .push((handle, main.stream_token));
+            }
             source.pending_position = 0.0;
             source.saved_seek_position = 0.0;
             source.completed_main = None;
@@ -2433,9 +2443,27 @@ impl Mixer {
         }
         source.one_shots.retain(|voice| {
             let keep = !rejects(self.clips.get(&voice.clip));
-            rejected |= !keep;
+            if !keep {
+                rejected = true;
+                if voice.stream_token != 0 {
+                    self.completed_stream_tokens
+                        .push((handle, voice.stream_token));
+                }
+            }
             keep
         });
+        if let Some(cb) = self.callback {
+            for &(src, token) in &self.completed_stream_tokens {
+                cb(
+                    callback::STREAM_VOICE_COMPLETED,
+                    src,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    token as i64,
+                );
+            }
+        }
         if rejected { INPUT_UNSUPPORTED } else { 0 }
     }
 
@@ -2719,7 +2747,7 @@ impl Mixer {
             // main keeps its final position until that update, while retirement
             // of the real voice and completed one-shots follows the DSP frontier.
             for shot in &mut source.completed_shots {
-                if !shot.stream_released && self.frames >= shot.end {
+                if !shot.stream_released && (shot.rejected || self.frames >= shot.end) {
                     shot.stream_released = true;
                     if shot.stream_token != 0 {
                         self.completed_stream_tokens
@@ -2729,26 +2757,34 @@ impl Mixer {
             }
             source
                 .completed_shots
-                .retain(|shot| self.frames <= shot.end);
+                .retain(|shot| !shot.rejected && self.frames <= shot.end);
             if let Some(main) = &mut source.completed_main {
-                if self.frames >= main.end {
-                    if !main.stream_released {
-                        main.stream_released = true;
-                        source.pending_position = if self.output_rules.stream_completion {
-                            source.saved_seek_position
-                        } else {
-                            0.0
-                        };
-                        if main.stream_token != 0 {
-                            self.completed_stream_tokens
-                                .push((handle, main.stream_token));
-                        }
-                    } else if !self.output_rules.stream_completion {
-                        source.pending_position = 0.0;
+                if main.rejected {
+                    if !main.stream_released && main.stream_token != 0 {
+                        self.completed_stream_tokens
+                            .push((handle, main.stream_token));
                     }
-                }
-                if self.frames > main.end {
                     source.completed_main = None;
+                } else {
+                    if self.frames >= main.end {
+                        if !main.stream_released {
+                            main.stream_released = true;
+                            source.pending_position = if self.output_rules.stream_completion {
+                                source.saved_seek_position
+                            } else {
+                                0.0
+                            };
+                            if main.stream_token != 0 {
+                                self.completed_stream_tokens
+                                    .push((handle, main.stream_token));
+                            }
+                        } else if !self.output_rules.stream_completion {
+                            source.pending_position = 0.0;
+                        }
+                    }
+                    if self.frames > main.end {
+                        source.completed_main = None;
+                    }
                 }
             }
             if let Some(voice) = &mut source.main {
@@ -2881,6 +2917,7 @@ impl Mixer {
             clips,
             group_nodes,
             defer_voice_submission,
+            completed_stream_tokens,
             ..
         } = self;
         let source = sources.entry(handle).or_default();
@@ -2961,9 +2998,17 @@ impl Mixer {
                 } else {
                     source.ambisonic_dsp = None;
                 }
-                let mut position = source.pending_position;
+                let mut position = source.pending_position.clamp(0.0, clip.frames as f64);
                 source.pending_position = 0.0;
-                if position == 0.0 && source.params.pitch < 0.0 && !clip.stream {
+                let effective_pitch = if output_rules.stream_completion
+                    && clip.disallows_negative_pitch
+                    && source.params.pitch < 0.0
+                {
+                    0.0
+                } else {
+                    source.params.pitch
+                };
+                if position == 0.0 && effective_pitch < 0.0 && !clip.stream {
                     position = clip.frames as f64;
                 }
                 // A second Play before submission restarts the pending voice immediately.
@@ -3042,7 +3087,15 @@ impl Mixer {
                 let Some(clip) = clips.get(&cmd.clip) else {
                     return false;
                 };
-                let position = if source.params.pitch < 0.0 && !clip.stream {
+                let effective_pitch = if output_rules.stream_completion
+                    && clip.disallows_negative_pitch
+                    && source.params.pitch < 0.0
+                {
+                    0.0
+                } else {
+                    source.params.pitch
+                };
+                let position = if effective_pitch < 0.0 && !clip.stream {
                     clip.frames as f64
                 } else {
                     0.0
@@ -3056,7 +3109,7 @@ impl Mixer {
                     voice.stream = Some(StreamState::default());
                 }
                 source.one_shots.push(voice);
-                source.completed_shots.reserve(1);
+                source.completed_shots.reserve(source.one_shots.len());
             }
             command::SEEK => {
                 let clip_handle = source.main.as_ref().map_or(source.params.clip, |v| v.clip);
@@ -3104,6 +3157,23 @@ impl Mixer {
             }
             _ => return false,
         }
+        if cmd.stream_token != 0 {
+            let tracked: usize = sources
+                .values()
+                .map(|s| {
+                    usize::from(s.main.as_ref().is_some_and(|v| v.stream_token != 0))
+                        + usize::from(s.completed_main.is_some_and(|v| v.stream_token != 0))
+                        + s.one_shots.iter().filter(|v| v.stream_token != 0).count()
+                        + s.completed_shots
+                            .iter()
+                            .filter(|v| v.stream_token != 0)
+                            .count()
+                })
+                .sum();
+            if completed_stream_tokens.capacity() < tracked {
+                completed_stream_tokens.reserve(tracked - completed_stream_tokens.len());
+            }
+        }
         true
     }
 
@@ -3111,19 +3181,26 @@ impl Mixer {
         let Some(source) = self.sources.get(&handle) else {
             return AudioSourceState::default();
         };
+        let completed_shots = source
+            .completed_shots
+            .iter()
+            .filter(|s| !s.rejected)
+            .count();
+        let active_completed_main = source.completed_main.is_some_and(|main| !main.rejected);
         let mut state = AudioSourceState {
             main: voice_state::NONE,
-            one_shots: (source.one_shots.len() + source.completed_shots.len()) as i32,
+            one_shots: (source.one_shots.len() + completed_shots) as i32,
             is_virtual: (source.is_virtual
                 || (source.main.is_none()
                     && source.one_shots.is_empty()
-                    && source.completed_shots.is_empty()
-                    && source.completed_main.is_none()
+                    && completed_shots == 0
+                    && !active_completed_main
                     && (source.params.clip != 0 || source.played))) as i32,
             has_channel: (source.main.is_some()
                 || source
                     .completed_main
-                    .is_some_and(|main| !main.stream_released)) as i32,
+                    .is_some_and(|main| !main.rejected && !main.stream_released))
+                as i32,
             position: source.pending_position,
         };
         if let Some(main) = &source.main {
@@ -3311,7 +3388,9 @@ impl Mixer {
                 if let (Some(stream), Some(clip)) = (&mut voice.stream, self.clips.get(&voice.clip))
                 {
                     let channels = clip.channels.max(1);
-                    let step = pitch.step(clip.rate, self.config.sample_rate.max(1), false, false);
+                    let voice_pitch = pitch.for_clip(clip, self.output_rules.stream_completion);
+                    let step =
+                        voice_pitch.step(clip.rate, self.config.sample_rate.max(1), false, false);
                     // Reserve the furthest read plus one complete read-ahead chunk. Trimming
                     // can only reduce this bound; preparation performs no PCM reads.
                     let retained = (voice.position - stream.base as f64).max(0.0);
@@ -4073,6 +4152,7 @@ impl Mixer {
         let mut listener_bypass_used = false;
         let zone_id = self.zone.as_ref().map_or(0, |zone| zone.id);
         let multichannel_voices = self.output_rules.multichannel_voices;
+        let stream_completion = self.output_rules.stream_completion;
         let listener_matrix = self.listener_matrix;
         let Self {
             sources,
@@ -4274,6 +4354,7 @@ impl Mixer {
                     gains,
                     looping,
                     audible,
+                    stream_completion,
                     callback,
                     None,
                     // The extra pairs' voices join the generated audio on either route.
@@ -4412,7 +4493,7 @@ impl Mixer {
                                                 clip,
                                                 f_count,
                                                 block_t0 + f_start as u64,
-                                                pitch,
+                                                pitch.for_clip(clip, stream_completion),
                                                 out_rate,
                                                 looping,
                                                 measured_resampling,
@@ -4421,7 +4502,11 @@ impl Mixer {
                                                 callback,
                                             )
                                         {
-                                            let end_position = main.completion_position(Some(clip));
+                                            let end_position = if stream_completion {
+                                                main.completion_position(Some(clip))
+                                            } else {
+                                                main.position
+                                            };
                                             source.pending_position = if source.component_playback {
                                                 end_position
                                             } else {
@@ -4432,6 +4517,7 @@ impl Mixer {
                                                     end: source.completion_frontier,
                                                     stream_token: main.stream_token,
                                                     stream_released: false,
+                                                    rejected: false,
                                                 });
                                             }
                                             source.main = None;
@@ -4539,6 +4625,7 @@ impl Mixer {
                                             out_rate,
                                             gains,
                                             audible,
+                                            stream_completion,
                                             callback,
                                             None,
                                             chunk_lanes.as_mut(),
@@ -4595,6 +4682,7 @@ impl Mixer {
                                         render_gains,
                                         looping,
                                         audible,
+                                        stream_completion,
                                         callback,
                                         None,
                                         chunk_lanes.as_mut(),
@@ -4812,6 +4900,7 @@ impl Mixer {
                     gains,
                     looping,
                     audible,
+                    stream_completion,
                     callback,
                     measured_send.then_some(&mut zone_send),
                     rem_lanes.as_mut(),
@@ -5286,6 +5375,17 @@ struct PlaybackPitch {
 }
 
 impl PlaybackPitch {
+    fn for_clip(self, clip: &Clip, stream_completion: bool) -> Self {
+        if stream_completion && clip.disallows_negative_pitch && self.source < 0.0 {
+            Self {
+                source: 0.0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     fn step(self, clip_rate: u32, output_rate: u32, measured: bool, resampling: bool) -> f64 {
         if measured {
             // Decoded playback uses a single-precision frequency, limited to 1 MHz,
@@ -5648,6 +5748,7 @@ fn render_one_shot_voices(
     rate: u32,
     gains: VoiceGains,
     audible: bool,
+    stream_completion: bool,
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
     mut extra: Option<&mut Lanes<'_>>,
@@ -5658,6 +5759,14 @@ fn render_one_shot_voices(
     source.one_shots.retain_mut(|voice| {
         let Some((target, entries, inputs)) = voice_target(&gains, clips.get(&voice.clip)) else {
             source.input_rejected = true;
+            if voice.stream_token != 0 {
+                source.completed_shots.push(CompletedVoice {
+                    end: 0,
+                    stream_token: voice.stream_token,
+                    stream_released: false,
+                    rejected: true,
+                });
+            }
             return false;
         };
         let finished = render_voice(
@@ -5673,6 +5782,7 @@ fn render_one_shot_voices(
             false,
             measured_resampling,
             measured_matrix,
+            stream_completion,
             audible.then_some(&mut *out),
             callback,
             zone_send.as_deref_mut(),
@@ -5685,6 +5795,7 @@ fn render_one_shot_voices(
                     end: source.completion_frontier,
                     stream_token: voice.stream_token,
                     stream_released: false,
+                    rejected: false,
                 });
             }
         }
@@ -5706,6 +5817,7 @@ fn render_source_voices(
     gains: VoiceGains,
     looping: bool,
     audible: bool,
+    stream_completion: bool,
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
     mut extra: Option<&mut Lanes<'_>>,
@@ -5718,10 +5830,15 @@ fn render_source_voices(
         .as_ref()
         .and_then(|voice| voice_target(&gains, clips.get(&voice.clip)));
     if source.main.is_some() && main_target.is_none() {
-        source.main = None;
+        let rejected_token = source.main.take().map_or(0, |v| v.stream_token);
         source.pending_position = 0.0;
         source.saved_seek_position = 0.0;
-        source.completed_main = None;
+        source.completed_main = (rejected_token != 0).then_some(CompletedVoice {
+            end: 0,
+            stream_token: rejected_token,
+            stream_released: false,
+            rejected: true,
+        });
         source.input_rejected = true;
     }
     if let Some(main) = &mut source.main
@@ -5741,13 +5858,18 @@ fn render_source_voices(
             looping,
             measured_resampling,
             measured_matrix,
+            stream_completion,
             audible.then_some(&mut *out),
             callback,
             zone_send.as_deref_mut(),
             extra.as_deref_mut().filter(|_| audible),
         ) {
             finished_at = Some(end);
-            let end_position = main.completion_position(clips.get(&main.clip));
+            let end_position = if stream_completion {
+                main.completion_position(clips.get(&main.clip))
+            } else {
+                main.position
+            };
             source.pending_position = if source.component_playback {
                 end_position
             } else {
@@ -5758,13 +5880,26 @@ fn render_source_voices(
                     end: source.completion_frontier,
                     stream_token: main.stream_token,
                     stream_released: false,
+                    rejected: false,
                 });
             }
             source.main = None;
         }
     }
     let shots_end = render_one_shot_voices(
-        source, clips, out, n, t0, pitch, rate, gains, audible, callback, zone_send, extra,
+        source,
+        clips,
+        out,
+        n,
+        t0,
+        pitch,
+        rate,
+        gains,
+        audible,
+        stream_completion,
+        callback,
+        zone_send,
+        extra,
     );
     finished_at.max(shots_end)
 }
@@ -6159,6 +6294,7 @@ fn render_voice(
     looping: bool,
     measured_resampling: bool,
     measured_matrix: bool,
+    stream_completion: bool,
     mut out: Option<&mut [f32]>,
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
@@ -6186,7 +6322,14 @@ fn render_voice(
     }
     let from = voice.matrix;
     voice.matrix = target;
-    let step = pitch.step(
+    let clamped_negative = stream_completion && clip.disallows_negative_pitch && pitch.source < 0.0;
+    let voice_pitch = pitch.for_clip(clip, stream_completion);
+    if clamped_negative {
+        out = None;
+        zone_send = None;
+        extra = None;
+    }
+    let step = voice_pitch.step(
         clip.rate,
         out_rate,
         measured_matrix && voice.stream.is_none(),
@@ -11487,6 +11630,7 @@ mod tests {
                 stream: true,
                 provider: None,
                 ambisonic: false,
+                disallows_negative_pitch: false,
             },
         );
         source_with(&mut m, 7, 1, |_| {});
@@ -11606,13 +11750,27 @@ mod tests {
         m.update_suspension();
         assert_eq!(m.source_state(8).position, 4096.0);
 
-        // Unmeasured family (6000.3.0) retains zero-reset after completion.
+        // Unmeasured family (6000.3.0) retains zero-reset and legacy script-stream completion position.
         let mut legacy = Mixer::new(MixerConfig::default());
         legacy.defer_voice_submission = true;
         legacy.output_rules = unbound_compat::AudioOutputRules::for_version(
             unbound_compat::UnityVersion::new(6000, 3, 0),
         );
+        legacy.set_callback(Some(record_cb));
         legacy.add_clip(1, Clip::new(2, 48000, vec![0.125; 36000 * 2]));
+        legacy.add_clip(
+            2,
+            Clip {
+                channels: 1,
+                rate: 48000,
+                frames: 11265,
+                samples: Vec::new(),
+                stream: true,
+                provider: None,
+                ambisonic: false,
+                disallows_negative_pitch: false,
+            },
+        );
         source_with(&mut legacy, 7, 1, |_| {});
         legacy.command(
             7,
@@ -11636,5 +11794,130 @@ mod tests {
         }
         assert_eq!(legacy.source_state(7).main, voice_state::NONE);
         assert_eq!(legacy.source_state(7).position, 0.0);
+
+        source_with(&mut legacy, 8, 2, |_| {});
+        legacy.command(
+            8,
+            &AudioSourceCommand {
+                kind: command::SEEK,
+                time: 4096.0,
+                ..Default::default()
+            },
+        );
+        legacy.command(
+            8,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        legacy.update_suspension();
+        for _ in 0..7 {
+            legacy.render(&mut out, 2);
+            legacy.update_suspension();
+        }
+        legacy.render(&mut out, 2);
+        assert_eq!(legacy.source_state(8).main, voice_state::NONE);
+        assert_eq!(legacy.source_state(8).position, 7169.0);
+
+        // Concurrent burst of 8 short one-shots completes without render or update reallocation.
+        EVENTS.with(|e| e.borrow_mut().clear());
+        m.add_clip(3, Clip::new(2, 48000, vec![0.125; 512 * 2]));
+        source_with(&mut m, 9, 3, |_| {});
+        for token in 200..208 {
+            m.command(
+                9,
+                &AudioSourceCommand {
+                    kind: command::PLAY_ONE_SHOT,
+                    clip: 3,
+                    volume_scale: 1.0,
+                    stream_token: token,
+                    ..Default::default()
+                },
+            );
+        }
+        let shots_cap = m.sources.get(&9).unwrap().completed_shots.capacity();
+        let tokens_cap = m.completed_stream_tokens.capacity();
+        assert!(shots_cap >= 8);
+        assert!(tokens_cap >= 8);
+        m.update_suspension();
+        m.render(&mut out, 2);
+        assert_eq!(
+            m.sources.get(&9).unwrap().completed_shots.capacity(),
+            shots_cap
+        );
+        m.update_suspension();
+        assert_eq!(m.completed_stream_tokens.capacity(), tokens_cap);
+        assert_eq!(EVENTS.with(|e| e.borrow().len()), 8);
+
+        // Live multichannel rejection in Prologic spatial mode retires active stream tokens.
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let mut prologic = Mixer::new(MixerConfig {
+            speaker_mode: speaker_mode::PROLOGIC,
+            ..Default::default()
+        });
+        prologic.defer_voice_submission = true;
+        prologic.output_rules = unbound_compat::AudioOutputRules::for_version(
+            unbound_compat::UnityVersion::new(6000, 0, 71),
+        );
+        prologic.set_callback(Some(record_cb));
+        prologic.add_clip(10, Clip::new(4, 48000, vec![0.25; 4096 * 4]));
+        source_with(&mut prologic, 11, 10, |p| p.spatial_blend = 0.0);
+        assert!(prologic.command(
+            11,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                stream_token: 301,
+                ..Default::default()
+            }
+        ));
+        assert!(prologic.command(
+            11,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 10,
+                volume_scale: 1.0,
+                stream_token: 302,
+                ..Default::default()
+            }
+        ));
+        // Switching to 3D rejects both 4-channel voices in Prologic and retires both tokens.
+        let status = prologic.update_source(
+            11,
+            SourceParams {
+                clip: 10,
+                spatial_blend: 1.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status, INPUT_UNSUPPORTED);
+        assert_eq!(
+            EVENTS.with(|e| e.borrow().clone()),
+            vec![
+                (callback::STREAM_VOICE_COMPLETED, 11, 301),
+                (callback::STREAM_VOICE_COMPLETED, 11, 302),
+            ]
+        );
+
+        // Negative pitch on a compressed clip stalls silently at 0 while PCM plays backward.
+        let mut comp = Clip::new(1, 48000, vec![0.5; 4096]);
+        comp.disallows_negative_pitch = true;
+        m.add_clip(12, comp);
+        m.add_clip(13, Clip::new(1, 48000, vec![0.5; 4096]));
+        source_with(&mut m, 14, 13, |p| p.pitch = -2.0);
+        m.command(
+            14,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 12,
+                volume_scale: 1.0,
+                ..Default::default()
+            },
+        );
+        m.update_suspension();
+        out.fill(0.0);
+        m.render(&mut out, 2);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(m.source_state(14).one_shots, 1);
     }
 }
