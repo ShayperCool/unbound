@@ -66,6 +66,7 @@ namespace Unbound.Runtime
         internal int TextStart;
         internal int TextLength;
         internal bool IsKeyboardConfiguration => Key == -1;
+        internal bool IsImeCommit => Key == -2;
     }
 
     /// <summary>

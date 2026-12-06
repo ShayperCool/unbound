@@ -788,21 +788,47 @@ namespace UnityEngine
                         edited = true;
                         e.Use();
                     }
-                    else if (c == '\0' && e.keyCode != KeyCode.None && !e.functionKey && !e.control && !e.command)
+                    else if (c == '\0')
                     {
-                        // The character arrives in its own event: keep the key from reaching others.
-                        e.Use();
+                        if (GUIUtility.compositionString.Length > 0)
+                        {
+                            editor.ReplaceSelection("");
+                            edited = true;
+                            e.Use();
+                        }
+                        else if (e.keyCode != KeyCode.None && !e.functionKey && !e.control && !e.command)
+                        {
+                            // The character arrives in its own event: keep the key from reaching others.
+                            e.Use();
+                        }
                     }
                     break;
                 case EventType.Repaint:
                 {
-                    var shown = editor.isPasswordField ? new GUIContent(new string(maskChar, editor.text.Length)) : new GUIContent(editor.text);
+                    var composition = focused ? GUIUtility.compositionString : "";
+                    var shownText = editor.isPasswordField ? new string(maskChar, editor.text.Length) : editor.text;
+                    int drawCursor = editor.cursorIndex;
+                    int drawSelect = editor.selectIndex;
+                    if (composition.Length > 0)
+                    {
+                        int from = Math.Min(editor.cursorIndex, editor.selectIndex);
+                        int to = Math.Max(editor.cursorIndex, editor.selectIndex);
+                        from = Math.Clamp(from, 0, shownText.Length);
+                        to = Math.Clamp(to, from, shownText.Length);
+                        shownText = shownText.Substring(0, from) + composition + shownText.Substring(to);
+                        drawCursor = from;
+                        drawSelect = from + composition.Length;
+                    }
+                    var shown = new GUIContent(shownText);
                     if (focused)
                     {
                         editor.UpdateScrollOffsetIfNeeded(e);
+                        editor.graphicalCursorPos = style.GetCursorPixelPosition(position, shown, Math.Clamp(editor.cursorIndex, 0, shownText.Length))
+                            + new Vector2(0f, style.lineHeight);
+                        GUIUtility.compositionCursorPos = GUIClip.Unclip(editor.graphicalCursorPos - editor.scrollOffset);
                         var saved = style.Internal_clipOffset;
                         style.Internal_clipOffset = -editor.scrollOffset;
-                        style.DrawWithTextSelection(position, shown, id, editor.cursorIndex, editor.selectIndex);
+                        style.DrawWithTextSelection(position, shown, id, drawCursor, drawSelect);
                         style.Internal_clipOffset = saved;
                     }
                     else
@@ -812,6 +838,7 @@ namespace UnityEngine
                     break;
                 }
             }
+            if (focused) GUIUtility.textFieldInput = true;
             if (edited)
             {
                 var text = editor.text;
