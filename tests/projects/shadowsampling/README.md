@@ -1,16 +1,18 @@
 # shadowsampling
 
 Measures `CommandBuffer.SetShadowSamplingMode` and `RenderTexture.SetShadowSamplingMode` against
-the Unity 6000.0.71f1 Editor on both OpenGL Core and Vulkan.
+the Unity 6000.0.71f1 Editor on OpenGL Core, Vulkan, and Metal.
 
 ## Coverage
 
 - **Standalone `Graphics.ExecuteCommandBuffer`**: switching a bilinear `Shadowmap` RT (`2x1` with
-  depths `0.25` and `0.75`) to `ShadowSamplingMode.RawDepth` samples raw stored depth (`5/20`,
-  point-filtered because `RawDepth` switches `filterMode` to `Point`) through both comparison and
-  regular samplers, then restores `CompareDepths` and `Bilinear` after the buffer finishes.
+  depths `0.25` and `0.75`) to `ShadowSamplingMode.RawDepth` switches `filterMode` to `Point` and
+  samples raw stored depth (`5/20`) through regular samplers (and through comparison samplers on
+  OpenGL Core and Vulkan; on Metal, `Reference/unity-6000.0.71f1/metal.jsonl`, comparison samplers
+  continue hardware comparison with the updated `Point` filter mode, returning `20/20`), then
+  restores `CompareDepths` and `Bilinear` after the buffer finishes.
 - **Mid-buffer toggle**: `CompareDepths -> RawDepth -> CompareDepths` in one buffer switches
-  comparison off and back on, leaving `filterMode == Point`.
+  modes and leaves `filterMode == Point`.
 - **`RawDepth` to `CompareDepths`**: a depth-only RT created with `ShadowSamplingMode.RawDepth`
   switches cleanly to `CompareDepths` inside a command buffer and compares in hardware.
 - **Temporary RTs**: `GetTemporaryRT` with `ShadowSamplingMode.CompareDepths` toggled by property
@@ -26,6 +28,6 @@ the Unity 6000.0.71f1 Editor on both OpenGL Core and Vulkan.
 
 ## Commands
 
-    python3 tests/projects/shadowsampling/run.py native --label <L> [--device vulkan]
-    python3 tests/projects/shadowsampling/run.py publish <L-1> <L-2> [--device vulkan]
-    python3 tests/projects/shadowsampling/run.py check [--device vulkan]
+    python3 tests/projects/shadowsampling/run.py native --label <L> [--device vulkan|metal]
+    python3 tests/projects/shadowsampling/run.py publish <L-1> <L-2> [--device vulkan|metal]
+    python3 tests/projects/shadowsampling/run.py check [--device vulkan|metal]
