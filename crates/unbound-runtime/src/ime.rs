@@ -43,6 +43,9 @@ pub struct ImeSnapshot {
     pub cursor: Option<(usize, usize)>,
     /// Whether the window system reports the input method enabled (`Input.imeIsSelected`).
     pub selected: bool,
+    /// When true and `available` is false, managed getters return empty/false without logging a
+    /// warning (macOS 6000.0 batchmode/headless).
+    pub silent_unavailable: bool,
 }
 
 impl ImeSnapshot {
@@ -52,6 +55,7 @@ impl ImeSnapshot {
             composition: String::new(),
             cursor: None,
             selected: false,
+            silent_unavailable: false,
         }
     }
 
@@ -117,6 +121,9 @@ impl ImeSnapshot {
 
     /// Whether a window reads the input method; losing it drops what it had reported.
     pub fn set_available(&mut self, available: bool) {
+        if available {
+            self.silent_unavailable = false;
+        }
         if self.available == available {
             return;
         }
@@ -135,12 +142,22 @@ impl ImeSnapshot {
     /// The `ime-state` answer:
     /// `{"available":true,"composition":"...","cursor":[start,end]|null,"selected":true}`.
     pub fn to_json(&self) -> Value {
-        json!({
-            "available": self.available,
-            "composition": self.composition,
-            "cursor": self.cursor.map(|(start, end)| [start, end]),
-            "selected": self.selected,
-        })
+        if self.silent_unavailable && !self.available {
+            json!({
+                "available": false,
+                "silent": true,
+                "composition": self.composition,
+                "cursor": self.cursor.map(|(start, end)| [start, end]),
+                "selected": self.selected,
+            })
+        } else {
+            json!({
+                "available": self.available,
+                "composition": self.composition,
+                "cursor": self.cursor.map(|(start, end)| [start, end]),
+                "selected": self.selected,
+            })
+        }
     }
 }
 
@@ -176,8 +193,20 @@ pub fn version() -> u64 {
 /// The window says whether it reads the input method (false for a remote session).
 pub fn attach(available: bool) {
     let mut state = STATE.lock().unwrap();
-    if state.available != available {
+    let changed = state.available != available || (available && state.silent_unavailable);
+    if changed {
         state.set_available(available);
+        VERSION.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Marks IME as unavailable without warning (macOS 6000.0 batchmode/headless, where composition is
+/// empty, `imeIsSelected` is false, and Input System IME device commands remain unavailable).
+pub fn attach_silent_unavailable() {
+    let mut state = STATE.lock().unwrap();
+    if state.available || !state.silent_unavailable {
+        state.set_available(false);
+        state.silent_unavailable = true;
         VERSION.fetch_add(1, Ordering::Release);
     }
 }
@@ -248,6 +277,7 @@ mod tests {
             composition: "にほ\"ん".into(),
             cursor: Some((3, 6)),
             selected: true,
+            silent_unavailable: false,
         };
         let text = snapshot.to_json().to_string();
         let back: Value = serde_json::from_str(&text).unwrap();
@@ -259,6 +289,15 @@ mod tests {
         assert_eq!(
             empty,
             json!({"available": false, "composition": "", "cursor": null, "selected": false})
+        );
+        let silent = ImeSnapshot {
+            silent_unavailable: true,
+            ..ImeSnapshot::default()
+        }
+        .to_json();
+        assert_eq!(
+            silent,
+            json!({"available": false, "silent": true, "composition": "", "cursor": null, "selected": false})
         );
     }
 

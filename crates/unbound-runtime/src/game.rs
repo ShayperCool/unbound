@@ -181,6 +181,10 @@ impl KeyEvent {
     /// Committed IME text whose bytes sit in `FrameInput::text` for IMGUI and the Input System
     /// without joining `Input.inputString` (measured on macOS 6000.0).
     pub const IME_COMMIT_KEY: i32 = -2;
+
+    /// IME composition update notification for IMGUI (`KeyDown` with `KeyCode.None` and `'\0'`),
+    /// distinct from unmapped physical keys (`key == 0`), measured on macOS 6000.0.
+    pub const IME_COMPOSITION_KEY: i32 = -3;
 }
 
 type StartFn = unsafe extern "system" fn(*const native_api::NativeApi, *const u8, i32) -> i32;
