@@ -1,0 +1,54 @@
+{"k":"os.version","v":"26.6.2"}
+{"k":"os.model","v":"Mac14,9"}
+{"k":"os.cpuBrand","v":"Apple M2 Pro"}
+{"k":"os.ncpu","v":12}
+{"k":"os.memMiB","v":16384}
+{"k":"os.tbfreq","v":24000000}
+{"k":"os.metal.name","v":"Apple M2 Pro"}
+{"k":"os.metal.workingSetMiB","v":12124}
+{"k":"os.metal.maxBufferLength","v":9534832640}
+{"k":"os.battery.present","v":true}
+{"k":"os.battery.powerSourceState","v":"AC Power"}
+{"k":"os.battery.isCharged","v":"True"}
+{"k":"os.battery.isCharging","v":"False"}
+{"k":"os.battery.capacity","v":"100/100"}
+{"k":"unity.operatingSystem","v":"Mac OS X 26.6.2"}
+{"k":"unity.operatingSystemFamily","v":"MacOSX"}
+{"k":"unity.processorType","v":"Apple M2 Pro"}
+{"k":"unity.processorModel","v":"Apple M2 Pro"}
+{"k":"unity.processorManufacturer","v":"Apple"}
+{"k":"unity.processorCount","v":12}
+{"k":"unity.processorFrequency","v":2400}
+{"k":"unity.systemMemorySize","v":16384}
+{"k":"unity.deviceModel","v":"Mac14,9"}
+{"k":"unity.deviceType","v":"Desktop"}
+{"k":"unity.batteryLevel","v":"1"}
+{"k":"unity.batteryStatus","v":"Full"}
+{"k":"unity.graphicsDeviceType","v":"Metal"}
+{"k":"unity.graphicsDeviceName","v":"Apple M2 Pro"}
+{"k":"unity.graphicsDeviceVendor","v":"Apple"}
+{"k":"unity.graphicsDeviceVersion","v":"Metal"}
+{"k":"unity.graphicsDeviceID","v":0}
+{"k":"unity.graphicsDeviceVendorID","v":0}
+{"k":"unity.graphicsMemorySize","v":12124}
+{"k":"unity.maxGraphicsBufferSize","v":9534832640}
+{"k":"unity.operatingSystem.matchesOs","v":true}
+{"k":"unity.processorType.matchesOs","v":true}
+{"k":"unity.processorModel.matchesOs","v":true}
+{"k":"unity.processorManufacturer.matchesOs","v":true}
+{"k":"unity.processorCount.matchesOs","v":true}
+{"k":"unity.processorFrequency.matchesOs","v":true}
+{"k":"unity.systemMemorySize.matchesOs","v":true}
+{"k":"unity.deviceModel.matchesOs","v":true}
+{"k":"unity.deviceName.nonEmpty","v":true}
+{"k":"unity.deviceName.matchesComputerName","v":true}
+{"k":"unity.deviceName.utf8ByteLengthMatches","v":true}
+{"k":"unity.deviceUniqueIdentifier.matchesPlatformUuid","v":true}
+{"k":"unity.deviceUniqueIdentifier.format","v":"uuid-36-upper"}
+{"k":"unity.batteryLevel.matchesOs","v":true}
+{"k":"unity.batteryStatus.matchesOs","v":true}
+{"k":"unity.graphicsDeviceName.matchesOs","v":true}
+{"k":"unity.graphicsMemorySize.matchesOs","v":true}
+{"k":"unity.maxGraphicsBufferSize.matchesOs","v":true}
+{"k":"unity.unboundWarnings","v":0}
+{"k":"complete","v":true}
