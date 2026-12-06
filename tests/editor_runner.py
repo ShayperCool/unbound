@@ -49,7 +49,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from probe_paths import MACOS_ARM64, checkout_project, editor_path  # noqa: E402
+from probe_paths import MACOS_ARM64, checkout_project, editor_path, xwayland_auth  # noqa: E402
 from private_display import Display  # noqa: E402
 
 LAUNCHER = Path.home()/'.cache/compat/with-heavy-job'
@@ -117,13 +117,9 @@ class EditorJob:
 def vulkan_display_env():
     """DISPLAY and XAUTHORITY of the GPU-backed display :0 (the headless shell's Xwayland), where
     the Vulkan Editor runs."""
-    for process in Path('/proc').glob('[0-9]*'):
-        try:
-            argv = (process/'cmdline').read_bytes().split(b'\0')
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue
-        if argv and argv[0].endswith(b'Xwayland') and b':0' in argv and b'-auth' in argv:
-            return {'DISPLAY': ':0', 'XAUTHORITY': argv[argv.index(b'-auth')+1].decode()}
+    auth = xwayland_auth(':0')
+    if auth:
+        return {'DISPLAY': ':0', 'XAUTHORITY': auth}
     raise SystemExit('editor_runner: no Xwayland on :0 for the Vulkan Editor')
 
 

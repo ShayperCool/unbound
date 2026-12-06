@@ -106,7 +106,7 @@ HERE = Path(__file__).resolve().parent
 CATALOG_SOURCE = (HERE/'probe_catalog.py').read_text()
 from probe_runtime import (RELEASE_VARIABLE, default_release, probe_release, NO_EDITOR, probe_path,
                            EDITOR_WATCH, EDITOR_MARK, EDITOR_EXIT, PROBE_DIR, require_process_watch, stop_tree,
-                           checkout_state, checkout_writes)
+                           checkout_state, checkout_writes, refresh_display_env)
 from probe_schedule import parallel_groups
 from runtime_snapshot import snapshot_runtime, pin_main, atomic_json, release_reference
 from slot import changed_paths, hidden_index_paths, inside_any, live_process_paths, slot_root
@@ -757,7 +757,8 @@ class Gate:
 
     def use_probe_runtime(self):
         """Point the gate's environment (probes and later steps) at the frozen runtime."""
-        self.env = dict(self.runtime_env(self.probe_runtime), PATH=probe_path(self.env, STATE/'python'))
+        env = dict(self.runtime_env(self.probe_runtime), PATH=probe_path(self.env, STATE/'python'))
+        self.env = refresh_display_env(env)
 
     def probe_specs(self):
         from suite import gate_spec, NoRecipe
@@ -1355,7 +1356,8 @@ def request_postland(main_checkout):
     script = Path(main_checkout)/'tools/agents/postland.py'
     if os.environ.get('UNBOUND_POSTLAND') == '0' or not script.is_file():
         return
-    settings = [f'--setenv={key}={os.environ[key]}' for key in POSTLAND_ENVIRONMENT if key in os.environ]
+    env = refresh_display_env(os.environ)
+    settings = [f'--setenv={key}={env[key]}' for key in POSTLAND_ENVIRONMENT if key in env]
     command = ['systemd-run', '--user', '--quiet', '--collect', f'--unit=unbound-postland-{time.time_ns()}',
                '--property=Nice=15', f'--working-directory={main_checkout}', *settings,
                sys.executable, str(script), '--repo', str(main_checkout)]

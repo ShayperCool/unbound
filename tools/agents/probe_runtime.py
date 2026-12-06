@@ -14,7 +14,7 @@ import threading
 import time
 
 sys.path.append(str(Path(__file__).resolve().parents[2]/'tests'))
-from probe_paths import inside_git_checkout  # noqa: E402
+from probe_paths import inside_git_checkout, refresh_display_env  # noqa: E402
 
 NO_EDITOR = 'UNBOUND_SUITE_NO_EDITOR'
 EDITOR_EXIT = 126

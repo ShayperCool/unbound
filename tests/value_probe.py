@@ -61,7 +61,7 @@ import zlib
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
-from probe_paths import MACOS_ARM64, run_root, reference_root, unity_version  # noqa: E402
+from probe_paths import MACOS_ARM64, run_root, reference_root, unity_version, refresh_display_env  # noqa: E402
 import editor_runner  # noqa: E402
 import authored_project  # noqa: E402
 
@@ -447,7 +447,8 @@ def gate(probe, variable, label, tolerance, engine_args, authored=None, base=Non
     capture = out/'engine'
     capture.mkdir(parents=True)
     cli = engine_cli()
-    env = {**os.environ, variable: str(capture), **(engine_env(out) if engine_env else {})}
+    env = {**refresh_display_env(os.environ, default_display=':0'), variable: str(capture),
+           **(engine_env(out) if engine_env else {})}
     with (out/'engine.log').open('w') as log:
         code = subprocess.run([str(LAUNCHER), '--kind', 'engine-gpu', 'timeout', '600', cli, 'run', '-p', str(project),
                                '--no-watch', *engine_args, *(['--force-vulkan'] if device == 'vulkan' else [])],
