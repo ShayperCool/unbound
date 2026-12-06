@@ -253,7 +253,7 @@ namespace Unbound.Runtime
             if (pass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh, 0, handle, pass < 0 ? (Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses) : pass, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white,
                 properties: properties != null && properties.Count > 0 ? properties : null);
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.RestoreCamera(saved);
         }
 
         /// <summary>Material-only <c>Graphics.Blit</c> into the already-active target (RenderTexture,
@@ -307,7 +307,7 @@ namespace Unbound.Runtime
             GfxStream.Camera(ModelView, Projection, saved.Flags);
             if (setup is { } drawSetup) GfxStream.DrawSetup(drawSetup);
             GfxStream.Draw(meshHandle, submesh, material, PassIndex, model, UnityEngine.Color.white, rawWinding: Compat.ImmediateMeshKeepsWinding);
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.RestoreCamera(saved);
         }
 
         /// <summary>Graphics.Blit into a GraphicsTexture (matches Unity 6000.0.71f1,
@@ -435,7 +435,7 @@ namespace Unbound.Runtime
             GfxStream.Camera(UnityEngine.Matrix4x4.identity, Ortho);
             Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh, 0, handle, Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white);
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.RestoreCamera(saved);
         }
 
         internal static ulong ActiveTargetHandle()
@@ -786,7 +786,7 @@ namespace UnityEngine
             {
                 if (context.BoundTargets && Compat.RenderingMeasured && GraphicsDeviceProfile.Current.RestoreCommandBufferTargets)
                     GfxStream.BindTargets(saved);
-                if (outside) GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                if (outside) GfxStream.RestoreCamera(saved);
                 RenderTexture.RestoreActive(active);
             }
         }

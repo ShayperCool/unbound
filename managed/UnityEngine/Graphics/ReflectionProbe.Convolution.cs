@@ -66,7 +66,7 @@ namespace UnityEngine
             finally
             {
                 s_ConvolveProperties.Clear();
-                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.RestoreCamera(saved);
                 RenderTexture.RestoreActiveAndBind(active);
                 RenderTexture.ReleaseTemporary(chain);
             }
@@ -115,7 +115,7 @@ namespace UnityEngine
             finally
             {
                 properties.Clear();
-                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.RestoreCamera(saved);
             }
             return true;
         }

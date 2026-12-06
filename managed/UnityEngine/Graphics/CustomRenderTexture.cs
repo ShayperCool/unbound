@@ -424,18 +424,18 @@ namespace UnityEngine
             {
                 ulong h = active.EnsureCreated();
                 if (saved.Color == h) { GfxStream.Restore(saved); return; }
-                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.RestoreCamera(saved);
                 GfxStream.SetTarget(h, 0, 0, 0, GfxStream.LayersOf(active));
                 return;
             }
             if (GraphicsTexture.ActiveStandalone is { } gt && gt.IsValidRenderTarget)
             {
                 if (saved.Color == gt.Handle) { GfxStream.Restore(saved); return; }
-                GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+                GfxStream.RestoreCamera(saved);
                 GfxStream.SetTarget(gt.Handle, 0, 0, 0, gt.GpuLayers);
                 return;
             }
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.RestoreCamera(saved);
             GfxStream.SetTarget(0);
         }
 

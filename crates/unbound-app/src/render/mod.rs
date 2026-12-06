@@ -162,6 +162,7 @@ impl Plugin for UnityRenderPlugin {
             self.metal_packed_measured,
             device.wgpu_device().supports_metal_packed_formats(),
         );
+        let rendering_measured = self.backend.rendering_measured();
         self.backend.install(UnityRenderer::new(
             (**render_app.world().resource::<RenderAdapter>()).clone(),
             device.wgpu_device().clone(),
@@ -170,6 +171,7 @@ impl Plugin for UnityRenderPlugin {
             compiled::CompiledPrograms::new(self.shader_compiler.clone()),
             latest.clone(),
             conventions,
+            rendering_measured,
         ));
         let sampler = device
             .wgpu_device()

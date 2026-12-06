@@ -252,7 +252,7 @@ namespace Unbound.Runtime
             var saved = GfxStream.Current;
             GfxStream.Camera(Matrix4x4.identity, projection, saved.Flags);
             GfxStream.Draw(s_HaloMesh.Sync(), 0, haloMaterial.Sync(), 0, Matrix4x4.identity, Color.white, properties: s_HaloProperties);
-            GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            GfxStream.RestoreCamera(saved);
             return true;
         }
 
@@ -452,7 +452,7 @@ namespace Unbound.Runtime
                 s_FlareProperties[s_FlareTextureStId] = new Vector4(1f, 1f, 0f, 0f);
                 GfxStream.Draw(s_FlareMesh.Sync(), 0, flareMaterial.Sync(), 0, Matrix4x4.identity, Color.white, properties: s_FlareProperties);
             }
-            if (matrices) GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
+            if (matrices) GfxStream.RestoreCamera(saved);
             // A flare that is no longer drawn (disabled, without an asset) starts over.
             s_Stale.Clear();
             foreach (var fade in s_Fades)

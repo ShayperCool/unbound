@@ -318,18 +318,19 @@ pub fn depth_comparison_mode(state: Option<bool>, inline: bool, texture_state: b
 }
 
 /// Shadow comparison function for a sampler key on the active graphics device.
-/// On reversed-Z Vulkan, shadow comparison samplers use strict `Greater` rather than
-/// `GreaterEqual`, whereas OpenGL Core uses `LessEqual` (matches the Unity 6000.0.71f1 Editor on
-/// Linux OpenGL Core and Vulkan, tests/projects/lighting).
+/// On Unity 6000.0 reversed-Z Vulkan, comparison samplers (both graphics and compute) use strict
+/// `Greater` rather than `GreaterEqual`, whereas OpenGL Core uses `LessEqual` (matches the Unity
+/// 6000.0.71f1 Editor on Linux OpenGL Core and Vulkan, tests/projects/lighting). Unmeasured
+/// release families and Metal keep `mirror_compare` (`GreaterEqual`).
 pub fn sampler_compare_function(
     compare: i32,
     reversed_z: bool,
-    device: unbound_compat::GraphicsDevice,
+    vulkan_strict_greater: bool,
 ) -> Option<wgpu::CompareFunction> {
     compare_function(if compare == STORED_DEPTH {
         4
     } else if reversed_z {
-        if compare == 4 && device == unbound_compat::GraphicsDevice::Vulkan {
+        if compare == 4 && vulkan_strict_greater {
             5
         } else {
             i32::from(super::device::mirror_compare(compare as u8))
@@ -341,7 +342,12 @@ pub fn sampler_compare_function(
 
 /// A sampler of the key's state. A comparison compares in the device's depth direction: Unity
 /// mirrors the (shadow) compare function with a reversed depth buffer.
-pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) -> wgpu::Sampler {
+pub fn create_sampler(
+    device: &wgpu::Device,
+    key: SamplerKey,
+    reversed_z: bool,
+    vulkan_strict_greater: bool,
+) -> wgpu::Sampler {
     let wrap = |w: i32| match w {
         1 => wgpu::AddressMode::ClampToEdge,
         2 | 3 => wgpu::AddressMode::MirrorRepeat,
@@ -376,11 +382,7 @@ pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) 
         min_filter: mag,
         mipmap_filter: mip,
         anisotropy_clamp: aniso,
-        compare: sampler_compare_function(
-            key.compare,
-            reversed_z,
-            unbound_runtime::graphics_device::get(),
-        ),
+        compare: sampler_compare_function(key.compare, reversed_z, vulkan_strict_greater),
         ..Default::default()
     };
     if key.base_level_only {
@@ -3293,26 +3295,22 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_shadow_sampler_uses_strict_greater() {
-        use unbound_compat::GraphicsDevice;
+    fn vulkan_shadow_sampler_uses_strict_greater_when_measured() {
         assert_eq!(
-            sampler_compare_function(4, false, GraphicsDevice::OpenGLCore),
+            sampler_compare_function(4, false, false),
             Some(wgpu::CompareFunction::LessEqual)
         );
         assert_eq!(
-            sampler_compare_function(4, true, GraphicsDevice::Vulkan),
+            sampler_compare_function(4, true, true),
             Some(wgpu::CompareFunction::Greater)
         );
         assert_eq!(
-            sampler_compare_function(4, true, GraphicsDevice::Metal),
+            sampler_compare_function(4, true, false),
             Some(wgpu::CompareFunction::GreaterEqual)
         );
+        assert_eq!(sampler_compare_function(0, true, true), None);
         assert_eq!(
-            sampler_compare_function(0, true, GraphicsDevice::Vulkan),
-            None
-        );
-        assert_eq!(
-            sampler_compare_function(STORED_DEPTH, true, GraphicsDevice::Vulkan),
+            sampler_compare_function(STORED_DEPTH, true, true),
             Some(wgpu::CompareFunction::LessEqual)
         );
     }

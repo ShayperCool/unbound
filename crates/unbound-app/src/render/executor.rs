@@ -1532,6 +1532,9 @@ pub struct UnityRenderer {
     /// render.
     grabs: GrabSlots,
     grabbed: HashSet<String>,
+    /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
+    /// `GreaterEqual`; unmeasured release families and other devices keep `mirror_compare`.
+    vulkan_strict_shadow_compare: bool,
 }
 
 impl UnityRenderer {
@@ -1543,6 +1546,7 @@ impl UnityRenderer {
         compiled: compiled::CompiledPrograms,
         presented: Arc<Mutex<Option<Presented>>>,
         conventions: DeviceConventions,
+        rendering_measured: bool,
     ) -> Self {
         let adapter_info = adapter.get_info();
         let pipelines = Pipelines::new(&device);
@@ -1695,6 +1699,9 @@ impl UnityRenderer {
             grabs: GrabSlots::default(),
             grabbed: HashSet::default(),
             compiled,
+            vulkan_strict_shadow_compare: rendering_measured
+                && unbound_runtime::graphics_device::get()
+                    == unbound_compat::GraphicsDevice::Vulkan,
         }
     }
 
@@ -2189,14 +2196,15 @@ impl UnityRenderer {
     fn sampler(&mut self, key: SamplerKey) -> wgpu::Sampler {
         let device = &self.device;
         let reversed_z = self.conventions.reversed_z;
+        let strict = self.vulkan_strict_shadow_compare;
         // Bias can change continuously. Bind groups own these samplers; keeping every bias
         // in this renderer cache would prevent their release. HAL deduplicates live samplers.
         if key.lod_bias_bits != 0 {
-            return resources::create_sampler(device, key, reversed_z);
+            return resources::create_sampler(device, key, reversed_z, strict);
         }
         self.samplers
             .entry(key)
-            .or_insert_with(|| resources::create_sampler(device, key, reversed_z))
+            .or_insert_with(|| resources::create_sampler(device, key, reversed_z, strict))
             .clone()
     }
 

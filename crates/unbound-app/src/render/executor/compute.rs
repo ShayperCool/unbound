@@ -166,6 +166,7 @@ impl BindingCache {
         properties: &[(String, PropertyValue)],
         globals: &[(String, PropertyValue)],
         reversed_z: bool,
+        vulkan_strict_shadow_compare: bool,
     ) -> wgpu::BindGroup {
         let groups = self.groups.entry(gpu.layout.clone()).or_default();
         if !groups.contains_key(bindings) {
@@ -206,7 +207,10 @@ impl BindingCache {
                 .iter()
                 .filter_map(|(_, binding)| match binding {
                     Bound::Sampler(_, key) => Some(super::super::resources::create_sampler(
-                        device, *key, reversed_z,
+                        device,
+                        *key,
+                        reversed_z,
+                        vulkan_strict_shadow_compare,
                     )),
                     _ => None,
                 })
@@ -1421,6 +1425,7 @@ fn main() {
                 &d.properties,
                 &self.globals,
                 self.conventions.reversed_z,
+                self.vulkan_strict_shadow_compare,
             );
             let indirect = match d.indirect {
                 None => None,

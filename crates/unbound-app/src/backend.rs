@@ -456,6 +456,12 @@ impl GpuBackend {
         backend
     }
 
+    /// Whether the project's Unity release belongs to the measured `6000.0` family.
+    pub fn rendering_measured(&self) -> bool {
+        self.0.inner.lock().unwrap().shader_rules
+            == Some(unbound_compat::ShaderKeywordRules::Unity6000_0)
+    }
+
     /// The shader resolver for the renderer (the one that answered queries so far), under the
     /// built-in pipeline as a new one is: the pipeline tag among the pending commands reaches it
     /// in order when they run. `shader_roots` are used when the backend was made without any.

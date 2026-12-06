@@ -31,6 +31,12 @@ namespace Unbound.Runtime
             internal Matrix4x4 Projection;
             internal Rect Viewport;
             internal bool Orthographic;
+            /// <summary>Exact clip planes and far-plane view rays snapshotted with
+            /// <see cref="Projection"/> before <c>OnPreRender</c> so later camera mutations cannot
+            /// desynchronize shadow/motion reconstruction from the rendered projection.</summary>
+            internal bool HasClipPlanes;
+            internal float NearClip, FarClip;
+            internal readonly Vector3[] FarPlaneRays = new Vector3[4];
             /// <summary>How draws sort by distance: from the camera, along its view, or along
             /// <see cref="Axis"/> (the camera's transparency sort mode, else the project's).</summary>
             internal DistanceMetric Metric;
@@ -987,6 +993,8 @@ namespace Unbound.Runtime
                 Viewport = camera.pixelRect,
                 Orthographic = camera.orthographic,
             };
+            context.HasClipPlanes = camera.TryGetExactClipPlanes(out context.NearClip, out context.FarClip);
+            ComputeFarPlaneRays(camera, context.Projection, context.FarPlaneRays);
             context.SortLike(camera);
             return context;
         }
@@ -2044,7 +2052,7 @@ namespace Unbound.Runtime
                 camera.m_RenderingInto = sceneTarget;
                 Immediate.Projection = context.Projection;
                 Immediate.ModelView = context.View;
-                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
                 if (buffers is { } b && sceneTarget == cameraTarget && (b.Colors.Length > 1 || b.Depth != 0))
                 {
                     GfxStream.SetTargets(b.Colors, b.Depth);
@@ -2624,7 +2632,7 @@ namespace Unbound.Runtime
 
         /// <summary>A camera's target, viewport, clear and matrices.</summary>
         static void SetupCamera(ulong target, Rect viewport, CameraClearFlags clearFlags, Color background,
-            in Matrix4x4 view, in Matrix4x4 projection, uint flags, int slice = 0, Camera clipCamera = null)
+            in Matrix4x4 view, in Matrix4x4 projection, uint flags, int slice = 0, CameraContext clipContext = null)
         {
             s_CameraCount++;
             if (Trace.RenderDetailOn && Time.frameCount % 60 == 1)
@@ -2641,10 +2649,9 @@ namespace Unbound.Runtime
             // scriptable pipeline converts it itself, CoreUtils.ConvertSRGBToActiveColorSpace).
             if (QualitySettings.activeColorSpace == ColorSpace.Linear) background = background.linear;
             if (clear != 0) GfxStream.Clear(clear, background);
-            float nearClip = 0f, farClip = 0f;
-            bool hasClip = clipCamera != null && clipCamera.TryGetExactClipPlanes(out nearClip, out farClip);
+            bool hasClip = clipContext != null && clipContext.HasClipPlanes;
             GfxStream.Camera(view, projection, flags | GfxStream.CameraBegin | GfxStream.CameraProperties,
-                nearClip, farClip, hasClip);
+                hasClip ? clipContext.NearClip : 0f, hasClip ? clipContext.FarClip : 0f, hasClip);
         }
 
         static readonly ForwardLights.ObjectLights s_ObjectLights = new ForwardLights.ObjectLights();
@@ -2653,34 +2660,50 @@ namespace Unbound.Runtime
         static readonly int s_OcclusionMaskSelectorId = Shader.PropertyToID("unity_OcclusionMaskSelector");
         static readonly Dictionary<string, int> s_ForwardAddPass = new Dictionary<string, int>();
 
-        static readonly Dictionary<string, bool> s_VertexLit = new Dictionary<string, bool>();
+        internal enum VertexLitKind { None, OnlyVertexLit, MixedLitAlways }
+
+        static readonly Dictionary<string, VertexLitKind> s_VertexLit = new Dictionary<string, VertexLitKind>();
         static Matrix4x4 s_CameraView = Matrix4x4.identity;
 
-        /// <summary>Whether the built-in renderer draws the shader's Vertex passes (it has no
-        /// forward ones).</summary>
-        static bool IsVertexLit(Shader shader)
+        static bool IsLitAlwaysPass(ShaderPassInfo info, int pass) =>
+            string.Equals(info.BuiltinLightMode(pass), "Always", StringComparison.OrdinalIgnoreCase)
+            && pass < info.Lighting.Count && info.Lighting[pass];
+
+        /// <summary>Classifies whether a shader's built-in forward draw needs the 8-light fixed-function
+        /// vertex-lit properties exclusively (<see cref="VertexLitKind.OnlyVertexLit"/>) or on
+        /// <c>Always</c> passes with <c>Lighting On</c> alongside <c>ForwardBase</c>/<c>ForwardAdd</c>
+        /// passes (<see cref="VertexLitKind.MixedLitAlways"/>).</summary>
+        internal static VertexLitKind ClassifyVertexLit(Shader shader)
         {
-            if (shader == null) return false;
-            if (s_VertexLit.TryGetValue(shader.DrawnName, out bool vertexLit)) return vertexLit;
-            vertexLit = false;
-            var info = ShaderPassInfo.Of(shader);
-            if (info != null)
-            {
-                bool forward = false, vertex = false;
-                for (int i = 0; i < info.Passes.Count; i++)
-                {
-                    var mode = info.LightMode(i);
-                    forward |= mode == "ForwardBase" || mode == "ForwardAdd";
-                    // An Always pass (untagged) that turns lighting on gets the vertex lights too
-                    // (the Soft Occlusion tree shaders' mesh passes, tests/projects/treebillboards).
-                    vertex |= mode == "Vertex" || (string.Equals(info.BuiltinLightMode(i), "Always", StringComparison.OrdinalIgnoreCase)
-                        && i < info.Lighting.Count && info.Lighting[i]);
-                }
-                vertexLit = vertex && !forward;
-            }
-            s_VertexLit[shader.DrawnName] = vertexLit;
-            return vertexLit;
+            if (shader == null) return VertexLitKind.None;
+            if (s_VertexLit.TryGetValue(shader.DrawnName, out var kind)) return kind;
+            kind = ClassifyVertexLit(ShaderPassInfo.Of(shader));
+            s_VertexLit[shader.DrawnName] = kind;
+            return kind;
         }
+
+        internal static VertexLitKind ClassifyVertexLit(ShaderPassInfo info)
+        {
+            if (info == null) return VertexLitKind.None;
+            bool forward = false, vertex = false, litAlways = false;
+            for (int i = 0; i < info.Passes.Count; i++)
+            {
+                var mode = info.LightMode(i);
+                forward |= mode == "ForwardBase" || mode == "ForwardAdd";
+                bool alwaysLit = IsLitAlwaysPass(info, i);
+                litAlways |= alwaysLit;
+                // An Always pass (untagged) that turns lighting on gets the vertex lights too
+                // (the Soft Occlusion tree shaders' mesh passes, tests/projects/treebillboards,
+                // and tests/projects/lighting vertexlit_always).
+                vertex |= mode == "Vertex" || alwaysLit;
+            }
+            if (!forward) return vertex ? VertexLitKind.OnlyVertexLit : VertexLitKind.None;
+            return litAlways ? VertexLitKind.MixedLitAlways : VertexLitKind.None;
+        }
+
+        /// <summary>Whether the built-in renderer draws only the shader's Vertex/Always-lit passes
+        /// (it has no forward passes).</summary>
+        static bool IsVertexLit(Shader shader) => ClassifyVertexLit(shader) == VertexLitKind.OnlyVertexLit;
 
         /// <summary>The shader's ForwardAdd pass (-1 when it has none).</summary>
         static int ForwardAddPass(Shader shader)
@@ -2758,7 +2781,8 @@ namespace Unbound.Runtime
             // object out.
             var main = ForwardLights.Main;
             bool otherBase = meshLike && main != null && (main.cullingMask & (1 << layer)) == 0;
-            bool lit = meshLike && (ForwardLights.Any || IsVertexLit(item.Material.shader) || otherBase);
+            var vertexKind = ClassifyVertexLit(item.Material.shader);
+            bool lit = meshLike && (ForwardLights.Any || vertexKind != VertexLitKind.None || otherBase);
             // The main light's screen-space shadows reach the renderers that receive shadows.
             string shadowKeyword = s_ScreenShadows && !otherBase && meshLike && ReceivesShadows(item) ? "SHADOWS_SCREEN" : null;
             if (!lit)
@@ -2767,7 +2791,7 @@ namespace Unbound.Runtime
                 return;
             }
             var bounds = BoundsOf(item);
-            if (IsVertexLit(item.Material.shader))
+            if (vertexKind == VertexLitKind.OnlyVertexLit)
             {
                 var vertexLit = new Dictionary<int, object>();
                 ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, vertexLit);
@@ -2814,7 +2838,26 @@ namespace Unbound.Runtime
                 extra[Shader.PropertyToID("unity_SHC")] = c;
             }
             s_ShadowmaskLight = baseLight;
-            try { EmitForward(item, s_MaterialHandles[i], true, true, extra, keyword, shadowKeyword, dispatch); }
+            try
+            {
+                if (vertexKind == VertexLitKind.MixedLitAlways && ShaderPassInfo.Of(item.Material.shader) is { } mixedInfo)
+                {
+                    var vertexLit = new Dictionary<int, object>();
+                    ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, vertexLit);
+                    foreach (var p in mixedInfo.ForwardPasses)
+                    {
+                        if (item.Material.PassDisabled(mixedInfo.BuiltinLightMode(p))) continue;
+                        if (IsLitAlwaysPass(mixedInfo, p))
+                            EmitDraw(item, s_MaterialHandles[i], p, true, true, vertexLit, dispatch: dispatch);
+                        else
+                            EmitDraw(item, s_MaterialHandles[i], p, true, true, extra, keyword, shadowKeyword, dispatch: dispatch);
+                    }
+                }
+                else
+                {
+                    EmitForward(item, s_MaterialHandles[i], true, true, extra, keyword, shadowKeyword, dispatch);
+                }
+            }
             finally { s_ShadowmaskLight = null; }
             if (s_ObjectLights.Pixel.Count == 0) return;
             int addPass = ForwardAddPass(item.Material.shader);

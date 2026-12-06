@@ -175,8 +175,13 @@ namespace Unbound.Runtime
                 BindTargets(state);
             s_State.Scissor = state.Scissor;
             Viewport(state.Viewport);
-            Camera(state.View, state.Projection, state.Flags, state.NearClip, state.FarClip, state.HasClipPlanes);
+            RestoreCamera(state);
         }
+
+        /// <summary>Restores a saved camera matrix/flag/clip-plane state (preserving exact clip
+        /// planes across nested blits, halos, gizmos, and immediate draws).</summary>
+        internal static void RestoreCamera(in State state, uint extraFlags = 0) =>
+            Camera(state.View, state.Projection, state.Flags | extraFlags, state.NearClip, state.FarClip, state.HasClipPlanes);
 
         /// <summary>Binds the saved targets and their subresources. The viewport becomes the full target.</summary>
         internal static void BindTargets(in State state)

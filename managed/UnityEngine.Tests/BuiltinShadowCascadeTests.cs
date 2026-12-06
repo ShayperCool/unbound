@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -255,6 +257,95 @@ namespace UnityEngine.Tests
                 Assert.Equal(1000f, BitConverter.ToSingle(exact, 1 + 64 + 64 + 8));
             }
             finally { GfxStream.Restore(saved); }
+        }
+
+        [Fact]
+        public void CameraContextSnapshotsClipPlanesAndRaysBeforeOnPreRenderMutations()
+        {
+            var go = new GameObject("snapshot camera");
+            try
+            {
+                var camera = go.AddComponent<Camera>();
+                camera.aspect = 4f / 3f;
+                camera.fieldOfView = 45f;
+                camera.nearClipPlane = 0.3f;
+                camera.farClipPlane = 1000f;
+                var ctx = FrameBuilder.ContextOf(camera);
+
+                // Mutating camera settings later (as OnPreRender may do) must not alter snapshotted
+                // clip planes or far-plane rays used with ctx.Projection.
+                camera.fieldOfView = 90f;
+                camera.nearClipPlane = 2f;
+                camera.farClipPlane = 500f;
+
+                Assert.True(ctx.HasClipPlanes);
+                Assert.Equal(0.3f, ctx.NearClip);
+                Assert.Equal(1000f, ctx.FarClip);
+                float expectedHalfH = 1000f * MathF.Tan(45f * 0.5f * Mathf.Deg2Rad);
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.Equal(1000f, ctx.FarPlaneRays[i].z);
+                    Assert.Equal(expectedHalfH, MathF.Abs(ctx.FarPlaneRays[i].y), 3);
+                }
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void RestoreCameraAndSetViewMatrixPreserveExactClipPlanes()
+        {
+            var saved = GfxStream.Current;
+            try
+            {
+                var proj = Matrix4x4.Perspective(45f, 4f / 3f, 0.3f, 1000f);
+                GfxStream.Camera(Matrix4x4.identity, proj, GfxStream.CameraProperties, 0.3f, 1000f, hasClipPlanes: true);
+                var camState = GfxStream.Current;
+
+                // Simulate a nested immediate blit overriding matrices, then restoring via RestoreCamera.
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0f, 1f, 0f, 1f, -1f, 1f));
+                int startRestore = GfxStream.RecordedLength;
+                GfxStream.RestoreCamera(camState);
+                byte[] restored = GfxStream.CopyForTests(startRestore);
+                Assert.Equal(1 + 64 + 64 + 4 + 8, restored.Length);
+                Assert.NotEqual(0u, BitConverter.ToUInt32(restored, 1 + 64 + 64) & GfxStream.CameraClipPlanes);
+                Assert.Equal(0.3f, BitConverter.ToSingle(restored, 1 + 64 + 64 + 4));
+                Assert.Equal(1000f, BitConverter.ToSingle(restored, 1 + 64 + 64 + 8));
+
+                // CommandBuffer.SetViewMatrix leaves projection unchanged and preserves exact clip planes.
+                using var cmd = new CommandBuffer();
+                cmd.SetViewMatrix(Matrix4x4.Translate(new Vector3(1f, 2f, 3f)));
+                int startView = GfxStream.RecordedLength;
+                cmd.ExecuteIn(new CommandBuffer.Context());
+                byte[] afterView = GfxStream.CopyForTests(startView);
+                Assert.Equal(1 + 64 + 64 + 4 + 8, afterView.Length);
+                Assert.NotEqual(0u, BitConverter.ToUInt32(afterView, 1 + 64 + 64) & GfxStream.CameraClipPlanes);
+                Assert.Equal(0.3f, BitConverter.ToSingle(afterView, 1 + 64 + 64 + 4));
+                Assert.Equal(1000f, BitConverter.ToSingle(afterView, 1 + 64 + 64 + 8));
+            }
+            finally { GfxStream.Restore(saved); }
+        }
+
+        [Fact]
+        public void ClassifyVertexLitDistinguishesPureAndMixedLitAlwaysPasses()
+        {
+            static ShaderPassInfo MakeInfo(params (string LightMode, bool Lighting)[] passes)
+            {
+                var info = new ShaderPassInfo { Found = true };
+                foreach (var (mode, lighting) in passes)
+                {
+                    var tags = new Dictionary<string, string>();
+                    if (mode != null) tags["LightMode"] = mode;
+                    info.Passes.Add(("", tags));
+                    info.Lighting.Add(lighting);
+                }
+                return info;
+            }
+
+            Assert.Equal(FrameBuilder.VertexLitKind.None, FrameBuilder.ClassifyVertexLit(MakeInfo(("ForwardBase", false))));
+            Assert.Equal(FrameBuilder.VertexLitKind.OnlyVertexLit, FrameBuilder.ClassifyVertexLit(MakeInfo(("Vertex", true))));
+            Assert.Equal(FrameBuilder.VertexLitKind.OnlyVertexLit, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true))));
+            Assert.Equal(FrameBuilder.VertexLitKind.MixedLitAlways, FrameBuilder.ClassifyVertexLit(MakeInfo((null, true), ("ForwardBase", false))));
+            Assert.Equal(FrameBuilder.VertexLitKind.None, FrameBuilder.ClassifyVertexLit(MakeInfo((null, false), ("ForwardBase", false))));
         }
     }
 }

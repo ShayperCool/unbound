@@ -509,7 +509,7 @@ namespace UnityEngine.Rendering
         }
 
         public void SetViewProjectionMatrices(Matrix4x4 view, Matrix4x4 proj) => Add(c => GfxStream.Camera(view, proj, CameraMatrixFlags(c, view)), 136);
-        public void SetViewMatrix(Matrix4x4 view) => Add(c => GfxStream.Camera(view, GfxStream.Current.Projection, CameraMatrixFlags(c, view)), 136);
+        public void SetViewMatrix(Matrix4x4 view) => Add(c => GfxStream.Camera(view, GfxStream.Current.Projection, CameraMatrixFlags(c, view), GfxStream.Current.NearClip, GfxStream.Current.FarClip, GfxStream.Current.HasClipPlanes), 136);
         public void SetProjectionMatrix(Matrix4x4 proj) => Add(c => GfxStream.Camera(GfxStream.Current.View, proj, CameraMatrixFlags(c, GfxStream.Current.View)), 136);
 
         // ------------------------------------------------------------ temporaries

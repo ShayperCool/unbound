@@ -100,7 +100,7 @@ namespace UnityEngine
             }
             ulong geometry = mesh.Sync(), shader = material.Sync();
             var previous = GfxStream.Current;
-            GfxStream.Camera(previous.View, previous.Projection, previous.Flags | GfxStream.CameraGizmoDraw);
+            GfxStream.RestoreCamera(previous, GfxStream.CameraGizmoDraw);
             try
             {
                 int end = submesh < 0 ? mesh.subMeshCount : submesh + 1;
@@ -110,7 +110,7 @@ namespace UnityEngine
                     GfxStream.Draw(geometry, sub, shader, GfxStream.AllPasses, s_Matrix * model, (Color)s_Color);
                 }
             }
-            finally { GfxStream.Camera(previous.View, previous.Projection, previous.Flags); }
+            finally { GfxStream.RestoreCamera(previous); }
         }
 
         static Mesh Cube => s_Cube ??= BuiltinMeshes.Create("Cube");

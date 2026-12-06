@@ -87,7 +87,7 @@ namespace Unbound.Runtime
             s_CameraDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
             s_CameraDepth.filterMode = FilterMode.Point;
             camera ??= context.Camera;
-            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
             GfxStream.GlobalVector("unity_LightShadowBias", Vector4.zero);
@@ -269,7 +269,7 @@ namespace Unbound.Runtime
 
             // Collect into the screen-space mask.
             var mask = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false });
-            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(depth));
             GfxStream.GlobalTexture("_ShadowMapTexture", shadowTarget);
             GfxStream.GlobalArray("unity_WorldToShadow", 16, worldToShadow);
@@ -285,7 +285,7 @@ namespace Unbound.Runtime
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", spheresFit);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", cascades == 1);
             RunLightEvent(camera, light, LightEvent.BeforeScreenspaceMask, mask);
-            var quad = CollectorQuad(camera, context.Projection);
+            var quad = CollectorQuad(context);
             var model = (context.Projection * context.View).inverseDoublePrecision;
             // Its shader declares _ShadowMapTexture, so the map is the draw's, not a global.
             s_CollectorProperties[s_ShadowMapTextureId] = shadowMap;
@@ -297,28 +297,34 @@ namespace Unbound.Runtime
             return mask;
         }
 
+        static readonly Vector4[] s_CollectorUvs4 = { new Vector4(0f, 0f, 0f, 0f), new Vector4(0f, 1f, 0f, 0f), new Vector4(1f, 1f, 0f, 0f), new Vector4(1f, 0f, 0f, 0f) };
         static readonly Vector3[] s_CollectorRays = new Vector3[4];
-        static readonly Vector3[] s_CollectorScratch = new Vector3[4];
+        static readonly Vector4[] s_CollectorRays4 = new Vector4[4];
         static bool s_CollectorQuadHasRays;
 
         /// <summary>A screen-covering quad in clip space whose second uv is the view ray to the far
         /// plane (Unity's camera space, +z forward), as the collector's vertex program reads it;
-        /// rebuilt only when the rays change.</summary>
-        static Mesh CollectorQuad(Camera camera, in Matrix4x4 projection)
+        /// rebuilt allocation-free only when the snapshotted rays change.</summary>
+        static Mesh CollectorQuad(CameraContext context)
         {
-            ComputeFarPlaneRays(camera, projection, s_CollectorScratch);
-            if (s_CollectorQuad != null && s_CollectorQuadHasRays && SameRays(s_CollectorRays, s_CollectorScratch))
+            var rays = context.FarPlaneRays;
+            if (s_CollectorQuad != null && s_CollectorQuadHasRays && SameRays(s_CollectorRays, rays))
                 return s_CollectorQuad;
             bool first = s_CollectorQuad == null;
             s_CollectorQuad ??= new Mesh { name = "Shadow collector", hideFlags = HideFlags.HideAndDontSave };
-            for (int i = 0; i < 4; i++) s_CollectorRays[i] = s_CollectorScratch[i];
+            for (int i = 0; i < 4; i++)
+            {
+                var r = rays[i];
+                s_CollectorRays[i] = r;
+                s_CollectorRays4[i] = new Vector4(r.x, r.y, r.z, 0f);
+            }
             s_CollectorQuadHasRays = true;
             if (first)
             {
-                s_CollectorQuad.vertices = s_QuadPositions;
-                s_CollectorQuad.SetUVs(0, s_QuadUvs);
+                s_CollectorQuad.AdoptVertices(s_QuadPositions);
+                s_CollectorQuad.SetUVsNoCopy(0, s_CollectorUvs4, 2);
             }
-            s_CollectorQuad.SetUVs(1, s_CollectorRays);
+            s_CollectorQuad.SetUVsNoCopy(1, s_CollectorRays4, 3);
             if (first) s_CollectorQuad.SetTriangles(s_QuadTriangles, 0);
             return s_CollectorQuad;
         }

@@ -168,9 +168,8 @@ namespace Unbound.Runtime
             var gbufferTargets = shadowmask ? new[] { g0, g1, g2, lightHandle, g4 } : new[] { g0, g1, g2, lightHandle };
             GfxStream.SetTargets(gbufferTargets, depthHandle);
             GfxStream.Viewport(viewport);
-            bool hasClip = camera.TryGetExactClipPlanes(out float nearClip, out float farClip);
             GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
-                nearClip, farClip, hasClip);
+                context.NearClip, context.FarClip, context.HasClipPlanes);
             if (hdr) GfxStream.Keyword("UNITY_HDR_ON", true);
             RunEvent(camera, CameraEvent.BeforeGBuffer, light);
             GfxStream.SetTargets(gbufferTargets, depthHandle);
@@ -215,7 +214,7 @@ namespace Unbound.Runtime
 
             // The lights and reflections draw as quads over the view (Unity's global).
             GfxStream.GlobalFloat("_LightAsQuad", 1f);
-            var quad = MotionQuad(camera, context.Projection);
+            var quad = MotionQuad(context);
             ulong quadMesh = quad.Sync();
             var quadModel = (context.Projection * context.View).inverseDoublePrecision;
             // The light buffer takes each light added (HDR) or multiplied (LDR, exp2(-light)).
@@ -230,12 +229,12 @@ namespace Unbound.Runtime
                 : GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredReflections, ref s_DeferredReflections);
             var reflections = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGBHalf, 0) { sRGB = false });
             ulong reflectionsHandle = TextureHandles.Of(reflections);
-            SetupCamera(reflectionsHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+            SetupCamera(reflectionsHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.SetTarget(reflectionsHandle, GfxStream.NoTexture);
             GfxStream.Viewport(viewport);
             GfxStream.Clear(GfxStream.ClearColor, Color.clear);
             if (reflectionsShading != null) DrawReflections(reflectionsShading, quadMesh, quadModel);
-            SetupCamera(lightHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+            SetupCamera(lightHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
             GfxStream.Viewport(viewport);
             GfxStream.GlobalTexture("_CameraReflectionsTexture", reflectionsHandle);
@@ -354,12 +353,12 @@ namespace Unbound.Runtime
                 GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, final.Sync(), 1, Matrix4x4.identity, Color.white);
                 // The event after it draws with the camera's matrices.
                 GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
-                    nearClip, farClip, hasClip);
+                    context.NearClip, context.FarClip, context.HasClipPlanes);
             }
             RunEvent(camera, CameraEvent.AfterFinalPass, light);
 
             // The forward part draws into the camera's target, tested against the G-buffer's depth.
-            SetupCamera(targetHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
+            SetupCamera(targetHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.SetTarget(targetHandle, depthHandle);
             GfxStream.Viewport(viewport);
             GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
