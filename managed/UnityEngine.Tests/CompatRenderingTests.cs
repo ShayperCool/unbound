@@ -31,6 +31,8 @@ namespace Unbound.Tests
                 Assert.Equal(measured, Compat.RenderingMeasured);
                 Assert.Equal(measured ? 2 : 0, Compat.GraphicsFenceFrames);
                 Assert.Equal(measured, Compat.ZeroIndexedInstancesDrawOne);
+                Assert.Equal(measured, Compat.ZeroProceduralInstancesDrawOne);
+                Assert.Equal(measured, Compat.DrawMeshInstancedProceduralRejectsNonPositiveCount);
                 Assert.Equal(measured, Compat.SkyAmbientWithoutLightColor);
                 Assert.Equal(measured, Compat.ShaderKeywordsMeasured);
                 Assert.Equal(measured, Compat.SingleSubpassClearFillsOutputs);

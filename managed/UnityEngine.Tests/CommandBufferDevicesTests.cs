@@ -3,10 +3,12 @@ using System.Linq;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Tests;
 using Xunit;
 
 namespace Unbound.Tests
 {
+    [Collection("Project release")]
     public class CommandBufferDevicesTests
     {
         /// <summary>A command buffer's mesh instances under an instance multiplier record each
@@ -94,6 +96,116 @@ namespace Unbound.Tests
             Assert.Equal("buffer", Assert.Throws<ArgumentNullException>(() =>
                 commands.SetRayTracingConstantBufferParam(shader, 0, (ComputeBuffer)null, 0, 16)).ParamName);
             UnityEngine.Object.DestroyImmediate(shader);
+        }
+
+        [Fact]
+        public void DrawMeshInstancedProceduralRejectsNonPositiveCountOnMeasuredReleaseOnly()
+        {
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/InstancedProcCount\" { SubShader { Pass {} } }");
+            var material = new Material(shader);
+            var mesh = new Mesh { vertices = new[] { Vector3.zero, Vector3.right, Vector3.up } };
+            mesh.triangles = new[] { 0, 1, 2 };
+            var bounds = new Bounds(Vector3.zero, Vector3.one * 10f);
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    using var cmd = new CommandBuffer();
+                    Assert.Equal("count", Assert.Throws<ArgumentOutOfRangeException>(() =>
+                        cmd.DrawMeshInstancedProcedural(mesh, 0, material, 0, 0)).ParamName);
+                    Assert.Equal("count", Assert.Throws<ArgumentOutOfRangeException>(() =>
+                        cmd.DrawMeshInstancedProcedural(mesh, 0, material, 0, -1)).ParamName);
+                    Assert.Equal("count", Assert.Throws<ArgumentOutOfRangeException>(() =>
+                        Graphics.DrawMeshInstancedProcedural(mesh, 0, material, bounds, 0)).ParamName);
+                    Assert.Equal("count", Assert.Throws<ArgumentOutOfRangeException>(() =>
+                        Graphics.DrawMeshInstancedProcedural(mesh, 0, material, bounds, -1)).ParamName);
+                }
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    using var cmd = new CommandBuffer();
+                    cmd.DrawMeshInstancedProcedural(mesh, 0, material, 0, 0);
+                    cmd.DrawMeshInstancedProcedural(mesh, 0, material, 0, -1);
+                    Graphics.DrawMeshInstancedProcedural(mesh, 0, material, bounds, 0);
+                    Graphics.DrawMeshInstancedProcedural(mesh, 0, material, bounds, -1);
+                }
+            }
+            finally
+            {
+                Immediate.Queued.Clear();
+                UnityEngine.Object.DestroyImmediate(mesh);
+                UnityEngine.Object.DestroyImmediate(material);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
+        }
+
+        [Fact]
+        public void ZeroInstanceCountProceduralDrawsOneBaseInstanceOnMeasuredReleaseOnly()
+        {
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/ZeroProcInstances\" { SubShader { Pass {} } }");
+            var material = new Material(shader);
+            var idx = new GraphicsBuffer(GraphicsBuffer.Target.Index, 3, 2);
+            idx.SetData(new ushort[] { 0, 1, 2 });
+            var bounds = new Bounds(Vector3.zero, Vector3.one * 10f);
+            try
+            {
+                using var empty = new CommandBuffer();
+
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Graphics.ExecuteCommandBuffer(empty);
+                    GfxStream.Flush();
+                    Graphics.ExecuteCommandBuffer(empty);
+                    var emptyBytes = GfxStream.Recorded.ToArray();
+                    GfxStream.Flush();
+
+                    using var cmd = new CommandBuffer();
+                    cmd.DrawProcedural(Matrix4x4.identity, material, 0, MeshTopology.Triangles, 3, 0);
+                    cmd.DrawProcedural(idx, Matrix4x4.identity, material, 0, MeshTopology.Triangles, 3, 0);
+                    GfxStream.Flush();
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    var bytes = GfxStream.Recorded.ToArray();
+                    Assert.True(bytes.Length > emptyBytes.Length);
+                    GfxStream.Flush();
+
+                    Immediate.Queued.Clear();
+                    Graphics.DrawProcedural(material, bounds, MeshTopology.Triangles, 3, 0);
+                    Graphics.DrawProcedural(material, bounds, MeshTopology.Triangles, idx, 3, 0);
+                    Graphics.RenderPrimitives(new RenderParams(material) { worldBounds = bounds }, MeshTopology.Triangles, 3, 0);
+                    Assert.Equal(3, Immediate.Queued.Count);
+                    Immediate.Queued.Clear();
+                }
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Graphics.ExecuteCommandBuffer(empty);
+                    GfxStream.Flush();
+                    Graphics.ExecuteCommandBuffer(empty);
+                    var emptyBytes = GfxStream.Recorded.ToArray();
+                    GfxStream.Flush();
+
+                    using var cmd = new CommandBuffer();
+                    cmd.DrawProcedural(Matrix4x4.identity, material, 0, MeshTopology.Triangles, 3, 0);
+                    cmd.DrawProcedural(idx, Matrix4x4.identity, material, 0, MeshTopology.Triangles, 3, 0);
+                    GfxStream.Flush();
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Assert.Equal(emptyBytes, GfxStream.Recorded.ToArray());
+
+                    Immediate.Queued.Clear();
+                    Graphics.DrawProcedural(material, bounds, MeshTopology.Triangles, 3, 0);
+                    Graphics.DrawProcedural(material, bounds, MeshTopology.Triangles, idx, 3, 0);
+                    Graphics.RenderPrimitives(new RenderParams(material) { worldBounds = bounds }, MeshTopology.Triangles, 3, 0);
+                    Assert.Empty(Immediate.Queued);
+                }
+            }
+            finally
+            {
+                Immediate.Queued.Clear();
+                GfxStream.Flush();
+                idx.Dispose();
+                UnityEngine.Object.DestroyImmediate(material);
+                UnityEngine.Object.DestroyImmediate(shader);
+            }
         }
     }
 }

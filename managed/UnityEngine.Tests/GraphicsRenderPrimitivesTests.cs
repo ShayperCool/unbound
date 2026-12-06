@@ -127,8 +127,23 @@ namespace Unbound.Tests
             Assert.Same(ProceduralMeshes.Get(MeshTopology.Lines, 4), q.Mesh);
             Assert.Null(q.Setup);
             Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 0, 3);
-            Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+            Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, -1);
             Assert.Empty(TakeQueued());
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+            {
+                // Unity 6000.0.71f1: instanceCount == 0 draws 1 base instance (multiplied by active multiplier).
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                var zero = Assert.Single(TakeQueued());
+                Assert.Same(ProceduralMeshes.Get(MeshTopology.Triangles, 3), zero.Mesh);
+                Assert.Null(zero.Setup);
+            }
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                Assert.Empty(TakeQueued());
+            }
         }
 
         // ---------------------------------------------------------------- RenderMeshPrimitives
