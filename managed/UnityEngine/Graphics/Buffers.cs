@@ -274,6 +274,9 @@ namespace UnityEngine
         readonly GpuBufferStorage m_Storage;
         readonly Target m_Target;
         readonly UsageFlags m_UsageFlags;
+        /// <summary>Cached single-entry property map binding this buffer as <c>unity_IndirectDrawArgs</c>
+        /// when an indirect RenderParams call has no <c>matProps</c>, avoiding per-draw allocations.</summary>
+        internal Dictionary<int, object> IndirectArgsProperties;
 
         internal GraphicsBuffer(GpuBufferStorage storage)
         {

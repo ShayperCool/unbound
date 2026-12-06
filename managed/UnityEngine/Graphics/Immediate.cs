@@ -556,6 +556,8 @@ namespace Unbound.Runtime
             internal ImmediateLighting Lighting;
             /// <summary>A RenderParams draw's worldBounds, a legacy draw's bounds argument, or an instanced call's group bounds; null when unset.</summary>
             internal UnityEngine.Bounds? WorldBounds;
+            /// <summary>True when <see cref="WorldBounds"/> must be frustum-tested even with zero extents (matches Unity 6000.0.71f1 RenderMeshPrimitives/indirect draws).</summary>
+            internal bool StrictWorldBounds;
             /// <summary>What a scriptable pipeline's renderer lists filter it by: a RenderParams
             /// draw's renderingLayerMask, else the default rendering layer.</summary>
             internal uint RenderingLayerMask;

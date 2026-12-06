@@ -210,25 +210,48 @@ namespace UnityEngine
             Render(rparams, mesh, submeshIndex, objectToWorld, null, null, prevObjectToWorld);
         }
 
+        static int EffectiveLayer(in RenderParams rparams)
+        {
+            if (Compat.RenderingMeasured && (uint)rparams.layer >= 32u)
+            {
+                Debug.LogAssertion("DrawMesh layer has to be from in [0..31] range!");
+                return 0;
+            }
+            return rparams.layer;
+        }
+
         /// <summary>A RenderParams draw queued for this frame's cameras: its material, layer, camera,
         /// property block (or <paramref name="properties"/> in its place), shadow and probe
         /// settings; <paramref name="setup"/> for instanced or indirect draws. Set world bounds go
         /// with the draw: cameras cull and sort it by them ("Used to cull and sort the rendered
         /// geometry", RenderParams.worldBounds), each draw of one call alike.</summary>
         static void Render(in RenderParams rparams, Mesh mesh, int submeshIndex, Matrix4x4 objectToWorld, DrawSetup? setup,
-            Dictionary<int, object> properties = null, Matrix4x4? prevObjectToWorld = null)
+            Dictionary<int, object> properties = null, Matrix4x4? prevObjectToWorld = null, bool strictWorldBounds = false, int? layerOverride = null)
         {
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
+            int layer = layerOverride ?? EffectiveLayer(rparams);
             int queued = Immediate.Queued.Count;
-            Immediate.Queue(mesh, objectToWorld, rparams.material, rparams.layer, rparams.camera, submeshIndex, properties ?? Immediate.Values(rparams.matProps), setup, Lighting(rparams));
-            // Bounds left at the constructor's zero value are not set: the draw keeps its mesh's
-            // bounds (Unbound's choice; a RenderMesh with them is drawn, measured:
-            // tests/projects/graphics renderMesh).
-            if (Immediate.Queued.Count == queued + 1 && !rparams.worldBounds.Equals(default(Bounds)))
+            Immediate.Queue(mesh, objectToWorld, rparams.material, layer, rparams.camera, submeshIndex, properties ?? Immediate.Values(rparams.matProps), setup, Lighting(rparams));
+            if (Immediate.Queued.Count == queued + 1)
             {
-                var entry = Immediate.Queued[queued];
-                entry.WorldBounds = rparams.worldBounds;
-                Immediate.Queued[queued] = entry;
+                if (strictWorldBounds && Compat.RenderingMeasured)
+                {
+                    // RenderMeshPrimitives and indirect RenderParams draws always cull against
+                    // rparams.worldBounds, including default(Bounds) (matches the Unity 6000.0.71f1
+                    // Editor, tests/projects/renderindirectwrapw).
+                    var entry = Immediate.Queued[queued];
+                    entry.WorldBounds = rparams.worldBounds;
+                    entry.StrictWorldBounds = true;
+                    Immediate.Queued[queued] = entry;
+                }
+                else if (!rparams.worldBounds.Equals(default(Bounds)))
+                {
+                    // Bounds left at the constructor's zero value are not set for RenderMesh: the
+                    // draw keeps its mesh's bounds (tests/projects/graphics renderMesh).
+                    var entry = Immediate.Queued[queued];
+                    entry.WorldBounds = rparams.worldBounds;
+                    Immediate.Queued[queued] = entry;
+                }
             }
             WithRenderParams(queued, rparams, prevObjectToWorld);
         }
@@ -344,14 +367,29 @@ namespace UnityEngine
         }
 
         /// <summary>Instances of a mesh's submesh whose per-instance data the shader reads itself
-        /// (SV_InstanceID): DrawMeshInstancedProcedural with RenderParams.</summary>
+        /// (SV_InstanceID): matches the Unity 6000.0.71f1 Editor
+        /// (tests/projects/renderindirectwrapw).</summary>
         public static void RenderMeshPrimitives(in RenderParams rparams, Mesh mesh, int submeshIndex, int instanceCount = 1)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
-            if (rparams.material == null) throw new ArgumentNullException("rparams.material");
+            if (!Compat.RenderingMeasured && rparams.material == null) throw new ArgumentNullException("rparams.material");
             WarnUnhonoured(rparams, nameof(RenderMeshPrimitives));
-            if (instanceCount <= 0) return;
-            Render(rparams, mesh, submeshIndex, Matrix4x4.identity, new DrawSetup { Instances = (uint)instanceCount });
+            if (rparams.material == null) return;
+            if (instanceCount < 0) return;
+            if (instanceCount == 0)
+            {
+                if (!Compat.RenderingMeasured) return;
+                instanceCount = 1;
+            }
+            int layer = EffectiveLayer(rparams);
+            if (Compat.RenderingMeasured)
+            {
+                if (mesh.subMeshCount == 0 || mesh.vertexCount == 0) return;
+                if ((uint)submeshIndex >= (uint)mesh.subMeshCount) submeshIndex = mesh.subMeshCount - 1;
+            }
+            var matrix = Compat.RenderingMeasured ? Matrix4x4.Translate(rparams.worldBounds.center) : Matrix4x4.identity;
+            Render(rparams, mesh, submeshIndex, matrix, new DrawSetup { Instances = (uint)instanceCount },
+                strictWorldBounds: true, layerOverride: layer);
         }
 
         /// <summary>Non-indexed primitives whose counts the GPU reads from
@@ -360,9 +398,14 @@ namespace UnityEngine
         /// DrawProceduralIndirect each.</summary>
         public static void RenderPrimitivesIndirect(in RenderParams rparams, MeshTopology topology, GraphicsBuffer commandBuffer, int commandCount = 1, int startCommand = 0)
         {
-            if (rparams.material == null) throw new ArgumentNullException("rparams.material");
-            RenderCommands(rparams, nameof(RenderPrimitivesIndirect), ProceduralMeshes.Get(topology, ProceduralMeshes.IndirectVertices),
-                commandBuffer, commandCount, startCommand, false);
+            if (commandBuffer == null) throw new ArgumentNullException(nameof(commandBuffer));
+            if (!Compat.RenderingMeasured && rparams.material == null) throw new ArgumentNullException("rparams.material");
+            if (!CheckIndirectArgBuffer(nameof(RenderPrimitivesIndirect), commandBuffer, commandCount, startCommand, GraphicsBuffer.IndirectDrawArgs.size)) return;
+            WarnUnhonoured(rparams, nameof(RenderPrimitivesIndirect));
+            if (rparams.material == null) return;
+            QueueCommands(rparams, ProceduralMeshes.Get(topology, ProceduralMeshes.IndirectVertices), Matrix4x4.identity,
+                commandBuffer, commandCount, startCommand,
+                new DrawSetup { Instances = 1, Args = commandBuffer.Handle, Indexed = false });
         }
 
         /// <summary>Instances of a mesh whose counts, first index and base vertex (into the whole
@@ -372,29 +415,56 @@ namespace UnityEngine
         public static void RenderMeshIndirect(in RenderParams rparams, Mesh mesh, GraphicsBuffer commandBuffer, int commandCount = 1, int startCommand = 0)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
-            if (rparams.material == null) throw new ArgumentNullException("rparams.material");
-            RenderCommands(rparams, nameof(RenderMeshIndirect), mesh, commandBuffer, commandCount, startCommand, true);
-        }
-
-        /// <summary>One indirect draw per command, its arguments at the command's offset. The
-        /// shader sees the command buffer as <c>unity_IndirectDrawArgs</c> and the command's index
-        /// as <c>unity_BaseCommandID</c>, the names UnityIndirect.cginc's InitIndirectDrawArgs and
-        /// GetCommandID read (each command is its own draw, so its draw ID is 0).</summary>
-        static void RenderCommands(in RenderParams rparams, string method, Mesh mesh, GraphicsBuffer commandBuffer, int commandCount, int startCommand, bool indexed)
-        {
             if (commandBuffer == null) throw new ArgumentNullException(nameof(commandBuffer));
-            if ((commandBuffer.target & GraphicsBuffer.Target.IndirectArguments) == 0)
-                throw new ArgumentException($"Graphics.{method}: the command buffer must be created with GraphicsBuffer.Target.IndirectArguments.", nameof(commandBuffer));
-            CheckCommands(method, commandBuffer, commandCount, startCommand, indexed ? GraphicsBuffer.IndirectDrawIndexedArgs.size : GraphicsBuffer.IndirectDrawArgs.size);
-            WarnUnhonoured(rparams, method);
-            QueueCommands(rparams, mesh, commandBuffer, commandCount, startCommand,
-                new DrawSetup { Instances = 1, Args = commandBuffer.Handle, Indexed = indexed });
+            if (!Compat.RenderingMeasured && rparams.material == null) throw new ArgumentNullException("rparams.material");
+            if (!CheckIndirectArgBuffer(nameof(RenderMeshIndirect), commandBuffer, commandCount, startCommand, GraphicsBuffer.IndirectDrawIndexedArgs.size)) return;
+            WarnUnhonoured(rparams, nameof(RenderMeshIndirect));
+            if (rparams.material == null) return;
+            var matrix = Compat.RenderingMeasured ? Matrix4x4.Translate(rparams.worldBounds.center) : Matrix4x4.identity;
+            QueueCommands(rparams, mesh, matrix, commandBuffer, commandCount, startCommand,
+                new DrawSetup { Instances = 1, Args = commandBuffer.Handle, Indexed = true });
         }
 
-        /// <summary>The argument checks of the indirect RenderParams draws: commands
-        /// <paramref name="startCommand"/> to startCommand + commandCount − 1 of
-        /// <paramref name="size"/> bytes each must lie in the command buffer.</summary>
-        static void CheckCommands(string method, GraphicsBuffer commandBuffer, int commandCount, int startCommand, int size)
+        /// <summary>Validates an indirect command buffer and range: matches the Unity 6000.0.71f1
+        /// Editor (tests/projects/renderindirectwrapw), logging the exact Error and returning false
+        /// on failure; unmeasured release families retain the earlier exceptions.</summary>
+        static bool CheckIndirectArgBuffer(string method, GraphicsBuffer commandBuffer, int commandCount, int startCommand, int size, bool logMissingTargetWhenUnmeasured = false)
+        {
+            if ((commandBuffer.target & GraphicsBuffer.Target.IndirectArguments) == 0)
+            {
+                if (Compat.RenderingMeasured || logMissingTargetWhenUnmeasured)
+                {
+                    Debug.LogError($"{method}: GraphicsBuffer argument is missing IndirectArguments flag at creation time");
+                    return false;
+                }
+                throw new ArgumentException($"Graphics.{method}: the command buffer must be created with GraphicsBuffer.Target.IndirectArguments.", nameof(commandBuffer));
+            }
+            if (!Compat.RenderingMeasured)
+            {
+                CheckCommandsLegacy(method, commandBuffer, commandCount, startCommand, size);
+                return true;
+            }
+            if ((commandBuffer.stride & 3) != 0)
+            {
+                Debug.LogError($"{method}: GraphicsBuffer argument stride is not multiple of 4 bytes (stride={commandBuffer.stride})");
+                return false;
+            }
+            long startBytes = (long)startCommand * size;
+            long endBytes = startBytes + (long)commandCount * size;
+            long totalBytes = (long)commandBuffer.count * commandBuffer.stride;
+            if (startCommand < 0 || commandCount < 0 || endBytes > totalBytes)
+            {
+                uint reportedOffset = unchecked((uint)(startCommand * size));
+                Debug.LogError($"{method}: GraphicsBuffer argument offset reads out of bound (offset=0x{reportedOffset:x})");
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>Legacy unmeasured range checks: commands <paramref name="startCommand"/> to
+        /// startCommand + commandCount − 1 of <paramref name="size"/> bytes each must lie in the
+        /// command buffer.</summary>
+        static void CheckCommandsLegacy(string method, GraphicsBuffer commandBuffer, int commandCount, int startCommand, int size)
         {
             if (commandCount < 0) throw new ArgumentOutOfRangeException(nameof(commandCount), $"Graphics.{method}: commandCount must not be negative.");
             if (startCommand < 0) throw new ArgumentOutOfRangeException(nameof(startCommand), $"Graphics.{method}: startCommand must not be negative.");
@@ -407,19 +477,35 @@ namespace UnityEngine
         static readonly int s_IndirectDrawArgs = Shader.PropertyToID("unity_IndirectDrawArgs");
 
         /// <summary>One draw of <paramref name="setup"/> per command, each with its arguments'
-        /// offset and its command index; the property block is copied once for all of them.</summary>
-        static void QueueCommands(in RenderParams rparams, Mesh mesh, GraphicsBuffer commandBuffer, int commandCount, int startCommand, DrawSetup setup)
+        /// offset and its command index; the property block is copied once for all of them (or
+        /// reuses the buffer's cached map when <c>matProps</c> is empty).</summary>
+        static void QueueCommands(in RenderParams rparams, Mesh mesh, Matrix4x4 objectToWorld, GraphicsBuffer commandBuffer, int commandCount, int startCommand, DrawSetup setup)
         {
             if (commandCount == 0) return;
+            int layer = EffectiveLayer(rparams);
             int size = setup.Indexed ? GraphicsBuffer.IndirectDrawIndexedArgs.size : GraphicsBuffer.IndirectDrawArgs.size;
-            var values = InstanceProperties(rparams.matProps) ?? new Dictionary<int, object>(1);
-            values[s_IndirectDrawArgs] = commandBuffer;
+            Dictionary<int, object> values;
+            if (rparams.matProps == null || rparams.matProps.isEmpty)
+            {
+                values = commandBuffer.IndirectArgsProperties;
+                if (values == null)
+                {
+                    values = new Dictionary<int, object>(1);
+                    values[s_IndirectDrawArgs] = commandBuffer;
+                    commandBuffer.IndirectArgsProperties = values;
+                }
+            }
+            else
+            {
+                values = InstanceProperties(rparams.matProps);
+                values[s_IndirectDrawArgs] = commandBuffer;
+            }
             for (int i = 0; i < commandCount; i++)
             {
                 int command = startCommand + i;
                 setup.Offset = checked((uint)((long)command * size));
                 setup.Command = command;
-                Render(rparams, mesh, 0, Matrix4x4.identity, setup, values);
+                Render(rparams, mesh, 0, objectToWorld, setup, values, strictWorldBounds: true, layerOverride: layer);
             }
         }
 
@@ -457,17 +543,12 @@ namespace UnityEngine
         {
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             if (commandBuffer == null) throw new ArgumentNullException(nameof(commandBuffer));
-            if ((commandBuffer.target & GraphicsBuffer.Target.IndirectArguments) == 0)
-            {
-                Debug.LogError("RenderPrimitivesIndexedIndirect: GraphicsBuffer argument is missing IndirectArguments flag at creation time");
-                return;
-            }
+            if (!CheckIndirectArgBuffer(nameof(RenderPrimitivesIndexedIndirect), commandBuffer, commandCount, startCommand, GraphicsBuffer.IndirectDrawIndexedArgs.size, logMissingTargetWhenUnmeasured: true)) return;
             if (rparams.material == null) return;
-            CheckCommands(nameof(RenderPrimitivesIndexedIndirect), commandBuffer, commandCount, startCommand, GraphicsBuffer.IndirectDrawIndexedArgs.size);
             WarnUnhonoured(rparams, nameof(RenderPrimitivesIndexedIndirect));
             if (commandCount == 0) return;
             if (!IndexedDraws.Supported(indexBuffer, topology, k_Indexed + "Indirect")) return;
-            QueueCommands(rparams, IndexedDraws.StandIn(topology), commandBuffer, commandCount, startCommand,
+            QueueCommands(rparams, IndexedDraws.StandIn(topology), Matrix4x4.identity, commandBuffer, commandCount, startCommand,
                 IndexedDraws.Indirect(indexBuffer, commandBuffer.Handle, 0));
         }
 
