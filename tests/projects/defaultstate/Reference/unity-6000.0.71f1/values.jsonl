@@ -18577,4 +18577,6 @@
 {"key":"UnityEngine.TextureMipmapLimitSettings/@factory","status":"value","value":"struct"}
 {"key":"UnityEngine.TextureMipmapLimitSettings/Property/UnityEngine.TextureMipmapLimitSettings/limitBias","status":"value","value":"0"}
 {"key":"UnityEngine.TextureMipmapLimitSettings/Property/UnityEngine.TextureMipmapLimitSettings/limitBiasMode","status":"value","value":"enum:0"}
+{"key":"UnityEditor.Audio.AudioMixerEffectPlugin/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.IAudioEffectPlugin/@factory","status":"excluded","value":"abstract"}
 {"key":"complete","status":"value","value":"1"}
