@@ -1,0 +1,118 @@
+{"k":"sga.uninit.off","v":"ArgumentException|instanceIDs|NativeArray is uninitialized"}
+{"k":"sga.uninit.on","v":"ArgumentException|instanceIDs|NativeArray is uninitialized"}
+{"k":"sga.emptyNative.off","v":"none"}
+{"k":"sga.emptyNative.on","v":"none"}
+{"k":"sga.emptySpan.off","v":"none"}
+{"k":"sga.emptySpan.on","v":"none"}
+{"k":"sga.offThread.emptyNative","v":"none"}
+{"k":"sga.offThread.emptySpan","v":"none"}
+{"k":"sga.offThread.native","v":"UnityException||SetGameObjectsActive can only be called from the main thread."}
+{"k":"sga.offThread.span","v":"UnityException||SetGameObjectsActive can only be called from the main thread."}
+{"k":"sga.skipOrder.native.off","v":"B:D-- A:D--"}
+{"k":"sga.skipOrder.native.offLogs","v":""}
+{"k":"sga.skipOrder.native.offState","v":"--"}
+{"k":"sga.skipOrder.native.on","v":"B:E++ A:E++"}
+{"k":"sga.skipOrder.native.onLogs","v":""}
+{"k":"sga.skipOrder.native.onState","v":"++"}
+{"k":"sga.skipOrder.span.off","v":"B:D-- A:D--"}
+{"k":"sga.skipOrder.span.offLogs","v":""}
+{"k":"sga.skipOrder.span.on","v":"B:E++ A:E++"}
+{"k":"sga.skipOrder.span.onLogs","v":""}
+{"k":"sga.alreadyOn","v":""}
+{"k":"sga.alreadyOff","v":""}
+{"k":"sga.underInactive.off","v":""}
+{"k":"sga.underInactive.offSelf","v":false}
+{"k":"sga.underInactive.on","v":""}
+{"k":"sga.underInactive.onSelf","v":true}
+{"k":"sga.nestedPC.off","v":"N1.G:D+- N1.C1:D+- N1.C2:D+- N1.P:D--"}
+{"k":"sga.nestedPC.offSelf","v":"--"}
+{"k":"sga.nestedPC.on","v":"N1.C2:E++ N1.P:E++ N1.C1:E++ N1.G:E++"}
+{"k":"sga.nestedPC.onSelf","v":"++"}
+{"k":"sga.nestedCP.off","v":"N2.G:D+- N2.C1:D-- N2.C2:D+- N2.P:D--"}
+{"k":"sga.nestedCP.offSelf","v":"--"}
+{"k":"sga.nestedCP.on","v":"N2.C2:E++ N2.C1:E++ N2.P:E++ N2.G:E++"}
+{"k":"sga.nestedCP.onSelf","v":"++"}
+{"k":"sga.multiTreeSeo.wake","v":"2G.early:A++ 2G.early:E++ 2C2:A++ 2C2:E++ 2P:A++ 2P:E++ 2C1.late:A++ 2C1.late:E++ 1G.early:A++ 1G.early:E++ 1C2:A++ 1C2:E++ 1P:A++ 1P:E++ 1C1.late:A++ 1C1.late:E++"}
+{"k":"sga.multiTreeSeo.off","v":"2G.early:D+- 2C1.late:D+- 2C2:D+- 2P:D-- 1G.early:D+- 1C1.late:D+- 1C2:D+- 1P:D--"}
+{"k":"sga.multiTreeSeo.on","v":"2G.early:E++ 2C2:E++ 2P:E++ 2C1.late:E++ 1G.early:E++ 1C2:E++ 1P:E++ 1C1.late:E++"}
+{"k":"sga.destroyLater.off","v":"D0:D-- D1:D--"}
+{"k":"sga.destroyLater.logs","v":""}
+{"k":"sga.destroyLater.d1Null","v":true}
+{"k":"sga.mutateLater.off","v":"M0:D-- M2:D--"}
+{"k":"sga.mutateLater.self","v":"-+-"}
+{"k":"sga.reentrant.off","v":"R0:D-- R1:D--"}
+{"k":"sga.reentrant.logs","v":"Error:GameObject is already being activated or deactivated."}
+{"k":"sga.reentrant.self","v":"+-"}
+{"k":"sga.prefabAsset.off","v":""}
+{"k":"sga.prefabAsset.offSelf","v":false}
+{"k":"sga.prefabAsset.offLogs","v":""}
+{"k":"sga.prefabAsset.on","v":""}
+{"k":"sga.prefabAsset.onSelf","v":true}
+{"k":"sga.prefabAsset.onLogs","v":""}
+{"k":"igo.uninitIds","v":"ArgumentException|newInstanceIDs|NativeArray is uninitialized"}
+{"k":"igo.uninitTransforms","v":"ArgumentException|newTransformInstanceIDs|NativeArray is uninitialized"}
+{"k":"igo.countZeroEmpty","v":"none"}
+{"k":"igo.countZeroMismatched","v":"none"}
+{"k":"igo.countZeroSentinels","v":"777,778|887,888"}
+{"k":"igo.countNegEmpty","v":"ArgumentException||Size mismatch! Both arrays must already be the size of count."}
+{"k":"igo.countNegNonEmpty","v":"ArgumentException||Size mismatch! Both arrays must already be the size of count."}
+{"k":"igo.sizeMismatchIds","v":"ArgumentException||Size mismatch! Both arrays must already be the size of count."}
+{"k":"igo.sizeMismatchTransforms","v":"ArgumentException||Size mismatch! Both arrays must already be the size of count."}
+{"k":"igo.offThread.countZero","v":"none"}
+{"k":"igo.offThread.countOne","v":"UnityException||InstantiateGameObjects can only be called from the main thread."}
+{"k":"igo.invalid.zero","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.negUnknown","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.posUnknown","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.transform","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.behaviour","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.scriptable","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.invalid.destroyed","v":"0,0,0|0,0,0|trace=|logs="}
+{"k":"igo.runtime.trace","v":"G.early:A++ G.early:E++ P:A++ P:E++ C1:A++ C1:E++ C2:A++ C2:E++ C1.late:A++ C1.late:E++ G.early:A++ G.early:E++ P:A++ P:E++ C1:A++ C1:E++ C2:A++ C2:E++ C1.late:A++ C1.late:E++ G.early:A++ G.early:E++ P:A++ P:E++ C1:A++ C1:E++ C2:A++ C2:E++ C1.late:A++ C1.late:E++"}
+{"k":"igo.runtime.logs","v":""}
+{"k":"igo.runtime.awakeArrayView","v":"sentinel/sentinel,sentinel/sentinel,sentinel/sentinel ; valid/valid,sentinel/sentinel,sentinel/sentinel ; valid/valid,valid/valid,sentinel/sentinel"}
+{"k":"igo.runtime.copy0","v":"ok=True|name=igoSrc(Clone)|pos=(1,2,3)|rot=(0,0.383,0,0.924)|scale=(0.5,0.5,0.5)|layer=5|tag=MainCamera|flags=NotEditable|active=++"}
+{"k":"igo.runtime.copy1","v":"ok=True|name=igoSrc(Clone)|pos=(1,2,3)|rot=(0,0.383,0,0.924)|scale=(0.5,0.5,0.5)|layer=5|tag=MainCamera|flags=NotEditable|active=++"}
+{"k":"igo.runtime.copy2","v":"ok=True|name=igoSrc(Clone)|pos=(1,2,3)|rot=(0,0.383,0,0.924)|scale=(0.5,0.5,0.5)|layer=5|tag=MainCamera|flags=NotEditable|active=++"}
+{"k":"igo.runtime.distinctIds","v":true}
+{"k":"igo.inactiveSrc.trace","v":""}
+{"k":"igo.inactiveSrc.copy0","v":"True|igoInactSrc(Clone)|--"}
+{"k":"igo.inactiveSrc.copy1","v":"True|igoInactSrc(Clone)|--"}
+{"k":"igo.activeUnderInactiveParent.trace","v":"AC:A++ AC:E++ AC:A++ AC:E++"}
+{"k":"igo.activeUnderInactiveParent.copy0","v":"True"}
+{"k":"igo.activeUnderInactiveParent.copy1","v":"True"}
+{"k":"igo.prefabActive.trace","v":"FG.early:A++ FG.early:E++ FP:A++ FP:E++ FC1:A++ FC1:E++ FC2:A++ FC2:E++ FC1.late:A++ FC1.late:E++ FG.early:A++ FG.early:E++ FP:A++ FP:E++ FC1:A++ FC1:E++ FC2:A++ FC2:E++ FC1.late:A++ FC1.late:E++"}
+{"k":"igo.prefabActive.logs","v":""}
+{"k":"igo.prefabActive.copy0","v":"True|BatchPrefab(Clone)|(1,2,3)|(0.5,0.5,0.5)|None"}
+{"k":"igo.prefabActive.copy1","v":"True|BatchPrefab(Clone)|(1,2,3)|(0.5,0.5,0.5)|None"}
+{"k":"igo.prefabInactive.trace","v":""}
+{"k":"igo.prefabInactive.copy0","v":"True|BatchInactivePrefab(Clone)"}
+{"k":"igo.prefabInactive.copy1","v":"True|BatchInactivePrefab(Clone)"}
+{"k":"igo.scene.default","v":"Probe,Probe"}
+{"k":"igo.scene.explicit","v":"BatchSceneB,BatchSceneB"}
+{"k":"igo.scene.ddol","v":"DontDestroyOnLoad,DontDestroyOnLoad"}
+{"k":"igo.scene.unloaded","v":"Probe,Probe"}
+{"k":"igo.scene.switchDuringDefault","v":"Probe,BatchSceneB"}
+{"k":"igo.scene.switchDuringExplicit","v":"BatchSceneB,BatchSceneB"}
+{"k":"igo.awakeThrows.trace","v":"TA:A++ TA:D++ TB:A++ TB:E++ TA:A++ TA:E++ TB:A++ TB:E++"}
+{"k":"igo.awakeThrows.logs","v":"Exception:InvalidOperationException: boom-copy0"}
+{"k":"igo.awakeThrows.enabled","v":"-+|++"}
+{"k":"igo.aliasedArrays","v":"True,True,True"}
+{"k":"igo.deferredDestroySource.trace","v":"DS:A++ DS:D++ DS:E++ DS:A++"}
+{"k":"igo.deferredDestroySource.bothValid","v":true}
+{"k":"prefabSceneA.seoMonotonic","v":true}
+{"k":"prefabSceneA.prefabsBeforeOwn","v":true}
+{"k":"prefabSceneA.PA.internal","v":"PA_G.early:A++ PA_G.early:E++ PA_C2:A++ PA_C2:E++ PA_C1:A++ PA_C1:E++ PA_P:A++ PA_P:E++ PA_C1.late:A++ PA_C1.late:E++"}
+{"k":"prefabSceneA.PB.internal","v":"PB_G.early:A++ PB_G.early:E++ PB_C2:A++ PB_C2:E++ PB_C1:A++ PB_C1:E++ PB_P:A++ PB_P:E++ PB_C1.late:A++ PB_C1.late:E++"}
+{"k":"prefabSceneA.PC.internal","v":"PC_G.early:A++ PC_G.early:E++ PC_C2:A++ PC_C2:E++ PC_C1:A++ PC_C1:E++ PC_P:A++ PC_P:E++ PC_C1.late:A++ PC_C1.late:E++"}
+{"k":"prefabSceneA.idSigns","v":"OwnA+ PA_C1- PA_C1.late- PA_C2- PA_G.early- PA_Inactive- PA_P- PB_C1- PB_C1.late- PB_C2- PB_G.early- PB_Inactive- PB_P- PC_C1- PC_C1.late- PC_C2- PC_G.early- PC_Inactive- PC_P-"}
+{"k":"prefabSceneA.PA.off","v":"PA_G.early:D+- PA_C1.late:D+- PA_C1:D+- PA_C2:D+- PA_P:D--"}
+{"k":"prefabSceneA.PA.on","v":"PA_G.early:E++ PA_P:E++ PA_C1:E++ PA_C2:E++ PA_C1.late:E++"}
+{"k":"prefabSceneB.seoMonotonic","v":true}
+{"k":"prefabSceneB.prefabsBeforeOwn","v":true}
+{"k":"prefabSceneB.PA.internal","v":"PA_G.early:A++ PA_G.early:E++ PA_C2:A++ PA_C2:E++ PA_C1:A++ PA_C1:E++ PA_P:A++ PA_P:E++ PA_C1.late:A++ PA_C1.late:E++"}
+{"k":"prefabSceneB.PB.internal","v":"PB_G.early:A++ PB_G.early:E++ PB_C2:A++ PB_C2:E++ PB_C1:A++ PB_C1:E++ PB_P:A++ PB_P:E++ PB_C1.late:A++ PB_C1.late:E++"}
+{"k":"prefabSceneB.PC.internal","v":"PC_G.early:A++ PC_G.early:E++ PC_C2:A++ PC_C2:E++ PC_C1:A++ PC_C1:E++ PC_P:A++ PC_P:E++ PC_C1.late:A++ PC_C1.late:E++"}
+{"k":"prefabSceneB.idSigns","v":"OwnB+ PA_C1- PA_C1.late- PA_C2- PA_G.early- PA_Inactive- PA_P- PB_C1- PB_C1.late- PB_C2- PB_G.early- PB_Inactive- PB_P- PC_C1- PC_C1.late- PC_C2- PC_G.early- PC_Inactive- PC_P-"}
+{"k":"prefabSceneB.PA.off","v":"PA_G.early:D+- PA_C1.late:D+- PA_C1:D+- PA_C2:D+- PA_P:D--"}
+{"k":"prefabSceneB.PA.on","v":"PA_G.early:E++ PA_P:E++ PA_C1:E++ PA_C2:E++ PA_C1.late:E++"}
+{"k":"complete","v":true}
