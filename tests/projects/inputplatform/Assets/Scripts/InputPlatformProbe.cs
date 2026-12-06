@@ -654,6 +654,425 @@ public class InputPlatformProbe : MonoBehaviour
         if (finished != null) finished(0); else EditorApplication.Exit(0);
     }
 
+    static void Xdotool(string args)
+    {
+        using (var p = Process.Start(new ProcessStartInfo("xdotool", args) { UseShellExecute = false }))
+        {
+            if (p == null || !p.WaitForExit(10000) || p.ExitCode != 0)
+                throw new Exception("xdotool failed: " + args);
+        }
+    }
+
+    static string XdotoolOutput(string args)
+    {
+        using (var p = Process.Start(new ProcessStartInfo("xdotool", args) { UseShellExecute = false, RedirectStandardOutput = true }))
+        {
+            string s = p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(10000) || p.ExitCode != 0)
+                throw new Exception("xdotool failed: " + args);
+            return s.Trim();
+        }
+    }
+
+    static Vector2 ReadX11Mouse()
+    {
+        var s = XdotoolOutput("getmouselocation");
+        int x = 0, y = 0;
+        foreach (var tok in s.Split(' '))
+        {
+            if (tok.StartsWith("x:")) int.TryParse(tok.Substring(2), out x);
+            else if (tok.StartsWith("y:")) int.TryParse(tok.Substring(2), out y);
+        }
+        return new Vector2(x, y);
+    }
+
+    static Vector2 AxisRawMouse() => new Vector2(Input.GetAxisRaw("Mouse X"), Input.GetAxisRaw("Mouse Y"));
+
+    IEnumerator LinuxWarpStep(string name, Vector2 target)
+    {
+        Vector2 beforeLegacy = Input.mousePosition;
+        Vector2 beforeMouse = Mouse.current.position.ReadValue();
+        Vector2 beforeX11 = ReadX11Mouse();
+        Mouse.current.WarpCursorPosition(target);
+        Add("warp." + name + ".immediate.legacySame", ((Vector2)Input.mousePosition == beforeLegacy) ? "true" : "false");
+        Add("warp." + name + ".immediate.mouseSame", (Mouse.current.position.ReadValue() == beforeMouse) ? "true" : "false");
+        Add("warp." + name + ".immediate.x11Same", (ReadX11Mouse() == beforeX11) ? "true" : "false");
+        Add("warp." + name + ".immediate.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".immediate.legacyDelta", V(Input.mousePositionDelta));
+        Add("warp." + name + ".immediate.axis", V(AxisRawMouse()));
+        yield return null;
+        Vector2 nextLegacy = Input.mousePosition;
+        Vector2 nextMouse = Mouse.current.position.ReadValue();
+        Vector2 nextX11 = ReadX11Mouse();
+        Add("warp." + name + ".next.legacy", V(nextLegacy));
+        Add("warp." + name + ".next.mouse", V(nextMouse));
+        Add("warp." + name + ".next.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".next.legacyDelta", V(Input.mousePositionDelta));
+        Add("warp." + name + ".next.axis", V(AxisRawMouse()));
+        Add("warp." + name + ".next.x11", V(nextX11));
+        Add("warp." + name + ".next.x11Delta", V(nextX11 - beforeX11));
+        Add("warp." + name + ".next.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+        yield return null;
+        yield return null;
+        Vector2 settledLegacy = Input.mousePosition;
+        Vector2 settledMouse = Mouse.current.position.ReadValue();
+        Vector2 settledX11 = ReadX11Mouse();
+        Add("warp." + name + ".settled.legacy", V(settledLegacy));
+        Add("warp." + name + ".settled.mouse", V(settledMouse));
+        Add("warp." + name + ".settled.delta", V(Mouse.current.delta.ReadValue()));
+        Add("warp." + name + ".settled.legacyDelta", V(Input.mousePositionDelta));
+        Add("warp." + name + ".settled.axis", V(AxisRawMouse()));
+        Add("warp." + name + ".settled.x11", V(settledX11));
+        Add("warp." + name + ".settled.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+    }
+
+    IEnumerator RunLinuxWarp()
+    {
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        Application.logMessageReceived += onLog;
+        try
+        {
+            if (Environment.GetEnvironmentVariable("INPUTPLATFORM_ENGINE") == "1")
+            {
+                string pid = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+                var wins = XdotoolOutput($"search --onlyvisible --pid {pid}").Split(new[] { '\n', '\r', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                string win = wins[wins.Length - 1];
+                Xdotool($"windowmove --sync {win} 0 0 windowfocus --sync {win}");
+                PlayModeWindow.SetCustomRenderingResolution(640, 360, "LinuxWarp");
+                for (int i = 0; i < 4; i++) yield return null;
+            }
+            else
+            {
+                var gvType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
+                var gvs = Resources.FindObjectsOfTypeAll(gvType);
+                if (gvs.Length > 0)
+                {
+                    var snapZoom = gvType.GetMethod("SnapZoom", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                    snapZoom?.Invoke(gvs[0], new object[] { 1.0f });
+                }
+                yield return null;
+            }
+            Add("screen", "[" + Screen.width + "," + Screen.height + "]");
+            Add("mousePresent", Mouse.current != null ? "true" : "false");
+            Add("legacyWarp", "[" + (typeof(Cursor).GetMethod("WarpCursorPosition") != null ? "true" : "false") + "," + (typeof(Input).GetMethod("WarpMousePosition") != null ? "true" : "false") + "]");
+            Add("lock.initial", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+
+            // Warp to Game View center and click so Play mode focus & CursorLockMode.Locked engage.
+            Mouse.current.WarpCursorPosition(new Vector2(320, 180));
+            yield return null;
+            yield return null;
+            Xdotool("click 1");
+            yield return null;
+            yield return null;
+
+            // 1. In-window warps
+            yield return LinuxWarpStep("in1", new Vector2(120, 80));
+            yield return LinuxWarpStep("in2", new Vector2(240, 140));
+
+            // 2. Fractional warps (floor in X11 top-left pixel coordinates)
+            yield return LinuxWarpStep("fracPosLow", new Vector2(180.1f, 110.1f));
+            yield return LinuxWarpStep("fracPosHigh", new Vector2(180.9f, 110.9f));
+            yield return LinuxWarpStep("fracNegLow", new Vector2(-40.1f, -30.1f));
+            yield return LinuxWarpStep("fracNegHigh", new Vector2(-40.9f, -30.9f));
+
+            // 3. Outside Game View (all four sides, inside the surrounding X11 window)
+            yield return LinuxWarpStep("outNegX", new Vector2(-40, 80));
+            yield return LinuxWarpStep("outNegY", new Vector2(120, -30));
+            yield return LinuxWarpStep("outPosX", new Vector2(680, 140));
+            yield return LinuxWarpStep("outPosY", new Vector2(240, 400));
+            yield return LinuxWarpStep("backIn", new Vector2(160, 100));
+            yield return LinuxWarpStep("samePos", new Vector2(160, 100));
+
+            // 4. Unlocked X11 pointer motion: inside, outside Game View, outside entire X11 window, re-entry, drag outside
+            Xdotool("mousemove_relative -- 20 -10");
+            yield return null;
+            Add("motion.in.delta", V(Mouse.current.delta.ReadValue()));
+            Add("motion.in.legacyDelta", V(Input.mousePositionDelta));
+            Add("motion.in.axis", V(AxisRawMouse()));
+            Add("motion.in.match", ((Vector2)Input.mousePosition == Mouse.current.position.ReadValue()) ? "true" : "false");
+            yield return null;
+
+            Xdotool("mousemove_relative -- -210 0");
+            yield return null;
+            Add("motion.outGV1.delta", V(Mouse.current.delta.ReadValue()));
+            Add("motion.outGV1.legacyDelta", V(Input.mousePositionDelta));
+            Add("motion.outGV1.axis", V(AxisRawMouse()));
+            Add("motion.outGV1.match", ((Vector2)Input.mousePosition == Mouse.current.position.ReadValue()) ? "true" : "false");
+            yield return null;
+
+            Xdotool("mousemove_relative -- -15 -10");
+            yield return null;
+            Add("motion.outGV2.delta", V(Mouse.current.delta.ReadValue()));
+            Add("motion.outGV2.legacyDelta", V(Input.mousePositionDelta));
+            Add("motion.outGV2.axis", V(AxisRawMouse()));
+            Add("motion.outGV2.match", ((Vector2)Input.mousePosition == Mouse.current.position.ReadValue()) ? "true" : "false");
+            Vector2 frozenLegacy = Input.mousePosition;
+            Vector2 frozenMouse = Mouse.current.position.ReadValue();
+            yield return null;
+
+            // Warp outside the entire X11 window (still inside 1920x1080 root screen)
+            yield return LinuxWarpStep("outWindow", new Vector2(1200, 100));
+            Add("outWindow.frozenLegacy", ((Vector2)Input.mousePosition == frozenLegacy) ? "true" : "false");
+            Add("outWindow.frozenMouse", (Mouse.current.position.ReadValue() == frozenMouse) ? "true" : "false");
+            Vector2 x11OutBefore = ReadX11Mouse();
+            Add("outWindow.x11BeyondWindow", (x11OutBefore.x >= 1400f) ? "true" : "false");
+
+            // Move while still outside the entire X11 window
+            Xdotool("mousemove_relative -- 20 -10");
+            yield return null;
+            Add("motion.outWindow.x11Delta", V(ReadX11Mouse() - x11OutBefore));
+            Add("motion.outWindow.frozenLegacy", ((Vector2)Input.mousePosition == frozenLegacy) ? "true" : "false");
+            Add("motion.outWindow.frozenMouse", (Mouse.current.position.ReadValue() == frozenMouse) ? "true" : "false");
+            Add("motion.outWindow.delta", V(Mouse.current.delta.ReadValue()));
+            Add("motion.outWindow.legacyDelta", V(Input.mousePositionDelta));
+            Add("motion.outWindow.axis", V(AxisRawMouse()));
+            yield return null;
+
+            // Re-enter via warp
+            yield return LinuxWarpStep("reenter", new Vector2(200, 180));
+
+            // Drag outside the entire X11 window with left mouse button held (implicit X11 pointer grab)
+            Xdotool("mousedown 1");
+            yield return null;
+            Xdotool("mousemove 1550 400");
+            yield return null;
+            Vector2 dragOut1Legacy = Input.mousePosition;
+            Vector2 dragOut1Mouse = Mouse.current.position.ReadValue();
+            Add("drag.out1.match", (dragOut1Legacy == dragOut1Mouse) ? "true" : "false");
+            Add("drag.out1.beyondRight", (dragOut1Mouse.x > 640f) ? "true" : "false");
+            Xdotool("mousemove_relative -- 20 -10");
+            yield return null;
+            Add("drag.out2.match", ((Vector2)Input.mousePosition == Mouse.current.position.ReadValue()) ? "true" : "false");
+            Add("drag.out2.posDelta", V(Mouse.current.position.ReadValue() - dragOut1Mouse));
+            Add("drag.out2.delta", V(Mouse.current.delta.ReadValue()));
+            Add("drag.out2.legacyDelta", V(Input.mousePositionDelta));
+            Add("drag.out2.axis", V(AxisRawMouse()));
+            Xdotool("mouseup 1");
+            yield return null;
+            yield return null;
+
+            // 5. CursorLockMode.Confined (unconfined in Linux Editor Play mode)
+            yield return LinuxWarpStep("preConfined", new Vector2(120, 80));
+            Cursor.lockState = CursorLockMode.Confined;
+            yield return null;
+            yield return null;
+            Add("confined.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            yield return LinuxWarpStep("confinedIn", new Vector2(200, 120));
+            yield return LinuxWarpStep("confinedOutGV", new Vector2(680, 120));
+            yield return LinuxWarpStep("confinedOutWindow", new Vector2(1200, 120));
+            Add("confinedOutWindow.x11BeyondWindow", (ReadX11Mouse().x >= 1400f) ? "true" : "false");
+
+            // 6. CursorLockMode.Locked: same-frame lock + warp, settled locked warps, post-warp motion, unlock
+            Cursor.lockState = CursorLockMode.None;
+            yield return null;
+            yield return null;
+            yield return LinuxWarpStep("preLock", new Vector2(120, 80));
+
+            Vector2 preLockMouse = Mouse.current.position.ReadValue();
+            Cursor.lockState = CursorLockMode.Locked;
+            Mouse.current.WarpCursorPosition(new Vector2(220, 140));
+            Add("sameFrameLock.immediate.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("sameFrameLock.immediate.mouseSame", (Mouse.current.position.ReadValue() == preLockMouse) ? "true" : "false");
+            Add("sameFrameLock.immediate.delta", V(Mouse.current.delta.ReadValue()));
+            Add("sameFrameLock.immediate.legacyDelta", V(Input.mousePositionDelta));
+            yield return null;
+            Vector2 lockCenterMouse = Mouse.current.position.ReadValue();
+            Vector2 lockCenterX11 = ReadX11Mouse();
+            Add("sameFrameLock.next.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("sameFrameLock.next.delta", V(Mouse.current.delta.ReadValue()));
+            Add("sameFrameLock.next.mouse", V(lockCenterMouse));
+            Add("sameFrameLock.next.x11", V(lockCenterX11));
+            yield return null;
+            yield return null;
+            Add("sameFrameLock.settled.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("sameFrameLock.settled.delta", V(Mouse.current.delta.ReadValue()));
+            Add("sameFrameLock.settled.legacyDelta", V(Input.mousePositionDelta));
+            Add("sameFrameLock.settled.axis", V(AxisRawMouse()));
+            Add("sameFrameLock.settled.mousePinned", (Mouse.current.position.ReadValue() == lockCenterMouse) ? "true" : "false");
+            Add("sameFrameLock.settled.x11Pinned", (ReadX11Mouse() == lockCenterX11) ? "true" : "false");
+
+            yield return LinuxWarpStep("lockedIn1", new Vector2(180, 90));
+            yield return LinuxWarpStep("lockedIn2", new Vector2(300, 170));
+            yield return LinuxWarpStep("lockedOut", new Vector2(-30, 90));
+            yield return LinuxWarpStep("lockedOutRoot", new Vector2(-2000, 90));
+            // Verify root clamping: target x clamped to root screen x=0 gives delta.x == -lockCenterX11.x
+            // (recorded on next frame above; also record lockCenterX11 for exact root-clamp verification).
+            Add("locked.centerX11", V(lockCenterX11));
+
+            // Post-warp X11 relative motion while locked
+            Xdotool("mousemove_relative -- 15 -8");
+            yield return null;
+            Add("lockedMotion1.next.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("lockedMotion1.next.delta", V(Mouse.current.delta.ReadValue()));
+            Add("lockedMotion1.next.legacyDelta", V(Input.mousePositionDelta));
+            Add("lockedMotion1.next.axis", V(AxisRawMouse()));
+            Add("lockedMotion1.next.mousePinned", (Mouse.current.position.ReadValue() == lockCenterMouse) ? "true" : "false");
+            Add("lockedMotion1.next.x11Pinned", (ReadX11Mouse() == lockCenterX11) ? "true" : "false");
+            yield return null;
+            Add("lockedMotion1.settled.delta", V(Mouse.current.delta.ReadValue()));
+            Add("lockedMotion1.settled.legacyDelta", V(Input.mousePositionDelta));
+            Add("lockedMotion1.settled.axis", V(AxisRawMouse()));
+
+            Xdotool("mousemove_relative -- 7 4");
+            yield return null;
+            Add("lockedMotion2.next.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("lockedMotion2.next.delta", V(Mouse.current.delta.ReadValue()));
+            Add("lockedMotion2.next.legacyDelta", V(Input.mousePositionDelta));
+            Add("lockedMotion2.next.axis", V(AxisRawMouse()));
+            Add("lockedMotion2.next.mousePinned", (Mouse.current.position.ReadValue() == lockCenterMouse) ? "true" : "false");
+            Add("lockedMotion2.next.x11Pinned", (ReadX11Mouse() == lockCenterX11) ? "true" : "false");
+            yield return null;
+            Add("lockedMotion2.settled.delta", V(Mouse.current.delta.ReadValue()));
+            Add("lockedMotion2.settled.legacyDelta", V(Input.mousePositionDelta));
+            Add("lockedMotion2.settled.axis", V(AxisRawMouse()));
+
+            // Unlock after locked warp & motion
+            Cursor.lockState = CursorLockMode.None;
+            yield return null;
+            yield return null;
+            Add("unlocked.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("unlocked.delta", V(Mouse.current.delta.ReadValue()));
+            Add("unlocked.legacyDelta", V(Input.mousePositionDelta));
+            Add("unlocked.axis", V(AxisRawMouse()));
+
+            yield return LinuxWarpStep("afterUnlock", new Vector2(150, 110));
+            Xdotool("mousemove_relative -- 10 -6");
+            yield return null;
+            Add("afterUnlockMotion.next.match", ((Vector2)Input.mousePosition == Mouse.current.position.ReadValue()) ? "true" : "false");
+            Add("afterUnlockMotion.next.delta", V(Mouse.current.delta.ReadValue()));
+            Add("afterUnlockMotion.next.legacyDelta", V(Input.mousePositionDelta));
+            Add("afterUnlockMotion.next.axis", V(AxisRawMouse()));
+            yield return null;
+            Add("afterUnlockMotion.settled.delta", V(Mouse.current.delta.ReadValue()));
+            Add("afterUnlockMotion.settled.legacyDelta", V(Input.mousePositionDelta));
+        }
+        finally
+        {
+            Cursor.lockState = CursorLockMode.None;
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        Add("warp.logs", "[" + string.Join(",", escapedLogs) + "]");
+        Add("complete", "true");
+        if (finished != null) finished(0); else EditorApplication.Exit(0);
+    }
+
+    IEnumerator RunLinuxWarpStandalone()
+    {
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) =>
+        {
+            if (type != LogType.Log) logs.Add(type + ":" + cond);
+        };
+        Application.logMessageReceived += onLog;
+        try
+        {
+            // Place bare 640x360 window at (400, 200) inside 1920x1080 private Xvfb so there is
+            // desktop room outside the window on all four sides.
+            string pid = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+            var wins = XdotoolOutput($"search --onlyvisible --pid {pid}").Split(new[] { '\n', '\r', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string win = wins[wins.Length - 1];
+            Xdotool($"windowmove --sync {win} 400 200 windowfocus --sync {win}");
+            for (int i = 0; i < 4; i++) yield return null;
+
+            Add("standalone.screen", "[" + Screen.width + "," + Screen.height + "]");
+            Mouse.current.WarpCursorPosition(new Vector2(120, 80));
+            yield return null;
+            Add("standalone.in1.legacy", V(Input.mousePosition));
+            Add("standalone.in1.mouse", V(Mouse.current.position.ReadValue()));
+            Add("standalone.in1.x11", V(ReadX11Mouse()));
+
+            Mouse.current.WarpCursorPosition(new Vector2(240, 140));
+            yield return null;
+            Add("standalone.in2.legacy", V(Input.mousePosition));
+            Add("standalone.in2.mouse", V(Mouse.current.position.ReadValue()));
+            Add("standalone.in2.delta", V(Mouse.current.delta.ReadValue()));
+            Add("standalone.in2.legacyDelta", V(Input.mousePositionDelta));
+            Add("standalone.in2.axis", V(AxisRawMouse()));
+            Add("standalone.in2.x11", V(ReadX11Mouse()));
+
+            // Fractional floor rounding
+            Mouse.current.WarpCursorPosition(new Vector2(180.9f, 110.1f));
+            yield return null;
+            Add("standalone.frac.legacy", V(Input.mousePosition));
+            Add("standalone.frac.mouse", V(Mouse.current.position.ReadValue()));
+
+            // Outside-window warps on all four sides move the OS X11 cursor without warning while
+            // keeping legacy/mouse frozen at the last in-window coordinate.
+            Vector2 lastIn = new Vector2(180, 111);
+            foreach (var (label, target) in new[] {
+                ("outNegX", new Vector2(-40, 80)),
+                ("outNegY", new Vector2(120, -30)),
+                ("outPosX", new Vector2(680, 140)),
+                ("outPosY", new Vector2(240, 400)),
+            })
+            {
+                Mouse.current.WarpCursorPosition(target);
+                yield return null;
+                Add("standalone." + label + ".x11", V(ReadX11Mouse()));
+                Add("standalone." + label + ".frozen", ((Vector2)Input.mousePosition == lastIn && Mouse.current.position.ReadValue() == lastIn) ? "true" : "false");
+                Add("standalone." + label + ".delta", V(Mouse.current.delta.ReadValue()));
+                Add("standalone." + label + ".legacyDelta", V(Input.mousePositionDelta));
+            }
+
+            // Re-enter via warp
+            Mouse.current.WarpCursorPosition(new Vector2(200, 120));
+            yield return null;
+            Add("standalone.reenter.legacy", V(Input.mousePosition));
+            Add("standalone.reenter.mouse", V(Mouse.current.position.ReadValue()));
+            Add("standalone.reenter.delta", V(Mouse.current.delta.ReadValue()));
+            Add("standalone.reenter.legacyDelta", V(Input.mousePositionDelta));
+
+            // Locked mode: center at (320, 180), locked outside-window warp, locked motion, and
+            // same-frame unlock + outside-window warp (deferred past Last ungrab).
+            Cursor.lockState = CursorLockMode.Locked;
+            Mouse.current.WarpCursorPosition(new Vector2(260, 150));
+            yield return null;
+            Add("standalone.sameFrameLock.legacy", V(Input.mousePosition));
+            Add("standalone.sameFrameLock.mouse", V(Mouse.current.position.ReadValue()));
+            Add("standalone.sameFrameLock.delta", V(Mouse.current.delta.ReadValue()));
+            Add("standalone.sameFrameLock.legacyDelta", V(Input.mousePositionDelta));
+            Add("standalone.sameFrameLock.x11", V(ReadX11Mouse()));
+
+            Mouse.current.WarpCursorPosition(new Vector2(-30, 90));
+            yield return null;
+            Add("standalone.lockedOut.legacy", V(Input.mousePosition));
+            Add("standalone.lockedOut.mouse", V(Mouse.current.position.ReadValue()));
+            Add("standalone.lockedOut.delta", V(Mouse.current.delta.ReadValue()));
+            Add("standalone.lockedOut.legacyDelta", V(Input.mousePositionDelta));
+            Add("standalone.lockedOut.x11", V(ReadX11Mouse()));
+
+            Xdotool("mousemove_relative -- 16 -8");
+            yield return null;
+            Add("standalone.lockedMotion.delta", V(Mouse.current.delta.ReadValue()));
+            Add("standalone.lockedMotion.legacyDelta", V(Input.mousePositionDelta));
+            Add("standalone.lockedMotion.axis", V(AxisRawMouse()));
+            Add("standalone.lockedMotion.x11", V(ReadX11Mouse()));
+
+            // Same-frame unlock + outside-window warp must NOT be clamped to window edge by X11 grab!
+            Cursor.lockState = CursorLockMode.None;
+            Mouse.current.WarpCursorPosition(new Vector2(-40, 80));
+            yield return null;
+            Add("standalone.sameFrameUnlockOut.lock", ((int)Cursor.lockState).ToString(CultureInfo.InvariantCulture));
+            Add("standalone.sameFrameUnlockOut.x11", V(ReadX11Mouse()));
+        }
+        finally
+        {
+            Cursor.lockState = CursorLockMode.None;
+            Application.logMessageReceived -= onLog;
+        }
+        var escapedLogs = new List<string>(logs.Count);
+        foreach (var l in logs) escapedLogs.Add(Q(l));
+        Add("standalone.logs", "[" + string.Join(",", escapedLogs) + "]");
+        Add("complete", "true");
+        if (finished != null) finished(0); else EditorApplication.Exit(0);
+    }
+
     IEnumerator Start()
     {
         directory = Environment.GetEnvironmentVariable("INPUTPLATFORM_OUT");
@@ -672,6 +1091,16 @@ public class InputPlatformProbe : MonoBehaviour
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_MAC_WARP_HOST_VERIFY") == "1")
         {
             yield return RunMacWarpHostVerify();
+            yield break;
+        }
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_LINUX_WARP") == "1")
+        {
+            yield return RunLinuxWarp();
+            yield break;
+        }
+        if (Environment.GetEnvironmentVariable("INPUTPLATFORM_LINUX_WARP_STANDALONE") == "1")
+        {
+            yield return RunLinuxWarpStandalone();
             yield break;
         }
         if (Environment.GetEnvironmentVariable("INPUTPLATFORM_ENGINE") == "1")
