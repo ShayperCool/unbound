@@ -302,13 +302,16 @@ namespace UnityEngine.Tests
             polyB.Radius = 0.01f;
             var xfA = new B2Transform(B2.Zero, 0f);
             var xfB = new B2Transform(new B2(0f, 1.05f), 0f);
+            var xfCorner = new B2Transform(new B2(2.02f, 1.02f), 0f);
             var point = new B2(0f, 0.54f);
             var manifold = new Manifold();
+            var cornerManifold = new Manifold();
 
             for (int i = 0; i < 64; i++)
             {
                 polyA.TestPoint(xfA, point);
                 CollisionUtils.CollidePolygons(ref manifold, polyA, xfA, polyB, xfB, 0.0005f, false, out _, rounded: true);
+                CollisionUtils.CollidePolygons(ref cornerManifold, polyA, xfA, polyB, xfCorner, 0.0005f, false, out _, rounded: true);
             }
 
             long before = GC.GetAllocatedBytesForCurrentThread();
@@ -317,11 +320,164 @@ namespace UnityEngine.Tests
             {
                 if (polyA.TestPoint(xfA, point)) inside++;
                 CollisionUtils.CollidePolygons(ref manifold, polyA, xfA, polyB, xfB, 0.0005f, false, out _, rounded: true);
+                CollisionUtils.CollidePolygons(ref cornerManifold, polyA, xfA, polyB, xfCorner, 0.0005f, false, out _, rounded: true);
             }
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.Equal(0, allocated);
             Assert.Equal(256, inside);
             Assert.True(manifold.PointCount > 0);
+            Assert.Equal(1, cornerManifold.PointCount);
+            Assert.Equal(ManifoldType.Circles, cornerManifold.Type);
+        }
+
+        [Fact]
+        public void RoundedPolygonCornerToCornerContactsDistanceCastAndDynamicsMatch()
+        {
+            Physics2D.defaultContactOffset = 0.01f;
+            var goA = Root("cornerA");
+            var boxA = goA.AddComponent<BoxCollider2D>();
+            boxA.size = new Vector2(2f, 1f);
+            boxA.edgeRadius = 0.05f;
+
+            var goB = Root("cornerB");
+            goB.transform.position = new Vector3(2.02f, 1.02f, 0f);
+            var polyB = goB.AddComponent<PolygonCollider2D>();
+            polyB.points = new[] { new Vector2(-1f, -0.5f), new Vector2(1f, -0.5f), new Vector2(1f, 0.5f), new Vector2(-1f, 0.5f) };
+            Physics2D.SyncTransforms();
+
+            // Corner distance sqrt(0.02^2 + 0.02^2) = 0.028284 < totalRadius 0.07 => penetration -0.041716.
+            var dist = Physics2D.Distance(boxA, polyB);
+            Assert.True(dist.isValid);
+            Assert.True(dist.isOverlapped);
+            Assert.Equal(Mathf.Sqrt(0.0008f) - 0.07f, dist.distance, 4);
+            Assert.Equal(Mathf.Sqrt(0.5f), dist.normal.x, 4);
+            Assert.Equal(Mathf.Sqrt(0.5f), dist.normal.y, 4);
+
+            var hits = new RaycastHit2D[4];
+            Assert.Equal(1, polyB.Cast(new Vector2(-1f, -1f).normalized, hits, 2f, ignoreSiblingColliders: false));
+            Assert.Equal(0f, hits[0].distance, 4);
+            Assert.Equal(Mathf.Sqrt(0.5f), hits[0].normal.x, 4);
+            Assert.Equal(Mathf.Sqrt(0.5f), hits[0].normal.y, 4);
+
+            // Control: outside rounded corner (2.06, 1.06 => distance 0.08485 > 0.07) is separated.
+            goB.transform.position = new Vector3(2.06f, 1.06f, 0f);
+            Physics2D.SyncTransforms();
+            var miss = Physics2D.Distance(boxA, polyB);
+            Assert.False(miss.isOverlapped);
+            Assert.True(miss.distance > 0.01f);
+
+            // Dynamic corner impact stops cleanly instead of tunneling.
+            goB.transform.position = new Vector3(2.08f, 1.08f, 0f);
+            var rb = goB.AddComponent<Rigidbody2D>();
+            rb.bodyType = RigidbodyType2D.Dynamic;
+            rb.freezeRotation = true;
+            rb.sleepMode = RigidbodySleepMode2D.NeverSleep;
+            rb.linearVelocity = new Vector2(-1f, -1f);
+            Physics2D.SyncTransforms();
+
+            for (int i = 0; i < 10; i++) Physics2D.Simulate(0.02f);
+            Assert.True(rb.position.x > 2.04f && rb.position.y > 1.04f);
+            Assert.InRange(rb.linearVelocity.magnitude, 0f, 1e-3f);
+        }
+
+        [Fact]
+        public void RoundedOctagonTestPointMatchesMeasuredEarlyReturn()
+        {
+            Physics2D.defaultContactOffset = 0.06f;
+            var go = Root("oct");
+            var poly = go.AddComponent<PolygonCollider2D>();
+            poly.CreatePrimitive(8);
+            Physics2D.SyncTransforms();
+            Physics2D.defaultContactOffset = 0.01f; // effective margin = 0.05
+
+            var pts = poly.points;
+            float area2 = 0f;
+            for (int i = 0; i < pts.Length; i++)
+            {
+                var a = pts[i];
+                var b = pts[(i + 1) % pts.Length];
+                area2 += a.x * b.y - b.x * a.y;
+            }
+            if (area2 < 0f) Array.Reverse(pts);
+            var v0 = pts[0];
+            var v1 = pts[1];
+            var v2 = pts[2];
+            var t0 = (v1 - v0).normalized;
+            var n0 = new Vector2(t0.y, -t0.x);
+            var t1 = (v2 - v1).normalized;
+            var n1 = new Vector2(t1.y, -t1.x);
+
+            Assert.False(poly.OverlapPoint(v1 + 0.04f * t1 + 0.045f * n1));
+            Assert.True(poly.OverlapPoint(0.5f * (v0 + v1) + 0.045f * n0));
+            Assert.True(poly.OverlapPoint(0.5f * (v1 + v2) + 0.045f * n1));
+            Assert.False(poly.OverlapPoint(0.5f * (v1 + v2) + 0.055f * n1));
+            Assert.True(poly.OverlapPoint(v1 + 0.045f * (n0 + n1).normalized));
+        }
+
+        [Fact]
+        public void QueriesStartInCollidersFalseSkipsPerProxyOnMultiFixtureColliders()
+        {
+            var tile = MakeGridTile();
+            var grid = Root("multiGrid");
+            grid.AddComponent<Grid>();
+            var layer = new GameObject("multiTilemap", typeof(Tilemap));
+            layer.transform.SetParent(grid.transform, false);
+            var map = layer.GetComponent<Tilemap>();
+            map.SetTile(new Vector3Int(0, 0, 0), tile);
+            map.SetTile(new Vector3Int(2, 0, 0), tile);
+            var tc = layer.AddComponent<TilemapCollider2D>();
+            tc.ProcessTilemapChanges();
+            Physics2D.SyncTransforms();
+
+            Physics2D.queriesStartInColliders = true;
+            var hitIn = Physics2D.BoxCast(new Vector2(0.5f, 0.5f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f);
+            Assert.Same(tc, hitIn.collider);
+            Assert.Equal(0f, hitIn.distance, 4);
+
+            Physics2D.queriesStartInColliders = false;
+            var hitNext = Physics2D.BoxCast(new Vector2(0.5f, 0.5f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f);
+            Assert.Same(tc, hitNext.collider);
+            Assert.True(hitNext.distance > 1.3f && hitNext.distance < 1.5f);
+            Object.DestroyImmediate(grid);
+
+            var polyGo = Root("multiPoly");
+            var poly = polyGo.AddComponent<PolygonCollider2D>();
+            poly.pathCount = 2;
+            poly.SetPath(0, new[] { new Vector2(-0.5f, -0.5f), new Vector2(0.5f, -0.5f), new Vector2(0.5f, 0.5f), new Vector2(-0.5f, 0.5f) });
+            poly.SetPath(1, new[] { new Vector2(2.5f, -0.5f), new Vector2(3.5f, -0.5f), new Vector2(3.5f, 0.5f), new Vector2(2.5f, 0.5f) });
+            Physics2D.SyncTransforms();
+
+            var polyHit = Physics2D.BoxCast(new Vector2(0f, 0f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f);
+            Assert.Same(poly, polyHit.collider);
+            Assert.True(polyHit.distance > 2.3f && polyHit.distance < 2.5f);
+        }
+
+        [Fact]
+        public void CompositeCollider2DManualVertexDistanceRetainsGeneratedValueUntilRegenerate()
+        {
+            var go = Root("compManualVdist");
+            go.AddComponent<Rigidbody2D>().bodyType = RigidbodyType2D.Static;
+            var src = go.AddComponent<BoxCollider2D>();
+            src.size = new Vector2(0.2f, 0.2f);
+            src.compositeOperation = Collider2D.CompositeOperation.Merge;
+            var comp = go.AddComponent<CompositeCollider2D>();
+            comp.geometryType = CompositeCollider2D.GeometryType.Outlines;
+            comp.generationType = CompositeCollider2D.GenerationType.Manual;
+            comp.vertexDistance = 0.001f;
+            comp.GenerateGeometry();
+            Physics2D.SyncTransforms();
+            Assert.Single(comp.m_Fixtures);
+
+            // Editing vertexDistance in Manual mode followed by offset keeps the generated vertexDistance.
+            comp.vertexDistance = 1f;
+            comp.offset = new Vector2(0f, 0.1f);
+            Physics2D.SyncTransforms();
+            Assert.Single(comp.m_Fixtures);
+
+            // Explicit GenerateGeometry() applies the new vertexDistance.
+            comp.GenerateGeometry();
+            Physics2D.SyncTransforms();
+            Assert.Empty(comp.m_Fixtures);
         }
     }
 }
