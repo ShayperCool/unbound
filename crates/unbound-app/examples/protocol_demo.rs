@@ -93,6 +93,7 @@ fn frame_commands(
             } else {
                 0
             },
+            clip_planes: None,
         });
         let first = c.first_draw.max(0) as usize;
         for d in &draws[first..first + c.draw_count.max(0) as usize] {

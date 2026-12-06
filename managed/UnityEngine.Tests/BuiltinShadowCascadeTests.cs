@@ -1,4 +1,6 @@
+using System;
 using Unbound.Runtime;
+using UnityEngine.Experimental.Rendering;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -127,6 +129,132 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(ordinary); Object.DestroyImmediate(mesh); Object.DestroyImmediate(baked);
                 ProjectInfo.UnityVersion = version;
             }
+        }
+
+        [Fact]
+        public void ShadowDepthFormatUsesD16OnMeasuredReleaseAndD24S8Unmeasured()
+        {
+            using (TestRelease.Pin("6000.0.71f1"))
+                Assert.Equal(GraphicsFormat.D16_UNorm, FrameBuilder.BuiltinShadowDepthFormat);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.Equal(GraphicsFormat.D24_UNorm_S8_UInt, FrameBuilder.BuiltinShadowDepthFormat);
+        }
+
+        [Fact]
+        public void FarPlaneRaysUseExactCameraParametersAndDoublePrecisionFallback()
+        {
+            var go = new GameObject("far rays camera");
+            try
+            {
+                var camera = go.AddComponent<Camera>();
+                camera.aspect = 4f / 3f;
+                camera.fieldOfView = 45f;
+                camera.nearClipPlane = 0.3f;
+                camera.farClipPlane = 1000f;
+                var proj = camera.projectionMatrix;
+                var rays = new Vector3[4];
+
+                // Perspective: exact analytic far plane without float32 inverse cancellation.
+                FrameBuilder.ComputeFarPlaneRays(camera, proj, rays);
+                float expectedHalfH = 1000f * MathF.Tan(45f * 0.5f * Mathf.Deg2Rad);
+                float expectedHalfW = expectedHalfH * camera.aspect;
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.Equal(1000f, rays[i].z);
+                    Assert.Equal(expectedHalfW, MathF.Abs(rays[i].x), 3);
+                    Assert.Equal(expectedHalfH, MathF.Abs(rays[i].y), 3);
+                }
+
+                // Control: float32 Matrix4x4.inverseDoublePrecision multiplied in float32 diverges from 1000.
+                var invF32 = proj.inverseDoublePrecision;
+                var farF32 = invF32 * new Vector4(1f, 1f, 1f, 1f);
+                farF32 /= farF32.w;
+                Assert.True(MathF.Abs(-farF32.z - 1000f) > 0.05f);
+
+                // Orthographic: uses orthographicSize, aspect, and exact farClipPlane.
+                camera.orthographic = true;
+                camera.orthographicSize = 5f;
+                camera.farClipPlane = 250f;
+                FrameBuilder.ComputeFarPlaneRays(camera, camera.projectionMatrix, rays);
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.Equal(250f, rays[i].z);
+                    Assert.Equal(5f * camera.aspect, MathF.Abs(rays[i].x), 4);
+                    Assert.Equal(5f, MathF.Abs(rays[i].y), 4);
+                }
+
+                // Physical perspective with lens shift: asymmetric X/Y rays at exact farClipPlane.
+                camera.orthographic = false;
+                camera.usePhysicalProperties = true;
+                camera.lensShift = new Vector2(0.15f, -0.1f);
+                camera.farClipPlane = 500f;
+                var physProj = camera.projectionMatrix;
+                FrameBuilder.ComputeFarPlaneRays(camera, physProj, rays);
+                Assert.Equal(500f, rays[0].z);
+                Assert.Equal(500f, rays[2].z);
+                Assert.NotEqual(-rays[0].x, rays[2].x);
+                Assert.NotEqual(-rays[0].y, rays[2].y);
+
+                // Custom projection: ignores camera.farClipPlane and unprojects the custom matrix.
+                camera.usePhysicalProperties = false;
+                camera.farClipPlane = 1000f;
+                var custom = Matrix4x4.Perspective(60f, 1.5f, 1f, 100f);
+                camera.projectionMatrix = custom;
+                FrameBuilder.ComputeFarPlaneRays(camera, custom, rays);
+                for (int i = 0; i < 4; i++)
+                    Assert.InRange(rays[i].z, 99.9f, 100.1f);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void CameraTryGetExactClipPlanesFollowsCustomProjectionState()
+        {
+            var go = new GameObject("clip planes camera");
+            try
+            {
+                var camera = go.AddComponent<Camera>();
+                camera.nearClipPlane = 0.25f;
+                camera.farClipPlane = 2000f;
+                Assert.True(camera.TryGetExactClipPlanes(out float near, out float far));
+                Assert.Equal(0.25f, near);
+                Assert.Equal(2000f, far);
+
+                camera.projectionMatrix = Matrix4x4.Perspective(60f, 1f, 1f, 50f);
+                Assert.False(camera.TryGetExactClipPlanes(out _, out _));
+
+                camera.ResetProjectionMatrix();
+                Assert.True(camera.TryGetExactClipPlanes(out near, out far));
+                Assert.Equal(0.25f, near);
+                Assert.Equal(2000f, far);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void CameraCommandEncodesClipPlanesOnlyWhenSupplied()
+        {
+            var saved = GfxStream.Current;
+            try
+            {
+                int startPlain = GfxStream.RecordedLength;
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.identity, GfxStream.CameraProperties);
+                byte[] plain = GfxStream.CopyForTests(startPlain);
+                Assert.Equal(1 + 64 + 64 + 4, plain.Length);
+                uint plainFlags = BitConverter.ToUInt32(plain, 1 + 64 + 64);
+                Assert.Equal(0u, plainFlags & GfxStream.CameraClipPlanes);
+
+                int startExact = GfxStream.RecordedLength;
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.identity, GfxStream.CameraProperties,
+                    0.3f, 1000f, hasClipPlanes: true);
+                byte[] exact = GfxStream.CopyForTests(startExact);
+                Assert.Equal(1 + 64 + 64 + 4 + 8, exact.Length);
+                uint exactFlags = BitConverter.ToUInt32(exact, 1 + 64 + 64);
+                Assert.NotEqual(0u, exactFlags & GfxStream.CameraClipPlanes);
+                Assert.Equal(0.3f, BitConverter.ToSingle(exact, 1 + 64 + 64 + 4));
+                Assert.Equal(1000f, BitConverter.ToSingle(exact, 1 + 64 + 64 + 8));
+            }
+            finally { GfxStream.Restore(saved); }
         }
     }
 }

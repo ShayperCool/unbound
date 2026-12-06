@@ -85,6 +85,8 @@ namespace Unbound.Runtime
         internal const uint CameraGammaFramebufferSrgb = 128;
         /// <summary>Triangles draw as points at their vertices (for GI material texture corners on Vulkan).</summary>
         internal const uint CameraPointMode = 256;
+        /// <summary>Explicit camera [near, far] clip planes follow the flags (NativeApi 111).</summary>
+        internal const uint CameraClipPlanes = 512;
 
         /// <summary>GL's invertCulling, wireframe and sRGBWrite as camera flags: they apply to every
         /// camera setup and matrix change until changed.</summary>
@@ -101,7 +103,7 @@ namespace Unbound.Runtime
             if (previous != on)
             {
                 s_GlFlags = on ? s_GlFlags | flag : s_GlFlags & ~flag;
-                Camera(s_State.View, s_State.Projection, s_State.Flags);
+                Camera(s_State.View, s_State.Projection, s_State.Flags, s_State.NearClip, s_State.FarClip, s_State.HasClipPlanes);
             }
             return previous;
         }
@@ -155,6 +157,8 @@ namespace Unbound.Runtime
             internal Rect? Scissor;
             internal Matrix4x4 View, Projection;
             internal uint Flags;
+            internal bool HasClipPlanes;
+            internal float NearClip, FarClip;
         }
 
         static State s_State = new State
@@ -171,7 +175,7 @@ namespace Unbound.Runtime
                 BindTargets(state);
             s_State.Scissor = state.Scissor;
             Viewport(state.Viewport);
-            Camera(state.View, state.Projection, state.Flags);
+            Camera(state.View, state.Projection, state.Flags, state.NearClip, state.FarClip, state.HasClipPlanes);
         }
 
         /// <summary>Binds the saved targets and their subresources. The viewport becomes the full target.</summary>
@@ -626,18 +630,28 @@ namespace Unbound.Runtime
 
         internal static void SetViewportStateOnly(Rect pixels) => s_State.Viewport = pixels;
 
-        internal static void Camera(in Matrix4x4 view, in Matrix4x4 projection, uint flags = 0)
+        internal static void Camera(in Matrix4x4 view, in Matrix4x4 projection, uint flags = 0,
+            float nearClip = 0f, float farClip = 0f, bool hasClipPlanes = false)
         {
             s_State.View = view;
             s_State.Projection = projection;
             // Later camera commands (a command buffer's matrices) keep the flags, not the start.
-            s_State.Flags = flags & ~(CameraBegin | CameraProperties);
+            s_State.Flags = flags & ~(CameraBegin | CameraProperties | CameraClipPlanes);
+            s_State.HasClipPlanes = hasClipPlanes;
+            s_State.NearClip = nearClip;
+            s_State.FarClip = farClip;
             U8(CameraOp);
             Matrix(view);
             Matrix(projection);
+            uint wireFlags = (flags & ~CameraClipPlanes) | (hasClipPlanes ? CameraClipPlanes : 0u);
             // GL.invertCulling turns the camera's culling around (a camera that already inverts,
             // a cube face's, back again).
-            U32((flags ^ (s_GlFlags & CameraInvertCulling)) | (s_GlFlags & ~CameraInvertCulling));
+            U32((wireFlags ^ (s_GlFlags & CameraInvertCulling)) | (s_GlFlags & ~CameraInvertCulling));
+            if (hasClipPlanes)
+            {
+                F32(nearClip);
+                F32(farClip);
+            }
         }
 
         internal static void GlobalFloat(string name, float value)

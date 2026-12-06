@@ -127,7 +127,8 @@ use std::ffi::c_void;
 /// 108: allocation-free GPU frame timing queries (`gpu_submitted_frame_id`, `gpu_frame_time_ns`) for Metal `FrameTimingManager`.
 /// 109: GPU graphics fence command-stream signal (`SignalFence` opcode 42) and lock-free completion query (`graphics_fence_completed`).
 /// 110: macOS Cocoa tablet event buffer (`pen_events`, `pen_event_count`) at the end of `FrameInput`.
-pub const NATIVE_API_VERSION: u32 = 110;
+/// 111: camera command flag `CLIP_PLANES` (bit 9) carries explicit `[near, far]` clip planes for `_ProjectionParams` and `_ZBufferParams`.
+pub const NATIVE_API_VERSION: u32 = 111;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

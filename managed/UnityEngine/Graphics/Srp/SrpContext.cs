@@ -1216,8 +1216,10 @@ namespace UnityEngine.Rendering
                 CommandBuffer.BindCameraTarget(camera);
                 GfxStream.Viewport(camera.pixelRect);
             }
+            bool hasClip = camera.TryGetExactClipPlanes(out float nearClip, out float farClip);
             GfxStream.Camera(camera.worldToCameraMatrix, camera.projectionMatrix,
-                GfxStream.CameraProperties | (camera.m_CubeFaceCamera ? GfxStream.CameraInvertCulling : 0u));
+                GfxStream.CameraProperties | (camera.m_CubeFaceCamera ? GfxStream.CameraInvertCulling : 0u),
+                nearClip, farClip, hasClip);
         }
 
         [Unbound.EditorFaithful("no XR device in the Editor: there is no stereo rendering to end or start (tests/projects/xr)")]

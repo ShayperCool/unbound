@@ -112,7 +112,7 @@ namespace Unbound.Runtime
             if (depthNormalsShader == null) return;
             var texture = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormat.D24_UNorm_S8_UInt));
             texture.filterMode = FilterMode.Point;
-            SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
+            SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
             GfxStream.Clear((byte)(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil), new Color(0.5f, 0.5f, 1f, 1f));
             RunEvent(camera, CameraEvent.BeforeDepthNormalsTexture, texture);
             {
@@ -171,7 +171,7 @@ namespace Unbound.Runtime
                 s_MotionTextures[camera] = texture;
                 if (s_MotionTextures.Count > 64) PurgeMotionTextures();
             }
-            SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
+            SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
             GfxStream.SetTarget(TextureHandles.Of(texture), GfxStream.NoTexture);
             GfxStream.Viewport(new Rect(0, 0, width, height));
             GfxStream.Clear(GfxStream.ClearColor, Color.clear);
@@ -179,7 +179,7 @@ namespace Unbound.Runtime
             GfxStream.GlobalMatrix("_PreviousVP", camera.previousViewProjectionMatrix);
             // The camera's motion over the whole view, from the depth texture.
             if (s_CameraDepth != null) GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(s_CameraDepth));
-            var quad = MotionQuad(context.Projection);
+            var quad = MotionQuad(camera, context.Projection);
             GfxStream.Draw(quad.Sync(), 0, motionVectors.Sync(), 1, (context.Projection * context.View).inverseDoublePrecision, Color.white);
             // The moving objects test against the camera's depth texture, bound as their depth
             // buffer (as Unity binds the camera's own).
@@ -323,33 +323,93 @@ namespace Unbound.Runtime
             GfxStream.NextDrawMotion(previous, new Vector4(0f, force ? 0f : 1f, 0f, 0f));
         }
 
-        static readonly Vector2[] s_MotionQuadCorners = { new Vector2(-1f, -1f), new Vector2(-1f, 1f), new Vector2(1f, 1f), new Vector2(1f, -1f) };
-        static readonly Vector3[] s_MotionQuadPositions = new Vector3[4];
+        static readonly Vector2[] s_QuadCorners = { new Vector2(-1f, -1f), new Vector2(-1f, 1f), new Vector2(1f, 1f), new Vector2(1f, -1f) };
+        static readonly Vector3[] s_QuadPositions = { new Vector3(-1f, -1f, 0f), new Vector3(-1f, 1f, 0f), new Vector3(1f, 1f, 0f), new Vector3(1f, -1f, 0f) };
+        static readonly Vector2[] s_QuadUvs = { new Vector2(0f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(1f, 0f) };
+        static readonly int[] s_QuadTriangles = { 0, 1, 2, 2, 3, 0 };
         static readonly Vector3[] s_MotionQuadNormals = new Vector3[4];
-        static readonly int[] s_MotionQuadTriangles = { 0, 1, 2, 2, 3, 0 };
-        /// <summary>The projection <see cref="s_MotionQuad"/> holds the view rays of.</summary>
-        static Matrix4x4 s_MotionQuadProjection;
+        static readonly Vector3[] s_MotionQuadScratch = new Vector3[4];
+        static bool s_MotionQuadHasRays;
+
+        /// <summary>Computes the four view-space rays to the far plane (+z forward, Unity camera
+        /// space) at <see cref="s_QuadCorners"/> into <paramref name="destination"/>. Uses exact
+        /// camera parameters for non-custom projections to avoid float32 matrix-inversion
+        /// cancellation at <c>z = 1</c>, and double-precision unprojection for custom matrices.</summary>
+        internal static void ComputeFarPlaneRays(Camera camera, in Matrix4x4 projection, Vector3[] destination)
+        {
+            if (camera != null && !camera.HasCustomProjection)
+            {
+                float far = camera.farClipPlane;
+                if (camera.orthographic)
+                {
+                    float halfH = camera.orthographicSize;
+                    float halfW = halfH * camera.aspect;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var c = s_QuadCorners[i];
+                        destination[i] = new Vector3(c.x * halfW, c.y * halfH, far);
+                    }
+                    return;
+                }
+                if (!camera.usePhysicalProperties)
+                {
+                    float halfH = far * MathF.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                    float halfW = halfH * camera.aspect;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var c = s_QuadCorners[i];
+                        destination[i] = new Vector3(c.x * halfW, c.y * halfH, far);
+                    }
+                    return;
+                }
+                if (projection.m00 != 0f && projection.m11 != 0f)
+                {
+                    float invM00 = far / projection.m00;
+                    float invM11 = far / projection.m11;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var c = s_QuadCorners[i];
+                        destination[i] = new Vector3((c.x + projection.m02) * invM00, (c.y + projection.m12) * invM11, far);
+                    }
+                    return;
+                }
+            }
+            Span<double> inv = stackalloc double[16];
+            if (!Matrix4x4.TryInverseDoublePrecision(projection, inv))
+            {
+                for (int i = 0; i < 4; i++) destination[i] = Vector3.zero;
+                return;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                double cx = s_QuadCorners[i].x;
+                double cy = s_QuadCorners[i].y;
+                double x = inv[0] * cx + inv[4] * cy + inv[8] + inv[12];
+                double y = inv[1] * cx + inv[5] * cy + inv[9] + inv[13];
+                double z = inv[2] * cx + inv[6] * cy + inv[10] + inv[14];
+                double w = inv[3] * cx + inv[7] * cy + inv[11] + inv[15];
+                destination[i] = new Vector3((float)(x / w), (float)(y / w), (float)(-z / w));
+            }
+        }
+
+        static bool SameRays(Vector3[] a, Vector3[] b) =>
+            a[0].Equals(b[0]) && a[1].Equals(b[1]) && a[2].Equals(b[2]) && a[3].Equals(b[3]);
 
         /// <summary>A screen-covering quad in clip space whose normals are the view rays to the
         /// far plane (Unity's camera space, +z forward), as the camera motion pass reads them;
-        /// rebuilt only when the projection changes.</summary>
-        static Mesh MotionQuad(Matrix4x4 projection)
+        /// rebuilt only when the rays change.</summary>
+        static Mesh MotionQuad(Camera camera, in Matrix4x4 projection)
         {
-            if (s_MotionQuad != null && s_MotionQuadProjection.Equals(projection)) return s_MotionQuad;
+            ComputeFarPlaneRays(camera, projection, s_MotionQuadScratch);
+            if (s_MotionQuad != null && s_MotionQuadHasRays && SameRays(s_MotionQuadNormals, s_MotionQuadScratch))
+                return s_MotionQuad;
+            bool first = s_MotionQuad == null;
             s_MotionQuad ??= new Mesh { name = "Camera motion", hideFlags = HideFlags.HideAndDontSave };
-            s_MotionQuadProjection = projection;
-            var inverse = projection.inverseDoublePrecision;
-            for (int i = 0; i < 4; i++)
-            {
-                var corner = s_MotionQuadCorners[i];
-                s_MotionQuadPositions[i] = new Vector3(corner.x, corner.y, 0f);
-                var far = inverse * new Vector4(corner.x, corner.y, 1f, 1f);
-                far /= far.w;
-                s_MotionQuadNormals[i] = new Vector3(far.x, far.y, -far.z);
-            }
-            s_MotionQuad.vertices = s_MotionQuadPositions;
+            for (int i = 0; i < 4; i++) s_MotionQuadNormals[i] = s_MotionQuadScratch[i];
+            s_MotionQuadHasRays = true;
+            if (first) s_MotionQuad.vertices = s_QuadPositions;
             s_MotionQuad.normals = s_MotionQuadNormals;
-            s_MotionQuad.SetTriangles(s_MotionQuadTriangles, 0);
+            if (first) s_MotionQuad.SetTriangles(s_QuadTriangles, 0);
             return s_MotionQuad;
         }
 

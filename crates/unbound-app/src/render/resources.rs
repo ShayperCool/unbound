@@ -317,6 +317,28 @@ pub fn depth_comparison_mode(state: Option<bool>, inline: bool, texture_state: b
     }
 }
 
+/// Shadow comparison function for a sampler key on the active graphics device.
+/// On reversed-Z Vulkan, shadow comparison samplers use strict `Greater` rather than
+/// `GreaterEqual`, whereas OpenGL Core uses `LessEqual` (matches the Unity 6000.0.71f1 Editor on
+/// Linux OpenGL Core and Vulkan, tests/projects/lighting).
+pub fn sampler_compare_function(
+    compare: i32,
+    reversed_z: bool,
+    device: unbound_compat::GraphicsDevice,
+) -> Option<wgpu::CompareFunction> {
+    compare_function(if compare == STORED_DEPTH {
+        4
+    } else if reversed_z {
+        if compare == 4 && device == unbound_compat::GraphicsDevice::Vulkan {
+            5
+        } else {
+            i32::from(super::device::mirror_compare(compare as u8))
+        }
+    } else {
+        compare
+    })
+}
+
 /// A sampler of the key's state. A comparison compares in the device's depth direction: Unity
 /// mirrors the (shadow) compare function with a reversed depth buffer.
 pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) -> wgpu::Sampler {
@@ -354,13 +376,11 @@ pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) 
         min_filter: mag,
         mipmap_filter: mip,
         anisotropy_clamp: aniso,
-        compare: compare_function(if key.compare == STORED_DEPTH {
-            4
-        } else if reversed_z {
-            i32::from(super::device::mirror_compare(key.compare as u8))
-        } else {
-            key.compare
-        }),
+        compare: sampler_compare_function(
+            key.compare,
+            reversed_z,
+            unbound_runtime::graphics_device::get(),
+        ),
         ..Default::default()
     };
     if key.base_level_only {
@@ -3269,6 +3289,31 @@ mod tests {
         assert_eq!(
             depth_comparison_mode(Some(false), false, true),
             STORED_DEPTH
+        );
+    }
+
+    #[test]
+    fn vulkan_shadow_sampler_uses_strict_greater() {
+        use unbound_compat::GraphicsDevice;
+        assert_eq!(
+            sampler_compare_function(4, false, GraphicsDevice::OpenGLCore),
+            Some(wgpu::CompareFunction::LessEqual)
+        );
+        assert_eq!(
+            sampler_compare_function(4, true, GraphicsDevice::Vulkan),
+            Some(wgpu::CompareFunction::Greater)
+        );
+        assert_eq!(
+            sampler_compare_function(4, true, GraphicsDevice::Metal),
+            Some(wgpu::CompareFunction::GreaterEqual)
+        );
+        assert_eq!(
+            sampler_compare_function(0, true, GraphicsDevice::Vulkan),
+            None
+        );
+        assert_eq!(
+            sampler_compare_function(STORED_DEPTH, true, GraphicsDevice::Vulkan),
+            Some(wgpu::CompareFunction::LessEqual)
         );
     }
 

@@ -394,13 +394,14 @@ fn texture_bindings_refused(program: &Compiled, limits: &wgpu::Limits) -> Option
 }
 
 /// Bitwise camera/target/time inputs for caching derived camera built-ins across draws.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CameraInput {
     view: [u32; 16],
     proj: [u32; 16],
     gpu_proj: [u32; 16],
     camera_view: [u32; 16],
     camera_proj: [u32; 16],
+    camera_clip_planes: Option<[u32; 2]>,
     screen: [u32; 2],
     time: u32,
     flipped: bool,
@@ -415,6 +416,9 @@ impl CameraInput {
             gpu_proj: v.gpu_proj.map(f32::to_bits),
             camera_view: v.camera_view.map(f32::to_bits),
             camera_proj: v.camera_proj.map(f32::to_bits),
+            camera_clip_planes: v
+                .camera_clip_planes
+                .map(|[n, f]| [n.to_bits(), f.to_bits()]),
             screen: v.screen.map(f32::to_bits),
             time: v.time.to_bits(),
             flipped: v.flipped,
@@ -475,7 +479,7 @@ impl CachedCamera {
         let camera_to_world = inverse(&world_to_camera);
         let cam_inv = inverse(&v.camera_view);
         let camera_pos = [cam_inv[12], cam_inv[13], cam_inv[14], 1.0];
-        let (near, far, ortho) = clip_planes(&v.camera_proj);
+        let (near, far, ortho) = effective_clip_planes(&v.camera_proj, v.camera_clip_planes);
         let projection_params = [if v.flipped { -1.0 } else { 1.0 }, near, far, 1.0 / far];
         let [w, h] = v.screen;
         let screen_params = [w, h, 1.0 + 1.0 / w, 1.0 + 1.0 / h];
@@ -587,6 +591,9 @@ pub struct DrawValues<'a, 'buffers> {
     /// ones a blit or command buffer set.
     pub camera_view: [f32; 16],
     pub camera_proj: [f32; 16],
+    /// Exact `[near, far]` clip planes from the camera when its projection is not custom, avoiding
+    /// float32 matrix-inversion cancellation in `_ProjectionParams` and `_ZBufferParams`.
+    pub camera_clip_planes: Option<[f32; 2]>,
     /// The target's size in pixels.
     pub screen: [f32; 2],
     pub time: f32,
@@ -1549,6 +1556,16 @@ fn clip_planes(p: &Mat) -> (f32, f32, bool) {
     }
 }
 
+/// Exact camera `[near, far]` clip planes when supplied, else derived from `p`, plus whether `p`
+/// is orthographic.
+fn effective_clip_planes(p: &Mat, explicit: Option<[f32; 2]>) -> (f32, f32, bool) {
+    let ortho = p[15] == 1.0;
+    match explicit {
+        Some([near, far]) => (near, far, ortho),
+        None => clip_planes(p),
+    }
+}
+
 /// The value of a built-in variable or a material property, as floats (matrices column by column).
 /// Where a uniform's value comes from: one of Unity's built-in variables (which a draw's or
 /// material's property of the name overrides for the `unity_` ones), or properties by name.
@@ -1772,7 +1789,7 @@ fn builtin_value(
         )),
         ProjectionParams => vec(cam.map_or_else(
             || {
-                let (near, far, _) = clip_planes(&v.camera_proj);
+                let (near, far, _) = effective_clip_planes(&v.camera_proj, v.camera_clip_planes);
                 [if v.flipped { -1.0 } else { 1.0 }, near, far, 1.0 / far]
             },
             |c| c.projection_params,
@@ -1786,7 +1803,7 @@ fn builtin_value(
         )),
         ZBufferParams => vec(cam.map_or_else(
             || {
-                let (near, far, _) = clip_planes(&v.camera_proj);
+                let (near, far, _) = effective_clip_planes(&v.camera_proj, v.camera_clip_planes);
                 // Reversed depth: x = -1 + far/near, y = 1 (Unity's built-in shader variables).
                 let (x, y) = if v.reversed_z {
                     (far / near - 1.0, 1.0)
@@ -3285,6 +3302,7 @@ mod tests {
                 reversed_z: false,
                 camera_view: model,
                 camera_proj: model,
+                camera_clip_planes: None,
                 screen: [960.0, 540.0],
                 time: 1.0,
                 linear: true,
@@ -3515,6 +3533,7 @@ mod tests {
             reversed_z: false,
             camera_view: model,
             camera_proj: model,
+            camera_clip_planes: None,
             screen: [960.0, 540.0],
             time: 1.0,
             linear: true,
@@ -3845,6 +3864,7 @@ mod tests {
             reversed_z: false,
             camera_view: model1,
             camera_proj: model1,
+            camera_clip_planes: None,
             screen: [1280.0, 720.0],
             time: 0.0,
             linear: true,
@@ -4222,6 +4242,7 @@ mod tests {
             reversed_z: true,
             camera_view: ident,
             camera_proj: ident,
+            camera_clip_planes: None,
             screen: [1280.0, 720.0],
             time: 1.0,
             linear: true,
@@ -4511,6 +4532,7 @@ mod tests {
             reversed_z: true,
             camera_view: view1,
             camera_proj: proj,
+            camera_clip_planes: None,
             screen: [1280.0, 720.0],
             time: 1.5,
             linear: true,
@@ -4930,6 +4952,7 @@ mod tests {
             camera_proj: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
+            camera_clip_planes: None,
             screen: [640.0, 480.0],
             time: 1.0,
             linear: false,
@@ -5013,6 +5036,7 @@ mod tests {
             reversed_z: false,
             camera_view: identity,
             camera_proj: identity,
+            camera_clip_planes: None,
             screen: [64.0, 64.0],
             time: 0.0,
             linear: false,
@@ -5065,6 +5089,114 @@ mod tests {
             panic!("expected vector for unity_RenderingLayer");
         };
         assert_eq!(vm[0].to_bits(), 7);
+    }
+
+    #[test]
+    fn explicit_clip_planes_avoid_float32_projection_cancellation() {
+        // Perspective projection for near=0.3, far=1000.0 (m22 = -(f+n)/(f-n), m23 = -2*f*n/(f-n)).
+        let near = 0.3f32;
+        let far = 1000.0f32;
+        let mut proj = [0.0f32; 16];
+        proj[0] = 1.0;
+        proj[5] = 1.0;
+        proj[10] = -(far + near) / (far - near);
+        proj[11] = -1.0;
+        proj[14] = -2.0 * far * near / (far - near);
+
+        // Matrix recovery suffers float32 cancellation on m22 + 1.0, shifting far away from 1000.0.
+        let (_, recovered_far, ortho) = effective_clip_planes(&proj, None);
+        assert!(!ortho);
+        assert!((recovered_far - far).abs() > 0.05);
+
+        // Explicit clip planes keep exact near/far in both _ProjectionParams and _ZBufferParams,
+        // and CachedCamera keys on them so changing clip planes invalidates the cache.
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mat = Material {
+            shader: String::new(),
+            render_queue: 2000,
+            keywords: Vec::new(),
+            properties: Vec::new(),
+            index: Default::default(),
+        };
+        let lab = ShaderLab::default();
+        let globals = Vec::new();
+        let globals_index = Default::default();
+        let size = |_: &str| None;
+        let cb = |_: &str| None;
+        let v_exact = DrawValues {
+            model: identity,
+            gizmo_draw: false,
+            default_rendering_layer: 0,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            view: identity,
+            proj,
+            gpu_proj: proj,
+            flipped: false,
+            reversed_z: false,
+            camera_view: identity,
+            camera_proj: proj,
+            camera_clip_planes: Some([near, far]),
+            screen: [200.0, 150.0],
+            time: 0.0,
+            linear: true,
+            material: &mat,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            main_alpha_only: false,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let v_fallback = DrawValues {
+            camera_clip_planes: None,
+            ..v_exact
+        };
+        assert_ne!(
+            CameraInput::from_values(&v_exact),
+            CameraInput::from_values(&v_fallback)
+        );
+        let cached = CachedCamera::compute(1, CameraInput::from_values(&v_exact), &v_exact);
+        assert_eq!(cached.projection_params, [1.0, near, far, 1.0 / far]);
+        let expected_zx = 1.0 - far / near;
+        let expected_zy = far / near;
+        assert_eq!(
+            cached.zbuffer_params,
+            [
+                expected_zx,
+                expected_zy,
+                expected_zx / far,
+                expected_zy / far
+            ]
+        );
+        let Some(Value::Vector(uncached_pp)) = value(
+            "_ProjectionParams",
+            Source::of("_ProjectionParams"),
+            &v_exact,
+            &[],
+        ) else {
+            panic!("expected vector");
+        };
+        assert_eq!(uncached_pp, cached.projection_params);
+        let Some(Value::Vector(uncached_zb)) = value(
+            "_ZBufferParams",
+            Source::of("_ZBufferParams"),
+            &v_exact,
+            &[],
+        ) else {
+            panic!("expected vector");
+        };
+        assert_eq!(uncached_zb, cached.zbuffer_params);
     }
 
     const BOUND: [u8; 16] = {

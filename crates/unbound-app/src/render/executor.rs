@@ -1231,9 +1231,9 @@ struct State {
     viewport: [f32; 4],
     view: [f32; 16],
     projection: [f32; 16],
-    /// The matrices of the last camera setup ([`commands::camera::PROPERTIES`]), for the camera
-    /// built-ins; none yet: the current ones.
-    camera: Option<([f32; 16], [f32; 16])>,
+    /// The matrices and optional explicit `[near, far]` clip planes of the last camera setup
+    /// ([`commands::camera::PROPERTIES`]), for the camera built-ins; none yet: the current ones.
+    camera: Option<([f32; 16], [f32; 16], Option<[f32; 2]>)>,
     overlay: bool,
     /// Front and back culling swap (`commands::camera::INVERT_CULLING`).
     invert_culling: bool,
@@ -5035,6 +5035,7 @@ impl UnityRenderer {
                         view,
                         projection,
                         flags,
+                        clip_planes,
                     } => {
                         self.state.view = view;
                         self.state.projection = projection;
@@ -5043,7 +5044,7 @@ impl UnityRenderer {
                         if flags & commands::camera::PROPERTIES != 0
                             || !self.resolver.index.pipeline().is_empty()
                         {
-                            self.state.camera = Some((view, projection));
+                            self.state.camera = Some((view, projection, clip_planes));
                         }
                         self.state.overlay = flags & commands::camera::OVERLAY != 0;
                         self.state.invert_culling = flags & commands::camera::INVERT_CULLING != 0;
@@ -6596,7 +6597,8 @@ impl UnityRenderer {
                     bytes,
                 })
             };
-            let (camera_view, camera_proj) = self.state.camera.unwrap_or((view, projection));
+            let (camera_view, camera_proj, camera_clip_planes) =
+                self.state.camera.unwrap_or((view, projection, None));
             let values = compiled::DrawValues {
                 gizmo_draw: self.state.gizmo_draw,
                 default_rendering_layer: self.default_rendering_layer,
@@ -6613,6 +6615,7 @@ impl UnityRenderer {
                 reversed_z: self.conventions.reversed_z,
                 camera_view,
                 camera_proj,
+                camera_clip_planes,
                 screen: [tw as f32, th as f32],
                 time,
                 linear: space == 1,

@@ -493,6 +493,23 @@ namespace UnityEngine
         public bool useJitteredProjectionMatrixForTransparentRendering { get; set; } = true;
 
         public void ResetProjectionMatrix() => m_HasCustomProjection = false;
+
+        /// <summary>Exact near/far clip planes when the camera uses its own projection
+        /// (perspective, orthographic, or physical), avoiding float32 matrix-inversion
+        /// cancellation in <c>_ProjectionParams</c> and <c>_ZBufferParams</c>. Returns false when a
+        /// custom <see cref="projectionMatrix"/> is active so the renderer derives them from the
+        /// matrix.</summary>
+        internal bool TryGetExactClipPlanes(out float near, out float far)
+        {
+            if (m_HasCustomProjection)
+            {
+                near = far = 0f;
+                return false;
+            }
+            near = m_NearClipPlane;
+            far = m_FarClipPlane;
+            return true;
+        }
         public void ResetCullingMatrix() => m_CullingMatrix = null;
         public void ResetTransparencySortSettings()
         {

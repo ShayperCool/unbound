@@ -2044,7 +2044,7 @@ namespace Unbound.Runtime
                 camera.m_RenderingInto = sceneTarget;
                 Immediate.Projection = context.Projection;
                 Immediate.ModelView = context.View;
-                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
+                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
                 if (buffers is { } b && sceneTarget == cameraTarget && (b.Colors.Length > 1 || b.Depth != 0))
                 {
                     GfxStream.SetTargets(b.Colors, b.Depth);
@@ -2624,7 +2624,7 @@ namespace Unbound.Runtime
 
         /// <summary>A camera's target, viewport, clear and matrices.</summary>
         static void SetupCamera(ulong target, Rect viewport, CameraClearFlags clearFlags, Color background,
-            in Matrix4x4 view, in Matrix4x4 projection, uint flags, int slice = 0)
+            in Matrix4x4 view, in Matrix4x4 projection, uint flags, int slice = 0, Camera clipCamera = null)
         {
             s_CameraCount++;
             if (Trace.RenderDetailOn && Time.frameCount % 60 == 1)
@@ -2641,7 +2641,10 @@ namespace Unbound.Runtime
             // scriptable pipeline converts it itself, CoreUtils.ConvertSRGBToActiveColorSpace).
             if (QualitySettings.activeColorSpace == ColorSpace.Linear) background = background.linear;
             if (clear != 0) GfxStream.Clear(clear, background);
-            GfxStream.Camera(view, projection, flags | GfxStream.CameraBegin | GfxStream.CameraProperties);
+            float nearClip = 0f, farClip = 0f;
+            bool hasClip = clipCamera != null && clipCamera.TryGetExactClipPlanes(out nearClip, out farClip);
+            GfxStream.Camera(view, projection, flags | GfxStream.CameraBegin | GfxStream.CameraProperties,
+                nearClip, farClip, hasClip);
         }
 
         static readonly ForwardLights.ObjectLights s_ObjectLights = new ForwardLights.ObjectLights();

@@ -85,8 +85,9 @@ namespace Unbound.Runtime
         {
             if (s_CameraDepth != null) return s_CameraDepth;
             s_CameraDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
+            s_CameraDepth.filterMode = FilterMode.Point;
             camera ??= context.Camera;
-            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
+            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
             GfxStream.GlobalVector("unity_LightShadowBias", Vector4.zero);
@@ -134,6 +135,12 @@ namespace Unbound.Runtime
             int count = QualitySettings.shadowCascades;
             return count >= 4 ? 4 : count >= 2 ? 2 : 1;
         }
+
+        /// <summary>The depth format used for built-in shadow maps (<c>DefaultFormat.Shadow</c>,
+        /// <see cref="GraphicsFormat.D16_UNorm"/> on Unity 6000.0 Linux OpenGL Core and Vulkan,
+        /// tests/projects/lighting).</summary>
+        internal static GraphicsFormat BuiltinShadowDepthFormat =>
+            Compat.RenderingMeasured ? GraphicsFormat.D16_UNorm : GraphicsFormat.D24_UNorm_S8_UInt;
 
         internal static int BuiltinShadowAtlasHeight(int width, int cascades) =>
             Compat.RenderingMeasured && cascades == 2 ? width / 2 : width;
@@ -194,7 +201,7 @@ namespace Unbound.Runtime
             GfxStream.Keyword("SHADOWS_DEPTH", true);
 
             // The cascades, each leaving its bias set (the last one's stays, as in the Editor).
-            var shadowMap = Temporary(new RenderTextureDescriptor(atlas, atlasHeight, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
+            var shadowMap = Temporary(new RenderTextureDescriptor(atlas, atlasHeight, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
             ulong shadowTarget = TextureHandles.Of(shadowMap);
             var lightToWorld = light.transform.localToWorldMatrix;
             var forward = light.transform.forward;
@@ -262,7 +269,7 @@ namespace Unbound.Runtime
 
             // Collect into the screen-space mask.
             var mask = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false });
-            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
+            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipCamera: camera);
             GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(depth));
             GfxStream.GlobalTexture("_ShadowMapTexture", shadowTarget);
             GfxStream.GlobalArray("unity_WorldToShadow", 16, worldToShadow);
@@ -278,7 +285,7 @@ namespace Unbound.Runtime
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", spheresFit);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", cascades == 1);
             RunLightEvent(camera, light, LightEvent.BeforeScreenspaceMask, mask);
-            var quad = CollectorQuad(context.Projection);
+            var quad = CollectorQuad(camera, context.Projection);
             var model = (context.Projection * context.View).inverseDoublePrecision;
             // Its shader declares _ShadowMapTexture, so the map is the draw's, not a global.
             s_CollectorProperties[s_ShadowMapTextureId] = shadowMap;
@@ -290,28 +297,29 @@ namespace Unbound.Runtime
             return mask;
         }
 
+        static readonly Vector3[] s_CollectorRays = new Vector3[4];
+        static readonly Vector3[] s_CollectorScratch = new Vector3[4];
+        static bool s_CollectorQuadHasRays;
+
         /// <summary>A screen-covering quad in clip space whose second uv is the view ray to the far
-        /// plane (Unity's camera space, +z forward), as the collector's vertex program reads it.</summary>
-        static Mesh CollectorQuad(Matrix4x4 projection)
+        /// plane (Unity's camera space, +z forward), as the collector's vertex program reads it;
+        /// rebuilt only when the rays change.</summary>
+        static Mesh CollectorQuad(Camera camera, in Matrix4x4 projection)
         {
+            ComputeFarPlaneRays(camera, projection, s_CollectorScratch);
+            if (s_CollectorQuad != null && s_CollectorQuadHasRays && SameRays(s_CollectorRays, s_CollectorScratch))
+                return s_CollectorQuad;
+            bool first = s_CollectorQuad == null;
             s_CollectorQuad ??= new Mesh { name = "Shadow collector", hideFlags = HideFlags.HideAndDontSave };
-            var inverse = projection.inverseDoublePrecision;
-            var corners = new[] { new Vector2(-1f, -1f), new Vector2(-1f, 1f), new Vector2(1f, 1f), new Vector2(1f, -1f) };
-            var positions = new Vector3[4];
-            var uvs = new List<Vector2>();
-            var rays = new List<Vector3>();
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 4; i++) s_CollectorRays[i] = s_CollectorScratch[i];
+            s_CollectorQuadHasRays = true;
+            if (first)
             {
-                positions[i] = new Vector3(corners[i].x, corners[i].y, 0f);
-                uvs.Add(new Vector2(corners[i].x * 0.5f + 0.5f, corners[i].y * 0.5f + 0.5f));
-                var far = inverse * new Vector4(corners[i].x, corners[i].y, 1f, 1f);
-                far /= far.w;
-                rays.Add(new Vector3(far.x, far.y, -far.z));
+                s_CollectorQuad.vertices = s_QuadPositions;
+                s_CollectorQuad.SetUVs(0, s_QuadUvs);
             }
-            s_CollectorQuad.vertices = positions;
-            s_CollectorQuad.SetUVs(0, uvs);
-            s_CollectorQuad.SetUVs(1, rays);
-            s_CollectorQuad.SetTriangles(new[] { 0, 1, 2, 2, 3, 0 }, 0);
+            s_CollectorQuad.SetUVs(1, s_CollectorRays);
+            if (first) s_CollectorQuad.SetTriangles(s_QuadTriangles, 0);
             return s_CollectorQuad;
         }
 
@@ -476,7 +484,7 @@ namespace Unbound.Runtime
                 points[i + 1] = t.position + t.rotation * new Vector3(Mathf.Cos(a) * tan * range, Mathf.Sin(a) * tan * range, range);
             }
             int size = ShadowMapSize(light, PixelSize(context, width, height, points));
-            var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
+            var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
             var view = Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) * Matrix4x4.TRS(t.position, t.rotation, Vector3.one).inverseDoublePrecision;
             var projection = Matrix4x4.PerspectiveDoublePrecision(light.spotAngle, 1f, near, range);
 
@@ -529,7 +537,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < 8; i++)
                 points[i] = p + new Vector3((i & 1) != 0 ? range : -range, (i & 2) != 0 ? range : -range, (i & 4) != 0 ? range : -range);
             int size = ShadowMapSize(light, PixelSize(context, width, height, points));
-            var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt)
+            var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, BuiltinShadowDepthFormat)
             {
                 dimension = TextureDimension.Cube,
                 shadowSamplingMode = ShadowSamplingMode.CompareDepths,

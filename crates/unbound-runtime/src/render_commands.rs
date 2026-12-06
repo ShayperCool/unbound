@@ -40,6 +40,8 @@ pub mod camera {
     pub const GAMMA_FRAMEBUFFER_SRGB: u32 = 128;
     /// Triangles draw as points at their vertices (for GI material texture corners on Vulkan).
     pub const POINT_MODE: u32 = 256;
+    /// Explicit camera `[near, far]` clip planes follow `flags` (NativeApi 111).
+    pub const CLIP_PLANES: u32 = 512;
 }
 
 /// Whether a draw's color is a renderer's own color (SpriteRenderer.color, a tilemap cell's,
@@ -329,11 +331,13 @@ pub enum Command {
     /// Pixels (x, y, width, height), origin bottom-left.
     Viewport([f32; 4]),
     /// The view (`worldToCameraMatrix`) and projection (OpenGL convention) of the draws that
-    /// follow; [`camera`] flags.
+    /// follow; [`camera`] flags, plus optional exact `[near, far]` clip planes when
+    /// [`camera::CLIP_PLANES`] is set.
     Camera {
         view: [f32; 16],
         projection: [f32; 16],
         flags: u32,
+        clip_planes: Option<[f32; 2]>,
     },
     /// A global shader property (`Shader.SetGlobal*`).
     Global(String, PropertyValue),
@@ -836,11 +840,22 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 stencil: r.u32()?,
             },
             op::VIEWPORT => Command::Viewport(r.floats()?),
-            op::CAMERA => Command::Camera {
-                view: r.floats()?,
-                projection: r.floats()?,
-                flags: r.u32()?,
-            },
+            op::CAMERA => {
+                let view = r.floats()?;
+                let projection = r.floats()?;
+                let flags = r.u32()?;
+                let clip_planes = if flags & camera::CLIP_PLANES != 0 {
+                    Some(r.floats()?)
+                } else {
+                    None
+                };
+                Command::Camera {
+                    view,
+                    projection,
+                    flags,
+                    clip_planes,
+                }
+            }
             op::GLOBAL => {
                 let (name, value) = r.property(true)?;
                 Command::Global(name, value)
@@ -1319,11 +1334,20 @@ impl Writer {
                 view,
                 projection,
                 flags,
+                clip_planes,
             } => {
                 self.bytes.push(op::CAMERA);
                 self.floats(view);
                 self.floats(projection);
-                self.u32(*flags);
+                let flags = if clip_planes.is_some() {
+                    *flags | camera::CLIP_PLANES
+                } else {
+                    *flags & !camera::CLIP_PLANES
+                };
+                self.u32(flags);
+                if let Some(planes) = clip_planes {
+                    self.floats(planes);
+                }
             }
             Command::Global(name, value) => {
                 self.bytes.push(op::GLOBAL);
@@ -1729,6 +1753,13 @@ mod tests {
                 view: [1.0; 16],
                 projection: [2.0; 16],
                 flags: camera::OVERLAY,
+                clip_planes: None,
+            },
+            Command::Camera {
+                view: [1.0; 16],
+                projection: [2.0; 16],
+                flags: camera::PROPERTIES | camera::CLIP_PLANES,
+                clip_planes: Some([0.3, 1000.0]),
             },
             Command::Global("_Tint".into(), PropertyValue::Vector([1.0, 0.5, 0.25, 1.0])),
             Command::Keyword("FOG_LINEAR".into(), true),
@@ -2209,7 +2240,7 @@ mod tests {
     /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 110);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 111);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();

@@ -345,7 +345,7 @@ before and after it, as on Unity's render thread) and a read back.
 3 SetTarget   u64 color (0: screen), u64 depth (0: color's own, u64::MAX: none), i32 mip, slice
 4 Clear       u8 flags (1 color, 2 depth, 4 stencil), f32x4 color, f32 depth, u32 stencil   // the viewport
 5 Viewport    f32 x, y, width, height         // pixels, origin bottom-left
-6 Camera      mat view, mat projection, u32 flags (1: overlay — unity_GUIZTestMode is Always)
+6 Camera      mat view, mat projection, u32 flags (1: overlay, 512: optional f32 near, f32 far follow)
 7 Global      str name, property               // Shader.SetGlobal*
 8 Keyword     str name, u8 enabled             // Shader.EnableKeyword / DisableKeyword
 9 Draw        u64 mesh, i32 submesh, u64 material, i32 pass (-1: the forward passes),

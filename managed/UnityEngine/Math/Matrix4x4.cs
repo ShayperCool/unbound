@@ -436,11 +436,11 @@ namespace UnityEngine
         public Matrix4x4 inverse => Inverse(this);
 
         /// <summary>
-        /// The engine's own inverse, from double-precision cofactors (zero for a singular matrix): the
-        /// rendering, physics, particle, cloth and navigation code that the visual and physics probes
-        /// measure keeps it. Unity's scripting Matrix4x4.inverse is <see cref="Inverse"/>.
+        /// Computes the 16 double-precision elements of the inverse of <paramref name="m"/> into
+        /// <paramref name="b"/> (column <c>i</c>, row <c>j</c> at <c>i * 4 + j</c>). Returns false
+        /// for a singular matrix.
         /// </summary>
-        internal static Matrix4x4 InverseDoublePrecision(Matrix4x4 m)
+        internal static bool TryInverseDoublePrecision(in Matrix4x4 m, Span<double> b)
         {
             // t is the transpose of m in row-major order (t[i * 4 + j] = m[j, i]); the inverse of the
             // transpose, written back column-major, is the inverse of m. Cofactors are built from
@@ -466,10 +466,9 @@ namespace UnityEngine
 
             double det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
             if (det == 0.0 || double.IsNaN(det) || double.IsInfinity(det))
-                return zeroMatrix;
+                return false;
             double inv = 1.0 / det;
 
-            Span<double> b = stackalloc double[16];
             b[0 * 4 + 0] = (t[1 * 4 + 1] * c5 - t[1 * 4 + 2] * c4 + t[1 * 4 + 3] * c3) * inv;
             b[0 * 4 + 1] = (-t[0 * 4 + 1] * c5 + t[0 * 4 + 2] * c4 - t[0 * 4 + 3] * c3) * inv;
             b[0 * 4 + 2] = (t[3 * 4 + 1] * s5 - t[3 * 4 + 2] * s4 + t[3 * 4 + 3] * s3) * inv;
@@ -489,7 +488,19 @@ namespace UnityEngine
             b[3 * 4 + 1] = (t[0 * 4 + 0] * c3 - t[0 * 4 + 1] * c1 + t[0 * 4 + 2] * c0) * inv;
             b[3 * 4 + 2] = (-t[3 * 4 + 0] * s3 + t[3 * 4 + 1] * s1 - t[3 * 4 + 2] * s0) * inv;
             b[3 * 4 + 3] = (t[2 * 4 + 0] * s3 - t[2 * 4 + 1] * s1 + t[2 * 4 + 2] * s0) * inv;
+            return true;
+        }
 
+        /// <summary>
+        /// The engine's own inverse, from double-precision cofactors (zero for a singular matrix): the
+        /// rendering, physics, particle, cloth and navigation code that the visual and physics probes
+        /// measure keeps it. Unity's scripting Matrix4x4.inverse is <see cref="Inverse"/>.
+        /// </summary>
+        internal static Matrix4x4 InverseDoublePrecision(Matrix4x4 m)
+        {
+            Span<double> b = stackalloc double[16];
+            if (!TryInverseDoublePrecision(m, b))
+                return zeroMatrix;
             Matrix4x4 res = default;
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++)
