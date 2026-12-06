@@ -13,8 +13,12 @@ Measured in the Unity 6000.0.71f1 Editor (two identical captures, NVIDIA driver)
 in sRGB are `R8_SRGB` and `R8G8_SRGB`; a few graphics formats name a texture format that does not
 map back to them (`B8G8R8_*` 8, `RGBA_DXT3_*` 11, PVRTC, `YUV2`). A probe-volume pool of
 `R8_UNorm` validity data depends on the first: the textures it copies from must keep the format.
-`residuals.json` lists the `GetGraphicsFormat` rows Unbound does not reproduce yet, and the
-`TextureFormat` swizzle rows that inherit them (the overloads go through `GetGraphicsFormat`). The
+`residuals.json` retains only the 34 obsolete negative-valued enum rows (`ASTC_RGB_*`,
+`ASTC_RGBA_*`, `ETC_RGB4_3DS`, `ETC_RGBA8_3DS`) whose Editor answers name no graphics format
+(27 `GetGraphicsFormat` rows and 7 inherited `TextureFormat` swizzle rows; recorded, not a parity
+target). All 588 remaining values (including `Alpha8` -> unnamed `54`, `ARGB32` -> unnamed `87`/`88`,
+`YUY2`, `DXT1Crunched`, `DXT5Crunched`, `PVRTC_*`, `ETC_RGB4`, `ETC_RGB4Crunched`,
+`ETC2_RGBA8Crunched` and their swizzles) match exactly under `Compat.DefaultConstructorStateMeasured`. The
 swizzles read a format's channels in order, blue first for B8G8R8(A8), B4G4R4A4, B5G5R5A1,
 A2R10G10B10, A10R10G10B10 and R10G10B10_XR, missing channels as 0 and a missing alpha as 1;
 formats without color read (0, 0, 0, 1), depth formats R, G, B, A, RGBA_DXT1 three channels;

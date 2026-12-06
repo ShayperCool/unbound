@@ -43,6 +43,11 @@ namespace UnityEngine.Experimental.Rendering
                 if (table.ContainsKey(f)) continue;
                 table[f] = Describe(name);
             }
+            // Unnamed GraphicsFormat values returned for Alpha8 (54) and ARGB32 (87 sRGB, 88 UNorm)
+            // in Unity 6000.0.71f1 (tests/projects/formatmapping, tests/projects/texturepixels).
+            table[Texture2DAlpha8] = new Info { Name = "54", Components = 1, AlphaComponents = 1, BlockSize = 1, BlockWidth = 1, BlockHeight = 1, Norm = true };
+            table[Texture2DARGB32SRGB] = new Info { Name = "87", Components = 4, AlphaComponents = 1, BlockSize = 4, BlockWidth = 1, BlockHeight = 1, Srgb = true };
+            table[Texture2DARGB32UNorm] = new Info { Name = "88", Components = 4, AlphaComponents = 1, BlockSize = 4, BlockWidth = 1, BlockHeight = 1, Norm = true };
             return table;
         }
 
@@ -122,6 +127,7 @@ namespace UnityEngine.Experimental.Rendering
 
         public static GraphicsFormat GetSRGBFormat(GraphicsFormat format)
         {
+            if (format == Texture2DARGB32UNorm) return Texture2DARGB32SRGB;
             var name = Of(format).Name;
             if (name == null || name.Contains("SRGB")) return format;
             return Named(name.Replace("_UNorm", "_SRGB"), format);
@@ -129,6 +135,7 @@ namespace UnityEngine.Experimental.Rendering
 
         public static GraphicsFormat GetLinearFormat(GraphicsFormat format)
         {
+            if (format == Texture2DARGB32SRGB) return Texture2DARGB32UNorm;
             var name = Of(format).Name;
             if (name == null || !name.Contains("SRGB")) return format;
             return Named(name.Replace("_SRGB", "_UNorm"), format);
@@ -343,8 +350,31 @@ namespace UnityEngine.Experimental.Rendering
             (TextureFormat.RGBA64_SIGNED, GraphicsFormat.R16G16B16A16_SNorm, GraphicsFormat.R16G16B16A16_SNorm),
         };
 
+        /// <summary>The graphics format of a texture format, linear or sRGB. Measured on Unity
+        /// 6000.0.71f1 for every public TextureFormat (tests/projects/formatmapping graphics/*):
+        /// Alpha8 maps to unnamed 54, ARGB32 to unnamed 88/87, YUY2 to YUV2, crunched formats to
+        /// their underlying block format, PVRTC to its PVRTC graphics format, and ETC_RGB4 sRGB to
+        /// RGB_ETC2_SRGB. Other release families retain the earlier unmeasured table.</summary>
         public static GraphicsFormat GetGraphicsFormat(TextureFormat format, bool isSRGB)
         {
+            if (Compat.DefaultConstructorStateMeasured)
+            {
+                switch (format)
+                {
+                    case TextureFormat.Alpha8: return Texture2DAlpha8;
+                    case TextureFormat.ARGB32: return isSRGB ? Texture2DARGB32SRGB : Texture2DARGB32UNorm;
+                    case TextureFormat.YUY2: return GraphicsFormat.YUV2;
+                    case TextureFormat.DXT1Crunched: return isSRGB ? GraphicsFormat.RGBA_DXT1_SRGB : GraphicsFormat.RGBA_DXT1_UNorm;
+                    case TextureFormat.DXT5Crunched: return isSRGB ? GraphicsFormat.RGBA_DXT5_SRGB : GraphicsFormat.RGBA_DXT5_UNorm;
+                    case TextureFormat.PVRTC_RGB2: return isSRGB ? GraphicsFormat.RGB_PVRTC_2Bpp_SRGB : GraphicsFormat.RGB_PVRTC_2Bpp_UNorm;
+                    case TextureFormat.PVRTC_RGBA2: return isSRGB ? GraphicsFormat.RGBA_PVRTC_2Bpp_SRGB : GraphicsFormat.RGBA_PVRTC_2Bpp_UNorm;
+                    case TextureFormat.PVRTC_RGB4: return isSRGB ? GraphicsFormat.RGB_PVRTC_4Bpp_SRGB : GraphicsFormat.RGB_PVRTC_4Bpp_UNorm;
+                    case TextureFormat.PVRTC_RGBA4: return isSRGB ? GraphicsFormat.RGBA_PVRTC_4Bpp_SRGB : GraphicsFormat.RGBA_PVRTC_4Bpp_UNorm;
+                    case TextureFormat.ETC_RGB4:
+                    case TextureFormat.ETC_RGB4Crunched: return isSRGB ? GraphicsFormat.RGB_ETC2_SRGB : GraphicsFormat.RGB_ETC_UNorm;
+                    case TextureFormat.ETC2_RGBA8Crunched: return isSRGB ? GraphicsFormat.RGBA_ETC2_SRGB : GraphicsFormat.RGBA_ETC2_UNorm;
+                }
+            }
             foreach (var (t, linear, srgb) in s_TextureFormats)
                 if (t == format) return isSRGB ? srgb : linear;
             return GraphicsFormat.None;
@@ -390,6 +420,11 @@ namespace UnityEngine.Experimental.Rendering
         /// another), and a few graphics formats name a texture format they do not come from.</summary>
         public static TextureFormat GetTextureFormat(GraphicsFormat format)
         {
+            if (Compat.DefaultConstructorStateMeasured)
+            {
+                if (format == Texture2DAlpha8) return TextureFormat.Alpha8;
+                if (format == Texture2DARGB32UNorm || format == Texture2DARGB32SRGB) return TextureFormat.ARGB32;
+            }
             if (format == GraphicsFormat.B8G8R8A8_UNorm || format == GraphicsFormat.B8G8R8A8_SRGB)
                 return TextureFormat.BGRA32;
             foreach (var (graphics, texture) in s_TextureFormatsOfGraphicsOnly)
