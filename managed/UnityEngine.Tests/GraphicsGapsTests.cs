@@ -100,6 +100,18 @@ namespace Unbound.Tests
             Assert.Equal(new[] { "SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB." }, logged);
         }
 
+        sealed class ErrorCaptureHandler : ILogHandler
+        {
+            readonly List<string> m_Errors;
+            internal ErrorCaptureHandler(List<string> errors) => m_Errors = errors;
+            public void LogException(Exception exception, UnityEngine.Object context) { }
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Error)
+                    m_Errors.Add(args == null || args.Length == 0 ? format : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+            }
+        }
+
         [Fact]
         public void MetalSparseTextureUses16KiBTilesAndChecks64KiBMinimum()
         {
@@ -166,6 +178,41 @@ namespace Unbound.Tests
                 var stored = bgra.Tiles.GetPixelData<byte>(0);
                 Assert.Equal(new byte[] { 10, 20, 30, 255 }, new[] { stored[0], stored[1], stored[2], stored[3] });
                 UnityEngine.Object.DestroyImmediate(bgra);
+
+                // Uncoded sparse formats (e.g. R8_SNorm, E5B9G9R9_UFloatPack32) initialize missing
+                // alpha to opaque black and fail loudly on UpdateTileRaw instead of mangling texels.
+                var uncodedErrors = new List<string>();
+                var previousLogHandler = Debug.unityLogger.logHandler;
+                Debug.unityLogger.logHandler = new ErrorCaptureHandler(uncodedErrors);
+                try
+                {
+                    var r8Snorm = new SparseTexture(256, 256, GraphicsFormat.R8_SNorm, 1);
+                    Assert.True(r8Snorm.isCreated);
+                    Assert.Equal((128, 128), (r8Snorm.tileWidth, r8Snorm.tileHeight));
+                    Assert.Equal(new Color32(0, 0, 0, 255), (Color32)r8Snorm.Tiles.GetPixel(10, 10));
+                    uint beforeUpdate = r8Snorm.updateCount;
+                    r8Snorm.UpdateTileRaw(0, 0, 0, new byte[128 * 128]);
+                    Assert.Equal(beforeUpdate, r8Snorm.updateCount);
+                    r8Snorm.UnloadTile(0, 0, 0);
+                    Assert.Equal(new Color32(0, 0, 0, 255), (Color32)r8Snorm.Tiles.GetPixel(10, 10));
+                    UnityEngine.Object.DestroyImmediate(r8Snorm);
+
+                    GraphicsDeviceProfile.Select("OpenGLCore");
+                    var rgb9e5 = new SparseTexture(256, 256, GraphicsFormat.E5B9G9R9_UFloatPack32, 1);
+                    Assert.True(rgb9e5.isCreated);
+                    Assert.Equal(new Color32(0, 0, 0, 255), (Color32)rgb9e5.Tiles.GetPixel(10, 10));
+                    uint beforeRgb9e5 = rgb9e5.updateCount;
+                    rgb9e5.UpdateTileRaw(0, 0, 0, new byte[128 * 128 * 4]);
+                    Assert.Equal(beforeRgb9e5, rgb9e5.updateCount);
+                    UnityEngine.Object.DestroyImmediate(rgb9e5);
+                    GraphicsDeviceProfile.Select("Metal");
+                }
+                finally { Debug.unityLogger.logHandler = previousLogHandler; }
+                Assert.Equal(new[]
+                {
+                    "Unbound: SparseTexture.UpdateTileRaw for format R8_SNorm is not supported (unmeasured).",
+                    "Unbound: SparseTexture.UpdateTileRaw for format E5B9G9R9_UFloatPack32 is not supported (unmeasured).",
+                }, uncodedErrors);
 
                 // Unmeasured release families retain the 64 KiB fallback tile shapes on Metal.
                 using (TestRelease.Pin(TestRelease.Unmeasured))

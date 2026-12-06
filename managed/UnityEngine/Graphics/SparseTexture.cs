@@ -174,8 +174,14 @@ namespace UnityEngine
             }
             else
             {
+                byte unloadedAlpha = GraphicsFormatUtility.HasAlphaChannel(format) ? (byte)0 : (byte)255;
+                var unloaded = new Color32(0, 0, 0, unloadedAlpha);
                 for (int mip = 0; mip < m_Tiles.mipmapCount; mip++)
-                    m_Tiles.SetPixels(new Color[Math.Max(1, width >> mip) * Math.Max(1, height >> mip)], mip);
+                {
+                    var fill = new Color32[Math.Max(1, width >> mip) * Math.Max(1, height >> mip)];
+                    if (unloadedAlpha != 0) Array.Fill(fill, unloaded);
+                    m_Tiles.SetPixels32(fill, mip);
+                }
             }
             Changed();
         }
@@ -258,31 +264,15 @@ namespace UnityEngine
                 IncrementUpdateCount();
                 return;
             }
-            var decoded = new Color[w * h];
             if (data != null)
             {
-                int channels = Math.Max(1, (int)GraphicsFormatUtility.GetComponentCount(m_GraphicsFormat));
-                int channelBytes = Math.Max(1, texel / channels);
-                for (int row = 0; row < h; row++)
-                    for (int col = 0; col < w; col++)
-                    {
-                        int at = (row * w + col) * texel;
-                        float r = 0f, g = 0f, b = 0f, a = 1f;
-                        for (int c = 0; c < channels && c < 4; c++)
-                        {
-                            int off = at + c * channelBytes;
-                            float v = channelBytes == 2
-                                ? Math.Max(-1f, BitConverter.ToInt16(data, off) / 32767f)
-                                : Math.Max(-1f, (sbyte)data[off] / 127f);
-                            if (c == 0) r = v;
-                            else if (c == 1) g = v;
-                            else if (c == 2) b = v;
-                            else a = v;
-                        }
-                        decoded[row * w + col] = new Color(r, g, b, a);
-                    }
+                Debug.LogError($"Unbound: SparseTexture.UpdateTileRaw for format {m_GraphicsFormat} is not supported (unmeasured).");
+                return;
             }
-            m_Tiles.SetPixels(x, y, w, h, decoded, miplevel);
+            byte clearAlpha = GraphicsFormatUtility.HasAlphaChannel(m_GraphicsFormat) ? (byte)0 : (byte)255;
+            var cleared = new Color32[w * h];
+            if (clearAlpha != 0) Array.Fill(cleared, new Color32(0, 0, 0, clearAlpha));
+            m_Tiles.SetPixels32(x, y, w, h, cleared, miplevel);
             Changed();
             IncrementUpdateCount();
         }
