@@ -263,5 +263,163 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void LayeredTextureTakeImportPreservesLiveHandleAndZerosFreshHandle()
+        {
+            var keptArr = new Texture2DArray(2, 2, 2, TextureFormat.RGBA32, false) { m_NativeHandle = 7771UL, filterMode = FilterMode.Bilinear };
+            var freshArr = new Texture2DArray(2, 2, 2, TextureFormat.RGBA32, false) { m_NativeHandle = 7771UL, filterMode = FilterMode.Point };
+            keptArr.IncrementUpdateCount();
+            uint beforeArr = keptArr.updateCount;
+            Assert.Null(keptArr.TakeImport(freshArr));
+            Assert.Equal(7771UL, keptArr.m_NativeHandle);
+            Assert.Equal(0UL, freshArr.m_NativeHandle);
+            Assert.Equal(FilterMode.Point, keptArr.filterMode);
+            Assert.Equal(beforeArr, keptArr.updateCount);
+            Object.DestroyImmediate(freshArr, true);
+            Assert.Equal(7771UL, keptArr.m_NativeHandle);
+
+            var keptVol = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false) { m_NativeHandle = 8882UL, filterMode = FilterMode.Bilinear };
+            var freshVol = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false) { m_NativeHandle = 8882UL, filterMode = FilterMode.Point };
+            keptVol.IncrementUpdateCount();
+            uint beforeVol = keptVol.updateCount;
+            Assert.Null(keptVol.TakeImport(freshVol));
+            Assert.Equal(8882UL, keptVol.m_NativeHandle);
+            Assert.Equal(0UL, freshVol.m_NativeHandle);
+            Assert.Equal(FilterMode.Point, keptVol.filterMode);
+            Assert.Equal(beforeVol, keptVol.updateCount);
+            Object.DestroyImmediate(freshVol, true);
+            Assert.Equal(8882UL, keptVol.m_NativeHandle);
+        }
+
+        [Fact]
+        public void ModelImporterClipAnimationPreservesCurvesMasksAndEventObjectRefs()
+        {
+            const string clipYaml =
+                "serializedVersion: 16\n" +
+                "name: Walk\n" +
+                "takeName: Take001\n" +
+                "internalID: 12345\n" +
+                "firstFrame: 0\n" +
+                "lastFrame: 30\n" +
+                "loopTime: 0\n" +
+                "maskType: 1\n" +
+                "maskSource: {fileID: 31900000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 2}\n" +
+                "bodyMask: 0100000000000000\n" +
+                "transformMask:\n" +
+                "- path: Root/Arm\n" +
+                "  weight: 0.5\n" +
+                "events:\n" +
+                "- time: 0.25\n" +
+                "  functionName: Step\n" +
+                "  data: right\n" +
+                "  floatParameter: 2\n" +
+                "  intParameter: 7\n" +
+                "  messageOptions: 0\n" +
+                "  objectReferenceParameter: {fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 2}\n" +
+                "curves:\n" +
+                "- name: CustomParam\n" +
+                "  curve:\n" +
+                "    serializedVersion: 2\n" +
+                "    curve:\n" +
+                "    - serializedVersion: 3\n" +
+                "      time: 0\n" +
+                "      value: 1\n" +
+                "      inSlope: 0\n" +
+                "      outSlope: 2\n" +
+                "      tangentMode: 0\n" +
+                "      weightedMode: 0\n" +
+                "      inWeight: 0.33333334\n" +
+                "      outWeight: 0.33333334\n" +
+                "    - serializedVersion: 3\n" +
+                "      time: 1\n" +
+                "      value: 3\n" +
+                "      inSlope: 2\n" +
+                "      outSlope: 0\n" +
+                "      tangentMode: 0\n" +
+                "      weightedMode: 0\n" +
+                "      inWeight: 0.33333334\n" +
+                "      outWeight: 0.33333334\n" +
+                "    preInfinity: 2\n" +
+                "    postInfinity: 2\n" +
+                "    rotationOrder: 4\n";
+            var source = UnityYamlText.ParseTopLevel(clipYaml).ToNode();
+            var parsed = ModelImporterClipAnimation.FromNode(source);
+            parsed.loopTime = true;
+            var serialized = parsed.ToNode();
+
+            Assert.Equal("1", serialized.Get("loopTime")?.Scalar);
+            Assert.Equal("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", serialized.Get("maskSource")?.Get("guid")?.Scalar);
+            Assert.Equal("31900000", serialized.Get("maskSource")?.Get("fileID")?.Scalar);
+            Assert.Equal("0100000000000000", serialized.Get("bodyMask")?.Scalar);
+            Assert.Single(serialized.Get("transformMask")?.Seq() ?? Array.Empty<YNode>());
+            Assert.Equal("Root/Arm", serialized.Get("transformMask").Items[0].Get("path")?.Scalar);
+            Assert.Equal("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", serialized.Get("events").Items[0].Get("objectReferenceParameter")?.Get("guid")?.Scalar);
+            var curveEntry = Assert.Single(serialized.Get("curves")?.Seq() ?? Array.Empty<YNode>());
+            Assert.Equal("CustomParam", curveEntry.Get("name")?.Scalar);
+            Assert.Equal(2, curveEntry.Get("curve")?.Get("curve")?.Items.Length);
+            Assert.Equal("3", curveEntry.Get("curve").Get("curve").Items[1].Get("value")?.Scalar);
+        }
+
+        [Fact]
+        public void SliceKeyframesTrimsAndTimeShiftsSplitClips()
+        {
+            var keys = new[]
+            {
+                new Keyframe(0f, 0f, 0f, 2f),
+                new Keyframe(0.5f, 1f, 2f, -1f),
+                new Keyframe(1f, 0.5f, -1f, 0f),
+            };
+            var sliced = HierarchyPostprocessing.SliceKeyframes(keys, 0.25f, 0.75f);
+            Assert.Equal(3, sliced.Length);
+            Assert.Equal(0f, sliced[0].time, 4);
+            Assert.Equal(0.5f, sliced[0].value, 4);
+            Assert.Equal(0.25f, sliced[1].time, 4);
+            Assert.Equal(1f, sliced[1].value, 4);
+            Assert.Equal(0.5f, sliced[2].time, 4);
+            Assert.Equal(0.75f, sliced[2].value, 4);
+        }
+
+        [Fact]
+        public void ShaderIncludeMetaStartingWithTextScriptImporterPersistsUserData()
+        {
+            var tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-cginc-" + Guid.NewGuid().ToString("N"));
+            var assetsDir = System.IO.Path.Combine(tmp, "Assets");
+            System.IO.Directory.CreateDirectory(assetsDir);
+            var cgincPath = System.IO.Path.Combine(assetsDir, "Legacy.cginc");
+            var metaPath = cgincPath + ".meta";
+            const string initialMeta =
+                "fileFormatVersion: 2\n" +
+                "guid: 11111111111111111111111111110099\n" +
+                "TextScriptImporter:\n" +
+                "  externalObjects: {}\n" +
+                "  userData: \n" +
+                "  assetBundleName: \n" +
+                "  assetBundleVariant: \n";
+            System.IO.File.WriteAllText(cgincPath, "float f(float x) { return x; }\n");
+            System.IO.File.WriteAllText(metaPath, initialMeta);
+            var prevProject = ProjectInfo.ProjectPath;
+            try
+            {
+                using (TestRelease.Pin("6000.0.71f1"))
+                {
+                    ProjectInfo.ProjectPath = tmp;
+                    AssetDatabase.SetRootsForTests(("Assets", true));
+                    var body = UnityYamlText.ParseTopLevel(initialMeta).Get("TextScriptImporter").ToNode();
+                    var importer = AssetImporter.FromMeta("Assets/Legacy.cginc", "11111111111111111111111111110099", "ShaderIncludeImporter", body);
+                    importer.m_MetaSectionName = "TextScriptImporter";
+                    Assert.IsType<ShaderIncludeImporter>(importer);
+                    importer.userData = "cginc-updated";
+                    Assert.True(ImporterMeta.Write(importer));
+                    Assert.Contains("userData: cginc-updated", System.IO.File.ReadAllText(metaPath));
+                }
+            }
+            finally
+            {
+                AssetDatabase.SetRootsForTests();
+                ProjectInfo.ProjectPath = prevProject;
+                try { System.IO.Directory.Delete(tmp, true); } catch (Exception) { }
+            }
+        }
     }
 }

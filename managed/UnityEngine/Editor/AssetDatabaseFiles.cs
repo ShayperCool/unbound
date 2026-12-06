@@ -335,12 +335,20 @@ namespace UnityEditor
                 InvalidateDependencyHash(guid, path);
                 // A folder has nothing to import again; scripts go to the compilation (and are not
                 // reported: SessionImports).
-                if (!IsValidFolder(path) && !CompilesScripts(path))
+                if (IsValidFolder(path))
+                {
+                    if (Compat.AssetPostprocessorParityMeasured)
+                        AssetPostprocessing.PreprocessOnImport(path, guid);
+                }
+                else if (!CompilesScripts(path))
                 {
                     // (A failed earlier load counts as not loaded: its file is imported now.)
                     bool unloaded = AssetDatabaseRuntime.LoadedOrNull(guid) == null;
                     string canonical = GUIDToAssetPath(guid);
                     if (string.IsNullOrEmpty(canonical)) canonical = path;
+                    if (Compat.AssetPostprocessorParityMeasured && NativeFormat(canonical)
+                        && (Kind(canonical) != "prefab" || !unloaded))
+                        AssetPostprocessing.PreprocessOnImport(canonical, guid);
                     if (!unloaded && Compat.PackageExtractCompressMeasured && Kind(canonical) == "model")
                         AssetImporter.Evict(canonical);
                     if (Compat.ImporterReimportMeasured)

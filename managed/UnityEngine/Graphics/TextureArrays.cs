@@ -670,6 +670,7 @@ namespace UnityEngine
             internal string m_AssetGuid;
             internal string m_ImportedFrom;
             internal bool m_IgnoreMipmapLimit = true;
+            internal uint m_ImportUpdateCount;
         }
         readonly Texture2DArrayState m_State = new Texture2DArrayState();
 
@@ -683,6 +684,7 @@ namespace UnityEngine
         string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
         internal bool IsImported => m_ImportedFrom != null;
+        uint m_ImportUpdateCount { get => m_State.m_ImportUpdateCount; set => m_State.m_ImportUpdateCount = value; }
 
         [Unbound.EditorFaithful("a constant in Unity too")]
         public static int allSlices => -1;
@@ -966,6 +968,41 @@ namespace UnityEngine
             m_MipmapLimitGroupLoaded = false;
             RegisterImportedMipmapLimitCandidate();
             SyncMipmapLimit();
+            m_ImportUpdateCount = updateCount;
+        }
+
+        internal string TakeImport(Texture2DArray fresh)
+        {
+            if (fresh.m_NativeHandle != 0 && fresh.m_NativeHandle == m_NativeHandle)
+            {
+                uint count = updateCount;
+                bool wasGrouped = m_RegisteredGrouped;
+                bool wasCandidate = m_RegisteredImportedCandidate;
+                Unbound.Runtime.AssetDatabaseRuntime.SwapContent(fresh, this);
+                m_RegisteredGrouped = wasGrouped;
+                m_RegisteredImportedCandidate = wasCandidate;
+                fresh.m_RegisteredGrouped = false;
+                fresh.m_RegisteredImportedCandidate = false;
+                fresh.m_NativeHandle = 0;
+                if (m_MipmapLimitGroupName != null)
+                    RegisterGroupedTexture(this);
+                else if (!m_MipmapLimitGroupLoaded)
+                    RegisterImportedMipmapLimitCandidate();
+                SyncMipmapLimit();
+                uint applied = updateCount - m_ImportUpdateCount;
+                m_ImportUpdateCount = count;
+                SetUpdateCount(count + applied);
+                return null;
+            }
+            var own = m_ImportedFrom;
+            m_ImportedFrom = fresh.m_ImportedFrom ?? own;
+            if (!ReloadImported())
+            {
+                m_ImportedFrom = own;
+                return "keeps its old content (its new import is not a 2D texture array)";
+            }
+            fresh.m_ImportedFrom = own;
+            return null;
         }
 
         internal bool ReloadImported()
@@ -1183,6 +1220,7 @@ namespace UnityEngine
             internal int m_MipCount = 1;
             internal string m_AssetGuid;
             internal string m_ImportedFrom;
+            internal uint m_ImportUpdateCount;
         }
         readonly Texture3DState m_State = new Texture3DState();
 
@@ -1196,6 +1234,7 @@ namespace UnityEngine
         string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
         internal bool IsImported => m_ImportedFrom != null;
+        uint m_ImportUpdateCount { get => m_State.m_ImportUpdateCount; set => m_State.m_ImportUpdateCount = value; }
 
         public static Texture3D CreateExternalTexture(int width, int height, int depth, TextureFormat format, bool mipChain, IntPtr nativeTex)
         {
@@ -1424,6 +1463,30 @@ namespace UnityEngine
             SetSamplerQuietly((FilterMode)info.FilterMode, (TextureWrapMode)info.WrapU, (TextureWrapMode)info.WrapV,
                 (TextureWrapMode)info.WrapW, info.AnisoLevel, mipBias);
             ReadSamplerMetadata();
+            m_ImportUpdateCount = updateCount;
+        }
+
+        internal string TakeImport(Texture3D fresh)
+        {
+            if (fresh.m_NativeHandle != 0 && fresh.m_NativeHandle == m_NativeHandle)
+            {
+                uint count = updateCount;
+                Unbound.Runtime.AssetDatabaseRuntime.SwapContent(fresh, this);
+                fresh.m_NativeHandle = 0;
+                uint applied = updateCount - m_ImportUpdateCount;
+                m_ImportUpdateCount = count;
+                SetUpdateCount(count + applied);
+                return null;
+            }
+            var own = m_ImportedFrom;
+            m_ImportedFrom = fresh.m_ImportedFrom ?? own;
+            if (!ReloadImported())
+            {
+                m_ImportedFrom = own;
+                return "keeps its old content (its new import is not a 3D texture)";
+            }
+            fresh.m_ImportedFrom = own;
+            return null;
         }
 
         internal bool ReloadImported()

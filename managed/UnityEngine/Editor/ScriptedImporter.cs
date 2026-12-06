@@ -34,6 +34,7 @@ namespace UnityEditor
         public bool importSettingsMissing { get { CheckImporterState("get_importSettingsMissing"); return m_ImportSettingsMissing; } }
 
         internal bool m_UserDataChanged;
+        internal string m_MetaSectionName;
         string m_UserData = "", m_AssetBundleName = "", m_AssetBundleVariant = "";
         public string userData
         {

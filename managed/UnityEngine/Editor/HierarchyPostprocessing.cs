@@ -152,6 +152,10 @@ namespace UnityEditor
                     foreach (var o in file.Objects.Values)
                         if (o is not null && !o.m_Destroyed && !dirtyBefore.Contains(o.GetInstanceID())) EditorUtility.ClearDirty(o);
                 }
+                // Refresh sub-asset fileID map after model postprocessing (OnPreprocessAnimation
+                // may have reloaded clips with new fileIDs referenced by Legacy Animation).
+                if (model && Compat.AssetPostprocessorParityMeasured)
+                    (_, assets) = ImportedPrefabDocuments.References(file, root);
                 file.PostprocessAnswer = Changes(file, root, model, oldIds, assets, before, dropped, located);
                 foreach (var (o, fields) in unwritable)
                     if (o != null && Fields(o) != fields && s_Unkept.Add(o.GetType()))
@@ -272,6 +276,8 @@ namespace UnityEditor
             internal readonly Dictionary<GameObject, NodeDescriptionStore> Lights =
                 new Dictionary<GameObject, NodeDescriptionStore>(ReferenceEqualityComparer.Instance);
             internal readonly List<AnimatedUserPropEntry> AnimatedUserProperties = new List<AnimatedUserPropEntry>();
+            internal readonly Dictionary<string, float> TakeStartSeconds = new Dictionary<string, float>(StringComparer.Ordinal);
+            internal readonly Dictionary<string, (float Start, float Length)> ClipRanges = new Dictionary<string, (float, float)>(StringComparer.Ordinal);
             internal readonly List<GameObject> FileOrder = new List<GameObject>();
             internal readonly Dictionary<Transform, List<Transform>> FileChildren =
                 new Dictionary<Transform, List<Transform>>(ReferenceEqualityComparer.Instance);
@@ -335,6 +341,7 @@ namespace UnityEditor
                             Keys = keys,
                         });
                     }
+                ReadTakeAndClipRanges(json, pass);
             }
             // The file's order of the nodes: the children's order while the callbacks run.
             var rank = new Dictionary<Transform, int>(ReferenceEqualityComparer.Instance);
@@ -395,7 +402,10 @@ namespace UnityEditor
                     var resolvedBindings = RunAnimatedUserProperties(pass, session);
                     AssetPostprocessorHooks.Run(PreprocessAnimationHooks, session, Array.Empty<object>());
                     if (AssetPostprocessing.PersistImporterEdits(file.Path, file.Guid, session.Importer, warnIfLoaded: false))
+                    {
                         AssetDatabaseRuntime.ReloadModelClips(file);
+                        RefreshClipRanges(file.Guid, pass);
+                    }
                     AttachAnimatedUserPropertyCurves(file, session, pass, resolvedBindings);
                     foreach (var o in new List<Object>(file.Objects.Values))
                         if (o is AnimationClip clip && !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
@@ -493,6 +503,90 @@ namespace UnityEditor
             return resolved;
         }
 
+        static void ReadTakeAndClipRanges(JsonElement json, ModelPass pass)
+        {
+            if (json.TryGetProperty("takes", out var takes) && takes.ValueKind == JsonValueKind.Array)
+            {
+                pass.TakeStartSeconds.Clear();
+                foreach (var t in takes.EnumerateArray())
+                {
+                    string name = t.GetProperty("name").GetString() ?? "";
+                    float fps = t.GetProperty("sampleRate").GetSingle();
+                    float first = t.GetProperty("firstFrame").GetSingle();
+                    pass.TakeStartSeconds[name] = fps > 0f ? first / fps : 0f;
+                }
+            }
+            if (json.TryGetProperty("clips", out var clips) && clips.ValueKind == JsonValueKind.Array)
+            {
+                pass.ClipRanges.Clear();
+                foreach (var c in clips.EnumerateArray())
+                {
+                    string name = c.GetProperty("name").GetString() ?? "";
+                    pass.ClipRanges[name] = (c.GetProperty("takeStart").GetSingle(), c.GetProperty("length").GetSingle());
+                }
+            }
+        }
+
+        static void RefreshClipRanges(string guid, ModelPass pass)
+        {
+            if (!Native.IsReady || string.IsNullOrEmpty(guid)) return;
+            try
+            {
+                using var doc = JsonDocument.Parse(Native.Call("model-takes", "{\"guid\":" + JsonSerializer.Serialize(guid) + "}"));
+                ReadTakeAndClipRanges(doc.RootElement, pass);
+            }
+            catch (Exception) { }
+        }
+
+        internal static Keyframe[] SliceKeyframes(Keyframe[] keys, float clipStart, float clipEnd)
+        {
+            if (keys == null || keys.Length == 0 || clipEnd < clipStart) return Array.Empty<Keyframe>();
+            const float eps = 1e-5f;
+            static float Eval(Keyframe[] ks, float t)
+            {
+                if (t <= ks[0].time) return ks[0].value;
+                if (t >= ks[^1].time) return ks[^1].value;
+                for (int i = 0; i + 1 < ks.Length; i++)
+                {
+                    if (t <= ks[i + 1].time)
+                    {
+                        float dt = ks[i + 1].time - ks[i].time;
+                        if (MathF.Abs(dt) <= 1e-6f) return ks[i + 1].value;
+                        return ks[i].value + (ks[i + 1].value - ks[i].value) * ((t - ks[i].time) / dt);
+                    }
+                }
+                return ks[^1].value;
+            }
+            var pts = new List<(float Time, float Value)>();
+            bool hasStart = false;
+            for (int i = 0; i < keys.Length; i++)
+                if (MathF.Abs(keys[i].time - clipStart) <= eps) { hasStart = true; break; }
+            if (!hasStart) pts.Add((0f, Eval(keys, clipStart)));
+            for (int i = 0; i < keys.Length; i++)
+            {
+                float kt = keys[i].time;
+                if (kt >= clipStart - eps && kt <= clipEnd + eps)
+                {
+                    float t = MathF.Max(0f, kt - clipStart);
+                    if (pts.Count == 0 || MathF.Abs(t - pts[^1].Time) > eps)
+                        pts.Add((t, keys[i].value));
+                }
+            }
+            float duration = MathF.Max(0f, clipEnd - clipStart);
+            if (duration > eps && (pts.Count == 0 || MathF.Abs(duration - pts[^1].Time) > eps))
+                pts.Add((duration, Eval(keys, clipEnd)));
+            var result = new Keyframe[pts.Count];
+            for (int i = 0; i < pts.Count; i++)
+            {
+                float inSlope = i > 0 && MathF.Abs(pts[i].Time - pts[i - 1].Time) > 1e-6f
+                    ? (pts[i].Value - pts[i - 1].Value) / (pts[i].Time - pts[i - 1].Time) : 0f;
+                float outSlope = i + 1 < pts.Count && MathF.Abs(pts[i + 1].Time - pts[i].Time) > 1e-6f
+                    ? (pts[i + 1].Value - pts[i].Value) / (pts[i + 1].Time - pts[i].Time) : 0f;
+                result[i] = new Keyframe(pts[i].Time, pts[i].Value, inSlope, outSlope);
+            }
+            return result;
+        }
+
         static void AttachAnimatedUserPropertyCurves(LoadedFile file, ImportSession session, ModelPass pass,
             Dictionary<(GameObject, string), EditorCurveBinding> resolvedBindings)
         {
@@ -508,12 +602,23 @@ namespace UnityEditor
             {
                 if (o is not AnimationClip clip || clip.name.StartsWith("__preview__", StringComparison.Ordinal)) continue;
                 string take = clipToTake.TryGetValue(clip.name, out var mapped) ? mapped : clip.name;
+                float takeBegin = pass.TakeStartSeconds.TryGetValue(take, out var tb) ? tb : 0f;
+                bool hasRange = pass.ClipRanges.TryGetValue(clip.name, out var range);
+                float relStart = hasRange ? MathF.Max(0f, range.Start - takeBegin) : 0f;
+                float relEnd = hasRange ? relStart + MathF.Max(0f, range.Length) : float.PositiveInfinity;
                 foreach (var entry in pass.AnimatedUserProperties)
                 {
                     if (entry.Take != take || entry.GameObject == null) continue;
                     if (!resolvedBindings.TryGetValue((entry.GameObject, entry.Name), out var binding)) continue;
+                    bool isDefault = string.IsNullOrEmpty(binding.path)
+                        && binding.type == typeof(Animator)
+                        && binding.propertyName == entry.Name;
+                    if (isDefault) continue;
+                    AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve("", typeof(Animator), entry.Name), null);
                     if (binding.type == null || string.IsNullOrEmpty(binding.propertyName)) continue;
-                    AnimationUtility.SetEditorCurve(clip, binding, new AnimationCurve(entry.Keys));
+                    var sliced = hasRange ? SliceKeyframes(entry.Keys, relStart, relEnd) : entry.Keys;
+                    if (sliced.Length > 0)
+                        AnimationUtility.SetEditorCurve(clip, binding, new AnimationCurve(sliced));
                 }
             }
         }

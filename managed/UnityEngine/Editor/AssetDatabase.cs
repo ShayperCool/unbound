@@ -1119,14 +1119,15 @@ namespace UnityEditor
             {
                 // On 6000.0.71f1, importing a folder or native-format asset (.mat, .asset, .unity)
                 // invokes OnPreprocessAsset and persists any importer edits to .meta
-                // (tests/projects/assetpostprocessors2). Prefabs run OnPreprocessAsset during
-                // their own import/load path when unloaded.
+                // (tests/projects/assetpostprocessors2). Loaded prefabs still keep the
+                // Stubs.Ignored notice below since they are not reimported in memory.
+                bool isFolderOrNonPrefabNative = IsValidFolder(existing) || (NativeFormat(existing) && Kind(existing) != "prefab");
                 bool ranPreprocess = false;
                 if (Compat.AssetPostprocessorParityMeasured && !Editing
-                    && (IsValidFolder(existing) || (NativeFormat(existing) && (Kind(existing) != "prefab" || AssetDatabaseRuntime.IsLoaded(guid)))))
+                    && (isFolderOrNonPrefabNative || (Kind(existing) == "prefab" && AssetDatabaseRuntime.IsLoaded(guid))))
                 {
                     AssetPostprocessing.PreprocessOnImport(existing, guid);
-                    ranPreprocess = true;
+                    ranPreprocess = isFolderOrNonPrefabNative;
                 }
                 // A forced import of one not loaded yet imports it now (tests/projects/toolapis
                 // imported.during).
@@ -1199,8 +1200,7 @@ namespace UnityEditor
             {
                 if (Compat.AssetPostprocessorParityMeasured && Kind(path) == "font")
                     AssetPostprocessing.PreprocessOnImport(path, guid);
-                else
-                    Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
+                Stubs.Ignored("AssetDatabase.ImportAsset of " + (Kind(path) ?? "an") + " asset", $"does not import a loaded asset again ({path}: {why})");
             }
             else AssetDatabaseRuntime.ReimportInPlace(guid, changed: false);
             ProjectImports.Wrote(path);
