@@ -846,8 +846,10 @@ namespace UnityEngine
             BeginCustomStartRun();
             int aligned = checked((start + 3) & ~3);
             int lanes = checked((count + 3) & ~3);
-            Reserve(checked(aligned + lanes));
-            m_Count = aligned + lanes;
+            int required = checked(aligned + lanes);
+            Reserve(required);
+            NoteParticleBufferCapacity(required);
+            m_Count = required;
             for (int i = aligned; i < m_Count; i++) ClearCustom(i);
             var marks = SlotMarks(m_Count);
             var overrides = default(EmitParams);

@@ -342,6 +342,8 @@ namespace Unbound.Runtime
                     p.m_MeshIndex = meshes[i];
                     p.m_Flags |= ParticleSystem.Particle.FlagMeshIndexSet;
                 }
+                if (Compat.ParticleTrailsAndBakeMeasured && !p.IsTrailCarrier)
+                    ps.RefreshTrailHeadPosition(ref p);
             }
             if (m_Data->customData1.x != null)
             {

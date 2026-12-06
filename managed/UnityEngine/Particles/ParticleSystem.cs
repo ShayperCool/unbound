@@ -885,6 +885,7 @@ namespace UnityEngine
                 // there; the same particle written back keeps them, also with a changed start
                 // lifetime or size (unmeasured).
                 if (particle.m_RandomSeed != slotSeed) SetTrailDraws(ref m_Particles[index], held);
+                if (Compat.ParticleTrailsAndBakeMeasured) held.Head = TrailSpacePoint(m_Particles[index].m_Position);
             }
         }
 
@@ -1748,14 +1749,17 @@ namespace UnityEngine
         /// tests/projects/particlerender bakecap/300/then1).</summary>
         internal int m_MostParticles;
 
+        void NoteParticleBufferCapacity(int required)
+        {
+            if (!Compat.ParticleTrailsAndBakeMeasured || required <= 0) return;
+            int aligned = (required + 31) & ~31;
+            if (aligned > m_ParticleBufferCapacity) m_ParticleBufferCapacity = aligned;
+        }
+
         void NoteMostParticles()
         {
             if (m_Count > m_MostParticles) m_MostParticles = m_Count;
-            if (Compat.ParticleTrailsAndBakeMeasured && m_Count > 0)
-            {
-                int aligned = (m_Count + 31) & ~31;
-                if (aligned > m_ParticleBufferCapacity) m_ParticleBufferCapacity = aligned;
-            }
+            NoteParticleBufferCapacity(m_Count);
         }
 
         void Reserve(int count)

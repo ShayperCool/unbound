@@ -1463,12 +1463,20 @@ namespace UnityEngine
                 }
                 // Horizontal and vertical billboards are 1/√2 of the particle's size (measured).
                 bool planar = r.m_RenderMode == ParticleSystemRenderMode.HorizontalBillboard || r.m_RenderMode == ParticleSystemRenderMode.VerticalBillboard;
+                float unscaledSizeX = size.x;
                 if (planar) size *= 0.70710678f;
                 var normal = Vector3.Cross(right, up);
                 var pivot = new Vector3(r.m_Pivot.x * size.x, r.m_Pivot.y * size.y, r.m_Pivot.z * size.z);
                 Reserve(VertexCount + 4, IndexCount + 6);
                 int start = VertexCount;
-                float spherical = Mathf.Sqrt(.5f * (1f - Mathf.Clamp01(r.m_NormalDirection)));
+                float spherical = Compat.ParticleTrailsAndBakeMeasured
+                    ? Mathf.Cos(Mathf.Clamp01(r.m_NormalDirection) * (Mathf.PI * 0.5f)) * (planar ? 1f : 0.70710678f)
+                    : Mathf.Sqrt(.5f * (1f - Mathf.Clamp01(r.m_NormalDirection)));
+                float planarCos = planar ? Mathf.Cos(-rawRotationRad.z) : 0f;
+                float planarSin = planar ? Mathf.Sin(-rawRotationRad.z) : 0f;
+                var negRot = Compat.ParticleTrailsAndBakeMeasured && !planar
+                    ? Quaternion.Euler(new Vector3(-rawRotationRad.x, -rawRotationRad.y, -rawRotationRad.z) * Mathf.Rad2Deg)
+                    : Quaternion.identity;
                 Vector3 Offset(Vector3 local)
                 {
                     if (!Compat.ParticleTrailsAndBakeMeasured)
@@ -1480,19 +1488,14 @@ namespace UnityEngine
                     {
                         // Horizontal and vertical billboards turn only about Z, then scale by size and
                         // apply the emitter scale in world axes (6000.0.71f1, particletrailsbake).
-                        float cos = Mathf.Cos(-rawRotationRad.z), sin = Mathf.Sin(-rawRotationRad.z);
-                        float rx = (cos * local.x - sin * local.y) * size.x;
-                        float ry = (sin * local.x + cos * local.y) * size.y;
-                        return Vector3.Scale(right * rx + up * ry + normal * (local.z * size.z), emitterScale);
+                        float rx = (planarCos * local.x - planarSin * local.y) * size.x;
+                        float ry = (planarSin * local.x + planarCos * local.y) * size.y;
+                        return Vector3.Scale(right * rx + up * ry - normal * (local.z * unscaledSizeX), emitterScale);
                     }
                     var sized = new Vector3(local.x * size.x, local.y * size.y, local.z * size.x);
-                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.View)
-                    {
-                        var rView = rotation * sized;
-                        return Vector3.Scale(right * rView.x + up * rView.y + view.Forward * rView.z, emitterScale);
-                    }
-                    var negRot = Quaternion.Euler(new Vector3(-rawRotationRad.x, -rawRotationRad.y, -rawRotationRad.z) * Mathf.Rad2Deg);
                     var rNeg = negRot * sized;
+                    if (r.m_RenderAlignment == ParticleSystemRenderSpace.View)
+                        return Vector3.Scale(right * rNeg.x + up * rNeg.y - view.Forward * rNeg.z, emitterScale);
                     if (r.m_RenderAlignment == ParticleSystemRenderSpace.Local)
                     {
                         if (hierarchyLocal) return localFrame.MultiplyVector(rNeg);
@@ -1510,15 +1513,28 @@ namespace UnityEngine
                     Compat.ParticleTrailsAndBakeMeasured
                         ? Offset(new Vector3(s_Corners[corner].x, s_Corners[corner].y, 0f))
                         : Offset(new Vector3(s_Corners[corner].x * size.x, s_Corners[corner].y * size.y, 0f));
-                var pivotOffset = Compat.ParticleTrailsAndBakeMeasured ? Offset(r.m_Pivot) : Offset(pivot);
+                Vector3 pivotOffset;
+                if (Compat.ParticleTrailsAndBakeMeasured && planar)
+                {
+                    float px = r.m_Pivot.x * (planarCos + planarSin) * size.x;
+                    float py = r.m_Pivot.y * (planarCos - planarSin) * size.y;
+                    pivotOffset = Vector3.Scale(right * px + up * py - normal * (r.m_Pivot.z * unscaledSizeX), emitterScale);
+                }
+                else
+                    pivotOffset = Compat.ParticleTrailsAndBakeMeasured ? Offset(r.m_Pivot) : Offset(pivot);
                 var diagonal0 = CornerOffset(0); var diagonal1 = CornerOffset(1);
-                if (Compat.ParticleTrailsAndBakeMeasured) { diagonal0 += pivotOffset; diagonal1 += pivotOffset; }
+                if (Compat.ParticleTrailsAndBakeMeasured && !planar) { diagonal0 += pivotOffset; diagonal1 += pivotOffset; }
                 QuadFrame(diagonal0, diagonal1, out var flat, out var tangent);
+                var d0 = diagonal0.normalized;
+                var d1 = diagonal1.normalized;
                 for (int c = 0; c < 4; c++)
                 {
                     var offset = CornerOffset(c);
                     Positions[VertexCount] = position + offset + pivotOffset;
-                    Normals[VertexCount] = flat * (1f - spherical) + offset.normalized * spherical;
+                    var sphereDir = Compat.ParticleTrailsAndBakeMeasured
+                        ? (c == 0 ? d0 : c == 1 ? d1 : c == 2 ? -d0 : -d1)
+                        : offset.normalized;
+                    Normals[VertexCount] = flat * (1f - spherical) + sphereDir * spherical;
                     Tangents[VertexCount] = new Vector4(tangent.x, tangent.y, tangent.z, -1f);
                     Colors[VertexCount] = color;
                     Uvs[VertexCount] = new Vector4(uv.x + s_CornerUvs[c].x * uv.width, uv.y + s_CornerUvs[c].y * uv.height, 0f, 0f);
@@ -1576,12 +1592,19 @@ namespace UnityEngine
                         up = Vector3.Cross(f, right).normalized;
                         return;
                     }
-                    case ParticleSystemRenderSpace.Velocity when velocity.sqrMagnitude > 1e-10f:
+                    case ParticleSystemRenderSpace.Velocity:
                     {
                         if (Compat.ParticleTrailsAndBakeMeasured)
                         {
                             // Velocity-aligned billboards orient their forward axis along velocity
-                            // using world +Z as reference up (6000.0.71f1, bakemesh.billVelocity.*).
+                            // using world +Z as reference up, falling back to world axes when
+                            // stationary (6000.0.71f1, bakemesh.billVelocity.*).
+                            if (velocity.sqrMagnitude <= 1e-10f)
+                            {
+                                right = Vector3.right;
+                                up = Vector3.up;
+                                return;
+                            }
                             var f = velocity.normalized;
                             right = Vector3.Cross(Vector3.forward, f);
                             if (right.sqrMagnitude < 1e-8f) right = Vector3.right;
@@ -1589,9 +1612,15 @@ namespace UnityEngine
                             up = Vector3.Cross(f, right).normalized;
                             return;
                         }
-                        var q = QuaternionMath.LookRotation(velocity);
-                        right = q * Vector3.right;
-                        up = q * Vector3.up;
+                        if (velocity.sqrMagnitude > 1e-10f)
+                        {
+                            var q = QuaternionMath.LookRotation(velocity);
+                            right = q * Vector3.right;
+                            up = q * Vector3.up;
+                            return;
+                        }
+                        right = view.Right;
+                        up = view.Up;
                         return;
                     }
                     default:
