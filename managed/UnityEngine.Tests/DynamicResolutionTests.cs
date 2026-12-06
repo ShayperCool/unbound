@@ -17,6 +17,7 @@ namespace Unbound.Tests
     /// unscaled pixelWidth; ReadPixels past the scaled images is refused, inside them reads zeros.
     /// On Linux, OpenGL Core does not scale while Vulkan scales with 20-step 0.05 quantization.
     /// A stand-in native side keeps the uploaded packets.</summary>
+    [Collection("Frames")]
     public unsafe class DynamicResolutionTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -41,9 +42,17 @@ namespace Unbound.Tests
                 Version = NativeApi.CurrentVersion, SubmitCommands = &Submit, ReleaseMaterial = &Release,
                 ReleaseTexture = &Release, ReleaseMesh = &Release, UploadTexture = &Upload, ReadTexture = &Read,
             };
-            Native.Initialize(&api);
-            GraphicsDeviceProfile.Select("Metal");
-            ScalableBufferManager.ResizeBuffers(1f, 1f);
+            try
+            {
+                Native.Initialize(&api);
+                GraphicsDeviceProfile.Select("Metal");
+                ScalableBufferManager.ResizeBuffers(1f, 1f);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
@@ -51,8 +60,8 @@ namespace Unbound.Tests
             GraphicsDeviceProfile.Select("Metal");
             ScalableBufferManager.ResizeBuffers(1f, 1f);
             foreach (var o in m_Made) if (o != null) Object.DestroyImmediate(o);
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
             GraphicsDeviceProfile.Select(m_PreviousDevice.Type.ToString());
         }
 

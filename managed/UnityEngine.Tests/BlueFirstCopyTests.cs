@@ -18,6 +18,7 @@ namespace Unbound.Tests
     /// (tests/projects/cmdbuffers metal.jsonl `metal.copy.*`); a screen stand-in keeps the screen's
     /// order instead. A command buffer's whole-level copy between readable Texture2Ds copies their CPU
     /// bytes too, as they are (`metal.copy.bgra32.rgba32.cpu`).</summary>
+    [Collection("Frames")]
     public unsafe class BlueFirstCopyTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -44,8 +45,8 @@ namespace Unbound.Tests
         {
             foreach (var o in m_Made) Object.DestroyImmediate(o);
             GraphicsDeviceProfile.Select(m_PreviousDevice.Type.ToString());
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
         }
 
         [UnmanagedCallersOnly]

@@ -8,6 +8,7 @@ namespace UnityEngine.Tests
     /// <summary>The managed/native boundary includes mesh GPU bindings and floating-point
     /// vertex colors, texture metadata, cached input versions and audio descriptors. Another
     /// version is rejected before installing any function pointers.</summary>
+    [Collection("Frames")]
     public unsafe class NativeApiVersionTests
     {
         static readonly FieldInfo Api = typeof(Native).GetField("s_Api", BindingFlags.Static | BindingFlags.NonPublic);

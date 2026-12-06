@@ -12,6 +12,7 @@ namespace Unbound.Tests
     /// carries the screen-order flag (1 &lt;&lt; 16, above the sample count), and the pool never
     /// hands it out for an ordinary temporary of the same shape, nor an ordinary one for it.
     /// A stand-in native side keeps the uploaded packets' flags.</summary>
+    [Collection("Frames")]
     public unsafe class ScreenOrderTemporaryTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -34,8 +35,8 @@ namespace Unbound.Tests
 
         public void Dispose()
         {
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
         }
 
         [UnmanagedCallersOnly]

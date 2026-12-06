@@ -16,6 +16,7 @@ namespace Unbound.Tests
     /// decode to, image by image, level by level and a volume level's depth slices in turn, as
     /// one packet of the channels' format. A stand-in native side decodes each level to texels
     /// that carry its first block byte, and keeps the uploaded packet.</summary>
+    [Collection("Frames")]
     public unsafe class EacLayeredUploadTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -43,8 +44,8 @@ namespace Unbound.Tests
 
         public void Dispose()
         {
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
             GraphicsDeviceProfile.Select(m_PreviousDevice.Type.ToString());
         }
 

@@ -37,18 +37,26 @@ namespace UnityEngine.Tests
         {
             previousApi = Api.GetValue(null);
             previousReady = Ready.GetValue(null);
-            var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, LoadDocuments = &LoadDocuments, FreeBuffer = &Free };
-            Native.Initialize(&api);
-            s_Opens.Clear();
-            s_Closes.Clear();
-            s_NextId = 9000;
-            s_FailRead = false;
-            file = Path.Combine(Path.GetTempPath(), $"unbound-crc-{Guid.NewGuid():N}.bundle");
-            File.WriteAllBytes(file, bytes);
-            // The same archive three bytes into a file, for the offset routes (its header is read there).
-            offsetFile = file + ".offset";
-            File.WriteAllBytes(offsetFile, new byte[] { 7, 7, 7 }.Concat(bytes).ToArray());
-            Application.logMessageReceivedThreaded += Capture;
+            try
+            {
+                var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, LoadDocuments = &LoadDocuments, FreeBuffer = &Free };
+                Native.Initialize(&api);
+                s_Opens.Clear();
+                s_Closes.Clear();
+                s_NextId = 9000;
+                s_FailRead = false;
+                file = Path.Combine(Path.GetTempPath(), $"unbound-crc-{Guid.NewGuid():N}.bundle");
+                File.WriteAllBytes(file, bytes);
+                // The same archive three bytes into a file, for the offset routes (its header is read there).
+                offsetFile = file + ".offset";
+                File.WriteAllBytes(offsetFile, new byte[] { 7, 7, 7 }.Concat(bytes).ToArray());
+                Application.logMessageReceivedThreaded += Capture;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
@@ -56,10 +64,10 @@ namespace UnityEngine.Tests
             Application.logMessageReceivedThreaded -= Capture;
             foreach (var bundle in AssetBundle.GetAllLoadedAssetBundles_Native())
                 if (bundle.m_NativeId >= 9000) bundle.Unload(false);
-            Api.SetValue(null, previousApi);
             Ready.SetValue(null, previousReady);
-            File.Delete(file);
-            File.Delete(offsetFile);
+            Api.SetValue(null, previousApi);
+            if (file != null && File.Exists(file)) File.Delete(file);
+            if (offsetFile != null && File.Exists(offsetFile)) File.Delete(offsetFile);
         }
 
         void Capture(string message, string stack, LogType type)

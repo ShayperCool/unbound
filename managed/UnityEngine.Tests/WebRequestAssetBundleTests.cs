@@ -44,16 +44,24 @@ namespace UnityEngine.Tests
         {
             previousApi = Api.GetValue(null);
             previousReady = Ready.GetValue(null);
-            var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, FreeBuffer = &Free };
-            Native.Initialize(&api);
-            lock (s_Calls) s_Calls.Clear();
-            s_NextId = 9500;
-            directory = Path.Combine(Path.GetTempPath(), $"unbound-uwrab-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(directory);
             previousProject = ProjectInfo.ProjectPath;
-            ProjectInfo.ProjectPath = directory;
-            BundleCaches.Reset();
-            Application.logMessageReceivedThreaded += Capture;
+            try
+            {
+                var api = new NativeApi { Version = NativeApi.CurrentVersion, Call = &Call, FreeBuffer = &Free };
+                Native.Initialize(&api);
+                lock (s_Calls) s_Calls.Clear();
+                s_NextId = 9500;
+                directory = Path.Combine(Path.GetTempPath(), $"unbound-uwrab-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(directory);
+                ProjectInfo.ProjectPath = directory;
+                BundleCaches.Reset();
+                Application.logMessageReceivedThreaded += Capture;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
@@ -64,11 +72,14 @@ namespace UnityEngine.Tests
                 if (bundle.m_NativeId > 9500) bundle.Unload(false);
             BundleCaches.Reset();
             ProjectInfo.ProjectPath = previousProject;
-            Api.SetValue(null, previousApi);
             Ready.SetValue(null, previousReady);
-            foreach (var dir in Directory.GetDirectories(directory, "*", SearchOption.AllDirectories))
-                new DirectoryInfo(dir).Attributes &= ~FileAttributes.ReadOnly;
-            Directory.Delete(directory, true);
+            Api.SetValue(null, previousApi);
+            if (directory != null && Directory.Exists(directory))
+            {
+                foreach (var dir in Directory.GetDirectories(directory, "*", SearchOption.AllDirectories))
+                    new DirectoryInfo(dir).Attributes &= ~FileAttributes.ReadOnly;
+                Directory.Delete(directory, true);
+            }
         }
 
         void Capture(string message, string stack, LogType type)

@@ -1,0 +1,192 @@
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Unbound.Runtime;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>
+    /// Verifies that invoking native bridge wrappers and callers when <see cref="Native.IsReady"/>
+    /// is true with a partial <see cref="NativeApi"/> struct (null unmanaged function pointers)
+    /// returns the safe not-ready fallback instead of jumping to address 0.
+    /// </summary>
+    [Collection("Frames")]
+    public unsafe class NativeNullPointerSafetyTests : IDisposable
+    {
+        const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
+        static readonly FieldInfo ApiField = typeof(Native).GetField("s_Api", PrivateStatic);
+        static readonly FieldInfo ReadyField = typeof(Native).GetField("s_Ready", PrivateStatic);
+        static readonly FieldInfo AudioCurrentField = typeof(AudioBackend).GetField("s_Current", PrivateStatic);
+
+        readonly object m_PreviousApi;
+        readonly object m_PreviousReady;
+        readonly AudioBackend m_PreviousAudio;
+
+        public NativeNullPointerSafetyTests()
+        {
+            m_PreviousApi = ApiField.GetValue(null);
+            m_PreviousReady = ReadyField.GetValue(null);
+            m_PreviousAudio = (AudioBackend)AudioCurrentField.GetValue(null);
+            var partial = new NativeApi { Version = NativeApi.CurrentVersion };
+            Native.Initialize(&partial);
+        }
+
+        public void Dispose()
+        {
+            GfxStream.Flush();
+            ReadyField.SetValue(null, m_PreviousReady);
+            ApiField.SetValue(null, m_PreviousApi);
+            AudioBackend.Use(m_PreviousAudio);
+            MainThreadContext.Instance.RunPending();
+        }
+
+        [Fact]
+        public void NativeMethodsWithNullFunctionPointersReturnNotReadyFallbacks()
+        {
+            Assert.True(Native.IsReady);
+
+            byte dummyByte = 0;
+            Color pixel = default;
+            Native.WriteDocumentSource(null, &dummyByte, 1);
+            Assert.False(Native.DecodeBlockTexel(0, &dummyByte, 0, &pixel));
+            Native.Free(new NativeBuffer { Data = &dummyByte, Length = 1 });
+
+            var callEx = Assert.Throws<InvalidOperationException>(() => Native.Call("ping", "{}"));
+            Assert.Equal("the native side is not connected", callEx.Message);
+            var docsEx = Assert.Throws<InvalidOperationException>(() => Native.LoadDocuments("Assets/Missing.asset"));
+            Assert.Equal("the native side is not connected", docsEx.Message);
+            var videoEx = Assert.Throws<InvalidOperationException>(() => Native.VideoFrame(1, 0, 1, 2, 3));
+            Assert.Equal("the native side is not connected", videoEx.Message);
+            var genTexEx = Assert.Throws<InvalidOperationException>(() => Native.GenerateTexture(1, "{}", new byte[4]));
+            Assert.Equal("the native side is not connected", genTexEx.Message);
+
+            Native.SubmitCommands(&dummyByte, 1);
+            Native.Log(2, "partial-api-null-log-check");
+            Assert.Null(Native.ReadPixels(1, 0, 0, 1, 1, false));
+            Assert.Null(Native.ReadTexture(1, 0, 0, 0, 0, 1, 1, false));
+            Assert.Null(Native.ReadBuffer(1, 0, 4));
+            Span<byte> scratch = stackalloc byte[4];
+            Assert.False(Native.ReadBuffer(1, 0, scratch));
+
+            Span<byte> family = stackalloc byte[6];
+            Assert.Equal(0, Native.GamepadsState(family, scratch));
+            Assert.False(Native.GamepadsRumble(family, 1, 0.5f, 0.5f));
+
+            Span<float> audioOut = stackalloc float[4];
+            Assert.Equal(0, Native.VideoAudioPull(1, audioOut));
+
+            MeshPacket meshPacket = default;
+            TexturePacket texPacket = default;
+            MaterialPacket matPacket = default;
+            Native.UploadMesh(1, &meshPacket);
+            Assert.False(Native.UploadModelMesh(1, "00000000000000000000000000000000", 0));
+            Native.ReleaseMesh(1);
+            Native.UploadTexture(1, &texPacket);
+            Assert.False(Native.ImportTexture(1, "00000000000000000000000000000000", out _));
+            Native.ReleaseTexture(1);
+            Native.UpdateMaterial(1, &matPacket);
+            Native.ReleaseMaterial(1);
+
+            Assert.False(Native.FontGlyph(1, 'A', 16f, 0, out _, out _));
+            Assert.Equal(0u, Native.FontGlyphIndex(1, 'A'));
+            Assert.False(Native.FontRenderGlyph(1, 1, 16, 0, 0, 0, out _, out _));
+
+            Assert.False(Native.DecodeImage(new byte[] { 1, 2, 3, 4 }, out _, out _, out _, out _));
+            Assert.Null(Native.EncodeImage(0, 75, new Color32[] { new Color32(255, 0, 0, 255) }, 1, 1));
+        }
+
+        [Fact]
+        public void NativeAudioBackendWithNullFunctionPointersDoesNotSegfault()
+        {
+            AudioBackend.Use(null);
+            Assert.IsType<VirtualAudioBackend>(AudioBackend.Current);
+
+            var backend = new NativeAudioBackend();
+            Assert.False(backend.ImportClip(1, "guid", out _));
+            Assert.False(backend.DecodeClip(1, new byte[4], 0, false, out _));
+            backend.CreateClip(1, 16, 1, 48000, false);
+            Span<float> samples = stackalloc float[4];
+            Assert.False(backend.ClipData(1, 0, samples, false));
+            backend.ReleaseClip(1);
+            AudioSourcePacket packet = default;
+            backend.UpdateSource(1, ref packet);
+            Assert.False(backend.Command(1, default));
+            Assert.Equal(default, backend.State(1));
+            backend.ReleaseSource(1);
+            backend.UpdateGroup(1, 1f, 1f);
+            Assert.Equal(default, backend.Frame(default));
+            Assert.Equal(0.0, backend.DspTime);
+            backend.AdvanceClock(0.016);
+            Assert.False(backend.OutputData(1, 0, samples, -1));
+            backend.InstallCallback();
+            Assert.False(backend.MicrophoneIsRecording(""));
+            Assert.False(backend.MicrophoneIsAnyRecording());
+            Assert.Equal(0, backend.MicrophoneGetPosition(""));
+            backend.SourceSetSpatialize(1, true);
+            Assert.False(backend.SetSpatializerFloat(1, 0, 1f));
+            Assert.False(backend.GetSpatializerFloat(1, 0, out float spVal));
+            Assert.Equal(0f, spVal);
+            Assert.False(backend.SetAmbisonicDecoderFloat(1, 0, 1f));
+            Assert.False(backend.GetAmbisonicDecoderFloat(1, 0, out float ambVal));
+            Assert.Equal(0f, ambVal);
+        }
+
+        [Fact]
+        public void FinalizedGraphicsTextureDrainedUnderPartialNativeApiDoesNotSegfault()
+        {
+            // Reproduces the cross-test crash: a standalone GraphicsTexture finalized by GC posts
+            // Native.ReleaseTexture to MainThreadContext, which later drains while a test has
+            // installed a partial NativeApi whose ReleaseTexture/SubmitCommands pointers are null.
+            AllocateUnreferencedStandaloneGraphicsTexture();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            GfxStream.Viewport(new Rect(0, 0, 1, 1));
+            NativePlugins.Boot();
+            NativePlugins.DispatchEvents();
+            NativePlugins.EndFrame();
+            NativePlugins.Shutdown();
+            Assert.NotEqual(IntPtr.Zero, NativePlugins.TexturePointer(1, false));
+            NativePlugins.SyncWithRenderThread();
+
+            var ext = Texture2D.CreateExternalTexture(4, 4, TextureFormat.RGBA32, false, false, (IntPtr)0x1234);
+            try { Assert.NotEqual(0UL, ext.EnsureExternalUploaded()); }
+            finally { UnityEngine.Object.DestroyImmediate(ext); }
+
+            var mesh = new Mesh();
+            try
+            {
+                mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                mesh.triangles = new[] { 0, 1, 2 };
+                var uvs = UnityEditor.Unwrapping.GeneratePerTriangleUV(mesh);
+                Assert.Equal(3, uvs.Length);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(mesh); }
+
+            MainThreadContext.Instance.RunPending();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void AllocateUnreferencedStandaloneGraphicsTexture()
+        {
+            var desc = new GraphicsTextureDescriptor
+            {
+                width = 4,
+                height = 4,
+                depth = 1,
+                arrayLength = 0,
+                format = GraphicsFormat.R8G8B8A8_UNorm,
+                dimension = TextureDimension.Tex2D,
+                mipCount = 1,
+                numSamples = 1,
+                flags = GraphicsTextureDescriptorFlags.None,
+            };
+            _ = new GraphicsTexture(desc);
+        }
+    }
+}

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -7,6 +8,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public sealed class GraphicsTextureTests : IDisposable
     {
         readonly List<Object> m_Objects = new List<Object>();
@@ -24,6 +26,7 @@ namespace UnityEngine.Tests
             for (int i = m_Objects.Count - 1; i >= 0; i--)
                 if (m_Objects[i] != null) Object.DestroyImmediate(m_Objects[i]);
             m_Objects.Clear();
+            MainThreadContext.Instance.RunPending();
         }
 
         [Fact]
@@ -203,6 +206,7 @@ namespace UnityEngine.Tests
 
             Assert.Null(GraphicsTexture.BindingsMarshaller.ConvertToManaged(wrappedPtr));
             Assert.Null(GraphicsTexture.BindingsMarshaller.ConvertToManaged(standalonePtr));
+            MainThreadContext.Instance.RunPending();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

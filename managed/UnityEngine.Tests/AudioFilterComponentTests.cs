@@ -21,6 +21,7 @@ namespace UnityEngine.Tests
     /// crates/unbound-runtime/src/audio/protocol.rs. These tests do not measure the DSP; the Rust
     /// mixer tests check kernel wiring; the named probes qualify their measured component paths.
     /// </summary>
+    [Collection("Frames")]
     public sealed unsafe class AudioFilterComponentTests : IDisposable
     {
         readonly List<GameObject> m_Objects = new List<GameObject>();
@@ -176,7 +177,7 @@ namespace UnityEngine.Tests
                 backend.UpdateSource(1, ref packet);
                 Assert.Single(Errors("multichannel playback"));
             }
-            finally { apiField.SetValue(null, previousApi); readyField.SetValue(null, previousReady); }
+            finally { readyField.SetValue(null, previousReady); apiField.SetValue(null, previousApi); }
         }
 
         public AudioFilterComponentTests()

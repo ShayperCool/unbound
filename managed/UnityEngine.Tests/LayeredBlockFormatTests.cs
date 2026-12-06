@@ -17,6 +17,7 @@ namespace Unbound.Tests
     /// 4 bits (16x8 at 2), the others 4x4 blocks. Signed EAC is not read (as in the Editor) and
     /// goes to the renderer as signed 16-bit channels; the others decode to RGBA8. A stand-in
     /// native side answers the decodes with texels carrying the block's first byte.</summary>
+    [Collection("Frames")]
     public unsafe class LayeredBlockFormatTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -38,14 +39,22 @@ namespace Unbound.Tests
                 ReleaseMaterial = &Release, ReleaseTexture = &Release, ReleaseMesh = &Release, UploadTexture = &Upload,
                 DecodeBlockTexel = &Texel,
             };
-            Native.Initialize(&api);
-            GraphicsDeviceProfile.Select("Metal");
+            try
+            {
+                Native.Initialize(&api);
+                GraphicsDeviceProfile.Select("Metal");
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            Api.SetValue(null, m_PreviousApi);
             Ready.SetValue(null, m_PreviousReady);
+            Api.SetValue(null, m_PreviousApi);
             GraphicsDeviceProfile.Select(m_PreviousDevice.Type.ToString());
         }
 

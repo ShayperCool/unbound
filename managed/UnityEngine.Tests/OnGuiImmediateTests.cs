@@ -18,7 +18,7 @@ namespace UnityEngine.Tests
     /// interleaved with GUI.* draws, and no-camera screen clear suppression (Unity 6000.0.71f1,
     /// tests/projects/onguiimmediate).
     /// </summary>
-    [Collection("Serial")]
+    [Collection("Frames")]
     public unsafe class OnGuiImmediateTests : IDisposable
     {
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
@@ -110,8 +110,8 @@ namespace UnityEngine.Tests
         {
             GfxStream.Flush();
             for (int i = m_Restore.Count - 1; i >= 0; i--) m_Restore[i]();
-            s_NativeApi.SetValue(null, m_PreviousApi);
             s_NativeReady.SetValue(null, m_PreviousReady);
+            s_NativeApi.SetValue(null, m_PreviousApi);
         }
 
         [UnmanagedCallersOnly]
