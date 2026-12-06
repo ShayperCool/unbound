@@ -1,0 +1,20 @@
+{
+  "exclusive": true,
+  "commands": [
+    "python3 tests/projects/macime/run.py check --release \"$UNBOUND_PROBE_UNITY_VERSION\""
+  ],
+  "summary": "macime: \\d+/\\d+ records match.*",
+  "engine_paths": [
+    "crates/unbound-app/src/host_ime.rs",
+    "crates/unbound-app/src/lib.rs",
+    "crates/unbound-runtime/src/ime.rs",
+    "crates/unbound/src/commands.rs",
+    "managed/UnityEngine/Core/Input.cs",
+    "managed/UnityEngine/IMGUI/GUI.cs",
+    "managed/UnityEngine/IMGUI/GUIUtility.cs",
+    "managed/UnityEngine/IMGUI/GuiRender.cs",
+    "managed/UnityEngine/IMGUI/Event.cs",
+    "managed/UnityEngine/Input/NativeInput.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
+  ]
+}
