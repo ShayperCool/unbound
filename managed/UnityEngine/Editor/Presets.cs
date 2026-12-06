@@ -592,7 +592,9 @@ namespace UnityEditor.Presets
                     enter = false;
                     continue;
                 }
-                if (it.propertyType == SerializedPropertyType.ManagedReference)
+                if (it.propertyType == SerializedPropertyType.ManagedReference
+                    || it.propertyType == SerializedPropertyType.AnimationCurve
+                    || it.propertyType == SerializedPropertyType.Gradient)
                 {
                     Stubs.NotImplemented($"UnityEditor.Presets.Preset (property type {it.propertyType} on {sourceType.FullName}.{it.propertyPath})");
                     enter = false;
