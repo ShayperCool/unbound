@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/metalsparse/run.py unbound --release $UNBOUND_PROBE_UNITY_VERSION"
+  ],
+  "summary": "metalsparse: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/SparseTexture.cs",
+    "managed/UnityEngine/Graphics/GraphicsBufferLock.cs",
+    "managed/UnityEngine/Graphics/Buffers.cs",
+    "managed/UnityEngine/Platform/SystemInfo.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/lifecycle/",
+    "tests/projects/modelroot/compare.py"
+  ]
+}

@@ -34,8 +34,10 @@ screen quad). Each render records the bytes at both quads' centres and what was 
 render that makes the pipeline is not recorded: the Editor warns there that the probe's asset
 declares no pipeline type or shader tag).
 
-Measured in the Unity 6000.0.71f1 Editor (Linux, OpenGL Core and Vulkan, NVIDIA driver; two
-identical captures each, the devices' values the same):
+Measured in the Unity 6000.0.71f1 Editor (Linux OpenGL Core and Vulkan, NVIDIA driver; macOS
+arm64 Metal, Apple M2 Pro; two identical captures each — OpenGL Core and Vulkan match identically,
+and Metal matches on every case with `order.emit.overlap` at `[151, 0, 207]` vs `[152, 0, 208]`
+from Metal blending rounding):
 
 - Game, Reflection and SceneView cameras draw both canvases once without emission (188, a half
   opaque quad over black in linear space); a Preview camera draws neither.
@@ -52,7 +54,7 @@ identical captures each, the devices' values the same):
   the whole target again (the clear reaches the left half, the canvases draw across the target).
 - Nothing is logged.
 
-Values compare within 2 (bytes of blended draws); `run.py gate` checks both devices
-(`Reference/unity-6000.0.71f1` for OpenGL Core, `.../vulkan` for Vulkan; `record` and `publish`
-take `--device vulkan`). Unmeasured: the VR camera type, Metal, and the viewport of a command
-buffer's SetupCameraProperties (Unbound keeps the pipeline's).
+Values compare within 2 (bytes of blended draws); `run.py gate` checks OpenGL Core and Vulkan on
+Linux (`Reference/unity-6000.0.71f1` and `.../vulkan`; `record` and `publish` take `--device vulkan`)
+and Metal on macOS arm64 (`Reference/unity-6000.0.71f1/metal`). Unmeasured: the VR camera type and
+the viewport of a command buffer's SetupCameraProperties (Unbound keeps the pipeline's).
