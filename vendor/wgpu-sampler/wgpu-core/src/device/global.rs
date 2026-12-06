@@ -321,10 +321,27 @@ impl Global {
         let _ = buffer.unmap();
     }
 
+    pub fn device_supports_metal_packed_formats(&self, device_id: DeviceId) -> bool {
+        self.hub
+            .devices
+            .get(device_id)
+            .supports_metal_packed_formats()
+    }
+
     pub fn device_create_texture(
         &self,
         device_id: DeviceId,
         desc: &resource::TextureDescriptor,
+        id_in: Option<id::TextureId>,
+    ) -> (id::TextureId, Option<resource::CreateTextureError>) {
+        self.device_create_texture_metal_packed(device_id, desc, hal::MetalPackedFormat::None, id_in)
+    }
+
+    pub fn device_create_texture_metal_packed(
+        &self,
+        device_id: DeviceId,
+        desc: &resource::TextureDescriptor,
+        packed: hal::MetalPackedFormat,
         id_in: Option<id::TextureId>,
     ) -> (id::TextureId, Option<resource::CreateTextureError>) {
         profiling::scope!("Device::create_texture");
@@ -335,7 +352,7 @@ impl Global {
 
         let device = self.hub.devices.get(device_id);
 
-        let (texture, error) = device.create_texture(desc);
+        let (texture, error) = device.create_texture_metal_packed(desc, packed);
 
         let id = fid.assign(texture);
 
@@ -1371,6 +1388,19 @@ impl Global {
         id::RenderPipelineId,
         Option<pipeline::CreateRenderPipelineError>,
     ) {
+        self.device_create_render_pipeline_metal_packed(device_id, desc, &[], id_in)
+    }
+
+    pub fn device_create_render_pipeline_metal_packed(
+        &self,
+        device_id: DeviceId,
+        desc: &pipeline::RenderPipelineDescriptor,
+        packed_targets: &[hal::MetalPackedFormat],
+        id_in: Option<id::RenderPipelineId>,
+    ) -> (
+        id::RenderPipelineId,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
         profiling::scope!("Device::create_render_pipeline");
 
         let hub = &self.hub;
@@ -1379,7 +1409,12 @@ impl Global {
 
         let device = self.hub.devices.get(device_id);
 
-        self.device_create_general_render_pipeline(desc.clone().into(), device, fid)
+        self.device_create_general_render_pipeline_with_packed(
+            desc.clone().into(),
+            device,
+            fid,
+            packed_targets,
+        )
     }
 
     pub fn device_create_mesh_pipeline(
@@ -1396,14 +1431,20 @@ impl Global {
         let fid = hub.render_pipelines.prepare(id_in);
 
         let device = self.hub.devices.get(device_id);
-        self.device_create_general_render_pipeline(desc.clone().into(), device, fid)
+        self.device_create_general_render_pipeline_with_packed(
+            desc.clone().into(),
+            device,
+            fid,
+            &[],
+        )
     }
 
-    fn device_create_general_render_pipeline(
+    fn device_create_general_render_pipeline_with_packed(
         &self,
         desc: pipeline::GeneralRenderPipelineDescriptor,
         device: Arc<crate::device::resource::Device>,
         fid: crate::registry::FutureId<Arc<pipeline::RenderPipeline>>,
+        packed_targets: &[hal::MetalPackedFormat],
     ) -> (
         id::RenderPipelineId,
         Option<pipeline::CreateRenderPipelineError>,
@@ -1568,7 +1609,8 @@ impl Global {
                 cache,
             };
 
-            let (pipeline, error) = device.create_render_pipeline(desc);
+            let (pipeline, error) =
+                device.create_render_pipeline_metal_packed(desc, packed_targets);
 
             let id = fid.assign(pipeline);
             api_log!("Device::create_render_pipeline -> {id:?}");

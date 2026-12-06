@@ -296,3 +296,23 @@ non-EGL backends it is a direct call with no overhead.
 (`gles_context_pinning_handles_nesting_foreign_context_unwind_and_concurrency`) verifies nested
 pinning, readback parity, panic-unwind release, concurrent cross-thread submission, and foreign
 EGL context restoration on a real desktop OpenGL device.
+
+## Native 16-bit packed Metal render targets (`native-metal-packed-formats.patch`)
+
+Apple Silicon Metal natively renders, blends, clears, filters, and mip-generates 16-bit packed
+normalized targets (`MTLPixelFormatB5G6R5Unorm`, `MTLPixelFormatA1BGR5Unorm`, and
+`MTLPixelFormatABGR4Unorm`), while WebGPU's `wgpu::TextureFormat` has no packed 16-bit variants.
+
+`wgpu-hal` adds `MetalPackedFormat` (`None`, `B5g6r5Unorm`, `A1bgr5Unorm`, `Abgr4Unorm`),
+stores an optional `packed_format: Option<MTLPixelFormat>` on `hal::metal::Texture` (preserved by
+`create_texture_view` when the view keeps the texture's logical format), exposes
+`PrivateTextureFormatCapabilities.format_b5` via `hal::metal::Device::supports_packed_16bit_formats`,
+and adds `hal::metal::Device::create_packed_texture` and `create_packed_render_pipeline`.
+`wgpu-core` and `wgpu` expose opt-in `Device::supports_metal_packed_formats`,
+`Device::create_texture_metal_packed` (requiring logical format `TextureFormat::Rg8Unorm`, whose
+2-byte block copy size matches 16-bit packed texels), and
+`Device::create_render_pipeline_metal_packed`. Ordinary textures, views, pipelines, and all
+non-Metal backends remain unchanged.
+
+Measured on macOS arm64 Metal against Unity 6000.0.71f1 (`tests/projects/samplerstates` `Packed.*`
+and `tests/projects/textureformats` Metal profiles).

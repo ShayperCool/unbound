@@ -1377,9 +1377,20 @@ impl Device {
         }
     }
 
+    pub fn supports_metal_packed_formats(&self) -> bool {
+        let raw = self.raw().as_any();
+        #[cfg(metal)]
+        if let Some(device) = raw.downcast_ref::<hal::metal::Device>() {
+            return device.supports_packed_16bit_formats();
+        }
+        let _ = raw;
+        false
+    }
+
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
+        packed: hal::MetalPackedFormat,
     ) -> Result<Arc<Texture>, resource::CreateTextureError> {
         use resource::{CreateTextureError, TextureDimensionError};
 
@@ -1668,8 +1679,40 @@ impl Device {
             view_formats: hal_view_formats,
         };
 
-        let raw_texture = unsafe { self.raw().create_texture(&hal_desc) }
-            .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
+        let raw_texture = if packed != hal::MetalPackedFormat::None {
+            #[cfg(metal)]
+            {
+                let Some(metal) = self.raw().as_any().downcast_ref::<hal::metal::Device>() else {
+                    return Err(CreateTextureError::InvalidFormatUsages(
+                        desc.usage,
+                        desc.format,
+                        false,
+                    ));
+                };
+                if desc.format != TextureFormat::Rg8Unorm
+                    || !metal.supports_packed_16bit_formats()
+                {
+                    return Err(CreateTextureError::InvalidFormatUsages(
+                        desc.usage,
+                        desc.format,
+                        false,
+                    ));
+                }
+                unsafe { metal.create_packed_texture(&hal_desc, packed) }
+                    .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?
+            }
+            #[cfg(not(metal))]
+            {
+                return Err(CreateTextureError::InvalidFormatUsages(
+                    desc.usage,
+                    desc.format,
+                    false,
+                ));
+            }
+        } else {
+            unsafe { self.raw().create_texture(&hal_desc) }
+                .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?
+        };
 
         let clear_mode = if hal_usage
             .intersects(wgt::TextureUses::DEPTH_STENCIL_WRITE | wgt::TextureUses::COLOR_TARGET)
@@ -1756,7 +1799,15 @@ impl Device {
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
     ) -> (Arc<Texture>, Option<resource::CreateTextureError>) {
-        let (texture, error) = match self.create_texture_inner(desc) {
+        self.create_texture_metal_packed(desc, hal::MetalPackedFormat::None)
+    }
+
+    pub fn create_texture_metal_packed(
+        self: &Arc<Self>,
+        desc: &resource::TextureDescriptor,
+        packed: hal::MetalPackedFormat,
+    ) -> (Arc<Texture>, Option<resource::CreateTextureError>) {
+        let (texture, error) = match self.create_texture_inner(desc, packed) {
             Ok(texture) => (texture, None),
             Err(e) => {
                 let texture = Texture::invalid(self, desc);
@@ -4250,13 +4301,25 @@ impl Device {
         Arc<pipeline::RenderPipeline>,
         Option<pipeline::CreateRenderPipelineError>,
     ) {
-        let (render_pipeline, error) = match self.create_render_pipeline_inner(desc.clone()) {
-            Ok(pipeline) => (pipeline, None),
-            Err(e) => (
-                pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
-                Some(e),
-            ),
-        };
+        self.create_render_pipeline_metal_packed(desc, &[])
+    }
+
+    pub fn create_render_pipeline_metal_packed(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        packed_targets: &[hal::MetalPackedFormat],
+    ) -> (
+        Arc<pipeline::RenderPipeline>,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        let (render_pipeline, error) =
+            match self.create_render_pipeline_inner_with_packed(desc.clone(), packed_targets) {
+                Ok(pipeline) => (pipeline, None),
+                Err(e) => (
+                    pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
+                    Some(e),
+                ),
+            };
         #[cfg(feature = "trace")]
         if let Some(ref mut trace) = *self.trace.lock() {
             use crate::device::trace::IntoTrace;
@@ -4271,6 +4334,14 @@ impl Device {
     pub fn create_render_pipeline_inner(
         self: &Arc<Self>,
         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+    ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
+        self.create_render_pipeline_inner_with_packed(desc, &[])
+    }
+
+    fn create_render_pipeline_inner_with_packed(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        packed_targets: &[hal::MetalPackedFormat],
     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
         use wgt::TextureFormatFeatureFlags as Tfff;
 
@@ -5047,7 +5118,40 @@ impl Device {
                 multiview_mask: desc.multiview_mask,
                 cache: cache.as_ref().map(|it| it.raw()),
             };
-            unsafe { self.raw().create_render_pipeline(&pipeline_desc) }.map_err(
+            let has_packed = packed_targets
+                .iter()
+                .any(|&p| p != hal::MetalPackedFormat::None);
+            let create_result = if has_packed {
+                #[cfg(metal)]
+                {
+                    let Some(metal) = self.raw().as_any().downcast_ref::<hal::metal::Device>()
+                    else {
+                        return Err(pipeline::CreateRenderPipelineError::Internal {
+                            stage: wgt::ShaderStages::FRAGMENT,
+                            error: "native Metal packed render pipeline requires a Metal device"
+                                .into(),
+                        });
+                    };
+                    if !metal.supports_packed_16bit_formats() {
+                        return Err(pipeline::CreateRenderPipelineError::Internal {
+                            stage: wgt::ShaderStages::FRAGMENT,
+                            error: "Metal device does not support 16-bit packed render targets"
+                                .into(),
+                        });
+                    }
+                    unsafe { metal.create_packed_render_pipeline(&pipeline_desc, packed_targets) }
+                }
+                #[cfg(not(metal))]
+                {
+                    return Err(pipeline::CreateRenderPipelineError::Internal {
+                        stage: wgt::ShaderStages::FRAGMENT,
+                        error: "native Metal packed render pipeline requires a Metal device".into(),
+                    });
+                }
+            } else {
+                unsafe { self.raw().create_render_pipeline(&pipeline_desc) }
+            };
+            create_result.map_err(
                 |err| match err {
                     hal::PipelineError::Device(error) => {
                         pipeline::CreateRenderPipelineError::Device(self.handle_hal_error(error))

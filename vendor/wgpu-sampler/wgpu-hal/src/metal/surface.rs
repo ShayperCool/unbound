@@ -385,6 +385,7 @@ impl crate::Surface for super::Surface {
             texture: super::Texture {
                 raw: texture,
                 format: swapchain_format,
+                packed_format: None,
                 raw_type: MTLTextureType::Type2D,
                 array_layers: 1,
                 mip_levels: 1,

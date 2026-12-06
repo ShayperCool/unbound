@@ -50,7 +50,7 @@ use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode,
     MTLDepthClipMode, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType,
-    MTLLanguageVersion, MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier,
+    MTLLanguageVersion, MTLLibrary, MTLPixelFormat, MTLPrimitiveType, MTLReadWriteTextureTier,
     MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages, MTLResource,
     MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType,
     MTLTriangleFillMode, MTLWinding,
@@ -368,6 +368,7 @@ struct PrivateTextureFormatCapabilities {
     format_eac_etc: bool,
     format_astc: bool,
     format_astc_hdr: bool,
+    format_b5: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -870,6 +871,8 @@ impl crate::BufferBinding<'_, Buffer> {
 pub struct Texture {
     raw: Retained<ProtocolObject<dyn MTLTexture>>,
     format: wgt::TextureFormat,
+    /// Native 16-bit packed Metal pixel format when created via `create_packed_texture`.
+    packed_format: Option<MTLPixelFormat>,
     raw_type: MTLTextureType,
     array_layers: u32,
     mip_levels: u32,

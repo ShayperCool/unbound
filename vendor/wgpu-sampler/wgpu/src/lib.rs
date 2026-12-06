@@ -317,6 +317,9 @@ pub use wgt::{CopyExternalImageSourceInfo, ExternalImageSource};
 #[cfg_attr(docsrs, doc(cfg(any(wgpu_core, naga))))]
 // We re-export wgpu-core's re-export of naga, as we may not have direct access to it.
 pub use ::wgc::naga;
+/// Native 16-bit packed normalized Metal pixel format opt-in.
+#[cfg(wgpu_core)]
+pub use ::wgc::MetalPackedFormat;
 /// Re-export of our `naga` dependency.
 ///
 #[cfg(all(not(wgpu_core), naga))]

@@ -546,6 +546,64 @@ impl Device {
         None
     }
 
+    /// Whether the Metal device supports native 16-bit packed render targets (`B5G6R5Unorm`,
+    /// `A1BGR5Unorm`, `ABGR4Unorm`). `false` on other backends.
+    pub fn supports_metal_packed_formats(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return device.supports_metal_packed_formats();
+        }
+        false
+    }
+
+    /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
+    /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub fn create_texture_metal_packed(
+        &self,
+        desc: &TextureDescriptor<'_>,
+        packed: crate::MetalPackedFormat,
+    ) -> Option<Texture> {
+        if packed == crate::MetalPackedFormat::None {
+            return Some(self.create_texture(desc));
+        }
+        if let Some(device) = self.inner.as_core_opt() {
+            return Some(Texture {
+                inner: device.create_texture_metal_packed(desc, packed),
+                descriptor: TextureDescriptor {
+                    label: None,
+                    view_formats: &[],
+                    ..desc.clone()
+                },
+            });
+        }
+        None
+    }
+
+    /// Creates a Metal render pipeline whose color targets override their `MTLPixelFormat` with
+    /// the corresponding native 16-bit packed format where non-`None`.
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub fn create_render_pipeline_metal_packed(
+        &self,
+        desc: &RenderPipelineDescriptor<'_>,
+        packed_targets: &[crate::MetalPackedFormat],
+    ) -> Option<RenderPipeline> {
+        if !packed_targets
+            .iter()
+            .any(|&p| p != crate::MetalPackedFormat::None)
+        {
+            return Some(self.create_render_pipeline(desc));
+        }
+        if let Some(device) = self.inner.as_core_opt() {
+            return Some(RenderPipeline {
+                inner: device.create_render_pipeline_metal_packed(desc, packed_targets),
+            });
+        }
+        None
+    }
+
     /// Creates a native Vulkan sampler with a bias applied after derivative LOD calculation.
     ///
     /// Also permits anisotropy with nearest-mip filtering on Vulkan. Ordinary creation

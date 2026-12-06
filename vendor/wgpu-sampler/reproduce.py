@@ -51,5 +51,7 @@ PATCHES.append('gl-present-wait.patch')
 PATCHES.append('native-layout-gap-rebind.patch')
 # Scoped EGL context pinning for multi-call OpenGL render bursts.
 PATCHES.append('gl-context-pin.patch')
+# Native 16-bit packed normalized Metal render targets (B5G6R5, A1BGR5, ABGR4).
+PATCHES.append('native-metal-packed-formats.patch')
 
 if __name__ == '__main__': main()

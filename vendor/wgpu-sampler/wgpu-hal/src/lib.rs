@@ -3088,3 +3088,16 @@ pub struct PipelineGroupData<'a, B: DynBuffer + ?Sized> {
     pub stride: u64,
     pub count: u64,
 }
+
+/// Native 16-bit packed normalized pixel formats on Metal devices with `format_b5`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MetalPackedFormat {
+    #[default]
+    None = 0,
+    /// `MTLPixelFormatB5G6R5Unorm` (5-6-5 RGB, alpha reads 1).
+    B5g6r5Unorm = 1,
+    /// `MTLPixelFormatA1BGR5Unorm` (5-5-5-1 RGBA).
+    A1bgr5Unorm = 2,
+    /// `MTLPixelFormatABGR4Unorm` (4-4-4-4 RGBA).
+    Abgr4Unorm = 3,
+}

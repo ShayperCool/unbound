@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned as _, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned as _, boxed::Box, sync::Arc, vec::Vec};
 use core::{mem::align_of, ptr::NonNull};
 
 use bytemuck::TransparentWrapper;
@@ -431,6 +431,7 @@ impl super::Device {
         super::Texture {
             raw,
             format,
+            packed_format: None,
             raw_type,
             array_layers,
             mip_levels,
@@ -464,74 +465,104 @@ impl super::Device {
     pub fn raw_device(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
         &self.shared.device
     }
-}
 
-impl crate::Device for super::Device {
-    type A = super::Api;
-
-    unsafe fn create_buffer(&self, desc: &crate::BufferDescriptor) -> DeviceResult<super::Buffer> {
-        let map_read = desc.usage.contains(wgt::BufferUses::MAP_READ);
-        let map_write = desc.usage.contains(wgt::BufferUses::MAP_WRITE);
-
-        let mut options = MTLResourceOptions::empty();
-        options |= if map_read || map_write {
-            // `crate::MemoryFlags::PREFER_COHERENT` is ignored here
-            MTLResourceOptions::StorageModeShared
-        } else {
-            MTLResourceOptions::StorageModePrivate
-        };
-        options.set(MTLResourceOptions::CPUCacheModeWriteCombined, map_write);
-
-        //TODO: HazardTrackingModeUntracked
-
-        autoreleasepool(|_| {
-            let raw = self
-                .shared
-                .device
-                .newBufferWithLength_options(desc.size as usize, options)
-                .ok_or(crate::DeviceError::OutOfMemory)?;
-            if let Some(label) = desc.label {
-                raw.setLabel(Some(&NSString::from_str(label)));
-            }
-            self.counters.buffers.add(1);
-            Ok(super::Buffer {
-                raw,
-                size: desc.size,
-            })
-        })
-    }
-    unsafe fn destroy_buffer(&self, _buffer: super::Buffer) {
-        self.counters.buffers.sub(1);
+    pub fn supports_packed_16bit_formats(&self) -> bool {
+        self.shared.private_texture_format_caps.format_b5
     }
 
-    unsafe fn add_raw_buffer(&self, _buffer: &super::Buffer) {
-        self.counters.buffers.add(1);
+    fn map_packed_format(packed: crate::MetalPackedFormat) -> Option<MTLPixelFormat> {
+        match packed {
+            crate::MetalPackedFormat::None => None,
+            crate::MetalPackedFormat::B5g6r5Unorm => Some(MTLPixelFormat::B5G6R5Unorm),
+            crate::MetalPackedFormat::A1bgr5Unorm => Some(MTLPixelFormat::A1BGR5Unorm),
+            crate::MetalPackedFormat::Abgr4Unorm => Some(MTLPixelFormat::ABGR4Unorm),
+        }
     }
 
-    unsafe fn map_buffer(
-        &self,
-        buffer: &super::Buffer,
-        range: crate::MemoryRange,
-    ) -> DeviceResult<crate::BufferMapping> {
-        let ptr = buffer.raw.contents().cast::<u8>();
-        Ok(crate::BufferMapping {
-            ptr: NonNull::new(unsafe { ptr.as_ptr().offset(range.start as isize) }).unwrap(),
-            is_coherent: true,
-        })
-    }
-
-    unsafe fn unmap_buffer(&self, _buffer: &super::Buffer) {}
-    unsafe fn flush_mapped_ranges<I>(&self, _buffer: &super::Buffer, _ranges: I) {}
-    unsafe fn invalidate_mapped_ranges<I>(&self, _buffer: &super::Buffer, _ranges: I) {}
-
-    unsafe fn create_texture(
+    pub unsafe fn create_packed_texture(
         &self,
         desc: &crate::TextureDescriptor,
+        packed: crate::MetalPackedFormat,
+    ) -> Result<Box<dyn crate::DynTexture>, crate::DeviceError> {
+        unsafe { self.create_texture_with_packed(desc, packed) }
+            .map(|t| -> Box<dyn crate::DynTexture> { Box::new(t) })
+    }
+
+    pub unsafe fn create_packed_render_pipeline(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            dyn crate::DynPipelineLayout,
+            dyn crate::DynShaderModule,
+            dyn crate::DynPipelineCache,
+        >,
+        packed_targets: &[crate::MetalPackedFormat],
+    ) -> Result<Box<dyn crate::DynRenderPipeline>, crate::PipelineError> {
+        fn downcast_stage<'a>(
+            stage: &crate::ProgrammableStage<'a, dyn crate::DynShaderModule>,
+        ) -> crate::ProgrammableStage<'a, super::ShaderModule> {
+            crate::ProgrammableStage {
+                module: stage
+                    .module
+                    .as_any()
+                    .downcast_ref::<super::ShaderModule>()
+                    .expect("shader module is not a Metal shader module"),
+                entry_point: stage.entry_point,
+                constants: stage.constants,
+                zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
+            }
+        }
+
+        let desc = crate::RenderPipelineDescriptor {
+            label: desc.label,
+            layout: desc
+                .layout
+                .as_any()
+                .downcast_ref::<super::PipelineLayout>()
+                .expect("pipeline layout is not a Metal pipeline layout"),
+            vertex_processor: match &desc.vertex_processor {
+                crate::VertexProcessor::Standard {
+                    vertex_buffers,
+                    vertex_stage,
+                } => crate::VertexProcessor::Standard {
+                    vertex_buffers,
+                    vertex_stage: downcast_stage(vertex_stage),
+                },
+                crate::VertexProcessor::Mesh {
+                    task_stage: task,
+                    mesh_stage: mesh,
+                } => crate::VertexProcessor::Mesh {
+                    task_stage: task.as_ref().map(downcast_stage),
+                    mesh_stage: downcast_stage(mesh),
+                },
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment_stage: desc.fragment_stage.as_ref().map(downcast_stage),
+            color_targets: desc.color_targets,
+            multiview_mask: desc.multiview_mask,
+            cache: desc.cache.map(|c| {
+                c.as_any()
+                    .downcast_ref::<super::PipelineCache>()
+                    .expect("pipeline cache is not a Metal pipeline cache")
+            }),
+        };
+
+        unsafe { self.create_render_pipeline_with_packed(&desc, packed_targets) }
+            .map(|p| -> Box<dyn crate::DynRenderPipeline> { Box::new(p) })
+    }
+
+    unsafe fn create_texture_with_packed(
+        &self,
+        desc: &crate::TextureDescriptor,
+        packed: crate::MetalPackedFormat,
     ) -> DeviceResult<super::Texture> {
-        let mtl_format = self
-            .shared
-            .private_texture_format_caps
-            .map_format(desc.format);
+        let packed_format = Self::map_packed_format(packed);
+        let mtl_format = packed_format.unwrap_or_else(|| {
+            self.shared
+                .private_texture_format_caps
+                .map_format(desc.format)
+        });
 
         autoreleasepool(|_| {
             let descriptor = MTLTextureDescriptor::new();
@@ -603,6 +634,7 @@ impl crate::Device for super::Device {
             Ok(super::Texture {
                 raw,
                 format: desc.format,
+                packed_format,
                 raw_type: mtl_type,
                 mip_levels: desc.mip_level_count,
                 array_layers: desc.array_layer_count(),
@@ -610,6 +642,544 @@ impl crate::Device for super::Device {
                 _drop_guard: None,
             })
         })
+    }
+
+    unsafe fn create_render_pipeline_with_packed(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+        packed_targets: &[crate::MetalPackedFormat],
+    ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        autoreleasepool(|_| {
+            enum MetalGenericRenderPipelineDescriptor {
+                Standard(Retained<MTLRenderPipelineDescriptor>),
+                Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
+            }
+            macro_rules! descriptor_fn {
+                ($descriptor:ident . $method:ident $( ( $($args:expr),* ) )? ) => {
+                    match $descriptor {
+                        MetalGenericRenderPipelineDescriptor::Standard(ref inner) => inner.$method$(($($args),*))?,
+                        MetalGenericRenderPipelineDescriptor::Mesh(ref inner) => inner.$method$(($($args),*))?,
+                    }
+                };
+            }
+            #[allow(non_snake_case)]
+            impl MetalGenericRenderPipelineDescriptor {
+                unsafe fn setFragmentFunction(
+                    &self,
+                    function: Option<&ProtocolObject<dyn MTLFunction>>,
+                ) {
+                    unsafe { descriptor_fn!(self.setFragmentFunction(function)) };
+                }
+                fn fragmentBuffers(&self) -> Retained<MTLPipelineBufferDescriptorArray> {
+                    descriptor_fn!(self.fragmentBuffers())
+                }
+                fn setDepthAttachmentPixelFormat(&self, pixel_format: MTLPixelFormat) {
+                    descriptor_fn!(self.setDepthAttachmentPixelFormat(pixel_format));
+                }
+                fn colorAttachments(
+                    &self,
+                ) -> Retained<MTLRenderPipelineColorAttachmentDescriptorArray> {
+                    descriptor_fn!(self.colorAttachments())
+                }
+                fn setStencilAttachmentPixelFormat(&self, pixel_format: MTLPixelFormat) {
+                    descriptor_fn!(self.setStencilAttachmentPixelFormat(pixel_format));
+                }
+                fn setAlphaToCoverageEnabled(&self, enabled: bool) {
+                    descriptor_fn!(self.setAlphaToCoverageEnabled(enabled));
+                }
+                fn setLabel(&self, label: Option<&NSString>) {
+                    descriptor_fn!(self.setLabel(label));
+                }
+                unsafe fn setMaxVertexAmplificationCount(&self, count: NSUInteger) {
+                    unsafe { descriptor_fn!(self.setMaxVertexAmplificationCount(count)) }
+                }
+            }
+
+            // https://developer.apple.com/documentation/metal/mtlpipelinebufferdescriptor/mutability
+            // Disabled on watchOS ILP32: the AGXMetalS4 driver exhibits instability
+            // when mutability hints are combined with Shared storage mode textures.
+            // Conservative disable until broader device coverage.
+            let supports_mutability = !IS_WATCHOS_ILP32
+                && available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0);
+
+            let (primitive_class, raw_primitive_type) =
+                conv::map_primitive_topology(desc.primitive.topology);
+
+            let vs_info;
+            let ts_info;
+            let ms_info;
+
+            // Create the pipeline descriptor and do vertex/mesh pipeline specific setup
+            let descriptor = match desc.vertex_processor {
+                crate::VertexProcessor::Standard {
+                    vertex_buffers,
+                    ref vertex_stage,
+                } => {
+                    // Vertex pipeline specific setup
+
+                    let descriptor = MTLRenderPipelineDescriptor::new();
+                    ts_info = None;
+                    ms_info = None;
+
+                    // Collect vertex buffer mappings
+                    let mut vertex_buffer_mappings =
+                        Vec::<naga::back::msl::VertexBufferMapping>::new();
+                    for (i, vbl) in vertex_buffers.iter().enumerate() {
+                        let Some(vbl) = vbl else {
+                            continue;
+                        };
+                        let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
+                        for attribute in vbl.attributes.iter() {
+                            attributes.push(naga::back::msl::AttributeMapping {
+                                shader_location: attribute.shader_location,
+                                offset: attribute.offset as u32,
+                                format: convert_vertex_format_to_naga(attribute.format),
+                            });
+                        }
+
+                        let mapping = naga::back::msl::VertexBufferMapping {
+                            id: MAX_BUFFERS - 1 - i as u32,
+                            stride: if vbl.array_stride > 0 {
+                                vbl.array_stride.try_into().unwrap()
+                            } else {
+                                vbl.attributes
+                                    .iter()
+                                    .map(|attribute| attribute.offset + attribute.format.size())
+                                    .max()
+                                    .unwrap_or(0)
+                                    .try_into()
+                                    .unwrap()
+                            },
+                            step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
+                                (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
+                                (false, wgt::VertexStepMode::Vertex) => {
+                                    naga::back::msl::VertexBufferStepMode::ByVertex
+                                }
+                                (false, wgt::VertexStepMode::Instance) => {
+                                    naga::back::msl::VertexBufferStepMode::ByInstance
+                                }
+                            },
+                            attributes,
+                        };
+                        vertex_buffer_mappings.push(mapping);
+                    }
+
+                    // Setup vertex shader
+                    {
+                        let vs = self.load_shader(
+                            vertex_stage,
+                            &vertex_buffer_mappings,
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Vertex,
+                        )?;
+
+                        descriptor.setVertexFunction(Some(&vs.function));
+
+                        if supports_mutability {
+                            Self::set_buffers_mutability(
+                                &descriptor.vertexBuffers(),
+                                vs.immutable_buffer_mask,
+                            );
+                        }
+
+                        vs_info = Some(super::PipelineStageInfo {
+                            immediates: desc.layout.immediates_infos.vs,
+                            sizes_slot: desc.layout.per_stage_map.vs.sizes_buffer,
+                            sized_bindings: vs.sized_bindings,
+                            vertex_buffer_mappings,
+                            library: Some(vs.library),
+                            raw_wg_size: MTLSize {
+                                width: 0,
+                                height: 0,
+                                depth: 0,
+                            },
+                            work_group_memory_sizes: vec![],
+                        });
+                    }
+
+                    // Set the pipeline vertex buffer info
+                    if !vertex_buffers.is_empty() {
+                        let vertex_descriptor = MTLVertexDescriptor::new();
+                        for (i, vb) in vertex_buffers.iter().enumerate() {
+                            let Some(vb) = vb else {
+                                continue;
+                            };
+
+                            let buffer_index = MAX_BUFFERS as usize - 1 - i;
+                            let buffer_desc = unsafe {
+                                vertex_descriptor
+                                    .layouts()
+                                    .objectAtIndexedSubscript(buffer_index)
+                            };
+
+                            // Metal expects the stride to be the actual size of the attributes.
+                            // The semantics of array_stride == 0 can be achieved by setting
+                            // the step function to constant and rate to 0.
+                            if vb.array_stride == 0 {
+                                let stride = vb
+                                    .attributes
+                                    .iter()
+                                    .map(|attribute| attribute.offset + attribute.format.size())
+                                    .max()
+                                    .unwrap_or(0);
+                                unsafe {
+                                    buffer_desc.setStride(wgt::math::align_to(
+                                        NSUInteger::try_from(stride).unwrap(),
+                                        4,
+                                    ))
+                                };
+                                buffer_desc.setStepFunction(MTLVertexStepFunction::Constant);
+                                unsafe { buffer_desc.setStepRate(0) };
+                            } else {
+                                unsafe { buffer_desc.setStride(vb.array_stride as _) };
+                                buffer_desc.setStepFunction(conv::map_step_mode(vb.step_mode));
+                            }
+
+                            for at in vb.attributes {
+                                let attribute_desc = unsafe {
+                                    vertex_descriptor
+                                        .attributes()
+                                        .objectAtIndexedSubscript(at.shader_location as _)
+                                };
+                                attribute_desc.setFormat(conv::map_vertex_format(at.format));
+                                unsafe { attribute_desc.setBufferIndex(buffer_index) };
+                                unsafe { attribute_desc.setOffset(at.offset as _) };
+                            }
+                        }
+                        descriptor.setVertexDescriptor(Some(&vertex_descriptor));
+                    }
+
+                    MetalGenericRenderPipelineDescriptor::Standard(descriptor)
+                }
+                crate::VertexProcessor::Mesh {
+                    ref task_stage,
+                    ref mesh_stage,
+                } => {
+                    // Mesh pipeline specific setup
+
+                    vs_info = None;
+                    let descriptor = MTLMeshRenderPipelineDescriptor::new();
+
+                    // Setup task stage
+                    if let Some(ref task_stage) = task_stage {
+                        let ts = self.load_shader(
+                            task_stage,
+                            &[],
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Task,
+                        )?;
+                        unsafe { descriptor.setObjectFunction(Some(&ts.function)) };
+                        if supports_mutability {
+                            Self::set_buffers_mutability(
+                                &descriptor.meshBuffers(),
+                                ts.immutable_buffer_mask,
+                            );
+                        }
+                        ts_info = Some(super::PipelineStageInfo {
+                            immediates: desc.layout.immediates_infos.ts,
+                            sizes_slot: desc.layout.per_stage_map.ts.sizes_buffer,
+                            sized_bindings: ts.sized_bindings,
+                            vertex_buffer_mappings: vec![],
+                            library: Some(ts.library),
+                            raw_wg_size: ts.wg_size,
+                            work_group_memory_sizes: ts.wg_memory_sizes,
+                        });
+                    } else {
+                        ts_info = None;
+                    }
+
+                    // Setup mesh stage
+                    {
+                        let ms = self.load_shader(
+                            mesh_stage,
+                            &[],
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Mesh,
+                        )?;
+                        unsafe { descriptor.setMeshFunction(Some(&ms.function)) };
+                        if supports_mutability {
+                            Self::set_buffers_mutability(
+                                &descriptor.meshBuffers(),
+                                ms.immutable_buffer_mask,
+                            );
+                        }
+                        ms_info = Some(super::PipelineStageInfo {
+                            immediates: desc.layout.immediates_infos.ms,
+                            sizes_slot: desc.layout.per_stage_map.ms.sizes_buffer,
+                            sized_bindings: ms.sized_bindings,
+                            vertex_buffer_mappings: vec![],
+                            library: Some(ms.library),
+                            raw_wg_size: ms.wg_size,
+                            work_group_memory_sizes: ms.wg_memory_sizes,
+                        });
+                    }
+
+                    MetalGenericRenderPipelineDescriptor::Mesh(descriptor)
+                }
+            };
+
+            let raw_triangle_fill_mode = match desc.primitive.polygon_mode {
+                wgt::PolygonMode::Fill => MTLTriangleFillMode::Fill,
+                wgt::PolygonMode::Line => MTLTriangleFillMode::Lines,
+                wgt::PolygonMode::Point => panic!(
+                    "{:?} is not enabled for this backend",
+                    wgt::Features::POLYGON_MODE_POINT
+                ),
+            };
+
+            // Fragment shader
+            let fs_info = match desc.fragment_stage {
+                Some(ref stage) => {
+                    let fs = self.load_shader(
+                        stage,
+                        &[],
+                        desc.layout,
+                        primitive_class,
+                        naga::ShaderStage::Fragment,
+                    )?;
+
+                    unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
+                    if supports_mutability {
+                        Self::set_buffers_mutability(
+                            &descriptor.fragmentBuffers(),
+                            fs.immutable_buffer_mask,
+                        );
+                    }
+
+                    Some(super::PipelineStageInfo {
+                        immediates: desc.layout.immediates_infos.fs,
+                        sizes_slot: desc.layout.per_stage_map.fs.sizes_buffer,
+                        sized_bindings: fs.sized_bindings,
+                        vertex_buffer_mappings: vec![],
+                        library: Some(fs.library),
+                        raw_wg_size: MTLSize {
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                        },
+                        work_group_memory_sizes: vec![],
+                    })
+                }
+                None => {
+                    // TODO: This is a workaround for what appears to be a Metal validation bug
+                    // A pixel format is required even though no attachments are provided
+                    if desc.color_targets.is_empty() && desc.depth_stencil.is_none() {
+                        descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+                    }
+                    None
+                }
+            };
+
+            // Setup pipeline color attachments
+            for (i, ct) in desc.color_targets.iter().enumerate() {
+                let at_descriptor =
+                    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(i) };
+                let ct = if let Some(color_target) = ct.as_ref() {
+                    color_target
+                } else {
+                    at_descriptor.setPixelFormat(MTLPixelFormat::Invalid);
+                    continue;
+                };
+
+                let raw_format = packed_targets
+                    .get(i)
+                    .copied()
+                    .and_then(Self::map_packed_format)
+                    .unwrap_or_else(|| {
+                        self.shared
+                            .private_texture_format_caps
+                            .map_format(ct.format)
+                    });
+                at_descriptor.setPixelFormat(raw_format);
+                at_descriptor.setWriteMask(conv::map_color_write(ct.write_mask));
+
+                if let Some(ref blend) = ct.blend {
+                    at_descriptor.setBlendingEnabled(true);
+                    let (color_op, color_src, color_dst) = conv::map_blend_component(&blend.color);
+                    let (alpha_op, alpha_src, alpha_dst) = conv::map_blend_component(&blend.alpha);
+
+                    at_descriptor.setRgbBlendOperation(color_op);
+                    at_descriptor.setSourceRGBBlendFactor(color_src);
+                    at_descriptor.setDestinationRGBBlendFactor(color_dst);
+
+                    at_descriptor.setAlphaBlendOperation(alpha_op);
+                    at_descriptor.setSourceAlphaBlendFactor(alpha_src);
+                    at_descriptor.setDestinationAlphaBlendFactor(alpha_dst);
+                }
+            }
+
+            // Setup depth stencil state
+            let depth_stencil = match desc.depth_stencil {
+                Some(ref ds) => {
+                    let raw_format = self
+                        .shared
+                        .private_texture_format_caps
+                        .map_format(ds.format);
+                    let aspects = crate::FormatAspects::from(ds.format);
+                    if aspects.contains(crate::FormatAspects::DEPTH) {
+                        descriptor.setDepthAttachmentPixelFormat(raw_format);
+                    }
+                    if aspects.contains(crate::FormatAspects::STENCIL) {
+                        descriptor.setStencilAttachmentPixelFormat(raw_format);
+                    }
+
+                    let ds_descriptor = create_depth_stencil_desc(ds);
+                    let raw = self
+                        .shared
+                        .device
+                        .newDepthStencilStateWithDescriptor(&ds_descriptor)
+                        .unwrap();
+                    Some((raw, ds.bias))
+                }
+                None => None,
+            };
+
+            // Setup multisample state
+            if desc.multisample.count != 1 {
+                //TODO: handle sample mask
+                match descriptor {
+                    MetalGenericRenderPipelineDescriptor::Standard(ref inner) => {
+                        #[allow(deprecated)]
+                        inner.setSampleCount(desc.multisample.count as _);
+                    }
+                    MetalGenericRenderPipelineDescriptor::Mesh(ref inner) => {
+                        unsafe { inner.setRasterSampleCount(desc.multisample.count as _) };
+                    }
+                }
+                descriptor.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
+                //descriptor.set_alpha_to_one_enabled(desc.multisample.alpha_to_one_enabled);
+            }
+
+            // Set debug label
+            if let Some(name) = desc.label {
+                descriptor.setLabel(Some(&NSString::from_str(name)));
+            }
+            if let Some(mv) = desc.multiview_mask {
+                unsafe {
+                    descriptor.setMaxVertexAmplificationCount(mv.get().count_ones() as usize)
+                };
+            }
+
+            // Create the pipeline from descriptor
+            let raw = match descriptor {
+                MetalGenericRenderPipelineDescriptor::Standard(d) => self
+                    .shared
+                    .device
+                    .newRenderPipelineStateWithDescriptor_error(&d),
+                MetalGenericRenderPipelineDescriptor::Mesh(d) => self
+                    .shared
+                    .device
+                    .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+                        &d,
+                        MTLPipelineOption::empty(),
+                        None,
+                    ),
+            }
+            .map_err(|e| {
+                crate::PipelineError::Linkage(
+                    wgt::ShaderStages::VERTEX | wgt::ShaderStages::FRAGMENT,
+                    format!("new_render_pipeline_state: {e:?}"),
+                )
+            })?;
+
+            self.counters.render_pipelines.add(1);
+
+            Ok(super::RenderPipeline {
+                raw,
+                vs_info,
+                fs_info,
+                ts_info,
+                ms_info,
+                raw_primitive_type,
+                raw_triangle_fill_mode,
+                raw_front_winding: conv::map_winding(desc.primitive.front_face),
+                raw_cull_mode: conv::map_cull_mode(desc.primitive.cull_mode),
+                raw_depth_clip_mode: if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
+                    Some(if desc.primitive.unclipped_depth {
+                        MTLDepthClipMode::Clamp
+                    } else {
+                        MTLDepthClipMode::Clip
+                    })
+                } else {
+                    None
+                },
+                depth_stencil,
+            })
+        })
+    }
+
+}
+
+impl crate::Device for super::Device {
+    type A = super::Api;
+
+    unsafe fn create_buffer(&self, desc: &crate::BufferDescriptor) -> DeviceResult<super::Buffer> {
+        let map_read = desc.usage.contains(wgt::BufferUses::MAP_READ);
+        let map_write = desc.usage.contains(wgt::BufferUses::MAP_WRITE);
+
+        let mut options = MTLResourceOptions::empty();
+        options |= if map_read || map_write {
+            // `crate::MemoryFlags::PREFER_COHERENT` is ignored here
+            MTLResourceOptions::StorageModeShared
+        } else {
+            MTLResourceOptions::StorageModePrivate
+        };
+        options.set(MTLResourceOptions::CPUCacheModeWriteCombined, map_write);
+
+        //TODO: HazardTrackingModeUntracked
+
+        autoreleasepool(|_| {
+            let raw = self
+                .shared
+                .device
+                .newBufferWithLength_options(desc.size as usize, options)
+                .ok_or(crate::DeviceError::OutOfMemory)?;
+            if let Some(label) = desc.label {
+                raw.setLabel(Some(&NSString::from_str(label)));
+            }
+            self.counters.buffers.add(1);
+            Ok(super::Buffer {
+                raw,
+                size: desc.size,
+            })
+        })
+    }
+    unsafe fn destroy_buffer(&self, _buffer: super::Buffer) {
+        self.counters.buffers.sub(1);
+    }
+
+    unsafe fn add_raw_buffer(&self, _buffer: &super::Buffer) {
+        self.counters.buffers.add(1);
+    }
+
+    unsafe fn map_buffer(
+        &self,
+        buffer: &super::Buffer,
+        range: crate::MemoryRange,
+    ) -> DeviceResult<crate::BufferMapping> {
+        let ptr = buffer.raw.contents().cast::<u8>();
+        Ok(crate::BufferMapping {
+            ptr: NonNull::new(unsafe { ptr.as_ptr().offset(range.start as isize) }).unwrap(),
+            is_coherent: true,
+        })
+    }
+
+    unsafe fn unmap_buffer(&self, _buffer: &super::Buffer) {}
+    unsafe fn flush_mapped_ranges<I>(&self, _buffer: &super::Buffer, _ranges: I) {}
+    unsafe fn invalidate_mapped_ranges<I>(&self, _buffer: &super::Buffer, _ranges: I) {}
+
+    unsafe fn create_texture(
+        &self,
+        desc: &crate::TextureDescriptor,
+    ) -> DeviceResult<super::Texture> {
+        unsafe { self.create_texture_with_packed(desc, crate::MetalPackedFormat::None) }
     }
 
     unsafe fn destroy_texture(&self, _texture: super::Texture) {
@@ -635,16 +1205,20 @@ impl crate::Device for super::Device {
 
         let aspects = crate::FormatAspects::new(texture.format, desc.range.aspect);
 
-        let raw_format = self
-            .shared
-            .private_texture_format_caps
-            .map_view_format(desc.format, aspects);
-
-        let format_equal = raw_format
-            == self
+        let (raw_format, format_equal) = if let Some(packed) = texture.packed_format {
+            (packed, desc.format == texture.format)
+        } else {
+            let raw = self
                 .shared
                 .private_texture_format_caps
-                .map_format(texture.format);
+                .map_view_format(desc.format, aspects);
+            let eq = raw
+                == self
+                    .shared
+                    .private_texture_format_caps
+                    .map_format(texture.format);
+            (raw, eq)
+        };
         let type_equal = raw_type == texture.raw_type;
         let range_full_resource =
             desc.range
@@ -1341,461 +1915,7 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::RenderPipeline, crate::PipelineError> {
-        autoreleasepool(|_| {
-            enum MetalGenericRenderPipelineDescriptor {
-                Standard(Retained<MTLRenderPipelineDescriptor>),
-                Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
-            }
-            macro_rules! descriptor_fn {
-                ($descriptor:ident . $method:ident $( ( $($args:expr),* ) )? ) => {
-                    match $descriptor {
-                        MetalGenericRenderPipelineDescriptor::Standard(ref inner) => inner.$method$(($($args),*))?,
-                        MetalGenericRenderPipelineDescriptor::Mesh(ref inner) => inner.$method$(($($args),*))?,
-                    }
-                };
-            }
-            #[allow(non_snake_case)]
-            impl MetalGenericRenderPipelineDescriptor {
-                unsafe fn setFragmentFunction(
-                    &self,
-                    function: Option<&ProtocolObject<dyn MTLFunction>>,
-                ) {
-                    unsafe { descriptor_fn!(self.setFragmentFunction(function)) };
-                }
-                fn fragmentBuffers(&self) -> Retained<MTLPipelineBufferDescriptorArray> {
-                    descriptor_fn!(self.fragmentBuffers())
-                }
-                fn setDepthAttachmentPixelFormat(&self, pixel_format: MTLPixelFormat) {
-                    descriptor_fn!(self.setDepthAttachmentPixelFormat(pixel_format));
-                }
-                fn colorAttachments(
-                    &self,
-                ) -> Retained<MTLRenderPipelineColorAttachmentDescriptorArray> {
-                    descriptor_fn!(self.colorAttachments())
-                }
-                fn setStencilAttachmentPixelFormat(&self, pixel_format: MTLPixelFormat) {
-                    descriptor_fn!(self.setStencilAttachmentPixelFormat(pixel_format));
-                }
-                fn setAlphaToCoverageEnabled(&self, enabled: bool) {
-                    descriptor_fn!(self.setAlphaToCoverageEnabled(enabled));
-                }
-                fn setLabel(&self, label: Option<&NSString>) {
-                    descriptor_fn!(self.setLabel(label));
-                }
-                unsafe fn setMaxVertexAmplificationCount(&self, count: NSUInteger) {
-                    unsafe { descriptor_fn!(self.setMaxVertexAmplificationCount(count)) }
-                }
-            }
-
-            // https://developer.apple.com/documentation/metal/mtlpipelinebufferdescriptor/mutability
-            // Disabled on watchOS ILP32: the AGXMetalS4 driver exhibits instability
-            // when mutability hints are combined with Shared storage mode textures.
-            // Conservative disable until broader device coverage.
-            let supports_mutability = !IS_WATCHOS_ILP32
-                && available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0);
-
-            let (primitive_class, raw_primitive_type) =
-                conv::map_primitive_topology(desc.primitive.topology);
-
-            let vs_info;
-            let ts_info;
-            let ms_info;
-
-            // Create the pipeline descriptor and do vertex/mesh pipeline specific setup
-            let descriptor = match desc.vertex_processor {
-                crate::VertexProcessor::Standard {
-                    vertex_buffers,
-                    ref vertex_stage,
-                } => {
-                    // Vertex pipeline specific setup
-
-                    let descriptor = MTLRenderPipelineDescriptor::new();
-                    ts_info = None;
-                    ms_info = None;
-
-                    // Collect vertex buffer mappings
-                    let mut vertex_buffer_mappings =
-                        Vec::<naga::back::msl::VertexBufferMapping>::new();
-                    for (i, vbl) in vertex_buffers.iter().enumerate() {
-                        let Some(vbl) = vbl else {
-                            continue;
-                        };
-                        let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
-                        for attribute in vbl.attributes.iter() {
-                            attributes.push(naga::back::msl::AttributeMapping {
-                                shader_location: attribute.shader_location,
-                                offset: attribute.offset as u32,
-                                format: convert_vertex_format_to_naga(attribute.format),
-                            });
-                        }
-
-                        let mapping = naga::back::msl::VertexBufferMapping {
-                            id: MAX_BUFFERS - 1 - i as u32,
-                            stride: if vbl.array_stride > 0 {
-                                vbl.array_stride.try_into().unwrap()
-                            } else {
-                                vbl.attributes
-                                    .iter()
-                                    .map(|attribute| attribute.offset + attribute.format.size())
-                                    .max()
-                                    .unwrap_or(0)
-                                    .try_into()
-                                    .unwrap()
-                            },
-                            step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
-                                (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
-                                (false, wgt::VertexStepMode::Vertex) => {
-                                    naga::back::msl::VertexBufferStepMode::ByVertex
-                                }
-                                (false, wgt::VertexStepMode::Instance) => {
-                                    naga::back::msl::VertexBufferStepMode::ByInstance
-                                }
-                            },
-                            attributes,
-                        };
-                        vertex_buffer_mappings.push(mapping);
-                    }
-
-                    // Setup vertex shader
-                    {
-                        let vs = self.load_shader(
-                            vertex_stage,
-                            &vertex_buffer_mappings,
-                            desc.layout,
-                            primitive_class,
-                            naga::ShaderStage::Vertex,
-                        )?;
-
-                        descriptor.setVertexFunction(Some(&vs.function));
-
-                        if supports_mutability {
-                            Self::set_buffers_mutability(
-                                &descriptor.vertexBuffers(),
-                                vs.immutable_buffer_mask,
-                            );
-                        }
-
-                        vs_info = Some(super::PipelineStageInfo {
-                            immediates: desc.layout.immediates_infos.vs,
-                            sizes_slot: desc.layout.per_stage_map.vs.sizes_buffer,
-                            sized_bindings: vs.sized_bindings,
-                            vertex_buffer_mappings,
-                            library: Some(vs.library),
-                            raw_wg_size: MTLSize {
-                                width: 0,
-                                height: 0,
-                                depth: 0,
-                            },
-                            work_group_memory_sizes: vec![],
-                        });
-                    }
-
-                    // Set the pipeline vertex buffer info
-                    if !vertex_buffers.is_empty() {
-                        let vertex_descriptor = MTLVertexDescriptor::new();
-                        for (i, vb) in vertex_buffers.iter().enumerate() {
-                            let Some(vb) = vb else {
-                                continue;
-                            };
-
-                            let buffer_index = MAX_BUFFERS as usize - 1 - i;
-                            let buffer_desc = unsafe {
-                                vertex_descriptor
-                                    .layouts()
-                                    .objectAtIndexedSubscript(buffer_index)
-                            };
-
-                            // Metal expects the stride to be the actual size of the attributes.
-                            // The semantics of array_stride == 0 can be achieved by setting
-                            // the step function to constant and rate to 0.
-                            if vb.array_stride == 0 {
-                                let stride = vb
-                                    .attributes
-                                    .iter()
-                                    .map(|attribute| attribute.offset + attribute.format.size())
-                                    .max()
-                                    .unwrap_or(0);
-                                unsafe {
-                                    buffer_desc.setStride(wgt::math::align_to(
-                                        NSUInteger::try_from(stride).unwrap(),
-                                        4,
-                                    ))
-                                };
-                                buffer_desc.setStepFunction(MTLVertexStepFunction::Constant);
-                                unsafe { buffer_desc.setStepRate(0) };
-                            } else {
-                                unsafe { buffer_desc.setStride(vb.array_stride as _) };
-                                buffer_desc.setStepFunction(conv::map_step_mode(vb.step_mode));
-                            }
-
-                            for at in vb.attributes {
-                                let attribute_desc = unsafe {
-                                    vertex_descriptor
-                                        .attributes()
-                                        .objectAtIndexedSubscript(at.shader_location as _)
-                                };
-                                attribute_desc.setFormat(conv::map_vertex_format(at.format));
-                                unsafe { attribute_desc.setBufferIndex(buffer_index) };
-                                unsafe { attribute_desc.setOffset(at.offset as _) };
-                            }
-                        }
-                        descriptor.setVertexDescriptor(Some(&vertex_descriptor));
-                    }
-
-                    MetalGenericRenderPipelineDescriptor::Standard(descriptor)
-                }
-                crate::VertexProcessor::Mesh {
-                    ref task_stage,
-                    ref mesh_stage,
-                } => {
-                    // Mesh pipeline specific setup
-
-                    vs_info = None;
-                    let descriptor = MTLMeshRenderPipelineDescriptor::new();
-
-                    // Setup task stage
-                    if let Some(ref task_stage) = task_stage {
-                        let ts = self.load_shader(
-                            task_stage,
-                            &[],
-                            desc.layout,
-                            primitive_class,
-                            naga::ShaderStage::Task,
-                        )?;
-                        unsafe { descriptor.setObjectFunction(Some(&ts.function)) };
-                        if supports_mutability {
-                            Self::set_buffers_mutability(
-                                &descriptor.meshBuffers(),
-                                ts.immutable_buffer_mask,
-                            );
-                        }
-                        ts_info = Some(super::PipelineStageInfo {
-                            immediates: desc.layout.immediates_infos.ts,
-                            sizes_slot: desc.layout.per_stage_map.ts.sizes_buffer,
-                            sized_bindings: ts.sized_bindings,
-                            vertex_buffer_mappings: vec![],
-                            library: Some(ts.library),
-                            raw_wg_size: ts.wg_size,
-                            work_group_memory_sizes: ts.wg_memory_sizes,
-                        });
-                    } else {
-                        ts_info = None;
-                    }
-
-                    // Setup mesh stage
-                    {
-                        let ms = self.load_shader(
-                            mesh_stage,
-                            &[],
-                            desc.layout,
-                            primitive_class,
-                            naga::ShaderStage::Mesh,
-                        )?;
-                        unsafe { descriptor.setMeshFunction(Some(&ms.function)) };
-                        if supports_mutability {
-                            Self::set_buffers_mutability(
-                                &descriptor.meshBuffers(),
-                                ms.immutable_buffer_mask,
-                            );
-                        }
-                        ms_info = Some(super::PipelineStageInfo {
-                            immediates: desc.layout.immediates_infos.ms,
-                            sizes_slot: desc.layout.per_stage_map.ms.sizes_buffer,
-                            sized_bindings: ms.sized_bindings,
-                            vertex_buffer_mappings: vec![],
-                            library: Some(ms.library),
-                            raw_wg_size: ms.wg_size,
-                            work_group_memory_sizes: ms.wg_memory_sizes,
-                        });
-                    }
-
-                    MetalGenericRenderPipelineDescriptor::Mesh(descriptor)
-                }
-            };
-
-            let raw_triangle_fill_mode = match desc.primitive.polygon_mode {
-                wgt::PolygonMode::Fill => MTLTriangleFillMode::Fill,
-                wgt::PolygonMode::Line => MTLTriangleFillMode::Lines,
-                wgt::PolygonMode::Point => panic!(
-                    "{:?} is not enabled for this backend",
-                    wgt::Features::POLYGON_MODE_POINT
-                ),
-            };
-
-            // Fragment shader
-            let fs_info = match desc.fragment_stage {
-                Some(ref stage) => {
-                    let fs = self.load_shader(
-                        stage,
-                        &[],
-                        desc.layout,
-                        primitive_class,
-                        naga::ShaderStage::Fragment,
-                    )?;
-
-                    unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
-                    if supports_mutability {
-                        Self::set_buffers_mutability(
-                            &descriptor.fragmentBuffers(),
-                            fs.immutable_buffer_mask,
-                        );
-                    }
-
-                    Some(super::PipelineStageInfo {
-                        immediates: desc.layout.immediates_infos.fs,
-                        sizes_slot: desc.layout.per_stage_map.fs.sizes_buffer,
-                        sized_bindings: fs.sized_bindings,
-                        vertex_buffer_mappings: vec![],
-                        library: Some(fs.library),
-                        raw_wg_size: MTLSize {
-                            width: 0,
-                            height: 0,
-                            depth: 0,
-                        },
-                        work_group_memory_sizes: vec![],
-                    })
-                }
-                None => {
-                    // TODO: This is a workaround for what appears to be a Metal validation bug
-                    // A pixel format is required even though no attachments are provided
-                    if desc.color_targets.is_empty() && desc.depth_stencil.is_none() {
-                        descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
-                    }
-                    None
-                }
-            };
-
-            // Setup pipeline color attachments
-            for (i, ct) in desc.color_targets.iter().enumerate() {
-                let at_descriptor =
-                    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(i) };
-                let ct = if let Some(color_target) = ct.as_ref() {
-                    color_target
-                } else {
-                    at_descriptor.setPixelFormat(MTLPixelFormat::Invalid);
-                    continue;
-                };
-
-                let raw_format = self
-                    .shared
-                    .private_texture_format_caps
-                    .map_format(ct.format);
-                at_descriptor.setPixelFormat(raw_format);
-                at_descriptor.setWriteMask(conv::map_color_write(ct.write_mask));
-
-                if let Some(ref blend) = ct.blend {
-                    at_descriptor.setBlendingEnabled(true);
-                    let (color_op, color_src, color_dst) = conv::map_blend_component(&blend.color);
-                    let (alpha_op, alpha_src, alpha_dst) = conv::map_blend_component(&blend.alpha);
-
-                    at_descriptor.setRgbBlendOperation(color_op);
-                    at_descriptor.setSourceRGBBlendFactor(color_src);
-                    at_descriptor.setDestinationRGBBlendFactor(color_dst);
-
-                    at_descriptor.setAlphaBlendOperation(alpha_op);
-                    at_descriptor.setSourceAlphaBlendFactor(alpha_src);
-                    at_descriptor.setDestinationAlphaBlendFactor(alpha_dst);
-                }
-            }
-
-            // Setup depth stencil state
-            let depth_stencil = match desc.depth_stencil {
-                Some(ref ds) => {
-                    let raw_format = self
-                        .shared
-                        .private_texture_format_caps
-                        .map_format(ds.format);
-                    let aspects = crate::FormatAspects::from(ds.format);
-                    if aspects.contains(crate::FormatAspects::DEPTH) {
-                        descriptor.setDepthAttachmentPixelFormat(raw_format);
-                    }
-                    if aspects.contains(crate::FormatAspects::STENCIL) {
-                        descriptor.setStencilAttachmentPixelFormat(raw_format);
-                    }
-
-                    let ds_descriptor = create_depth_stencil_desc(ds);
-                    let raw = self
-                        .shared
-                        .device
-                        .newDepthStencilStateWithDescriptor(&ds_descriptor)
-                        .unwrap();
-                    Some((raw, ds.bias))
-                }
-                None => None,
-            };
-
-            // Setup multisample state
-            if desc.multisample.count != 1 {
-                //TODO: handle sample mask
-                match descriptor {
-                    MetalGenericRenderPipelineDescriptor::Standard(ref inner) => {
-                        #[allow(deprecated)]
-                        inner.setSampleCount(desc.multisample.count as _);
-                    }
-                    MetalGenericRenderPipelineDescriptor::Mesh(ref inner) => {
-                        unsafe { inner.setRasterSampleCount(desc.multisample.count as _) };
-                    }
-                }
-                descriptor.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
-                //descriptor.set_alpha_to_one_enabled(desc.multisample.alpha_to_one_enabled);
-            }
-
-            // Set debug label
-            if let Some(name) = desc.label {
-                descriptor.setLabel(Some(&NSString::from_str(name)));
-            }
-            if let Some(mv) = desc.multiview_mask {
-                unsafe {
-                    descriptor.setMaxVertexAmplificationCount(mv.get().count_ones() as usize)
-                };
-            }
-
-            // Create the pipeline from descriptor
-            let raw = match descriptor {
-                MetalGenericRenderPipelineDescriptor::Standard(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&d),
-                MetalGenericRenderPipelineDescriptor::Mesh(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-                        &d,
-                        MTLPipelineOption::empty(),
-                        None,
-                    ),
-            }
-            .map_err(|e| {
-                crate::PipelineError::Linkage(
-                    wgt::ShaderStages::VERTEX | wgt::ShaderStages::FRAGMENT,
-                    format!("new_render_pipeline_state: {e:?}"),
-                )
-            })?;
-
-            self.counters.render_pipelines.add(1);
-
-            Ok(super::RenderPipeline {
-                raw,
-                vs_info,
-                fs_info,
-                ts_info,
-                ms_info,
-                raw_primitive_type,
-                raw_triangle_fill_mode,
-                raw_front_winding: conv::map_winding(desc.primitive.front_face),
-                raw_cull_mode: conv::map_cull_mode(desc.primitive.cull_mode),
-                raw_depth_clip_mode: if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
-                    Some(if desc.primitive.unclipped_depth {
-                        MTLDepthClipMode::Clamp
-                    } else {
-                        MTLDepthClipMode::Clip
-                    })
-                } else {
-                    None
-                },
-                depth_stencil,
-            })
-        })
+        unsafe { self.create_render_pipeline_with_packed(desc, &[]) }
     }
 
     unsafe fn destroy_render_pipeline(&self, _pipeline: super::RenderPipeline) {

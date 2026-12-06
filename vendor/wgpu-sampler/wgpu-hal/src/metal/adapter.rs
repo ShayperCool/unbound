@@ -1589,6 +1589,7 @@ impl super::CapabilitiesQuery {
             format_eac_etc: self.format_eac_etc,
             format_astc: self.format_astc,
             format_astc_hdr: self.format_astc_hdr,
+            format_b5: self.format_b5,
         }
     }
 }
