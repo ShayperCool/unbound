@@ -591,8 +591,6 @@ namespace UnityEngine.Rendering
         SpeedTree9 = 9,
     }
 
-    /// <summary>The project's graphics settings: the default render pipeline (a quality level may
-    /// override it) and each pipeline's global settings asset.</summary>
     public enum LightProbeOutsideHullStrategy
     {
         [InspectorName("Find closest Light Probe")]
@@ -601,6 +599,8 @@ namespace UnityEngine.Rendering
         kLightProbeUseAmbientProbe = 1,
     }
 
+    /// <summary>The project's graphics settings: the default render pipeline (a quality level may
+    /// override it) and each pipeline's global settings asset.</summary>
     public sealed partial class GraphicsSettings : Object
     {
         GraphicsSettings() { }

@@ -565,7 +565,11 @@ namespace UnityEngine
         static Vector3 ProbeInterpolationPosition(Renderer renderer)
         {
             var anchor = renderer.probeAnchor;
-            if (anchor != null) return anchor.position;
+            if (anchor != null)
+            {
+                var p = anchor.position;
+                return float.IsFinite(p.x) && float.IsFinite(p.y) && float.IsFinite(p.z) ? p : Vector3.zero;
+            }
             var bounds = renderer.bounds;
             var c = bounds.center;
             var e = bounds.extents;
