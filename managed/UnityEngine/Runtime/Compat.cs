@@ -2048,6 +2048,16 @@ namespace Unbound.Runtime
         internal const string ImporterReimportFamily = "6000.0";
         internal static bool ImporterReimportMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.FrameTimingManager"/> on the macOS Metal graphics device
+        /// (hardware Metal GPU frame time, CPU timer frequency <c>999999999</c>, GPU timer frequency
+        /// <c>1000000000</c>, <c>GetVSyncsPerSecond</c> returning the rounded refresh rate,
+        /// <c>syncInterval == 1</c>, <c>cpuTimeFrameComplete == cpuTimePresentCalled</c>, and
+        /// <c>widthScale</c>/<c>heightScale</c> following <see cref="UnityEngine.ScalableBufferManager"/>)
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/macframetiming</c>,
+        /// <c>tests/projects/asyncread</c>). Other platforms and release families keep the prior
+        /// behaviour.</summary>
+        internal static bool FrameTimingMetalMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

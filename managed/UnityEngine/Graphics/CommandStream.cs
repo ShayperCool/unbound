@@ -326,6 +326,7 @@ namespace Unbound.Runtime
         {
             U8(EndFrameOp);
             Flush();
+            FrameTimings.MarkGpuFrameSubmitted();
         }
 
         /// <summary>Draws go into <paramref name="color"/> (0: the screen) and its depth buffer

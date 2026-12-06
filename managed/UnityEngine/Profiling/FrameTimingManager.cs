@@ -22,9 +22,13 @@ namespace UnityEngine
     /// <summary>
     /// Frame timings as the Editor keeps them: always on ("FrameTimingManager is always active in
     /// development builds and the Unity Editor", Unity 6000.0 Manual), the last frames newest
-    /// first. Matches the Unity 6000.0.71f1 Linux Editor (OpenGLCore), tests/projects/asyncread:
-    /// timestamps in nanoseconds, no GPU frame time (the Manual lists GPU time as unsupported on
-    /// Linux OpenGL) and no present wait; macOS (Metal) is not measured.
+    /// first. Matches the Unity 6000.0.71f1 Linux Editor (OpenGLCore, tests/projects/asyncread:
+    /// nanosecond timers, no GPU frame time, no present wait, syncInterval = refresh rate) and the
+    /// Unity 6000.0.71f1 macOS Editor (Metal, tests/projects/macframetiming and
+    /// tests/projects/asyncread metal.jsonl: hardware Metal GPU frame time, CPU timer frequency
+    /// 999999999, GPU timer frequency 1000000000, GetVSyncsPerSecond returning the rounded refresh
+    /// rate, syncInterval = 1, cpuTimeFrameComplete = cpuTimePresentCalled, scales following
+    /// ScalableBufferManager).
     /// </summary>
     public static partial class FrameTimingManager
     {
@@ -45,11 +49,18 @@ namespace UnityEngine
         public static uint GetLatestTimings(uint numFrames, FrameTiming[] timings) =>
             Unbound.Runtime.FrameTimings.Engine.Latest(numFrames, timings);
 
-        public static float GetVSyncsPerSecond() => (float)Screen.currentResolution.refreshRateRatio.value;
+        public static float GetVSyncsPerSecond()
+        {
+            double rate = Screen.currentResolution.refreshRateRatio.value;
+            return Unbound.Runtime.FrameTimings.UseMetal ? MathF.Round((float)rate) : (float)rate;
+        }
 
         public static ulong GetGpuTimerFrequency() => Unbound.Runtime.FrameTimings.TimerFrequency;
 
-        public static ulong GetCpuTimerFrequency() => Unbound.Runtime.FrameTimings.TimerFrequency;
+        public static ulong GetCpuTimerFrequency() =>
+            Unbound.Runtime.FrameTimings.UseMetal
+                ? Unbound.Runtime.FrameTimings.MetalCpuTimerFrequency
+                : Unbound.Runtime.FrameTimings.TimerFrequency;
     }
 }
 
@@ -68,30 +79,64 @@ namespace Unbound.Runtime
         const int Withheld = FrameTimings.DelayFrames - 1;
 
         readonly FrameTiming[] m_Ring = new FrameTiming[FrameTimings.Capacity + Withheld];
+        readonly ulong[] m_GpuFrameIds = new ulong[FrameTimings.Capacity + Withheld];
+        readonly Func<ulong, ulong> m_ReadGpuFrameTimeNs;
         readonly object m_Lock = new object();
         int m_Count;
         int m_Next;
         bool m_InFrame;
         FrameTiming m_Current;
+        ulong m_CurrentGpuFrameId;
         ulong m_RenderStart;
+
+        internal FrameTimingRing(Func<ulong, ulong> readGpuFrameTimeNs = null)
+        {
+            m_ReadGpuFrameTimeNs = readGpuFrameTimeNs;
+        }
 
         static double Milliseconds(ulong from, ulong to) => to > from ? (to - from) / 1e6 : 0;
 
-        internal void BeginFrame(ulong now)
+        internal void BeginFrame(ulong now, float widthScale = 1f, float heightScale = 1f)
         {
             if (m_InFrame)
             {
                 m_Current.cpuFrameTime = Milliseconds(m_Current.frameStartTimestamp, now);
+                int matured = -1;
+                ulong maturedGpuFrameId = 0;
+                int nextAfterPush = (m_Next + 1) % m_Ring.Length;
+                int countAfterPush = m_Count < m_Ring.Length ? m_Count + 1 : m_Count;
+                if (countAfterPush > Withheld)
+                {
+                    matured = (nextAfterPush - 1 - Withheld + m_Ring.Length) % m_Ring.Length;
+                    // On frame 4->5 push, `matured` is already in m_Ring (pushed 3 frames ago).
+                    maturedGpuFrameId = matured == m_Next ? m_CurrentGpuFrameId : m_GpuFrameIds[matured];
+                }
+                double maturedGpuMs = 0;
+                if (maturedGpuFrameId != 0 && m_ReadGpuFrameTimeNs != null)
+                    maturedGpuMs = m_ReadGpuFrameTimeNs(maturedGpuFrameId) / 1e6;
                 lock (m_Lock)
                 {
                     m_Ring[m_Next] = m_Current;
-                    m_Next = (m_Next + 1) % m_Ring.Length;
-                    if (m_Count < m_Ring.Length) m_Count++;
+                    m_GpuFrameIds[m_Next] = m_CurrentGpuFrameId;
+                    m_Next = nextAfterPush;
+                    m_Count = countAfterPush;
+                    if (matured >= 0)
+                    {
+                        if (maturedGpuMs > 0) m_Ring[matured].gpuFrameTime = maturedGpuMs;
+                        m_GpuFrameIds[matured] = 0;
+                    }
                 }
             }
-            m_Current = new FrameTiming { frameStartTimestamp = now, widthScale = 1, heightScale = 1 };
+            m_Current = new FrameTiming { frameStartTimestamp = now, widthScale = widthScale, heightScale = heightScale };
+            m_CurrentGpuFrameId = 0;
             m_RenderStart = 0;
             m_InFrame = true;
+        }
+
+        /// <summary>Associates the current frame with a 1-based rendered GPU frame sequence number.</summary>
+        internal void MarkGpuFrameSubmitted(ulong gpuFrameId)
+        {
+            if (m_InFrame && gpuFrameId != 0) m_CurrentGpuFrameId = gpuFrameId;
         }
 
         /// <summary>The frame's rendering starts: its first submission.</summary>
@@ -109,10 +154,10 @@ namespace Unbound.Runtime
             m_RenderStart = 0;
         }
 
-        /// <summary>The frame's work is done and it is handed to the window. Without GPU
-        /// timestamps a frame completes at its present (Unity 6000.0 Manual, frame timing
-        /// manager).</summary>
-        internal void Present(ulong now, uint syncInterval)
+        /// <summary>The frame's work is done and it is handed to the window. On both Linux OpenGLCore
+        /// and macOS Metal in Unity 6000.0.71f1, <c>cpuTimeFrameComplete</c> equals
+        /// <c>cpuTimePresentCalled</c>.</summary>
+        internal void Present(ulong now, uint syncInterval, float widthScale = 1f, float heightScale = 1f)
         {
             if (!m_InFrame) return;
             if (m_Current.firstSubmitTimestamp == 0) m_Current.firstSubmitTimestamp = now;
@@ -120,6 +165,8 @@ namespace Unbound.Runtime
             m_Current.cpuTimeFrameComplete = now;
             m_Current.cpuMainThreadFrameTime = Milliseconds(m_Current.frameStartTimestamp, now);
             m_Current.syncInterval = syncInterval;
+            m_Current.widthScale = widthScale;
+            m_Current.heightScale = heightScale;
         }
 
         internal uint Latest(uint numFrames, FrameTiming[] timings)
@@ -149,19 +196,47 @@ namespace Unbound.Runtime
         /// <summary>Nanosecond timestamps (asyncread timing.cpuFrequency/gpuFrequency).</summary>
         internal const ulong TimerFrequency = 1_000_000_000;
 
-        internal static readonly FrameTimingRing Engine = new FrameTimingRing();
+        /// <summary>CPU timer frequency reported by the Unity 6000.0.71f1 macOS Metal Editor
+        /// (<c>(ulong)(1.0 / 1e-9)</c>; tests/projects/macframetiming, asyncread metal.jsonl).</summary>
+        internal const ulong MetalCpuTimerFrequency = 999_999_999;
+
+        /// <summary>Whether the active device and release family use the measured macOS Metal
+        /// frame-timing behaviour.</summary>
+        internal static bool UseMetal =>
+            Compat.FrameTimingMetalMeasured &&
+            GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal;
+
+        static ulong ReadGpuFrameTimeNs(ulong gpuFrameId) =>
+            UseMetal ? Native.GpuFrameTimeNs(gpuFrameId) : 0;
+
+        internal static readonly FrameTimingRing Engine = new FrameTimingRing(ReadGpuFrameTimeNs);
 
         static ulong Now() => (ulong)((double)Stopwatch.GetTimestamp() * TimerFrequency / Stopwatch.Frequency);
 
-        internal static void BeginFrame() => Engine.BeginFrame(Now());
+        internal static void BeginFrame()
+        {
+            if (UseMetal) Engine.BeginFrame(Now(), ScalableBufferManager.widthScaleFactor, ScalableBufferManager.heightScaleFactor);
+            else Engine.BeginFrame(Now());
+        }
+
+        internal static void MarkGpuFrameSubmitted()
+        {
+            if (UseMetal) Engine.MarkGpuFrameSubmitted(Native.GpuSubmittedFrameId());
+        }
 
         internal static void BeginRendering() => Engine.BeginRendering(Now());
 
         internal static void EndRendering() => Engine.EndRendering(Now());
 
-        /// <summary>The sync interval reads the refresh rate of <c>Screen.currentResolution</c>
-        /// in the measured Editor, whatever vSyncCount is (asyncread timing.vSync*). It is read
-        /// without warning: a game that never reads <c>Screen</c> gets no display warning.</summary>
-        internal static void Present() => Engine.Present(Now(), (uint)Math.Round(Screen.CurrentRefreshRateQuietly));
+        /// <summary>On macOS Metal (Unity 6000.0.71f1, tests/projects/macframetiming),
+        /// <c>syncInterval</c> is 1 regardless of <c>vSyncCount</c>. Elsewhere it reads the refresh
+        /// rate of <c>Screen.currentResolution</c> without warning (asyncread timing.vSync*).</summary>
+        internal static void Present()
+        {
+            if (UseMetal)
+                Engine.Present(Now(), 1u, ScalableBufferManager.widthScaleFactor, ScalableBufferManager.heightScaleFactor);
+            else
+                Engine.Present(Now(), (uint)Math.Round(Screen.CurrentRefreshRateQuietly));
+        }
     }
 }
