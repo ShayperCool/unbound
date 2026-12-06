@@ -430,11 +430,16 @@ namespace Unbound.Tests
                 buffer.UnlockBufferAfterWrite<int>(2);
                 asserts.Clear();
 
-                // Unmeasured release families do not log Metal's 6000.0 BeginWrite assertions.
+                // Unmeasured release families do not log Metal's 6000.0 BeginWrite assertions or
+                // read live uncommitted writes from Mirror while locked.
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
+                    var unmeasuredLocked = buffer.LockBufferForWrite<int>(0, 1);
+                    unmeasuredLocked[0] = 777;
+                    var sentinel = new[] { -3, -3, -3, -3, -3, -3, -3, -3 };
+                    buffer.GetData(sentinel);
+                    Assert.Equal(new[] { -3, -3, -3, -3, -3, -3, -3, -3 }, sentinel);
                     buffer.LockBufferForWrite<int>(8, 0);
-                    buffer.LockBufferForWrite<int>(0, 1);
                     buffer.UnlockBufferAfterWrite<int>(0);
                     Assert.Empty(asserts);
                 }
