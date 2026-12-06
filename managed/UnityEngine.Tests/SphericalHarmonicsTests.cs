@@ -116,5 +116,50 @@ namespace Unbound.Tests
                 RenderSettings.ambientMode = mode;
             }
         }
+        static void AssertCoefficientsExact(float[] expected, SphericalHarmonicsL2 sh)
+        {
+            for (int c = 0; c < 3; c++)
+                for (int i = 0; i < 9; i++)
+                    Assert.True(System.BitConverter.SingleToInt32Bits(expected[c * 9 + i]) == System.BitConverter.SingleToInt32Bits(sh[c, i]),
+                        $"[{c},{i}] expected {expected[c * 9 + i]:R} got {sh[c, i]:R}");
+        }
+
+        [Fact]
+        public void DirectionalLightAndTrilightAmbientMatchEditorBits()
+        {
+            var sh = new SphericalHarmonicsL2();
+            sh.AddDirectionalLight(new Vector3(0.36f, 0.48f, 0.8f), new Color(1f, 0.5f, 0.25f), 0.75f);
+            AssertCoefficientsExact(new[]
+            {
+                0.352941155f, 0.3388235f, 0.564705849f, 0.254117638f, 0.228705883f, 0.508235335f, 0.101470605f, 0.3811765f, -0.0333529375f,
+                0.176470578f, 0.169411749f, 0.282352924f, 0.127058819f, 0.114352942f, 0.254117668f, 0.0507353023f, 0.190588251f, -0.0166764688f,
+                0.08823529f, 0.0847058743f, 0.141176462f, 0.06352941f, 0.05717647f, 0.127058834f, 0.0253676511f, 0.0952941254f, -0.008338234f,
+            }, sh);
+
+            var mode = RenderSettings.ambientMode;
+            var sky = RenderSettings.ambientSkyColor;
+            var equator = RenderSettings.ambientEquatorColor;
+            var ground = RenderSettings.ambientGroundColor;
+            try
+            {
+                RenderSettings.ambientMode = AmbientMode.Trilight;
+                RenderSettings.ambientSkyColor = new Color(0.8f, 0.4f, 0.2f);
+                RenderSettings.ambientEquatorColor = new Color(0.1f, 0.5f, 0.3f);
+                RenderSettings.ambientGroundColor = new Color(0.05f, 0.1f, 0.6f);
+                AssertCoefficientsExact(new[]
+                {
+                    0.107975774f, 0.163269758f, 0, 0, 0, 0, -0.0153051512f, 0, -0.04591544f,
+                    0.1665093f, 0.0334343128f, 0, 0, 0, 0, 0.007426846f, 0, 0.0222805552f,
+                    0.107434578f, -0.07768748f, 0, 0, 0, 0, -0.005343065f, 0, -0.01602919f,
+                }, RenderSettings.ambientProbe);
+            }
+            finally
+            {
+                RenderSettings.ambientSkyColor = sky;
+                RenderSettings.ambientEquatorColor = equator;
+                RenderSettings.ambientGroundColor = ground;
+                RenderSettings.ambientMode = mode;
+            }
+        }
     }
 }

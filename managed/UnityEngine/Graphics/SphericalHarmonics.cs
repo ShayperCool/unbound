@@ -58,25 +58,84 @@ namespace UnityEngine.Rendering
             shb0 += color.b;
         }
 
+        // L2 real spherical harmonics basis scale factors and clamped-cosine normalization
+        // constants (matches the Unity 6000.0.71f1 Editor, tests/projects/lightprobes).
+        const float ShC0 = 0.282094806432724f;
+        const float ShC1 = 0.48860251903533936f;
+        const float ShC2 = 1.0925484895706177f;
+        const float ShC2Z = 0.946174681186676f;
+        const float ShC2ZOffset = -0.3333333432674408f;
+        const float ShC2XY = 0.5462742447853088f;
+        // pi * 16 / 17 in single precision.
+        const float DirectionalIrradianceScale = 2.9567930698394775f;
+
+        internal static ReadOnlySpan<float> NormalizationConstants => new float[]
+        {
+            0.2820947766304016f,
+            -0.3257349729537964f,
+            0.3257349729537964f,
+            -0.3257349729537964f,
+            0.27313709259033203f,
+            -0.27313709259033203f,
+            0.07884789258241653f,
+            -0.27313709259033203f,
+            0.13656854629516602f,
+        };
+
+        /// <summary>Evaluates the nine raw L2 spherical harmonics basis functions at direction
+        /// (<paramref name="x"/>, <paramref name="y"/>, <paramref name="z"/>) into
+        /// <paramref name="basis"/> without allocating.</summary>
+        internal static void EvaluateBasis(float x, float y, float z, Span<float> basis)
+        {
+            basis[0] = ShC0;
+            basis[1] = -y * ShC1;
+            basis[2] = z * ShC1;
+            basis[3] = -x * ShC1;
+            basis[4] = (x * y) * ShC2;
+            basis[5] = -(y * z) * ShC2;
+            basis[6] = (z * z + ShC2ZOffset) * ShC2Z;
+            basis[7] = -(x * z) * ShC2;
+            basis[8] = (x * x - y * y) * ShC2XY;
+        }
+
         /// <summary>A directional light's irradiance (the clamped cosine's bands π, 2π/3, π/4),
         /// normalized by 16/17 as Unity's are; the color counts twice its intensity.</summary>
         public void AddDirectionalLight(Vector3 direction, Color color, float intensity)
         {
-            var c = color * (2f * intensity);
-            const float k = 16f / 17f;
-            float x = direction.x, y = direction.y, z = direction.z;
-            float[] basis =
-            {
-                k / 4f, k / 2f * y, k / 2f * z, k / 2f * x,
-                k * 15f / 16f * x * y, k * 15f / 16f * y * z, k * 5f / 64f * (3f * z * z - 1f), k * 15f / 16f * x * z,
-                k * 15f / 64f * (x * x - y * y),
-            };
-            for (int i = 0; i < 9; i++)
-            {
-                this[0, i] += c.r * basis[i];
-                this[1, i] += c.g * basis[i];
-                this[2, i] += c.b * basis[i];
-            }
+            float scale = intensity * 2f;
+            float cr = (color.r * scale) * DirectionalIrradianceScale;
+            float cg = (color.g * scale) * DirectionalIrradianceScale;
+            float cb = (color.b * scale) * DirectionalIrradianceScale;
+            Span<float> basis = stackalloc float[9];
+            EvaluateBasis(direction.x, direction.y, direction.z, basis);
+            ReadOnlySpan<float> norm = NormalizationConstants;
+            shr0 += cr * (basis[0] * norm[0]);
+            shr1 += cr * (basis[1] * norm[1]);
+            shr2 += cr * (basis[2] * norm[2]);
+            shr3 += cr * (basis[3] * norm[3]);
+            shr4 += cr * (basis[4] * norm[4]);
+            shr5 += cr * (basis[5] * norm[5]);
+            shr6 += cr * (basis[6] * norm[6]);
+            shr7 += cr * (basis[7] * norm[7]);
+            shr8 += cr * (basis[8] * norm[8]);
+            shg0 += cg * (basis[0] * norm[0]);
+            shg1 += cg * (basis[1] * norm[1]);
+            shg2 += cg * (basis[2] * norm[2]);
+            shg3 += cg * (basis[3] * norm[3]);
+            shg4 += cg * (basis[4] * norm[4]);
+            shg5 += cg * (basis[5] * norm[5]);
+            shg6 += cg * (basis[6] * norm[6]);
+            shg7 += cg * (basis[7] * norm[7]);
+            shg8 += cg * (basis[8] * norm[8]);
+            shb0 += cb * (basis[0] * norm[0]);
+            shb1 += cb * (basis[1] * norm[1]);
+            shb2 += cb * (basis[2] * norm[2]);
+            shb3 += cb * (basis[3] * norm[3]);
+            shb4 += cb * (basis[4] * norm[4]);
+            shb5 += cb * (basis[5] * norm[5]);
+            shb6 += cb * (basis[6] * norm[6]);
+            shb7 += cb * (basis[7] * norm[7]);
+            shb8 += cb * (basis[8] * norm[8]);
         }
 
         public void Evaluate(Vector3[] directions, Color[] results)
@@ -88,14 +147,11 @@ namespace UnityEngine.Rendering
             for (int d = 0; d < directions.Length; d++)
             {
                 var n = directions[d];
-                float[] basis = { 1f, n.y, n.z, n.x, n.x * n.y, n.y * n.z, 3f * n.z * n.z - 1f, n.x * n.z, n.x * n.x - n.y * n.y };
-                float r = 0, g = 0, b = 0;
-                for (int i = 0; i < 9; i++)
-                {
-                    r += this[0, i] * basis[i];
-                    g += this[1, i] * basis[i];
-                    b += this[2, i] * basis[i];
-                }
+                float b1 = n.y, b2 = n.z, b3 = n.x;
+                float b4 = n.x * n.y, b5 = n.y * n.z, b6 = 3f * n.z * n.z - 1f, b7 = n.x * n.z, b8 = n.x * n.x - n.y * n.y;
+                float r = shr0 + shr1 * b1 + shr2 * b2 + shr3 * b3 + shr4 * b4 + shr5 * b5 + shr6 * b6 + shr7 * b7 + shr8 * b8;
+                float g = shg0 + shg1 * b1 + shg2 * b2 + shg3 * b3 + shg4 * b4 + shg5 * b5 + shg6 * b6 + shg7 * b7 + shg8 * b8;
+                float b = shb0 + shb1 * b1 + shb2 * b2 + shb3 * b3 + shb4 * b4 + shb5 * b5 + shb6 * b6 + shb7 * b7 + shb8 * b8;
                 results[d] = new Color(r, g, b, 1f);
             }
         }

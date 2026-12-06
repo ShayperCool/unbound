@@ -1806,14 +1806,24 @@ namespace UnityEngine
         {
             if (count == 0) return;
             m_Version++;
-            var arrays = new Vector4[7][];
-            for (int k = 0; k < 7; k++) arrays[k] = ProbeArray(s_ShArrayIds[k], count);
+            var a0 = ProbeArray(s_ShArrayIds[0], count);
+            var a1 = ProbeArray(s_ShArrayIds[1], count);
+            var a2 = ProbeArray(s_ShArrayIds[2], count);
+            var a3 = ProbeArray(s_ShArrayIds[3], count);
+            var a4 = ProbeArray(s_ShArrayIds[4], count);
+            var a5 = ProbeArray(s_ShArrayIds[5], count);
+            var a6 = ProbeArray(s_ShArrayIds[6], count);
             for (int i = 0; i < count; i++)
             {
                 lightProbes[sourceStart + i].ShaderConstants(out var ar, out var ag, out var ab, out var br, out var bg, out var bb, out var c);
-                Span<Vector4> values = stackalloc Vector4[] { ar, ag, ab, br, bg, bb, c };
-                for (int k = 0; k < 7; k++)
-                    if (destStart + i < arrays[k].Length) arrays[k][destStart + i] = values[k];
+                int dst = destStart + i;
+                if (dst < a0.Length) a0[dst] = ar;
+                if (dst < a1.Length) a1[dst] = ag;
+                if (dst < a2.Length) a2[dst] = ab;
+                if (dst < a3.Length) a3[dst] = br;
+                if (dst < a4.Length) a4[dst] = bg;
+                if (dst < a5.Length) a5[dst] = bb;
+                if (dst < a6.Length) a6[dst] = c;
             }
         }
 

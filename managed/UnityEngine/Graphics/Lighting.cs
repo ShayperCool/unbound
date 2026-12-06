@@ -1094,16 +1094,7 @@ namespace UnityEngine
                     {
                         var equator = s_AmbientEquator.linear;
                         var ground = s_AmbientGround.linear;
-                        var c0 = (sky + 4f * equator + ground) / 6f;
-                        var c1 = (sky - ground) * Mathf.Sqrt(2f / 27f);
-                        var curve = equator * 2f - sky - ground;
-                        for (int c = 0; c < 3; c++)
-                        {
-                            sh[c, 0] = c0[c];
-                            sh[c, 1] = c1[c];
-                            sh[c, 6] = curve[c] * (5f / 192f);
-                            sh[c, 8] = curve[c] * (5f / 64f);
-                        }
+                        ProjectTrilightAmbient(sky, equator, ground, ref sh);
                         break;
                     }
                     case AmbientMode.Custom:
@@ -1129,6 +1120,62 @@ namespace UnityEngine
                 AmbientChanged();
             }
         }
+        static void ProjectTrilightAmbient(Color sky, Color equator, Color ground, ref SphericalHarmonicsL2 sh)
+        {
+            // Projects a 2x2-texel cubemap (sky on +Y, ground on -Y, equator on +/-X and +/-Z)
+            // into L2 spherical harmonics with solid-angle texel weighting (matches the Unity
+            // 6000.0.71f1 Editor, tests/projects/lightprobes).
+            const float FourPi = 12.566370964050293f;
+            ProjectTrilightFace(equator, new Vector3(1f, 0f, 0f), new Vector3(0f, 0f, -1f), new Vector3(0f, -1f, 0f), FourPi, ref sh);
+            ProjectTrilightFace(equator, new Vector3(-1f, 0f, 0f), new Vector3(0f, 0f, 1f), new Vector3(0f, -1f, 0f), FourPi, ref sh);
+            ProjectTrilightFace(sky, new Vector3(0f, 1f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 0f, 1f), FourPi, ref sh);
+            ProjectTrilightFace(ground, new Vector3(0f, -1f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 0f, -1f), FourPi, ref sh);
+            ProjectTrilightFace(equator, new Vector3(0f, 0f, 1f), new Vector3(1f, 0f, 0f), new Vector3(0f, -1f, 0f), FourPi, ref sh);
+            ProjectTrilightFace(equator, new Vector3(0f, 0f, -1f), new Vector3(-1f, 0f, 0f), new Vector3(0f, -1f, 0f), FourPi, ref sh);
+        }
+
+        static void ProjectTrilightFace(Color color, Vector3 normal, Vector3 uAxis, Vector3 vAxis, float fourPi, ref SphericalHarmonicsL2 sh)
+        {
+            Span<float> basis = stackalloc float[9];
+            Span<float> accR = stackalloc float[9];
+            Span<float> accG = stackalloc float[9];
+            Span<float> accB = stackalloc float[9];
+            float weightSum = 0f;
+            for (int iy = 0; iy < 2; iy++)
+            {
+                float v = iy - 0.5f;
+                for (int ix = 0; ix < 2; ix++)
+                {
+                    float u = ix - 0.5f;
+                    float tmp = (u * u + 1f) + v * v;
+                    float w = 4f / (MathF.Sqrt(tmp) * tmp);
+                    weightSum += w;
+                    Vector3 d = (uAxis * u + normal) + vAxis * v;
+                    float len = MathF.Sqrt((d.x * d.x + d.y * d.y) + d.z * d.z);
+                    SphericalHarmonicsL2.EvaluateBasis(d.x / len, d.y / len, d.z / len, basis);
+                    float wr = color.r * w;
+                    float wg = color.g * w;
+                    float wb = color.b * w;
+                    for (int k = 0; k < 9; k++)
+                    {
+                        float bk = basis[k];
+                        accR[k] += wr * bk;
+                        accG[k] += wg * bk;
+                        accB[k] += wb * bk;
+                    }
+                }
+            }
+            float faceScale = (fourPi / weightSum) / 6f;
+            ReadOnlySpan<float> norm = SphericalHarmonicsL2.NormalizationConstants;
+            for (int k = 0; k < 9; k++)
+            {
+                float nk = norm[k];
+                sh[0, k] += (accR[k] * nk) * faceScale;
+                sh[1, k] += (accG[k] * nk) * faceScale;
+                sh[2, k] += (accB[k] * nk) * faceScale;
+            }
+        }
+
         public static Color subtractiveShadowColor { get => s_SubtractiveShadowColor; set => s_SubtractiveShadowColor = value; }
         public static Material skybox { get => s_Skybox; set => s_Skybox = value; }
         /// <summary>The light the lighting settings name as the sun (a script's or the scene's),
