@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 from ctypes import Structure, c_bool, c_double, c_int32, c_void_p
+import json
 import math
 import os
 from pathlib import Path
@@ -301,13 +302,43 @@ def verify_cg_trace(lines):
                     )
     if unlocked_warps < 4:
         failures.append(f'cg-trace: expected at least 4 unlocked warps, got {unlocked_warps} (events={events!r})')
-    if locked_warps < 2:
-        failures.append(f'cg-trace: expected at least 2 locked warps while disassociated, got {locked_warps} (events={events!r})')
+    if locked_warps < 3:
+        failures.append(f'cg-trace: expected at least 3 locked warps while disassociated, got {locked_warps} (events={events!r})')
     if not locked:
         failures.append(f'cg-trace: cursor was not disassociated at before_unlock marker (events={events!r})')
     if 'assoc 1' not in after_unlock:
         failures.append(f'cg-trace: expected assoc 1 after before_unlock marker, got {after_unlock!r}')
     return failures
+
+
+def read_candidate(path):
+    """Read a JSONL capture without hiding concurrent failures behind an incomplete-capture error."""
+    records = {}
+    errors = []
+    rows = []
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except OSError as error:
+        return None, [f'could not read {path}: {error}']
+    for line_no, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as error:
+            errors.append(f'line {line_no}: invalid JSON: {error}')
+            continue
+        if not isinstance(row, dict) or 'k' not in row or 'v' not in row:
+            errors.append(f'line {line_no}: malformed record {row!r}')
+            continue
+        key = row['k']
+        if key in records:
+            errors.append(f'{key}: duplicate record')
+        records[key] = row['v']
+        rows.append(row)
+    if not rows or rows[-1] != {'k': 'complete', 'v': True}:
+        errors.append('incomplete capture')
+    return records, errors
 
 
 def verify_host_capture(actual):
@@ -324,9 +355,11 @@ def verify_host_capture(actual):
         'lockedMotion.warped.legacy', 'lockedMotion.warped.mouse', 'lockedMotion.warped.delta', 'lockedMotion.warped.legacyDelta', 'lockedMotion.warped.lock',
         'lockedMotion.after.lock', 'lockedMotion.after.legacy', 'lockedMotion.after.mouse', 'lockedMotion.after.delta', 'lockedMotion.after.legacyDelta',
         'lockedMotion.second.delta', 'lockedMotion.second.legacyDelta',
-        'hostVerify.logs',
+        'lockedMotion.zeroEvent.delta', 'lockedMotion.zeroEvent.legacyDelta',
+        'lockedMotion.afterZero.delta', 'lockedMotion.afterZero.legacyDelta',
+        'hostVerify.logs', 'complete',
     ]
-    allowed = set(required) | {'complete'}
+    allowed = set(required)
     for key in required:
         if key not in actual:
             failures.append(f'host-verify: {key}: missing')
@@ -357,9 +390,12 @@ def verify_host_capture(actual):
         if not _is_vec2(screen) or screen[0] <= 0 or screen[1] <= 0:
             failures.append(f'host-verify: invalid hidpi.screen {screen!r}')
         elif scale_ok:
-            expected_screen = [round(640 * scale), round(360 * scale)]
-            if screen != expected_screen:
-                failures.append(f'host-verify: hidpi.screen: expected {expected_screen}, got {screen}')
+            # `--size 640x360` requests physical pixels: launching directly on a Retina display
+            # keeps `[640, 360]`, whereas launching on 1x and moving to a `scale`x display scales
+            # the window's physical pixels to `[round(640 * scale), round(360 * scale)]`.
+            valid_screens = ([640, 360], [round(640 * scale), round(360 * scale)])
+            if screen not in valid_screens:
+                failures.append(f'host-verify: hidpi.screen: expected one of {valid_screens}, got {screen}')
 
     targets = {'in1': [120, 80], 'in2': [240, 140], 'outNegX': [-40, 80]}
     for name, expected in targets.items():
@@ -415,6 +451,21 @@ def verify_host_capture(actual):
                     f'host-verify: {key}: expected {expected_unlocked_delta}, got {actual[key]}'
                 )
 
+    # Single zero-delta native NSEvent after locked warp (200, 110) -> (140, 80) subtracts
+    # Quartz jump (-60/scale, +30/scale), yielding Unity delta (+60/scale, +30/scale).
+    for dkey in ('delta', 'legacyDelta'):
+        key = f'lockedMotion.zeroEvent.{dkey}'
+        if key in actual and not _is_vec2(actual[key]):
+            failures.append(f'host-verify: malformed {key}={actual[key]!r}')
+    if scale_ok:
+        expected_zero_event = [round(60.0 / scale), round(30.0 / scale)]
+        for dkey in ('delta', 'legacyDelta'):
+            key = f'lockedMotion.zeroEvent.{dkey}'
+            if key in actual and _is_vec2(actual[key]) and actual[key] != expected_zero_event:
+                failures.append(
+                    f'host-verify: {key}: expected {expected_zero_event}, got {actual[key]}'
+                )
+
     exact_checks = [
         ('confinedWarp.lock', 2),
         ('confinedWarp.legacy', [180, 100]),
@@ -434,12 +485,38 @@ def verify_host_capture(actual):
         ('lockedMotion.after.legacyDelta', [12, 7]),
         ('lockedMotion.second.delta', [5, 3]),
         ('lockedMotion.second.legacyDelta', [5, 3]),
+        ('lockedMotion.afterZero.delta', [7, 4]),
+        ('lockedMotion.afterZero.legacyDelta', [7, 4]),
         ('hostVerify.logs', []),
     ]
     for key, expected in exact_checks:
         if key in actual and actual[key] != expected:
             failures.append(f'host-verify: {key}: expected {expected!r}, got {actual[key]!r}')
     return failures
+
+
+def evaluate_windowed_capture(reference, path):
+    actual, read_errors = read_candidate(path)
+    if actual is None:
+        return None, read_errors
+    failures = [f'parity: {err}' for err in read_errors]
+    failures.extend(compare_windowed(reference, actual))
+    return actual, failures
+
+
+def evaluate_host_capture(path, trace_log=None):
+    actual, read_errors = read_candidate(path)
+    if actual is None:
+        return None, read_errors
+    failures = [f'host-verify: {err}' for err in read_errors]
+    failures.extend(verify_host_capture(actual))
+    if trace_log is not None:
+        trace_path = Path(trace_log)
+        if trace_path.is_file():
+            failures.extend(verify_cg_trace(trace_path.read_text(encoding='utf-8').splitlines()))
+        else:
+            failures.append('cg-trace: missing cg-trace.log')
+    return actual, failures
 
 
 def run_engine(cli, mode_label='windowed', extra_env=None, trace_cg=False):
@@ -461,12 +538,8 @@ def run_engine(cli, mode_label='windowed', extra_env=None, trace_cg=False):
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=REPO)
     if result.returncode:
         print(f'FAIL {mode_label}: engine exit {result.returncode}, see {out / "unbound.log"}')
-        return None, out, trace_log
-    try:
-        return read(out / OUT), out, trace_log
-    except (OSError, ValueError, KeyError) as error:
-        print(f'FAIL {mode_label}: invalid capture: {error} ({out})')
-        return None, out, trace_log
+        return result.returncode, out, trace_log
+    return 0, out, trace_log
 
 
 def check(cli):
@@ -478,40 +551,46 @@ def check(cli):
     total_records = len(ref)
     total_failures = 0
     try:
-        actual, out, _ = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
-        if actual is None:
+        rc, out, _ = run_engine(cli, 'windowed', {'INPUTPLATFORM_MAC_WARP': '1'})
+        if rc != 0:
             total_failures += len(ref)
         else:
-            failures = compare_windowed(ref, actual)
-            for failure in failures:
-                print(f'FAIL {failure}')
-            total_failures += len(failures)
-            print(f'[parity] {len(ref) - len(failures)}/{len(ref)} records match; {len(failures)} failures; {out}')
+            actual, failures = evaluate_windowed_capture(ref, out / OUT)
+            if actual is None:
+                for failure in failures:
+                    print(f'FAIL {failure}')
+                total_failures += len(ref)
+            else:
+                for failure in failures:
+                    print(f'FAIL {failure}')
+                total_failures += len(failures)
+                print(f'[parity] {max(0, len(ref) - len(failures))}/{len(ref)} records match; {len(failures)} failures; {out}')
 
-        host_actual, host_out, trace_log = run_engine(
+        host_rc, host_out, trace_log = run_engine(
             cli, 'host-verify', {'INPUTPLATFORM_MAC_WARP_HOST_VERIFY': '1'}, trace_cg=True
         )
-        host_checks = 42
+        host_checks = 46
         total_records += host_checks
-        if host_actual is None:
+        if host_rc != 0:
             total_failures += host_checks
         else:
-            host_failures = verify_host_capture(host_actual)
-            if trace_log is not None and trace_log.is_file():
-                host_failures.extend(verify_cg_trace(trace_log.read_text(encoding='utf-8').splitlines()))
+            host_actual, host_failures = evaluate_host_capture(host_out / OUT, trace_log=trace_log)
+            if host_actual is None:
+                for failure in host_failures:
+                    print(f'FAIL {failure}')
+                total_failures += host_checks
             else:
-                host_failures.append('cg-trace: missing cg-trace.log')
-            for failure in host_failures:
-                print(f'FAIL {failure}')
-            total_failures += len(host_failures)
-            scale = host_actual.get('hidpi.scale')
-            print(
-                f'[host-verify scale={scale}] {host_checks - len(host_failures)}/{host_checks} checks match; '
-                f'{len(host_failures)} failures; {host_out}'
-            )
+                for failure in host_failures:
+                    print(f'FAIL {failure}')
+                total_failures += len(host_failures)
+                scale = host_actual.get('hidpi.scale')
+                print(
+                    f'[host-verify scale={scale}] {max(0, host_checks - len(host_failures))}/{host_checks} checks match; '
+                    f'{len(host_failures)} failures; {host_out}'
+                )
     finally:
         restore_macos_cursor(saved)
-    print(f'{total_records - total_failures}/{total_records} records match; {total_failures} failures')
+    print(f'{max(0, total_records - total_failures)}/{total_records} records match; {total_failures} failures')
     return int(bool(total_failures))
 
 
