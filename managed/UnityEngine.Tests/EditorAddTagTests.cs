@@ -342,6 +342,173 @@ namespace UnityEngine.Tests
             });
         }
 
+        [Fact]
+        public void TagHandleAndReAddAfterRemoveTagMatchMeasured6000AndFallbackOnUnmeasured()
+        {
+            WithTagManager("  tags:\n  - Alpha\n  - Beta\n  - Gamma\n", (_, _) =>
+            {
+                var priorTags = InternalEditorUtility.tags;
+                Unbound.Runtime.TagManager.SetProjectTags(new[] { "Alpha", "Beta", "Gamma" }, replace: true);
+                var goU = new GameObject("TH_U");
+                var goP = new GameObject("TH_P") { tag = "Player" };
+                var goA = new GameObject("TH_A") { tag = "Alpha" };
+                var goB = new GameObject("TH_B") { tag = "Beta" };
+                var goC = new GameObject("TH_C") { tag = "Gamma" };
+                var goDead = new GameObject("TH_Dead") { tag = "Alpha" };
+                try
+                {
+                    TagHandle defH = default;
+                    var hU = TagHandle.GetExistingTag("Untagged");
+                    var hP = TagHandle.GetExistingTag("Player");
+                    var hA = TagHandle.GetExistingTag("Alpha");
+                    var hB = TagHandle.GetExistingTag("Beta");
+                    var hC = TagHandle.GetExistingTag("Gamma");
+
+                    Assert.Equal("Untagged", defH.ToString());
+                    Assert.True(defH.Equals(hU));
+                    Assert.True(goU.CompareTag(defH));
+                    Assert.False(goA.CompareTag(defH));
+                    Assert.Equal("Tag: MissingTag is not defined.", Assert.Throws<UnityException>(() => TagHandle.GetExistingTag("MissingTag")).Message);
+                    Assert.Equal("Tag: tag name is null or empty.", Assert.Throws<ArgumentException>(() => TagHandle.GetExistingTag("")).Message);
+                    Assert.Equal("Tag: tag name is null or empty.", Assert.Throws<ArgumentException>(() => TagHandle.GetExistingTag(null)).Message);
+
+                    // Worker thread checks for TagHandle.GetExistingTag, ToString, and CompareTag(TagHandle).
+                    var mainThread = typeof(PlayerLoopDriver).GetField("s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                    var prevMain = mainThread.GetValue(null);
+                    mainThread.SetValue(null, Environment.CurrentManagedThreadId);
+                    try
+                    {
+                        Exception exGet = null, exStr = null, exCmp = null;
+                        var worker = new System.Threading.Thread(() =>
+                        {
+                            try { TagHandle.GetExistingTag("Alpha"); } catch (Exception e) { exGet = e; }
+                            try { _ = hA.ToString(); } catch (Exception e) { exStr = e; }
+                            try { _ = goA.CompareTag(hA); } catch (Exception e) { exCmp = e; }
+                        });
+                        worker.Start();
+                        Assert.True(worker.Join(TimeSpan.FromSeconds(10)));
+                        Assert.Contains("ExtractTagThrowing can only be called from the main thread.", Assert.IsType<UnityException>(exGet).Message);
+                        Assert.Contains("TagToString can only be called from the main thread.", Assert.IsType<UnityException>(exStr).Message);
+                        Assert.Contains("CompareTagHandle_Internal can only be called from the main thread.", Assert.IsType<UnityException>(exCmp).Message);
+                    }
+                    finally
+                    {
+                        mainThread.SetValue(null, prevMain);
+                    }
+
+                    // Destroyed GameObject throws MissingReferenceException on CompareTag(TagHandle) in measured mode.
+                    Object.DestroyImmediate(goDead);
+                    Assert.Throws<MissingReferenceException>(() => goDead.CompareTag(hA));
+
+                    // Removing Beta keeps cached TagHandle index matching goB while ToString returns "" and tag returns "Undefined".
+                    InternalEditorUtility.RemoveTag("Beta");
+                    Assert.Equal("", hB.ToString());
+                    Assert.Equal("Undefined", goB.tag);
+                    Assert.True(goB.CompareTag(hB));
+                    Assert.True(goB.transform.CompareTag(hB));
+                    Assert.False(goB.CompareTag(hA));
+                    Assert.False(goB.CompareTag(defH));
+                    Assert.Throws<UnityException>(() => TagHandle.GetExistingTag("Beta"));
+                    Assert.True(hC.Equals(TagHandle.GetExistingTag("Gamma")));
+
+                    // Adding a different tag or re-adding Beta allocates a new tag index without reviving goB.
+                    InternalEditorUtility.AddTag("Epsilon");
+                    var hE = TagHandle.GetExistingTag("Epsilon");
+                    Assert.False(hB.Equals(hE));
+                    Assert.Equal("Undefined", goB.tag);
+                    Assert.False(goB.CompareTag("Epsilon"));
+                    Assert.False(goB.CompareTag(hE));
+                    Assert.True(goB.CompareTag(hB));
+
+                    InternalEditorUtility.AddTag("Beta");
+                    var hB2 = TagHandle.GetExistingTag("Beta");
+                    Assert.False(hB.Equals(hB2));
+                    Assert.Equal("Undefined", goB.tag);
+                    Assert.False(goB.CompareTag("Beta"));
+                    Assert.False(goB.CompareTag(hB2));
+                    Assert.True(goB.CompareTag(hB));
+                    Assert.Null(GameObject.FindWithTag("Beta"));
+
+                    goB.tag = "Beta";
+                    Assert.Equal("Beta", goB.tag);
+                    Assert.True(goB.CompareTag("Beta"));
+                    Assert.False(goB.CompareTag(hB));
+                    Assert.True(goB.CompareTag(hB2));
+                    Assert.Same(goB, GameObject.FindWithTag("Beta"));
+
+                    // Built-in removal restores canonical index on SaveAssets.
+                    InternalEditorUtility.RemoveTag("Player");
+                    Assert.Equal("Undefined", goP.tag);
+                    Assert.Equal("", hP.ToString());
+                    Assert.True(goP.CompareTag(hP));
+                    AssetDatabase.SaveAssets();
+                    Assert.Equal("Player", goP.tag);
+                    Assert.Equal("Player", hP.ToString());
+                    Assert.True(hP.Equals(TagHandle.GetExistingTag("Player")));
+                    Assert.True(goP.CompareTag(hP));
+
+                    // SaveAssets compacts custom tags densely from 20000; tail and full removals reuse next index.
+                    foreach (var t in InternalEditorUtility.tags)
+                        if (Array.IndexOf(new[] { "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController" }, t) < 0)
+                            InternalEditorUtility.RemoveTag(t);
+                    AssetDatabase.SaveAssets();
+                    InternalEditorUtility.AddTag("T0");
+                    InternalEditorUtility.AddTag("T1");
+                    InternalEditorUtility.AddTag("T2");
+                    AssetDatabase.SaveAssets();
+                    var g0 = new GameObject("C0") { tag = "T0" };
+                    var g1 = new GameObject("C1") { tag = "T1" };
+                    var g2 = new GameObject("C2") { tag = "T2" };
+                    var t1H = TagHandle.GetExistingTag("T1");
+                    var t2H = TagHandle.GetExistingTag("T2");
+                    try
+                    {
+                        InternalEditorUtility.RemoveTag("T1");
+                        AssetDatabase.SaveAssets();
+                        Assert.Equal("T0", g0.tag);
+                        Assert.Equal("T2", g1.tag);
+                        Assert.Equal("Undefined", g2.tag);
+                        Assert.True(t1H.Equals(TagHandle.GetExistingTag("T2")));
+                        Assert.True(g2.CompareTag(t2H));
+
+                        InternalEditorUtility.AddTag("T3");
+                        var t3H = TagHandle.GetExistingTag("T3");
+                        Assert.Equal("T3", g2.tag);
+                        Assert.True(t2H.Equals(t3H));
+
+                        InternalEditorUtility.RemoveTag("T3");
+                        InternalEditorUtility.AddTag("T4");
+                        Assert.Equal("T4", g2.tag);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(g0);
+                        Object.DestroyImmediate(g1);
+                        Object.DestroyImmediate(g2);
+                    }
+
+                    // Unmeasured release family preserves prior TagHandle exception type and CompareTag fallback.
+                    using (TestRelease.Pin(TestRelease.Unmeasured))
+                    {
+                        Assert.Equal("Tag \"NoSuchTag\" is not defined.", Assert.Throws<ArgumentException>(() => TagHandle.GetExistingTag("NoSuchTag")).Message);
+                        var uH = TagHandle.GetExistingTag("T0");
+                        Assert.Equal("T0", uH.ToString());
+                        Assert.False(goDead.CompareTag(uH));
+                    }
+                }
+                finally
+                {
+                    Object.DestroyImmediate(goU);
+                    Object.DestroyImmediate(goP);
+                    Object.DestroyImmediate(goA);
+                    Object.DestroyImmediate(goB);
+                    Object.DestroyImmediate(goC);
+                    if (goDead != null) Object.DestroyImmediate(goDead);
+                    Unbound.Runtime.TagManager.SetProjectTags(priorTags, replace: true);
+                }
+            });
+        }
+
         static void CheckRemoveDiagnostic(string tag, string context)
         {
             string reason = "UnityEditorInternal.InternalEditorUtility.RemoveTag: " + context;
