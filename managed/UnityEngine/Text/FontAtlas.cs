@@ -930,6 +930,8 @@ namespace Unbound.Runtime
 
         static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
+            if (Compat.AssetPostprocessorParityMeasured)
+                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "font", info.Guid);
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
             var source = NativeGlyphSource.Open(new { guid = info.Guid });
             if (source == null) throw new InvalidOperationException("the font could not be opened");

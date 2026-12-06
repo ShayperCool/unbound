@@ -47,6 +47,10 @@ namespace UnityEditor
         static List<(int, Type, MethodInfo)> AssignHooks => AssetPostprocessing.Hooks("OnAssignMaterialModel", typeof(Material), typeof(Renderer));
         static List<(int, Type, MethodInfo)> MaterialHooks => AssetPostprocessing.Hooks("OnPostprocessMaterial", typeof(Material));
         static List<(int, Type, MethodInfo)> UserPropertyHooks => AssetPostprocessing.Hooks("OnPostprocessGameObjectWithUserProperties", typeof(GameObject), typeof(string[]), typeof(object[]));
+        static List<(int, Type, MethodInfo)> CameraDescriptionHooks => AssetPostprocessing.Hooks("OnPreprocessCameraDescription", typeof(CameraDescription), typeof(Camera), typeof(AnimationClip[]));
+        static List<(int, Type, MethodInfo)> LightDescriptionHooks => AssetPostprocessing.Hooks("OnPreprocessLightDescription", typeof(LightDescription), typeof(Light), typeof(AnimationClip[]));
+        static List<(int, Type, MethodInfo)> AnimatedUserPropertyHooks => AssetPostprocessing.Hooks("OnPostprocessGameObjectWithAnimatedUserProperties", typeof(GameObject), typeof(EditorCurveBinding[]));
+        static List<(int, Type, MethodInfo)> PreprocessAnimationHooks => AssetPostprocessing.Hooks("OnPreprocessAnimation");
         static List<(int, Type, MethodInfo)> AnimationHooks => AssetPostprocessing.Hooks("OnPostprocessAnimation", typeof(GameObject), typeof(AnimationClip));
         static List<(int, Type, MethodInfo)> ModelHooks => AssetPostprocessing.Hooks("OnPostprocessModel", typeof(GameObject));
         static List<(int, Type, MethodInfo)> PrefabHooks => AssetPostprocessing.Hooks("OnPostprocessPrefab", typeof(GameObject));
@@ -54,7 +58,12 @@ namespace UnityEditor
         /// <summary>Whether the postprocessors change model imports.</summary>
         internal static bool Models =>
             MeshHierarchyHooks.Count > 0 || AssignHooks.Count > 0 || MaterialHooks.Count > 0 || UserPropertyHooks.Count > 0
-            || AnimationHooks.Count > 0 || ModelHooks.Count > 0;
+            || AnimationHooks.Count > 0 || ModelHooks.Count > 0
+            || (Compat.AssetPostprocessorParityMeasured && (
+                CameraDescriptionHooks.Count > 0
+                || LightDescriptionHooks.Count > 0
+                || AnimatedUserPropertyHooks.Count > 0
+                || PreprocessAnimationHooks.Count > 0));
 
         /// <summary>Whether the postprocessors change prefab imports.</summary>
         internal static bool Prefabs => PrefabHooks.Count > 0;
@@ -244,12 +253,26 @@ namespace UnityEditor
 
         // ------------------------------------------------------------------ models
 
+        sealed class AnimatedUserPropEntry
+        {
+            internal GameObject GameObject;
+            internal string Take;
+            internal string Name;
+            internal Keyframe[] Keys;
+        }
+
         sealed class ModelPass
         {
             internal ImportSession Session;
             internal bool Legacy;
             internal readonly Dictionary<GameObject, (string[], object[])> UserProperties =
                 new Dictionary<GameObject, (string[], object[])>(ReferenceEqualityComparer.Instance);
+            internal readonly Dictionary<GameObject, NodeDescriptionStore> Cameras =
+                new Dictionary<GameObject, NodeDescriptionStore>(ReferenceEqualityComparer.Instance);
+            internal readonly Dictionary<GameObject, NodeDescriptionStore> Lights =
+                new Dictionary<GameObject, NodeDescriptionStore>(ReferenceEqualityComparer.Instance);
+            internal readonly List<AnimatedUserPropEntry> AnimatedUserProperties = new List<AnimatedUserPropEntry>();
+            internal readonly List<GameObject> FileOrder = new List<GameObject>();
             internal readonly Dictionary<Transform, List<Transform>> FileChildren =
                 new Dictionary<Transform, List<Transform>>(ReferenceEqualityComparer.Instance);
             /// <summary>The model's own materials as read (copies), the slots' temporaries start
@@ -284,10 +307,43 @@ namespace UnityEditor
                 }
                 pass.UserProperties[go] = (names.ToArray(), values.ToArray());
             }
+            if (Compat.AssetPostprocessorParityMeasured)
+            {
+                if (json.TryGetProperty("cameras", out var cameras) && cameras.ValueKind == JsonValueKind.Array)
+                    foreach (var c in cameras.EnumerateArray())
+                        if (ById(c.GetProperty("gameObject").GetString()) is GameObject go)
+                            pass.Cameras[go] = NodeDescriptionStore.FromJson(c.GetProperty("description"));
+                if (json.TryGetProperty("lights", out var lights) && lights.ValueKind == JsonValueKind.Array)
+                    foreach (var l in lights.EnumerateArray())
+                        if (ById(l.GetProperty("gameObject").GetString()) is GameObject go)
+                            pass.Lights[go] = NodeDescriptionStore.FromJson(l.GetProperty("description"));
+                if (json.TryGetProperty("animatedUserProperties", out var animProps) && animProps.ValueKind == JsonValueKind.Array)
+                    foreach (var ap in animProps.EnumerateArray())
+                    {
+                        var go = ById(ap.GetProperty("gameObject").GetString());
+                        if (go == null) continue;
+                        var keyArr = ap.GetProperty("keys");
+                        var keys = new Keyframe[keyArr.GetArrayLength()];
+                        int ki = 0;
+                        foreach (var k in keyArr.EnumerateArray())
+                            keys[ki++] = new Keyframe(k[0].GetSingle(), k[1].GetSingle(), k[2].GetSingle(), k[3].GetSingle());
+                        pass.AnimatedUserProperties.Add(new AnimatedUserPropEntry
+                        {
+                            GameObject = go,
+                            Take = ap.GetProperty("take").GetString() ?? "",
+                            Name = ap.GetProperty("name").GetString() ?? "",
+                            Keys = keys,
+                        });
+                    }
+            }
             // The file's order of the nodes: the children's order while the callbacks run.
             var rank = new Dictionary<Transform, int>(ReferenceEqualityComparer.Instance);
             foreach (var id in json.GetProperty("fileOrder").EnumerateArray())
-                if (ById(id.GetString()) is GameObject go) rank[go.transform] = rank.Count;
+                if (ById(id.GetString()) is GameObject go)
+                {
+                    rank[go.transform] = rank.Count;
+                    pass.FileOrder.Add(go);
+                }
             foreach (var t in root.GetComponentsInChildren<Transform>(true))
             {
                 var children = new List<Transform>(t.m_Children);
@@ -329,9 +385,29 @@ namespace UnityEditor
                     foreach (var t in added) t.SetParentRaw(root.transform);
                 }
             }
-            foreach (var o in new List<Object>(file.Objects.Values))
-                if (o is AnimationClip clip && !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
-                    AssetPostprocessorHooks.Run(AnimationHooks, session, new object[] { root, clip });
+            if (Compat.AssetPostprocessorParityMeasured)
+            {
+                bool importAnim = session.Importer is ModelImporter mi
+                    && mi.importAnimation
+                    && mi.animationType != ModelImporterAnimationType.None;
+                if (importAnim)
+                {
+                    var resolvedBindings = RunAnimatedUserProperties(pass, session);
+                    AssetPostprocessorHooks.Run(PreprocessAnimationHooks, session, Array.Empty<object>());
+                    if (AssetPostprocessing.PersistImporterEdits(file.Path, file.Guid, session.Importer, warnIfLoaded: false))
+                        AssetDatabaseRuntime.ReloadModelClips(file);
+                    AttachAnimatedUserPropertyCurves(file, session, pass, resolvedBindings);
+                    foreach (var o in new List<Object>(file.Objects.Values))
+                        if (o is AnimationClip clip && !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
+                            AssetPostprocessorHooks.Run(AnimationHooks, session, new object[] { root, clip });
+                }
+            }
+            else
+            {
+                foreach (var o in new List<Object>(file.Objects.Values))
+                    if (o is AnimationClip clip && !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
+                        AssetPostprocessorHooks.Run(AnimationHooks, session, new object[] { root, clip });
+            }
             AssetPostprocessorHooks.Run(ModelHooks, session, new object[] { root });
 
             // A model material no slot uses is made as reading it without postprocessors makes it.
@@ -372,9 +448,74 @@ namespace UnityEditor
             }
             if (go != null && pass.UserProperties.TryGetValue(go, out var properties))
                 AssetPostprocessorHooks.Run(UserPropertyHooks, pass.Session, new object[] { go, properties.Item1, properties.Item2 });
+            if (Compat.AssetPostprocessorParityMeasured && go != null)
+            {
+                if (pass.Cameras.TryGetValue(go, out var camStore) && go.GetComponent<Camera>() is Camera cam)
+                {
+                    using var desc = new CameraDescription(camStore);
+                    AssetPostprocessorHooks.Run(CameraDescriptionHooks, pass.Session, new object[] { desc, cam, Array.Empty<AnimationClip>() });
+                }
+                if (pass.Lights.TryGetValue(go, out var lightStore) && go.GetComponent<Light>() is Light light)
+                {
+                    using var desc = new LightDescription(lightStore);
+                    AssetPostprocessorHooks.Run(LightDescriptionHooks, pass.Session, new object[] { desc, light, Array.Empty<AnimationClip>() });
+                }
+            }
             if (pass.FileChildren.TryGetValue(t, out var children))
                 foreach (var child in children)
                     if (child != null) Visit(pass, child);
+        }
+
+        static Dictionary<(GameObject, string), EditorCurveBinding> RunAnimatedUserProperties(ModelPass pass, ImportSession session)
+        {
+            var resolved = new Dictionary<(GameObject, string), EditorCurveBinding>();
+            if (pass.AnimatedUserProperties.Count == 0) return resolved;
+            var byGo = new Dictionary<GameObject, List<string>>(ReferenceEqualityComparer.Instance);
+            foreach (var entry in pass.AnimatedUserProperties)
+            {
+                if (entry.GameObject == null) continue;
+                if (!byGo.TryGetValue(entry.GameObject, out var names))
+                    byGo[entry.GameObject] = names = new List<string>();
+                if (!names.Contains(entry.Name)) names.Add(entry.Name);
+            }
+            var hooks = AnimatedUserPropertyHooks;
+            foreach (var go in pass.FileOrder)
+            {
+                if (go == null || !byGo.TryGetValue(go, out var names)) continue;
+                var bindings = new EditorCurveBinding[names.Count];
+                for (int i = 0; i < names.Count; i++)
+                    bindings[i] = EditorCurveBinding.FloatCurve("", typeof(Animator), names[i]);
+                if (hooks.Count > 0)
+                    AssetPostprocessorHooks.Run(hooks, session, new object[] { go, bindings });
+                for (int i = 0; i < names.Count; i++)
+                    resolved[(go, names[i])] = bindings[i];
+            }
+            return resolved;
+        }
+
+        static void AttachAnimatedUserPropertyCurves(LoadedFile file, ImportSession session, ModelPass pass,
+            Dictionary<(GameObject, string), EditorCurveBinding> resolvedBindings)
+        {
+            if (pass.AnimatedUserProperties.Count == 0 || resolvedBindings.Count == 0) return;
+            var clipToTake = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (session.Importer is ModelImporter mi)
+            {
+                foreach (var c in mi.clipAnimations)
+                    if (!string.IsNullOrEmpty(c.name) && !string.IsNullOrEmpty(c.takeName))
+                        clipToTake[c.name] = c.takeName;
+            }
+            foreach (var o in file.Objects.Values)
+            {
+                if (o is not AnimationClip clip || clip.name.StartsWith("__preview__", StringComparison.Ordinal)) continue;
+                string take = clipToTake.TryGetValue(clip.name, out var mapped) ? mapped : clip.name;
+                foreach (var entry in pass.AnimatedUserProperties)
+                {
+                    if (entry.Take != take || entry.GameObject == null) continue;
+                    if (!resolvedBindings.TryGetValue((entry.GameObject, entry.Name), out var binding)) continue;
+                    if (binding.type == null || string.IsNullOrEmpty(binding.propertyName)) continue;
+                    AnimationUtility.SetEditorCurve(clip, binding, new AnimationCurve(entry.Keys));
+                }
+            }
         }
 
         /// <summary>A renderer slot's material after the import's callbacks.</summary>

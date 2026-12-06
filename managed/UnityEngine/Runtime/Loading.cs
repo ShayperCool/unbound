@@ -2492,10 +2492,11 @@ namespace Unbound.Runtime
             }
             ImportedInSession(guid);
             UnityEditor.AssetPostprocessing.ForgetPreprocessed(loaded.Path);
-            // A loaded imported 2D texture: the new import (its texels, what its postprocessors set)
-            // is made under its renderer handle, which materials and sprites bind.
+            // A loaded imported 2D (or layered) texture: the new import (its texels, what its
+            // postprocessors set) is made under its renderer handle, which materials and sprites bind.
             var texture = ImportedTextureOf(loaded);
-            if (texture != null) s_ReimportTextureHandles[guid] = texture.m_NativeHandle;
+            var layeredHandle = texture != null ? texture.m_NativeHandle : ImportedLayeredTextureHandleOf(loaded);
+            if (layeredHandle != 0) s_ReimportTextureHandles[guid] = layeredHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
             try { (fresh, registered) = ReadFileAgain(guid); }
@@ -2737,6 +2738,66 @@ namespace Unbound.Runtime
             loaded.Objects.TryGetValue(AssetImporters.Texture2DFileId, out var o) && o is Texture2D t && !t.m_Destroyed
                 && t.m_NativeHandle != 0 && t.IsImported && !t.IsGenerated ? t : null;
 
+        /// <summary>The renderer handle of a loaded imported <see cref="Texture2DArray"/> or
+        /// <see cref="Texture3D"/>, or 0.</summary>
+        static ulong ImportedLayeredTextureHandleOf(LoadedFile loaded)
+        {
+            if (!Compat.AssetPostprocessorParityMeasured) return 0;
+            if (loaded.Objects.TryGetValue(AssetImporters.Texture2DArrayFileId, out var a) && a is Texture2DArray arr
+                && !arr.m_Destroyed && arr.m_NativeHandle != 0 && arr.IsImported)
+                return arr.m_NativeHandle;
+            if (loaded.Objects.TryGetValue(AssetImporters.Texture3DFileId, out var v) && v is Texture3D vol
+                && !vol.m_Destroyed && vol.m_NativeHandle != 0 && vol.IsImported)
+                return vol.m_NativeHandle;
+            return 0;
+        }
+
+        /// <summary>Replaces a model's <see cref="AnimationClip"/> sub-assets from its current
+        /// native import (after <c>OnPreprocessAnimation</c> changed its clip settings).</summary>
+        internal static void ReloadModelClips(LoadedFile file)
+        {
+            if (file == null || string.IsNullOrEmpty(file.Guid) || !Native.IsReady) return;
+            List<YDocument> documents;
+            try { documents = Native.LoadDocuments("raw:" + file.Guid); }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reloading clips of {file.Path}: {e.Message}");
+                return;
+            }
+            var oldIds = new List<long>();
+            var oldClips = new List<AnimationClip>();
+            foreach (var pair in file.Objects)
+                if (pair.Value is AnimationClip clip)
+                {
+                    oldIds.Add(pair.Key);
+                    oldClips.Add(clip);
+                }
+            foreach (var id in oldIds)
+            {
+                file.Objects.Remove(id);
+                s_Objects.Remove((file.Guid, id));
+            }
+            foreach (var clip in oldClips)
+                if (!clip.m_Destroyed) Object.DestroyImmediate(clip, true);
+            foreach (var doc in documents)
+            {
+                if (doc.ClassId != 74) continue;
+                AnimationClip clip;
+                using (ObjectRegistry.AsAssets())
+                {
+                    ObjectConstruction.Loading = true;
+                    try { clip = (AnimationClip)Activator.CreateInstance(typeof(AnimationClip), nonPublic: true); }
+                    finally { ObjectConstruction.Loading = false; }
+                    clip.IsPersistentAsset = true;
+                    clip.ReadSerialized(doc.Body, file);
+                    RestoreDocumentMetadata(clip, doc.Body, file);
+                }
+                file.Objects[doc.FileId] = clip;
+                RegisterObject(file.Guid, doc.FileId, clip);
+            }
+            RecordFileRoles(file);
+        }
+
         /// <summary>A refused reimport whose new import was made under the loaded texture's handle:
         /// the texture takes it (its renderer data is the new import's already); an object of
         /// another type in its place leaves the handle to it. What to add to the warning.</summary>
@@ -2866,7 +2927,8 @@ namespace Unbound.Runtime
             || (Compat.UiToolkitScriptedImportersMeasured && (o.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || o.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)))
             || (o is TextAsset && o is not UnityEditor.MonoScript)
             || o.GetType() == typeof(Material)
-            || (o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported)
+            || o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported
+            || (Compat.AssetPostprocessorParityMeasured && ((o is Texture2DArray arr && arr.IsImported) || (o is Texture3D vol && vol.IsImported)))
             || o.GetType() == typeof(Sprite)
             || o.GetType() == typeof(UnityEditor.DefaultAsset)
             || (Compat.ImporterReimportMeasured && (o.GetType() == typeof(Shader) || o.GetType() == typeof(ComputeShader)));

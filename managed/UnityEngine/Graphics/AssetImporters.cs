@@ -143,6 +143,8 @@ namespace Unbound.Runtime
         /// SubShader's declared tag is not known.</summary>
         static LoadedFile ImportShader(AssetDatabaseRuntime.AssetInfo info)
         {
+            if (Compat.AssetPostprocessorParityMeasured)
+                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "shader", info.Guid);
             Shader shader;
             using (ObjectRegistry.AsAssets())
                 shader = Shader.Create("", 2000);
@@ -346,8 +348,13 @@ namespace Unbound.Runtime
                 Texture layered = imported.Dimension == 5
                     ? Texture2DArray.FromImport(handle, info.Guid, name, imported)
                     : Texture3D.FromImport(handle, info.Guid, name, imported);
+                made = layered;
                 var layeredFile = new LoadedFile { MainObject = layered };
                 layeredFile.Objects[imported.Dimension == 5 ? Texture2DArrayFileId : Texture3DFileId] = layered;
+                if (layered is Texture2DArray array)
+                    UnityEditor.AssetPostprocessing.PostprocessTexture2DArray(info.Path, array);
+                else if (layered is Texture3D volume)
+                    UnityEditor.AssetPostprocessing.PostprocessTexture3D(info.Path, volume);
                 return layeredFile;
             }
             var texture = Texture2D.FromImport(handle, info.Guid, name, imported);
