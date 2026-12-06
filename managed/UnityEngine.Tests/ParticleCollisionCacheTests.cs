@@ -119,8 +119,7 @@ namespace UnityEngine.Tests
             // start 1.5 above the box at 3.2 units/s; Low's first query (its fifth frame) finds the
             // box, which then goes far away. Low meets the cached plane in its 22nd frame (between
             // queries); Medium queries every frame and goes through (tests/projects/particlerender
-            // collide/cache/gone_*, whose Low particles sharing a voxel bounce; one alone in its
-            // voxel there does not, an open difference).
+            // collide/cache/gone_*).
             var ps = Dropping(quality, height: 1.5f, speed: 3.2f, count: 2);
             var box = m_Objects[0] as GameObject;
             ps.Play();
@@ -330,6 +329,303 @@ namespace UnityEngine.Tests
             }
             Assert.True(toBody > 1, $"{toBody} events reported to the body's object");
             Assert.Equal(0, toBox);
+        }
+
+        ParticleSystem SpreadDropping(ParticleSystemCollisionQuality quality, int count, float height = 1.5f, float speed = 3.2f, float voxelSize = 0.5f, bool useBurst = true)
+        {
+            var boxObject = new GameObject("wide_box");
+            boxObject.transform.position = new Vector3(0f, -1f, 0f);
+            boxObject.AddComponent<BoxCollider>().size = new Vector3(200f, 2f, 20f);
+            m_Objects.Add(boxObject);
+            Physics.SyncTransforms();
+
+            var go = new GameObject("spread_particles");
+            m_Objects.Add(go);
+            go.SetActive(false);
+            go.transform.SetPositionAndRotation(new Vector3(0f, height, 0f),
+                useBurst ? Quaternion.Euler(180f, 0f, 0f) : Quaternion.Euler(90f, 0f, 0f));
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.useAutoRandomSeed = false;
+            ps.randomSeed = 12345u;
+            var main = ps.main;
+            main.playOnAwake = false;
+            main.loop = false;
+            main.startLifetime = 5f;
+            main.startSpeed = speed;
+            main.startSize = 0.2f;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+            var shape = ps.shape;
+            shape.enabled = useBurst;
+            if (useBurst)
+            {
+                shape.shapeType = ParticleSystemShapeType.SingleSidedEdge;
+                shape.radius = 20f;
+                shape.radiusMode = ParticleSystemShapeMultiModeValue.BurstSpread;
+            }
+            var emission = ps.emission;
+            emission.rateOverTime = 0f;
+            if (useBurst)
+                emission.SetBursts(new[] { new ParticleSystem.Burst(0f, (short)count) });
+            var c = ps.collision;
+            c.enabled = true;
+            c.type = ParticleSystemCollisionType.World;
+            c.mode = ParticleSystemCollisionMode.Collision3D;
+            c.quality = quality;
+            c.voxelSize = voxelSize;
+            c.bounce = 1f;
+            c.dampen = 0f;
+            c.lifetimeLoss = 0f;
+            go.SetActive(true);
+            if (!useBurst)
+            {
+                var seeded = new ParticleSystem.Particle[count];
+                for (int i = 0; i < count; i++)
+                {
+                    seeded[i] = new ParticleSystem.Particle
+                    {
+                        position = new Vector3((i - count / 2) * 3f, height, 0f),
+                        velocity = new Vector3(0f, -speed, 0f),
+                        startLifetime = 5f,
+                        remainingLifetime = 5f,
+                        startSize = 0.2f,
+                    };
+                }
+                ps.SetParticles(seeded, count);
+            }
+            return ps;
+        }
+
+        [Theory]
+        [InlineData(0, 0)]
+        [InlineData(1, 4)]
+        [InlineData(2, 4)]
+        [InlineData(4, 4)]
+        [InlineData(5, 8)]
+        [InlineData(8, 8)]
+        [InlineData(9, 12)]
+        public void RayBudgetRoundsUpToMultipleOfFour(int budget, int expectedBounced)
+        {
+            QualitySettings.particleRaycastBudget = budget;
+            var ps = SpreadDropping(ParticleSystemCollisionQuality.Medium, count: 12, height: 0.45f, speed: 5f, voxelSize: 0.5f, useBurst: false);
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            // Frame 0 queries slots [0..rounded) and caches their distinct voxels.
+            Frame();
+            // Zero the budget and remove the box so subsequent frames collide only with planes cached on frame 0.
+            QualitySettings.particleRaycastBudget = 0;
+            box.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            for (int f = 1; f < 10; f++) Frame();
+            var particles = new ParticleSystem.Particle[12];
+            Assert.Equal(12, ps.GetParticles(particles));
+            int bounced = 0;
+            for (int i = 0; i < 12; i++)
+                if (particles[i].velocity.y > 0f) bounced++;
+            Assert.Equal(expectedBounced, bounced);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void StoppedEmptyAndPausedSystemsDoNotTakeRayBudget(bool pausedExtra)
+        {
+            QualitySettings.particleRaycastBudget = 2;
+            var lowA = SpreadDropping(ParticleSystemCollisionQuality.Low, count: 4, height: 1.5f, speed: 3.2f, voxelSize: 0.5f, useBurst: false);
+            var lowB = SpreadDropping(ParticleSystemCollisionQuality.Low, count: 4, height: 1.5f, speed: 3.2f, voxelSize: 0.5f, useBurst: false);
+            var extra = SpreadDropping(ParticleSystemCollisionQuality.Medium, count: 4, height: 1.5f, speed: 3.2f, voxelSize: 0.5f, useBurst: true);
+            if (pausedExtra)
+            {
+                extra.Play();
+                extra.Pause();
+            }
+            // If extra took a share on frame 4, share = 2 / 3 = 0, starving lowB.
+            lowA.Play();
+            lowB.Play();
+            for (int f = 0; f < 5; f++) Frame();
+            foreach (var obj in m_Objects)
+                if (obj is GameObject go && go.name == "wide_box")
+                    go.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            for (int f = 5; f < 30; f++) Frame();
+            var buf = new ParticleSystem.Particle[4];
+            Assert.Equal(4, lowA.GetParticles(buf));
+            Assert.All(buf, p => Assert.True(p.velocity.y > 0f));
+            Assert.Equal(4, lowB.GetParticles(buf));
+            Assert.All(buf, p => Assert.True(p.velocity.y > 0f));
+        }
+
+        [Theory]
+        [InlineData(true, new[] { 4, 5 })]
+        [InlineData(false, new[] { 0, 1, 2, 3, 4, 5 })]
+        public void NewbornFourParticleChunksAdvanceRollingRayOffset(bool useBurst, int[] expectedSlots)
+        {
+            var ps = SpreadDropping(ParticleSystemCollisionQuality.Low, count: 6, height: 1.5f, speed: 3.2f, voxelSize: 0.5f, useBurst: useBurst);
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            for (int f = 0; f < 5; f++) Frame();
+            box.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            for (int f = 5; f < 30; f++) Frame();
+            var buf = new ParticleSystem.Particle[6];
+            Assert.Equal(6, ps.GetParticles(buf));
+            var bounced = new List<int>();
+            for (int i = 0; i < 6; i++)
+                if (buf[i].velocity.y > 0f) bounced.Add(i);
+            Assert.Equal(expectedSlots, bounced);
+        }
+
+        [Fact]
+        public void SimulateAfterPlayPassesZeroRayBudgetInMeasuredRelease()
+        {
+            var ps = Dropping(ParticleSystemCollisionQuality.Medium, height: 1.5f, speed: 5f, count: 1);
+            var box = m_Objects[0] as GameObject;
+            box.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            ps.Play();
+            // Play one frame so m_AssignedRays > 0, with box out of reach so nothing is cached.
+            Frame();
+            ps.Pause();
+            box.transform.position = new Vector3(0f, -1f, 0f);
+            Physics.SyncTransforms();
+            for (int f = 0; f < 25; f++)
+                ps.Simulate(Dt, true, false, false);
+            Assert.True(Only(ps).velocity.y < 0f);
+        }
+
+        [Fact]
+        public void VoxelSizeClampsAndPreservesCachedPlanesAcrossChanges()
+        {
+            var ps = Dropping(ParticleSystemCollisionQuality.Low, height: 0.45f, speed: 2.0f, count: 1);
+            var c = ps.collision;
+            c.voxelSize = -1f;
+            Assert.Equal(1e-4f, c.voxelSize);
+            c.voxelSize = 0f;
+            Assert.Equal(1e-4f, c.voxelSize);
+
+            // Start near origin so voxel (0, 0, 0) stays the same across voxelSize 0.5 -> 1.0.
+            // Frame 4 caches at y~0.25; frame 9 queries and misses (leaving cache intact); frame 11 crosses y=0 on a non-query frame.
+            c.voxelSize = 0.5f;
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            for (int f = 0; f < 5; f++) Frame();
+            box.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            c.voxelSize = 1.0f;
+            for (int f = 5; f < 16; f++) Frame();
+            Assert.True(Only(ps).velocity.y > 0f);
+        }
+
+        [Theory]
+        [InlineData("moved", true)]
+        [InlineData("disabled", true)]
+        [InlineData("deactivated", true)]
+        [InlineData("destroyed", false)]
+        public void StaleCachedColliderStillBouncesAndReportsEventsUnlessDestroyed(string action, bool expectsEvents)
+        {
+            var ps = Dropping(ParticleSystemCollisionQuality.Low, height: 1.5f, speed: 3.2f, count: 2);
+            var c = ps.collision;
+            c.sendCollisionMessages = true;
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            for (int f = 0; f < 5; f++) Frame();
+            switch (action)
+            {
+                case "moved":
+                    box.transform.position = new Vector3(0f, -50f, 0f);
+                    Physics.SyncTransforms();
+                    break;
+                case "disabled":
+                    box.GetComponent<BoxCollider>().enabled = false;
+                    Physics.SyncTransforms();
+                    break;
+                case "deactivated":
+                    box.SetActive(false);
+                    Physics.SyncTransforms();
+                    break;
+                case "destroyed":
+                    Object.DestroyImmediate(box);
+                    break;
+            }
+            var buf = new ParticleSystem.Particle[2];
+            int totalEvents = 0;
+            var events = new List<ParticleCollisionEvent>();
+            bool bounced = false;
+            for (int f = 5; f < 30; f++)
+            {
+                Frame();
+                if (box != null) totalEvents += ps.GetCollisionEvents(box, events);
+                Assert.Equal(2, ps.GetParticles(buf));
+                if (buf[0].velocity.y > 0f && buf[1].velocity.y > 0f) bounced = true;
+            }
+            Assert.True(bounced);
+            Assert.Equal(expectsEvents, totalEvents > 0);
+        }
+
+        [Fact]
+        public void MovedColliderInReachOverwritesCachedPlaneOnNextQueryFrame()
+        {
+            var ps = Dropping(ParticleSystemCollisionQuality.Low, height: 1.5f, speed: 3.2f, count: 2);
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            // Frame 4 caches plane at y = 0.
+            for (int f = 0; f < 5; f++) Frame();
+            // Move box down to top at y = -0.35 (still within 4-voxel sweep reach) before frame 9 query.
+            box.transform.position = new Vector3(0f, -1.35f, 0f);
+            Physics.SyncTransforms();
+            // Run through frame 9 (refreshes cache to y = -0.35) and beyond.
+            var buf = new ParticleSystem.Particle[2];
+            float minY = float.PositiveInfinity;
+            bool bounced = false;
+            for (int f = 5; f < 40 && !bounced; f++)
+            {
+                Frame();
+                Assert.Equal(2, ps.GetParticles(buf));
+                if (buf[0].position.y < minY) minY = buf[0].position.y;
+                bounced = buf[0].velocity.y > 0f && buf[1].velocity.y > 0f;
+            }
+            Assert.True(bounced);
+            // Particle passed y = 0 and bounced near the updated plane at y = -0.35.
+            Assert.True(minY < -0.1f, $"expected bounce below y=0, minY={minY}");
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsPriorVoxelCacheBehavior()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            Assert.False(Compat.ParticleCollisionVoxelCacheMeasured);
+
+            // Unmeasured family does not clamp voxelSize on assignment and clears cache on voxelSize change.
+            var ps = Dropping(ParticleSystemCollisionQuality.Low, height: 0.45f, speed: 2.0f, count: 1);
+            var c = ps.collision;
+            c.voxelSize = 0f;
+            Assert.Equal(0f, c.voxelSize);
+            c.voxelSize = 0.5f;
+            var box = m_Objects[0] as GameObject;
+            ps.Play();
+            for (int f = 0; f < 5; f++) Frame();
+            box.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            c.voxelSize = 1.0f;
+            for (int f = 5; f < 16; f++) Frame();
+            Assert.True(Only(ps).velocity.y < 0f);
+
+            // Unmeasured family does not round ray budget up to a multiple of four.
+            QualitySettings.particleRaycastBudget = 1;
+            var med = SpreadDropping(ParticleSystemCollisionQuality.Medium, count: 6, height: 0.45f, speed: 5f, voxelSize: 0.5f, useBurst: false);
+            var wideBox = m_Objects[m_Objects.Count - 2] as GameObject;
+            med.Play();
+            Frame();
+            QualitySettings.particleRaycastBudget = 0;
+            wideBox.transform.position = new Vector3(0f, -50f, 0f);
+            Physics.SyncTransforms();
+            for (int f = 1; f < 10; f++) Frame();
+            var buf = new ParticleSystem.Particle[6];
+            Assert.Equal(6, med.GetParticles(buf));
+            int bounced = 0;
+            for (int i = 0; i < 6; i++)
+                if (buf[i].velocity.y > 0f) bounced++;
+            Assert.Equal(1, bounced);
         }
     }
 }
