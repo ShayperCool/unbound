@@ -1,0 +1,256 @@
+{"k":"sparse.supported","v":"True"}
+{"k":"sparse.device","v":"Metal"}
+{"k":"sparse.gf.R8_UNorm","v":"sup=True null=False created=True tile=128x128 mips=1 gf=R8_UNorm log="}
+{"k":"sparse.gf.R8_SNorm","v":"sup=True null=False created=True tile=128x128 mips=1 gf=R8_SNorm log="}
+{"k":"sparse.gf.R8_UInt","v":"sup=False null=True log=Error: Texture creation failed. 'R8_UInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R8_SInt","v":"sup=False null=True log=Error: Texture creation failed. 'R8_SInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R8_SRGB","v":"sup=True null=False created=True tile=128x128 mips=1 gf=R8_SRGB log="}
+{"k":"sparse.gf.R8G8_UNorm","v":"sup=True null=False created=True tile=128x64 mips=1 gf=R8G8_UNorm log="}
+{"k":"sparse.gf.R16_UNorm","v":"sup=True null=False created=True tile=128x64 mips=1 gf=R16_UNorm log="}
+{"k":"sparse.gf.R16_SFloat","v":"sup=True null=False created=True tile=128x64 mips=1 gf=R16_SFloat log="}
+{"k":"sparse.gf.R16_UInt","v":"sup=False null=True log=Error: Texture creation failed. 'R16_UInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R16_SInt","v":"sup=False null=True log=Error: Texture creation failed. 'R16_SInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R8G8B8A8_UNorm","v":"sup=True null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.gf.R8G8B8A8_SRGB","v":"sup=True null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_SRGB log="}
+{"k":"sparse.gf.B8G8R8A8_UNorm","v":"sup=True null=False created=True tile=64x64 mips=1 gf=B8G8R8A8_UNorm log="}
+{"k":"sparse.gf.B8G8R8A8_SRGB","v":"sup=True null=False created=True tile=64x64 mips=1 gf=B8G8R8A8_SRGB log="}
+{"k":"sparse.gf.R16G16_UNorm","v":"sup=True null=False created=True tile=64x64 mips=1 gf=R16G16_UNorm log="}
+{"k":"sparse.gf.R16G16_SFloat","v":"sup=True null=False created=True tile=64x64 mips=1 gf=R16G16_SFloat log="}
+{"k":"sparse.gf.R32_SFloat","v":"sup=True null=False created=True tile=64x64 mips=1 gf=R32_SFloat log="}
+{"k":"sparse.gf.R32_UInt","v":"sup=False null=True log=Error: Texture creation failed. 'R32_UInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.A2B10G10R10_UNormPack32","v":"sup=False null=True log=Error: Texture creation failed. 'A2B10G10R10_UNormPack32' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.B10G11R11_UFloatPack32","v":"sup=False null=True log=Error: Texture creation failed. 'B10G11R11_UFloatPack32' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R16G16B16A16_UNorm","v":"sup=True null=False created=True tile=64x32 mips=1 gf=R16G16B16A16_UNorm log="}
+{"k":"sparse.gf.R16G16B16A16_SFloat","v":"sup=True null=False created=True tile=64x32 mips=1 gf=R16G16B16A16_SFloat log="}
+{"k":"sparse.gf.R32G32_SFloat","v":"sup=True null=False created=True tile=64x32 mips=1 gf=R32G32_SFloat log="}
+{"k":"sparse.gf.R32G32B32A32_SFloat","v":"sup=True null=False created=True tile=32x32 mips=1 gf=R32G32B32A32_SFloat log="}
+{"k":"sparse.gf.R32G32B32A32_UInt","v":"sup=False null=True log=Error: Texture creation failed. 'R32G32B32A32_UInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.None","v":"sup=False null=True log=Error: Texture creation failed. 'None' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.R8G8B8_UNorm","v":"sup=False null=True log=Error: Texture creation failed. 'R8G8B8_UNorm' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.gf.RGBA_DXT1_UNorm","v":"sup=False null=True log=Error: Texture creation failed. 'RGBA_DXT1_UNorm' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support."}
+{"k":"sparse.tf.R8","v":"null=False created=True tile=128x128 mips=1 gf=R8_SRGB log="}
+{"k":"sparse.tf.RG16","v":"null=False created=True tile=128x64 mips=1 gf=R8G8_SRGB log="}
+{"k":"sparse.tf.R16","v":"null=False created=True tile=128x64 mips=1 gf=R16_UNorm log="}
+{"k":"sparse.tf.RHalf","v":"null=False created=True tile=128x64 mips=1 gf=R16_SFloat log="}
+{"k":"sparse.tf.RGBA32","v":"null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_SRGB log="}
+{"k":"sparse.tf.RGBA32.linear","v":"null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.tf.BGRA32","v":"null=False created=True tile=64x64 mips=1 gf=B8G8R8A8_SRGB log="}
+{"k":"sparse.tf.RG32","v":"null=False created=True tile=64x64 mips=1 gf=R16G16_UNorm log="}
+{"k":"sparse.tf.RGHalf","v":"null=False created=True tile=64x64 mips=1 gf=R16G16_SFloat log="}
+{"k":"sparse.tf.RFloat","v":"null=False created=True tile=64x64 mips=1 gf=R32_SFloat log="}
+{"k":"sparse.tf.RGBAHalf","v":"null=False created=True tile=64x32 mips=1 gf=R16G16B16A16_SFloat log="}
+{"k":"sparse.tf.RGFloat","v":"null=False created=True tile=64x32 mips=1 gf=R32G32_SFloat log="}
+{"k":"sparse.tf.RGBAFloat","v":"null=False created=True tile=32x32 mips=1 gf=R32G32B32A32_SFloat log="}
+{"k":"sparse.tf.DXT1Crunched","v":"throws ArgumentException: Crunched SparseTexture is not supported."}
+{"k":"sparse.df.LDR","v":"null=False created=True tile=64x64 mips=1 gf=B8G8R8A8_SRGB log="}
+{"k":"sparse.df.HDR","v":"null=False created=True tile=64x32 mips=1 gf=R16G16B16A16_SFloat log="}
+{"k":"sparse.size.rgba32.32x32","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgba32.64x64","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgba32.128x64","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgba32.128x128","v":"null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.size.rgba32.192x192","v":"null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.size.rgba32.256x256.mip1","v":"null=False created=True tile=64x64 mips=1 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.size.rgba32.256x256.mip2","v":"null=False created=True tile=64x64 mips=2 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.size.rgba32.256x256.mip3","v":"null=False created=True tile=64x64 mips=3 gf=R8G8B8A8_UNorm log="}
+{"k":"sparse.size.r8.64x64","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.r8.128x128","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.r8.256x128","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.r8.256x256","v":"null=False created=True tile=128x128 mips=1 gf=R8_UNorm log="}
+{"k":"sparse.size.rgbahalf.32x32","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgbahalf.64x32","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgbahalf.64x64","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgbahalf.128x64","v":"null=False created=True tile=64x32 mips=1 gf=R16G16B16A16_SFloat log="}
+{"k":"sparse.size.rgbafloat.32x32","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgbafloat.64x32","v":"null=True log=Error: SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB."}
+{"k":"sparse.size.rgbafloat.64x64","v":"null=False created=True tile=32x32 mips=1 gf=R32G32B32A32_SFloat log="}
+{"k":"sparse.unloaded.R8G8B8A8_UNorm","v":"0,0,0,0"}
+{"k":"sparse.unloaded.R8G8B8A8_UNorm.logs","v":""}
+{"k":"sparse.unloaded.B8G8R8A8_UNorm","v":"0,0,0,0"}
+{"k":"sparse.unloaded.B8G8R8A8_UNorm.logs","v":""}
+{"k":"sparse.unloaded.R8_UNorm","v":"0,0,0,255"}
+{"k":"sparse.unloaded.R8_UNorm.logs","v":""}
+{"k":"sparse.unloaded.R16G16B16A16_SFloat","v":"0,0,0,0"}
+{"k":"sparse.unloaded.R16G16B16A16_SFloat.logs","v":""}
+{"k":"sparse.unloaded.R32G32B32A32_SFloat","v":"0,0,0,0"}
+{"k":"sparse.unloaded.R32G32B32A32_SFloat.logs","v":""}
+{"k":"tiled.max","v":"64"}
+{"k":"tiled.R8_UNorm.1","v":"1"}
+{"k":"tiled.R8_UNorm.2","v":"2"}
+{"k":"tiled.R8_UNorm.4","v":"4"}
+{"k":"tiled.R8_UNorm.8","v":"8"}
+{"k":"tiled.R8_UNorm.0","v":"0"}
+{"k":"tiled.R8_UNorm.-1","v":"-1"}
+{"k":"tiled.R8G8_UNorm.1","v":"2"}
+{"k":"tiled.R8G8_UNorm.2","v":"4"}
+{"k":"tiled.R8G8_UNorm.4","v":"8"}
+{"k":"tiled.R8G8_UNorm.8","v":"16"}
+{"k":"tiled.R8G8_UNorm.0","v":"0"}
+{"k":"tiled.R8G8_UNorm.-1","v":"-2"}
+{"k":"tiled.R16_UNorm.1","v":"2"}
+{"k":"tiled.R16_UNorm.2","v":"4"}
+{"k":"tiled.R16_UNorm.4","v":"8"}
+{"k":"tiled.R16_UNorm.8","v":"16"}
+{"k":"tiled.R16_UNorm.0","v":"0"}
+{"k":"tiled.R16_UNorm.-1","v":"-2"}
+{"k":"tiled.R16_SFloat.1","v":"2"}
+{"k":"tiled.R16_SFloat.2","v":"4"}
+{"k":"tiled.R16_SFloat.4","v":"8"}
+{"k":"tiled.R16_SFloat.8","v":"16"}
+{"k":"tiled.R16_SFloat.0","v":"0"}
+{"k":"tiled.R16_SFloat.-1","v":"-2"}
+{"k":"tiled.R8G8B8A8_UNorm.1","v":"4"}
+{"k":"tiled.R8G8B8A8_UNorm.2","v":"8"}
+{"k":"tiled.R8G8B8A8_UNorm.4","v":"16"}
+{"k":"tiled.R8G8B8A8_UNorm.8","v":"32"}
+{"k":"tiled.R8G8B8A8_UNorm.0","v":"0"}
+{"k":"tiled.R8G8B8A8_UNorm.-1","v":"-4"}
+{"k":"tiled.R8G8B8A8_SRGB.1","v":"4"}
+{"k":"tiled.R8G8B8A8_SRGB.2","v":"8"}
+{"k":"tiled.R8G8B8A8_SRGB.4","v":"16"}
+{"k":"tiled.R8G8B8A8_SRGB.8","v":"32"}
+{"k":"tiled.R8G8B8A8_SRGB.0","v":"0"}
+{"k":"tiled.R8G8B8A8_SRGB.-1","v":"-4"}
+{"k":"tiled.B8G8R8A8_UNorm.1","v":"4"}
+{"k":"tiled.B8G8R8A8_UNorm.2","v":"8"}
+{"k":"tiled.B8G8R8A8_UNorm.4","v":"16"}
+{"k":"tiled.B8G8R8A8_UNorm.8","v":"32"}
+{"k":"tiled.B8G8R8A8_UNorm.0","v":"0"}
+{"k":"tiled.B8G8R8A8_UNorm.-1","v":"-4"}
+{"k":"tiled.B8G8R8A8_SRGB.1","v":"4"}
+{"k":"tiled.B8G8R8A8_SRGB.2","v":"8"}
+{"k":"tiled.B8G8R8A8_SRGB.4","v":"16"}
+{"k":"tiled.B8G8R8A8_SRGB.8","v":"32"}
+{"k":"tiled.B8G8R8A8_SRGB.0","v":"0"}
+{"k":"tiled.B8G8R8A8_SRGB.-1","v":"-4"}
+{"k":"tiled.B5G6R5_UNormPack16.1","v":"2"}
+{"k":"tiled.B5G6R5_UNormPack16.2","v":"4"}
+{"k":"tiled.B5G6R5_UNormPack16.4","v":"8"}
+{"k":"tiled.B5G6R5_UNormPack16.8","v":"16"}
+{"k":"tiled.B5G6R5_UNormPack16.0","v":"0"}
+{"k":"tiled.B5G6R5_UNormPack16.-1","v":"-2"}
+{"k":"tiled.R4G4B4A4_UNormPack16.1","v":"2"}
+{"k":"tiled.R4G4B4A4_UNormPack16.2","v":"4"}
+{"k":"tiled.R4G4B4A4_UNormPack16.4","v":"8"}
+{"k":"tiled.R4G4B4A4_UNormPack16.8","v":"16"}
+{"k":"tiled.R4G4B4A4_UNormPack16.0","v":"0"}
+{"k":"tiled.R4G4B4A4_UNormPack16.-1","v":"-2"}
+{"k":"tiled.A2B10G10R10_UNormPack32.1","v":"4"}
+{"k":"tiled.A2B10G10R10_UNormPack32.2","v":"8"}
+{"k":"tiled.A2B10G10R10_UNormPack32.4","v":"16"}
+{"k":"tiled.A2B10G10R10_UNormPack32.8","v":"32"}
+{"k":"tiled.A2B10G10R10_UNormPack32.0","v":"0"}
+{"k":"tiled.A2B10G10R10_UNormPack32.-1","v":"-4"}
+{"k":"tiled.B10G11R11_UFloatPack32.1","v":"4"}
+{"k":"tiled.B10G11R11_UFloatPack32.2","v":"8"}
+{"k":"tiled.B10G11R11_UFloatPack32.4","v":"16"}
+{"k":"tiled.B10G11R11_UFloatPack32.8","v":"32"}
+{"k":"tiled.B10G11R11_UFloatPack32.0","v":"0"}
+{"k":"tiled.B10G11R11_UFloatPack32.-1","v":"-4"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.1","v":"4"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.2","v":"8"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.4","v":"16"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.8","v":"32"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.0","v":"0"}
+{"k":"tiled.E5B9G9R9_UFloatPack32.-1","v":"-4"}
+{"k":"tiled.R16G16_SFloat.1","v":"4"}
+{"k":"tiled.R16G16_SFloat.2","v":"8"}
+{"k":"tiled.R16G16_SFloat.4","v":"16"}
+{"k":"tiled.R16G16_SFloat.8","v":"32"}
+{"k":"tiled.R16G16_SFloat.0","v":"0"}
+{"k":"tiled.R16G16_SFloat.-1","v":"-4"}
+{"k":"tiled.R32_SFloat.1","v":"4"}
+{"k":"tiled.R32_SFloat.2","v":"8"}
+{"k":"tiled.R32_SFloat.4","v":"16"}
+{"k":"tiled.R32_SFloat.8","v":"32"}
+{"k":"tiled.R32_SFloat.0","v":"0"}
+{"k":"tiled.R32_SFloat.-1","v":"-4"}
+{"k":"tiled.R16G16B16A16_SFloat.1","v":"8"}
+{"k":"tiled.R16G16B16A16_SFloat.2","v":"16"}
+{"k":"tiled.R16G16B16A16_SFloat.4","v":"32"}
+{"k":"tiled.R16G16B16A16_SFloat.8","v":"64"}
+{"k":"tiled.R16G16B16A16_SFloat.0","v":"0"}
+{"k":"tiled.R16G16B16A16_SFloat.-1","v":"-8"}
+{"k":"tiled.R32G32_SFloat.1","v":"8"}
+{"k":"tiled.R32G32_SFloat.2","v":"16"}
+{"k":"tiled.R32G32_SFloat.4","v":"32"}
+{"k":"tiled.R32G32_SFloat.8","v":"64"}
+{"k":"tiled.R32G32_SFloat.0","v":"0"}
+{"k":"tiled.R32G32_SFloat.-1","v":"-8"}
+{"k":"tiled.R32G32B32A32_SFloat.1","v":"16"}
+{"k":"tiled.R32G32B32A32_SFloat.2","v":"32"}
+{"k":"tiled.R32G32B32A32_SFloat.4","v":"64"}
+{"k":"tiled.R32G32B32A32_SFloat.8","v":"128"}
+{"k":"tiled.R32G32B32A32_SFloat.0","v":"0"}
+{"k":"tiled.R32G32B32A32_SFloat.-1","v":"-16"}
+{"k":"tiled.D16_UNorm.1","v":"2"}
+{"k":"tiled.D16_UNorm.2","v":"4"}
+{"k":"tiled.D16_UNorm.4","v":"8"}
+{"k":"tiled.D16_UNorm.8","v":"16"}
+{"k":"tiled.D16_UNorm.0","v":"0"}
+{"k":"tiled.D16_UNorm.-1","v":"-2"}
+{"k":"tiled.D24_UNorm_S8_UInt.1","v":"4"}
+{"k":"tiled.D24_UNorm_S8_UInt.2","v":"8"}
+{"k":"tiled.D24_UNorm_S8_UInt.4","v":"16"}
+{"k":"tiled.D24_UNorm_S8_UInt.8","v":"32"}
+{"k":"tiled.D24_UNorm_S8_UInt.0","v":"0"}
+{"k":"tiled.D24_UNorm_S8_UInt.-1","v":"-4"}
+{"k":"tiled.D32_SFloat.1","v":"4"}
+{"k":"tiled.D32_SFloat.2","v":"8"}
+{"k":"tiled.D32_SFloat.4","v":"16"}
+{"k":"tiled.D32_SFloat.8","v":"32"}
+{"k":"tiled.D32_SFloat.0","v":"0"}
+{"k":"tiled.D32_SFloat.-1","v":"-4"}
+{"k":"tiled.D32_SFloat_S8_UInt.1","v":"8"}
+{"k":"tiled.D32_SFloat_S8_UInt.2","v":"16"}
+{"k":"tiled.D32_SFloat_S8_UInt.4","v":"32"}
+{"k":"tiled.D32_SFloat_S8_UInt.8","v":"64"}
+{"k":"tiled.D32_SFloat_S8_UInt.0","v":"0"}
+{"k":"tiled.D32_SFloat_S8_UInt.-1","v":"-8"}
+{"k":"tiled.S8_UInt.1","v":"1"}
+{"k":"tiled.S8_UInt.2","v":"2"}
+{"k":"tiled.S8_UInt.4","v":"4"}
+{"k":"tiled.S8_UInt.8","v":"8"}
+{"k":"tiled.S8_UInt.0","v":"0"}
+{"k":"tiled.S8_UInt.-1","v":"-1"}
+{"k":"tiled.None.1","v":"0"}
+{"k":"tiled.None.2","v":"0"}
+{"k":"tiled.None.4","v":"0"}
+{"k":"tiled.None.8","v":"0"}
+{"k":"tiled.None.0","v":"0"}
+{"k":"tiled.None.-1","v":"0"}
+{"k":"tiled.RGBA_DXT1_UNorm.1","v":"8"}
+{"k":"tiled.RGBA_DXT1_UNorm.2","v":"16"}
+{"k":"tiled.RGBA_DXT1_UNorm.4","v":"32"}
+{"k":"tiled.RGBA_DXT1_UNorm.8","v":"64"}
+{"k":"tiled.RGBA_DXT1_UNorm.0","v":"0"}
+{"k":"tiled.RGBA_DXT1_UNorm.-1","v":"-8"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.1","v":"16"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.2","v":"32"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.4","v":"64"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.8","v":"128"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.0","v":"0"}
+{"k":"tiled.RGBA_ASTC4X4_UNorm.-1","v":"-16"}
+{"k":"tiled.RGB_ETC2_UNorm.1","v":"8"}
+{"k":"tiled.RGB_ETC2_UNorm.2","v":"16"}
+{"k":"tiled.RGB_ETC2_UNorm.4","v":"32"}
+{"k":"tiled.RGB_ETC2_UNorm.8","v":"64"}
+{"k":"tiled.RGB_ETC2_UNorm.0","v":"0"}
+{"k":"tiled.RGB_ETC2_UNorm.-1","v":"-8"}
+{"k":"tiled.logs","v":""}
+{"k":"lock.whileLocked.full","v":"10,11,200,13,202,15,16,17"}
+{"k":"lock.whileLocked.slice","v":"200,13,202"}
+{"k":"lock.whileLocked.after","v":"10,11,200,13,202,15,16,17"}
+{"k":"lock.whileLocked.logs","v":""}
+{"k":"lock.zero.at0","v":"len=0 log="}
+{"k":"lock.zero.at7","v":"len=0 log="}
+{"k":"lock.zero.at8","v":"len=0 log=Assert: Assertion failed on expression: 'offset < bufLen'"}
+{"k":"lock.double.logsBeforeUnlock","v":"Assert: Calling BeginWrite before EndWrite"}
+{"k":"lock.double.whileLocked","v":"300,11,200,13,400,15,16,17"}
+{"k":"lock.double.afterUnlock","v":"300,11,200,13,400,15,16,17"}
+{"k":"lock.double.logsAfterUnlock","v":""}
+{"k":"lock.negUnlock.call","v":"throws ArgumentOutOfRangeException: Specified argument was out of the range of valid values.\u000aParameter name: Bad indices/count arguments (countWritten:-1)"}
+{"k":"lock.negUnlock.getData","v":"300,500,200,13,400,15,16,17"}
+{"k":"lock.negUnlock.logsBeforeRelock","v":""}
+{"k":"lock.negUnlock.logsAfterRelock","v":"Assert: Calling BeginWrite before EndWrite"}
+{"k":"lock.negUnlock.after","v":"300,500,200,13,400,15,16,17"}
+{"k":"complete","v":true}
