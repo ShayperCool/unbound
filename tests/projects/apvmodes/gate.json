@@ -1,0 +1,28 @@
+{
+  "commands": [
+    "python3 tests/projects/apvmodes/run.py gate --profile l1-pixel",
+    "python3 tests/projects/apvmodes/run.py gate --profile l2-pixel",
+    "python3 tests/projects/apvmodes/run.py gate --profile l2-vertex",
+    "python3 tests/projects/apvmodes/run.py gate --profile l1-mixed",
+    "python3 tests/projects/apvmodes/run.py gate --profile l2-streaming"
+  ],
+  "summary": "apvmodes [a-z0-9-]+: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-shaders/src/buffer_members.rs",
+    "crates/unbound-shaders/src/compute.rs",
+    "crates/unbound-shaders/src/lib.rs",
+    "crates/unbound-app/src/render/compiled.rs",
+    "crates/unbound-app/src/render/executor/compute.rs",
+    "managed/UnityEngine/Graphics/CommandBuffer.cs",
+    "managed/UnityEngine/Graphics/Buffers.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Graphics/TextureArrays.cs",
+    "managed/UnityEngine/Graphics/GraphicsFormats.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Platform/AsyncReadManager.cs",
+    "managed/UnityEngine/Core/SceneManagement.cs",
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "tests/projects/apvmodes/"
+  ]
+}
