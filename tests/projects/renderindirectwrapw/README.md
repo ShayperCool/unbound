@@ -5,9 +5,10 @@ GPU and API parity probe for `Graphics.RenderMeshPrimitives`,
 (`Graphics.RenderPrimitivesIndirect`, `Graphics.RenderPrimitivesIndexedIndirect`,
 `Graphics.RenderMeshIndirect`), and `Texture.wrapModeW` on 3D textures (`Texture3D`
 and 3D `RenderTexture`), measured against the Unity 6000.0.71f1 Editor on Linux
-NVIDIA RTX 4060 under both OpenGL Core (`Reference/unity-6000.0.71f1.jsonl`) and
-Vulkan (`Reference/unity-6000.0.71f1/vulkan.jsonl`). Each reference is published
-from two byte-identical independent Unity Editor captures.
+NVIDIA RTX 4060 under OpenGL Core (`Reference/unity-6000.0.71f1.jsonl`) and
+Vulkan (`Reference/unity-6000.0.71f1/vulkan.jsonl`), and on macOS arm64 Apple
+M2 Pro under Metal (`Reference/unity-6000.0.71f1/metal.jsonl`). Each reference
+is published from two byte-identical independent Unity Editor captures.
 
 ## Documented Unity 6000.0 references
 
@@ -38,8 +39,10 @@ from two byte-identical independent Unity Editor captures.
   `GetIndirectInstanceID_Base`) and raw `SV_VertexID` / `SV_InstanceID` controls:
   single and multi-command draws, `startCommand > 0`, `startVertex`, `baseVertexIndex`,
   `startIndex`, `startInstance` (including Vulkan's non-zero `SV_InstanceID` base vs
-  OpenGL Core's zero-based `SV_InstanceID`), `commandCount == 0`, `RenderMeshIndirect`
-  `worldBounds.center` translation, and argument validation (null `commandBuffer` /
+  OpenGL Core's and Metal's zero-based `SV_InstanceID`, and Metal's procedural
+  `SV_VertexID` omitting `startVertex` and `baseVertexIndex`), `commandCount == 0`,
+  `RenderMeshIndirect` `worldBounds.center` translation, and argument validation
+  (null `commandBuffer` /
   `mesh`, null `material`, missing `Target.IndirectArguments`, out-of-bounds offset,
   and negative `commandCount`).
 - `wrapw.*`: `Texture3D` and 3D `RenderTexture` `wrapModeW` across all four
@@ -48,8 +51,10 @@ from two byte-identical independent Unity Editor captures.
   interaction with `wrapModeU`/`wrapModeV`/`wrapModeW`, `wrapModeW` set before
   `Apply()` and changed live without re-applying, and inline W-axis sampler overrides
   (`sampler_PointClampU_ClampV_RepeatW`, `sampler_PointClampU_ClampV_MirrorW`,
-  `sampler_PointClampU_ClampV_MirrorOnceW`: honoured on Vulkan, texture-owned state
-  on OpenGL Core).
+  `sampler_PointClampU_ClampV_MirrorOnceW`: honoured on Vulkan and Metal,
+  texture-owned state on OpenGL Core; on Apple Silicon Metal `MirrorOnce`
+  samples as `Mirror` in both texture-owned and inline states, matching
+  `tests/projects/samplerstates`).
 
 ## Commands
 
@@ -58,6 +63,9 @@ python3 tests/projects/renderindirectwrapw/run.py native --label gl
 python3 tests/projects/renderindirectwrapw/run.py publish gl-1 gl-2
 python3 tests/projects/renderindirectwrapw/run.py native --label vk --device vulkan
 python3 tests/projects/renderindirectwrapw/run.py publish vk-1 vk-2 --device vulkan
+python3 tests/projects/renderindirectwrapw/run.py native --label mtl --device metal
+python3 tests/projects/renderindirectwrapw/run.py publish mtl-1 mtl-2 --device metal
 python3 tests/projects/renderindirectwrapw/run.py check
 python3 tests/projects/renderindirectwrapw/run.py check --device vulkan
+python3 tests/projects/renderindirectwrapw/run.py check --device metal
 ```
