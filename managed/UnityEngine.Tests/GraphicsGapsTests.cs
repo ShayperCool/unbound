@@ -7,6 +7,7 @@ using UnityEditor.Rendering;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+using UnityEngine.Tests;
 using Xunit;
 
 namespace Unbound.Tests
@@ -97,6 +98,87 @@ namespace Unbound.Tests
             }
             finally { Application.logMessageReceived -= listen; }
             Assert.Equal(new[] { "SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB." }, logged);
+        }
+
+        [Fact]
+        public void MetalSparseTextureUses16KiBTilesAndChecks64KiBMinimum()
+        {
+            var previous = GraphicsDeviceProfile.Current;
+            try
+            {
+                GraphicsDeviceProfile.Select("Metal");
+                using var measured = TestRelease.Pin(TestRelease.Measured);
+                foreach (var (format, expectedW, expectedH) in new[]
+                {
+                    (GraphicsFormat.R8_UNorm, 128, 128),
+                    (GraphicsFormat.R8_SNorm, 128, 128),
+                    (GraphicsFormat.R8G8_UNorm, 128, 64),
+                    (GraphicsFormat.R16_UNorm, 128, 64),
+                    (GraphicsFormat.R8G8B8A8_UNorm, 64, 64),
+                    (GraphicsFormat.B8G8R8A8_UNorm, 64, 64),
+                    (GraphicsFormat.R16G16B16A16_SFloat, 64, 32),
+                    (GraphicsFormat.R32G32B32A32_SFloat, 32, 32),
+                })
+                {
+                    var tex = new SparseTexture(512, 512, format, 1);
+                    Assert.True(tex.isCreated);
+                    Assert.Equal((expectedW, expectedH), (tex.tileWidth, tex.tileHeight));
+                    UnityEngine.Object.DestroyImmediate(tex);
+                }
+
+                // Minimum size remains 64 KiB on Metal even with 16 KiB tiles.
+                var logged = new List<string>();
+                Application.LogCallback listen = (message, _, type) => { if (type == LogType.Error) logged.Add(message); };
+                Application.logMessageReceived += listen;
+                try
+                {
+                    var tooSmall = new SparseTexture(64, 64, GraphicsFormat.R8G8B8A8_UNorm, 1);
+                    Assert.True(tooSmall == null);
+                    Assert.False(tooSmall.isCreated);
+
+                    var unsupported = new SparseTexture(512, 512, GraphicsFormat.R8_UInt, 1);
+                    Assert.True(unsupported == null);
+                    Assert.False(unsupported.isCreated);
+                }
+                finally { Application.logMessageReceived -= listen; }
+                Assert.Equal(new[]
+                {
+                    "SparseTexture creation failed. The minimum size in bytes of a SparseTexture is 64KB.",
+                    "Texture creation failed. 'R8_UInt' is not supported for Sparse usage on this platform. Use 'SystemInfo.IsFormatSupported' C# API to check format support.",
+                }, logged);
+
+                // 128x128 RGBA32 (64 KiB) succeeds with 64x64 tiles and loads/unloads cleanly.
+                var rgba = new SparseTexture(128, 128, GraphicsFormat.R8G8B8A8_UNorm, 1);
+                Assert.True(rgba.isCreated);
+                Assert.Equal((64, 64), (rgba.tileWidth, rgba.tileHeight));
+                rgba.UpdateTile(1, 0, 0, Enumerable.Repeat(new Color32(255, 0, 0, 255), 64 * 64).ToArray());
+                Assert.Equal(new Color32(255, 0, 0, 255), (Color32)rgba.Tiles.GetPixel(96, 32));
+                Assert.Equal(new Color32(0, 0, 0, 0), (Color32)rgba.Tiles.GetPixel(32, 32));
+                rgba.UnloadTile(1, 0, 0);
+                Assert.Equal(new Color32(0, 0, 0, 0), (Color32)rgba.Tiles.GetPixel(96, 32));
+                UnityEngine.Object.DestroyImmediate(rgba);
+
+                // BGRA32 UpdateTileRaw preserves raw byte layout without swapping channels.
+                var bgra = new SparseTexture(128, 128, GraphicsFormat.B8G8R8A8_UNorm, 1);
+                var raw = new byte[64 * 64 * 4];
+                for (int i = 0; i < raw.Length; i += 4) { raw[i] = 10; raw[i + 1] = 20; raw[i + 2] = 30; raw[i + 3] = 255; }
+                bgra.UpdateTileRaw(0, 0, 0, raw);
+                var stored = bgra.Tiles.GetPixelData<byte>(0);
+                Assert.Equal(new byte[] { 10, 20, 30, 255 }, new[] { stored[0], stored[1], stored[2], stored[3] });
+                UnityEngine.Object.DestroyImmediate(bgra);
+
+                // Unmeasured release families retain the 64 KiB fallback tile shapes on Metal.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var fallback = new SparseTexture(256, 256, GraphicsFormat.R8G8B8A8_UNorm, 1);
+                    Assert.Equal((128, 128), (fallback.tileWidth, fallback.tileHeight));
+                    UnityEngine.Object.DestroyImmediate(fallback);
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previous.Type.ToString());
+            }
         }
 
         /// <summary>Anamorphism is kept between -1 and 1 (NaN stays) and copied (anamorphism.*).</summary>
