@@ -1242,7 +1242,9 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     scratch2.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
     scratch2.write(
         "Assets/Donor.shader",
-        "Shader \"Tests/DonorPB\" { SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
+        "Shader \"Tests/DonorPB\" { \
+         SubShader { Pass { Name \"UNRELATED\" Tags { \"LightMode\"=\"CustomOther\" } } } \
+         SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
     );
     scratch2.write(
         "Assets/MixedUp.shader",
