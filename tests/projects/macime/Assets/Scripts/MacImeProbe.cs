@@ -258,7 +258,7 @@ public class MacImeProbe : MonoBehaviour
     [DllImport("/usr/lib/libSystem.B.dylib")]
     static extern IntPtr dlopen(string path, int mode);
     [DllImport("/usr/lib/libSystem.B.dylib")]
-    static extern IntPtr dlsym(IntPtr handle, string symbol);
+    static extern IntPtr dlsym(IntPtr handle, string name);
 
     [StructLayout(LayoutKind.Sequential)] struct NSRange { public ulong loc, len; }
 
