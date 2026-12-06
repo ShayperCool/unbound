@@ -1244,7 +1244,7 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
         "Assets/Donor.shader",
         "Shader \"Tests/DonorPB\" { \
          SubShader { Pass { Name \"UNRELATED\" Tags { \"LightMode\"=\"CustomOther\" } } } \
-         SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
+         SubShader { Tags { \"LightMode\"=\"PrepassBase\" } Pass { Name \"PB\" } } }",
     );
     scratch2.write(
         "Assets/MixedUp.shader",
@@ -1289,6 +1289,67 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     assert_eq!(ans2["subshaders_known"], true, "{ans2}");
     let subs2 = ans2["subshaders"].as_array().unwrap();
     assert_eq!(names(&subs2[0]), ["KeepPF"], "{ans2}");
+
+    // Duplicate pass names in a donor SubShader expand all matches in order, and a chained UsePass
+    // in SubShader 0 takes precedence over a direct pass in SubShader 1.
+    scratch2.write(
+        "Assets/DupDonor.shader",
+        "Shader \"Tests/DupDonorDecl\" { SubShader { \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } } \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } } } }",
+    );
+    scratch2.write(
+        "Assets/DupUser.shader",
+        "Shader \"Tests/DupUserDecl\" { SubShader { UsePass \"Tests/DupDonorDecl/DUP\" } }",
+    );
+    scratch2.write(
+        "Assets/ChainLeaf.shader",
+        "Shader \"Tests/ChainLeafDecl\" { SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromLeaf\" } } } }",
+    );
+    scratch2.write(
+        "Assets/ChainMid.shader",
+        "Shader \"Tests/ChainMidDecl\" { \
+         SubShader { UsePass \"Tests/ChainLeafDecl/CH\" } \
+         SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromSub1\" } } } }",
+    );
+    scratch2.write(
+        "Assets/ChainTop.shader",
+        "Shader \"Tests/ChainTopDecl\" { SubShader { UsePass \"Tests/ChainMidDecl/CH\" } }",
+    );
+    let provider3 = Provider::new(inputs(
+        &scratch2,
+        scratch2.0.join("CGIncludes"),
+        data2,
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    fn light_mode_of(p: &Value) -> &str {
+        p["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pair| pair[0] == "LIGHTMODE")
+            .unwrap()[1]
+            .as_str()
+            .unwrap()
+    }
+    let dup_ans = ask(&provider3, "Tests/DupUserDecl");
+    let dup_modes: Vec<&str> = dup_ans["subshaders"][0]["passes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(light_mode_of)
+        .collect();
+    assert_eq!(dup_modes, ["First", "Second"], "{dup_ans}");
+    let chain_ans = ask(&provider3, "Tests/ChainTopDecl");
+    let chain_modes: Vec<&str> = chain_ans["subshaders"][0]["passes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(light_mode_of)
+        .collect();
+    assert_eq!(chain_modes, ["FromLeaf"], "{chain_ans}");
 }
 
 #[test]

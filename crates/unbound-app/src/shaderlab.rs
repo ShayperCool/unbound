@@ -2901,8 +2901,10 @@ impl ShaderIndex {
                     continue;
                 };
                 if let Some(resolved) =
-                    self.resolve_use_pass_target(Some(lab), shader, pass_name, depth + 1)
-                    && pass_dropped_by_excluded_siblings(&sub.dropped, pass_light_mode(&resolved))
+                    self.resolve_use_pass_targets(Some(lab), shader, pass_name, depth + 1)
+                    && resolved.iter().all(|p| {
+                        pass_dropped_by_excluded_siblings(&sub.dropped, pass_light_mode(p))
+                    })
                 {
                     dropped_here.push(pass_idx);
                 }
@@ -2936,15 +2938,18 @@ impl ShaderIndex {
     }
 
     /// Resolves `UsePass "shader/pass_name"` by searching supported SubShaders of `shader` in
-    /// order for the first one containing `pass_name` (following chained `UsePass` entries up to
-    /// depth 4). Shared by sibling exclusion filtering and rendering `UsePass` expansion.
-    fn resolve_use_pass_target(
+    /// order for the first one containing any matching pass (resolving chained `UsePass` entries
+    /// within each SubShader before advancing, up to depth 4) and returning all matching passes
+    /// from that SubShader in declaration order (matches the Unity 6000.0.71f1 Editor,
+    /// tests/projects/shadersubselection `excluded.UsePassDupUser`/`UsePassChainUser`). Shared by
+    /// sibling exclusion filtering and rendering `UsePass` expansion.
+    fn resolve_use_pass_targets(
         &self,
         current: Option<&ShaderLab>,
         shader: &str,
         pass_name: &str,
         depth: u32,
-    ) -> Option<PassInfo> {
+    ) -> Option<Vec<PassInfo>> {
         if depth > 4 {
             return None;
         }
@@ -2958,36 +2963,31 @@ impl ShaderIndex {
             }
             &owned
         };
-        if let Some(found) = target_lab.supported_pass(pass_name) {
-            return match &found.use_pass {
-                Some(next) => {
-                    let (next_shader, next_pass) = next.rsplit_once('/')?;
-                    self.resolve_use_pass_target(
+        for sub in target_lab.subshaders.iter().filter(|s| !s.unsupported) {
+            let mut matched = Vec::new();
+            for pass in &sub.passes {
+                if let Some(next) = &pass.use_pass {
+                    let Some((next_shader, next_pass)) = next.rsplit_once('/') else {
+                        continue;
+                    };
+                    if let Some(expanded) = self.resolve_use_pass_targets(
                         Some(target_lab),
                         next_shader,
                         next_pass,
                         depth + 1,
-                    )
+                    ) {
+                        for p in expanded {
+                            if p.name.eq_ignore_ascii_case(pass_name) {
+                                matched.push(p);
+                            }
+                        }
+                    }
+                } else if pass.name.eq_ignore_ascii_case(pass_name) {
+                    matched.push(pass.clone());
                 }
-                None => Some(found.clone()),
-            };
-        }
-        for sub in target_lab.subshaders.iter().filter(|s| !s.unsupported) {
-            for pass in &sub.passes {
-                let Some((next_shader, next_pass)) =
-                    pass.use_pass.as_deref().and_then(|t| t.rsplit_once('/'))
-                else {
-                    continue;
-                };
-                if let Some(resolved) = self.resolve_use_pass_target(
-                    Some(target_lab),
-                    next_shader,
-                    next_pass,
-                    depth + 1,
-                ) && resolved.name.eq_ignore_ascii_case(pass_name)
-                {
-                    return Some(resolved);
-                }
+            }
+            if !matched.is_empty() {
+                return Some(matched);
             }
         }
         None
@@ -3073,13 +3073,23 @@ impl ShaderIndex {
                 if other.drops_pass(&pass_name) {
                     continue;
                 }
-                if let Some(found) =
-                    self.resolve_use_pass_target(Some(&other), &shader, &pass_name, depth + 1)
+                if let Some(found_list) =
+                    self.resolve_use_pass_targets(Some(&other), &shader, &pass_name, depth + 1)
                 {
-                    // The pass itself, its name included (a UsePass pass keeps the target's name).
                     let use_pass = pass.use_pass.take();
-                    pass = found;
-                    pass.use_pass = use_pass;
+                    if self.measured_selection() {
+                        for mut found in found_list {
+                            found.use_pass = use_pass.clone();
+                            lab.passes.push(found);
+                        }
+                        continue;
+                    }
+                    if let Some(mut found) = found_list.into_iter().next() {
+                        // The pass itself, its name included (a UsePass pass keeps the target's name).
+                        found.use_pass = use_pass;
+                        lab.passes.push(found);
+                        continue;
+                    }
                 }
             }
             lab.passes.push(pass);
@@ -4031,6 +4041,59 @@ Pass { Name "TAIL" }
         assert_eq!(meas_names, ["KeepPF"]);
         assert_eq!(direct_names, ["PB"]);
         assert_eq!(unm_names, ["PB", "KeepPF"]);
+
+        // Duplicate matching passes in one SubShader are all imported in declaration order, and a
+        // chained UsePass in SubShader 0 takes precedence over a direct pass in SubShader 1.
+        let dir3 =
+            std::env::temp_dir().join(format!("unbound-usepass-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir3).unwrap();
+        std::fs::write(
+            dir3.join("DupDonor.shader"),
+            "Shader \"Tests/DupDonor\" { SubShader { \
+             Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } } \
+             Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir3.join("DupUser.shader"),
+            "Shader \"Tests/DupUser\" { SubShader { UsePass \"Tests/DupDonor/DUP\" } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir3.join("Leaf.shader"),
+            "Shader \"Tests/ChainLeaf\" { SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromLeaf\" } } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir3.join("Mid.shader"),
+            "Shader \"Tests/ChainMid\" { \
+             SubShader { UsePass \"Tests/ChainLeaf/CH\" } \
+             SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromSub1\" } } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir3.join("Top.shader"),
+            "Shader \"Tests/ChainTop\" { SubShader { UsePass \"Tests/ChainMid/CH\" } }",
+        )
+        .unwrap();
+        let mut idx3 = ShaderIndex::scan(std::slice::from_ref(&dir3));
+        let dup_modes: Vec<Option<String>> = idx3
+            .get("Tests/DupUser")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.states.tags.get("LightMode").cloned())
+            .collect();
+        let chain_modes: Vec<Option<String>> = idx3
+            .get("Tests/ChainTop")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.states.tags.get("LightMode").cloned())
+            .collect();
+        std::fs::remove_dir_all(&dir3).ok();
+        assert_eq!(dup_modes, [Some("First".into()), Some("Second".into())]);
+        assert_eq!(chain_modes, [Some("FromLeaf".into())]);
     }
 
     /// Every shader of a real project parses: `UNBOUND_TEST_PROJECT=<unity project> cargo test`.
