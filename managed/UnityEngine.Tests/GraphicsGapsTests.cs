@@ -179,8 +179,10 @@ namespace Unbound.Tests
                 Assert.Equal(new byte[] { 10, 20, 30, 255 }, new[] { stored[0], stored[1], stored[2], stored[3] });
                 UnityEngine.Object.DestroyImmediate(bgra);
 
-                // Uncoded sparse formats (e.g. R8_SNorm, E5B9G9R9_UFloatPack32) initialize missing
-                // alpha to opaque black and fail loudly on UpdateTileRaw instead of mangling texels.
+                // Coded signed sparse format (R8_SNorm) supports UpdateTileRaw directly and reads
+                // missing channels as 1 (matching Texture2D R8_SIGNED); uncoded sparse formats
+                // (e.g. E5B9G9R9_UFloatPack32) initialize missing alpha to opaque black and fail
+                // loudly on UpdateTileRaw instead of mangling texels.
                 var uncodedErrors = new List<string>();
                 var previousLogHandler = Debug.unityLogger.logHandler;
                 Debug.unityLogger.logHandler = new ErrorCaptureHandler(uncodedErrors);
@@ -189,12 +191,15 @@ namespace Unbound.Tests
                     var r8Snorm = new SparseTexture(256, 256, GraphicsFormat.R8_SNorm, 1);
                     Assert.True(r8Snorm.isCreated);
                     Assert.Equal((128, 128), (r8Snorm.tileWidth, r8Snorm.tileHeight));
-                    Assert.Equal(new Color32(0, 0, 0, 255), (Color32)r8Snorm.Tiles.GetPixel(10, 10));
+                    Assert.Equal(new Color(0f, 1f, 1f, 1f), r8Snorm.Tiles.GetPixel(10, 10));
                     uint beforeUpdate = r8Snorm.updateCount;
-                    r8Snorm.UpdateTileRaw(0, 0, 0, new byte[128 * 128]);
-                    Assert.Equal(beforeUpdate, r8Snorm.updateCount);
+                    var signedTile = new byte[128 * 128];
+                    Array.Fill(signedTile, (byte)32);
+                    r8Snorm.UpdateTileRaw(0, 0, 0, signedTile);
+                    Assert.Equal(beforeUpdate + 1, r8Snorm.updateCount);
+                    Assert.Equal(new Color(32f / 127f, 1f, 1f, 1f), r8Snorm.Tiles.GetPixel(10, 10));
                     r8Snorm.UnloadTile(0, 0, 0);
-                    Assert.Equal(new Color32(0, 0, 0, 255), (Color32)r8Snorm.Tiles.GetPixel(10, 10));
+                    Assert.Equal(new Color(0f, 1f, 1f, 1f), r8Snorm.Tiles.GetPixel(10, 10));
                     UnityEngine.Object.DestroyImmediate(r8Snorm);
 
                     GraphicsDeviceProfile.Select("OpenGLCore");
@@ -210,7 +215,6 @@ namespace Unbound.Tests
                 finally { Debug.unityLogger.logHandler = previousLogHandler; }
                 Assert.Equal(new[]
                 {
-                    "Unbound: SparseTexture.UpdateTileRaw for format R8_SNorm is not supported (unmeasured).",
                     "Unbound: SparseTexture.UpdateTileRaw for format E5B9G9R9_UFloatPack32 is not supported (unmeasured).",
                 }, uncodedErrors);
 
