@@ -389,7 +389,8 @@ namespace Unbound.Runtime
                 _ => false,
             };
             bool alphaAsRed = alpha && Compat.DeviceTextureReadback && GraphicsDeviceProfile.Current.Alpha8Readback == Alpha8ReadbackMode.Red;
-            bool floats = !EightBit(src.graphicsFormat) && !alphaAsRed;
+            bool sourceSigned = GraphicsFormatUtility.IsSNormFormat(src.graphicsFormat);
+            bool floats = (!EightBit(src.graphicsFormat) || sourceSigned) && !alphaAsRed;
             bool measuredLinux = Compat.DeviceTextureReadback && OperatingSystem.IsLinux()
                 && GraphicsDeviceProfile.Current.Type is GraphicsDeviceType.OpenGLCore or GraphicsDeviceType.Vulkan;
             // The measured Linux devices expand a single R16 channel to RGB in byte layouts.
@@ -399,6 +400,10 @@ namespace Unbound.Runtime
             bool unorm16Reciprocal = measuredLinux && format.IsFloat32;
             int channels = alphaAsRed ? 1
                 : MissingChannelsReadAsOne(src.graphicsFormat) ? (int)GraphicsFormatUtility.GetComponentCount(src.graphicsFormat) : 4;
+            int metalSignedBits = Compat.DeviceTextureReadback && src is RenderTexture && sourceSigned
+                && GraphicsDeviceProfile.Current.TargetReadback?.SignedToBytesTruncates == true
+                ? (int)GraphicsFormatUtility.GetBlockSize(src.graphicsFormat) * 8 / Math.Max(1, (int)GraphicsFormatUtility.GetComponentCount(src.graphicsFormat))
+                : 0;
             alpha &= !alphaAsRed;
             result.Layers = new byte[depth][];
             for (int layer = 0; layer < depth; layer++)
@@ -411,7 +416,8 @@ namespace Unbound.Runtime
                     Compat.DeviceTextureReadback && GraphicsDeviceProfile.Current.FramebufferReadback
                         && src.graphicsFormat == GraphicsFormat.R16G16B16_SNorm,
                     // Our Alpha8 upload keeps its value in RGBA's alpha component.
-                    redSourceChannel: alphaAsRed ? 3 : 0, replicateRed: replicateRed);
+                    redSourceChannel: alphaAsRed ? 3 : 0, replicateRed: replicateRed,
+                    metalSignedBits: metalSignedBits);
             }
             result.Width = width;
             result.Height = height;
@@ -430,6 +436,8 @@ namespace Unbound.Runtime
         readonly int[] m_RedChannels;
         /// <summary>1 byte, 2 half (or a normalized 16-bit value), 4 float per channel.</summary>
         readonly int m_Size;
+        /// <summary>Signed 8-bit normalized channels (with <see cref="m_Size"/> 1).</summary>
+        bool m_Signed8;
         /// <summary>Normalized 16-bit channels (with <see cref="m_Size"/> 2).</summary>
         readonly int m_Normalized16;
 
@@ -536,9 +544,11 @@ namespace Unbound.Runtime
             _ => throw new InvalidOperationException(),
         };
         ReadbackFormat(bool signed, params int[] channels) : this(2, channels) { m_Normalized16 = signed ? -1 : 1; }
+        static ReadbackFormat Signed8(params int[] channels) => new ReadbackFormat(1, channels) { m_Signed8 = true };
 
         static readonly ReadbackFormat Rgba8 = new ReadbackFormat(1, 0, 1, 2, 3), Bgra8 = new ReadbackFormat(1, 2, 1, 0, 3),
             Argb8 = new ReadbackFormat(1, 3, 0, 1, 2), R8 = new ReadbackFormat(1, 0), Rg8 = new ReadbackFormat(1, 0, 1), Rgb8 = new ReadbackFormat(1, 0, 1, 2),
+            RS8 = Signed8(0), RgS8 = Signed8(0, 1), RgbS8 = Signed8(0, 1, 2), RgbaS8 = Signed8(0, 1, 2, 3),
             A8 = new ReadbackFormat(1, 3), RgbaHalf = new ReadbackFormat(2, 0, 1, 2, 3), RHalf = new ReadbackFormat(2, 0), RgHalf = new ReadbackFormat(2, 0, 1),
             RgbaFloat = new ReadbackFormat(4, 0, 1, 2, 3), RFloat = new ReadbackFormat(4, 0), RgFloat = new ReadbackFormat(4, 0, 1),
             R16 = new ReadbackFormat(false, 0), Rg16 = new ReadbackFormat(false, 0, 1), Rgba16 = new ReadbackFormat(false, 0, 1, 2, 3),
@@ -553,6 +563,10 @@ namespace Unbound.Runtime
             TextureFormat.RGB24 => Rgb8,
             TextureFormat.R8 => R8,
             TextureFormat.RG16 => Rg8,
+            TextureFormat.R8_SIGNED => RS8,
+            TextureFormat.RG16_SIGNED => RgS8,
+            TextureFormat.RGB24_SIGNED => RgbS8,
+            TextureFormat.RGBA32_SIGNED => RgbaS8,
             TextureFormat.Alpha8 => A8,
             TextureFormat.RGBAHalf => RgbaHalf,
             TextureFormat.RHalf => RHalf,
@@ -563,6 +577,10 @@ namespace Unbound.Runtime
             TextureFormat.R16 => R16,
             TextureFormat.RG32 => Rg16,
             TextureFormat.RGBA64 => Rgba16,
+            TextureFormat.R16_SIGNED => RS16,
+            TextureFormat.RG32_SIGNED => RgS16,
+            TextureFormat.RGB48_SIGNED => RgbS16,
+            TextureFormat.RGBA64_SIGNED => RgbaS16,
             _ => null,
         };
 
@@ -574,6 +592,10 @@ namespace Unbound.Runtime
             GraphicsFormat.R8G8B8_UNorm or GraphicsFormat.R8G8B8_SRGB => Rgb8,
             GraphicsFormat.R8_UNorm or GraphicsFormat.R8_SRGB => R8,
             GraphicsFormat.R8G8_UNorm or GraphicsFormat.R8G8_SRGB => Rg8,
+            GraphicsFormat.R8_SNorm => RS8,
+            GraphicsFormat.R8G8_SNorm => RgS8,
+            GraphicsFormat.R8G8B8_SNorm => RgbS8,
+            GraphicsFormat.R8G8B8A8_SNorm => RgbaS8,
             GraphicsFormat.R16G16B16A16_SFloat => RgbaHalf,
             GraphicsFormat.R16_SFloat => RHalf,
             GraphicsFormat.R16G16_SFloat => RgHalf,
@@ -594,7 +616,8 @@ namespace Unbound.Runtime
         /// 8-bit RGBA texture (1 of a one-channel one), 4 floats when <paramref name="floats"/>, of
         /// which those from <paramref name="sourceChannels"/> on read as 1.</summary>
         internal byte[] Encode(byte[] texels, int count, bool floats, bool alpha = false,
-            int sourceChannels = 4, bool clampNegative = false, int redSourceChannel = 0, bool replicateRed = false)
+            int sourceChannels = 4, bool clampNegative = false, int redSourceChannel = 0, bool replicateRed = false,
+            int metalSignedBits = 0)
         {
             int inChannels = floats ? 4 : Math.Max(1, texels.Length / Math.Max(1, count));
             if (m_Packed != PackedLayout.None) return EncodePacked(texels, count, floats, inChannels, sourceChannels);
@@ -612,7 +635,55 @@ namespace Unbound.Runtime
                     {
                         f = c < sourceChannels ? BitConverter.ToSingle(texels, (i * 4 + storedChannel) * 4) : 1f;
                         if (clampNegative) f = Math.Max(0f, f);
-                        b = (byte)Math.Round(Math.Clamp(f, 0f, 1f) * 255f, MidpointRounding.AwayFromZero);
+                        if (metalSignedBits == 8 && c < sourceChannels)
+                        {
+                            int s = Math.Clamp((int)Math.Round(f * 127.0, MidpointRounding.AwayFromZero), -127, 127);
+                            switch (m_Size)
+                            {
+                                case 1 when m_Signed8:
+                                    output[o] = (byte)(sbyte)s;
+                                    o += m_Size;
+                                    continue;
+                                case 1:
+                                    output[o] = Texture2DTexels.SNorm8ToUNorm8(s);
+                                    o += m_Size;
+                                    continue;
+                                case 2 when m_Normalized16 > 0:
+                                    BitConverter.TryWriteBytes(new Span<byte>(output, o, 2), Texture2DTexels.SNorm8ToUNorm16(s));
+                                    o += m_Size;
+                                    continue;
+                                case 2 when m_Normalized16 < 0:
+                                    BitConverter.TryWriteBytes(new Span<byte>(output, o, 2), Texture2DTexels.SNorm8ToSNorm16(s));
+                                    o += m_Size;
+                                    continue;
+                            }
+                        }
+                        else if (metalSignedBits == 16 && c < sourceChannels)
+                        {
+                            int s = Math.Clamp((int)Math.Round(f * 32767.0, MidpointRounding.AwayFromZero), -32767, 32767);
+                            switch (m_Size)
+                            {
+                                case 1 when m_Signed8:
+                                    output[o] = (byte)Texture2DTexels.SNorm16ToSNorm8(s);
+                                    o += m_Size;
+                                    continue;
+                                case 1:
+                                    output[o] = Texture2DTexels.SNorm16ToUNorm8(s);
+                                    o += m_Size;
+                                    continue;
+                                case 2 when m_Normalized16 > 0:
+                                    BitConverter.TryWriteBytes(new Span<byte>(output, o, 2), Texture2DTexels.SNorm16ToUNorm16(s));
+                                    o += m_Size;
+                                    continue;
+                                case 2 when m_Normalized16 < 0:
+                                    BitConverter.TryWriteBytes(new Span<byte>(output, o, 2), (short)s);
+                                    o += m_Size;
+                                    continue;
+                            }
+                        }
+                        b = m_Signed8
+                            ? (byte)(sbyte)Math.Clamp((int)Math.Round(Math.Clamp(f, -1f, 1f) * 127.0, MidpointRounding.AwayFromZero), -127, 127)
+                            : (byte)Math.Round(Math.Clamp(f, 0f, 1f) * 255f, MidpointRounding.AwayFromZero);
                     }
                     else
                     {
@@ -622,6 +693,8 @@ namespace Unbound.Runtime
                             : alpha ? (c == 3 ? texels[i * inChannels] : (byte)0)
                             : c < inChannels ? texels[i * inChannels + c] : c == 3 ? (byte)255 : (byte)0;
                         f = b * (1f / 255f);
+                        if (m_Signed8)
+                            b = (byte)(sbyte)(b >> 1);
                     }
                     switch (m_Size)
                     {

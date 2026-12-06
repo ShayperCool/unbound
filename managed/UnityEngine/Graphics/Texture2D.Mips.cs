@@ -93,8 +93,11 @@ namespace UnityEngine
 
         int FloatChannels => m_Format switch
         {
-            TextureFormat.RHalf or TextureFormat.RFloat or TextureFormat.R16 => 1,
-            TextureFormat.RGHalf or TextureFormat.RGFloat or TextureFormat.RG32 => 2,
+            TextureFormat.RHalf or TextureFormat.RFloat or TextureFormat.R16
+                or TextureFormat.R8_SIGNED or TextureFormat.R16_SIGNED => 1,
+            TextureFormat.RGHalf or TextureFormat.RGFloat or TextureFormat.RG32
+                or TextureFormat.RG16_SIGNED or TextureFormat.RG32_SIGNED => 2,
+            TextureFormat.RGB24_SIGNED or TextureFormat.RGB48_SIGNED => 3,
             _ => 4,
         };
 
@@ -102,7 +105,7 @@ namespace UnityEngine
         {
             if (m_Hdr != null)
             {
-                if (Texture2DTexels.Norm16(m_Format))
+                if (Texture2DTexels.NormFloatStored(m_Format))
                 {
                     SetFloatCell(mip, i, Texture2DTexels.QuantizeFloat(m_Format, c));
                     return;
@@ -304,7 +307,14 @@ namespace UnityEngine
             if (colors == null || colors.Length < (long)blockWidth * blockHeight) throw PixelDataTransfer.NotEnoughData("Texture2D.SetPixels", name);
             int width = MipWidth(miplevel);
             for (int j = 0; j < blockHeight; j++)
-                for (int i = 0; i < blockWidth; i++) Write(miplevel, (y + j) * width + x + i, colors[j * blockWidth + i]);
+                for (int i = 0; i < blockWidth; i++)
+                {
+                    var pixel = colors[j * blockWidth + i];
+                    if (m_Hdr != null && Texture2DTexels.SignedNorm(m_Format) && Compat.DeviceTextureReadback)
+                        SetFloatCell(miplevel, (y + j) * width + x + i, Texture2DTexels.SignedNormCellFromByte(m_Format, pixel));
+                    else
+                        Write(miplevel, (y + j) * width + x + i, pixel);
+                }
             CpuTexelsChanged();
         }
 
@@ -325,7 +335,14 @@ namespace UnityEngine
             if (colors == null || colors.Length < (long)blockWidth * blockHeight) throw PixelDataTransfer.NotEnoughData("Texture2D.SetPixels32", name);
             int width = MipWidth(miplevel);
             for (int j = 0; j < blockHeight; j++)
-                for (int i = 0; i < blockWidth; i++) Write(miplevel, (y + j) * width + x + i, colors[j * blockWidth + i]);
+                for (int i = 0; i < blockWidth; i++)
+                {
+                    var pixel = colors[j * blockWidth + i];
+                    if (m_Hdr != null && Texture2DTexels.SignedNorm(m_Format) && Compat.DeviceTextureReadback)
+                        SetFloatCell(miplevel, (y + j) * width + x + i, Texture2DTexels.SignedNormCellFromByte(m_Format, pixel));
+                    else
+                        Write(miplevel, (y + j) * width + x + i, pixel);
+                }
             CpuTexelsChanged();
         }
 
@@ -351,7 +368,7 @@ namespace UnityEngine
             if (m_Hdr != null)
             {
                 var pixels = FloatLevel(mip);
-                if (Texture2DTexels.Norm16(m_Format))
+                if (Texture2DTexels.NormFloatStored(m_Format))
                 {
                     for (int i = 0; i < pixels.Length; i++) pixels[i] = Texture2DTexels.DecodeFloatCell(m_Format, data.Slice(i * n, n));
                     return;
@@ -375,7 +392,7 @@ namespace UnityEngine
             int size = RawMipSize(mip);
             if (CellStore) return new ReadOnlySpan<byte>(m_Store, m_StoreOffsets[mip], size).ToArray();
             int n = TexelBytes, texels = MipWidth(mip) * MipHeight(mip);
-            if (m_Hdr != null && !Texture2DTexels.Norm16(m_Format)) return PixelFormats.EncodeFloat(m_Format, FloatLevel(mip));
+            if (m_Hdr != null && !Texture2DTexels.NormFloatStored(m_Format)) return PixelFormats.EncodeFloat(m_Format, FloatLevel(mip));
             if (m_Hdr == null && !Texture2DTexels.Coded(m_Format)) return PixelFormats.Encode(m_Format, ByteLevel(mip));
             var bytes = new byte[size];
             for (int i = 0; i < texels; i++)

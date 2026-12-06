@@ -30,10 +30,25 @@ namespace Unbound.Runtime
     internal static class Texture2DTexels
     {
         /// <summary>Formats whose CPU cells are floats.</summary>
-        internal static bool FloatStored(TextureFormat format) => GraphicsFormatUtility.IsHDRFormat(format) || Norm16(format);
+        internal static bool FloatStored(TextureFormat format) =>
+            GraphicsFormatUtility.IsHDRFormat(format) || Norm16(format) || SignedNorm(format);
 
         /// <summary>The normalized 16-bit formats.</summary>
         internal static bool Norm16(TextureFormat format) => format is TextureFormat.R16 or TextureFormat.RG32 or TextureFormat.RGBA64;
+
+        /// <summary>The signed normalized 8-bit formats.</summary>
+        internal static bool SignedNorm8(TextureFormat format) =>
+            format is TextureFormat.R8_SIGNED or TextureFormat.RG16_SIGNED or TextureFormat.RGB24_SIGNED or TextureFormat.RGBA32_SIGNED;
+
+        /// <summary>The signed normalized 16-bit formats.</summary>
+        internal static bool SignedNorm16(TextureFormat format) =>
+            format is TextureFormat.R16_SIGNED or TextureFormat.RG32_SIGNED or TextureFormat.RGB48_SIGNED or TextureFormat.RGBA64_SIGNED;
+
+        /// <summary>The signed normalized 8- and 16-bit formats.</summary>
+        internal static bool SignedNorm(TextureFormat format) => SignedNorm8(format) || SignedNorm16(format);
+
+        /// <summary>Normalized integer formats stored in float CPU cells (UNorm16 and SNorm8/SNorm16).</summary>
+        internal static bool NormFloatStored(TextureFormat format) => Norm16(format) || SignedNorm(format);
 
         /// <summary>Channels of a normalized 16-bit format (0 for other formats).</summary>
         static int Norm16Channels(TextureFormat format) => format switch
@@ -44,11 +59,23 @@ namespace Unbound.Runtime
             _ => 0,
         };
 
+        /// <summary>Channels of a signed normalized format (0 for other formats).</summary>
+        internal static int SignedNormChannels(TextureFormat format) => format switch
+        {
+            TextureFormat.R8_SIGNED or TextureFormat.R16_SIGNED => 1,
+            TextureFormat.RG16_SIGNED or TextureFormat.RG32_SIGNED => 2,
+            TextureFormat.RGB24_SIGNED or TextureFormat.RGB48_SIGNED => 3,
+            TextureFormat.RGBA32_SIGNED or TextureFormat.RGBA64_SIGNED => 4,
+            _ => 0,
+        };
+
         static bool Packed16(TextureFormat format) => format is TextureFormat.RGBA4444 or TextureFormat.ARGB4444 or TextureFormat.RGB565;
 
         /// <summary>Bytes of one texel, or 0 for formats whose texels Unbound does not store.</summary>
         internal static int TexelBytes(TextureFormat format) =>
             Norm16(format) ? 2 * Norm16Channels(format)
+            : SignedNorm8(format) ? SignedNormChannels(format)
+            : SignedNorm16(format) ? 2 * SignedNormChannels(format)
             : format is TextureFormat.RG16 || Packed16(format) ? 2 : PixelFormats.Size(format, 1, 1);
 
         /// <summary>Bytes of a level, or 0 for formats whose texels Unbound does not store.</summary>
@@ -59,6 +86,8 @@ namespace Unbound.Runtime
         {
             TextureFormat.RGBA32 or TextureFormat.ARGB32 or TextureFormat.BGRA32 or TextureFormat.RGB24 or TextureFormat.Alpha8
                 or TextureFormat.R8 or TextureFormat.RG16 or TextureFormat.R16 or TextureFormat.RG32 or TextureFormat.RGBA64
+                or TextureFormat.R8_SIGNED or TextureFormat.RG16_SIGNED or TextureFormat.RGB24_SIGNED or TextureFormat.RGBA32_SIGNED
+                or TextureFormat.R16_SIGNED or TextureFormat.RG32_SIGNED or TextureFormat.RGB48_SIGNED or TextureFormat.RGBA64_SIGNED
                 or TextureFormat.RGBA4444 or TextureFormat.ARGB4444 or TextureFormat.RGB565 => true,
             _ => FloatStored(format) && PixelFormats.Size(format, 1, 1) > 0,
         };
@@ -69,11 +98,95 @@ namespace Unbound.Runtime
         static int Quantize(float v, int max) => (int)Math.Floor(Mathf.Clamp01(v) * max + 0.5f);
         static int Norm16Of(float v) => (int)Math.Round(Mathf.Clamp01(v) * 65535.0);
 
+        /// <summary>Quantizes a float in [-1, 1] to a signed normalized integer in [-max, max],
+        /// rounding ties away from zero except -0.5 -> 0 (matches Unity 6000.0.71f1 macOS Metal
+        /// Editor Texture2D.SetPixel on *_SIGNED formats).</summary>
+        internal static int QuantizeSNorm(float v, int max)
+        {
+            if (float.IsNaN(v)) return 0;
+            float clamped = Math.Clamp(v, -1f, 1f);
+            float scaled = clamped * max;
+            if (scaled >= 0f) return (int)MathF.Floor(scaled + 0.5f);
+            float neg = -scaled;
+            int q = neg <= 0.5f ? 0 : (int)MathF.Floor(neg + 0.5f);
+            return -q;
+        }
+
+        /// <summary>Decodes an encoded signed 8-bit normalized integer from a float CPU cell,
+        /// preserving raw -128 (loaded via LoadRawTextureData) without clamping.</summary>
+        internal static sbyte SNorm8FromCell(float v)
+        {
+            if (float.IsNaN(v)) return 0;
+            int q = (int)Math.Round(v * 127.0, MidpointRounding.AwayFromZero);
+            return (sbyte)Math.Clamp(q, sbyte.MinValue, sbyte.MaxValue);
+        }
+
+        /// <summary>Decodes an encoded signed 16-bit normalized integer from a float CPU cell,
+        /// preserving raw -32768 (loaded via LoadRawTextureData) without clamping.</summary>
+        internal static short SNorm16FromCell(float v)
+        {
+            if (float.IsNaN(v)) return 0;
+            int q = (int)Math.Round(v * 32767.0, MidpointRounding.AwayFromZero);
+            return (short)Math.Clamp(q, short.MinValue, short.MaxValue);
+        }
+
+        /// <summary>Exact Metal 6000.0 SNorm8 to UNorm8 conversion: negative values clamp to 0 and
+        /// positive values shift left by 1 (127 -> 254).</summary>
+        internal static byte SNorm8ToUNorm8(int s) => s <= 0 ? (byte)0 : (byte)(s << 1);
+
+        /// <summary>Exact Metal 6000.0 SNorm8 to UNorm16 conversion: shifts left by 1 into an 8-bit
+        /// value and replicates it into both bytes (127 -> 0xFEFE).</summary>
+        internal static ushort SNorm8ToUNorm16(int s)
+        {
+            int u8 = SNorm8ToUNorm8(s);
+            return (ushort)((u8 << 8) | u8);
+        }
+
+        /// <summary>Exact Metal 6000.0 SNorm8 to SNorm16 conversion: bit-replicates magnitude
+        /// (|s| << 8) | (|s| << 1) | |s|, negating with +1 for negative values (-127 -> -32766).</summary>
+        internal static short SNorm8ToSNorm16(int s)
+        {
+            s = Math.Clamp(s, -127, 127);
+            if (s == 0) return 0;
+            int a = Math.Abs(s);
+            int mag = (a << 8) | (a << 1) | a;
+            return (short)(s > 0 ? mag : 1 - mag);
+        }
+
+        /// <summary>Exact Metal 6000.0 SNorm16 to UNorm8 conversion: negative values clamp to 0 and
+        /// positive values round to nearest 8-bit value ((s * 255 + 16383) / 32767).</summary>
+        internal static byte SNorm16ToUNorm8(int s) => s <= 0 ? (byte)0 : (byte)((Math.Min(s, 32767) * 255 + 16383) / 32767);
+
+        /// <summary>Exact Metal 6000.0 SNorm16 to UNorm16 conversion: negative values clamp to 0
+        /// and positive values shift left by 1 (32767 -> 0xFFFE).</summary>
+        internal static ushort SNorm16ToUNorm16(int s) => s <= 0 ? (ushort)0 : (ushort)(Math.Min(s, 32767) << 1);
+
+        /// <summary>Exact Metal 6000.0 SNorm16 to SNorm8 conversion: symmetric nearest rounding
+        /// across [-32767, 32767] -> [-127, 127].</summary>
+        internal static sbyte SNorm16ToSNorm8(int s)
+        {
+            s = Math.Clamp(s, -32767, 32767);
+            int a = Math.Abs(s);
+            int mag = (a * 127 + 16383) / 32767;
+            return (sbyte)(s >= 0 ? mag : -mag);
+        }
+
         /// <summary>The 16-bit cell of a color's nearest steps (channels the format lacks 1).</summary>
         static Color Norm16Cell(TextureFormat format, Color c)
         {
             var cell = new Color(1f, 1f, 1f, 1f);
             for (int k = 0; k < Norm16Channels(format); k++) cell[k] = Quantize(c[k], 65535) / 65535f;
+            return cell;
+        }
+
+        /// <summary>The signed normalized float cell of a color's nearest steps (missing channels 1).</summary>
+        static Color SignedNormCell(TextureFormat format, Color c)
+        {
+            var cell = new Color(1f, 1f, 1f, 1f);
+            int max = SignedNorm8(format) ? 127 : 32767;
+            float inv = 1f / max;
+            for (int k = 0; k < SignedNormChannels(format); k++) cell[k] = QuantizeSNorm(c[k], max) / (float)max;
+            _ = inv;
             return cell;
         }
 
@@ -112,9 +225,35 @@ namespace Unbound.Runtime
             return Canonical(format, new Color32((byte)Quantize(c.r, 255), (byte)Quantize(c.g, 255), (byte)Quantize(c.b, 255), (byte)Quantize(c.a, 255)));
         }
 
-        /// <summary>The float cell a set color becomes (16-bit channels: the nearest value).</summary>
+        /// <summary>The float cell a set color becomes (16-bit and signed normalized channels: the nearest value).</summary>
         internal static Color QuantizeFloat(TextureFormat format, Color c) =>
-            Norm16(format) ? Norm16Cell(format, c) : PixelFormats.QuantizeFloat(format, c);
+            Norm16(format) ? Norm16Cell(format, c)
+            : SignedNorm(format) ? SignedNormCell(format, c)
+            : PixelFormats.QuantizeFloat(format, c);
+
+        /// <summary>The signed normalized float cell written by <c>SetPixels32</c> (measured on
+        /// Unity 6000.0.71f1 macOS Metal Editor: SNorm8 stores <c>b &gt;&gt; 1</c>; SNorm16 stores
+        /// <c>b &lt;&lt; 7</c> for RGB and <c>(b * 257) &gt;&gt; 1</c> for A).</summary>
+        internal static Color SignedNormCellFromByte(TextureFormat format, Color32 c)
+        {
+            var cell = new Color(1f, 1f, 1f, 1f);
+            int ch = SignedNormChannels(format);
+            if (SignedNorm8(format))
+            {
+                if (ch > 0) cell.r = (c.r >> 1) / 127f;
+                if (ch > 1) cell.g = (c.g >> 1) / 127f;
+                if (ch > 2) cell.b = (c.b >> 1) / 127f;
+                if (ch > 3) cell.a = (c.a >> 1) / 127f;
+            }
+            else if (SignedNorm16(format))
+            {
+                if (ch > 0) cell.r = (c.r << 7) / 32767f;
+                if (ch > 1) cell.g = (c.g << 7) / 32767f;
+                if (ch > 2) cell.b = (c.b << 7) / 32767f;
+                if (ch > 3) cell.a = ((c.a * 257) >> 1) / 32767f;
+            }
+            return cell;
+        }
 
         internal static Color32 DecodeCell(TextureFormat format, ReadOnlySpan<byte> t)
         {
@@ -169,6 +308,18 @@ namespace Unbound.Runtime
                 for (int k = 0; k < Norm16Channels(format); k++) cell[k] = (t[2 * k] | t[2 * k + 1] << 8) / 65535f;
                 return cell;
             }
+            if (SignedNorm8(format))
+            {
+                var cell = new Color(1f, 1f, 1f, 1f);
+                for (int k = 0; k < SignedNormChannels(format); k++) cell[k] = (sbyte)t[k] / 127f;
+                return cell;
+            }
+            if (SignedNorm16(format))
+            {
+                var cell = new Color(1f, 1f, 1f, 1f);
+                for (int k = 0; k < SignedNormChannels(format); k++) cell[k] = (short)(t[2 * k] | (t[2 * k + 1] << 8)) / 32767f;
+                return cell;
+            }
             return PixelFormats.QuantizeFloat(format, PixelFormats.DecodeFloatTexel(format, t));
         }
 
@@ -179,6 +330,21 @@ namespace Unbound.Runtime
                 for (int k = 0; k < Norm16Channels(format); k++)
                 {
                     int n = Norm16Of(c[k]);
+                    t[2 * k] = (byte)n;
+                    t[2 * k + 1] = (byte)(n >> 8);
+                }
+                return;
+            }
+            if (SignedNorm8(format))
+            {
+                for (int k = 0; k < SignedNormChannels(format); k++) t[k] = (byte)SNorm8FromCell(c[k]);
+                return;
+            }
+            if (SignedNorm16(format))
+            {
+                for (int k = 0; k < SignedNormChannels(format); k++)
+                {
+                    short n = SNorm16FromCell(c[k]);
                     t[2 * k] = (byte)n;
                     t[2 * k + 1] = (byte)(n >> 8);
                 }
@@ -203,6 +369,24 @@ namespace Unbound.Runtime
                 byte v = Byte(Norm16Of(cell.r));
                 return new Color32(v, v, v, 255);
             }
+            if (SignedNorm8(format))
+            {
+                int ch = SignedNormChannels(format);
+                return new Color32(
+                    ch > 0 ? SNorm8ToUNorm8(SNorm8FromCell(cell.r)) : (byte)255,
+                    ch > 1 ? SNorm8ToUNorm8(SNorm8FromCell(cell.g)) : (byte)255,
+                    ch > 2 ? SNorm8ToUNorm8(SNorm8FromCell(cell.b)) : (byte)255,
+                    ch > 3 ? SNorm8ToUNorm8(SNorm8FromCell(cell.a)) : (byte)255);
+            }
+            if (SignedNorm16(format))
+            {
+                int ch = SignedNormChannels(format);
+                return new Color32(
+                    ch > 0 ? SNorm16ToUNorm8(SNorm16FromCell(cell.r)) : (byte)255,
+                    ch > 1 ? SNorm16ToUNorm8(SNorm16FromCell(cell.g)) : (byte)255,
+                    ch > 2 ? SNorm16ToUNorm8(SNorm16FromCell(cell.b)) : (byte)255,
+                    ch > 3 ? SNorm16ToUNorm8(SNorm16FromCell(cell.a)) : (byte)255);
+            }
             if (!Norm16(format)) return cell;
             return new Color32(Byte(Norm16Of(cell.r)), Byte(Norm16Of(cell.g)), Byte(Norm16Of(cell.b)), Byte(Norm16Of(cell.a)));
         }
@@ -223,10 +407,13 @@ namespace Unbound.Runtime
         /// channels the format lacks 1).</summary>
         internal static Color Pixels(TextureFormat format, Color cell)
         {
-            if (!Norm16(format)) return cell;
-            var c = new Color(1f, 1f, 1f, 1f);
-            for (int k = 0; k < Norm16Channels(format); k++) c[k] = Norm16Of(cell[k]) * (1f / 65535f);
-            return c;
+            if (Norm16(format))
+            {
+                var c = new Color(1f, 1f, 1f, 1f);
+                for (int k = 0; k < Norm16Channels(format); k++) c[k] = Norm16Of(cell[k]) * (1f / 65535f);
+                return c;
+            }
+            return cell;
         }
 
         /// <summary>As <c>GetPixel</c> reads a byte cell.</summary>

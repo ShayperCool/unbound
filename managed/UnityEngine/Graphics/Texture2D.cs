@@ -780,13 +780,21 @@ namespace UnityEngine
             // of the destination's linear flag; the screen's are its 8-bit (in Linear,
             // sRGB-encoded) bytes.
             bool eightBit = targetFormat is { } ebf && ReadsAsBytes(ebf);
-            // A signed normalized target read through the device's conversion into 8-bit texels
-            // truncates where that is measured: the macOS Editor's Metal device reads 32/127, 64/127, 95/127, 79/127 as 64,
-            // 128, 190, 158 (Unity 6000.0.71f1, tests/projects/textureformats metal.jsonl
-            // readback.B8G8R8A8_SNorm.read.RGBA32; float texels read the stored values).
-            bool truncateSigned = conversion && GraphicsDeviceProfile.Current.TargetReadback?.SignedToBytesTruncates == true
+            // A signed normalized target read through the device's conversion on Metal (6000.0):
+            // - SNorm8 -> UNorm8: s <= 0 ? 0 : s << 1 (127 -> 254); SNorm8 -> UNorm16: replicate u8;
+            // - SNorm8 -> SNorm16: bit-replicated magnitude with +1 on negative (-127 -> -32766);
+            // - SNorm16 -> UNorm8: rounds ((s * 255 + 16383) / 32767); SNorm16 -> UNorm16: s <= 0 ? 0 : s << 1;
+            // - SNorm16 -> SNorm8: symmetric nearest rounding.
+            // (Unity 6000.0.71f1 macOS Metal Editor, tests/projects/textureformats metal.jsonl and metal-signed.jsonl).
+            var dstFormat = GraphicsFormatOf();
+            bool metalSignedReadback = conversion && GraphicsDeviceProfile.Current.TargetReadback?.SignedToBytesTruncates == true
                 && targetFormat is { } tsf && GraphicsFormatUtility.IsSNormFormat(tsf)
-                && AsyncReadbacks.EightBit(GraphicsFormatOf());
+                && !GraphicsFormatUtility.IsHDRFormat(dstFormat) && !GraphicsFormatUtility.IsIEEE754Format(dstFormat);
+            int srcSignedBits = metalSignedReadback && targetFormat is { } msf
+                ? (int)GraphicsFormatUtility.GetBlockSize(msf) * 8 / Math.Max(1, channels) : 0;
+            bool dstSigned = GraphicsFormatUtility.IsSNormFormat(dstFormat);
+            bool dst16 = Texture2DTexels.Norm16(m_Format) || Texture2DTexels.SignedNorm16(m_Format);
+            bool dst8 = AsyncReadbacks.EightBit(dstFormat);
             unsafe
             {
                 fixed (byte* p = bytes)
@@ -802,8 +810,37 @@ namespace UnityEngine
                             f += 4;
                             if (conversion)
                                 for (int k = channels; k < 4; k++) c[k] = 1f;
-                            if (truncateSigned)
-                                for (int k = 0; k < 4; k++) c[k] = MathF.Floor(Mathf.Clamp01(c[k]) * 255f) * (1f / 255f);
+                            if (metalSignedReadback && (dst8 || dst16))
+                            {
+                                for (int k = 0; k < channels; k++)
+                                {
+                                    if (srcSignedBits == 8)
+                                    {
+                                        int s = Math.Clamp((int)Math.Round(c[k] * 127.0, MidpointRounding.AwayFromZero), -127, 127);
+                                        if (dstSigned)
+                                            c[k] = dst16 ? Texture2DTexels.SNorm8ToSNorm16(s) / 32767f : s / 127f;
+                                        else
+                                            c[k] = dst16 ? Texture2DTexels.SNorm8ToUNorm16(s) / 65535f : Texture2DTexels.SNorm8ToUNorm8(s) * (1f / 255f);
+                                    }
+                                    else if (srcSignedBits == 16)
+                                    {
+                                        int s = Math.Clamp((int)Math.Round(c[k] * 32767.0, MidpointRounding.AwayFromZero), -32767, 32767);
+                                        if (dstSigned)
+                                            c[k] = dst16 ? s / 32767f : Texture2DTexels.SNorm16ToSNorm8(s) / 127f;
+                                        else
+                                            c[k] = dst16 ? Texture2DTexels.SNorm16ToUNorm16(s) / 65535f : Texture2DTexels.SNorm16ToUNorm8(s) * (1f / 255f);
+                                    }
+                                }
+                                if (m_Hdr != null && (Texture2DTexels.Norm16(m_Format) || Texture2DTexels.SignedNorm(m_Format)))
+                                {
+                                    int dstChannels = Texture2DTexels.SignedNorm(m_Format)
+                                        ? Texture2DTexels.SignedNormChannels(m_Format)
+                                        : m_Format == TextureFormat.R16 ? 1 : m_Format == TextureFormat.RG32 ? 2 : 4;
+                                    for (int k = dstChannels; k < 4; k++) c[k] = 1f;
+                                    SetFloatCell(0, ty * m_Width + tx, c);
+                                    continue;
+                                }
+                            }
                             if (eightBit)
                                 for (int k = 0; k < 4; k++)
                                 {
@@ -1486,6 +1523,18 @@ namespace Unbound.Runtime
             UnityEngine.TextureFormat.R16 => GpuR16UNorm,
             UnityEngine.TextureFormat.RG32 => GpuRG16UNorm,
             UnityEngine.TextureFormat.RGBA64 => GpuRGBA16UNorm,
+            UnityEngine.TextureFormat.R8_SIGNED => GpuR8SNorm,
+            UnityEngine.TextureFormat.RG16_SIGNED => GpuRG8SNorm,
+            UnityEngine.TextureFormat.RGB24_SIGNED => GpuRGBA8SNorm,
+            UnityEngine.TextureFormat.RGBA32_SIGNED => GpuRGBA8SNorm,
+            UnityEngine.TextureFormat.R16_SIGNED => GpuR16SNorm,
+            UnityEngine.TextureFormat.RG32_SIGNED => GpuRG16SNorm,
+            // Metal has no native 3-channel 16-bit SNorm texture format; Unity 6000.0.71f1
+            // macOS Metal Editor uploads RGB48_SIGNED as float so raw -32768 preserves -1.00003052.
+            UnityEngine.TextureFormat.RGB48_SIGNED => Compat.DeviceTextureReadback
+                && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal
+                ? 9 : GpuRGB16SNorm,
+            UnityEngine.TextureFormat.RGBA64_SIGNED => GpuRGBA16SNorm,
             UnityEngine.TextureFormat.RGBAFloat => 9,
             UnityEngine.TextureFormat.RGFloat => 10,
             UnityEngine.TextureFormat.RHalf => 11,
