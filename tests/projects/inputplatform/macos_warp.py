@@ -309,8 +309,17 @@ def verify_cg_trace(lines):
         failures.append(f'cg-trace: expected at least 3 locked warps while disassociated, got {locked_warps} (events={events!r})')
     if not locked:
         failures.append(f'cg-trace: cursor was not disassociated at before_unlock marker (events={events!r})')
-    if has_marker and 'assoc 1' not in after_unlock:
-        failures.append(f'cg-trace: expected assoc 1 after before_unlock marker, got {after_unlock!r}')
+    if has_marker:
+        if 'assoc 1' not in after_unlock:
+            failures.append(f'cg-trace: expected assoc 1 after before_unlock marker, got {after_unlock!r}')
+        final_locked = locked
+        for ev in after_unlock:
+            if ev == 'assoc 0':
+                final_locked = True
+            elif ev == 'assoc 1':
+                final_locked = False
+        if final_locked:
+            failures.append(f'cg-trace: cursor ended disassociated after unlock (after_unlock={after_unlock!r})')
     return failures
 
 
@@ -511,10 +520,10 @@ def verify_host_capture(actual):
     return failures
 
 
-def _append_duplicate_failures(failures, base_failures, dup_key, dup_failures):
+def _append_duplicate_failures(failures, base_failures, dup_failures):
     seen = set(base_failures) | set(failures)
     for err in dup_failures:
-        if err not in seen and dup_key in err:
+        if err not in seen:
             seen.add(err)
             failures.append(f'duplicate: {err}')
 
@@ -531,7 +540,7 @@ def evaluate_windowed_capture(reference, path, engine_exit=0, log_path=None):
         failures.extend(base_failures)
         for dup_key, dup_val in duplicate_overrides:
             dup_failures = compare_windowed(reference, {**actual, dup_key: dup_val})
-            _append_duplicate_failures(failures, base_failures, dup_key, dup_failures)
+            _append_duplicate_failures(failures, base_failures, dup_failures)
     return actual, failures
 
 
@@ -547,7 +556,7 @@ def evaluate_host_capture(path, trace_log=None, engine_exit=0, log_path=None):
         failures.extend(base_failures)
         for dup_key, dup_val in duplicate_overrides:
             dup_failures = verify_host_capture({**actual, dup_key: dup_val})
-            _append_duplicate_failures(failures, base_failures, dup_key, dup_failures)
+            _append_duplicate_failures(failures, base_failures, dup_failures)
     if trace_log is not None:
         trace_path = Path(trace_log)
         if trace_path.is_file():
