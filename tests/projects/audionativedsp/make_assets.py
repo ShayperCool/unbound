@@ -269,9 +269,11 @@ def build_mixer_plain() -> str:
     e_nobuf = mb.add_effect(24400014, 'ProbeMixerNoBuf', ['Gain'])
     e_spat_att = mb.add_effect(24400015, 'Attenuation', [])
     e_spat = mb.add_effect(24400016, 'ProbeMixerSpatialData', ['Scale'])
+    e_fix2_att = mb.add_effect(24400017, 'Attenuation', [])
+    e_fix2 = mb.add_effect(24400018, 'ProbeMixerFixed2Ch', ['Gain'])
 
     mb.add_group(24300002, 'Master', [e_master_att['file_id']],
-                 children=[24300003, 24300004, 24300005, 24300006, 24300007, 24300008, 24300009])
+                 children=[24300003, 24300004, 24300005, 24300006, 24300007, 24300008, 24300009, 24300010])
     mb.add_group(24300003, 'GainGrp', [e_gain_att['file_id'], e_gain['file_id']])
     mb.add_group(24300004, 'BypassGrp', [e_byp_att['file_id'], e_byp['file_id']])
     mb.add_group(24300005, 'GroupBypassGrp', [e_gbyp_att['file_id'], e_gbyp['file_id']], bypass_effects=1)
@@ -279,6 +281,7 @@ def build_mixer_plain() -> str:
     mb.add_group(24300007, 'DualGrp', [e_dual_att['file_id'], e_dual1['file_id'], e_dual2['file_id']])
     mb.add_group(24300008, 'NoBufGrp', [e_nobuf_att['file_id'], e_nobuf['file_id']])
     mb.add_group(24300009, 'SpatDataGrp', [e_spat_att['file_id'], e_spat['file_id']])
+    mb.add_group(24300010, 'Fixed2ChGrp', [e_fix2_att['file_id'], e_fix2['file_id']])
 
     p_gain = dict(e_gain['params'])
     p_wet = dict(e_wet['params'])

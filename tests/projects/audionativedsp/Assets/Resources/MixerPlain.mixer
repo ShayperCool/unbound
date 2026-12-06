@@ -45,7 +45,7 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: Master
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b8410001000000000000000000000035
+  m_GroupID: b841000100000000000000000000003a
   m_Children:
   - {fileID: 24300003}
   - {fileID: 24300004}
@@ -54,8 +54,9 @@ AudioMixerGroupController:
   - {fileID: 24300007}
   - {fileID: 24300008}
   - {fileID: 24300009}
-  m_Volume: b8410001000000000000000000000036
-  m_Pitch: b8410001000000000000000000000037
+  - {fileID: 24300010}
+  m_Volume: b841000100000000000000000000003b
+  m_Pitch: b841000100000000000000000000003c
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400001}
@@ -71,10 +72,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: GainGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b8410001000000000000000000000038
+  m_GroupID: b841000100000000000000000000003d
   m_Children: []
-  m_Volume: b8410001000000000000000000000039
-  m_Pitch: b841000100000000000000000000003a
+  m_Volume: b841000100000000000000000000003e
+  m_Pitch: b841000100000000000000000000003f
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400002}
@@ -91,10 +92,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: BypassGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b841000100000000000000000000003b
+  m_GroupID: b8410001000000000000000000000040
   m_Children: []
-  m_Volume: b841000100000000000000000000003c
-  m_Pitch: b841000100000000000000000000003d
+  m_Volume: b8410001000000000000000000000041
+  m_Pitch: b8410001000000000000000000000042
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400004}
@@ -111,10 +112,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: GroupBypassGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b841000100000000000000000000003e
+  m_GroupID: b8410001000000000000000000000043
   m_Children: []
-  m_Volume: b841000100000000000000000000003f
-  m_Pitch: b8410001000000000000000000000040
+  m_Volume: b8410001000000000000000000000044
+  m_Pitch: b8410001000000000000000000000045
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400006}
@@ -131,10 +132,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: WetGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b8410001000000000000000000000041
+  m_GroupID: b8410001000000000000000000000046
   m_Children: []
-  m_Volume: b8410001000000000000000000000042
-  m_Pitch: b8410001000000000000000000000043
+  m_Volume: b8410001000000000000000000000047
+  m_Pitch: b8410001000000000000000000000048
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400008}
@@ -151,10 +152,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: DualGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b8410001000000000000000000000044
+  m_GroupID: b8410001000000000000000000000049
   m_Children: []
-  m_Volume: b8410001000000000000000000000045
-  m_Pitch: b8410001000000000000000000000046
+  m_Volume: b841000100000000000000000000004a
+  m_Pitch: b841000100000000000000000000004b
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400010}
@@ -172,10 +173,10 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: NoBufGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b8410001000000000000000000000047
+  m_GroupID: b841000100000000000000000000004c
   m_Children: []
-  m_Volume: b8410001000000000000000000000048
-  m_Pitch: b8410001000000000000000000000049
+  m_Volume: b841000100000000000000000000004d
+  m_Pitch: b841000100000000000000000000004e
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400013}
@@ -192,14 +193,34 @@ AudioMixerGroupController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SpatDataGrp
   m_AudioMixer: {fileID: 24100000}
-  m_GroupID: b841000100000000000000000000004a
+  m_GroupID: b841000100000000000000000000004f
   m_Children: []
-  m_Volume: b841000100000000000000000000004b
-  m_Pitch: b841000100000000000000000000004c
+  m_Volume: b8410001000000000000000000000050
+  m_Pitch: b8410001000000000000000000000051
   m_Send: 00000000000000000000000000000000
   m_Effects:
   - {fileID: 24400015}
   - {fileID: 24400016}
+  m_UserColorIndex: 0
+  m_Mute: 0
+  m_Solo: 0
+  m_BypassEffects: 0
+--- !u!243 &24300010
+AudioMixerGroupController:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Fixed2ChGrp
+  m_AudioMixer: {fileID: 24100000}
+  m_GroupID: b8410001000000000000000000000052
+  m_Children: []
+  m_Volume: b8410001000000000000000000000053
+  m_Pitch: b8410001000000000000000000000054
+  m_Send: 00000000000000000000000000000000
+  m_Effects:
+  - {fileID: 24400017}
+  - {fileID: 24400018}
   m_UserColorIndex: 0
   m_Mute: 0
   m_Solo: 0
@@ -468,6 +489,36 @@ AudioMixerEffectController:
   m_SendTarget: {fileID: 0}
   m_EnableWetMix: 0
   m_Bypass: 0
+--- !u!244 &24400017
+AudioMixerEffectController:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: 
+  m_EffectID: b8410001000000000000000000000035
+  m_EffectName: Attenuation
+  m_MixLevel: b8410001000000000000000000000036
+  m_Parameters: []
+  m_SendTarget: {fileID: 0}
+  m_EnableWetMix: 0
+  m_Bypass: 0
+--- !u!244 &24400018
+AudioMixerEffectController:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: 
+  m_EffectID: b8410001000000000000000000000037
+  m_EffectName: ProbeMixerFixed2Ch
+  m_MixLevel: b8410001000000000000000000000038
+  m_Parameters:
+  - m_ParameterName: Gain
+    m_GUID: b8410001000000000000000000000039
+  m_SendTarget: {fileID: 0}
+  m_EnableWetMix: 0
+  m_Bypass: 0
 --- !u!245 &24500001
 AudioMixerSnapshotController:
   m_ObjectHideFlags: 0
@@ -476,7 +527,7 @@ AudioMixerSnapshotController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SnapA
   m_AudioMixer: {fileID: 24100000}
-  m_SnapshotID: b841000100000000000000000000004d
+  m_SnapshotID: b8410001000000000000000000000055
   m_FloatValues:
     b841000100000000000000000000001c: 2.0
     b841000100000000000000000000001b: 0.0
@@ -491,7 +542,7 @@ AudioMixerSnapshotController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SnapB
   m_AudioMixer: {fileID: 24100000}
-  m_SnapshotID: b841000100000000000000000000004e
+  m_SnapshotID: b8410001000000000000000000000056
   m_FloatValues:
     b8410001000000000000000000000007: 1.5
     b8410001000000000000000000000008: 0.1
@@ -509,7 +560,7 @@ AudioMixerSnapshotController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SnapWetM6
   m_AudioMixer: {fileID: 24100000}
-  m_SnapshotID: b841000100000000000000000000004f
+  m_SnapshotID: b8410001000000000000000000000057
   m_FloatValues:
     b841000100000000000000000000001c: 2.0
     b841000100000000000000000000001b: -6.0
@@ -522,7 +573,7 @@ AudioMixerSnapshotController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SnapWetDry
   m_AudioMixer: {fileID: 24100000}
-  m_SnapshotID: b8410001000000000000000000000050
+  m_SnapshotID: b8410001000000000000000000000058
   m_FloatValues:
     b841000100000000000000000000001c: 2.0
     b841000100000000000000000000001b: -80.0
@@ -535,7 +586,7 @@ AudioMixerSnapshotController:
   m_PrefabAsset: {fileID: 0}
   m_Name: SnapWetBoost
   m_AudioMixer: {fileID: 24100000}
-  m_SnapshotID: b8410001000000000000000000000051
+  m_SnapshotID: b8410001000000000000000000000059
   m_FloatValues:
     b841000100000000000000000000001c: 2.0
     b841000100000000000000000000001b: 6.0

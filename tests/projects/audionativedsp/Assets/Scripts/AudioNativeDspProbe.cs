@@ -29,6 +29,8 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
     const int KindNoBuf = 3;
     const int KindSpatializer = 4;
     const int KindAmbisonic = 5;
+    const int KindFixed2ChMixer = 6;
+    const int KindFixed2ChSpat = 7;
 
     [StructLayout(LayoutKind.Sequential)]
     struct NativeDspStats
@@ -308,6 +310,7 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
         var dualGrp = FindGroup(mixerPlain, "DualGrp");
         var noBufGrp = FindGroup(mixerPlain, "NoBufGrp");
         var spatDataGrp = FindGroup(mixerPlain, "SpatDataGrp");
+        var fixed2ChGrp = FindGroup(mixerPlain, "Fixed2ChGrp");
 
         var srcGo = new GameObject("PlainSrc");
         var src = srcGo.AddComponent<AudioSource>();
@@ -315,6 +318,47 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
         src.loop = true;
         src.spatialBlend = 0f;
         src.volume = 1f;
+
+        // Zero-latency block-0 control: 2 native plugins in series (DualGrp: 0.5 * 1.5 = 0.75)
+        // must produce non-zero output on the very first DSP block (no 1-block-per-plugin delay).
+        ndsp_reset_stats(KindGain);
+        src.outputAudioMixerGroup = dualGrp;
+        src.Play();
+        yield return null;
+        var outBlock0Dual = RenderSteady(1, blockFrames, 2);
+        var outBlock1Dual = RenderSteady(1, blockFrames, 2);
+        PutArr("mixer.plain.block0_dual",
+            R(outBlock0Dual[0]), R(outBlock0Dual[1]),
+            R(outBlock1Dual[0]), R(outBlock1Dual[1]));
+
+        // Parallel dry (BypassGrp) + native-FX (GainGrp at Gain=1.0) alignment on block 0
+        // (volume 0.25 keeps the sum [0.30, 0.10] well below 1.0 clipping).
+        src.Stop();
+        yield return null;
+        RenderSteady(2, blockFrames, 2);
+        var parDryGo = new GameObject("ParDrySrc");
+        var parDry = parDryGo.AddComponent<AudioSource>();
+        parDry.clip = stereoDc;
+        parDry.loop = true;
+        parDry.spatialBlend = 0f;
+        parDry.volume = 0.25f;
+        parDry.outputAudioMixerGroup = bypassGrp;
+        mixerPlain.SetFloat("Gain", 1.0f);
+        src.volume = 0.25f;
+        src.outputAudioMixerGroup = gainGrp;
+        src.Play();
+        parDry.Play();
+        yield return null;
+        var outBlock0Par = RenderSteady(1, blockFrames, 2);
+        PutArr("mixer.plain.block0_parallel", R(outBlock0Par[0]), R(outBlock0Par[1]));
+        parDry.Stop();
+        DestroyImmediate(parDryGo);
+        mixerPlain.ClearFloat("Gain");
+        src.Stop();
+        src.volume = 1f;
+        yield return null;
+        RenderSteady(2, blockFrames, 2);
+
         ndsp_reset_stats(KindGain);
         src.outputAudioMixerGroup = gainGrp;
         src.Play();
@@ -415,6 +459,16 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
         bool okNoBuf = (bool)getBufCtrlMethod.Invoke(plainNoBufCtrl, argsNoBuf);
         float[] dataNoBuf = (float[])argsNoBuf[2];
         PutArr("getfloatbuf.ctrl_null_cb", okNoBuf, dataNoBuf != null ? (object)RArr(dataNoBuf, 4) : null);
+
+        object[] argsNonFinite = { mixerPlain, "NonFinite", null, 4 };
+        bool okNonFinite = (bool)getBufCtrlMethod.Invoke(plainGainCtrl, argsNonFinite);
+        float[] dataNonFinite = (float[])argsNonFinite[2];
+        PutArr("getfloatbuf.ctrl_nonfinite", okNonFinite,
+            dataNonFinite != null && dataNonFinite.Length == 4,
+            dataNonFinite != null && float.IsNaN(dataNonFinite[0]),
+            dataNonFinite != null && float.IsNegativeInfinity(dataNonFinite[1]),
+            dataNonFinite != null && float.IsPositiveInfinity(dataNonFinite[2]),
+            dataNonFinite != null ? R(dataNonFinite[3]) : -1.0);
 
         // Also test via public UnityEditor.Audio.AudioMixerEffectPlugin (IAudioEffectPlugin)
         var pluginType = typeof(Editor).Assembly.GetType("UnityEditor.Audio.AudioMixerEffectPlugin");
@@ -744,7 +798,7 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
                 RArr(stSp.in_mean, Math.Min(ch, 8)),
                 RArr(outStereoPass, ch));
 
-            // 8c. Spatializer with quad clip (4ch) on Stereo/Quad/5.1/7.1 (skip Prologic 3D multichannel if unsupported)
+            // 8c. Spatializer with quad clip (4ch) on Quad/5.1/7.1 and 6ch clip on 5.1/7.1
             if (mode == AudioSpeakerMode.Quad || mode == AudioSpeakerMode.Mode5point1 || mode == AudioSpeakerMode.Mode7point1)
             {
                 sp.Stop();
@@ -761,7 +815,24 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
                     RArr(outQuadPass, ch));
             }
 
-            // 8d. SpatializePostEffects control on Quad and 5.1 with OnAudioFilterRead (Scale = 0.5)
+            if (mode == AudioSpeakerMode.Mode5point1 || mode == AudioSpeakerMode.Mode7point1)
+            {
+                sp.Stop();
+                sp.clip = sixDc;
+                sp.SetSpatializerFloat(1, 0.0f);
+                ndsp_reset_stats(KindSpatializer);
+                sp.Play();
+                yield return null;
+                var outSixPass = RenderSteady(4, 1024, ch);
+                stSp = ReadStats(KindSpatializer);
+                PutArr(mKey + ".spat_six_pass",
+                    stSp.inchannels, stSp.outchannels,
+                    RArr(stSp.in_mean, Math.Min(ch, 8)),
+                    RArr(outSixPass, ch));
+            }
+
+            // 8d. SpatializePostEffects controls on Quad and 5.1 (including separating
+            // spatializePostEffects from OnAudioFilterRead on 5.1)
             if (mode == AudioSpeakerMode.Quad || mode == AudioSpeakerMode.Mode5point1)
             {
                 sp.Stop();
@@ -780,7 +851,44 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
                     RArr(spy.LastMean, Math.Min(ch, 8)),
                     RArr(stSp.in_mean, Math.Min(ch, 8)),
                     RArr(outPost, ch));
+
+                if (mode == AudioSpeakerMode.Mode5point1)
+                {
+                    // Pre-effects spatializer WITH OnAudioFilterRead
+                    sp.Stop();
+                    sp.spatializePostEffects = false;
+                    sp.SetSpatializerFloat(1, 0.0f);
+                    ndsp_reset_stats(KindSpatializer);
+                    sp.Play();
+                    yield return null;
+                    var outPreWithFilter = RenderSteady(4, 1024, ch);
+                    stSp = ReadStats(KindSpatializer);
+                    PutArr(mKey + ".spat_pre_withfilter",
+                        spy.LastChannels, stSp.inchannels, stSp.outchannels,
+                        RArr(spy.LastMean, Math.Min(ch, 8)),
+                        RArr(stSp.in_mean, Math.Min(ch, 8)),
+                        RArr(outPreWithFilter, ch));
+                }
+
                 DestroyImmediate(spy);
+
+                if (mode == AudioSpeakerMode.Mode5point1)
+                {
+                    // Post-effects spatializer WITHOUT OnAudioFilterRead
+                    sp.Stop();
+                    sp.spatializePostEffects = true;
+                    sp.SetSpatializerFloat(1, 0.0f);
+                    ndsp_reset_stats(KindSpatializer);
+                    sp.Play();
+                    yield return null;
+                    var outPostNoFilter = RenderSteady(4, 1024, ch);
+                    stSp = ReadStats(KindSpatializer);
+                    PutArr(mKey + ".spat_post_nofilter",
+                        stSp.inchannels, stSp.outchannels,
+                        RArr(stSp.in_mean, Math.Min(ch, 8)),
+                        RArr(outPostNoFilter, ch));
+                    sp.spatializePostEffects = false;
+                }
             }
 
             sp.Stop();
@@ -808,7 +916,7 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
                 DestroyImmediate(amGo);
             }
 
-            // 8f. Plain AudioMixer DSP + Sidechain on Mono and 5.1
+            // 8f. Plain AudioMixer DSP + def.channels=2 controls on Mono and 5.1
             if (mode == AudioSpeakerMode.Mono || mode == AudioSpeakerMode.Mode5point1)
             {
                 var mxGo = new GameObject("Mx_" + mode);
@@ -827,8 +935,44 @@ public sealed class AudioNativeDspProbe : MonoBehaviour
                     stMx.inchannels, stMx.outchannels,
                     RArr(stMx.in_mean, ch),
                     RArr(outMx, ch));
+
+                // Fixed def.channels=2 plain AudioMixer DSP
+                mxSrc.Stop();
+                mxSrc.outputAudioMixerGroup = fixed2ChGrp;
+                ndsp_reset_stats(KindFixed2ChMixer);
+                mxSrc.Play();
+                yield return null;
+                var outFix2Mx = RenderSteady(6, 1024, ch);
+                var stFix2Mx = ReadStats(KindFixed2ChMixer);
+                PutArr(mKey + ".mixer_fixed2ch",
+                    stFix2Mx.inchannels, stFix2Mx.outchannels,
+                    RArr(stFix2Mx.in_mean, ch),
+                    RArr(outFix2Mx, ch));
                 mxSrc.Stop();
                 DestroyImmediate(mxGo);
+
+                // Fixed def.channels=2 spatializer
+                AudioSettings.SetSpatializerPluginName("ProbeSpatFixed2Ch");
+                var fspGo = new GameObject("Fix2Spat_" + mode);
+                fspGo.transform.position = new Vector3(1f, 0f, 0f);
+                var fsp = fspGo.AddComponent<AudioSource>();
+                fsp.clip = monoDc;
+                fsp.loop = true;
+                fsp.spatialBlend = 1f;
+                fsp.spatialize = true;
+                fsp.volume = 1f;
+                ndsp_reset_stats(KindFixed2ChSpat);
+                fsp.Play();
+                yield return null;
+                var outFix2Sp = RenderSteady(4, 1024, ch);
+                var stFix2Sp = ReadStats(KindFixed2ChSpat);
+                PutArr(mKey + ".spat_fixed2ch",
+                    stFix2Sp.inchannels, stFix2Sp.outchannels,
+                    RArr(stFix2Sp.in_mean, ch),
+                    RArr(outFix2Sp, ch));
+                fsp.Stop();
+                DestroyImmediate(fspGo);
+                AudioSettings.SetSpatializerPluginName("ProbeMultiSpatializer");
             }
 
             yield return null;
