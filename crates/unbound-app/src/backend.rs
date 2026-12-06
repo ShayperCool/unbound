@@ -37,6 +37,12 @@ trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
     fn execute(&mut self, commands: Vec<Command>);
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
+    #[cfg(target_os = "macos")]
+    fn metal_timing_ring(
+        &self,
+    ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
+        None
+    }
 }
 
 impl Rendering for UnityRenderer {
@@ -50,6 +56,13 @@ impl Rendering for UnityRenderer {
 
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String> {
         UnityRenderer::shader_warmup(self, request)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_timing_ring(
+        &self,
+    ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
+        UnityRenderer::metal_timing_ring(self)
     }
 }
 
@@ -354,6 +367,12 @@ struct Backend<R: Rendering> {
     /// issued, and nothing moves to the game thread (`direct` stays off); a native pointer waits
     /// for the render thread. Read from the run's mode at the first need.
     multithreaded: std::sync::OnceLock<bool>,
+    /// Monotonic count of `Command::EndFrame` submissions accepted by `submit`.
+    submitted_gpu_frames: std::sync::atomic::AtomicU64,
+    /// Lock-free Metal GPU frame timing ring shared with `UnityRenderer` on macOS.
+    #[cfg(target_os = "macos")]
+    metal_timing:
+        std::sync::OnceLock<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>>,
 }
 
 impl<R: Rendering> Default for Backend<R> {
@@ -363,6 +382,9 @@ impl<R: Rendering> Default for Backend<R> {
             direct: Default::default(),
             going_direct: Mutex::new(()),
             multithreaded: std::sync::OnceLock::new(),
+            submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            metal_timing: std::sync::OnceLock::new(),
         }
     }
 }
@@ -424,6 +446,10 @@ impl GpuBackend {
 impl<R: Rendering> Backend<R> {
     /// Runs what waited for the renderer, in order, then starts the render thread with it.
     fn install(&self, mut renderer: R) {
+        #[cfg(target_os = "macos")]
+        if let Some(ring) = renderer.metal_timing_ring() {
+            let _ = self.metal_timing.set(ring);
+        }
         let mut inner = self.inner.lock().unwrap();
         for pending in std::mem::take(&mut inner.pending) {
             match pending {
@@ -468,6 +494,14 @@ impl<R: Rendering> Backend<R> {
     /// A command batch: queued for the render thread, or run on the caller once direct (a batch
     /// with a plugin event makes it direct first).
     fn submit(&self, commands: Vec<Command>) {
+        let end_frames = commands
+            .iter()
+            .filter(|c| matches!(c, Command::EndFrame))
+            .count();
+        if end_frames > 0 {
+            self.submitted_gpu_frames
+                .fetch_add(end_frames as u64, std::sync::atomic::Ordering::Release);
+        }
         // A plugin event, also one waiting for the device: the plugin works with it from now on
         // (multithreaded: on the render thread, as the batch's other commands).
         if !self.multithreaded() && commands.iter().any(|c| matches!(c, Command::Plugin(_))) {
@@ -488,10 +522,6 @@ impl<R: Rendering> Backend<R> {
                 let _ = worker.with_renderer_on_caller(|r| r.execute(commands));
             });
         } else {
-            let end_frames = commands
-                .iter()
-                .filter(|c| matches!(c, Command::EndFrame))
-                .count();
             worker.queue.push_commands(commands, end_frames);
         }
     }
@@ -755,6 +785,20 @@ impl RenderBackend for GpuBackend {
     ) -> Option<Vec<u8>> {
         let worker = self.0.inner.lock().unwrap().worker.clone()?;
         worker.call(move |r| r.read_texture(texture, mip, layer, rect, options))?
+    }
+
+    fn gpu_submitted_frame_id(&self) -> u64 {
+        self.0
+            .submitted_gpu_frames
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gpu_frame_time_ns(&self, gpu_frame_id: u64) -> u64 {
+        self.0
+            .metal_timing
+            .get()
+            .map_or(0, |ring| ring.gpu_frame_time_ns(gpu_frame_id))
     }
 }
 

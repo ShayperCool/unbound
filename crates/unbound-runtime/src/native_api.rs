@@ -124,7 +124,8 @@ use std::ffi::c_void;
 /// 105: `video_audio_pull` (allocation-free pull of decoded video audio frames for `APIOnly`).
 /// 106: direct `audio_mixer_effect_get_float_buffer` for native AudioMixer DSP `getfloatbuffer`.
 /// 107: host-confirmed cursor warp baseline (`warp_applied`, `warp_x`, `warp_y`) at the end of `FrameInput`.
-pub const NATIVE_API_VERSION: u32 = 107;
+/// 108: allocation-free GPU frame timing queries (`gpu_submitted_frame_id`, `gpu_frame_time_ns`) for Metal `FrameTimingManager`.
+pub const NATIVE_API_VERSION: u32 = 108;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -464,6 +465,13 @@ pub struct NativeApi {
     /// else 0.
     pub audio_mixer_effect_get_float_buffer:
         extern "C" fn(u64, *const u8, i32, *const u8, i32, *mut f32, i32) -> i32,
+    // Version 108: allocation-free Metal GPU frame timing queries for FrameTimingManager.
+    /// Returns the latest 1-based `Command::EndFrame` sequence submitted to the render backend
+    /// (0 when no GPU frame has been submitted or no GPU backend is active).
+    pub gpu_submitted_frame_id: extern "C" fn() -> u64,
+    /// Returns the completed GPU execution duration in nanoseconds for the rendered frame with
+    /// 1-based `gpu_frame_id`, or 0 when unavailable or not yet completed on the GPU.
+    pub gpu_frame_time_ns: extern "C" fn(u64) -> u64,
 }
 
 pub fn api() -> NativeApi {
@@ -543,6 +551,8 @@ pub fn api() -> NativeApi {
         unwrap_per_triangle_uv,
         video_audio_pull,
         audio_mixer_effect_get_float_buffer,
+        gpu_submitted_frame_id,
+        gpu_frame_time_ns,
     }
 }
 
@@ -1644,6 +1654,14 @@ extern "C" fn audio_frame(packet: *const AudioFramePacket, status: *mut AudioSta
 /// `AudioSettings.dspTime`, without taking the mixer's lock.
 extern "C" fn audio_dsp_time() -> f64 {
     state::state().audio.dsp_time()
+}
+
+extern "C" fn gpu_submitted_frame_id() -> u64 {
+    state::backend().gpu_submitted_frame_id()
+}
+
+extern "C" fn gpu_frame_time_ns(gpu_frame_id: u64) -> u64 {
+    state::backend().gpu_frame_time_ns(gpu_frame_id)
 }
 
 extern "C" fn audio_advance(delta_time: f64) {

@@ -50,13 +50,18 @@ libloading = "0.8"
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The Metal device's plugin interface (render/executor/plugins_metal.rs): the renderer's own
-# Metal objects, as wgpu's Metal backend has them.
+# The Metal device's plugin interface (render/executor/plugins_metal.rs) and GPU frame timing
+# (render/executor/metal_timing.rs): the renderer's own Metal objects, as wgpu's Metal backend
+# has them.
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSGeometry", "NSRange", "NSString"] }
 objc2-metal = { version = "0.3", default-features = false, features = [
     "std",
+    "block2",
     "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
@@ -67,6 +72,7 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "MTLResource",
     "MTLTexture",
     "MTLTypes",
+    "objc2-core-foundation",
 ] }
 
 [dev-dependencies]
