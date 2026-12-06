@@ -9,7 +9,6 @@
     "managed/UnityEngine/Core/Resources.cs",
     "managed/UnityEngine/Core/ScriptableObject.cs",
     "managed/UnityEngine/Networking/UnityWebRequest.cs",
-    "managed/UnityEngine/Networking/UnityWebRequestAsyncOperation.State.cs",
     "managed/UnityEngine/Runtime/AssetBundles.cs",
     "managed/UnityEngine/Runtime/Coroutines.cs"
   ]
