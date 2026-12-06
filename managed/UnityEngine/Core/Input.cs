@@ -987,9 +987,9 @@ namespace UnityEngine
         public static bool touchSupported => SimulateTouchWithMouse;
         public static bool multiTouchEnabled { get; set; } = true;
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
-        public static bool touchPressureSupported => false;
+        public static bool touchPressureSupported { get { MainThreadCheck.Check("get_touchPressureSupported"); return false; } }
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
-        public static bool stylusTouchSupported => false;
+        public static bool stylusTouchSupported { get { MainThreadCheck.Check("get_stylusTouchSupported"); return false; } }
         public static int touchCount => s_Touches.Count;
         public static Touch[] touches => s_Touches.ToArray();
 
