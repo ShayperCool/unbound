@@ -32,6 +32,7 @@ namespace UnityEngine
         float m_EdgeRadius;
         GeometryType m_GeneratedGeometryType;
         bool m_GeneratedUseDelaunayMesh;
+        float m_GeneratedVertexDistance = 0.0005f;
         float m_GeneratedEdgeRadius;
         /// <summary>The generated outlines exposed by GetPath.</summary>
         List<Vector2[]> m_Paths = new List<Vector2[]>();
@@ -122,6 +123,7 @@ namespace UnityEngine
         {
             m_GeneratedGeometryType = m_GeometryType;
             m_GeneratedUseDelaunayMesh = m_UseDelaunayMesh;
+            m_GeneratedVertexDistance = m_VertexDistance;
             m_GeneratedEdgeRadius = m_EdgeRadius;
         }
 
@@ -299,8 +301,9 @@ namespace UnityEngine
             int made = 0, dropped = 0;
             if (geometryType == GeometryType.Outlines)
             {
+                float vertexDistance = measured ? m_GeneratedVertexDistance : m_VertexDistance;
                 float minDistSq = measured
-                    ? Math.Max(m_VertexDistance * m_VertexDistance, B2Settings.LinearSlop * B2Settings.LinearSlop)
+                    ? Math.Max(vertexDistance * vertexDistance, B2Settings.LinearSlop * B2Settings.LinearSlop)
                     : 0f;
                 var filtered = new List<System.Numerics.Vector2>();
                 foreach (var path in m_Paths)

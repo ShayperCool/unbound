@@ -309,7 +309,8 @@ namespace Unbound.Runtime
                     if (!Physics2D.s_QueriesStartInColliders)
                     {
                         // In Unity 6000.0.71f1 (tests/projects/nonboxskin2d), skipping an initially
-                        // overlapping child proxy leaves remaining children of a chain castable.
+                        // overlapping proxy removes only that proxy, leaving remaining chain children
+                        // and other fixtures on the same collider castable.
                         if (!W.MeasuredCastContacts)
                         {
                             skipped.Add(c);
@@ -562,8 +563,11 @@ namespace Unbound.Runtime
             if (output.Distance < B2Settings.Epsilon) pointA = pointB = 0.5f * (pointA + pointB);
             else
             {
-                pointA += input.ProxyA.Radius * W.ToUnity(coreNormal);
-                pointB -= input.ProxyB.Radius * W.ToUnity(coreNormal);
+                var unitNormal = W.ToUnity(coreNormal);
+                pointA += input.ProxyA.Radius * unitNormal;
+                pointB -= input.ProxyB.Radius * unitNormal;
+                if (W.MeasuredCastContacts)
+                    return new ColliderDistance2D(pointA, pointB, -unitNormal, distance);
             }
             var away = pointA - W.ToUnity(xfB.Position);
             return new ColliderDistance2D(pointA, pointB, away.sqrMagnitude > 0f ? away.normalized : Vector2.up, 0f);

@@ -283,7 +283,10 @@ namespace Unbound.Box2D.Collision
 
             if (np < 2)
             {
-                CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
+                if (rounded)
+                    CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+                else
+                    CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
                 return;
             }
 
@@ -297,7 +300,10 @@ namespace Unbound.Box2D.Collision
 
             if (np < 2)
             {
-                CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
+                if (rounded)
+                    CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+                else
+                    CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
                 return;
             }
 
@@ -330,6 +336,60 @@ namespace Unbound.Box2D.Collision
             }
 
             manifold.PointCount = pointCount;
+            if (rounded && pointCount == 0)
+            {
+                CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+            }
+        }
+
+        // Rounded polygon fallback when core side clipping yields no face points:
+        // check the four endpoint pairs of the reference and incident edges and emit a
+        // single Circles contact for the closest pair within totalRadius (Unity 6000.0.71f1,
+        // tests/projects/nonboxskin2d).
+        static void CollideRadialEndpoints(ref Manifold manifold,
+            in Vector2 v11, in Vector2 v12, in Vector2 i0, in Vector2 i1,
+            in Transform xf1, in Transform xf2, float totalRadius, bool flip)
+        {
+            float d00 = Vector2.DistanceSquared(i0, v11);
+            float d01 = Vector2.DistanceSquared(i0, v12);
+            float d10 = Vector2.DistanceSquared(i1, v11);
+            float d11 = Vector2.DistanceSquared(i1, v12);
+
+            float min0 = Math.Min(d00, d10);
+            float min1 = Math.Min(d01, d11);
+            float maxDistSq = totalRadius * totalRadius;
+
+            Vector2 refPoint, incPoint;
+            if (min1 > min0)
+            {
+                if (min0 > maxDistSq) return;
+                refPoint = v11;
+                incPoint = d10 > d00 ? i0 : i1;
+            }
+            else
+            {
+                if (min1 > maxDistSq) return;
+                refPoint = v12;
+                incPoint = d01 < d11 ? i0 : i1;
+            }
+
+            var local1 = MathUtils.MulT(xf1, refPoint);
+            var local2 = MathUtils.MulT(xf2, incPoint);
+
+            manifold.Type = ManifoldType.Circles;
+            manifold.LocalNormal = Vector2.Zero;
+            manifold.PointCount = 1;
+            if (flip)
+            {
+                manifold.LocalPoint = local2;
+                manifold.Points.Value0.LocalPoint = local1;
+            }
+            else
+            {
+                manifold.LocalPoint = local1;
+                manifold.Points.Value0.LocalPoint = local2;
+            }
+            manifold.Points.Value0.Id.Key = 0;
         }
 
         static void CollideRoundedEndpoints(ref Manifold manifold,
