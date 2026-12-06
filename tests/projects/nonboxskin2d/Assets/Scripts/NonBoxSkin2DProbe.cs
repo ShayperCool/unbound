@@ -145,6 +145,7 @@ public class NonBoxSkin2DProbe : MonoBehaviour
         RunCircleAndCapsuleLifecycle();
         RunBoundaryQueries();
         RunDynamicContacts();
+        RunReviewControls();
 
         Physics2D.defaultContactOffset = 0.01f;
         output.Write("{\"k\":\"complete\",\"v\":true}\n");
@@ -389,7 +390,7 @@ public class NonBoxSkin2DProbe : MonoBehaviour
             var comp = root.AddComponent<CompositeCollider2D>();
             comp.geometryType = geom;
             comp.generationType = CompositeCollider2D.GenerationType.Synchronous;
-            comp.edgeRadius = geom == CompositeCollider2D.GeometryType.Outlines ? 0.05f : 0.05f;
+            comp.edgeRadius = 0.05f;
             Physics2D.SyncTransforms();
 
             Physics2D.defaultContactOffset = next;
@@ -901,6 +902,279 @@ public class NonBoxSkin2DProbe : MonoBehaviour
 
         foreach (var obj in tileCleanup) if (obj) DestroyImmediate(obj);
         Physics2D.gravity = Vector2.zero;
+        Physics2D.defaultContactOffset = 0.01f;
+    }
+
+    // ------------------------------------------------------------------ 8. Additional parity controls
+    static void RunReviewControls()
+    {
+        Physics2D.gravity = Vector2.zero;
+        Physics2D.defaultContactOffset = 0.01f;
+        Physics2D.queriesStartInColliders = true;
+
+        // 8A) CompositeCollider2D.enabled writes observed before and after SyncTransforms,
+        // plus GameObject.SetActive(false/true) control.
+        foreach (var geom in new[] { CompositeCollider2D.GeometryType.Outlines, CompositeCollider2D.GeometryType.Polygons })
+        {
+            string tag = "compEnabled/" + geom;
+            Physics2D.defaultContactOffset = 0.01f;
+            var root = new GameObject("compEn");
+            root.AddComponent<Rigidbody2D>().bodyType = RigidbodyType2D.Static;
+            var src = root.AddComponent<BoxCollider2D>();
+            src.size = new Vector2(4f, 1f);
+            src.compositeOperation = Collider2D.CompositeOperation.Merge;
+            var comp = root.AddComponent<CompositeCollider2D>();
+            comp.geometryType = geom;
+            comp.generationType = CompositeCollider2D.GenerationType.Synchronous;
+            comp.edgeRadius = 0.05f;
+            Physics2D.SyncTransforms();
+
+            comp.enabled = false;
+            Row(tag + "/disableBeforeSync", "[" + (comp.enabled ? 1 : 0) + "," + (comp.isActiveAndEnabled ? 1 : 0) + "]");
+            Row(tag + "/disableBeforeSync/boxCast", HitJson(Physics2D.BoxCast(new Vector2(0f, 4f), new Vector2(2f, 0.8f), 0f, Vector2.down, 5f)));
+
+            Physics2D.SyncTransforms();
+            Row(tag + "/disableAfterSync", "[" + (comp.enabled ? 1 : 0) + "," + (comp.isActiveAndEnabled ? 1 : 0) + "]");
+            Row(tag + "/disableAfterSync/boxCast", HitJson(Physics2D.BoxCast(new Vector2(0f, 4f), new Vector2(2f, 0.8f), 0f, Vector2.down, 5f)));
+
+            root.SetActive(false);
+            Physics2D.SyncTransforms();
+            Row(tag + "/inactive", "[" + (comp.enabled ? 1 : 0) + "," + (comp.isActiveAndEnabled ? 1 : 0) + "]");
+            Row(tag + "/inactive/boxCast", HitJson(Physics2D.BoxCast(new Vector2(0f, 4f), new Vector2(2f, 0.8f), 0f, Vector2.down, 5f)));
+
+            root.SetActive(true);
+            comp.enabled = true;
+            Physics2D.SyncTransforms();
+            Row(tag + "/reactivated", "[" + (comp.enabled ? 1 : 0) + "," + (comp.isActiveAndEnabled ? 1 : 0) + "]");
+            Row(tag + "/reactivated/boxCast", HitJson(Physics2D.BoxCast(new Vector2(0f, 4f), new Vector2(2f, 0.8f), 0f, Vector2.down, 5f)));
+
+            DestroyImmediate(root);
+        }
+
+        // 8B) Rounded regular octagon TestPoint control (obtuse vertex angle 135 deg).
+        {
+            Physics2D.defaultContactOffset = 0.06f;
+            var go = new GameObject("oct");
+            var poly = go.AddComponent<PolygonCollider2D>();
+            poly.CreatePrimitive(8);
+            Physics2D.SyncTransforms();
+            Physics2D.defaultContactOffset = 0.01f; // effective margin = 0.05
+
+            // Determine CCW vertex order directly from polygon points.
+            var pts = poly.points;
+            float area2 = 0f;
+            for (int i = 0; i < pts.Length; i++)
+            {
+                var a = pts[i];
+                var b = pts[(i + 1) % pts.Length];
+                area2 += a.x * b.y - b.x * a.y;
+            }
+            if (area2 < 0f) Array.Reverse(pts);
+            var v0 = pts[0];
+            var v1 = pts[1];
+            var v2 = pts[2];
+            var t0 = (v1 - v0).normalized;
+            var n0 = new Vector2(t0.y, -t0.x);
+            var t1 = (v2 - v1).normalized;
+            var n1 = new Vector2(t1.y, -t1.x);
+
+            Row("octagon/obtuseEarlyOut", OverlapPointNames(v1 + 0.04f * t1 + 0.045f * n1));
+            Row("octagon/edge0MidIn", OverlapPointNames(0.5f * (v0 + v1) + 0.045f * n0));
+            Row("octagon/edge1MidIn", OverlapPointNames(0.5f * (v1 + v2) + 0.045f * n1));
+            Row("octagon/edge1MidOut", OverlapPointNames(0.5f * (v1 + v2) + 0.055f * n1));
+            Row("octagon/vertex01In", OverlapPointNames(v1 + 0.045f * (n0 + n1).normalized));
+            DestroyImmediate(go);
+        }
+
+        // 8C) Diagonal corner-to-corner rounded polygon contacts (Count > 2): Distance, Overlap,
+        // initial-overlap Cast, and dynamic impact.
+        var cornerCases = new (string name, string kindA, float offA, string kindB, float offB, float dx, float dy)[]
+        {
+            ("boxR-box", "boxR", 0.01f, "box", 0.01f, 2.02f, 1.02f),
+            ("boxR-poly", "boxR", 0.01f, "poly", 0.01f, 2.02f, 1.02f),
+            ("stalePoly-poly", "poly", 0.06f, "poly", 0.01f, 2.02f, 1.02f),
+            ("boxR-box-miss", "boxR", 0.01f, "box", 0.01f, 2.06f, 1.06f),
+        };
+        foreach (var cc in cornerCases)
+        {
+            Physics2D.defaultContactOffset = cc.offA;
+            var goA = new GameObject("cA");
+            Collider2D colA;
+            if (cc.kindA == "boxR")
+            {
+                var b = goA.AddComponent<BoxCollider2D>();
+                b.size = new Vector2(2f, 1f);
+                b.edgeRadius = 0.05f;
+                colA = b;
+            }
+            else
+            {
+                var p = goA.AddComponent<PolygonCollider2D>();
+                p.points = new[] { new Vector2(-1f, -0.5f), new Vector2(1f, -0.5f), new Vector2(1f, 0.5f), new Vector2(-1f, 0.5f) };
+                colA = p;
+            }
+            Physics2D.SyncTransforms();
+
+            Physics2D.defaultContactOffset = cc.offB;
+            var goB = new GameObject("cB");
+            goB.transform.position = new Vector3(cc.dx, cc.dy, 0f);
+            Collider2D colB;
+            if (cc.kindB == "box")
+            {
+                var b = goB.AddComponent<BoxCollider2D>();
+                b.size = new Vector2(2f, 1f);
+                colB = b;
+            }
+            else
+            {
+                var p = goB.AddComponent<PolygonCollider2D>();
+                p.points = new[] { new Vector2(-1f, -0.5f), new Vector2(1f, -0.5f), new Vector2(1f, 0.5f), new Vector2(-1f, 0.5f) };
+                colB = p;
+            }
+            Physics2D.SyncTransforms();
+
+            Row("corner/" + cc.name + "/dist", DistJson(Physics2D.Distance(colA, colB)));
+            var ov = new List<Collider2D>();
+            colB.Overlap(new ContactFilter2D().NoFilter(), ov);
+            Row("corner/" + cc.name + "/overlap", ColliderNames(ov));
+            var hits = new RaycastHit2D[4];
+            int hc = colB.Cast(new Vector2(-1f, -1f).normalized, hits, 2f, false);
+            Row("corner/" + cc.name + "/cast", HitJson(hc > 0 ? hits[0] : default));
+
+            if (cc.name != "boxR-box-miss")
+            {
+                goB.transform.position = new Vector3(2.08f, 1.08f, 0f);
+                var rb = goB.AddComponent<Rigidbody2D>();
+                rb.bodyType = RigidbodyType2D.Dynamic;
+                rb.freezeRotation = true;
+                rb.sleepMode = RigidbodySleepMode2D.NeverSleep;
+                rb.linearVelocity = new Vector2(-1f, -1f);
+                var collector = goB.AddComponent<ContactCollector>();
+                Physics2D.SyncTransforms();
+
+                for (int step = 0; step < 10; step++)
+                    Physics2D.Simulate(0.02f);
+
+                Row("corner/" + cc.name + "/dynEnter", "[" + collector.enterCount + "," + collector.enterContactCount
+                    + "," + F(collector.enterAvgPoint.x) + "," + F(collector.enterAvgPoint.y)
+                    + "," + F(collector.enterAvgNormal.x) + "," + F(collector.enterAvgNormal.y)
+                    + "," + F(collector.enterAvgSep) + "," + F(collector.enterSumNormalImp) + "]");
+                Row("corner/" + cc.name + "/dynEnd", "[" + F(rb.position.x) + "," + F(rb.position.y)
+                    + "," + F(rb.linearVelocity.x) + "," + F(rb.linearVelocity.y) + "]");
+            }
+
+            DestroyImmediate(goB);
+            DestroyImmediate(goA);
+        }
+
+        // 8D) EdgeCollider2D internal seam & adjacent-start-point controls across edgeRadius and defaultContactOffset.
+        var seamCases = new (string name, float edgeR, float buildOff, float liveOff, bool adjStart)[]
+        {
+            ("r0_off001", 0f, 0.01f, 0.01f, false),
+            ("r005_off001", 0.05f, 0.01f, 0.01f, false),
+            ("r0_staleDown", 0f, 0.01f, 0.001f, false),
+            ("r005_staleUp", 0.05f, 0.01f, 0.1f, false),
+            ("adjStart_r0", 0f, 0.01f, 0.01f, true),
+            ("adjStart_r005", 0.05f, 0.01f, 0.01f, true),
+        };
+        Physics2D.gravity = new Vector2(0f, -9.81f);
+        var zeroFric = new PhysicsMaterial2D("zeroFric") { friction = 0f, bounciness = 0f };
+        foreach (var sc in seamCases)
+        {
+            Physics2D.defaultContactOffset = sc.buildOff;
+            var floorGo = new GameObject("seamFloor");
+            var edge = floorGo.AddComponent<EdgeCollider2D>();
+            edge.sharedMaterial = zeroFric;
+            edge.edgeRadius = sc.edgeR;
+            if (sc.adjStart)
+            {
+                edge.points = new[] { new Vector2(0f, 0f), new Vector2(2f, 0f) };
+                edge.useAdjacentStartPoint = true;
+                edge.adjacentStartPoint = new Vector2(-2f, 0f);
+            }
+            else
+            {
+                edge.points = new[] { new Vector2(-2f, 0f), new Vector2(0f, 0f), new Vector2(2f, 0f) };
+            }
+            Physics2D.SyncTransforms();
+
+            var boxGo = new GameObject("seamSlider");
+            var box = boxGo.AddComponent<BoxCollider2D>();
+            box.size = new Vector2(0.6f, 0.6f);
+            box.sharedMaterial = zeroFric;
+            float startX = sc.adjStart ? -0.35f : -0.8f;
+            float startY = 0.3f + sc.edgeR + sc.buildOff * 2f;
+            boxGo.transform.position = new Vector3(startX, startY, 0f);
+            Physics2D.SyncTransforms();
+
+            Physics2D.defaultContactOffset = sc.liveOff;
+            // Distance probe right over the internal / start vertex at overlapping skin depth.
+            boxGo.transform.position = new Vector3(-0.305f, 0.3f + sc.edgeR + sc.buildOff + 0.005f, 0f);
+            Physics2D.SyncTransforms();
+            Row("seam/" + sc.name + "/dist", DistJson(Physics2D.Distance(edge, box)));
+
+            // Dynamic slide across x = 0.
+            boxGo.transform.position = new Vector3(startX, startY + 0.02f, 0f);
+            var rb = boxGo.AddComponent<Rigidbody2D>();
+            rb.bodyType = RigidbodyType2D.Dynamic;
+            rb.freezeRotation = true;
+            rb.sleepMode = RigidbodySleepMode2D.NeverSleep;
+            rb.linearVelocity = new Vector2(2f, 0f);
+            Physics2D.SyncTransforms();
+
+            float minVx = 2f;
+            for (int step = 0; step < 35; step++)
+            {
+                Physics2D.Simulate(0.02f);
+                if (rb.linearVelocity.x < minVx) minVx = rb.linearVelocity.x;
+            }
+            Row("seam/" + sc.name + "/slide", "[" + F(rb.position.x) + "," + F(rb.position.y)
+                + "," + F(rb.linearVelocity.x) + "," + F(rb.linearVelocity.y) + "," + F(minVx) + "]");
+
+            DestroyImmediate(boxGo);
+            DestroyImmediate(floorGo);
+        }
+        DestroyImmediate(zeroFric);
+        Physics2D.gravity = Vector2.zero;
+        Physics2D.defaultContactOffset = 0.01f;
+
+        // 8E) Multi-fixture colliders under queriesStartInColliders = true vs false.
+        {
+            var cleanup = new List<UnityEngine.Object>();
+            var tile = MakeGridTile(cleanup);
+            var grid = new GameObject("multiGrid", typeof(Grid));
+            var layer = new GameObject("multiTilemap", typeof(Tilemap));
+            layer.transform.SetParent(grid.transform, false);
+            var map = layer.GetComponent<Tilemap>();
+            map.SetTile(new Vector3Int(0, 0, 0), tile);
+            map.SetTile(new Vector3Int(2, 0, 0), tile);
+            var tc = layer.AddComponent<TilemapCollider2D>();
+            tc.ProcessTilemapChanges();
+            Physics2D.SyncTransforms();
+
+            Physics2D.queriesStartInColliders = true;
+            Row("startInMulti/tilemap/startIn1", HitJson(Physics2D.BoxCast(new Vector2(0.5f, 0.5f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f)));
+            Physics2D.queriesStartInColliders = false;
+            Row("startInMulti/tilemap/startIn0", HitJson(Physics2D.BoxCast(new Vector2(0.5f, 0.5f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f)));
+            Physics2D.queriesStartInColliders = true;
+            DestroyImmediate(grid);
+            foreach (var obj in cleanup) if (obj) DestroyImmediate(obj);
+
+            var polyGo = new GameObject("multiPoly");
+            var poly = polyGo.AddComponent<PolygonCollider2D>();
+            poly.pathCount = 2;
+            poly.SetPath(0, new[] { new Vector2(-0.5f, -0.5f), new Vector2(0.5f, -0.5f), new Vector2(0.5f, 0.5f), new Vector2(-0.5f, 0.5f) });
+            poly.SetPath(1, new[] { new Vector2(2.5f, -0.5f), new Vector2(3.5f, -0.5f), new Vector2(3.5f, 0.5f), new Vector2(2.5f, 0.5f) });
+            Physics2D.SyncTransforms();
+
+            Physics2D.queriesStartInColliders = true;
+            Row("startInMulti/poly2path/startIn1", HitJson(Physics2D.BoxCast(new Vector2(0f, 0f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f)));
+            Physics2D.queriesStartInColliders = false;
+            Row("startInMulti/poly2path/startIn0", HitJson(Physics2D.BoxCast(new Vector2(0f, 0f), new Vector2(0.2f, 0.2f), 0f, Vector2.right, 5f)));
+            Physics2D.queriesStartInColliders = true;
+            DestroyImmediate(polyGo);
+        }
+
         Physics2D.defaultContactOffset = 0.01f;
     }
 }
