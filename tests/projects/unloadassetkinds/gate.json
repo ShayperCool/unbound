@@ -1,0 +1,42 @@
+{
+  "commands": [
+    "python3 tests/projects/unloadassetkinds/run.py gate"
+  ],
+  "summary": "unloadassetkinds: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/Resources.cs",
+    "managed/UnityEngine/Core/Object.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/ObjectRegistry.cs",
+    "managed/UnityEngine/Editor/MaterialValidation.cs",
+    "managed/UnityEngine/Graphics/AssetImporters.cs",
+    "managed/UnityEngine/Graphics/Texture.cs",
+    "managed/UnityEngine/Graphics/Texture.External.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Blocks.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Crunch.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Mips.cs",
+    "managed/UnityEngine/Graphics/Texture2D.PixelData.cs",
+    "managed/UnityEngine/Graphics/Texture2D.Streaming.cs",
+    "managed/UnityEngine/Graphics/Cubemap.cs",
+    "managed/UnityEngine/Graphics/Cubemap.Clone.cs",
+    "managed/UnityEngine/Graphics/TextureArrays.cs",
+    "managed/UnityEngine/Graphics/Sprite.cs",
+    "managed/UnityEngine/Graphics/Sprite.Serialized.cs",
+    "managed/UnityEngine/Graphics/Sprite.ScriptableObjects.cs",
+    "managed/UnityEngine/U2D/SpriteDataAccess.cs",
+    "managed/UnityEngine/Graphics/Material.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Graphics/ComputeShader.cs",
+    "managed/UnityEngine/Text/Font.cs",
+    "managed/UnityEngine/Text/FontAtlas.cs",
+    "managed/UnityEngine/UIElements/Core/Support.cs",
+    "managed/UnityEngine/Animation/AnimationClip.cs",
+    "managed/UnityEngine/Animation/Human/HumanClip.cs",
+    "managed/UnityEngine/Audio/AudioClip.cs",
+    "managed/UnityEngine/Audio/AudioClip.Clone.cs",
+    "tests/projects/unloadassetkinds/",
+    "tests/projects/video/"
+  ]
+}
