@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/particlecollision2d/run.py gate"
+  ],
+  "summary": "particlecollision2d: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Particles/ParticleSystem.Collision.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.CollisionCache.cs",
+    "managed/UnityEngine/Particles/ParticleSystem.Simulation.cs",
+    "managed/UnityEngine/Physics2D/Physics2DParticleQuery.cs",
+    "managed/UnityEngine/Physics2D/TilemapCollider2D.cs",
+    "managed/UnityEngine/Physics2D/CompositeCollider2D.cs",
+    "managed/UnityEngine/Physics2D/Physics2DWorld.cs",
+    "managed/UnityEngine/Tilemap/Tilemap.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
+  ]
+}

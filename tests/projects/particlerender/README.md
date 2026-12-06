@@ -182,9 +182,6 @@ Everything below is measured in this release, not documented.
   outside ParticleSystemVertexStream (53).
 - `collision-cache-small-budget`: with a ray budget of 2 shared by a Medium and a Low system, which
   particle queries in a frame is unresolved (Medium within 1e-3; Low bounces in other frames).
-- `collision2d-max-shapes-per-system`: Collision2D with maxCollisionShapes 1 over two boxes: Unity
-  searches only the first shape found near all of the system's particles, so the particles over the
-  other box pass; Unbound searches per particle and reports the case as unsupported.
 
 Unmeasured: other releases; orthographic cameras for stretched particles; negative pivots; the
 collider force of Local or scaled simulation spaces; the bounds
