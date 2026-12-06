@@ -198,27 +198,35 @@ impl Resolver {
         let suffix = selection.fallback_suffix();
         let measured = self.index.measured_selection();
         let mut current = name.to_string();
+        let mut fallback_dead = false;
         for step in 0..8 {
-            let lab = self.index.get(&current)?.clone();
+            let Some(lab) = self.index.get(&current).cloned() else {
+                break;
+            };
             if lab.has_subshader {
                 return Some(lab);
             }
-            if let Some(fallback) = &lab.fallback
-                && let Some(suf) = suffix.as_deref()
-            {
-                current = format!("{fallback}{suf}");
-                continue;
+            if step > 0 {
+                if lab.subshaders.iter().any(|s| !s.unsupported) {
+                    fallback_dead = false;
+                } else if !lab.subshaders.is_empty() {
+                    fallback_dead = true;
+                }
             }
-            if measured
-                && step > 0
-                && !lab.subshaders.is_empty()
-                && lab.subshaders.iter().all(|s| s.unsupported)
-                && selection.tag.is_none()
-                && selection.max_lod.is_none_or(|max| max >= 0)
-            {
-                return Some(self.error_shader());
-            }
-            return None;
+            let Some(fallback) = &lab.fallback else {
+                break;
+            };
+            let Some(suf) = suffix.as_deref() else {
+                break;
+            };
+            current = format!("{fallback}{suf}");
+        }
+        if measured
+            && fallback_dead
+            && selection.tag.is_none()
+            && selection.max_lod.is_none_or(|max| max >= 0)
+        {
+            return Some(self.error_shader());
         }
         None
     }
@@ -1081,6 +1089,57 @@ Fallback "Mobile/Particles/Additive"
         let alpha = r2.resolve(&material("Probe/PipeDeadFall", vec![]));
         assert_eq!(alpha.shader, "Probe/PipeDeadFall");
         assert!(alpha.explicit_all.is_none());
+
+        // Same chain when the excluded fallback itself names a missing fallback: must still
+        // yield the error shader under built-in RP instead of replaying SubShader 0.
+        let excl_missing = format!(
+            r#"Shader "Probe/ExclMissing" {{
+                SubShader {{ Pass {{ HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #pragma exclude_renderers {renderer}
+                ENDHLSL }} }}
+                Fallback "Probe/DoesNotExist"
+            }}"#
+        );
+        let pipe_dead_missing = r#"Shader "Probe/PipeDeadMissing" {
+            SubShader { Tags { "RenderPipeline"="Alpha" } LOD 200 Pass { ColorMask R } }
+            Fallback "Probe/ExclMissing"
+        }"#;
+        let mut r3 = Resolver::new(index(&[pipe_dead_missing, &excl_missing]));
+        let builtin_missing = r3.resolve(&material("Probe/PipeDeadMissing", vec![]));
+        assert_eq!(builtin_missing.shader, ERROR_SHADER_NAME);
+        assert!(builtin_missing.explicit_all.is_none());
+        let neg_missing = r3.resolve(&material("Probe/PipeDeadMissing|lod=-2", vec![]));
+        assert!(neg_missing.explicit_all.is_some());
+
+        // Control: excluded intermediate fallback whose own fallback has a supported SubShader
+        // for another pipeline must not collapse to the error shader (matches declarations.rs).
+        let beta_supported = r#"Shader "Probe/BetaSupported" {
+            SubShader { Tags { "RenderPipeline"="Beta" } LOD 200 Pass { ColorMask G } }
+        }"#;
+        let excl_to_beta = format!(
+            r#"Shader "Probe/ExclToBeta" {{
+                SubShader {{ Pass {{ HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #pragma exclude_renderers {renderer}
+                ENDHLSL }} }}
+                Fallback "Probe/BetaSupported"
+            }}"#
+        );
+        let pipe_to_excl_beta = r#"Shader "Probe/PipeToExclBeta" {
+            SubShader { Tags { "RenderPipeline"="Alpha" } LOD 200 Pass { ColorMask R } }
+            Fallback "Probe/ExclToBeta"
+        }"#;
+        let mut r4 = Resolver::new(index(&[pipe_to_excl_beta, &excl_to_beta, beta_supported]));
+        let builtin_live_tail = r4.resolve(&material("Probe/PipeToExclBeta", vec![]));
+        assert_eq!(builtin_live_tail.shader, ERROR_SHADER_NAME);
+        let (live_lab, live_passes) = builtin_live_tail
+            .explicit_all
+            .expect("SubShader 0 when excluded fallback reaches supported tail");
+        assert_eq!(live_lab.name, "Probe/PipeToExclBeta");
+        assert_eq!(live_passes[0].as_ref().unwrap().state.color_mask, 8);
 
         // Unmeasured release family (`rules = None`): preserves prior behavior (no explicit_all
         // fallback, ForwardBase kept when ForwardAdd is excluded, negative LOD clamped to 0).
