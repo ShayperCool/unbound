@@ -1225,8 +1225,15 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             }
         }
 
-        // 2h2. Small and large nonzero Hierarchy scales (0.001, 0.0003, 200000) preserve unit normals and tangents on Local-aligned Mesh
-        foreach (var (sTag, sVal) in new[] { ("0001", 0.001f), ("00003", 0.0003f), ("200000", 200000f) })
+        // 2h2. Small, large, and extreme anisotropic Hierarchy scales on Local-aligned Mesh
+        foreach (var (sTag, sVec) in new[]
+        {
+            ("0001", new Vector3(0.001f, 0.001f, 0.001f)),
+            ("00003", new Vector3(0.0003f, 0.0003f, 0.0003f)),
+            ("200000", new Vector3(200000f, 200000f, 200000f)),
+            ("anisoTiny", new Vector3(1e-13f, 1f, 0.5f)),
+            ("anisoHuge", new Vector3(1e15f, 1f, 0.5f)),
+        })
         {
             var ps = MakeSystem("bakemesh_small_scale_" + sTag, (s, r) =>
             {
@@ -1237,7 +1244,7 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
                 r.mesh = m_Tetra;
                 r.alignment = ParticleSystemRenderSpace.Local;
             });
-            ps.transform.localScale = new Vector3(sVal, sVal, sVal);
+            ps.transform.localScale = sVec;
             Emit(ps, Vector3.zero, Vector3.zero, size: 1f, seed: 422u);
             var ms = new Mesh();
             ps.GetComponent<ParticleSystemRenderer>().BakeMesh(ms, m_AltCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
