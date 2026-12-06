@@ -1,0 +1,6 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <AliasMultiColumnView name="m">
+        <ui:Columns primary-column-name="a"><ui:Column name="a" /></ui:Columns>
+        <ui:Columns primary-column-name="b"><ui:Column name="b" /></ui:Columns>
+    </AliasMultiColumnView>
+</ui:UXML>

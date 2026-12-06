@@ -108,4 +108,20 @@
 {"k":"uxml.diag.DiagWrongTypeTpl.cols","v":1}
 {"k":"uxml.diag.DiagWrongTypeTpl.sorts","v":0}
 {"k":"uxml.diag.DiagWrongTypeTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagSelfTpl.loaded","v":true}
+{"k":"uxml.diag.DiagSelfTpl.importLogCount","v":0}
+{"k":"uxml.diag.DiagSelfTpl.importLogs","v":""}
+{"k":"uxml.diag.DiagSelfTpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagSelfTpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagSelfTpl.cols","v":1}
+{"k":"uxml.diag.DiagSelfTpl.sorts","v":0}
+{"k":"uxml.diag.DiagSelfTpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
+{"k":"uxml.diag.DiagAliasDupCols.loaded","v":true}
+{"k":"uxml.diag.DiagAliasDupCols.importLogCount","v":2}
+{"k":"uxml.diag.DiagAliasDupCols.importLogs","v":"Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list. | Warning:Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns. Only the first UxmlObject will be used in the current configuration. If you intend to use multiple UxmlObjects, it is recommended to convert the field into a list."}
+{"k":"uxml.diag.DiagAliasDupCols.clone1Logs","v":""}
+{"k":"uxml.diag.DiagAliasDupCols.clone2Logs","v":""}
+{"k":"uxml.diag.DiagAliasDupCols.cols","v":1}
+{"k":"uxml.diag.DiagAliasDupCols.sorts","v":0}
+{"k":"uxml.diag.DiagAliasDupCols.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
 {"k":"complete","v":true}
