@@ -260,6 +260,46 @@ namespace UnityEngine.Tests
             Assert.True((agent.nextPosition - new Vector3(6f, agent.nextPosition.y, 7.2f)).magnitude < 0.05f, $"at {agent.nextPosition}");
         }
 
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        public void WideLinkTraversalStartFollowsEntryCornerOnMeasuredRelease(string release)
+        {
+            using var pinned = TestRelease.Pin(release);
+            // Control outside link.wide: a hole clips the north half of a 4 m wide link so the
+            // agent approaches diagonally toward the clipped edge; when it enters the link trigger
+            // radius, its position's lateral z differs from the straight-path entry corner.
+            Gap(NavMesh.GetSettingsByID(0), (new Vector3(-2.563f, 0.5f, 9.053f), new Vector3(3f, 1f, 9f)));
+            Link(new Vector3(-1.7f, 0f, 4f), new Vector3(1.7f, 0f, 4f), 4f);
+            var agent = Agent(new Vector3(-6f, 0f, 2.2f), new Vector3(6f, 0f, 5.5f));
+            Frame();
+            Frame();
+            var entryCorner = agent.nextOffMeshLinkData.startPos;
+            Assert.True(agent.nextOffMeshLinkData.valid);
+
+            bool entered = false;
+            for (int i = 0; i < 300 && !entered; i++)
+            {
+                Frame();
+                entered = agent.isOnOffMeshLink;
+            }
+            Assert.True(entered, "agent never entered wide link");
+            var cur = agent.currentOffMeshLinkData;
+            Assert.True(cur.valid);
+            if (Compat.NavMeshLinkEntryCornerMeasured)
+            {
+                // On 6000.0, traversal startPos is the straight-path entry corner (distinct from endPos.z).
+                Assert.Equal(entryCorner.z, cur.startPos.z, 3);
+                Assert.True(Mathf.Abs(cur.startPos.z - cur.endPos.z) > 0.02f,
+                    $"expected entry corner z ({cur.startPos.z}) to differ from projected end z ({cur.endPos.z})");
+            }
+            else
+            {
+                // On unmeasured releases, traversal startPos stays re-projected straight across from agent.npos.
+                Assert.Equal(cur.endPos.z, cur.startPos.z, 3);
+            }
+        }
+
         // ------------------------------------------------------------------ staleness
 
         [Fact]

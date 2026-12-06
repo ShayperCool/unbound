@@ -606,10 +606,29 @@ namespace Unbound.Runtime
 
         /// <summary>Capsule and oriented-box obstacles use their center and horizontal extents for
         /// neighbour admission, clip their shaft or box outline against the agent's height for
-        /// contact, and add padded moving segments and endpoint/vertex circles to velocity sampling
-        /// (navpath obstacle-separation and obstacle-shapes, Unity 6000.0.71f1); unmeasured releases
-        /// keep a plain circle for capsules and a circle cover for boxes.</summary>
+        /// contact (with clamped hull-edge endpoints resolving contact along X from the wedge
+        /// cross product), and add padded moving segments and endpoint/vertex circles to velocity
+        /// sampling (navpath obstacle-separation and obstacle-shapes, Unity 6000.0.71f1);
+        /// unmeasured releases keep a plain circle for capsules and a circle cover for boxes.</summary>
         internal static bool NavMeshObstacleShapesMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Starting an off-mesh link traversal uses the straight-path corner where the
+        /// agent entered the link as the traversal's start position (navpath link.wide, Unity
+        /// 6000.0.71f1). Other release families keep the start point returned by
+        /// MoveOverOffmeshConnection.</summary>
+        internal static bool NavMeshLinkEntryCornerMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Straight-path funnel construction runs in the local frame of the current apex
+        /// polygon's surface (world space on off-mesh connections and unmoved surfaces),
+        /// transforming each newly emitted apex in the previous apex's frame before advancing the
+        /// apex polygon (navpath place.links, Unity 6000.0.71f1). Other release families keep a
+        /// world-space funnel.</summary>
+        internal static bool NavMeshStraightPathApexFrameMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Straight-ray cost queries accumulate each polygon's ray fraction times its
+        /// area cost and multiply by the full ray length once at the end (avoidance corners, Unity
+        /// 6000.0.71f1). Other release families keep per-polygon segment distance sums.</summary>
+        internal static bool NavMeshRaycastFractionalCostMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Movement constrained to a NavMesh wall uses a weighted sum of the edge's
         /// endpoints (navlinks wall movement, Unity 6000.0.71f1).</summary>
