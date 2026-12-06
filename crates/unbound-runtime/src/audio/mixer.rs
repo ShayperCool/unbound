@@ -1582,11 +1582,10 @@ impl MixerConfig {
     pub fn extra_pairs(&self) -> usize {
         self.output_channels().saturating_sub(1) / 2
     }
-    /// Output channels of `speaker_mode` (`AudioSpeakerMode`), in AudioRenderer and
-    /// `OnAudioFilterRead` order: Mono 1, Quad 4, Surround 5, Mode5point1 6, Mode7point1 8;
-    /// Stereo and Prologic (an encoded stereo pair) 2.
-    pub fn output_channels(&self) -> usize {
-        match self.speaker_mode {
+    /// Output channels of an `AudioSpeakerMode`: Mono 1, Quad 4, Surround 5, Mode5point1 6,
+    /// Mode7point1 8; Stereo and Prologic (an encoded stereo pair) 2.
+    pub fn channels_for(mode: i32) -> usize {
+        match mode {
             speaker_mode::MONO => 1,
             speaker_mode::QUAD => 4,
             speaker_mode::SURROUND => 5,
@@ -1594,6 +1593,12 @@ impl MixerConfig {
             speaker_mode::MODE_7POINT1 => 8,
             _ => 2,
         }
+    }
+    /// Output channels of `speaker_mode` (`AudioSpeakerMode`), in AudioRenderer and
+    /// `OnAudioFilterRead` order: Mono 1, Quad 4, Surround 5, Mode5point1 6, Mode7point1 8;
+    /// Stereo and Prologic (an encoded stereo pair) 2.
+    pub fn output_channels(&self) -> usize {
+        Self::channels_for(self.speaker_mode)
     }
 }
 
@@ -1640,6 +1645,10 @@ pub struct Mixer {
     /// Accumulated startup gains, shared by all mixers using this DSP period.
     input_fade_curve: Vec<f32>,
     pub config: MixerConfig,
+    /// The `AudioSpeakerMode` requested by `AudioSettings` before clamping to device capabilities.
+    /// Unity 6000.0.71f1 passes its channel count as `UnityAudioAmbisonicData::ambisonicOutChannels`
+    /// even when a narrower output device runs a stereo active layout (`tests/projects/audionativedsp`).
+    pub requested_speaker_mode: i32,
     pub output_rules: unbound_compat::AudioOutputRules,
     /// The engine submits component voices at its audio update; direct DSP users may render
     /// immediately. Full AudioMixer graphs also require update-based submission.
@@ -1838,6 +1847,7 @@ impl Mixer {
     pub fn new(config: MixerConfig) -> Self {
         Self {
             input_fade_curve: Self::input_fade_curve(config.buffer_size),
+            requested_speaker_mode: config.speaker_mode,
             config,
             output_rules: Default::default(),
             defer_voice_submission: false,
@@ -1999,6 +2009,7 @@ impl Mixer {
         self.capture_listener_return
             .resize(Self::listener_return_capacity(&config), 0.0);
         self.config = config;
+        self.requested_speaker_mode = config.speaker_mode;
         self.speakers = SpeakerLayout::of(config.output_channels());
         // Channels of the previous layout must not reach the new one.
         for buffer in [
@@ -3922,6 +3933,7 @@ impl Mixer {
         let listener_paused = self.listener_paused;
         let has_listener = self.has_listener;
         let config = self.config;
+        let requested_ambi_channels = MixerConfig::channels_for(self.requested_speaker_mode) as i32;
         let speakers = self.speakers;
         let pairs = config.extra_pairs();
 
@@ -4351,7 +4363,7 @@ impl Mixer {
                                             data.reverbzonemix = source.params.reverb_zone_mix;
                                             data.spread = s.panning.spread;
                                             data.stereopan = source.params.pan_stereo;
-                                            data.ambisonic_out_channels = layout as i32;
+                                            data.ambisonic_out_channels = requested_ambi_channels;
                                             data.volume = if flags & source_flags::MUTE != 0 {
                                                 0.0
                                             } else {

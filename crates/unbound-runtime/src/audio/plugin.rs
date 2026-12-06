@@ -3074,4 +3074,154 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ambisonic_out_channels_follows_requested_speaker_mode_on_stereo_device() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        use crate::audio::SourceParams;
+        use crate::audio::mixer::{Clip, Mixer, MixerConfig, speaker_mode};
+        use crate::audio::protocol::{AudioSourceCommand, command, source_flags};
+
+        static LAST_AMBI_OUT_CH: AtomicI32 = AtomicI32::new(0);
+        static mut AMBI_DEF: UnityAudioEffectDefinition = UnityAudioEffectDefinition {
+            structsize: 0,
+            paramstructsize: 0,
+            apiversion: 0x010403,
+            pluginversion: 0x010000,
+            channels: 0,
+            numparameters: 0,
+            flags: definition_flags::IS_AMBISONIC_DECODER
+                | definition_flags::USE_OUTPUT_CHANNEL_COUNT,
+            name: [0; 32],
+            create: Some(noop_cb),
+            release: Some(noop_cb),
+            reset: None,
+            process: Some(ambi_proc),
+            setposition: None,
+            paramdefs: std::ptr::null(),
+            setfloatparameter: None,
+            getfloatparameter: None,
+            getfloatbuffer: None,
+        };
+        static mut AMBI_DEF_PTRS: [*mut UnityAudioEffectDefinition; 1] = [std::ptr::null_mut()];
+
+        unsafe extern "C" fn noop_cb(_: *mut UnityAudioEffectState) -> i32 {
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn ambi_proc(
+            state: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            length: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let ambi_out = unsafe {
+                let s = &*state;
+                if s.ambisonicdata.is_null() {
+                    0
+                } else {
+                    (*s.ambisonicdata).ambisonic_out_channels
+                }
+            };
+            LAST_AMBI_OUT_CH.store(ambi_out, Ordering::Relaxed);
+            let target_ch = outch.min(ambi_out.max(0));
+            for f in 0..(length as usize) {
+                for c in 0..(outch as usize) {
+                    let v = if (c as i32) < target_ch && inch > 0 {
+                        unsafe { *inbuf.add(f * (inch as usize) + (c % (inch as usize))) }
+                    } else {
+                        0.0
+                    };
+                    unsafe { *outbuf.add(f * (outch as usize) + c) = v };
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                AMBI_DEF.structsize = std::mem::size_of::<UnityAudioEffectDefinition>() as u32;
+                AMBI_DEF.paramstructsize =
+                    std::mem::size_of::<UnityAudioParameterDefinition>() as u32;
+                let name = b"UnitReqAmbi";
+                for (i, &b) in name.iter().enumerate() {
+                    AMBI_DEF.name[i] = b as c_char;
+                }
+                AMBI_DEF_PTRS[0] = &raw mut AMBI_DEF;
+                *out = (&raw mut AMBI_DEF_PTRS).cast();
+                1
+            }
+        }
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new(String::new(), "UnitReqAmbi".into());
+        unsafe {
+            assert_eq!(m.plugins.register_from_export(get_defs as *const c_void), 1);
+        }
+        let mut samples = Vec::with_capacity(4096 * 4);
+        for _ in 0..4096 {
+            samples.extend_from_slice(&[0.4, 0.2, 0.1, 0.3]);
+        }
+        let mut clip = Clip::new(4, 48000, samples);
+        clip.ambisonic = true;
+        m.add_clip(1, clip);
+
+        // Active layout stays Stereo (2ch device) while requested mode varies.
+        for (requested, expected_ambi_out) in [
+            (speaker_mode::MONO, 1),
+            (speaker_mode::STEREO, 2),
+            (speaker_mode::QUAD, 4),
+            (speaker_mode::SURROUND, 5),
+            (speaker_mode::MODE_5POINT1, 6),
+            (speaker_mode::MODE_7POINT1, 8),
+            (speaker_mode::PROLOGIC, 2),
+        ] {
+            let active = if requested == speaker_mode::MONO {
+                speaker_mode::MONO
+            } else if requested == speaker_mode::PROLOGIC {
+                speaker_mode::PROLOGIC
+            } else {
+                speaker_mode::STEREO
+            };
+            m.reconfigure(MixerConfig {
+                speaker_mode: active,
+                ..Default::default()
+            })
+            .unwrap();
+            m.requested_speaker_mode = requested;
+            m.update_source(
+                1,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    spatial_blend: 0.0,
+                    flags: source_flags::LOOP | source_flags::SPATIAL_STEREO,
+                    ..Default::default()
+                },
+            );
+            assert!(m.command(
+                1,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+            let ch = MixerConfig::channels_for(active);
+            let mut buf = vec![0.0f32; 1024 * ch];
+            for _ in 0..3 {
+                m.render(&mut buf, ch);
+            }
+            assert_eq!(
+                LAST_AMBI_OUT_CH.load(Ordering::Relaxed),
+                expected_ambi_out,
+                "requested speaker_mode={requested}"
+            );
+            if requested == speaker_mode::MODE_5POINT1 {
+                // 4ch [0.4, 0.2, 0.1, 0.3] downmixed to Stereo: L = 0.4 + 0.5*0.1 = 0.45, R = 0.2 + 0.5*0.3 = 0.35
+                assert!((buf[0] - 0.45).abs() < 0.01, "L={}", buf[0]);
+                assert!((buf[1] - 0.35).abs() < 0.01, "R={}", buf[1]);
+            }
+        }
+    }
 }
