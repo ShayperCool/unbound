@@ -298,9 +298,33 @@ namespace UnityEngine.Tests
                 Assert.Contains(ObjectChangeKind.ChangeGameObjectOrComponentProperties, kinds);
                 kinds.Clear();
 
-                // Full hierarchy undo publishes ChangeGameObjectStructureHierarchy.
+                // Full hierarchy undo publishes ChangeGameObjectStructureHierarchy on Do, Undo, and Redo,
+                // and suppresses reentrant calls while Undo.isProcessing is true.
+                Undo.IncrementCurrentGroup();
                 Undo.RegisterFullObjectHierarchyUndo(go, "FullHier");
+                bool reentrantSawProcessing = false;
+                Undo.RegisterOperation("CheckProcessing",
+                    undo: () =>
+                    {
+                        reentrantSawProcessing = Undo.isProcessing;
+                        Undo.RegisterFullObjectHierarchyUndo(go, "ReentrantDuringUndo");
+                    },
+                    redo: () => { });
+                go.name = "RootRenamed";
                 ObjectChangeEvents.Publish();
+                Assert.Equal(new[] { ObjectChangeKind.ChangeGameObjectStructureHierarchy }, kinds);
+                kinds.Clear();
+
+                Undo.PerformUndo();
+                ObjectChangeEvents.Publish();
+                Assert.True(reentrantSawProcessing);
+                Assert.Equal("Root", go.name);
+                Assert.Equal(new[] { ObjectChangeKind.ChangeGameObjectStructureHierarchy }, kinds);
+                kinds.Clear();
+
+                Undo.PerformRedo();
+                ObjectChangeEvents.Publish();
+                Assert.Equal("RootRenamed", go.name);
                 Assert.Equal(new[] { ObjectChangeKind.ChangeGameObjectStructureHierarchy }, kinds);
                 kinds.Clear();
 
@@ -412,6 +436,23 @@ namespace UnityEngine.Tests
                     Assert.False(pc.BlockUntilRecvMsg(msgId, 1));
                 }
 
+                // PlayerConnection.RegisterConnection replays already-connected players.
+                var pcConnCb = typeof(PlayerConnection).GetMethod("ConnectedCallbackInternal", BindingFlags.Static | BindingFlags.NonPublic);
+                var pcDiscCb = typeof(PlayerConnection).GetMethod("DisconnectedCallback", BindingFlags.Static | BindingFlags.NonPublic);
+                var replayed = new List<int>();
+                UnityEngine.Events.UnityAction<int> onPcConn = id => replayed.Add(id);
+                try
+                {
+                    pcConnCb.Invoke(null, new object[] { 91 });
+                    pc.RegisterConnection(onPcConn);
+                    Assert.Equal(new[] { 91 }, replayed);
+                }
+                finally
+                {
+                    pc.UnregisterConnection(onPcConn);
+                    pcDiscCb.Invoke(null, new object[] { 91 });
+                }
+
                 // EditorConnection native delegation and internal callbacks.
                 var ecMock = new MockNativeConnection { Connected = true };
                 EditorConnection.connectionNative = ecMock;
@@ -521,6 +562,20 @@ namespace UnityEngine.Tests
                 Assert.Equal("", csUnmeasured.description);
                 Assert.Equal("-1", csUnmeasured.id);
             }
+
+            // Active external VCS provider throws NotSupportedException before running preSubmitCallback.
+            Directory.CreateDirectory(Path.Combine(m_Root, "ProjectSettings"));
+            File.WriteAllText(Path.Combine(m_Root, "ProjectSettings", "VersionControlSettings.asset"),
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!890905787 &1\nVersionControlSettings:\n  m_ObjectHideFlags: 0\n  m_Mode: Perforce\n");
+            SettingsAssets.Reset();
+            int preSubmitHits = 0;
+            Provider.preSubmitCallback = (AssetList l, ref string id, ref string desc) => { preSubmitHits++; return false; };
+            try
+            {
+                Assert.Throws<NotSupportedException>(() => Provider.Submit(new ChangeSet("d", "1"), list, "d", false));
+                Assert.Equal(0, preSubmitHits);
+            }
+            finally { Provider.preSubmitCallback = null; }
         }
     }
 }

@@ -135,17 +135,13 @@ namespace UnityEditor
         {
             if (item.PlayMenuBuiltin)
             {
-                if (Compat.EditorPlayMenusMeasured && EditorSession.IsPlaying) return true;
-                Stubs.NotImplemented("Built-in menu availability outside the measured Play-mode profile");
-                return false;
+                if (!(Compat.EditorPlayMenusMeasured && EditorSession.IsPlaying))
+                {
+                    Stubs.NotImplemented("Built-in menu availability outside the measured Play-mode profile");
+                    return false;
+                }
             }
-            if (item.Builtin)
-            {
-                try { return item.Validate?.Invoke() ?? true; }
-                catch (TargetInvocationException error) { UnityEngine.Debug.LogException(error.InnerException ?? error); return false; }
-                catch (Exception error) { UnityEngine.Debug.LogException(error); return false; }
-            }
-            if (!item.Supported)
+            else if (!item.Builtin && !item.Supported)
             {
                 Stubs.NotImplemented("Menu commands with this method signature");
                 return false;

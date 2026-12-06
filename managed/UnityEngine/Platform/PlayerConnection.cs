@@ -97,7 +97,13 @@ namespace UnityEngine.Networking.PlayerConnection
                     MainThreadCheck.Check("UnregisterInternal");
             }
         }
-        public void RegisterConnection(UnityAction<int> callback) => m_Connected.AddListener(callback);
+        public void RegisterConnection(UnityAction<int> callback)
+        {
+            if (Compat.EditorMenusEventsMeasured && callback != null)
+                for (int i = 0; i < m_connectedPlayers.Count; i++)
+                    callback(m_connectedPlayers[i]);
+            m_Connected.AddListener(callback);
+        }
         public void RegisterDisconnection(UnityAction<int> callback) => m_Disconnected.AddListener(callback);
         public void UnregisterConnection(UnityAction<int> callback) => m_Connected.RemoveListener(callback);
         public void UnregisterDisconnection(UnityAction<int> callback) => m_Disconnected.RemoveListener(callback);
