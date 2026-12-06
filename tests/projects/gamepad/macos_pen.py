@@ -27,6 +27,12 @@ def load(path):
         rows = [r for r in records if r.get('case') == required]
         if not rows or not rows[0].get('ok'):
             raise RuntimeError(f'{required} dispatch failed in {path}')
+    during = [r for r in records if r.get('case') == 'during-contact']
+    if not during or not during[0].get('downReceived'):
+        raise RuntimeError(f'tablet down event was not positively received in {path}')
+    after = [r for r in records if r.get('case') == 'after-release']
+    if not after or not after[0].get('upReceived'):
+        raise RuntimeError(f'tablet up event was not positively received in {path}')
     if not records or records[-1].get('case') != 'complete' or not records[-1].get('ok'):
         raise RuntimeError(f'incomplete recording in {path}')
     return records

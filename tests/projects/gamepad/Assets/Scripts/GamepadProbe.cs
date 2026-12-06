@@ -255,8 +255,9 @@ public class GamepadProbe : MonoBehaviour
     [StructLayout(LayoutKind.Sequential)] struct MacCGPoint { public double X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct MacCGRect { public double X, Y, W, H; }
     [DllImport(MacCG)] static extern uint CGMainDisplayID();
-    [DllImport(MacCG)] static extern UIntPtr CGDisplayPixelsHigh(uint display);
+    [DllImport(MacCG)] static extern MacCGRect CGDisplayBounds(uint display);
     [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, MacCGPoint pos, uint mouseButton);
+    [DllImport(MacCG)] static extern void CGEventSetTimestamp(IntPtr ev, ulong timestamp);
     [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
     [DllImport(MacCG)] static extern void CGEventSetDoubleValueField(IntPtr ev, uint field, double value);
     [DllImport(MacCF)] static extern void CFRelease(IntPtr cf);
@@ -264,18 +265,79 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacObjC)] static extern IntPtr sel_registerName(string name);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtr(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrPtr(IntPtr obj, IntPtr sel, IntPtr a1);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrPoint(IntPtr obj, IntPtr sel, MacCGPoint a1);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGPoint MacSendPoint(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGPoint MacSendPointPointPtr(IntPtr obj, IntPtr sel, MacCGPoint a1, IntPtr a2);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrULong(IntPtr obj, IntPtr sel, ulong a1);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern ulong MacSendULong(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern long MacSendLong(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern short MacSendShort(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] [return: MarshalAs(UnmanagedType.I1)] static extern bool MacSendBoolPtr(IntPtr obj, IntPtr sel, IntPtr a1);
+    [DllImport("/usr/lib/libSystem.B.dylib")] static extern ulong clock_gettime_nsec_np(int clockId);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGRect MacSendRect(IntPtr obj, IntPtr sel);
 
-    static bool DispatchMacTabletEvent(uint cgEventType, int buttons, double pressure, double tiltX, double tiltY, double offsetX = 0, double offsetY = 0)
+    bool m_MacDownReceived;
+    bool m_MacUpReceived;
+
+    void OnGUI()
     {
-        IntPtr nsAppClass = objc_getClass("NSApplication");
-        IntPtr nsEventClass = objc_getClass("NSEvent");
-        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
-        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
-        if (nsApp == IntPtr.Zero) return false;
+        if (s_ExtraProbe != "macos-pen") return;
+        var ev = Event.current;
+        if (ev == null) return;
+        if (ev.type == EventType.MouseDown && ev.button == 0) m_MacDownReceived = true;
+        else if (ev.type == EventType.MouseUp && ev.button == 0) m_MacUpReceived = true;
+    }
+
+    static bool TryFindMacTargetWindow(IntPtr nsApp, double screenH, out IntPtr targetWindow, out MacCGPoint targetPoint)
+    {
+        targetWindow = IntPtr.Zero;
+        targetPoint = default;
+        bool isUnbound = typeof(Camera).Assembly.GetType("Unbound.Runtime.FrameBuilder") != null;
+#if UNITY_EDITOR
+        if (!isUnbound)
+        {
+            Rect gameRect = default;
+            bool foundRect = false;
+            foreach (var ew in Resources.FindObjectsOfTypeAll<UnityEditor.EditorWindow>())
+            {
+                string typeName = ew.GetType().Name;
+                if (typeName == "GameView" || typeName == "PlayModeWindow")
+                {
+                    gameRect = ew.position;
+                    if (gameRect.width > 0 && gameRect.height > 0) { foundRect = true; break; }
+                }
+            }
+            if (!foundRect && UnityEditor.EditorWindow.focusedWindow != null)
+            {
+                gameRect = UnityEditor.EditorWindow.focusedWindow.position;
+                foundRect = gameRect.width > 0 && gameRect.height > 0;
+            }
+            if (foundRect)
+            {
+                // Aim below the GameView toolbar into the Play Mode viewport.
+                var center = new MacCGPoint
+                {
+                    X = gameRect.x + gameRect.width * 0.5,
+                    Y = gameRect.y + Math.Min(gameRect.height - 20.0, Math.Max(60.0, gameRect.height * 0.6)),
+                };
+                IntPtr windows = MacSendPtr(nsApp, sel_registerName("windows"));
+                ulong count = windows != IntPtr.Zero ? MacSendULong(windows, sel_registerName("count")) : 0;
+                for (ulong i = 0; i < count; i++)
+                {
+                    IntPtr w = MacSendPtrULong(windows, sel_registerName("objectAtIndex:"), i);
+                    if (w == IntPtr.Zero) continue;
+                    MacCGRect f = MacSendRect(w, sel_registerName("frame"));
+                    double topY = screenH - (f.Y + f.H);
+                    if (center.X >= f.X && center.X <= f.X + f.W && center.Y >= topY && center.Y <= topY + f.H)
+                    {
+                        targetWindow = w;
+                        targetPoint = center;
+                        return true;
+                    }
+                }
+            }
+        }
+#endif
         IntPtr win = MacSendPtr(nsApp, sel_registerName("keyWindow"));
         if (win == IntPtr.Zero) win = MacSendPtr(nsApp, sel_registerName("mainWindow"));
         if (win == IntPtr.Zero)
@@ -286,16 +348,35 @@ public class GamepadProbe : MonoBehaviour
         }
         if (win == IntPtr.Zero) return false;
         MacCGRect frame = MacSendRect(win, sel_registerName("frame"));
-        double screenH = (double)CGDisplayPixelsHigh(CGMainDisplayID());
-        var pt = new MacCGPoint
+        targetWindow = win;
+        targetPoint = new MacCGPoint
         {
-            X = frame.X + frame.W * 0.5 + offsetX,
-            Y = screenH - (frame.Y + frame.H * 0.5) + offsetY,
+            X = frame.X + frame.W * 0.5,
+            Y = screenH - (frame.Y + frame.H * 0.5),
         };
+        return true;
+    }
+
+    static bool DispatchMacTabletEvent(uint cgEventType, int buttons, double pressure, double tiltX, double tiltY, double offsetX = 0, double offsetY = 0)
+    {
+        IntPtr nsAppClass = objc_getClass("NSApplication");
+        IntPtr nsEventClass = objc_getClass("NSEvent");
+        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
+        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
+        if (nsApp == IntPtr.Zero) return false;
+        double screenH = CGDisplayBounds(CGMainDisplayID()).H;
+        if (!TryFindMacTargetWindow(nsApp, screenH, out IntPtr win, out MacCGPoint basePt)) return false;
+        long winNum = MacSendLong(win, sel_registerName("windowNumber"));
+        if (winNum <= 0) return false;
+        var pt = new MacCGPoint { X = basePt.X + offsetX, Y = basePt.Y + offsetY };
         IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, cgEventType, pt, 0);
         if (cgEv == IntPtr.Zero) return false;
         try
         {
+            // CLOCK_UPTIME_RAW = 8 on macOS: give the event a current uptime timestamp so AppKit /
+            // Input System event queues do not discard it as stale.
+            CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
+            CGEventSetIntegerValueField(cgEv, 51, winNum);   // target NSWindow.windowNumber
             CGEventSetIntegerValueField(cgEv, 7, 1);         // kCGMouseEventSubtype = kCGEventMouseSubtypeTabletPoint
             CGEventSetIntegerValueField(cgEv, 18, buttons);  // kCGTabletEventPointButtons
             CGEventSetDoubleValueField(cgEv, 19, pressure);  // kCGTabletEventPointPressure
@@ -304,7 +385,23 @@ public class GamepadProbe : MonoBehaviour
             IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
             if (nsEv == IntPtr.Zero) return false;
             if (MacSendShort(nsEv, sel_registerName("subtype")) != 1) return false;
-            MacSendPtrPtr(nsApp, sel_registerName("sendEvent:"), nsEv);
+            if (MacSendLong(nsEv, sel_registerName("windowNumber")) != winNum) return false;
+            if (MacSendPtr(nsEv, sel_registerName("window")) != win) return false;
+            IntPtr contentView = MacSendPtr(win, sel_registerName("contentView"));
+            if (contentView == IntPtr.Zero) return false;
+            MacCGPoint loc = MacSendPoint(nsEv, sel_registerName("locationInWindow"));
+            IntPtr superView = MacSendPtr(contentView, sel_registerName("superview"));
+            MacCGPoint hitPt = superView != IntPtr.Zero
+                ? MacSendPointPointPtr(superView, sel_registerName("convertPoint:fromView:"), loc, IntPtr.Zero)
+                : loc;
+            IntPtr targetView = MacSendPtrPoint(contentView, sel_registerName("hitTest:"), hitPt);
+            if (targetView == IntPtr.Zero) targetView = contentView;
+            IntPtr appDelegate = MacSendPtr(nsApp, sel_registerName("delegate"));
+            IntPtr sendEvSel = sel_registerName("sendEvent:");
+            if (appDelegate != IntPtr.Zero && MacSendBoolPtr(appDelegate, sel_registerName("respondsToSelector:"), sendEvSel))
+                MacSendPtrPtr(appDelegate, sendEvSel, nsEv);
+            string selector = cgEventType == 1 ? "mouseDown:" : (cgEventType == 6 ? "mouseDragged:" : "mouseUp:");
+            MacSendPtrPtr(targetView, sel_registerName(selector), nsEv);
             return true;
         }
         finally
@@ -315,7 +412,16 @@ public class GamepadProbe : MonoBehaviour
 
     void MacPenStep()
     {
-        void RecordMacPenSnapshot(string stage, bool includeWorker)
+        if (Input.GetMouseButtonDown(0) || Input.GetMouseButton(0)) m_MacDownReceived = true;
+        if (Input.GetMouseButtonUp(0)) m_MacUpReceived = true;
+        var pen = Pen.current;
+        if (pen != null && pen.tip.isPressed) m_MacDownReceived = true;
+        if (pen != null && pen.tip.wasReleasedThisFrame) m_MacUpReceived = true;
+        // Also check when pen tip goes back to unpressed after being pressed in case
+        // the release was consumed between Update ticks.
+        if (m_Frame >= 11 && m_MacDownReceived && pen != null && !pen.tip.isPressed) m_MacUpReceived = true;
+
+        void RecordMacPenSnapshot(string stage, bool includeWorker, string extraFields = "")
         {
             var logs = new List<string>();
             Application.LogCallback cb = (cond, _, type) => logs.Add(type + ":" + cond);
@@ -339,7 +445,7 @@ public class GamepadProbe : MonoBehaviour
             }
             finally { Application.logMessageReceived -= cb; }
 
-            var extra = "";
+            var extra = extraFields;
             if (includeWorker)
             {
                 var wCount = WorkerCall(() => { _ = Input.penEventCount; });
@@ -349,9 +455,9 @@ public class GamepadProbe : MonoBehaviour
                 var wClear = WorkerCall(() => Input.ClearLastPenContactEvent());
                 var wStylus = WorkerCall(() => { _ = Input.stylusTouchSupported; });
                 var wPressure = WorkerCall(() => { _ = Input.touchPressureSupported; });
-                extra = $",\"workerCount\":{J(wCount)},\"workerGet0\":{J(wGet0)},\"workerLast\":{J(wLast)}," +
-                        $"\"workerReset\":{J(wReset)},\"workerClear\":{J(wClear)}," +
-                        $"\"workerStylusTouch\":{J(wStylus)},\"workerTouchPressure\":{J(wPressure)}";
+                extra += $",\"workerCount\":{J(wCount)},\"workerGet0\":{J(wGet0)},\"workerLast\":{J(wLast)}," +
+                         $"\"workerReset\":{J(wReset)},\"workerClear\":{J(wClear)}," +
+                         $"\"workerStylusTouch\":{J(wStylus)},\"workerTouchPressure\":{J(wPressure)}";
             }
             Record(stage,
                 $"\"count\":{count},\"get0\":{J(get0)},\"getNeg\":{J(getNeg)},\"get1\":{J(get1)},\"getMax\":{J(getMax)}," +
@@ -368,24 +474,24 @@ public class GamepadProbe : MonoBehaviour
             case 6:
                 Record("tablet-down", $"\"ok\":{B(DispatchMacTabletEvent(1, 1, 0.75, 0.25, -0.25))}");
                 break;
-            case 7:
+            case 8:
                 Record("tablet-drag", $"\"ok\":{B(DispatchMacTabletEvent(6, 1, 0.9, 0.3, -0.1, 12, 8))}");
                 break;
-            case 8:
-                RecordMacPenSnapshot("during-contact", includeWorker: false);
+            case 10:
+                RecordMacPenSnapshot("during-contact", includeWorker: false, $",\"downReceived\":{B(m_MacDownReceived)}");
                 break;
-            case 9:
+            case 11:
                 Record("tablet-up", $"\"ok\":{B(DispatchMacTabletEvent(2, 0, 0.0, 0.0, 0.0, 12, 8))}");
                 break;
-            case 10:
-                RecordMacPenSnapshot("after-release", includeWorker: false);
+            case 13:
+                RecordMacPenSnapshot("after-release", includeWorker: false, $",\"upReceived\":{B(m_MacUpReceived)}");
                 break;
-            case 12:
+            case 15:
                 Input.ResetPenEvents();
                 Input.ClearLastPenContactEvent();
                 RecordMacPenSnapshot("after-reset", includeWorker: false);
                 break;
-            case 14:
+            case 17:
                 Record("complete", "\"ok\":true");
                 Finish("macos-pen.jsonl");
                 break;
