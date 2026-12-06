@@ -1217,7 +1217,7 @@ namespace UnityEngine
                         var meshSize = Compat.ParticleTrailsAndBakeMeasured
                             ? new Vector3(flipU ? -streamSize.x : streamSize.x, flipV ? -streamSize.y : streamSize.y, flipW ? -streamSize.z : streamSize.z)
                             : streamSize;
-                        var meshTransform = AddMesh(r, m, position, meshSize, scale, systemRotation, hierarchyLocal, localFrame, meshRotation, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
+                        var meshTransform = AddMesh(r, m, position, meshSize, scale, localFrame, meshRotation, color, uvRect, toWorld.MultiplyVector(p.m_Velocity + p.m_AnimatedVelocity), view);
                         NoteMeshParticle(meshTransform);
                     }
                     else
@@ -1873,8 +1873,7 @@ namespace UnityEngine
             /// View, World and Local alignment, default and transformed bakes; Facing and Velocity
             /// follow View, unmeasured) and bake/mesh.</summary>
             Matrix4x4 AddMesh(ParticleSystemRenderer r, Mesh mesh, Vector3 position, Vector3 size, Vector3 emitterScale,
-                Quaternion systemRotation, bool hierarchyLocal, Matrix4x4 localFrame,
-                Quaternion rotation, Color32 color, Rect uv, Vector3 velocity, View view)
+                Matrix4x4 localFrame, Quaternion rotation, Color32 color, Rect uv, Vector3 velocity, View view)
             {
                 mesh.EnsureModelLoaded();
                 var vertices = mesh.m_Vertices;
@@ -1955,15 +1954,15 @@ namespace UnityEngine
                 return sqr > 1e-30f && float.IsFinite(sqr) ? v / Mathf.Sqrt(sqr) : Vector3.zero;
             }
 
-            /// <summary>Moore-Penrose pseudoinverse transpose of <paramref name="m"/>'s 3x3 linear
-            /// part via Jacobi eigendecomposition of <c>M^T M</c> in double precision (zero heap
-            /// allocations). Rescales by the max entry to stay in range across extreme uniform
-            /// scales, preserves mirroring sign, and suppresses singular values below 5.5e-7 of
-            /// the largest singular value (measured on Unity 6000.0.71f1,
-            /// tests/projects/particletrailsbake bakemesh.smallScale.*, bakemesh.singular.*).</summary>
+            /// <summary>Inverse-transpose (or Moore-Penrose pseudoinverse transpose) of
+            /// <paramref name="m"/>'s 3x3 linear part normalized by its RMS singular value
+            /// (<c>rms = ||M||_F / sqrt(3)</c>). Takes the direct cofactor inverse when
+            /// <c>|det(M / rms)| &gt; 1e-6</c>, otherwise falls back to 3x3 Jacobi SVD keeping
+            /// singular values <c>&gt; rms * 1e-6</c> (zero heap allocations; measured to 6 digits
+            /// on Unity 6000.0.71f1, tests/projects/particletrailsbake bakemesh.smallScale.*).</summary>
             static Matrix4x4 PseudoInverseTranspose3x3(Matrix4x4 m)
             {
-                const double SingularValueRelTol = 5.5e-7;
+                const double SingularRelTol = 1e-6;
                 Span<double> mu = stackalloc double[9];
                 double mMax = 0d;
                 for (int r = 0; r < 3; r++)
@@ -1977,10 +1976,44 @@ namespace UnityEngine
                     }
                 }
                 if (!(mMax > 0d) || !double.IsFinite(mMax)) return Matrix4x4.zero;
+                // Compute rms = ||M||_F / sqrt(3) safely via mMax to prevent overflow/underflow.
                 double invMax = 1d / mMax;
-                for (int i = 0; i < 9; i++) mu[i] *= invMax;
+                double sumSq = 0d;
+                for (int i = 0; i < 9; i++)
+                {
+                    double scaled = mu[i] * invMax;
+                    mu[i] = scaled;
+                    sumSq += scaled * scaled;
+                }
+                double rmsScaled = Math.Sqrt(sumSq / 3d);
+                double rms = mMax * rmsScaled;
+                if (!(rms > 0d) || !double.IsFinite(rms)) return Matrix4x4.zero;
+                double invRmsScaled = 1d / rmsScaled;
+                for (int i = 0; i < 9; i++) mu[i] *= invRmsScaled;
+                double invRms = 1d / rms;
 
-                // Symmetric A = Mu^T * Mu
+                // Fast path: direct cofactor inverse on unit-RMS matrix when |det(M / rms)| > 1e-6.
+                double c00 = mu[4] * mu[8] - mu[5] * mu[7];
+                double c01 = mu[5] * mu[6] - mu[3] * mu[8];
+                double c02 = mu[3] * mu[7] - mu[4] * mu[6];
+                double det = mu[0] * c00 + mu[1] * c01 + mu[2] * c02;
+                if (Math.Abs(det) > SingularRelTol && double.IsFinite(det))
+                {
+                    double c10 = mu[2] * mu[7] - mu[1] * mu[8];
+                    double c11 = mu[0] * mu[8] - mu[2] * mu[6];
+                    double c12 = mu[1] * mu[6] - mu[0] * mu[7];
+                    double c20 = mu[1] * mu[5] - mu[2] * mu[4];
+                    double c21 = mu[2] * mu[3] - mu[0] * mu[5];
+                    double c22 = mu[0] * mu[4] - mu[1] * mu[3];
+                    double scale = invRms / det;
+                    var direct = Matrix4x4.identity;
+                    direct.m00 = (float)(c00 * scale); direct.m01 = (float)(c01 * scale); direct.m02 = (float)(c02 * scale);
+                    direct.m10 = (float)(c10 * scale); direct.m11 = (float)(c11 * scale); direct.m12 = (float)(c12 * scale);
+                    direct.m20 = (float)(c20 * scale); direct.m21 = (float)(c21 * scale); direct.m22 = (float)(c22 * scale);
+                    return direct;
+                }
+
+                // Fallback: symmetric A = Mu^T * Mu Jacobi SVD, keeping singular values > rms * 1e-6 (sig2 > 1e-12 on Mu).
                 Span<double> a = stackalloc double[9];
                 for (int i = 0; i < 3; i++)
                 {
@@ -2024,33 +2057,22 @@ namespace UnityEngine
                     }
                 }
 
-                // Columns b_k = Mu * v_k have ||b_k|| = sigma_k; (Mu^+)^T = sum_{sigma_k > tol} (b_k * v_k^T) / sigma_k^2.
-                Span<double> b = stackalloc double[9];
-                Span<double> sig2 = stackalloc double[3];
-                double maxSig2 = 0d;
-                for (int k = 0; k < 3; k++)
-                {
-                    double vx = vec[k], vy = vec[3 + k], vz = vec[6 + k];
-                    double bx = mu[0] * vx + mu[1] * vy + mu[2] * vz;
-                    double by = mu[3] * vx + mu[4] * vy + mu[5] * vz;
-                    double bz = mu[6] * vx + mu[7] * vy + mu[8] * vz;
-                    b[k] = bx; b[3 + k] = by; b[6 + k] = bz;
-                    double s2 = bx * bx + by * by + bz * bz;
-                    sig2[k] = s2;
-                    if (s2 > maxSig2) maxSig2 = s2;
-                }
-                if (!(maxSig2 > 0d)) return Matrix4x4.zero;
-                double thr2 = maxSig2 * (SingularValueRelTol * SingularValueRelTol);
+                // Columns b_k = Mu * v_k have ||b_k|| = sigma_k / rms; (Mu^+)^T = sum_{||b_k|| > 1e-6} (b_k * v_k^T) / ||b_k||^2.
+                const double Thr2 = SingularRelTol * SingularRelTol;
                 var result = Matrix4x4.identity;
                 result.m00 = result.m01 = result.m02 = 0f;
                 result.m10 = result.m11 = result.m12 = 0f;
                 result.m20 = result.m21 = result.m22 = 0f;
                 for (int k = 0; k < 3; k++)
                 {
-                    if (!(sig2[k] > thr2)) continue;
-                    double w = invMax / sig2[k];
-                    double bx = b[k] * w, by = b[3 + k] * w, bz = b[6 + k] * w;
                     double vx = vec[k], vy = vec[3 + k], vz = vec[6 + k];
+                    double bx = mu[0] * vx + mu[1] * vy + mu[2] * vz;
+                    double by = mu[3] * vx + mu[4] * vy + mu[5] * vz;
+                    double bz = mu[6] * vx + mu[7] * vy + mu[8] * vz;
+                    double s2 = bx * bx + by * by + bz * bz;
+                    if (!(s2 > Thr2)) continue;
+                    double w = invRms / s2;
+                    bx *= w; by *= w; bz *= w;
                     result.m00 += (float)(bx * vx); result.m01 += (float)(bx * vy); result.m02 += (float)(bx * vz);
                     result.m10 += (float)(by * vx); result.m11 += (float)(by * vy); result.m12 += (float)(by * vz);
                     result.m20 += (float)(bz * vx); result.m21 += (float)(bz * vy); result.m22 += (float)(bz * vz);
