@@ -60,11 +60,16 @@ struct Member {
 /// buffer or storage-texture type; its kind and name (the last identifier).
 fn resource_declaration(text: &str) -> Option<(ResourceKind, String)> {
     let mut text = text.trim();
-    while let Some(rest) = text
-        .strip_prefix("globallycoherent")
-        .filter(|r| r.starts_with(char::is_whitespace))
-    {
-        text = rest.trim_start();
+    loop {
+        let stripped = ["globallycoherent", "uniform"].iter().find_map(|qual| {
+            text.strip_prefix(qual)
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+        });
+        match stripped {
+            Some(rest) => text = rest,
+            None => break,
+        }
     }
     let first: String = text
         .chars()
@@ -97,28 +102,67 @@ struct GlobalDecl {
     text: String,
 }
 
-/// Whether `source` declares any top-level struct with a storage-texture (`RWTexture*` /
-/// `RasterizerOrderedTexture*`) member: glslang accepts such structs by flattening them into
-/// storage-image function parameters, so programs with them compile through [`buffer_members`] at
-/// once instead of only on glslang error.
-pub(crate) fn has_rw_texture_member(source: &str) -> bool {
-    if !source.contains("RWTexture") && !source.contains("RasterizerOrderedTexture") {
-        return false;
-    }
-    for (_, body) in structs(source) {
+/// Joins non-preprocessor lines (dropping `#...` directives such as `#line`) into a single string.
+fn strip_preprocessor_lines(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Byte offset of the first non-empty, non-preprocessor line within `raw` (anchored at `base`).
+fn first_non_directive_offset(raw: &str, base: usize) -> usize {
+    raw.split_inclusive('\n')
+        .scan(base, |pos, line| {
+            let start = *pos;
+            *pos += line.len();
+            Some((start, line))
+        })
+        .find(|(_, line)| {
+            let t = line.trim_start();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .map(|(start, _)| start)
+        .unwrap_or(base)
+}
+
+/// Every buffer or storage-texture member declared in top-level `struct` bodies.
+fn struct_resource_members(source: &str, struct_list: &[(String, Range<usize>)]) -> Vec<Member> {
+    let mut members = Vec::new();
+    for (owner, body) in struct_list {
         let mut start = body.start;
         for (offset, _) in source[body.clone()].match_indices(';') {
             let end = body.start + offset + 1;
-            if matches!(
-                resource_declaration(&source[start..end - 1]),
-                Some((ResourceKind::RwTexture, _))
-            ) {
-                return true;
+            let raw = &source[start..end - 1];
+            let statement = strip_preprocessor_lines(raw);
+            if let Some((kind, name)) =
+                resource_declaration(statement.trim().split(':').next().unwrap_or(""))
+            {
+                let decl_offset = first_non_directive_offset(raw, start);
+                members.push(Member {
+                    owner: owner.clone(),
+                    name,
+                    kind,
+                    declaration: decl_offset..end,
+                });
             }
             start = end;
         }
     }
-    false
+    members
+}
+
+/// Whether `source` declares any top-level struct with a storage-texture (`RWTexture*` /
+/// `RasterizerOrderedTexture*`) member: glslang accepts such structs by flattening them into
+/// storage-image function parameters, so programs with them prefer [`buffer_members`] first.
+pub(crate) fn has_rw_texture_member(source: &str) -> bool {
+    if !source.contains("RWTexture") && !source.contains("RasterizerOrderedTexture") {
+        return false;
+    }
+    let struct_list = structs(source);
+    struct_resource_members(source, &struct_list)
+        .iter()
+        .any(|m| m.kind == ResourceKind::RwTexture)
 }
 
 /// The top-level `struct` bodies: each struct's name and the byte range inside its braces.
@@ -175,10 +219,42 @@ fn structs(source: &str) -> Vec<(String, Range<usize>)> {
     found
 }
 
+/// Advances past an initializer `= <expr>` (skipping balanced `()`, `[]`, `{}`) to the next
+/// top-level `,` or `;` (or end of slice). Returns `(after_initializer, was_brace_init)`.
+fn skip_initializer(tail: &str) -> (&str, bool) {
+    let Some(after_eq) = tail.strip_prefix('=') else {
+        return (tail, false);
+    };
+    let expr = after_eq.trim_start();
+    let brace_init = expr.starts_with('{');
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    for (i, b) in expr.bytes().enumerate() {
+        match b {
+            b'(' => parens += 1,
+            b')' => parens = parens.saturating_sub(1),
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            b',' | b';' if parens == 0 && brackets == 0 && braces == 0 => {
+                return (&expr[i..], brace_init);
+            }
+            _ => {}
+        }
+    }
+    ("", brace_init)
+}
+
 /// The names declared with type `owner` in `text` (`APVResources apvRes`, a parameter or a local,
-/// including comma-separated local lists such as `APVResources a, b;`).
-fn variables_of(text: &str, owner: &str) -> HashSet<String> {
+/// including comma-separated local lists with optional initializers such as
+/// `APVResources a = (APVResources)0, b;`). Also reports whether any declarator of `owner` is an
+/// array (`S arr[2]`) or uses a brace initializer (`S s = { ... }`), which direct `var.member`
+/// rewriting does not track.
+fn variables_of(text: &str, owner: &str) -> (HashSet<String>, bool) {
     let mut names = HashSet::new();
+    let mut indirect = false;
     for at in identifier_uses(text, owner) {
         let rest = &text[at + owner.len()..];
         let trimmed = rest.trim_start();
@@ -190,8 +266,20 @@ fn variables_of(text: &str, owner: &str) -> HashSet<String> {
             .take_while(|&c| is_ident_byte(c as u8))
             .collect();
         if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
-            names.insert(name.clone());
-            let mut tail = trimmed[name.len()..].trim_start();
+            let after_first = trimmed[name.len()..].trim_start();
+            // Function definition/call return type (`S MakeS(...)`) is not a variable.
+            if after_first.starts_with('(') {
+                continue;
+            }
+            if after_first.starts_with('[') {
+                indirect = true;
+            }
+            names.insert(name);
+            let (mut tail, brace_init) = skip_initializer(after_first);
+            if brace_init {
+                indirect = true;
+            }
+            tail = tail.trim_start();
             while let Some(after_comma) = tail.strip_prefix(',') {
                 let next = after_comma.trim_start();
                 let extra: String = next
@@ -202,16 +290,104 @@ fn variables_of(text: &str, owner: &str) -> HashSet<String> {
                     break;
                 }
                 let after_extra = next[extra.len()..].trim_start();
-                if after_extra.starts_with([',', ';', '=']) {
+                if after_extra.starts_with('[') {
+                    indirect = true;
+                }
+                if after_extra.starts_with([',', ';', '=', '[']) {
                     names.insert(extra);
-                    tail = after_extra;
+                    let rest_after_brackets = if after_extra.starts_with('[') {
+                        after_extra
+                            .find(']')
+                            .map(|c| after_extra[c + 1..].trim_start())
+                            .unwrap_or("")
+                    } else {
+                        after_extra
+                    };
+                    let (next_tail, extra_brace) = skip_initializer(rest_after_brackets);
+                    if extra_brace {
+                        indirect = true;
+                    }
+                    tail = next_tail.trim_start();
                 } else {
                     break;
                 }
             }
         }
     }
-    names
+    (names, indirect)
+}
+
+/// Whether `owner` is used indirectly outside direct function-local/parameter `var.member`
+/// declarations (nested inside another struct, declared as a top-level variable such as
+/// `static S g;`, or declared as an array / brace-initialized inside a function).
+fn owner_has_indirect_use(
+    source: &str,
+    owner: &str,
+    scopes: &[Range<usize>],
+    struct_list: &[(String, Range<usize>)],
+) -> bool {
+    // Nested struct member (`struct Outer { S inner; };`).
+    if struct_list.iter().any(|(_, body)| {
+        identifier_uses(&source[body.clone()], owner)
+            .next()
+            .is_some()
+    }) {
+        return true;
+    }
+    // Top-level variable (`static S g;`, `S g;`) outside functions and struct definitions.
+    for at in identifier_uses(source, owner) {
+        if scopes.iter().any(|s| s.contains(&at))
+            || struct_list.iter().any(|(_, b)| b.contains(&at))
+        {
+            continue;
+        }
+        let before = source[..at].trim_end();
+        if before.ends_with("struct")
+            && before
+                .as_bytes()
+                .get(before.len().saturating_sub(7))
+                .is_none_or(|&b| before.len() == 6 || !is_ident_byte(b))
+        {
+            continue;
+        }
+        // Allow function forward declarations (`S MakeS(...);`) at top level.
+        let rest = source[at + owner.len()..].trim_start();
+        let ident_len = rest.bytes().take_while(|&b| is_ident_byte(b)).count();
+        if ident_len > 0 && rest[ident_len..].trim_start().starts_with('(') {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `.<member>` appears after `)` or `]` (e.g. `MakeS().tex` or `arr[0].tex`).
+fn has_indirect_member_access(text: &str, member: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices(member) {
+        let end = at + member.len();
+        if end < bytes.len() && is_ident_byte(bytes[end]) {
+            continue;
+        }
+        if at > 0 && is_ident_byte(bytes[at - 1]) {
+            continue;
+        }
+        let mut j = at;
+        while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        if j == 0 || bytes[j - 1] != b'.' {
+            continue;
+        }
+        j -= 1;
+        while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        if j > 0 && matches!(bytes[j - 1], b')' | b']') {
+            return true;
+        }
+    }
+    false
 }
 
 /// `variable.member` occurrences in `text`: where each starts and ends.
@@ -268,22 +444,8 @@ pub(crate) fn buffer_members(source: &str) -> String {
     {
         return source.to_string();
     }
-    let mut members = Vec::new();
-    for (owner, body) in structs(source) {
-        let mut start = body.start;
-        for (offset, _) in source[body.clone()].match_indices(';') {
-            let end = body.start + offset + 1;
-            if let Some((kind, name)) = resource_declaration(&source[start..end - 1]) {
-                members.push(Member {
-                    owner: owner.clone(),
-                    name,
-                    kind,
-                    declaration: start..end,
-                });
-            }
-            start = end;
-        }
-    }
+    let struct_list = structs(source);
+    let members = struct_resource_members(source, &struct_list);
     if members.is_empty() {
         return source.to_string();
     }
@@ -306,30 +468,12 @@ pub(crate) fn buffer_members(source: &str) -> String {
             }
             b';' if depth == 0 => {
                 let raw_statement = &source[statement_start..i];
-                let statement = raw_statement
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with('#'))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let statement = strip_preprocessor_lines(raw_statement);
                 let trimmed = statement.trim();
-                let cleaned = trimmed.trim_start_matches("uniform ").to_string();
                 if let Some((kind, name)) =
-                    resource_declaration(cleaned.split(':').next().unwrap_or(""))
+                    resource_declaration(trimmed.split(':').next().unwrap_or(""))
                 {
-                    // Find exact byte range of the non-preprocessor declaration text (through `;`).
-                    let decl_offset = raw_statement
-                        .split_inclusive('\n')
-                        .scan(statement_start, |pos, line| {
-                            let start = *pos;
-                            *pos += line.len();
-                            Some((start, line))
-                        })
-                        .find(|(_, line)| {
-                            let t = line.trim_start();
-                            !t.is_empty() && !t.starts_with('#')
-                        })
-                        .map(|(start, _)| start)
-                        .unwrap_or(statement_start);
+                    let decl_offset = first_non_directive_offset(raw_statement, statement_start);
                     let decl = GlobalDecl {
                         range: decl_offset..i + 1,
                         text: format!("{trimmed};"),
@@ -347,19 +491,33 @@ pub(crate) fn buffer_members(source: &str) -> String {
 
     // Scopes: each function (its header and body) with the names it declares of each struct.
     let scopes: Vec<Range<usize>> = functions.iter().map(|(h, b)| *h..b.end).collect();
+    let indirect_owners: HashSet<String> = members
+        .iter()
+        .map(|m| m.owner.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|owner| owner_has_indirect_use(source, owner, &scopes, &struct_list))
+        .collect();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut hoisted: std::collections::HashMap<String, (usize, Range<usize>, String)> =
         std::collections::HashMap::new();
     let mut removed = HashSet::new();
     for member in &members {
+        if indirect_owners.contains(&member.owner) {
+            continue;
+        }
         let mut assigned = BTreeSet::new();
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut earliest_read_scope: Option<usize> = None;
-        let mut unsupported = false;
+        let mut unsupported = has_indirect_member_access(source, &member.name);
         for scope in &scopes {
             let text = &source[scope.clone()];
-            for variable in variables_of(text, &member.owner) {
+            let (vars, indirect_decl) = variables_of(text, &member.owner);
+            if indirect_decl {
+                unsupported = true;
+            }
+            for variable in vars {
                 for range in member_uses(text, &variable, &member.name) {
                     let at = scope.start + range.start;
                     let end = scope.start + range.end;
@@ -418,7 +576,7 @@ pub(crate) fn buffer_members(source: &str) -> String {
         edits.push((insert_at..insert_at, format!("\n{text}\n")));
     }
     // A struct left without members keeps one, as HLSL needs.
-    for (_, body) in structs(source) {
+    for (_, body) in &struct_list {
         let declared = source[body.clone()].matches(';').count();
         let dropped = removed.iter().filter(|&&at| body.contains(&at)).count();
         if dropped > 0 && dropped == declared {
@@ -591,5 +749,127 @@ mod tests {
                 Write(b, int3(id));\n\
             }\n";
         assert_eq!(buffer_members(src), src);
+    }
+
+    #[test]
+    fn comma_separated_locals_with_initializers_detect_all_declarators() {
+        let cast_init = "RWTexture3D<float4> _A;\n\
+            RWTexture3D<float4> _B;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            void Write(S s, int3 p) { s.tex[p] = float4(1, 0, 0, 1); }\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S a = (S)0, b;\n\
+                a.tex = _A;\n\
+                b.tex = _B;\n\
+                Write(a, int3(id));\n\
+                Write(b, int3(id));\n\
+            }\n";
+        assert_eq!(buffer_members(cast_init), cast_init);
+
+        let call_init = "RWTexture3D<float4> _A;\n\
+            RWTexture3D<float4> _B;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            S MakeS(int x, int y) { S r; r.tex = _A; return r; }\n\
+            void Write(S s, int3 p) { s.tex[p] = float4(1, 0, 0, 1); }\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S a = MakeS(1, 2), b = MakeS(3, 4), c;\n\
+                c.tex = _B;\n\
+                Write(a, int3(id));\n\
+                Write(c, int3(id));\n\
+            }\n";
+        assert_eq!(buffer_members(call_init), call_init);
+    }
+
+    #[test]
+    fn indirect_rw_texture_struct_uses_are_left_untouched() {
+        // Nested struct field (`outer.inner.tex`).
+        let nested = "RWTexture3D<float4> _A;\n\
+            struct Inner { RWTexture3D<float4> tex; };\n\
+            struct Outer { Inner inner; };\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                Outer o;\n\
+                o.inner.tex = _A;\n\
+                o.inner.tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(nested), nested);
+
+        // Struct array (`S arr[2]; arr[0].tex = _A;`).
+        let array = "RWTexture3D<float4> _A;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S arr[2];\n\
+                arr[0].tex = _A;\n\
+                arr[0].tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(array), array);
+
+        // Brace initializer (`S s = { _A, _B };`).
+        let brace = "RWTexture3D<float4> _A;\n\
+            RWTexture3D<float4> _B;\n\
+            struct S { RWTexture3D<float4> a; RWTexture3D<float4> b; };\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                S s = { _A, _B };\n\
+                s.a[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(brace), brace);
+
+        // Top-level static struct variable (`static S g;`).
+        let global_var = "RWTexture3D<float4> _A;\n\
+            struct S { RWTexture3D<float4> tex; };\n\
+            static S g;\n\
+            [numthreads(1, 1, 1)]\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\n\
+                g.tex = _A;\n\
+                g.tex[int3(id)] = float4(1, 0, 0, 1);\n\
+            }\n";
+        assert_eq!(buffer_members(global_var), global_var);
+    }
+
+    #[test]
+    fn preprocessor_directives_inside_struct_and_hoisted_globals_preserve_lines_and_crlf() {
+        let src = "#line 1 \"helper.hlsl\"\r\n\
+            struct APVResourcesRW {\r\n\
+            #line 5 \"helper.hlsl\"\r\n\
+                RWTexture3D<float4> L0;\r\n\
+            #line 8 \"helper.hlsl\"\r\n\
+                RWTexture3D<float4> Unused;\r\n\
+            };\r\n\
+            void Store(APVResourcesRW r, int3 loc, float4 v) {\r\n\
+                r.L0[loc] = v;\r\n\
+            }\r\n\
+            #line 1 \"main.compute\"\r\n\
+            globallycoherent\tuniform\tRWTexture3D<float4> _Out_L0;\r\n\
+            [numthreads(1, 1, 1)]\r\n\
+            void CSMain(uint3 id : SV_DispatchThreadID) {\r\n\
+                APVResourcesRW outRes;\r\n\
+                outRes.L0 = _Out_L0;\r\n\
+                Store(outRes, int3(id), float4(1, 0, 0, 1));\r\n\
+            }\r\n";
+        assert!(super::has_rw_texture_member(src));
+        let fixed = buffer_members(src);
+        // Preprocessor #line directives are preserved.
+        assert!(fixed.contains("#line 5 \"helper.hlsl\""), "{fixed}");
+        assert!(fixed.contains("#line 8 \"helper.hlsl\""), "{fixed}");
+        assert!(fixed.contains("#line 1 \"main.compute\""), "{fixed}");
+        // Global declaration is hoisted above Store and not duplicated below.
+        let decl_pos = fixed
+            .find("globallycoherent\tuniform\tRWTexture3D<float4> _Out_L0;")
+            .expect("hoisted global declaration");
+        let store_pos = fixed.find("void Store(").expect("Store helper");
+        assert!(decl_pos < store_pos, "{fixed}");
+        assert_eq!(
+            fixed
+                .matches("globallycoherent\tuniform\tRWTexture3D<float4> _Out_L0;")
+                .count(),
+            1,
+            "{fixed}"
+        );
+        assert!(fixed.contains("_Out_L0[loc] = v;"), "{fixed}");
+        assert!(!fixed.contains("Unused"), "{fixed}");
     }
 }
