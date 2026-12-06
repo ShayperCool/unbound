@@ -1914,18 +1914,7 @@ namespace UnityEngine
                     {
                         Matrix4x4 invLocal;
                         if (hierarchyLocal)
-                        {
-                            invLocal = CofactorMatrix(localFrame, out float det);
-                            float absDet = Mathf.Abs(det);
-                            if (absDet > 1e-30f && float.IsFinite(absDet))
-                            {
-                                float invDet = 1f / absDet;
-                                for (int row = 0; row < 3; row++)
-                                    for (int col = 0; col < 3; col++)
-                                        invLocal[row, col] *= invDet;
-                            }
-                            else invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
-                        }
+                            invLocal = InverseTransposeLocalFrame(localFrame, systemRotation, emitterScale);
                         else invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
                         normalMatrix = invLocal * invPart;
                     }
@@ -1977,18 +1966,61 @@ namespace UnityEngine
             static Vector3 SafeNormalize(Vector3 v)
             {
                 float sqr = v.sqrMagnitude;
-                if (sqr > 1e-30f && float.IsFinite(sqr)) return v / Mathf.Sqrt(sqr);
-                float max = Mathf.Max(Mathf.Abs(v.x), Mathf.Max(Mathf.Abs(v.y), Mathf.Abs(v.z)));
-                if (!(max > 0f) || !float.IsFinite(max)) return Vector3.zero;
-                var scaled = v / max;
-                float s = scaled.sqrMagnitude;
-                return s > 0f && float.IsFinite(s) ? scaled / Mathf.Sqrt(s) : Vector3.zero;
+                return sqr > 1e-30f && float.IsFinite(sqr) ? v / Mathf.Sqrt(sqr) : Vector3.zero;
             }
 
-            static Vector3 SafeInverse(Vector3 v) => new Vector3(
-                Mathf.Abs(v.x) > 1e-12f ? 1f / v.x : 0f,
-                Mathf.Abs(v.y) > 1e-12f ? 1f / v.y : 0f,
-                Mathf.Abs(v.z) > 1e-12f ? 1f / v.z : 0f);
+            static Vector3 SafeInverse(Vector3 v)
+            {
+                float threshold = Mathf.Max(Mathf.Abs(v.x), Mathf.Max(Mathf.Abs(v.y), Mathf.Abs(v.z))) * 1e-6f;
+                return new Vector3(
+                    Mathf.Abs(v.x) > 0f && Mathf.Abs(v.x) >= threshold ? 1f / v.x : 0f,
+                    Mathf.Abs(v.y) > 0f && Mathf.Abs(v.y) >= threshold ? 1f / v.y : 0f,
+                    Mathf.Abs(v.z) > 0f && Mathf.Abs(v.z) >= threshold ? 1f / v.z : 0f);
+            }
+
+            static float ColumnLength(Matrix4x4 m, int col)
+            {
+                float x = m[0, col], y = m[1, col], z = m[2, col];
+                float max = Mathf.Max(Mathf.Abs(x), Mathf.Max(Mathf.Abs(y), Mathf.Abs(z)));
+                if (!(max > 0f) || !float.IsFinite(max)) return max;
+                x /= max; y /= max; z /= max;
+                return max * Mathf.Sqrt(x * x + y * y + z * z);
+            }
+
+            /// <summary>Inverse-transpose of a hierarchy frame's 3x3 linear part for 6000.0 mesh
+            /// normals/tangents: rescales by max column length to stay in float32 range across
+            /// extreme uniform scales, and drops axes below 1e-6 of the largest axis (matching
+            /// Unity 6000.0.71f1, tests/projects/particletrailsbake bakemesh.smallScale.*).</summary>
+            static Matrix4x4 InverseTransposeLocalFrame(Matrix4x4 localFrame, Quaternion systemRotation, Vector3 emitterScale)
+            {
+                float l0 = ColumnLength(localFrame, 0);
+                float l1 = ColumnLength(localFrame, 1);
+                float l2 = ColumnLength(localFrame, 2);
+                float lMax = Mathf.Max(l0, Mathf.Max(l1, l2));
+                if (lMax > 0f && float.IsFinite(lMax))
+                {
+                    float threshold = lMax * 1e-6f;
+                    if (l0 >= threshold && l1 >= threshold && l2 >= threshold)
+                    {
+                        var unit = Matrix4x4.identity;
+                        float invMax = 1f / lMax;
+                        for (int r = 0; r < 3; r++)
+                            for (int c = 0; c < 3; c++)
+                                unit[r, c] = localFrame[r, c] * invMax;
+                        var invUnit = CofactorMatrix(unit, out float detUnit);
+                        float absDet = Mathf.Abs(detUnit);
+                        if (absDet > 1e-18f && float.IsFinite(absDet))
+                        {
+                            float invDet = 1f / absDet;
+                            for (int r = 0; r < 3; r++)
+                                for (int c = 0; c < 3; c++)
+                                    invUnit[r, c] = (invUnit[r, c] * invDet) * invMax;
+                            return invUnit;
+                        }
+                    }
+                }
+                return Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
+            }
 
             /// <summary>The cofactor matrix of <paramref name="m"/>'s linear part: its inverse
             /// transpose times its determinant, signed so that it keeps a normal's side (a mirroring
