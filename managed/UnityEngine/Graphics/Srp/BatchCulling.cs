@@ -669,13 +669,25 @@ namespace Unbound.Runtime
         /// a live index buffer or a byte offset that does not start an index, index sizes and
         /// topologies <see cref="IndexedDraws"/> does not draw.
         /// </summary>
+        /// <summary>What a BatchRendererGroup procedural or indirect command of MeshTopology.Quads
+        /// draws as on the current device and release profile: OpenGL Core and Vulkan take their
+        /// measured device topology; Metal draws a triangle list on Unity 6000.0
+        /// (<see cref="Compat.RenderingMeasured"/>, tests/projects/brg <c>procedural.c8</c> and
+        /// <c>procedural_topologies</c>) and stays unmeasured (null) on other release families.</summary>
+        static MeshTopology? ProceduralQuadsTopology()
+        {
+            var profile = GraphicsDeviceProfile.Current;
+            if (profile.Type == GraphicsDeviceType.Metal && !Compat.RenderingMeasured) return null;
+            return profile.ProceduralQuads;
+        }
+
         static bool ProceduralShape(MeshTopology topology, GraphicsBufferHandle indexBuffer, uint indexOffsetBytes, uint count, bool indirect, out Mesh mesh, out DrawSetup setup)
         {
             mesh = null;
             setup = default;
             if (topology == MeshTopology.Quads)
             {
-                if (GraphicsDeviceProfile.Current.ProceduralQuads is not MeshTopology quads)
+                if (ProceduralQuadsTopology() is not MeshTopology quads)
                 {
                     WarnOnce(UnsupportedQuads);
                     return false;
@@ -827,7 +839,7 @@ namespace Unbound.Runtime
         static MeshTopology? IndirectTopology(MeshTopology topology) => topology switch
         {
             MeshTopology.Triangles or MeshTopology.Lines or MeshTopology.LineStrip or MeshTopology.Points => topology,
-            MeshTopology.Quads => GraphicsDeviceProfile.Current.ProceduralQuads,
+            MeshTopology.Quads => ProceduralQuadsTopology(),
             _ => null,
         };
 
