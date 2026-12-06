@@ -369,25 +369,38 @@ namespace UnityEngine.Tests
             }
         }
 
-        // Guard (green at 81b7f95a too): an offset playable layer still carries no root motion, so
-        // the output warns, keeps the graph's root curves and reports no motion.
-        [Fact]
-        public void AnOffsetPlayableLayerStillWarns()
+        // Guard: on unmeasured releases an offset playable layer carries no root motion and warns;
+        // on measured 6000.0 it passes root motion through cleanly (tests/projects/playablemotion).
+        [Theory]
+        [InlineData(TestRelease.Unmeasured, false)]
+        [InlineData(TestRelease.Measured, true)]
+        public void AnOffsetPlayableLayerStillWarns(string release, bool measured)
         {
+            using var pin = TestRelease.Pin(release);
             var root = Rig(out var animator, new Vector3(5f, 0f, 0f));
             var g = PlayableGraph.Create("layer-motion-offset");
             try
             {
                 var offset = AnimationOffsetPlayable.Create(g, Vector3.zero, Quaternion.identity, 1);
                 g.Connect(AnimationClipPlayable.Create(g, RootClip(new Vector3(2f, 0f, 0f))), 0, offset, 0);
+                offset.SetInputWeight(0, 1f);
                 Layers(g, animator, (offset, 1f));
                 int before = Hits(NotComputed);
                 g.Evaluate(0f);
                 g.Evaluate(.25f);
-                Assert.True(Hits(NotComputed) > before);
-                Near.Equal(new Vector3(.5f, 0f, 0f), root.transform.position, 1e-4f);
-                Near.Equal(Vector3.zero, animator.deltaPosition);
-                Near.Equal(Vector3.zero, animator.velocity);
+                Assert.Equal(!measured, Hits(NotComputed) > before);
+                if (measured)
+                {
+                    Near.Equal(new Vector3(5.5f, 0f, 0f), root.transform.position, 1e-4f);
+                    Near.Equal(new Vector3(.5f, 0f, 0f), animator.deltaPosition, 1e-4f);
+                    Near.Equal(new Vector3(2f, 0f, 0f), animator.velocity, 1e-4f);
+                }
+                else
+                {
+                    Near.Equal(new Vector3(.5f, 0f, 0f), root.transform.position, 1e-4f);
+                    Near.Equal(Vector3.zero, animator.deltaPosition);
+                    Near.Equal(Vector3.zero, animator.velocity);
+                }
             }
             finally
             {

@@ -760,6 +760,7 @@ namespace Unbound.Runtime.Playables
             var body = default(Unbound.Runtime.Humanoid.HumanRootMotionSample);
             bool anyBody = false;
             Span<Unbound.Runtime.Humanoid.HumanRootMotionSample> layerBody = stackalloc Unbound.Runtime.Humanoid.HumanRootMotionSample[1];
+            Span<Unbound.Runtime.Humanoid.Trs> additiveDiff = stackalloc Unbound.Runtime.Humanoid.Trs[1];
             Span<float> layerBodyWeight = stackalloc float[] { 1f };
             // The pose that places the body: the layers whose mask keeps Root, as an Animator
             // controller's layers (6000.0.71f1, tests/projects/humanoid mixer.upper, mixer.noRoot);
@@ -827,13 +828,10 @@ namespace Unbound.Runtime.Playables
                     {
                         var curBody = ReadStreamHumanBody(e.Bindings, s);
                         var refBody = ReadStreamHumanBody(e.Bindings, reference);
-                        Span<Unbound.Runtime.Humanoid.Trs> diff = stackalloc Unbound.Runtime.Humanoid.Trs[]
-                        {
-                            Unbound.Runtime.Humanoid.M.InvMul(refBody, curBody),
-                        };
+                        additiveDiff[0] = Unbound.Runtime.Humanoid.M.InvMul(refBody, curBody);
                         Unbound.Runtime.Humanoid.HumanRootMotion.CombineLayer(ref body, ref anyBody,
                             ReadOnlySpan<Unbound.Runtime.Humanoid.HumanRootMotionSample>.Empty,
-                            diff, layerBodyWeight, additive: true, input.Weight, parts);
+                            additiveDiff, layerBodyWeight, additive: true, input.Weight, parts);
                     }
                     // Additive humanoid layers leave the IK goals alone (6000.0.71f1, tests/projects/humanoid
                     // mixer.additiveNoRoot: its feet goals keep the layers' below under Foot IK).
@@ -1204,6 +1202,8 @@ namespace Unbound.Runtime.Playables
                 {
                     AnimationEvaluation.SetQ(into.Values, rot, outRot);
                     for (int k = 0; k < 4; k++) into.Set(rot + k);
+                    if (euler >= 0 && euler + 2 < into.FloatCount)
+                        for (int k = 0; k < 3; k++) into.Animated[euler + k] = false;
                 }
                 else if (euler >= 0 && euler + 2 < into.FloatCount)
                 {
@@ -1226,6 +1226,8 @@ namespace Unbound.Runtime.Playables
         Vector3 m_PrevPos;
         Quaternion m_PrevRot = Quaternion.identity;
         Vector3 m_PrevScale = Vector3.one;
+        RootMotionStep m_LastMotion = RootMotionStep.Zero;
+        Unbound.Runtime.Humanoid.HumanRootMotionSample m_LastBody;
 
         internal override void Bind(AnimationEvaluation e, PlayableNode node)
         {
@@ -1236,12 +1238,18 @@ namespace Unbound.Runtime.Playables
 
         internal override void Evaluate(AnimationEvaluation e, PlayableNode node, int viaPort, float weight, AnimStream into)
         {
-            if (node.Inputs.Count == 0 || node.Inputs[0].Node == null) return;
+            if (node.Inputs.Count == 0 || node.Inputs[0].Node == null)
+            {
+                if (Compat.AnimationStreamVelocityWrites && e.MotionMode != RootMotionMode.Unsupported)
+                    into.Motion = new RootMotionStep { Known = true, Turn = Quaternion.identity, RootUnanimated = true };
+                return;
+            }
             bool was = e.RootMotion;
             e.RootMotion = true;
             try
             {
-                e.EvaluateInto(node.Inputs[0].Node, node.Inputs[0].SourcePort, weight, into);
+                var input = node.Inputs[0];
+                e.EvaluateInto(input.Node, input.SourcePort, weight * input.Weight, into);
             }
             finally
             {
@@ -1265,6 +1273,15 @@ namespace Unbound.Runtime.Playables
                 }
                 if (lrot >= 0 && into.Animated[lrot])
                     AnimationEvaluation.SetQ(into.Values, lrot, baseRot * AnimationEvaluation.Q(into.Values, lrot));
+                return;
+            }
+
+            // Reference pose and visibility replay passes must not mutate previous-frame delta state.
+            if (e.ReferencePose) return;
+            if (e.Replay)
+            {
+                into.Motion = m_LastMotion;
+                if (m_LastBody.HasMotion) into.BodyMotion = m_LastBody;
                 return;
             }
 
@@ -1395,6 +1412,8 @@ namespace Unbound.Runtime.Playables
                 m_PrevRot = targetRot;
                 m_PrevScale = targetScale;
             }
+            m_LastMotion = into.Motion;
+            m_LastBody = into.BodyMotion;
         }
     }
 

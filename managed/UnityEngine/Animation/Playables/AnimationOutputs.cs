@@ -1288,16 +1288,20 @@ namespace Unbound.Runtime.Playables
             if (Compat.AnimationStreamVelocityWrites)
             {
                 bool hasPreviousInputs = false;
+                bool hasHumanSource = animator.m_Player != null && animator.m_Player.HasDeferredBodyMotion;
+                bool hasGenericSource = false;
                 for (int i = 0; i < outputs.Count; i++)
                 {
                     var o = outputs[i].Output;
-                    if (!o.Destroyed && (o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.PreviousInputs)
+                    if (o.Destroyed) continue;
+                    if ((o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.PreviousInputs)
                     {
                         hasPreviousInputs = true;
                         break;
                     }
+                    ClassifyHumanOutput(o.Source, ref hasHumanSource, ref hasGenericSource);
                 }
-                if (!hasPreviousInputs) return RootMotionMode.Human;
+                if (!hasPreviousInputs && (hasHumanSource || !hasGenericSource)) return RootMotionMode.Human;
             }
             if (requested)
                 Stubs.Ignored(outputs.Count == 1 && outputs[0].Output.Source?.Kind is MixerKind
@@ -1340,6 +1344,36 @@ namespace Unbound.Runtime.Playables
                 if (!GenericClipTree(input.Node, depth + 1)) return false;
             }
             return connected > 0;
+        }
+
+        /// <summary>Classifies whether an output tree on a humanoid Animator carries humanoid/M2D
+        /// motion sources vs. generic-only clips or controllers, so generic-only non-M2D shapes
+        /// outside <see cref="GenericClipTree"/> keep the loud diagnostic instead of silently zeroing.</summary>
+        static void ClassifyHumanOutput(PlayableNode node, ref bool hasHumanSource, ref bool hasGenericSource, int depth = 0)
+        {
+            if (node == null || node.Destroyed || depth > 64) return;
+            switch (node.Kind)
+            {
+                case ClipKind clip when clip.Clip != null:
+                    if (clip.Clip.HasHumanCurves) hasHumanSource = true;
+                    else hasGenericSource = true;
+                    return;
+                case ControllerKind controller:
+                    if (controller.HasHumanClips) hasHumanSource = true;
+                    else hasGenericSource = true;
+                    return;
+                case MotionXToDeltaKind:
+                    hasHumanSource = true;
+                    return;
+                case JobKind job when !job.ProcessInputs:
+                    hasHumanSource = true;
+                    return;
+            }
+            for (int i = 0; i < node.Inputs.Count; i++)
+            {
+                var input = node.Inputs[i].Node;
+                if (input != null) ClassifyHumanOutput(input, ref hasHumanSource, ref hasGenericSource, depth + 1);
+            }
         }
 
         static bool CanMoveMirroredClip(Animator animator, PlayableOutputData output, PlayableNode source,
