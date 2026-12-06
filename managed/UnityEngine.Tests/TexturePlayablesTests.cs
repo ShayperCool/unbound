@@ -54,6 +54,7 @@ namespace UnityEngine.Tests
         public void EvaluatingATextureOutputWithASourceSaysItDoesNotDrawOnUnmeasuredRelease()
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            var prevDevice = Unbound.Runtime.GraphicsDeviceProfile.Current;
             var graph = PlayableGraph.Create("Texture");
             try
             {
@@ -66,8 +67,18 @@ namespace UnityEngine.Tests
                 ((PlayableOutput)output).SetSourcePlayable(CameraPlayable.Create(graph, null));
                 graph.Evaluate();
                 Assert.Equal(1, Hits(key));
+
+                // Metal also keeps the unmeasured-release notice outside Unity 6000.0.
+                Unbound.Runtime.Stubs.Forget(key);
+                Unbound.Runtime.GraphicsDeviceProfile.Select("Metal");
+                graph.Evaluate();
+                Assert.Equal(1, Hits(key));
             }
-            finally { graph.Destroy(); }
+            finally
+            {
+                Unbound.Runtime.GraphicsDeviceProfile.Select(prevDevice.Type.ToString());
+                graph.Destroy();
+            }
         }
 
         [Fact]
@@ -79,20 +90,22 @@ namespace UnityEngine.Tests
             const string nonLdrKey = "CameraPlayable non-LDR targetTexture format";
             const string nonMainTexKey = "MaterialEffectPlayable non-_MainTex first texture property";
             const string delayKey = "TexturePlayableOutput node delay";
-            const string nonGlKey = "TexturePlayableOutput non-OpenGLCore device";
+            const string unmeasuredDeviceKey = "TexturePlayableOutput unmeasured device";
             Unbound.Runtime.Stubs.Forget(key);
             Unbound.Runtime.Stubs.Forget(nonLdrKey);
             Unbound.Runtime.Stubs.Forget(nonMainTexKey);
             Unbound.Runtime.Stubs.Forget(delayKey);
-            Unbound.Runtime.Stubs.Forget(nonGlKey);
+            Unbound.Runtime.Stubs.Forget(unmeasuredDeviceKey);
 
             var rtCam = new RenderTexture(8, 8, 0);
+            var rtArgbCam = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGB32);
             var rtHdr = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGBHalf);
             var rtOut8 = new RenderTexture(8, 8, 0);
             var rtOut16 = new RenderTexture(16, 16, 0);
             var rtSentinel = new RenderTexture(4, 4, 0);
             var rtStandIn = new RenderTexture(4, 4, 0);
             rtCam.Create();
+            rtArgbCam.Create();
             rtHdr.Create();
             rtOut8.Create();
             rtOut16.Create();
@@ -103,6 +116,11 @@ namespace UnityEngine.Tests
             var cam = camGo.AddComponent<Camera>();
             cam.enabled = false;
             cam.targetTexture = rtCam;
+
+            var argbCamGo = new GameObject("TexPlayableArgbCam");
+            var argbCam = argbCamGo.AddComponent<Camera>();
+            argbCam.enabled = false;
+            argbCam.targetTexture = rtArgbCam;
 
             var hdrCamGo = new GameObject("TexPlayableHdrCam");
             var hdrCam = hdrCamGo.AddComponent<Camera>();
@@ -125,7 +143,7 @@ namespace UnityEngine.Tests
             var prevStandIn = RenderTexture.ScreenStandIn;
             try
             {
-                // Non-OpenGLCore backends on Unity 6000.0 use the portable path with a loud Stubs.Ignored notice.
+                // Unmeasured backends (e.g. Vulkan) on Unity 6000.0 use the portable path with a loud Stubs.Ignored notice.
                 Unbound.Runtime.GraphicsDeviceProfile.Select("Vulkan");
                 var cp = CameraPlayable.Create(graph, cam);
                 var cpEff = CameraPlayable.Create(graph, cam);
@@ -140,17 +158,51 @@ namespace UnityEngine.Tests
                 output.SetSourcePlayable(cp);
                 graph.Evaluate();
                 Assert.Equal(0, Hits(key));
-                Assert.Equal(1, Hits(nonGlKey));
+                Assert.Equal(1, Hits(unmeasuredDeviceKey));
+
+                // Metal measured path runs drawing without either notice and accepts both Default (BGRA) and ARGB32 (RGBA) LDR camera targets.
+                Unbound.Runtime.Stubs.Forget(unmeasuredDeviceKey);
+                Unbound.Runtime.Stubs.Forget(nonLdrKey);
+                Unbound.Runtime.GraphicsDeviceProfile.Select("Metal");
+                var cpMetalArgb = CameraPlayable.Create(graph, argbCam);
+                output.SetSourcePlayable(cpMetalArgb);
+                graph.Evaluate();
+                Assert.Equal(0, Hits(key));
+                Assert.Equal(0, Hits(unmeasuredDeviceKey));
+                Assert.Equal(0, Hits(nonLdrKey));
+                var cpMetalDefault = CameraPlayable.Create(graph, cam);
+                var rtMetalDefault = new RenderTexture(8, 8, 0, RenderTextureFormat.Default);
+                rtMetalDefault.Create();
+                try
+                {
+                    cam.targetTexture = rtMetalDefault;
+                    output.SetSourcePlayable(cpMetalDefault);
+                    graph.Evaluate();
+                    Assert.Equal(0, Hits(unmeasuredDeviceKey));
+                    Assert.Equal(0, Hits(nonLdrKey));
+                }
+                finally
+                {
+                    cam.targetTexture = rtCam;
+                    Object.DestroyImmediate(rtMetalDefault);
+                }
+                // Non-LDR camera target on Metal still emits the loud non-LDR notice.
+                var cpMetalHdr = CameraPlayable.Create(graph, hdrCam);
+                output.SetSourcePlayable(cpMetalHdr);
+                graph.Evaluate();
+                Assert.Equal(1, Hits(nonLdrKey));
+                Unbound.Runtime.Stubs.Forget(nonLdrKey);
 
                 // OpenGLCore measured path runs drawing without either notice.
-                Unbound.Runtime.Stubs.Forget(nonGlKey);
+                Unbound.Runtime.Stubs.Forget(unmeasuredDeviceKey);
                 Unbound.Runtime.GraphicsDeviceProfile.Select("OpenGLCore");
+                output.SetSourcePlayable(cp);
 
                 // Same-size copy preserves RenderTexture.active and emits neither notice.
                 RenderTexture.active = rtSentinel;
                 graph.Evaluate();
                 Assert.Equal(0, Hits(key));
-                Assert.Equal(0, Hits(nonGlKey));
+                Assert.Equal(0, Hits(unmeasuredDeviceKey));
                 Assert.Same(rtSentinel, RenderTexture.active);
 
                 // Different-size blit sets RenderTexture.active = target, clears scissor for the blit, and restores scissor.
@@ -311,15 +363,17 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.Stubs.Forget(nonLdrKey);
                 Unbound.Runtime.Stubs.Forget(nonMainTexKey);
                 Unbound.Runtime.Stubs.Forget(delayKey);
-                Unbound.Runtime.Stubs.Forget(nonGlKey);
+                Unbound.Runtime.Stubs.Forget(unmeasuredDeviceKey);
                 if (graph.IsValid()) graph.Destroy();
                 standaloneGt.Dispose();
                 Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(argbCamGo);
                 Object.DestroyImmediate(hdrCamGo);
                 Object.DestroyImmediate(mat);
                 Object.DestroyImmediate(nonMainMat);
                 Object.DestroyImmediate(nonMainShader);
                 Object.DestroyImmediate(rtCam);
+                Object.DestroyImmediate(rtArgbCam);
                 Object.DestroyImmediate(rtHdr);
                 Object.DestroyImmediate(rtOut8);
                 Object.DestroyImmediate(rtOut16);
