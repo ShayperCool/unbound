@@ -640,7 +640,11 @@ AwEHoUQDQgAEbWQ/1D+3nKBaNiiHR9c3WG3di8PnuTz+JQEep+1stlhwQsvOgeZq
             port = (ushort)((IPEndPoint)silentUdp.Client.LocalEndPoint).Port;
         }
 
-        var clientSettings = BaseSettings(connectTimeoutMs: 80, maxConnectAttempts: 2, disconnectTimeoutMs: 2000);
+        // Separate step 0 (SimpleConnectionLayer LastSendTime) from step 1 (TLSLayer LastHandshakeUpdate)
+        // by 80ms with connectTimeoutMS=300, maxConnectAttempts=1, and pump at 5ms granularity so
+        // SimpleConnectionLayer's MaxConnectionAttempts (300ms) always beats TLSLayer's half-open
+        // timeout (~380ms) and DTLSLayer's half-open timeout (600ms) deterministically.
+        var clientSettings = BaseSettings(connectTimeoutMs: 300, maxConnectAttempts: 1, disconnectTimeoutMs: 2000);
         clientSettings.WithSecureClientParameters(CaPem, "localhost");
         var client = CreateDriver(useWebSocket, ref clientSettings);
         clientSettings.Dispose();
@@ -665,9 +669,10 @@ AwEHoUQDQgAEbWQ/1D+3nKBaNiiHR9c3WG3di8PnuTz+JQEep+1stlhwQsvOgeZq
                     clientDisconnectReason = ((DisconnectReason)reader.ReadByte()).ToString();
                 }
             }
-            Thread.Sleep(5);
-            yield return null;
+            if (!clientDisconnected && !clientConnected)
+                Thread.Sleep(step == 0 ? 80 : 5);
         }
+        yield return null;
 
         client.Dispose();
         acceptedTcp?.Dispose();
@@ -811,18 +816,33 @@ AwEHoUQDQgAEbWQ/1D+3nKBaNiiHR9c3WG3di8PnuTz+JQEep+1stlhwQsvOgeZq
         {
             string p = datagram ? "binding.dtls" : "binding.tls";
 
-            // Expired server cert verification flags.
+            // Expired server cert verification flags + I/O after handshake failure.
             {
                 var sv = MakeSide(1, datagram, 10, c => { SetRef(c, "serverPEM", ExpiredServerPem); SetRef(c, "privateKeyPEM", ExpiredServerKey); });
                 var cl = MakeSide(2, datagram, 11, c => { SetRef(c, "caPEM", CaPem); Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0"))); });
                 PumpHandshake(cl, sv);
                 Row(p + ".expired.client.state", U(Call("unitytls_client_get_state", cl)));
                 Row(p + ".expired.client.errors", ErrState(cl));
+                if (!datagram)
+                {
+                    var probeMsg = Encoding.ASCII.GetBytes("x");
+                    var probeBuf = new byte[16];
+                    UIntPtr nread = UIntPtr.Zero;
+                    uint sendRet, readRet;
+                    fixed (byte* mp = probeMsg) sendRet = U(Call("unitytls_client_send_data", cl, (IntPtr)mp, (UIntPtr)probeMsg.Length));
+                    Row(p + ".ioAfterFail.sendRet", sendRet);
+                    Row(p + ".ioAfterFail.sendState", U(Call("unitytls_client_get_state", cl)));
+                    Row(p + ".ioAfterFail.sendErrors", ErrState(cl));
+                    fixed (byte* bp = probeBuf) readRet = U(Call("unitytls_client_read_data", cl, (IntPtr)bp, (UIntPtr)probeBuf.Length, (IntPtr)(&nread)));
+                    Row(p + ".ioAfterFail.readRet", readRet);
+                    Row(p + ".ioAfterFail.readState", U(Call("unitytls_client_get_state", cl)));
+                    Row(p + ".ioAfterFail.readErrors", ErrState(cl));
+                }
                 Call("unitytls_client_destroy", cl);
                 Call("unitytls_client_destroy", sv);
             }
 
-            // Mutual TLS: wrong client CN verified on server.
+            // Mutual TLS: wrong client CN verified on server + client state and read after fatal alert.
             {
                 var sv = MakeSide(1, datagram, 12, c =>
                 {
@@ -840,11 +860,28 @@ AwEHoUQDQgAEbWQ/1D+3nKBaNiiHR9c3WG3di8PnuTz+JQEep+1stlhwQsvOgeZq
                 PumpHandshake(cl, sv);
                 Row(p + ".mtls.wrongClientCn.server.state", U(Call("unitytls_client_get_state", sv)));
                 Row(p + ".mtls.wrongClientCn.server.errors", ErrState(sv));
+                ulong clReserved = 0;
+                uint clErrCode = U(Call("unitytls_client_get_errorsState", cl, (IntPtr)(&clReserved)));
+                Row(p + ".mtls.wrongClientCn.client.state", U(Call("unitytls_client_get_state", cl)));
+                Row(p + ".mtls.wrongClientCn.client.errorCode", clErrCode);
+                Row(p + ".mtls.wrongClientCn.client.errorDetailNonZero", clReserved != 0);
+                s_Inbound[13].Clear();
+                var afterBuf = new byte[64];
+                UIntPtr afterRead = UIntPtr.Zero;
+                uint afterRet;
+                fixed (byte* bp = afterBuf) afterRet = U(Call("unitytls_client_read_data", cl, (IntPtr)bp, (UIntPtr)afterBuf.Length, (IntPtr)(&afterRead)));
+                ulong afterReserved = 0;
+                uint afterErrCode = U(Call("unitytls_client_get_errorsState", cl, (IntPtr)(&afterReserved)));
+                Row(p + ".mtls.wrongClientCn.client.readAfter.ret", afterRet);
+                Row(p + ".mtls.wrongClientCn.client.readAfter.state", U(Call("unitytls_client_get_state", cl)));
+                Row(p + ".mtls.wrongClientCn.client.readAfter.errorCode", afterErrCode);
+                Row(p + ".mtls.wrongClientCn.client.readAfter.errorDetailNonZero", afterReserved != 0);
                 Call("unitytls_client_destroy", cl);
                 Call("unitytls_client_destroy", sv);
             }
 
-            // Post-handshake corrupt ciphertext read: error state persists for TLSLayer.CheckForFailedClient.
+            // Post-handshake corrupt ciphertext read: error state persists for TLSLayer.CheckForFailedClient,
+            // including across a subsequent read with no buffered data.
             {
                 var sv = MakeSide(1, datagram, 14, c => { SetRef(c, "serverPEM", ServerPem); SetRef(c, "privateKeyPEM", ServerKey); });
                 var cl = MakeSide(2, datagram, 15, c => { SetRef(c, "caPEM", CaPem); Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0"))); });
@@ -866,9 +903,89 @@ AwEHoUQDQgAEbWQ/1D+3nKBaNiiHR9c3WG3di8PnuTz+JQEep+1stlhwQsvOgeZq
                 Row(p + ".corruptRead.state", U(Call("unitytls_client_get_state", sv)));
                 Row(p + ".corruptRead.errorCode", errCode);
                 Row(p + ".corruptRead.errorDetailNonZero", reserved != 0);
+                UIntPtr nread2 = UIntPtr.Zero;
+                uint r2;
+                fixed (byte* bp = buf) r2 = U(Call("unitytls_client_read_data", sv, (IntPtr)bp, (UIntPtr)buf.Length, (IntPtr)(&nread2)));
+                ulong reserved2 = 0;
+                uint errCode2 = U(Call("unitytls_client_get_errorsState", sv, (IntPtr)(&reserved2)));
+                Row(p + ".corruptRead.readAfter.ret", r2);
+                Row(p + ".corruptRead.readAfter.state", U(Call("unitytls_client_get_state", sv)));
+                Row(p + ".corruptRead.readAfter.errorCode", errCode2);
+                Row(p + ".corruptRead.readAfter.errorDetailNonZero", reserved2 != 0);
                 Call("unitytls_client_destroy", cl);
                 Call("unitytls_client_destroy", sv);
             }
+        }
+
+        // Client with only serverPEM or only privateKeyPEM (garbled to show whether init parses it).
+        {
+            var onlyCert = MakeSide(2, false, 18, c =>
+            {
+                SetRef(c, "caPEM", CaPem);
+                SetRef(c, "serverPEM", ClientPem.Replace("MII", "XXX"));
+                Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0")));
+            });
+            Row("binding.tls.partialClientCert.state", U(Call("unitytls_client_get_state", onlyCert)));
+            Row("binding.tls.partialClientCert.errors", ErrState(onlyCert));
+            Call("unitytls_client_destroy", onlyCert);
+
+            var onlyKey = MakeSide(2, false, 19, c =>
+            {
+                SetRef(c, "caPEM", CaPem);
+                SetRef(c, "privateKeyPEM", ClientKey.Replace("MHc", "XXX"));
+                Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0")));
+            });
+            Row("binding.tls.partialClientKey.state", U(Call("unitytls_client_get_state", onlyKey)));
+            Row("binding.tls.partialClientKey.errors", ErrState(onlyKey));
+            Call("unitytls_client_destroy", onlyKey);
+        }
+
+        // I/O calls before handshake (STATE_INIT).
+        {
+            var cl = MakeSide(2, false, 20, c =>
+            {
+                SetRef(c, "caPEM", CaPem);
+                Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0")));
+            });
+            var probeMsg = Encoding.ASCII.GetBytes("x");
+            var probeBuf = new byte[16];
+            UIntPtr nread = UIntPtr.Zero;
+            uint sendRet, readRet;
+            fixed (byte* mp = probeMsg) sendRet = U(Call("unitytls_client_send_data", cl, (IntPtr)mp, (UIntPtr)probeMsg.Length));
+            Row("binding.tls.ioBeforeHandshake.sendRet", sendRet);
+            Row("binding.tls.ioBeforeHandshake.sendState", U(Call("unitytls_client_get_state", cl)));
+            Row("binding.tls.ioBeforeHandshake.sendErrors", ErrState(cl));
+            fixed (byte* bp = probeBuf) readRet = U(Call("unitytls_client_read_data", cl, (IntPtr)bp, (UIntPtr)probeBuf.Length, (IntPtr)(&nread)));
+            Row("binding.tls.ioBeforeHandshake.readRet", readRet);
+            Row("binding.tls.ioBeforeHandshake.readState", U(Call("unitytls_client_get_state", cl)));
+            Row("binding.tls.ioBeforeHandshake.readErrors", ErrState(cl));
+            Call("unitytls_client_destroy", cl);
+        }
+
+        // Destroy after valid TLS handshake: check whether destroy emits a close_notify record.
+        {
+            var sv = MakeSide(1, false, 22, c => { SetRef(c, "serverPEM", ServerPem); SetRef(c, "privateKeyPEM", ServerKey); });
+            var cl = MakeSide(2, false, 23, c => { SetRef(c, "caPEM", CaPem); Marshal.WriteIntPtr(c, Off("hostname"), Pin(Encoding.ASCII.GetBytes("localhost\0"))); });
+            PumpHandshake(cl, sv);
+            s_Inbound[22].Clear();
+            Call("unitytls_client_destroy", cl);
+            int destroyPackets = s_Inbound[22].Count;
+            Row("binding.tls.destroyClose.packetsSent", destroyPackets);
+            if (destroyPackets > 0)
+            {
+                var buf = new byte[64];
+                UIntPtr nread = UIntPtr.Zero;
+                uint r1, r2;
+                fixed (byte* bp = buf) r1 = U(Call("unitytls_client_read_data", sv, (IntPtr)bp, (UIntPtr)buf.Length, (IntPtr)(&nread)));
+                Row("binding.tls.destroyClose.read1.ret", r1);
+                Row("binding.tls.destroyClose.read1.state", U(Call("unitytls_client_get_state", sv)));
+                Row("binding.tls.destroyClose.read1.errors", ErrState(sv));
+                fixed (byte* bp = buf) r2 = U(Call("unitytls_client_read_data", sv, (IntPtr)bp, (UIntPtr)buf.Length, (IntPtr)(&nread)));
+                Row("binding.tls.destroyClose.read2.ret", r2);
+                Row("binding.tls.destroyClose.read2.state", U(Call("unitytls_client_get_state", sv)));
+                Row("binding.tls.destroyClose.read2.errors", ErrState(sv));
+            }
+            Call("unitytls_client_destroy", sv);
         }
 
         // DTLS set_cookie_info return value on server vs client.
