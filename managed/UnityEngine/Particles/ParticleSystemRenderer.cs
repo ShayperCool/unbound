@@ -1603,7 +1603,7 @@ namespace UnityEngine
                             // drops small nonzero velocities and near-parallel cross products).
                             const float MinSqrLength = 1e-30f;
                             float vSqr = velocity.sqrMagnitude;
-                            if (!(vSqr > MinSqrLength))
+                            if (!(vSqr > MinSqrLength) || !float.IsFinite(vSqr))
                             {
                                 right = Vector3.right;
                                 up = Vector3.up;
@@ -1612,11 +1612,11 @@ namespace UnityEngine
                             var f = velocity / Mathf.Sqrt(vSqr);
                             right = Vector3.Cross(Vector3.forward, f);
                             float rSqr = right.sqrMagnitude;
-                            if (rSqr > MinSqrLength) right /= Mathf.Sqrt(rSqr);
+                            if (rSqr > MinSqrLength && float.IsFinite(rSqr)) right /= Mathf.Sqrt(rSqr);
                             else right = Vector3.right;
                             up = Vector3.Cross(f, right);
                             float uSqr = up.sqrMagnitude;
-                            if (uSqr > MinSqrLength) up /= Mathf.Sqrt(uSqr);
+                            if (uSqr > MinSqrLength && float.IsFinite(uSqr)) up /= Mathf.Sqrt(uSqr);
                             return;
                         }
                         if (velocity.sqrMagnitude > 1e-10f)
@@ -1916,8 +1916,15 @@ namespace UnityEngine
                         if (hierarchyLocal)
                         {
                             invLocal = CofactorMatrix(localFrame, out float det);
-                            if (Mathf.Abs(det) <= 1e-12f)
-                                invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
+                            float absDet = Mathf.Abs(det);
+                            if (absDet > 1e-30f && float.IsFinite(absDet))
+                            {
+                                float invDet = 1f / absDet;
+                                for (int row = 0; row < 3; row++)
+                                    for (int col = 0; col < 3; col++)
+                                        invLocal[row, col] *= invDet;
+                            }
+                            else invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
                         }
                         else invLocal = Matrix4x4.Rotate(systemRotation) * Matrix4x4.Scale(SafeInverse(emitterScale));
                         normalMatrix = invLocal * invPart;
