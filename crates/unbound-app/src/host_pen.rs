@@ -503,6 +503,9 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_QUEUE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn proximity_event_tracks_enter_and_eraser_device_type() {
@@ -540,6 +543,9 @@ mod tests {
 
     #[test]
     fn drain_clears_output_without_events() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clear = Vec::new();
+        drain_into(PointerWindow::None, &mut clear);
         let mut out = vec![make_proximity_event(true, 1)];
         drain_into(PointerWindow::None, &mut out);
         assert!(out.is_empty());
@@ -548,6 +554,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn queue_grows_beyond_256_without_dropping_trailing_transitions() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut drain = Vec::new();
         drain_into(PointerWindow::None, &mut drain);
         for i in 0..398 {

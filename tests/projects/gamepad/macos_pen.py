@@ -92,19 +92,23 @@ def set_active_input_handler(project, handler):
     settings.write_text(updated, encoding='utf-8')
 
 
-def load(profile_name, path):
-    records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+def read_rows(path):
+    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+
+
+def validate(profile_name, path, records):
+    errors = []
     if profile_name == 'legacy':
         for required in ('tablet-down', 'tablet-drag', 'tablet-up'):
             rows = [r for r in records if r.get('case') == required]
             if not rows or not rows[0].get('ok'):
-                raise RuntimeError(f'{required} dispatch failed in {path}')
+                errors.append(f'{required} dispatch failed in {path}')
         during = [r for r in records if r.get('case') == 'during-contact']
         if not during or not during[0].get('downReceived'):
-            raise RuntimeError(f'tablet down event was not positively received in {path}')
+            errors.append(f'tablet down event was not positively received in {path}')
         after = [r for r in records if r.get('case') == 'after-release']
         if not after or not after[0].get('upReceived'):
-            raise RuntimeError(f'tablet up event was not positively received in {path}')
+            errors.append(f'tablet up event was not positively received in {path}')
     elif profile_name == 'inputsystem':
         for required in (
             'ev-prox-in', 'ev-tip-down', 'ev-barrel', 'ev-tip-up',
@@ -112,16 +116,24 @@ def load(profile_name, path):
         ):
             rows = [r for r in records if r.get('case') == required]
             if not rows or not rows[0].get('ok'):
-                raise RuntimeError(f'{required} dispatch failed in {path}')
+                errors.append(f'{required} dispatch failed in {path}')
         rset = [r for r in records if r.get('case') == 'ev-rset']
         if not rset or rset[0].get('rc') != 1:
-            raise RuntimeError(f'ev-rset did not succeed in {path}')
+            errors.append(f'ev-rset did not succeed in {path}')
     else:
         for required in ('pen-discovery', 'legacy-main', 'legacy-worker'):
             if not any(r.get('case') == required for r in records):
-                raise RuntimeError(f'missing {required} in {path}')
+                errors.append(f'missing {required} in {path}')
     if not records or records[-1].get('case') != 'complete' or not records[-1].get('ok'):
-        raise RuntimeError(f'incomplete recording in {path}')
+        errors.append(f'incomplete recording in {path}')
+    return errors
+
+
+def load(profile_name, path):
+    records = read_rows(path)
+    errors = validate(profile_name, path, records)
+    if errors:
+        raise RuntimeError('; '.join(errors))
     return records
 
 
@@ -192,9 +204,13 @@ def check_profile(profile_name, label, cli):
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     trace = out / cfg['out']
     print(trace)
-    actual = load(profile_name, trace)
     expected = load(profile_name, REF_DIR / cfg['out'])
-    return 1 if compare(f'macos-pen[{profile_name}]', expected, actual) else 0
+    actual = read_rows(trace)
+    validation_errors = validate(profile_name, trace, actual)
+    for err in validation_errors:
+        print('VALID', err)
+    diffs = compare(f'macos-pen[{profile_name}]', expected, actual)
+    return 1 if (diffs or validation_errors) else 0
 
 
 def main():

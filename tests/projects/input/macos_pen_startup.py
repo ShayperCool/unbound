@@ -2,6 +2,7 @@
 """Record and publish the macOS 6000.0.71f1 Editor Pen startup reference for tests/projects/input."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -9,7 +10,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 sys.path.insert(0, str(REPO / 'tests'))
 import macos_editor  # noqa: E402
-from probe_paths import project_copy, run_root  # noqa: E402
+from probe_paths import project_copy, run_root, unity_version  # noqa: E402
 
 RELEASE = '6000.0.71f1'
 OUT = 'startup.jsonl'
@@ -54,6 +55,9 @@ def extract_pen_startup(path):
 def record(label):
     if sys.platform != 'darwin':
         raise SystemExit('macos_pen_startup.py record requires macOS')
+    os.environ.setdefault('UNBOUND_PROBE_UNITY_VERSION', RELEASE)
+    if unity_version() != RELEASE:
+        raise ValueError(f'the macOS pen startup probe requires Unity {RELEASE}')
     ok = True
     for idx in (1, 2):
         run_label = f'macos-pen-startup-{label}-{idx}'
@@ -72,7 +76,14 @@ def record(label):
             windowed=True, nographics=False, timeout=300,
         )
         print(f'{run_label}: exit {code} ({trace})', flush=True)
-        ok = ok and code == 0 and trace.is_file()
+        valid = code == 0 and trace.is_file()
+        if valid:
+            try:
+                extract_pen_startup(trace)
+            except RuntimeError as exc:
+                print(f'{run_label}: invalid trace: {exc}', flush=True)
+                valid = False
+        ok = ok and valid
     return 0 if ok else 1
 
 

@@ -155,11 +155,14 @@ def compare(reference, unbound):
     # frame-1 SoftReset directly from the committed 2x-verified macOS 6000.0.71f1 Editor capture
     # (`Reference/macos-pen-startup-6000.0.71f1.jsonl`).
     ref_meta = next((r for r in reference if r.get("k") == "meta"), {})
+    unbound_meta = next((r for r in unbound if r.get("k") == "meta"), {})
     ref_unity = ref_meta.get("unity", "")
+    unbound_unity = unbound_meta.get("unity", "")
     macos_pen_ref_path = Path(__file__).resolve().parent / "Reference" / "macos-pen-startup-6000.0.71f1.jsonl"
     macos_pen_overlay = (
         sys.platform == "darwin"
         and ref_unity.startswith("6000.0.")
+        and unbound_unity.startswith("6000.0.")
         and not any(r.get("k") == "device" and r.get("name") == "Pen" for r in reference)
     )
     macos_pen_devices = []
