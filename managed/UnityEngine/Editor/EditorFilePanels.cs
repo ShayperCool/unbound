@@ -39,10 +39,11 @@ namespace UnityEditor
 
         public static bool DisplayDialog(string title, string message, string ok) => DisplayDialog(title, message, ok, "");
 
-        /// <summary>A complex dialog nobody can answer: validates arguments as Unity 6000.0 does
-        /// and answers its cancel button (2 when <paramref name="alt"/> is "Cancel" ignoring ASCII
-        /// case, else 1) with no log (measured: tests/projects/editorui,
-        /// tests/projects/editordialogstags, tests/projects/editorutilsprogram).</summary>
+        /// <summary>A complex dialog nobody can answer: validates arguments as Unity 6000.0 does,
+        /// logs the batch cancellation assertion on macOS (Linux logs nothing), and answers its
+        /// cancel button (2 when <paramref name="alt"/> is "Cancel" ignoring ASCII case, else 1)
+        /// (measured: tests/projects/editorui, tests/projects/editordialogstags,
+        /// tests/projects/editorutilsprogram).</summary>
         [Unbound.EditorFaithful("measured: tests/projects/editorui, tests/projects/editordialogstags, tests/projects/editorutilsprogram EditorUtility.DisplayDialogComplex")]
         public static int DisplayDialogComplex(string title, string message, string ok, string cancel, string alt)
         {
@@ -52,6 +53,8 @@ namespace UnityEditor
                     throw new ArgumentException("All three 'ok', 'cancel' and 'alt' strings are null or empty");
                 if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(message))
                     throw new ArgumentException("Both 'title' and 'message' strings are null or empty");
+                if (Compat.EditorDialogsTagsMacHostMeasured)
+                    Log.Engine(LogType.Assert, $"Cancelling DisplayDialog: {title} {message}\nThis should not be called in batch mode.", null);
             }
             return Compat.EditorUtilsProgramMeasured && string.Equals(alt, "Cancel", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
         }
@@ -68,11 +71,10 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorUtility.GetDialogOptOutDecision");
                 return false;
             }
-            string key = dialogOptOutDecisionStorageKey ?? "";
             return dialogOptOutDecisionType switch
             {
-                DialogOptOutDecisionType.ForThisMachine => EditorPrefs.GetBool(key, false),
-                DialogOptOutDecisionType.ForThisSession => SessionState.GetBool(key, false),
+                DialogOptOutDecisionType.ForThisMachine => EditorPrefs.GetBool(dialogOptOutDecisionStorageKey, false),
+                DialogOptOutDecisionType.ForThisSession => SessionState.GetBool(dialogOptOutDecisionStorageKey, false),
                 _ => throw new NotImplementedException($"The DialogOptOut type named {dialogOptOutDecisionType} has not been implemented."),
             };
         }
@@ -87,14 +89,13 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorUtility.SetDialogOptOutDecision");
                 return;
             }
-            string key = dialogOptOutDecisionStorageKey ?? "";
             switch (dialogOptOutDecisionType)
             {
                 case DialogOptOutDecisionType.ForThisMachine:
-                    EditorPrefs.SetBool(key, optOutDecision);
+                    EditorPrefs.SetBool(dialogOptOutDecisionStorageKey, optOutDecision);
                     break;
                 case DialogOptOutDecisionType.ForThisSession:
-                    SessionState.SetBool(key, optOutDecision);
+                    SessionState.SetBool(dialogOptOutDecisionStorageKey, optOutDecision);
                     break;
                 default:
                     throw new NotImplementedException($"The DialogOptOut type named {dialogOptOutDecisionType} has not been implemented.");

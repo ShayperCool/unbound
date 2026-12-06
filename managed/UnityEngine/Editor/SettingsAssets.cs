@@ -312,7 +312,7 @@ namespace Unbound.Runtime
             readonly bool m_Pending;
             readonly bool m_Dirty;
             readonly int m_DirtyCount;
-            readonly string[] m_Tags = TagManager.All;
+            readonly (uint Index, string Name)[] m_TagEntries = TagManager.Snapshot();
             readonly string[] m_Layers = (string[])TagManager.Layers.Clone();
             readonly (string Name, int Id, bool Locked)[] m_SortingLayers = SortingLayer.s_Layers.ToArray();
             readonly string[] m_RenderingLayers = (string[])RenderingLayerMask.s_Names.Clone();
@@ -331,7 +331,7 @@ namespace Unbound.Runtime
                 File.Documents[0].Body = m_Body;
                 File.Dirty = m_Pending;
                 EditorUtility.RestoreDirtyState(File.Object, m_Dirty, m_DirtyCount);
-                TagManager.SetProjectTags(m_Tags, replace: true);
+                TagManager.RestoreSnapshot(m_TagEntries);
                 m_Layers.CopyTo(TagManager.Layers, 0);
                 SortingLayer.s_Layers.Clear();
                 SortingLayer.s_Layers.AddRange(m_SortingLayers);
@@ -669,7 +669,7 @@ namespace Unbound.Runtime
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     if (f.Name == "TagManager" && Compat.EditorDialogsTagsMeasured)
-                        TagManager.RestoreBuiltinTags();
+                        TagManager.RebuildOnSave();
                     f.Dirty = false;
                     if (f.Object != null) EditorUtility.ClearDirty(f.Object);
                 }

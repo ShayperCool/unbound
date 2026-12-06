@@ -843,10 +843,18 @@ namespace Unbound.Runtime
         internal static bool AddTagMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>EditorUtility dialog opt-out &amp; DisplayDialogComplex validation,
-        /// InternalEditorUtility.IsMobilePlatform, and InternalEditorUtility.RemoveTag
-        /// measured on Unity 6000.0.71f1 by tests/projects/editordialogstags.</summary>
+        /// InternalEditorUtility.IsMobilePlatform, InternalEditorUtility.RemoveTag,
+        /// TagHandle / indexed GameObject tags &amp; SaveAssets compaction, and direct
+        /// EditorPrefs / SessionState null keys measured on Unity 6000.0.71f1 by
+        /// tests/projects/editordialogstags.</summary>
         internal const string EditorDialogsTagsFamily = "6000.0";
         internal static bool EditorDialogsTagsMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>macOS batch-mode DisplayDialogComplex logs the cancellation assertion
+        /// (measured on Unity 6000.0.71f1 macOS by tests/projects/editordialogstags edit-macos
+        /// and tests/projects/editorui). Linux logs nothing.</summary>
+        internal static bool EditorDialogsTagsMacHostMeasured =>
+            EditorDialogsTagsMeasured && OperatingSystem.IsMacOS();
 
         /// <summary>AssetDatabase instanceID predicates, GetMainAssetInstanceID, GUID loaders,
         /// GetLabels(GUID), GetAssetPathFromTextMetaFilePath, LazyLoadReference identifier lookup,

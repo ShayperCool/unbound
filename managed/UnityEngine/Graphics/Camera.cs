@@ -109,7 +109,11 @@ namespace UnityEngine
                 Camera best = null;
                 foreach (var c in s_Enabled)
                 {
-                    if (!c.isActiveAndEnabled || c.m_GameObject.m_Tag != "MainCamera") continue;
+                    if (!c.isActiveAndEnabled) continue;
+                    bool isMainCamera = Compat.EditorDialogsTagsMeasured
+                        ? TagManager.TryGetTagIndex("MainCamera", out uint mainIdx) && c.m_GameObject.ResolveTagIndex() == mainIdx
+                        : c.m_GameObject.m_Tag == "MainCamera";
+                    if (!isMainCamera) continue;
                     if (best == null || c.m_Depth < best.m_Depth) best = c;
                 }
                 return best;

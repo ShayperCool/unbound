@@ -83,11 +83,14 @@ namespace UnityEditor
             }
         }
 
+        static string NormalizeKey(string key) =>
+            key != null ? key : Compat.EditorDialogsTagsMeasured ? "" : throw new ArgumentNullException(nameof(key));
+
         static void Set(string key, object value)
         {
-            if (key == null) throw new ArgumentNullException(nameof(key));
-            Values[key] = value;
-            s_Deleted.Remove(key);
+            string storageKey = NormalizeKey(key);
+            Values[storageKey] = value;
+            s_Deleted.Remove(storageKey);
             Save();
             if (Compat.EditorGuiPrefsHelpersMeasured)
                 s_OnValueWasUpdated?.Invoke(key);
@@ -97,9 +100,9 @@ namespace UnityEditor
         /// (matches Unity's native <c>EditorGUIUtility.skinIndex</c> persisting <c>UserSkin</c>).</summary>
         internal static void SetIntSilent(string key, int value)
         {
-            if (key == null) throw new ArgumentNullException(nameof(key));
-            Values[key] = value;
-            s_Deleted.Remove(key);
+            string storageKey = NormalizeKey(key);
+            Values[storageKey] = value;
+            s_Deleted.Remove(storageKey);
             Save();
         }
 
@@ -121,23 +124,24 @@ namespace UnityEditor
         }
 
         public static void SetInt(string key, int value) => Set(key, value);
-        public static int GetInt(string key, [UnityEngine.Internal.DefaultValue("0")] int defaultValue) => Values.TryGetValue(key, out var v) && v is int i ? i : defaultValue;
+        public static int GetInt(string key, [UnityEngine.Internal.DefaultValue("0")] int defaultValue) => Values.TryGetValue(NormalizeKey(key), out var v) && v is int i ? i : defaultValue;
         public static int GetInt(string key) => GetInt(key, 0);
         public static void SetFloat(string key, float value) => Set(key, value);
-        public static float GetFloat(string key, [UnityEngine.Internal.DefaultValue("0.0F")] float defaultValue) => Values.TryGetValue(key, out var v) && v is float f ? f : defaultValue;
+        public static float GetFloat(string key, [UnityEngine.Internal.DefaultValue("0.0F")] float defaultValue) => Values.TryGetValue(NormalizeKey(key), out var v) && v is float f ? f : defaultValue;
         public static float GetFloat(string key) => GetFloat(key, 0f);
         public static void SetString(string key, string value) => Set(key, value ?? "");
-        public static string GetString(string key, [UnityEngine.Internal.DefaultValue("\"\"")] string defaultValue) => Values.TryGetValue(key, out var v) && v is string s ? s : defaultValue;
+        public static string GetString(string key, [UnityEngine.Internal.DefaultValue("\"\"")] string defaultValue) =>
+            Values.TryGetValue(NormalizeKey(key), out var v) && v is string s ? s : (Compat.EditorDialogsTagsMeasured ? defaultValue ?? "" : defaultValue);
         public static string GetString(string key) => GetString(key, "");
         /// <summary>Booleans are ints in Unity's file.</summary>
         public static void SetBool(string key, bool value) => Set(key, value ? 1 : 0);
-        public static bool GetBool(string key, [UnityEngine.Internal.DefaultValue("false")] bool defaultValue) => Values.TryGetValue(key, out var v) && v is int i ? i != 0 : defaultValue;
+        public static bool GetBool(string key, [UnityEngine.Internal.DefaultValue("false")] bool defaultValue) => Values.TryGetValue(NormalizeKey(key), out var v) && v is int i ? i != 0 : defaultValue;
         public static bool GetBool(string key) => GetBool(key, false);
-        public static bool HasKey(string key) => Values.ContainsKey(key);
+        public static bool HasKey(string key) => Values.ContainsKey(NormalizeKey(key));
 
         public static void DeleteKey(string key)
         {
-            if (Values.Remove(key)) Save();
+            if (Values.Remove(NormalizeKey(key))) Save();
         }
 
         public static void DeleteAll()
