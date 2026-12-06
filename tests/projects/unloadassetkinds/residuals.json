@@ -1,0 +1,17 @@
+{
+  "UnloadUnusedAssets keeps unused ScriptableObjects in Unbound: the engine does not inspect stack frames or statics of classes with class initialization, so destroying one could break an object still in use; the Unity 6000.0.71f1 Editor unloads them (docs/COMPATIBILITY_GAPS.md, UnloadUnusedAssets row)": [
+    "unused.after.cleanSo"
+  ],
+  "UnloadUnusedAssets keeps unused non-TextAsset assets (materials, textures, sprites, fonts, compute shaders, animation clips, audio clips) in Unbound rather than unloading or reverting edits on stack- or static-held references; the Unity 6000.0.71f1 Editor unloads unreferenced clean assets while keeping dirty materials and shaders loaded": [
+    "unused.after.cleanMat",
+    "unused.after.serTex2d",
+    "unused.after.serCubemap",
+    "unused.after.serTex2DArray",
+    "unused.after.serTex3D",
+    "unused.after.sprite",
+    "unused.after.font",
+    "unused.after.compute",
+    "unused.after.animClip",
+    "unused.after.audioClip"
+  ]
+}
