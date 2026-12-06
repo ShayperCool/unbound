@@ -134,7 +134,6 @@ public class ShaderSubSelectionProbe : MonoBehaviour
 
     static void RecordContext()
     {
-        Row("context.device", SystemInfo.graphicsDeviceType);
         Row("context.globalRenderPipeline", Shader.globalRenderPipeline);
         Row("context.globalMaximumLOD", Shader.globalMaximumLOD);
     }
@@ -368,6 +367,9 @@ public class ShaderSubSelectionProbe : MonoBehaviour
             ("Probe/SubSel/MixedUntagged", new[] { "DropUntagged", "SurviveUntagged", "Sub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedForward", new[] { "FwdBaseKeep", "FwdAddDrop", "FwdSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedShadow", new[] { "ShFwdKeep", "ShCasterDrop", "ShSub1" }, new[] { "SubId" }),
+            ("Probe/SubSel/MixedShadowSibling", new[] { "ShSibDrop", "ShSibSecond", "ShSibFwdKeep" }, new[] { "SubId" }),
+            ("Probe/SubSel/MixedVertex", new[] { "VtxDrop", "VtxCustomSurvive", "VtxSub1Keep" }, new[] { "SubId" }),
+            ("Probe/SubSel/MixedGrabLone", new[] { "GrabDrop", "GrabSub1Keep" }, new[] { "SubId" }),
             ("Probe/SubSel/MixedSrp", new[] { "SrpDrop0", "SrpKeep1", "SrpKeep2" }, new[] { "SubId" }),
         };
 
@@ -410,6 +412,49 @@ public class ShaderSubSelectionProbe : MonoBehaviour
             }
             Row(p + ".drawn", Drawn(mat));
             Object.DestroyImmediate(mat);
+        }
+
+        // Control: runnable SubShader tagged for another pipeline ("Alpha") with a device-excluded
+        // Fallback ("Probe/SubSel/ExclNoFall"), probed under built-in RP, "Alpha", and negative LOD.
+        var pipeDead = Shader.Find("Probe/SubSel/PipeDeadFall");
+        Row("excluded.PipeDeadFall.found", pipeDead != null);
+        if (pipeDead != null)
+        {
+            var prevPipe = Shader.globalRenderPipeline;
+            var mat = new Material(pipeDead);
+            try
+            {
+                Row("excluded.PipeDeadFall.isSupported", pipeDead.isSupported);
+                Row("excluded.PipeDeadFall.subshaderCount", pipeDead.subshaderCount);
+                Row("excluded.PipeDeadFall.passCounts", string.Join(",", Enumerable.Range(0, pipeDead.subshaderCount).Select(i => pipeDead.GetPassCountInSubshader(i))));
+                foreach (var (label, pipe, lod) in new[]
+                {
+                    ("builtin", "", -1),
+                    ("alpha", "Alpha", -1),
+                    ("builtinNegLod", "", -2),
+                    ("alphaNegLod", "Alpha", -2),
+                })
+                {
+                    Shader.globalRenderPipeline = pipe;
+                    pipeDead.maximumLOD = lod;
+                    var p = "excluded.PipeDeadFall." + label;
+                    Row(p + ".queue", pipeDead.renderQueue);
+                    Row(p + ".passCount", pipeDead.passCount);
+                    Row(p + ".mat.passCount", mat.passCount);
+                    Row(p + ".tag.SubId.noFb", mat.GetTag("SubId", false, "def"));
+                    Row(p + ".tag.SubId.fb", mat.GetTag("SubId", true, "def"));
+                    Row(p + ".findPass.PipeDeadP0", mat.FindPass("PipeDeadP0"));
+                    Row(p + ".passName0", mat.GetPassName(0));
+                    Row(p + ".activePass0.LightMode", pipeDead.FindPassTagValue(0, new ShaderTagId("LightMode")));
+                    Row(p + ".drawn", Drawn(mat));
+                }
+            }
+            finally
+            {
+                pipeDead.maximumLOD = -1;
+                Shader.globalRenderPipeline = prevPipe;
+                Object.DestroyImmediate(mat);
+            }
         }
     }
 }

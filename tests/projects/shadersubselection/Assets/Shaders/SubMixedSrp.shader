@@ -9,7 +9,7 @@ Shader "Probe/SubSel/MixedSrp"
             Tags { "LightMode"="CustomMode" "PassRole"="srp0" }
             ZTest Always ZWrite Off Cull Off
             CGPROGRAM
-            #pragma exclude_renderers glcore
+            #pragma exclude_renderers glcore vulkan metal
             #pragma vertex vert
             #pragma fragment frag
             #include "UnityCG.cginc"

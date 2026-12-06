@@ -4,7 +4,7 @@ Parity probe for Unity 6000.0.71f1 Shader SubShader selection, tag queries, nega
 
 ## What it records
 
-Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (OpenGL Core; byte-identical `values.jsonl` across both runs, 772 value keys plus completion marker) via `ProbeRunner.Record` (`SHADERSUBSELECTION_OUT`):
+Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (OpenGL Core; byte-identical `values.jsonl` across both runs, 867 value keys plus completion marker) via `ProbeRunner.Record` (`SHADER_SUBSEL_OUT`). All renderer exclusions use device-independent pragmas (`only_renderers d3d11` or `exclude_renderers glcore vulkan metal`) so the same exclusions apply across OpenGL Core, Vulkan, and Metal:
 
 1. **Tag ordering and `Material.GetTag` (`tagOrder.*`)**:
    - `SubTagOrder.shader`: SubShader 0 (LOD 300, untagged for `LaterTag` / `FallOnly`), SubShader 1 (`RenderPipeline=Alpha`, LOD 200, carries `LaterTag`), SubShader 2 (LOD 100, carries `LowTag` and `LaterTag`), plus `Fallback "Probe/SubSel/FallbackBase"` (LOD 50, carries `FallOnly` and `LaterTag`).
@@ -28,7 +28,11 @@ Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (O
    - `SubMixedUntagged.shader`: excluded pass without `LightMode` rejects its entire SubShader 0, selecting SubShader 1.
    - `SubMixedForward.shader`: excluded `ForwardAdd` pass drops sibling `ForwardBase` pass in the same render path, rejecting SubShader 0 and selecting SubShader 1.
    - `SubMixedShadow.shader`: excluded `ShadowCaster` pass drops only `ShadowCaster`, keeping `ForwardBase` in SubShader 0 (`subshaderCount = 2`, `passCount = 1`).
+   - `SubMixedShadowSibling.shader`: excluded `ShadowCaster` pass drops a second runnable `ShadowCaster` sibling while keeping `ForwardBase` (`subshaderCount = 1`, `passCount = 1`).
+   - `SubMixedVertex.shader`: excluded `Vertex` pass rejects its entire SubShader 0 (including a runnable custom pass), selecting SubShader 1.
+   - `SubMixedGrabLone.shader`: excluding the only non-grab pass leaves a lone `GrabPass`, rejecting SubShader 0 and selecting SubShader 1.
    - `SubMixedSrp.shader`: excluded custom SRP `LightMode` pass drops only that pass, keeping a second pass with the same custom `LightMode` and another custom pass (`subshaderCount = 1`, `passCount = 2`).
+   - `SubPipeDeadFall.shader`: runnable SubShader 0 tagged `RenderPipeline="Alpha"` (LOD 200) with `Fallback "Probe/SubSel/ExclNoFall"` (`subshaderCount = 2`, `passCounts = 1,3`); under built-in RP at default LOD the Fallback's error SubShader matches for both queries and draws (`queue = 2000`, `passCount = 3`, magenta), under `"Alpha"` SubShader 0 matches, and under `maximumLOD = -2` neither matches so both queries and explicit-pass draws answer from SubShader 0.
 
 ## Running
 
@@ -36,4 +40,4 @@ Recorded in two independent windowed NVIDIA GPU Unity 6000.0.71f1 Editor runs (O
 python3 tests/projects/shadersubselection/run.py gate
 ```
 
-Tolerance: `0` (exact match across all 772 keys).
+Tolerance: `0` (exact match across all 867 keys).

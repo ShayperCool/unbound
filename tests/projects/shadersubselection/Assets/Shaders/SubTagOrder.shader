@@ -25,7 +25,7 @@ Shader "Probe/SubSel/TagOrder"
         Pass
         {
             Name "AlphaPass"
-            Tags { "LightMode"="AlphaMode" "PassRole"="alpha" }
+            Tags { "LightMode"="AlphaMode" "PassRole"="roleAlpha" }
             ZTest Always ZWrite Off Cull Off
             CGPROGRAM
             #pragma vertex vert
