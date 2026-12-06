@@ -320,7 +320,6 @@ pub fn depth_comparison_mode(state: Option<bool>, inline: bool, texture_state: b
 /// A sampler of the key's state. A comparison compares in the device's depth direction: Unity
 /// mirrors the (shadow) compare function with a reversed depth buffer.
 pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) -> wgpu::Sampler {
-    let wraps = [key.wrap_u, key.wrap_v, key.wrap_w].map(|w| w.clamp(0, 3));
     let wrap = |w: i32| match w {
         1 => wgpu::AddressMode::ClampToEdge,
         2 | 3 => wgpu::AddressMode::MirrorRepeat,
@@ -348,9 +347,9 @@ pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) 
     };
     let mut descriptor = wgpu::SamplerDescriptor {
         label: Some("unbound texture sampler"),
-        address_mode_u: wrap(wraps[0]),
-        address_mode_v: wrap(wraps[1]),
-        address_mode_w: wrap(wraps[2]),
+        address_mode_u: wrap(key.wrap_u),
+        address_mode_v: wrap(key.wrap_v),
+        address_mode_w: wrap(key.wrap_w),
         mag_filter: mag,
         min_filter: mag,
         mipmap_filter: mip,
@@ -369,7 +368,7 @@ pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) 
     }
     let bias = f32::from_bits(key.lod_bias_bits);
     let native_mirror_clamp = device.native_sampler_mirror_clamp() == Some(true);
-    let mirror_once = wraps.contains(&3);
+    let mirror_once = [key.wrap_u, key.wrap_v, key.wrap_w].contains(&3);
     if mirror_once && !native_mirror_clamp {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
@@ -378,7 +377,8 @@ pub fn create_sampler(device: &wgpu::Device, key: SamplerKey, reversed_z: bool) 
             )
         });
     }
-    let mirror_clamp = wraps.map(|mode| mode == 3 && native_mirror_clamp);
+    let mirror_clamp =
+        [key.wrap_u, key.wrap_v, key.wrap_w].map(|mode| mode == 3 && native_mirror_clamp);
     if bias == 0.0
         && !native_nearest
         && !mirror_clamp.contains(&true)

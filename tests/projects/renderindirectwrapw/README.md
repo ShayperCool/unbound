@@ -47,8 +47,9 @@ from two byte-identical independent Unity Editor captures.
   bilinear filtering, independent U/V `Clamp` control, `wrapMode` getter/setter
   interaction with `wrapModeU`/`wrapModeV`/`wrapModeW`, `wrapModeW` set before
   `Apply()` and changed live without re-applying, and inline W-axis sampler overrides
-  (`sampler_PointClampW`, `sampler_PointMirrorW`, `sampler_PointMirrorOnceW`:
-  honoured on Vulkan, texture-owned state on OpenGL Core).
+  (`sampler_PointClampU_ClampV_RepeatW`, `sampler_PointClampU_ClampV_MirrorW`,
+  `sampler_PointClampU_ClampV_MirrorOnceW`: honoured on Vulkan, texture-owned state
+  on OpenGL Core).
 
 ## Commands
 
