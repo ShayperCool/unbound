@@ -156,24 +156,40 @@ namespace Unbound.Tests
                 made.Add(plate);
                 made.Add(bare);
 
+                // Mirrored scales (direct and nested) are measured (tests/projects/realtimegi
+                // RoomEdge) and accepted; zero scale is still refused.
                 var mirrored = Make("Mirrored", plate, Quaternion.identity, new Vector3(-1f, 1f, 1f), made);
-                Assert.Contains("a zero or mirrored scale", RealtimeGI.AutomaticChartsRefusal(mirrored, plate, none));
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(mirrored, plate, none));
                 var flat = Make("Flat", plate, Quaternion.identity, new Vector3(1f, 0f, 1f), made);
-                Assert.Contains("a zero or mirrored scale", RealtimeGI.AutomaticChartsRefusal(flat, plate, none));
+                Assert.Contains("a zero scale", RealtimeGI.AutomaticChartsRefusal(flat, plate, none));
 
-                // Mirrored twice up the hierarchy: a positive lossy scale, and not measured.
-                var mirror = Node("Mirror", Quaternion.identity, new Vector3(-1f, 1f, 1f), made);
-                var twice = Make("Twice", plate, Quaternion.identity, new Vector3(-1f, 1f, 1f), made);
+                var mirror = Node("Mirror", Quaternion.Euler(0f, 45f, 0f), new Vector3(-1f, 1f, 1f), made);
+                var twice = Make("Twice", plate, Quaternion.Euler(10f, 0f, 0f), new Vector3(-1f, 1f, 1f), made);
                 twice.transform.SetParent(mirror.transform, false);
                 Assert.True(twice.transform.lossyScale.x > 0f);
-                Assert.Contains("a zero or mirrored scale", RealtimeGI.AutomaticChartsRefusal(twice, plate, none));
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(twice, plate, none));
+
+                // A zero scale on an ancestor is refused even if the renderer's own scale is non-zero.
+                var zeroParent = Node("ZeroParent", Quaternion.identity, new Vector3(0f, 1f, 1f), made);
+                var underZero = Make("UnderZero", plate, Quaternion.identity, Vector3.one, made);
+                underZero.transform.SetParent(zeroParent.transform, false);
+                Assert.Contains("a zero scale", RealtimeGI.AutomaticChartsRefusal(underZero, plate, none));
 
                 var unlit = Make("Unlit", bare, Quaternion.identity, Vector3.one, made);
                 Assert.Contains("no normals", RealtimeGI.AutomaticChartsRefusal(unlit, bare, none));
 
+                // Max Angle up to 180 degrees is measured (RoomEdge: 90 and 120); over 180 or NaN is refused.
                 var wide = Make("Wide", plate, Quaternion.identity, Vector3.one, made);
                 wide.m_AutoUVMaxAngle = 90f;
-                Assert.Contains("a right angle or more", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = 120f;
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = 180f;
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = 181f;
+                Assert.Contains("over 180 degrees", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = float.NaN;
+                Assert.Contains("over 180 degrees", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
 
                 // A turned renderer is made.
                 var turned = Make("Turned", plate, Quaternion.Euler(20f, 40f, 10f), new Vector3(2f, 3f, 0.5f), made);

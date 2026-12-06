@@ -134,11 +134,15 @@ public static class RealtimeGISetup
     /// be laid out apart.</summary>
     public static void CreateSmall() => AddScene("RoomSmall", small: true);
 
-    static void AddScene(string name, bool curved = false, bool rounding = false, bool small = false)
+    /// <summary>Adds the <c>RoomEdge</c> scene alone: mirrored hierarchy scales, Max Angle >= 90,
+    /// Scale In Lightmap 0, zero scale and a mesh without normals.</summary>
+    public static void CreateEdge() => AddScene("RoomEdge", edge: true);
+
+    static void AddScene(string name, bool curved = false, bool rounding = false, bool small = false, bool edge = false)
     {
         try
         {
-            CreateRoom(name, LightmapsMode.NonDirectional, 1f, 1f, curved: curved, rounding: rounding, small: small);
+            CreateRoom(name, LightmapsMode.NonDirectional, 1f, 1f, curved: curved, rounding: rounding, small: small, edge: edge);
             var scenes = new List<EditorBuildSettingsScene>(EditorBuildSettings.scenes);
             scenes.Add(new EditorBuildSettingsScene($"{Scenes}/{name}.unity", true));
             EditorBuildSettings.scenes = scenes.ToArray();
@@ -546,7 +550,7 @@ public static class RealtimeGISetup
         return Custom(scene, name, position, Vector3.zero, Vector3.one, material, v, n, uv, t);
     }
 
-    static void CreateRoom(string name, LightmapsMode mode, float albedoBoost, float indirectScale, bool twoSystems = false, bool bakedEnvironment = false, bool charts = false, bool autoCharts = false, bool turned = false, bool holes = false, bool bakeOnLoad = false, bool curved = false, bool rounding = false, bool small = false)
+    static void CreateRoom(string name, LightmapsMode mode, float albedoBoost, float indirectScale, bool twoSystems = false, bool bakedEnvironment = false, bool charts = false, bool autoCharts = false, bool turned = false, bool holes = false, bool bakeOnLoad = false, bool curved = false, bool rounding = false, bool small = false, bool edge = false)
     {
         var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
         var camera = new GameObject("Main Camera", typeof(Camera));
@@ -778,10 +782,11 @@ public static class RealtimeGISetup
             }
         }
 
-        if (curved || rounding || small)
+        if (curved || rounding || small || edge)
         {
             var limits = new Dictionary<string, (float distance, float angle)>();
             var lightmapScales = new Dictionary<string, float>();
+            var preserve = new HashSet<string>();
             if (curved)
             {
                 // Curved parts: Unity's sphere, cylinder (a curved side between two flat caps) and
@@ -878,10 +883,61 @@ public static class RealtimeGISetup
                     lit.Add(Custom(name, "TiltedQuad", new Vector3(-1.2f, 1.9f, 2.2f), Vector3.zero, Vector3.one, white, v, n, uv, t));
                 }
             }
+            if (edge)
+            {
+                // Mirrored scales: directly on a turned box and an asymmetric wedge, and through
+                // a turned, mirrored parent (odd mirror and double mirror).
+                var mirrorX = Static(PrimitiveType.Cube, "MirrorX", new Vector3(-2f, 0.5f, -2f), new Vector3(-0.7f, 0.5f, 0.6f), white);
+                mirrorX.transform.rotation = Quaternion.Euler(20f, 40f, 10f);
+                lit.Add(mirrorX);
+                var wedge = new[] { new Vector2(0f, 0f), new Vector2(1.2f, 0f), new Vector2(0f, 0.9f) };
+                var mirrorWedge = Solid(name, "MirrorWedge", new Vector3(-2.4f, 0.01f, 0.6f), new Vector3(0f, 30f, 0f), white, new Vector3(0.4f, 0.3f, 0.4f), false, Prism(wedge, 0.8f));
+                mirrorWedge.transform.localScale = new Vector3(-0.5f, 0.4f, 0.45f);
+                lit.Add(mirrorWedge);
+                var mirrorParent = new GameObject("MirrorParent");
+                mirrorParent.transform.position = new Vector3(1.8f, 2.6f, 1.8f);
+                mirrorParent.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
+                mirrorParent.transform.localScale = new Vector3(-1.5f, 1.5f, 1.5f);
+                var mirrorChild = Static(PrimitiveType.Cube, "MirrorChild", Vector3.zero, new Vector3(0.5f, 0.3f, 0.4f), white);
+                mirrorChild.transform.SetParent(mirrorParent.transform, false);
+                mirrorChild.transform.localRotation = Quaternion.Euler(10f, 0f, 0f);
+                lit.Add(mirrorChild);
+                var mirrorDouble = Static(PrimitiveType.Cube, "MirrorDouble", new Vector3(0f, -0.7f, 0f), new Vector3(0.4f, -0.35f, 0.45f), white);
+                mirrorDouble.transform.SetParent(mirrorParent.transform, false);
+                mirrorDouble.transform.localRotation = Quaternion.Euler(0f, 20f, 15f);
+                lit.Add(mirrorDouble);
+
+                // Max Angle >= 90: roofs whose sides meet at 90 and 110 degrees, and cubes with
+                // Max Angle 90 and 120.
+                lit.Add(Solid(name, "Roof90", new Vector3(-1.2f, 2.6f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(45f, 0.4f, 1.3f)));
+                limits["Roof90"] = (0.5f, 90f);
+                lit.Add(Solid(name, "Roof120", new Vector3(1.2f, 2.6f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(55f, 0.4f, 1.3f)));
+                limits["Roof120"] = (0.5f, 120f);
+                lit.Add(Static(PrimitiveType.Cube, "Box90", new Vector3(-0.6f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
+                limits["Box90"] = (0.5f, 90f);
+                lit.Add(Static(PrimitiveType.Cube, "Box120", new Vector3(0.6f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
+                limits["Box120"] = (0.5f, 120f);
+
+                // Scale In Lightmap 0 (both Preserve UVs off and on) and a mesh without normals:
+                // excluded from realtime systems by the Editor's precompute.
+                lit.Add(Static(PrimitiveType.Cube, "ScaleZeroAuto", new Vector3(0f, 3.2f, -1.8f), new Vector3(0.6f, 0.6f, 0.6f), white));
+                lightmapScales["ScaleZeroAuto"] = 0f;
+                lit.Add(Static(PrimitiveType.Cube, "ScaleZeroPreserved", new Vector3(1f, 3.2f, -1.8f), new Vector3(0.6f, 0.6f, 0.6f), white));
+                lightmapScales["ScaleZeroPreserved"] = 0f;
+                preserve.Add("ScaleZeroPreserved");
+                var bareMesh = new Mesh { name = "NoNormals" };
+                bareMesh.SetVertices(new[] { new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(1f, 0f, 1f), new Vector3(0f, 0f, 1f) });
+                bareMesh.SetUVs(0, new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f) });
+                bareMesh.SetUVs(1, new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f) });
+                bareMesh.SetTriangles(new[] { 0, 2, 1, 0, 3, 2 }, 0);
+                bareMesh.RecalculateBounds();
+                AssetDatabase.CreateAsset(bareMesh, $"{Scenes}/{name}NoNormals.asset");
+                lit.Add(Shape("NoNormals", bareMesh, new Vector3(-2f, 3.2f, -1.8f), Vector3.zero, Vector3.one, white));
+            }
             foreach (var r in lit)
             {
                 var so = new SerializedObject(r);
-                so.FindProperty("m_PreserveUVs").boolValue = false;
+                so.FindProperty("m_PreserveUVs").boolValue = preserve.Contains(r.name);
                 if (limits.TryGetValue(r.name, out var limit))
                 {
                     so.FindProperty("m_AutoUVMaxDistance").floatValue = limit.distance;

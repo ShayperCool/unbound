@@ -1596,9 +1596,9 @@ fn check_mesh(mesh: &Mesh, params: &Params) -> Result<()> {
         mesh.positions.len()
     );
     // (With a limit of zero the precompute keeps the mesh's own charts: those are not made
-    // here. A Max Angle of a right angle or more is not measured.)
+    // here.)
     ensure!(
-        params.max_distance > 0.0 && params.max_angle > 0.0 && params.max_angle < 90.0,
+        params.max_distance > 0.0 && params.max_angle > 0.0 && params.max_angle <= 180.0,
         "automatic charts with Max Distance {} and Max Angle {}",
         params.max_distance,
         params.max_angle
@@ -2140,6 +2140,10 @@ mod tests {
         let counts: Vec<usize> = choices(20.0).iter().map(|c| c.triangles.len()).collect();
         assert_eq!(counts, [1, 2]);
         assert_eq!(choices(20.5).len(), 1);
+        // Max Angle >= 90 is accepted up to 180 (tests/projects/realtimegi RoomEdge: 90 and 120).
+        assert_eq!(at(90.0).unwrap().triangles.len(), 1);
+        assert_eq!(at(120.0).unwrap().triangles.len(), 1);
+        assert_eq!(at(180.0).unwrap().triangles.len(), 1);
         for limits in [
             Params {
                 max_distance: 0.0,
@@ -2150,7 +2154,11 @@ mod tests {
                 ..LIMITS
             },
             Params {
-                max_angle: 90.0,
+                max_angle: 181.0,
+                ..LIMITS
+            },
+            Params {
+                max_angle: f32::NAN,
                 ..LIMITS
             },
         ] {
@@ -2160,6 +2168,47 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Control for Max Angle >= 90: two faces 110 degrees apart stay separate at 89 and 90
+    /// degrees and join into one chart at 120 degrees.
+    #[test]
+    fn obtuse_max_angle_joins_faces_past_a_right_angle() {
+        let (sin, cos) = 55.0f32.to_radians().sin_cos();
+        let mut roof = Shape::default();
+        roof.quad(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.3],
+                [0.4 * cos, -0.4 * sin, 1.3],
+                [0.4 * cos, -0.4 * sin, 0.0],
+            ],
+            [sin, cos, 0.0],
+        );
+        roof.quad(
+            [
+                [0.0, 0.0, 0.0],
+                [-0.4 * cos, -0.4 * sin, 0.0],
+                [-0.4 * cos, -0.4 * sin, 1.3],
+                [0.0, 0.0, 1.3],
+            ],
+            [-sin, cos, 0.0],
+        );
+        let charts = |max_angle: f32| {
+            auto_charts(
+                &roof.mesh(),
+                &Params {
+                    max_angle,
+                    ..LIMITS
+                },
+            )
+            .unwrap()
+            .triangles
+            .len()
+        };
+        assert_eq!(charts(89.0), 2);
+        assert_eq!(charts(90.0), 2);
+        assert_eq!(charts(120.0), 1);
     }
 
     /// Two level quads one above the other: the plane through both stands across their normal,

@@ -56,6 +56,12 @@ public class RealtimeGIProbe : MonoBehaviour
             Finish();
             yield break;
         }
+        if (Environment.GetEnvironmentVariable("REALTIME_GI_EDGE") == "1")
+        {
+            yield return Edge();
+            Finish();
+            yield break;
+        }
         if (GraphicsSettings.currentRenderPipeline != null)
         {
             yield return Pipeline();
@@ -838,6 +844,34 @@ public class RealtimeGIProbe : MonoBehaviour
         var loaded = Scene();
         yield return Converge();
         Capture("roombakeloaded-base", loaded, false);
+    }
+
+    /// <summary>Automatic-chart edge cases (`RoomEdge`: mirrored scales, Max Angle 90 and 120,
+    /// Scale In Lightmap 0 and a mesh without normals) and multiple directional systems with
+    /// runtime <c>LightmapSettings.lightmapsMode</c> switches (`RoomSystems`).</summary>
+    IEnumerator Edge()
+    {
+        yield return Load("RoomEdge");
+        var s = Scene();
+        yield return Converge();
+        Capture("roomedge-base", s);
+        s.point.transform.position = new Vector3(1.5f, 2.5f, -1.5f);
+        yield return Converge();
+        Capture("roomedge-moved", s);
+
+        yield return Load("RoomSystems");
+        s = Scene();
+        DynamicGI.updateThreshold = 0f;
+        LightmapSettings.lightmapsMode = LightmapsMode.CombinedDirectional;
+        yield return Converge();
+        Capture("roomsystems-dir-base", s);
+        s.point.transform.position = new Vector3(1.5f, 2.5f, -1.5f);
+        yield return Converge();
+        Capture("roomsystems-dir-moved", s);
+        LightmapSettings.lightmapsMode = LightmapsMode.NonDirectional;
+        yield return Converge();
+        Capture("roomsystems-dir-off", s);
+        DynamicGI.updateThreshold = 1f;
     }
 
     /// <summary>Each lit renderer's realtime lightmap texels in its own realtime lightmap UV

@@ -98,5 +98,8 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/RoomSmall.unity
     guid: 59baac641fbd12cd1be88974a9c44cf4
+  - enabled: 1
+    path: Assets/Scenes/RoomEdge.unity
+    guid: 519054390e5e5696f99074cca76ee4ee
   m_configObjects: {}
   m_UseUCBPForAssetBundles: 0

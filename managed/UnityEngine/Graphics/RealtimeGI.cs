@@ -479,15 +479,13 @@ namespace UnityEngine
         /// legacy falloff, the color scaled by the intensity and bounce intensity before its
         /// conversion to linear (with GraphicsSettings.lightsUseLinearIntensity the linear color,
         /// tinted by its color temperature, scaled: tests/projects/realtimegi
-        /// `--linear-intensity`), LightmapperUtils' inner spot angle.</summary>
+        /// `--linear-intensity`, in both linear and gamma color spaces), LightmapperUtils' inner
+        /// spot angle.</summary>
         static int BuiltinLights()
         {
             int count = 0;
             foreach (var light in s_FrameLights)
             {
-                // Measured in a linear-space project; a gamma-space one is taken alike.
-                if (GraphicsSettings.lightsUseLinearIntensity && QualitySettings.activeColorSpace == ColorSpace.Gamma)
-                    Warn("linear-intensity-gamma", "precomputed realtime GI with linear light intensity (GraphicsSettings.lightsUseLinearIntensity) in a gamma-space project of the built-in render pipeline is not measured: its lights are taken as in a linear-space project.");
                 var t = light.transform;
                 var color = light.ScaledColor(light.intensity * light.bounceIntensity, linear: true);
                 Add(ref count, (int)light.type, t.position, t.forward, color.r, color.g, color.b, light.range, light.spotAngle,
@@ -916,9 +914,9 @@ namespace UnityEngine
         /// instance with Optimize Realtime UVs: the transform's rotation and scale with its world
         /// rotation taken out (the inverse of the world rotation times the levels' rotations
         /// and scales), a 3 x 3 matrix column by column. Single precision, in the order that
-        /// gives the Editor's values to the last bit (tests/projects/realtimegi RoomTurned); a
-        /// level whose scale is negative along an axis turns the rotations below it as a mirror
-        /// does (not measured: such renderers are refused).</summary>
+        /// gives the Editor's values to the last bit (tests/projects/realtimegi RoomTurned and
+        /// RoomEdge); a level whose scale is negative along an axis turns the rotations below it
+        /// as a mirror does.</summary>
         internal static float[] WorldScale(Transform transform)
         {
             var rotation = transform.localRotation;
@@ -1046,26 +1044,27 @@ namespace UnityEngine
         }
 
         /// <summary>Why the charts of a renderer with Optimize Realtime UVs are not made, or
-        /// null: what is not measured (a zero or mirrored scale up the hierarchy, a Max Angle of a
-        /// right angle or more, no normals),
+        /// null: what is not measured (a zero or non-finite scale up the hierarchy, a Max Angle
+        /// over 180 degrees, no normals),
         /// and a renderer of <paramref name="unshared"/> (renderers sharing a geometry whose
         /// layouts depend on which of their matrices it is made of).
         /// (Renderers with the same mesh and instance matrix share their charts:
-        /// tests/projects/realtimegi RoomTurned, SharedTurned and SharedFlat.)</summary>
+        /// tests/projects/realtimegi RoomTurned, SharedTurned and SharedFlat; mirrored scales and
+        /// Max Angle 90 and 120: RoomEdge.)</summary>
         internal static string AutomaticChartsRefusal(MeshRenderer renderer, Mesh mesh, Dictionary<Renderer, string> unshared)
         {
             using var engineReads = Mesh.EngineReads();
             if (unshared.TryGetValue(renderer, out var shared)) return shared;
-            if (!(renderer.m_AutoUVMaxAngle < 90f))
-                return $"'{renderer.name}' has Optimize Realtime UVs with Max Angle {renderer.m_AutoUVMaxAngle} (a right angle or more is not measured)";
+            if (!(renderer.m_AutoUVMaxAngle <= 180f))
+                return $"'{renderer.name}' has Optimize Realtime UVs with Max Angle {renderer.m_AutoUVMaxAngle} (over 180 degrees is not measured)";
             var size = renderer.transform.lossyScale;
-            if (!(size.x > 0f && size.y > 0f && size.z > 0f))
-                return $"'{renderer.name}' has Optimize Realtime UVs and a scale of {size} (a zero or mirrored scale is not measured)";
+            if (!(size.x != 0f && size.y != 0f && size.z != 0f && float.IsFinite(size.x) && float.IsFinite(size.y) && float.IsFinite(size.z)))
+                return $"'{renderer.name}' has Optimize Realtime UVs and a scale of {size} (a zero scale is not measured)";
             for (var t = renderer.transform; t != null; t = t.parent)
             {
                 var s = t.localScale;
-                if (!(s.x > 0f && s.y > 0f && s.z > 0f))
-                    return $"'{renderer.name}' has Optimize Realtime UVs and '{t.name}' a scale of {s} (a zero or mirrored scale is not measured)";
+                if (!(s.x != 0f && s.y != 0f && s.z != 0f && float.IsFinite(s.x) && float.IsFinite(s.y) && float.IsFinite(s.z)))
+                    return $"'{renderer.name}' has Optimize Realtime UVs and '{t.name}' a scale of {s} (a zero scale is not measured)";
             }
             if (mesh.normals.Length != mesh.vertexCount)
                 return $"'{renderer.name}' has Optimize Realtime UVs and no normals";

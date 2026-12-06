@@ -4877,3 +4877,155 @@ fn directional_visibility_scales_all_points_of_a_cluster_uniformly() {
         "expected ~{expected}, got {got:?}"
     );
 }
+
+#[test]
+fn room_edge_automatic_charts_match_the_editors_precompute() {
+    let data = scene_data("RoomEdge");
+    let names = renderer_names("RoomEdge");
+    let system = &data.systems[0];
+    let (w, h) = (
+        system.transport.width as usize,
+        system.transport.height as usize,
+    );
+    for (k, &(object, _)) in data.renderers.iter().enumerate() {
+        let name = &names[&object];
+        let st = data.renderer_st[k];
+        let mask_texels = system.chart_mask.iter().filter(|&&v| v != 0).count();
+        eprintln!(
+            "RoomEdge [{k:2}] {name:16} st=[{:.4}, {:.4}, {:.4}, {:.4}] mask_texels={mask_texels} ({w}x{h})",
+            st[0], st[1], st[2], st[3]
+        );
+    }
+    // Check MirrorX, MirrorWedge, MirrorChild, MirrorDouble, Roof90, Roof120, Box90, Box120!
+    let rotation_scaled = |q: [f32; 4], s: [f32; 3]| {
+        let [x, y, z, w] = q;
+        [
+            s[0] * ((z * -2.0 * z + y * -2.0 * y) + 1.0),
+            s[0] * ((z * 2.0 * w + y * 2.0 * x) + 0.0),
+            s[0] * ((z * 2.0 * x + y * -2.0 * w) + 0.0),
+            s[1] * ((x * 2.0 * y + z * -2.0 * w) + 0.0),
+            s[1] * ((x * -2.0 * x + z * -2.0 * z) + 1.0),
+            s[1] * ((x * 2.0 * w + z * 2.0 * y) + 0.0),
+            s[2] * ((y * 2.0 * w + x * 2.0 * z) + 0.0),
+            s[2] * ((y * 2.0 * z + x * -2.0 * w) + 0.0),
+            s[2] * ((y * -2.0 * y + x * -2.0 * x) + 1.0),
+        ]
+    };
+    let product = |a: [f32; 9], b: [f32; 9]| {
+        let mut o = [0.0f32; 9];
+        for c in 0..3 {
+            for r in 0..3 {
+                o[3 * c + r] =
+                    (b[3 * c + 1] * a[3 + r] + b[3 * c + 2] * a[6 + r]) + b[3 * c] * a[r];
+            }
+        }
+        o
+    };
+    let child_matrix = |parent_name: &str, child_name: &str| {
+        let (pq, ps) = scene_transform("RoomEdge", parent_name);
+        let (cq, cs) = scene_transform("RoomEdge", child_name);
+        let [mut x, mut y, mut z, mut w] = cq;
+        let scaled = rotation_scaled(cq, cs);
+        let (sx, sy, sz) = (
+            if ps[0].is_sign_negative() { -1.0 } else { 1.0 },
+            if ps[1].is_sign_negative() { -1.0 } else { 1.0 },
+            if ps[2].is_sign_negative() { -1.0 } else { 1.0 },
+        );
+        let (xa, ya, za) = (
+            if sy * sz < 0.0 { -x } else { x },
+            if sz * sx < 0.0 { -y } else { y },
+            if sy * sx < 0.0 { -z } else { z },
+        );
+        let nx = -(((ya * pq[2] - za * pq[1]) - xa * pq[3]) - w * pq[0]);
+        let ny = -(((za * pq[0] - xa * pq[2]) - ya * pq[3]) - w * pq[1]);
+        let nz = -(((xa * pq[1] - za * pq[0]) - w * pq[2]) - ya * pq[0]);
+        let nw = ((w * pq[3] - xa * pq[0]) - za * pq[2]) - ya * pq[1];
+        x = nx;
+        y = ny;
+        z = nz;
+        w = nw;
+        let scaled = product(rotation_scaled(pq, ps), scaled);
+        product(rotation_scaled([-x, -y, -z, w], [1.0; 3]), scaled)
+    };
+    let cube = || {
+        (
+            CUBE_POSITIONS.to_vec(),
+            CUBE_NORMALS.to_vec(),
+            CUBE_UV2.to_vec(),
+            CUBE_TRIANGLES.to_vec(),
+        )
+    };
+    let limits = |max_angle: f32| crate::auto_charts::Params {
+        max_angle,
+        ..DEFAULT_LIMITS
+    };
+    let mut checked = 0usize;
+    for (k, &(object, _)) in data.renderers.iter().enumerate() {
+        let name = names[&object].as_str();
+        let (mesh, matrix, params) = match name {
+            "MirrorX" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), DEFAULT_LIMITS)
+            }
+            "MirrorWedge" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (
+                    probe_mesh("RoomEdgeMirrorWedge"),
+                    root_instance_matrix(q, s),
+                    DEFAULT_LIMITS,
+                )
+            }
+            "MirrorChild" | "MirrorDouble" => {
+                (cube(), child_matrix("MirrorParent", name), DEFAULT_LIMITS)
+            }
+            "Roof90" => (
+                probe_mesh("RoomEdgeRoof90"),
+                ONE.map(f32::from_bits),
+                limits(90.0),
+            ),
+            "Roof120" => (
+                probe_mesh("RoomEdgeRoof120"),
+                ONE.map(f32::from_bits),
+                limits(120.0),
+            ),
+            "Box90" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), limits(90.0))
+            }
+            "Box120" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), limits(120.0))
+            }
+            _ => continue,
+        };
+        let (positions, normals) = crate::instance::apply(&matrix, &mesh.0, &mesh.1).unwrap();
+        let input = crate::realtime_uv::Input {
+            positions: &positions,
+            uvs: &mesh.2,
+            triangles: &mesh.3,
+            pixel_size: 0.5,
+            min_chart_texels: 4,
+            charts: crate::realtime_uv::Charts::Automatic {
+                normals: &normals,
+                params,
+            },
+        };
+        let res = crate::realtime_uv::fitting_uvs(&input, system, k, data.renderer_st[k]);
+        res.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        checked += 1;
+    }
+    assert_eq!(checked, 8);
+    // Scale In Lightmap 0 (both Preserve UVs off and on) and meshes without normals are excluded
+    // from realtime systems by the Editor's precompute.
+    let included: std::collections::HashSet<&str> = data
+        .renderers
+        .iter()
+        .map(|&(obj, _)| names[&obj].as_str())
+        .collect();
+    for excluded in ["ScaleZeroAuto", "ScaleZeroPreserved", "NoNormals"] {
+        assert!(
+            !included.contains(excluded),
+            "{excluded} should be excluded from RoomEdge systems"
+        );
+    }
+}

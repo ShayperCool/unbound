@@ -11,6 +11,7 @@
     run.py setup-curved                       # Editor: add the RoomCurved scene alone
     run.py setup-rounding                     # Editor: add the RoomRounding scene alone
     run.py setup-small                        # Editor: add the RoomSmall scene alone
+    run.py setup-edge                         # Editor: add the RoomEdge scene alone
     run.py record --label native1             # Editor capture (GPU, through the job pool)
     run.py publish native1 native2            # two identical captures become Reference/unity-<version>/
     run.py gate --label gate-1                # engine run compared with Reference/ (the land gate)
@@ -18,8 +19,10 @@
     run.py record|publish|gate --color-space gamma # the same project in the gamma color space: Reference/unity-<version>/gamma
     run.py record|publish|gate --pipeline urp --color-space gamma # URP's sequence in a gamma-space project: Reference/unity-<version>/urp-gamma
     run.py record|publish|gate --linear-intensity # built-in, lights in linear intensity: Reference/unity-<version>/linear-intensity
+    run.py record|publish|gate --linear-intensity --color-space gamma # built-in, lights in linear intensity in a gamma-space project: Reference/unity-<version>/linear-intensity-gamma
     run.py setup-bake                         # Editor: add the RoomBake and RoomBakeLoaded scenes (no lighting data, bake on load)
     run.py record|publish|gate --bake         # RoomBake opened (baked when it opens), then RoomBakeLoaded loaded: Reference/unity-<version>/bake
+    run.py record|publish|gate --edge         # RoomEdge + RoomSystems directional runtime switch: Reference/unity-<version>/edge
 
 The release is $UNBOUND_PROBE_UNITY_VERSION (default 6000.0.71f1). Run output stays under
 $XDG_CACHE_HOME/unbound/validation/runs/realtimegi/<label>/.
@@ -61,28 +64,32 @@ COLOR_SPACES = {'gamma': 0}
 # in the atlas is each one's choice, so their places are not compared; each renderer's lightmap
 # is, in its own realtime lightmap UV space (`.rlm`).
 BAKE = 'bake'
+EDGE = 'edge'
 
 # The built-in pipeline with GraphicsSettings' lightsUseLinearIntensity (`--linear-intensity`): the
 # light cases alone (RealtimeGIProbe.LinearIntensity), Reference/unity-<version>/linear-intensity.
 LINEAR_INTENSITY = 'linear-intensity'
 
 
-def variant(pipeline=None, color_space=None, bake=False, linear_intensity=False):
+def variant(pipeline=None, color_space=None, bake=False, linear_intensity=False, edge=False):
     """How a run's project or sequence differs from the committed one, if it does: a pipeline, a
-    color space, both ('urp-gamma': the pipeline's sequence in that color space), the bake, or
-    linear light intensity."""
-    if bake and (pipeline or color_space):
-        raise SystemExit('--bake with --pipeline or --color-space is not recorded')
-    if linear_intensity:
-        if pipeline or color_space or bake:
-            raise SystemExit('--linear-intensity is recorded alone (a render pipeline sets it itself)')
-        return LINEAR_INTENSITY
-    return '-'.join(part for part in (pipeline, color_space) if part) or (BAKE if bake else None)
+    color space, both ('urp-gamma': the pipeline's sequence in that color space), the bake, the
+    edge-cases sequence, or linear light intensity (in linear or gamma color space)."""
+    if bake and (pipeline or color_space or linear_intensity or edge):
+        raise SystemExit('--bake cannot be combined with other variants')
+    if edge and (pipeline or color_space or linear_intensity):
+        raise SystemExit('--edge is recorded alone')
+    if linear_intensity and pipeline:
+        raise SystemExit('--linear-intensity with --pipeline is not recorded (a render pipeline sets it itself)')
+    if edge:
+        return EDGE
+    parts_list = [pipeline, LINEAR_INTENSITY if linear_intensity else None, color_space]
+    return '-'.join(part for part in parts_list if part) or (BAKE if bake else None)
 
 
 def parts(variant):
     """The pipeline and color space of a variant (None for what it does not change)."""
-    names = variant.split('-') if variant and variant not in (BAKE, LINEAR_INTENSITY) else []
+    names = variant.split('-') if variant and variant not in (BAKE, EDGE, LINEAR_INTENSITY) else []
     return (next((name for name in names if name in PIPELINES), None),
             next((name for name in names if name in COLOR_SPACES), None))
 
@@ -94,7 +101,7 @@ def copy_project(target, variant=None):
         shutil.copytree(PROBE/folder, target/folder)
     (target/'ProjectSettings/ProjectVersion.txt').write_text('m_EditorVersion: '+unity_version()+'\n')
     pipeline, color_space = parts(variant)
-    if variant == LINEAR_INTENSITY:
+    if variant and (variant == LINEAR_INTENSITY or variant.startswith(LINEAR_INTENSITY + '-')):
         graphics = target/'ProjectSettings/GraphicsSettings.asset'
         text = graphics.read_text()
         off = '  m_LightsUseLinearIntensity: 0\n'
@@ -187,6 +194,7 @@ ADDED = {'setup-systems': ('RoomSystems', 'RealtimeGISetup.CreateSystems'),
          'setup-curved': ('RoomCurved', 'RealtimeGISetup.CreateCurved'),
          'setup-rounding': ('RoomRounding', 'RealtimeGISetup.CreateRounding'),
          'setup-small': ('RoomSmall', 'RealtimeGISetup.CreateSmall'),
+         'setup-edge': ('RoomEdge', 'RealtimeGISetup.CreateEdge'),
          'setup-bake': ('RoomBake', 'RealtimeGISetup.CreateBake')}
 
 
@@ -218,7 +226,12 @@ def setup_scene(label, scene, method):
 def record(label, variant=None):
     out = work(label)
     project = copy_project(out/'project', variant)
-    method, env = ('RealtimeGIRunner.RecordBake', {'REALTIME_GI_BAKE': '1'}) if variant == BAKE else ('RealtimeGIRunner.Record', {})
+    if variant == BAKE:
+        method, env = ('RealtimeGIRunner.RecordBake', {'REALTIME_GI_BAKE': '1'})
+    elif variant == EDGE:
+        method, env = ('RealtimeGIRunner.Record', {'REALTIME_GI_EDGE': '1'})
+    else:
+        method, env = ('RealtimeGIRunner.Record', {})
     job = editor_runner.EditorJob(project, out/'editor.log', out, ['-executeMethod', method],
                                   batch=True, graphics=True, env={'REALTIME_GI_OUT': str(out), **env},
                                   timeout=1800, label='realtimegi-'+label)
@@ -257,6 +270,8 @@ def gate(label, frames, variant=None):
         env['REALTIME_GI_BAKE'] = '1'
         command += ['--scene', 'Assets/Scenes/RoomBake.unity']
         compare = ['--own-layout']
+    elif variant == EDGE:
+        env['REALTIME_GI_EDGE'] = '1'
     with (out/'engine.log').open('w') as log:
         code = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     print(f'engine exit {code}; log {out}/engine.log')
@@ -279,8 +294,10 @@ def main():
                         help="record, publish or gate the built-in pipeline with GraphicsSettings' lights in linear intensity (its own reference set)")
     parser.add_argument('--bake', action='store_true',
                         help='record, publish or gate RoomBake opened and baked when it opens (its own reference set)')
+    parser.add_argument('--edge', action='store_true',
+                        help='record, publish or gate RoomEdge + RoomSystems directional runtime switch (its own reference set)')
     args = parser.parse_args()
-    made = variant(args.pipeline, args.color_space, args.bake, args.linear_intensity)
+    made = variant(args.pipeline, args.color_space, args.bake, args.linear_intensity, args.edge)
     if args.mode == 'setup':
         return setup(args.label)
     if args.mode in ADDED:

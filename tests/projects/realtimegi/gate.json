@@ -2,9 +2,12 @@
   "commands": [
     "python3 tests/projects/realtimegi/run.py gate --label gate-$(date +%s%N)",
     "python3 tests/projects/realtimegi/run.py gate --pipeline urp --label gate-urp-$(date +%s%N)",
+    "python3 tests/projects/realtimegi/run.py gate --pipeline urp --color-space gamma --label gate-urp-gamma-$(date +%s%N)",
     "python3 tests/projects/realtimegi/run.py gate --color-space gamma --label gate-gamma-$(date +%s%N)",
     "python3 tests/projects/realtimegi/run.py gate --bake --label gate-bake-$(date +%s%N)",
     "python3 tests/projects/realtimegi/run.py gate --linear-intensity --label gate-linear-$(date +%s%N)",
+    "python3 tests/projects/realtimegi/run.py gate --linear-intensity --color-space gamma --label gate-linear-gamma-$(date +%s%N)",
+    "python3 tests/projects/realtimegi/run.py gate --edge --label gate-edge-$(date +%s%N)",
     "python3 tests/projects/realtimegi/script_bake.py check"
   ],
   "summary": "realtimegi: \\d+ failing state values.*|scriptbake: \\d+/\\d+ records match.*",
