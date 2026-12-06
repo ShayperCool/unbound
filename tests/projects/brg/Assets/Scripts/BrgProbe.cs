@@ -1360,7 +1360,7 @@ public unsafe class BrgProbe : MonoBehaviour
 
     GraphicsBuffer m_ProcBuffer, m_ProcIndices16, m_ProcIndices32, m_ProcArgs, m_ProcVisible;
     BatchID m_ProcBatch;
-    BatchMaterialID m_ProcSquares, m_ProcIds, m_ProcUnlit;
+    BatchMaterialID m_ProcSquares, m_ProcIds, m_ProcUnlit, m_ProcMeshPoints;
     /// <summary>Probe/DotsProcedural coloured by the header's bounds centre and extent, of six
     /// ids per square (expanded) and of ids as given.</summary>
     BatchMaterialID m_ProcCenterSquares, m_ProcExtentSquares, m_ProcCenterIds, m_ProcExtentIds;
@@ -1484,6 +1484,20 @@ public unsafe class BrgProbe : MonoBehaviour
         made.Add(unlit);
         m_ProcUnlit = m_Brg.RegisterMaterial(unlit);
         var registered = new List<BatchMaterialID> { m_ProcSquares, m_ProcIds, m_ProcUnlit };
+        // Metal leaves point size undefined (and the Editor warns) when drawing MeshTopology.Points
+        // with a vertex shader that omits PSIZE, which URP/Unlit does; use a PSIZE-writing DOTS
+        // mesh shader for indirect point draws on Metal only.
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal
+            && Array.Exists(table, command => command.Kind == ProcKind.Indirect && command.Topology == MeshTopology.Points))
+        {
+            var meshPoints = new Material(Shader.Find("Probe/DotsMeshPoints"));
+            meshPoints.SetColor("_BaseColor", Color.white);
+            made.Add(meshPoints);
+            m_ProcMeshPoints = m_Brg.RegisterMaterial(meshPoints);
+            registered.Add(m_ProcMeshPoints);
+        }
+        else
+            m_ProcMeshPoints = default;
         if (Array.Exists(table, command => command.Extra == ProcExtra.BoundsCenter || command.Extra == ProcExtra.BoundsExtent))
         {
             m_ProcCenterSquares = m_Brg.RegisterMaterial(Make(shader, 1f, 1f));
@@ -1733,7 +1747,9 @@ public unsafe class BrgProbe : MonoBehaviour
                 ProcExtra.InvalidMaterial => new BatchMaterialID { value = ProcUnknownId },
                 ProcExtra.BoundsCenter => command.Expand ? m_ProcCenterSquares : m_ProcCenterIds,
                 ProcExtra.BoundsExtent => command.Expand ? m_ProcExtentSquares : m_ProcExtentIds,
-                _ => command.Kind == ProcKind.Indirect ? m_ProcUnlit : command.Expand ? m_ProcSquares : m_ProcIds,
+                _ => command.Kind == ProcKind.Indirect
+                    ? (command.Topology == MeshTopology.Points && m_ProcMeshPoints != BatchMaterialID.Null ? m_ProcMeshPoints : m_ProcUnlit)
+                    : command.Expand ? m_ProcSquares : m_ProcIds,
             };
             var batch = command.Extra == ProcExtra.InvalidBatch ? new BatchID { value = ProcUnknownId } : m_ProcBatch;
             uint argsAt = (uint)(c * ProcArgsStride);

@@ -174,12 +174,18 @@ included; every image matches exactly.
 
 `--device metal` records the macOS Editor in batch mode, which draws with Metal
 (`tests/macos_editor.py`); `Reference/unity-6000.0.71f1/metal` holds two byte-identical
-captures on an Apple M2 Pro. Against the Linux references every Metal image differs by one
+captures on an Apple M2 Pro (2978 records and all 21 images, including `procedural`,
+`procedural_graphics`, `procedural_topologies`, `procedural_ids`, `local_shadow_matrices`,
+`motion_header` and `log.*`). Against the Linux references every Metal image differs by one
 step in most pixels (means 0.46 to 0.98, worst 1) in the macOS Editor and in Unbound alike: that
 is Metal's own rounding, which the device decides; the device also decides the batch buffer
-target (RawBuffer, as on Vulkan) and the refusals that follow from it. So on macOS every check
+target (RawBuffer, as on Vulkan) and the refusals that follow from it. Metal draws procedural and
+indirect `MeshTopology.Quads` commands as a triangle list over the ids (as Vulkan does), refuses
+visible instance buffer windows in RawBuffer mode (as Vulkan does), and skips `procedural_ids`'
+invalid-ID and missing-variant commands without crashing (logging all 6 draw command errors and
+drawing the indirect `UnitQuad` header extent, as OpenGL Core does). Because Metal leaves point
+size undefined (and the macOS Editor warns) when drawing `MeshTopology.Points` without a `PSIZE`
+vertex output, `Probe/DotsProcedural` writes `PSIZE = 1` under `SHADER_API_METAL` and Metal uses
+`Probe/DotsMeshPoints` for the indirect cube point draw (`procedural.c15`). So on macOS every check
 compares Metal with the Metal reference at the same bounds (`check` and `check --device vulkan`
-alike, each saying so). The Metal values match Vulkan's (2301/2326, the rows before the `procedural` scenario) apart from `device` and a one-step
-rounding of read-back colours (`lightmap_arrays.c5.body` and 23 `sorting*` pixel rows). The
-`procedural` and `procedural_graphics` scenarios are not recorded on Metal yet: `residuals-metal.json` lists their rows until
-the macOS Editor records them.
+alike, each saying so); Unbound matches 2978/2978 records and all 21 images (mean 0.00, 0 failures).
