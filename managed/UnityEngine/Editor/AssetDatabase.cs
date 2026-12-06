@@ -322,7 +322,13 @@ namespace UnityEditor
                     return AssetImporter.GetAtPath(path) is TextureImporter t && t.GetType() == typeof(TextureImporter)
                         && t.textureShape == TextureImporterShape.Texture2D ? typeof(Texture2D) : null;
                 case "prefab": return typeof(GameObject);
-                case Unbound.SpeedTree.SpeedTree8Imports.Kind: return typeof(GameObject);
+                case Unbound.SpeedTree.SpeedTree8Imports.Kind:
+                    if (Compat.SpeedTreeImporterEditsMeasured
+                        && path.EndsWith(".spm", StringComparison.OrdinalIgnoreCase)
+                        && AssetImporter.GetAtPath(path) is SpeedTreeImporter stImp
+                        && stImp.LODHeights.Length == 0)
+                        return null;
+                    return typeof(GameObject);
                 case "scene": return typeof(SceneAsset);
                 case "script": return AssetImporter.GetAtPath(path)?.GetType() == typeof(MonoImporter) ? typeof(MonoScript) : null;
                 case "shader":
@@ -677,8 +683,10 @@ namespace UnityEditor
             switch (type.ToLowerInvariant())
             {
                 case "prefab": return ext == ".prefab";
-                // SpeedTree 8 trees are GameObjects (tests/projects/speedtree8 find/GameObject).
-                case "gameobject": return ext == ".prefab" || e.Kind == "model" || e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind;
+                // SpeedTree 7 and 8 trees are GameObjects (corrupt .spm files import as DefaultAsset).
+                case "gameobject":
+                    return ext == ".prefab" || e.Kind == "model"
+                        || (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind && !IsCorruptSpeedTree7(e));
                 case "scene": case "sceneasset": return ext == ".unity";
                 case "texture": case "texture2d": return e.Kind == "texture";
                 case "sprite": return e.Kind == "texture";
@@ -702,7 +710,9 @@ namespace UnityEditor
                 case "spriteatlas": return ext == ".spriteatlas" || ext == ".spriteatlasv2";
                 case "model": case "mesh": return e.Kind == "model";
                 case "monoscript": case "script": return e.Kind == "script";
-                case "defaultasset": return e.Kind == "folder" || e.Kind == "unknown" || e.Kind == "plugin" || e.Kind == "scene";
+                case "defaultasset":
+                    return e.Kind == "folder" || e.Kind == "unknown" || e.Kind == "plugin" || e.Kind == "scene"
+                        || (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind && IsCorruptSpeedTree7(e));
                 case "folder": return e.Kind == "folder";
                 case "object": return true;
             }
@@ -713,6 +723,18 @@ namespace UnityEditor
             for (var t = scriptType; t != null; t = t.BaseType)
                 if (t.Name.Equals(type, StringComparison.OrdinalIgnoreCase) || (t.FullName ?? "").Equals(type, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
+        }
+
+        /// <summary>Whether a SpeedTree 7 (<c>.spm</c>) asset is corrupt (imports as a
+        /// <see cref="DefaultAsset"/> instead of a <see cref="GameObject"/>, measured on Unity
+        /// 6000.0.71f1 in <c>tests/projects/speedtree7</c> profile <c>synthetic</c>).</summary>
+        static bool IsCorruptSpeedTree7(Entry e)
+        {
+            if (!Compat.SpeedTreeImporterEditsMeasured || !e.Path.EndsWith(".spm", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (AssetDatabaseRuntime.IsMainLoaded(e.Guid))
+                return AssetDatabaseRuntime.LoadFile(e.Guid)?.MainObject is DefaultAsset;
+            return AssetImporter.GetAtPath(e.Path) is SpeedTreeImporter imp && imp.LODHeights.Length == 0;
         }
 
         static readonly Dictionary<string, string> s_ScriptOfAsset = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

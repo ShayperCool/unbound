@@ -207,6 +207,12 @@ namespace Unbound.Runtime
         internal const string AssetPostprocessorParityFamily = "6000.0";
         internal static bool AssetPostprocessorParityMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>SpeedTreeImporter property setters, OnPreprocessSpeedTree edit persistence and
+        /// application, and corrupt SpeedTree 7 (.spm) DefaultAsset fallback, measured on Unity
+        /// 6000.0.71f1 (tests/projects/speedtree7 profile synthetic). Other release families keep
+        /// the prior unmeasured behaviour.</summary>
+        internal static bool SpeedTreeImporterEditsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Yield wrapper marshalling and pointer ownership (Coroutine m_Ptr handle lifetime,
         /// cross-behaviour StopCoroutine(Coroutine), immediate continuation on finished/stopped/completed
         /// Coroutine yields, bare AsyncOperation one-frame yield, and WaitUntil/WaitWhile timeout
