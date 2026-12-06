@@ -2258,6 +2258,48 @@ public static class TexFormatsProbe
             Graphics.CopyTexture(rt, dst);
             Value(key + ".copy.sample", Sampled(dst, false));
         }
+
+        // Cross-format and Texture2D -> RenderTexture 16-bit packed CopyTexture on Metal:
+        // matching packed formats preserve values, differing 16-bit packed formats copy raw 16-bit words.
+        {
+            var c = new Color(1f, 0.4f, 0.2f, 1f);
+            var tex565 = Own(new Texture2D(2, 1, TextureFormat.RGB565, false, true) { filterMode = FilterMode.Point });
+            tex565.SetPixels(new[] { c, c });
+            tex565.Apply(false, false);
+            var tex4444 = Own(new Texture2D(2, 1, TextureFormat.RGBA4444, false, true) { filterMode = FilterMode.Point });
+            tex4444.SetPixels(new[] { c, c });
+            tex4444.Apply(false, false);
+
+            var rt565 = Own(new RenderTexture(2, 1, GraphicsFormat.B5G6R5_UNormPack16, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            var rt4444 = Own(new RenderTexture(2, 1, GraphicsFormat.B4G4R4A4_UNormPack16, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            var rt5551 = Own(new RenderTexture(2, 1, GraphicsFormat.B5G5R5A1_UNormPack16, GraphicsFormat.None) { filterMode = FilterMode.Point });
+            rt565.Create();
+            rt4444.Create();
+            rt5551.Create();
+
+            Clear(rt565, Color.black);
+            Graphics.CopyTexture(tex565, rt565);
+            Value(root + ".packed.copy.tex565ToRt565.sample", Sampled(rt565, false));
+
+            Clear(rt565, Color.black);
+            Graphics.CopyTexture(tex4444, rt565);
+            Value(root + ".packed.copy.tex4444ToRt565.sample", Sampled(rt565, false));
+
+            Clear(rt4444, c);
+            Clear(rt565, Color.black);
+            Graphics.CopyTexture(rt4444, rt565);
+            Value(root + ".packed.copy.rt4444ToRt565.sample", Sampled(rt565, false));
+
+            Clear(rt565, c);
+            Clear(rt4444, Color.black);
+            Graphics.CopyTexture(rt565, rt4444);
+            Value(root + ".packed.copy.rt565ToRt4444.sample", Sampled(rt4444, false));
+
+            Clear(rt5551, c);
+            Clear(rt565, Color.black);
+            Graphics.CopyTexture(rt5551, rt565);
+            Value(root + ".packed.copy.rt5551ToRt565.sample", Sampled(rt565, false));
+        }
     }
 
     public static void Record()

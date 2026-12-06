@@ -217,4 +217,9 @@
 {"k":"metalSigned.packed.B5G6R5_UNormPack16.copy.sample","v":"3e46318c,3eb2cb2d,3e94a529,3f800000;3e46318c,3eb2cb2d,3e94a529,3f800000"}
 {"k":"metalSigned.packed.R5G6B5_UNormPack16.switchedBlend.sample","v":"3e46318c,3eb2cb2d,3e94a529,3f800000;3e46318c,3eb2cb2d,3e94a529,3f800000"}
 {"k":"metalSigned.packed.R5G6B5_UNormPack16.copy.sample","v":"3e46318c,3eb2cb2d,3e94a529,3f800000;3e46318c,3eb2cb2d,3e94a529,3f800000"}
+{"k":"metalSigned.packed.copy.tex565ToRt565.sample","v":"3f800000,3ecb2cb3,3e46318c,3f800000;3f800000,3ecb2cb3,3e46318c,3f800000"}
+{"k":"metalSigned.packed.copy.tex4444ToRt565.sample","v":"3f77bdef,3f471c72,3f800000,3f800000;3f77bdef,3f471c72,3f800000,3f800000"}
+{"k":"metalSigned.packed.copy.rt4444ToRt565.sample","v":"3f77bdef,3f471c72,3f800000,3f800000;3f77bdef,3f471c72,3f800000,3f800000"}
+{"k":"metalSigned.packed.copy.rt565ToRt4444.sample","v":"3f800000,3f3bbbbc,3e088889,3ecccccd;3f800000,3f3bbbbc,3e088889,3ecccccd"}
+{"k":"metalSigned.packed.copy.rt5551ToRt565.sample","v":"3f800000,3ec30c31,3ed6b5ad,3f800000;3f800000,3ec30c31,3ed6b5ad,3f800000"}
 {"k":"complete","v":true}
