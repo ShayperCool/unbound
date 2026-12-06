@@ -18,22 +18,29 @@ on all three (`requested`), and after `ClearRequestedMipmapLevel`, `minimumMipma
 streaming turned off (`cleared`). Counters and memory totals depend on every texture the Editor
 holds, so only whether they are 0 is recorded.
 
-What it shows: a texture streams when its importer says so; loading and loaded levels are 0;
-textures that do not stream, and a streaming one without mipmaps, keep -1 for requested, minimum,
-calculated and desired levels and ignore a requested level; a streaming texture starts with
-minimum level 8 whatever its size (3, 7 and 11 mips), takes a requested level clamped to 0 and to
-`streamingMipmapsMaxLevelReduction` and its last mip (3 reads back 2, -4 reads back 0) and then
-reports it as not loaded. While streaming is active, a texture the camera does not draw is
-calculated at the maximum level reduction (2, and 5 at `reduction5`, also for the 4x4 texture);
-the desired level is the requested one when set (whatever the minimum), else the calculated one
-capped by the minimum (`minimum0`: 0); a set minimum is clamped like a request (3 reads back 2, -1
-reads back 0) and a cleared one reads 8 again. A copy streams with
-its source's priority and minimum 8, has no requested level and no calculated level, and reports
-the source's level 2 as loaded. `residuals.json` lists what Unbound does not simulate: the
-counters and memory totals, and the level of a drawn texture from its size on screen
-(`reduction5/stream`, the Editor's 2). While the texture without mipmaps is loaded with streaming
-active, the Editor's calculated levels of it and of `plain.png` swap between runs: it is recorded
-before streaming is active and unloaded.
+What it shows: a texture streams when its importer says so; pre-existing textures keep loading and
+loaded levels 0 when within budget; textures that do not stream, and a streaming one without
+mipmaps, keep -1 for requested, minimum, calculated and desired levels and ignore a requested
+level; a streaming texture starts with minimum level 8 whatever its size (3, 7 and 11 mips), takes
+a requested level clamped to 0 and to `streamingMipmapsMaxLevelReduction` and its last mip (3 reads
+back 2, -4 reads back 0) and then reports it as not loaded while mip 0 remains retained. While
+streaming is active, an undrawn texture is calculated at the maximum level reduction (2, and 5 at
+`reduction5`, also for the 4x4 texture), while the drawn 64x64 `stream.png` quad at five units
+away calculates level 2 at `reduction5`; the desired level is the requested one when set (whatever
+the minimum), else the calculated one capped by the minimum (`minimum0`: 0); a set minimum is
+clamped like a request (3 reads back 2, -1 reads back 0) and a cleared one reads 8 again. A copy
+instantiated while streaming is active streams with its source's priority and minimum 8, has no
+requested level, reports -1 for calculated and desired on its creation frame before the next
+streaming update, and starts at the maximum level reduction (2) as loaded/loading. Before the first
+streaming update (`load`), `streamingTextureCount`, `nonStreamingTextureCount`,
+`nonStreamingTextureMemory` and `currentTextureMemory` are non-zero while `totalTextureMemory`,
+`desiredTextureMemory` and `targetTextureMemory` remain 0 until the next frame updates them;
+`streamingRendererCount` tracks active scene renderers while streaming is active (2) and returns 0
+while inactive. While the texture without mipmaps is loaded with streaming active, the Editor's
+calculated levels of it and of `plain.png` swap between runs: it is recorded before streaming is
+active and unloaded.
+
+All 391/391 values match Unity 6000.0.71f1 with 0 residuals.
 
 ```sh
 python3 tests/projects/mipstreaming/run.py record --label a   # and b

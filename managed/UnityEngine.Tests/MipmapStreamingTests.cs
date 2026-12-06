@@ -7,26 +7,117 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    /// <summary>Mipmap streaming's texture answers as the Unity 6000.0.71f1 Editor gives them
+    /// <summary>Mipmap streaming's texture answers, per-frame calculation, counters, memory totals,
+    /// budget reduction, and StreamingController as the Unity 6000.0.71f1 Editor gives them
     /// (tests/projects/mipstreaming values.jsonl).</summary>
     public class MipmapStreamingTests
     {
-        static Texture2D Streaming(int size, bool mips = true)
+        static Texture2D Streaming(int size, bool mips = true, int priority = 2)
         {
             var texture = new Texture2D(size, size, TextureFormat.RGBA32, mips);
-            texture.SetStreaming(true, 2);
+            texture.SetStreaming(true, priority);
             return texture;
+        }
+
+        static void StepStreamingFrame()
+        {
+            StreamingManager.Update();
+            TextureStreamingManager.Update();
+        }
+
+        static GameObject MakeQuad(Texture2D texture, Vector3 position, Vector3 scale, Vector2? tiling = null)
+        {
+            var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            go.transform.position = position;
+            go.transform.localScale = scale;
+            var mat = new Material(Shader.Create("Unlit/Texture", 2000)) { mainTexture = texture };
+            if (tiling.HasValue) mat.mainTextureScale = tiling.Value;
+            go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+            return go;
+        }
+
+        static Camera MakeCamera(Vector3 position, int size = 64, float fov = 60f)
+        {
+            var go = new GameObject("streaming_cam", typeof(Camera));
+            go.transform.position = position;
+            var cam = go.GetComponent<Camera>();
+            cam.fieldOfView = fov;
+            cam.targetTexture = new RenderTexture(size, size, 24);
+            return cam;
+        }
+
+        static void DestroyQuad(GameObject go)
+        {
+            if (go == null) return;
+            var mr = go.GetComponent<MeshRenderer>();
+            if (mr != null && mr.sharedMaterial != null) Object.DestroyImmediate(mr.sharedMaterial);
+            Object.DestroyImmediate(go);
+        }
+
+        static void DestroyCamera(Camera cam)
+        {
+            if (cam == null) return;
+            if (cam.targetTexture != null)
+            {
+                var rt = cam.targetTexture;
+                cam.targetTexture = null;
+                Object.DestroyImmediate(rt);
+            }
+            Object.DestroyImmediate(cam.gameObject);
+        }
+
+        sealed class StreamingScope : IDisposable
+        {
+            readonly bool m_Active = QualitySettings.streamingMipmapsActive;
+            readonly float m_Budget = QualitySettings.streamingMipmapsMemoryBudget;
+            readonly int m_Renderers = QualitySettings.streamingMipmapsRenderersPerFrame;
+            readonly int m_Reduction = QualitySettings.streamingMipmapsMaxLevelReduction;
+            readonly bool m_AllCameras = QualitySettings.streamingMipmapsAddAllCameras;
+            readonly int m_Requests = QualitySettings.streamingMipmapsMaxFileIORequests;
+            readonly bool m_ForceLoad = Texture.streamingTextureForceLoadAll;
+            readonly bool m_Discard = Texture.streamingTextureDiscardUnusedMips;
+            readonly int m_MipLimit = QualitySettings.globalTextureMipmapLimit;
+
+            internal StreamingScope()
+            {
+                QualitySettings.streamingMipmapsActive = false;
+                QualitySettings.streamingMipmapsMemoryBudget = 512f;
+                QualitySettings.streamingMipmapsRenderersPerFrame = 512;
+                QualitySettings.streamingMipmapsMaxLevelReduction = 2;
+                QualitySettings.streamingMipmapsAddAllCameras = true;
+                QualitySettings.streamingMipmapsMaxFileIORequests = 1024;
+                Texture.streamingTextureForceLoadAll = false;
+                Texture.streamingTextureDiscardUnusedMips = false;
+                QualitySettings.globalTextureMipmapLimit = 0;
+                TextureStreamingManager.ResetForTest();
+            }
+
+            public void Dispose()
+            {
+                QualitySettings.streamingMipmapsActive = false;
+                QualitySettings.streamingMipmapsMemoryBudget = m_Budget;
+                QualitySettings.streamingMipmapsRenderersPerFrame = m_Renderers;
+                QualitySettings.streamingMipmapsMaxLevelReduction = m_Reduction;
+                QualitySettings.streamingMipmapsAddAllCameras = m_AllCameras;
+                QualitySettings.streamingMipmapsMaxFileIORequests = m_Requests;
+                Texture.streamingTextureForceLoadAll = m_ForceLoad;
+                Texture.streamingTextureDiscardUnusedMips = m_Discard;
+                QualitySettings.globalTextureMipmapLimit = m_MipLimit;
+                QualitySettings.streamingMipmapsActive = m_Active;
+                TextureStreamingManager.ResetForTest();
+            }
         }
 
         [Fact]
         public void ATextureThatDoesNotStreamIgnoresARequestedLevel()
         {
-            // The probe's runtime Texture2D(64, 64, RGBA32, mips): requested/runtime/*.
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var texture = new Texture2D(64, 64, TextureFormat.RGBA32, true);
-            bool active = QualitySettings.streamingMipmapsActive;
             try
             {
                 QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
                 Assert.False(texture.streamingMipmaps);
                 texture.requestedMipmapLevel = 3;
                 texture.minimumMipmapLevel = 2;
@@ -39,7 +130,6 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                QualitySettings.streamingMipmapsActive = active;
                 Object.DestroyImmediate(texture);
             }
         }
@@ -47,7 +137,8 @@ namespace UnityEngine.Tests
         [Fact]
         public void AStreamingTextureWithoutMipmapsKeepsTheLevelsOfOneThatDoesNotStream()
         {
-            // load/nomip/*: streams, but minimum -1 and a requested 3 ignored.
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var texture = Streaming(64, mips: false);
             try
             {
@@ -55,8 +146,8 @@ namespace UnityEngine.Tests
                 Assert.Equal(-1, texture.minimumMipmapLevel);
                 texture.requestedMipmapLevel = 3;
                 Assert.Equal(-1, texture.requestedMipmapLevel);
-                // While streaming is active its levels are unmeasured: a notice.
                 QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
                 const string notice = "Texture2D levels of a streaming texture without mipmaps";
                 Unbound.Runtime.Stubs.Forget(notice);
                 Assert.Equal(-1, texture.calculatedMipmapLevel);
@@ -64,7 +155,6 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                QualitySettings.streamingMipmapsActive = false;
                 Object.DestroyImmediate(texture);
             }
         }
@@ -72,24 +162,22 @@ namespace UnityEngine.Tests
         [Fact]
         public void AStreamingTextureClampsARequestedLevelAndReportsItNotLoaded()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var texture = Streaming(64);
             var tiny = Streaming(4);
-            int reduction = QualitySettings.streamingMipmapsMaxLevelReduction;
             try
             {
                 Assert.Equal(2, texture.streamingMipmapsPriority);
-                // */stream, */big, */tiny minimumMipmapLevel: 8 whatever the size.
                 Assert.Equal(8, texture.minimumMipmapLevel);
                 Assert.Equal(8, tiny.minimumMipmapLevel);
                 Assert.True(texture.IsRequestedMipmapLevelLoaded());
-                // requested/stream: 3 reads back 2 (the reduction); requested/tiny: 3 reads back 2 (its last mip).
                 texture.requestedMipmapLevel = 3;
                 Assert.Equal(2, texture.requestedMipmapLevel);
                 Assert.False(texture.IsRequestedMipmapLevelLoaded());
                 QualitySettings.streamingMipmapsMaxLevelReduction = 5;
                 tiny.requestedMipmapLevel = 3;
                 Assert.Equal(2, tiny.requestedMipmapLevel);
-                // negative/tiny: -4 reads back 0.
                 tiny.requestedMipmapLevel = -4;
                 Assert.Equal(0, tiny.requestedMipmapLevel);
                 Assert.True(tiny.IsRequestedMipmapLevelLoaded());
@@ -98,81 +186,89 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                QualitySettings.streamingMipmapsMaxLevelReduction = reduction;
                 Object.DestroyImmediate(texture);
                 Object.DestroyImmediate(tiny);
             }
         }
 
         [Fact]
-        public void WhileActiveTheCalculatedLevelIsTheReductionAndTheDesiredOneTheRequest()
+        public void WhileActiveUndrawnTexturesCalculateToReductionAndDesiredFollowsRequestOrMinimum()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var big = Streaming(1024);
             var tiny = Streaming(4);
-            bool active = QualitySettings.streamingMipmapsActive;
-            int reduction = QualitySettings.streamingMipmapsMaxLevelReduction;
             try
             {
                 Assert.Equal(-1, big.calculatedMipmapLevel);
                 QualitySettings.streamingMipmapsActive = true;
+                // Before the first streaming update runs, results are not yet populated.
+                Assert.Equal(-1, big.calculatedMipmapLevel);
+                Assert.Equal(-1, big.desiredMipmapLevel);
+
                 QualitySettings.streamingMipmapsMaxLevelReduction = 5;
-                Unbound.Runtime.Stubs.Forget("Texture2D.calculatedMipmapLevel");
+                StepStreamingFrame();
                 // reduction5/big, reduction5/tiny: 5 for both (not clamped to tiny's last mip).
                 Assert.Equal(5, big.calculatedMipmapLevel);
                 Assert.Equal(5, tiny.calculatedMipmapLevel);
                 Assert.Equal(5, big.desiredMipmapLevel);
-                // requested/big: a request of 0 is the desired level; the calculated one keeps 5.
+                // requested/big: a request of 0 is the desired level; calculated keeps 5.
                 big.requestedMipmapLevel = 0;
+                StepStreamingFrame();
                 Assert.Equal(0, big.desiredMipmapLevel);
                 Assert.Equal(5, big.calculatedMipmapLevel);
-                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "Texture2D.calculatedMipmapLevel");
-                // minimum0*, minimum1request0: a minimum under the calculated level caps it; a request
-                // is the desired level whatever the minimum.
+                // minimum0*, minimum1request0: minimum caps calculated; request overrides minimum.
                 big.ClearRequestedMipmapLevel();
                 QualitySettings.streamingMipmapsMaxLevelReduction = 2;
                 big.minimumMipmapLevel = 0;
+                StepStreamingFrame();
                 Assert.Equal(0, big.desiredMipmapLevel);
                 big.requestedMipmapLevel = 1;
+                StepStreamingFrame();
                 Assert.Equal(1, big.desiredMipmapLevel);
                 big.minimumMipmapLevel = 1;
                 big.requestedMipmapLevel = 0;
+                StepStreamingFrame();
                 Assert.Equal(0, big.desiredMipmapLevel);
                 Assert.Equal(2, big.calculatedMipmapLevel);
-                // minimumCleared, minimum3, minimumNegative: a clear gives 8 back; a set minimum is
-                // clamped to 0 and the reduction.
+                // minimumCleared, minimum3, minimumNegative.
                 big.ClearRequestedMipmapLevel();
                 big.ClearMinimumMipmapLevel();
+                StepStreamingFrame();
                 Assert.Equal(8, big.minimumMipmapLevel);
                 Assert.Equal(2, big.desiredMipmapLevel);
                 big.minimumMipmapLevel = 3;
+                StepStreamingFrame();
                 Assert.Equal(2, big.minimumMipmapLevel);
                 Assert.Equal(2, big.desiredMipmapLevel);
                 big.minimumMipmapLevel = -1;
+                StepStreamingFrame();
                 Assert.Equal(0, big.minimumMipmapLevel);
                 Assert.Equal(0, big.desiredMipmapLevel);
             }
             finally
             {
-                QualitySettings.streamingMipmapsActive = active;
-                QualitySettings.streamingMipmapsMaxLevelReduction = reduction;
                 Object.DestroyImmediate(big);
                 Object.DestroyImmediate(tiny);
             }
         }
 
         [Fact]
-        public void ACopyStreamsWithoutTheRequestAndReportsItsSourcesLevelAsLoaded()
+        public void ACopyCreatedWhileActiveStartsAtMaxReductionAndCalculatesNextFrame()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var texture = Streaming(64);
             texture.Apply();
-            bool active = QualitySettings.streamingMipmapsActive;
             Texture2D copy = null;
             try
             {
                 QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
                 texture.requestedMipmapLevel = 2;
+                StepStreamingFrame();
                 copy = Object.Instantiate(texture);
-                // requested/copy/*.
+                // requested/copy/* on the frame of creation: no calculated/desired yet, loaded == maxReduction.
                 Assert.True(copy.streamingMipmaps);
                 Assert.Equal(2, copy.streamingMipmapsPriority);
                 Assert.Equal(-1, copy.requestedMipmapLevel);
@@ -182,17 +278,13 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, copy.loadedMipmapLevel);
                 Assert.Equal(2, copy.loadingMipmapLevel);
                 Assert.True(copy.IsRequestedMipmapLevelLoaded());
-                // A copy of the copy: unmeasured, a notice.
-                const string notice = "Texture2D.loadedMipmapLevel of a copy";
-                Unbound.Runtime.Stubs.Forget(notice);
-                var second = Object.Instantiate(copy);
-                Assert.Equal(2, second.loadedMipmapLevel);
-                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == notice);
-                Object.DestroyImmediate(second);
+                // After the next frame, the copy participates in streaming calculation.
+                StepStreamingFrame();
+                Assert.Equal(2, copy.calculatedMipmapLevel);
+                Assert.Equal(2, copy.desiredMipmapLevel);
             }
             finally
             {
-                QualitySettings.streamingMipmapsActive = active;
                 Object.DestroyImmediate(texture);
                 if (copy != null) Object.DestroyImmediate(copy);
             }
@@ -201,15 +293,11 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheStreamingSettingsAreReadFromTheQualityLevel()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
             var levels = QualitySettings.s_LevelSettings;
             int level = QualitySettings.GetQualityLevel();
             var names = QualitySettings.names;
-            bool active = QualitySettings.streamingMipmapsActive;
-            float budget = QualitySettings.streamingMipmapsMemoryBudget;
-            int renderers = QualitySettings.streamingMipmapsRenderersPerFrame;
-            int reduction = QualitySettings.streamingMipmapsMaxLevelReduction;
-            bool cameras = QualitySettings.streamingMipmapsAddAllCameras;
-            int requests = QualitySettings.streamingMipmapsMaxFileIORequests;
             static JsonElement J(object value) => JsonSerializer.SerializeToElement(value);
             try
             {
@@ -236,12 +324,306 @@ namespace UnityEngine.Tests
                 QualitySettings.s_LevelSettings = levels;
                 QualitySettings.Internal_SetNames(names);
                 QualitySettings.SetQualityLevel(level);
-                QualitySettings.streamingMipmapsActive = active;
-                QualitySettings.streamingMipmapsMemoryBudget = budget;
-                QualitySettings.streamingMipmapsRenderersPerFrame = renderers;
-                QualitySettings.streamingMipmapsMaxLevelReduction = reduction;
-                QualitySettings.streamingMipmapsAddAllCameras = cameras;
-                QualitySettings.streamingMipmapsMaxFileIORequests = requests;
+            }
+        }
+
+        [Fact]
+        public void DrawnQuadCalculatedMipMatchesProbeAndRespondsToDistanceScaleTilingAndCameras()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64, mips: true, priority: 2);
+            var quad = MakeQuad(tex, new Vector3(-1f, 0f, 0f), Vector3.one);
+            var cam = MakeCamera(new Vector3(0f, 0f, -5f), size: 64, fov: 60f);
+            Camera closeCam = null;
+            try
+            {
+                QualitySettings.streamingMipmapsMaxLevelReduction = 5;
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                // Exact probe geometry: 64x64 texture on 1x1 quad at (-1,0,0), camera at (0,0,-5),
+                // fov 60, 64x64 RT -> calculatedMipmapLevel == 2.
+                Assert.Equal(2, tex.calculatedMipmapLevel);
+                Assert.Equal(2, tex.desiredMipmapLevel);
+
+                // Moving camera close reduces calculated mip level to 0.
+                cam.transform.position = new Vector3(-1f, 0f, -0.5f);
+                StepStreamingFrame();
+                Assert.Equal(0, tex.calculatedMipmapLevel);
+
+                // Moving camera far away increases calculated mip level up to maxReduction.
+                cam.transform.position = new Vector3(0f, 0f, -50f);
+                StepStreamingFrame();
+                Assert.Equal(5, tex.calculatedMipmapLevel);
+
+                // Increasing renderer scale increases world UV area -> lower mip level.
+                quad.transform.localScale = new Vector3(16f, 16f, 1f);
+                StepStreamingFrame();
+                Assert.True(tex.calculatedMipmapLevel < 5);
+
+                // Increasing material texture tiling shrinks UV area per unit -> higher mip level.
+                int beforeTiling = tex.calculatedMipmapLevel;
+                quad.GetComponent<MeshRenderer>().sharedMaterial.mainTextureScale = new Vector2(8f, 8f);
+                StepStreamingFrame();
+                Assert.True(tex.calculatedMipmapLevel > beforeTiling);
+
+                // A second closer camera wins the minimum mip level.
+                quad.transform.localScale = Vector3.one;
+                quad.GetComponent<MeshRenderer>().sharedMaterial.mainTextureScale = Vector2.one;
+                closeCam = MakeCamera(new Vector3(-1f, 0f, -0.5f), size: 64, fov: 60f);
+                StepStreamingFrame();
+                Assert.Equal(0, tex.calculatedMipmapLevel);
+            }
+            finally
+            {
+                DestroyCamera(closeCam);
+                DestroyCamera(cam);
+                DestroyQuad(quad);
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void StreamingControllerBiasAddAllCamerasAndPreloadingControlStreaming()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64);
+            var quad = MakeQuad(tex, new Vector3(-1f, 0f, 0f), Vector3.one);
+            var cam = MakeCamera(new Vector3(0f, 0f, -5f), size: 64, fov: 60f);
+            try
+            {
+                QualitySettings.streamingMipmapsMaxLevelReduction = 5;
+                QualitySettings.streamingMipmapsAddAllCameras = false;
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                // With AddAllCameras = false and no StreamingController, camera is ignored.
+                Assert.Equal(5, tex.calculatedMipmapLevel);
+
+                // Adding StreamingController includes the camera and applies its bias.
+                var ctrl = cam.gameObject.AddComponent<StreamingController>();
+                StepStreamingFrame();
+                Assert.Equal(2, tex.calculatedMipmapLevel);
+
+                ctrl.streamingMipmapBias = 2f;
+                StepStreamingFrame();
+                Assert.Equal(4, tex.calculatedMipmapLevel);
+
+                ctrl.streamingMipmapBias = -2f;
+                StepStreamingFrame();
+                Assert.Equal(0, tex.calculatedMipmapLevel);
+
+                // Preloading keeps a disabled camera streaming until canceled.
+                ctrl.streamingMipmapBias = 0f;
+                cam.enabled = false;
+                StepStreamingFrame();
+                Assert.Equal(5, tex.calculatedMipmapLevel);
+
+                ctrl.SetPreloading(10f);
+                Assert.True(ctrl.IsPreloading());
+                StepStreamingFrame();
+                Assert.Equal(2, tex.calculatedMipmapLevel);
+
+                ctrl.CancelPreloading();
+                Assert.False(ctrl.IsPreloading());
+                StepStreamingFrame();
+                Assert.Equal(5, tex.calculatedMipmapLevel);
+            }
+            finally
+            {
+                DestroyCamera(cam);
+                DestroyQuad(quad);
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void CountersAndMemoryTotalsFollowLazyInitAndActiveLifecycle()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var stream = Streaming(64);
+            var plain = new Texture2D(64, 64, TextureFormat.RGBA32, true);
+            GameObject q1 = null, q2 = null;
+            try
+            {
+                // Stage "load": before first Update(), total/desired/target are 0 while
+                // counts, nonStreamingTextureMemory and currentTextureMemory trigger lazy init.
+                Assert.True(Texture.streamingTextureCount > 0);
+                Assert.True(Texture.nonStreamingTextureCount > 0);
+                Assert.Equal(0UL, Texture.streamingRendererCount);
+                Assert.Equal(0UL, Texture.totalTextureMemory);
+                Assert.Equal(0UL, Texture.desiredTextureMemory);
+                Assert.Equal(0UL, Texture.targetTextureMemory);
+                Assert.True(Texture.currentTextureMemory > 0);
+                Assert.True(Texture.nonStreamingTextureMemory > 0);
+                Assert.Equal(0UL, Texture.streamingTextureLoadingCount);
+                Assert.Equal(0UL, Texture.streamingTexturePendingLoadCount);
+
+                // Stage "viewed" (still inactive, after Update()): total/desired/target populated.
+                q1 = MakeQuad(stream, new Vector3(-1f, 0f, 0f), Vector3.one);
+                q2 = MakeQuad(plain, new Vector3(1f, 0f, 0f), Vector3.one);
+                StepStreamingFrame();
+                Assert.Equal(0UL, Texture.streamingRendererCount);
+                Assert.True(Texture.totalTextureMemory > 0);
+                Assert.Equal(Texture.totalTextureMemory, Texture.desiredTextureMemory);
+                Assert.Equal(Texture.totalTextureMemory, Texture.targetTextureMemory);
+                Assert.True(Texture.totalTextureMemory > Texture.nonStreamingTextureMemory);
+
+                // Stage "active": scene renderers counted.
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                Assert.True(Texture.streamingRendererCount >= 2UL);
+                ulong activeRenderers = Texture.streamingRendererCount;
+
+                // Disabling a renderer decrements streamingRendererCount.
+                q2.GetComponent<MeshRenderer>().enabled = false;
+                Assert.Equal(activeRenderers - 1UL, Texture.streamingRendererCount);
+                q2.GetComponent<MeshRenderer>().enabled = true;
+                Assert.Equal(activeRenderers, Texture.streamingRendererCount);
+
+                // Stage "cleared": inactive again -> streamingRendererCount back to 0, memory > 0.
+                QualitySettings.streamingMipmapsActive = false;
+                StepStreamingFrame();
+                Assert.Equal(0UL, Texture.streamingRendererCount);
+                Assert.True(Texture.totalTextureMemory > 0);
+                Assert.True(Texture.currentTextureMemory > 0);
+                Assert.True(Texture.desiredTextureMemory > 0);
+                Assert.True(Texture.targetTextureMemory > 0);
+
+                // Destroying the streaming texture reduces streamingTextureCount and totalTextureMemory.
+                ulong countBefore = Texture.streamingTextureCount;
+                ulong totalBefore = Texture.totalTextureMemory;
+                Object.DestroyImmediate(stream);
+                stream = null;
+                StepStreamingFrame();
+                Assert.Equal(countBefore - 1UL, Texture.streamingTextureCount);
+                Assert.True(Texture.totalTextureMemory < totalBefore);
+            }
+            finally
+            {
+                DestroyQuad(q1);
+                DestroyQuad(q2);
+                if (stream != null) Object.DestroyImmediate(stream);
+                Object.DestroyImmediate(plain);
+            }
+        }
+
+        [Fact]
+        public void BudgetReductionRespectsPriorityDiscardUnusedMipsAndForceLoadAll()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            // Two 1024x1024 RGBA32 mipmapped textures (~5.33 MB each).
+            var highPrio = Streaming(1024, mips: true, priority: 10);
+            var lowPrio = Streaming(1024, mips: true, priority: -5);
+            try
+            {
+                QualitySettings.streamingMipmapsMaxLevelReduction = 4;
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                // Within default 512 MB budget, RetainExistingMips keeps both at mip 0.
+                Assert.Equal(0, highPrio.loadedMipmapLevel);
+                Assert.Equal(0, lowPrio.loadedMipmapLevel);
+
+                // Enabling DiscardUnusedMips drops undrawn textures to desired (4).
+                ulong uploadsBefore = Texture.streamingMipmapUploadCount;
+                Texture.streamingTextureDiscardUnusedMips = true;
+                StepStreamingFrame();
+                Assert.Equal(4, highPrio.loadedMipmapLevel);
+                Assert.Equal(4, lowPrio.loadedMipmapLevel);
+                Assert.True(Texture.streamingMipmapUploadCount >= uploadsBefore + 2UL);
+
+                // Request mip 0 on both with a tight budget (~6 MB, enough for one 1024x1024 + reduced second).
+                Texture.streamingTextureDiscardUnusedMips = false;
+                highPrio.requestedMipmapLevel = 0;
+                lowPrio.requestedMipmapLevel = 0;
+                ulong nonStreamMb = (Texture.nonStreamingTextureMemory / (1024UL * 1024UL)) + 1UL;
+                QualitySettings.streamingMipmapsMemoryBudget = nonStreamMb + 6f;
+                StepStreamingFrame();
+                Assert.Equal(0, highPrio.loadedMipmapLevel);
+                Assert.True(lowPrio.loadedMipmapLevel > 0);
+                Assert.True(Texture.targetTextureMemory <= Texture.desiredTextureMemory);
+
+                // ForceLoadAll restores largest mip levels on all streaming textures.
+                Texture.streamingTextureForceLoadAll = true;
+                StepStreamingFrame();
+                Assert.Equal(0, highPrio.loadedMipmapLevel);
+                Assert.Equal(0, lowPrio.loadedMipmapLevel);
+            }
+            finally
+            {
+                Object.DestroyImmediate(highPrio);
+                Object.DestroyImmediate(lowPrio);
+            }
+        }
+
+        [Fact]
+        public void BatchingAndDegenerateGeometryDoNotBreakCalculation()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var t1 = Streaming(64);
+            var t2 = Streaming(64);
+            var q1 = MakeQuad(t1, new Vector3(-1f, 0f, 0f), Vector3.one);
+            var q2 = MakeQuad(t2, new Vector3(1f, 0f, 0f), Vector3.one);
+            var cam = MakeCamera(new Vector3(0f, 0f, -5f), size: 64, fov: 60f);
+            // Zero-area / degenerate mesh control on a third renderer.
+            var degenGo = new GameObject("degen", typeof(MeshFilter), typeof(MeshRenderer));
+            var degenMesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.zero, Vector3.zero },
+                uv = new[] { Vector2.zero, Vector2.zero, Vector2.zero },
+                triangles = new[] { 0, 1, 2 },
+            };
+            degenGo.GetComponent<MeshFilter>().sharedMesh = degenMesh;
+            var degenMat = new Material(Shader.Create("Unlit/Texture", 2000)) { mainTexture = t2, mainTextureScale = Vector2.zero };
+            degenGo.GetComponent<MeshRenderer>().sharedMaterial = degenMat;
+            try
+            {
+                QualitySettings.streamingMipmapsMaxLevelReduction = 5;
+                QualitySettings.streamingMipmapsRenderersPerFrame = 1;
+                QualitySettings.streamingMipmapsActive = true;
+                // Step enough frames to complete a full renderer cycle with batch size 1.
+                for (int i = 0; i < 6; i++) StepStreamingFrame();
+                Assert.Equal(2, t1.calculatedMipmapLevel);
+                Assert.Equal(2, t2.calculatedMipmapLevel);
+            }
+            finally
+            {
+                DestroyCamera(cam);
+                DestroyQuad(q1);
+                DestroyQuad(q2);
+                Object.DestroyImmediate(degenMat);
+                Object.DestroyImmediate(degenMesh);
+                Object.DestroyImmediate(degenGo);
+                Object.DestroyImmediate(t1);
+                Object.DestroyImmediate(t2);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsFallbackNotices()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64);
+            try
+            {
+                QualitySettings.streamingMipmapsActive = true;
+                Unbound.Runtime.Stubs.Forget("Texture2D.calculatedMipmapLevel");
+                Unbound.Runtime.Stubs.Forget("Texture.totalTextureMemory");
+                Unbound.Runtime.Stubs.Forget("UnityEngine.Texture.streamingRendererCount");
+                Assert.Equal(2, tex.calculatedMipmapLevel);
+                Assert.Equal(0UL, Texture.totalTextureMemory);
+                Assert.Equal(0UL, Texture.streamingRendererCount);
+                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "Texture2D.calculatedMipmapLevel");
+                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "Texture.totalTextureMemory");
+                Assert.Contains(Unbound.Runtime.Stubs.HitReport(), h => h.Key == "UnityEngine.Texture.streamingRendererCount");
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
             }
         }
     }

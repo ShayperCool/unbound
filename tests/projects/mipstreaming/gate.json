@@ -4,7 +4,14 @@
   ],
   "summary": "mipstreaming: .*",
   "engine_paths": [
+    "managed/UnityEngine/Graphics/TextureStreamingManager.cs",
+    "managed/UnityEngine/Graphics/StreamingController.cs",
     "managed/UnityEngine/Graphics/Texture2D.Streaming.cs",
+    "managed/UnityEngine/Graphics/Texture.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/Renderer.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
     "tests/projects/mipstreaming/"
   ]
 }
