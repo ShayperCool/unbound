@@ -204,27 +204,30 @@ namespace UnityEngine
             if (Compat.UncreatedObjectWrappersMeasured && m_Ptr == IntPtr.Zero) throw new NullReferenceException();
         }
 
+        internal AsyncOperationState TryGetStateOrFallback() =>
+            AsyncOperationHandles.Find(m_Ptr) ?? (!Compat.UncreatedObjectWrappersMeasured && s_UnmeasuredFallback.TryGetValue(this, out var s) ? s : null);
+
         internal bool IsDoneInternal
         {
-            get => TryGetState()?.IsDone ?? (!Compat.UncreatedObjectWrappersMeasured && s_UnmeasuredFallback.TryGetValue(this, out var s) && s.IsDone);
+            get => TryGetStateOrFallback()?.IsDone ?? false;
             set => RequireState().IsDone = value;
         }
 
         internal float ProgressInternal
         {
-            get => TryGetState()?.Progress ?? 0f;
+            get => TryGetStateOrFallback()?.Progress ?? 0f;
             set => RequireState().Progress = value;
         }
 
         internal Action OnAllowActivationInternal
         {
-            get => TryGetState()?.OnAllowActivation;
+            get => TryGetStateOrFallback()?.OnAllowActivation;
             set => RequireState().OnAllowActivation = value;
         }
 
         internal CoroutineState WaiterInternal
         {
-            get => TryGetState()?.Waiter;
+            get => TryGetStateOrFallback()?.Waiter;
             set => RequireState().Waiter = value;
         }
 

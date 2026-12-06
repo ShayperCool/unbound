@@ -5,16 +5,6 @@ using UnityEngine;
 
 namespace Unbound.Runtime
 {
-    /// <summary>
-    /// Coroutines with Unity's timing: a routine runs at once until its first yield; `null` and
-    /// unknown values resume after the next Update; WaitForSeconds as <see cref="FrameTimedWait"/>
-    /// says (checked after Update); WaitForFixedUpdate after the physics step; WaitForEndOfFrame after rendering; a
-    /// Coroutine or nested IEnumerator when it finishes, in the next frame at the earliest when it
-    /// ends without waiting; AsyncOperation when done (the first routine to yield a running one
-    /// as it completes, the others after the next Update); a CustomYieldInstruction when keepWaiting
-    /// turns false, checked when yielded and then each frame, in the next frame at the earliest. Routines stop when their behaviour is
-    /// destroyed or its GameObject deactivated, not when the behaviour is disabled.
-    /// </summary>
     /// <summary>Runtime state for a started coroutine, referenced by <see cref="Coroutine.m_Ptr"/>.</summary>
     internal sealed class CoroutineState
     {
@@ -105,6 +95,16 @@ namespace Unbound.Runtime
         }
     }
 
+    /// <summary>
+    /// Coroutines with Unity's timing: a routine runs at once until its first yield; `null` and
+    /// unknown values resume after the next Update; WaitForSeconds as <see cref="FrameTimedWait"/>
+    /// says (checked after Update); WaitForFixedUpdate after the physics step; WaitForEndOfFrame after rendering; a
+    /// Coroutine or nested IEnumerator when it finishes, in the next frame at the earliest when it
+    /// ends without waiting; AsyncOperation when done (the first routine to yield a running one
+    /// as it completes, the others after the next Update); a CustomYieldInstruction when keepWaiting
+    /// turns false, checked when yielded and then each frame, in the next frame at the earliest. Routines stop when their behaviour is
+    /// destroyed or its GameObject deactivated, not when the behaviour is disabled.
+    /// </summary>
     internal static class Coroutines
     {
         // Runtime packing observed by tests/projects/yieldlayouts and tests/projects/yieldmarshalling;
@@ -327,6 +327,34 @@ namespace Unbound.Runtime
             s_Running.Clear();
             lock (s_HandleLock)
                 s_ByPtr.Clear();
+        }
+
+        internal static double WaitTimeoutClock(WaitTimeoutMode mode) =>
+            mode == WaitTimeoutMode.InGameTime ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
+
+        internal static double ComputeWaitTimeoutDeadline(TimeSpan timeout, Action onTimeout, WaitTimeoutMode timeoutMode)
+        {
+            if (Compat.YieldWrapperMarshallingMeasured)
+            {
+                if (timeoutMode == WaitTimeoutMode.InGameTime && !Application.isPlaying)
+                    throw new ArgumentException("InGameTime mode is not supported in Editor in edit mode", nameof(timeoutMode));
+                if (timeout <= TimeSpan.Zero)
+                    throw new ArgumentException("Timeout must be greater than zero", nameof(timeout));
+                if (onTimeout == null)
+                    throw new ArgumentNullException(nameof(onTimeout), "Timeout callback must be specified");
+                return WaitTimeoutClock(timeoutMode) + timeout.TotalSeconds;
+            }
+            double deadline = WaitTimeoutClock(timeoutMode) + timeout.TotalSeconds;
+            return deadline == -1.0 ? Math.BitDecrement(-1.0) : deadline;
+        }
+
+        internal static bool WaitTimeoutExpired(double maxExecutionTime, WaitTimeoutMode mode, Action onTimeout)
+        {
+            double now = WaitTimeoutClock(mode);
+            bool expired = Compat.YieldWrapperMarshallingMeasured ? now > maxExecutionTime : now >= maxExecutionTime;
+            if (!expired) return false;
+            onTimeout?.Invoke();
+            return true;
         }
     }
 
@@ -580,14 +608,8 @@ namespace UnityEngine
             {
                 if (m_MaxExecutionTime == -1)
                     return !m_Predicate();
-                bool expired = Unbound.Runtime.Compat.YieldWrapperMarshallingMeasured
-                    ? GetTime() > m_MaxExecutionTime
-                    : GetTime() >= m_MaxExecutionTime;
-                if (expired)
-                {
-                    m_TimeoutCallback?.Invoke();
+                if (Unbound.Runtime.Coroutines.WaitTimeoutExpired(m_MaxExecutionTime, m_TimeoutMode, m_TimeoutCallback))
                     return false;
-                }
                 return !m_Predicate();
             }
         }
@@ -600,21 +622,10 @@ namespace UnityEngine
         public WaitUntil(Func<bool> predicate, TimeSpan timeout, Action onTimeout, WaitTimeoutMode timeoutMode = WaitTimeoutMode.Realtime)
             : this(predicate)
         {
-            if (Unbound.Runtime.Compat.YieldWrapperMarshallingMeasured)
-            {
-                if (timeoutMode == WaitTimeoutMode.InGameTime && !Application.isPlaying)
-                    throw new ArgumentException("InGameTime mode is not supported in Editor in edit mode", nameof(timeoutMode));
-                if (timeout <= TimeSpan.Zero)
-                    throw new ArgumentException("Timeout must be greater than zero", nameof(timeout));
-                if (onTimeout == null)
-                    throw new ArgumentNullException(nameof(onTimeout), "Timeout callback must be specified");
-            }
+            m_MaxExecutionTime = Unbound.Runtime.Coroutines.ComputeWaitTimeoutDeadline(timeout, onTimeout, timeoutMode);
             m_TimeoutCallback = onTimeout;
             m_TimeoutMode = timeoutMode;
-            m_MaxExecutionTime = GetTime() + timeout.TotalSeconds;
         }
-
-        double GetTime() => m_TimeoutMode == WaitTimeoutMode.InGameTime ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
     }
 
     public sealed partial class WaitWhile : CustomYieldInstruction
@@ -630,11 +641,8 @@ namespace UnityEngine
             {
                 if (m_MaxExecutionTime == -1)
                     return m_Predicate();
-                if (GetTime() > m_MaxExecutionTime)
-                {
-                    m_TimeoutCallback?.Invoke();
+                if (Unbound.Runtime.Coroutines.WaitTimeoutExpired(m_MaxExecutionTime, m_TimeoutMode, m_TimeoutCallback))
                     return false;
-                }
                 return m_Predicate();
             }
         }
@@ -647,18 +655,10 @@ namespace UnityEngine
         public WaitWhile(Func<bool> predicate, TimeSpan timeout, Action onTimeout, WaitTimeoutMode timeoutMode = WaitTimeoutMode.Realtime)
             : this(predicate)
         {
-            if (timeoutMode == WaitTimeoutMode.InGameTime && !Application.isPlaying)
-                throw new ArgumentException("InGameTime mode is not supported in Editor in edit mode", nameof(timeoutMode));
-            if (timeout <= TimeSpan.Zero)
-                throw new ArgumentException("Timeout must be greater than zero", nameof(timeout));
-            if (onTimeout == null)
-                throw new ArgumentNullException(nameof(onTimeout), "Timeout callback must be specified");
+            m_MaxExecutionTime = Unbound.Runtime.Coroutines.ComputeWaitTimeoutDeadline(timeout, onTimeout, timeoutMode);
             m_TimeoutCallback = onTimeout;
             m_TimeoutMode = timeoutMode;
-            m_MaxExecutionTime = GetTime() + timeout.TotalSeconds;
         }
-
-        double GetTime() => m_TimeoutMode == WaitTimeoutMode.InGameTime ? Time.timeAsDouble : Time.realtimeSinceStartupAsDouble;
     }
 
 }

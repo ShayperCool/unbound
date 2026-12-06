@@ -5,7 +5,6 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Runtime.Serialization;
 using Unbound.Runtime;
 using UnityEngine.Networking;
 using Xunit;
@@ -146,7 +145,7 @@ namespace UnityEngine.Tests
             IntPtr c1Ptr = c1.m_Ptr;
             IntPtr c2Ptr = c2.m_Ptr;
             IntPtr buf = Marshal.AllocHGlobal(32);
-            var clone = (Coroutine)FormatterServices.GetUninitializedObject(typeof(Coroutine));
+            var clone = (Coroutine)RuntimeHelpers.GetUninitializedObject(typeof(Coroutine));
             GC.SuppressFinalize(clone);
             try
             {
@@ -165,7 +164,7 @@ namespace UnityEngine.Tests
             }
 
             // Zero-constructed Coroutine is a safe no-op; null throws NullReferenceException.
-            var zero = (Coroutine)FormatterServices.GetUninitializedObject(typeof(Coroutine));
+            var zero = (Coroutine)RuntimeHelpers.GetUninitializedObject(typeof(Coroutine));
             GC.SuppressFinalize(zero);
             runner.StopCoroutine(zero);
             Assert.Throws<NullReferenceException>(() => runner.StopCoroutine((Coroutine)null));
@@ -349,13 +348,14 @@ namespace UnityEngine.Tests
             var ex4 = Assert.Throws<ArgumentNullException>(() => new WaitWhile(() => true, TimeSpan.FromSeconds(1), null));
             Assert.Equal("onTimeout", ex4.ParamName);
 
-            if (!Application.isPlaying)
+            EditorSession.AsEditMode(() =>
             {
+                Assert.False(Application.isPlaying);
                 var exEdit1 = Assert.Throws<ArgumentException>(() => new WaitUntil(() => false, TimeSpan.FromSeconds(1), () => { }, WaitTimeoutMode.InGameTime));
                 Assert.Equal("timeoutMode", exEdit1.ParamName);
                 var exEdit2 = Assert.Throws<ArgumentException>(() => new WaitWhile(() => true, TimeSpan.FromSeconds(1), () => { }, WaitTimeoutMode.InGameTime));
                 Assert.Equal("timeoutMode", exEdit2.ParamName);
-            }
+            });
 
             // Timeout expiry skips predicate and fires callback; non-expired completion skips callback.
             int firedUntil = 0, predUntil = 0;
@@ -379,6 +379,45 @@ namespace UnityEngine.Tests
             var wwDone = new WaitWhile(() => false, TimeSpan.FromSeconds(60), () => notFired++, WaitTimeoutMode.Realtime);
             Assert.False(wwDone.keepWaiting);
             Assert.Equal(0, notFired);
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsLegacyWaitTimeoutsAndBareAsyncOperationWaiterOrder()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            Time.s_Time = 0.0;
+
+            // Unmeasured release skips 6000.0 timeout validation on both WaitUntil and WaitWhile,
+            // and negative timeouts that sum to -1 do not collide with the no-timeout sentinel.
+            var wuZero = new WaitUntil(() => false, TimeSpan.Zero, null, WaitTimeoutMode.InGameTime);
+            var wwZero = new WaitWhile(() => true, TimeSpan.Zero, null, WaitTimeoutMode.InGameTime);
+            Assert.False(wuZero.keepWaiting);
+            Assert.False(wwZero.keepWaiting);
+
+            int wuNegFired = 0, wwNegFired = 0;
+            var wuNeg = new WaitUntil(() => false, TimeSpan.FromSeconds(-1), () => wuNegFired++, WaitTimeoutMode.InGameTime);
+            var wwNeg = new WaitWhile(() => true, TimeSpan.FromSeconds(-1), () => wwNegFired++, WaitTimeoutMode.InGameTime);
+            Assert.False(wuNeg.keepWaiting);
+            Assert.False(wwNeg.keepWaiting);
+            Assert.Equal(1, wuNegFired);
+            Assert.Equal(1, wwNegFired);
+
+            // Two coroutines yielding a bare new AsyncOperation() on an unmeasured release must
+            // preserve the first waiter so Complete() resumes the first coroutine first.
+            var runner = CreateRunner("Runner");
+            var bare = new AsyncOperation();
+            var log = new List<string>();
+            IEnumerator WaitFor(string name)
+            {
+                yield return bare;
+                log.Add(name);
+            }
+            runner.StartCoroutine(WaitFor("first"));
+            runner.StartCoroutine(WaitFor("second"));
+            bare.Complete();
+            Assert.Equal(new[] { "first" }, log);
+            NextFrame();
+            Assert.Equal(new[] { "first", "second" }, log);
         }
     }
 }
