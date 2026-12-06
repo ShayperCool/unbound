@@ -214,15 +214,18 @@ namespace Unbound.Runtime
         /// already there (Component, Behaviour and Transform bases, and the engine types an object
         /// holds one of, a second RectTransform: measured family); a 2D effector; a DisallowMultipleComponent class; another
         /// engine limit (ConstantForce, audio filters).</summary>
-        internal enum DuplicateKind { None, AlreadyAdded, Effector, DisallowMultiple, OtherLimit }
+        internal enum DuplicateKind { None, AlreadyAdded, Effector, BodyTerrainConflict, DisallowMultiple, OtherLimit }
 
         /// <summary>Shared uniqueness check used by <see cref="Duplicate"/> (AddComponent /
         /// ObjectFactory) and <see cref="Conflicts"/> (PrefabInstance m_AddedComponents conflict
-        /// resolution): unique engine types, ConstantForce, audio filters, Effector2D, and every
-        /// ancestor declaring <see cref="DisallowMultipleComponent"/>.</summary>
+        /// resolution): unique engine types, ConstantForce, audio filters, Effector2D,
+        /// TerrainCollider vs Rigidbody/ArticulationBody, and every ancestor declaring
+        /// <see cref="DisallowMultipleComponent"/>.</summary>
         static DuplicateKind ConflictKind(Type existing, Type candidate)
         {
             if (existing == null || candidate == null) return DuplicateKind.None;
+            if (Compat.ArticulationPhysicsMeasured && IsTerrainBodyConflict(existing, candidate))
+                return DuplicateKind.BodyTerrainConflict;
             if (Compat.ComponentFactoryEligibilityMeasured
                 && (candidate == typeof(Component) || candidate == typeof(Behaviour) || candidate == typeof(Transform) || candidate == typeof(RectTransform)
                     || Compat.NativeComponentIsUnique(candidate))
@@ -243,6 +246,15 @@ namespace Unbound.Runtime
                 if (t.IsAssignableFrom(existing) && t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
                     return DuplicateKind.DisallowMultiple;
             return DuplicateKind.None;
+        }
+
+        static bool IsTerrainBodyConflict(Type a, Type b)
+        {
+            bool aTerrain = typeof(TerrainCollider).IsAssignableFrom(a);
+            bool bTerrain = typeof(TerrainCollider).IsAssignableFrom(b);
+            if (aTerrain == bTerrain) return false;
+            var other = aTerrain ? b : a;
+            return typeof(ArticulationBody).IsAssignableFrom(other) || typeof(Rigidbody).IsAssignableFrom(other);
         }
 
         /// <summary>Whether <paramref name="candidate"/> conflicts with an <paramref name="existing"/>
@@ -278,8 +290,10 @@ namespace Unbound.Runtime
         internal static string DuplicateMessage(GameObject go, Type type, DuplicateKind kind, Component existing) => kind switch
         {
             DuplicateKind.AlreadyAdded => $"Can't add component '{type.Name}' to {go.name} because such a component is already added to the game object!",
-            // A second 2D effector conflicts with the first (tests/projects/uniquecomponents).
+            // A second 2D effector or a TerrainCollider + Rigidbody/ArticulationBody pair conflicts (tests/projects/uniquecomponents, jointprojection articulation-nonconvex).
             DuplicateKind.Effector when Compat.ComponentFactoryEligibilityMeasured =>
+                $"Can't add component '{type.Name}' to {go.name} because it conflicts with the existing '{existing.GetType().Name}' derived component!",
+            DuplicateKind.BodyTerrainConflict =>
                 $"Can't add component '{type.Name}' to {go.name} because it conflicts with the existing '{existing.GetType().Name}' derived component!",
             _ => $"The component '{type.Name}' can't be added to '{go.name}' because it already contains the same component ({existing.GetType().Name}).",
         };

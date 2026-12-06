@@ -76,6 +76,10 @@ namespace Unbound.Box3D
             Quaternion parentRotation, Vector3 childPosition, Quaternion childRotation);
 
         [LibraryImport(Library)]
+        internal static partial void ua3_articulation_joint_configure(ulong handle, int jointType, uint motions,
+            ArticulationDriveDef* drives, float maxJointVelocity, float jointFriction);
+
+        [LibraryImport(Library)]
         internal static partial void ua3_articulation_joint_drives(ulong handle, int jointType, uint motions,
             ArticulationDriveDef* drives, float maxJointVelocity);
 

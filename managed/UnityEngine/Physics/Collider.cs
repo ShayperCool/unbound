@@ -190,6 +190,12 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_isTrigger"); return m_IsTrigger; }
             set
             { MainThreadCheck.Check("set_isTrigger");
+                if (Compat.ArticulationPhysicsMeasured && value && this is MeshCollider mc && !mc.m_Convex)
+                {
+                    Debug.LogError(MeshCollider.ConcaveTriggerError, this);
+                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                    return;
+                }
                 if (m_IsTrigger == value) return;
                 m_IsTrigger = value;
                 ShapeChanged(geometryChanged: false);
@@ -204,7 +210,7 @@ namespace UnityEngine
                 if (m_Registered)
                 {
                     W.Flush();
-                    return m_AttachedBody;
+                    return Compat.ArticulationPhysicsMeasured ? (m_Shape != 0 ? m_AttachedBody : null) : m_AttachedBody;
                 }
                 return W.AuthoredColliderBody(this) as Rigidbody;
             }
@@ -352,6 +358,10 @@ namespace UnityEngine
                         b.SetMinMax(box.Lower, box.Upper);
                         return b;
                     }
+                    if (Compat.ArticulationPhysicsMeasured &&
+                        ((this is MeshCollider mc && !mc.m_Convex && (m_AttachedArticulation != null || (m_AttachedBody != null && !m_AttachedBody.m_IsKinematic)))
+                         || (this is TerrainCollider && (m_AttachedArticulation != null || m_AttachedBody != null))))
+                        return new Bounds(Vector3.zero, Vector3.zero);
                 }
                 var local = LocalBounds();
                 var m = transform.localToWorldMatrix;
@@ -701,11 +711,13 @@ namespace UnityEngine
     [global::UnityEngine.@RequireComponent(typeof(global::UnityEngine.Transform))] [ClassId(64)]
     public partial class MeshCollider : Collider
     {
+        internal const string ConcaveTriggerError = "Triggers on concave MeshColliders are not supported";
         internal Mesh m_Mesh;
         internal bool m_Convex;
         internal MeshColliderCookingOptions m_CookingOptions = (MeshColliderCookingOptions)30;
         bool m_WarnedDynamic;
         bool m_WarnedArticulation;
+        Mesh m_WarnedArticulationMesh;
 
         public MeshCollider() { }
 
@@ -762,6 +774,12 @@ namespace UnityEngine
             get => m_Convex;
             set
             {
+                if (Compat.ArticulationPhysicsMeasured && !value && m_IsTrigger)
+                {
+                    Debug.LogError(ConcaveTriggerError, this);
+                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                    return;
+                }
                 if (m_Convex != value && Compat.ColliderLifetimeMeasured) m_StaticActorDirty = true;
                 m_Convex = value;
                 ShapeChanged();
@@ -821,9 +839,10 @@ namespace UnityEngine
             if (source == null || source.Length == 0) return 0;
             if (!m_Convex && m_AttachedArticulation != null)
             {
-                if (!m_WarnedArticulation)
+                if (!m_WarnedArticulation || (Compat.ArticulationPhysicsMeasured && !ReferenceEquals(m_WarnedArticulationMesh, mesh)))
                 {
                     m_WarnedArticulation = true;
+                    m_WarnedArticulationMesh = mesh;
                     Debug.LogError(ConcaveUnsupportedMessage(mesh,
                         "Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders."), this);
                 }

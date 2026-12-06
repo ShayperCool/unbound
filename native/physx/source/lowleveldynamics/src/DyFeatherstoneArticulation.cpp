@@ -238,13 +238,13 @@ namespace Dy
 	void ArticulationJointCore::setJointPose(ArticulationJointCoreData& jointDatum, SpatialSubspaceMatrix& motionMatrix, bool forceUpdate,
 		PxQuat& relativeQuat)
 	{
-		if (dirtyFlag & ArticulationJointCoreDirtyFlag::ePOSE || forceUpdate)
+		if ((dirtyFlag & (ArticulationJointCoreDirtyFlag::ePOSE | ArticulationJointCoreDirtyFlag::eJOINT_TYPE)) || forceUpdate)
 		{
 			relativeQuat = (childPose.q * (parentPose.q.getConjugate())).getNormalized();
 
 			jointDatum.computeMotionMatrix(this, motionMatrix);
 
-			dirtyFlag &= ~ArticulationJointCoreDirtyFlag::ePOSE;
+			dirtyFlag &= ~(ArticulationJointCoreDirtyFlag::ePOSE | ArticulationJointCoreDirtyFlag::eJOINT_TYPE);
 		}
 	}
 
@@ -3243,6 +3243,7 @@ namespace Dy
 			const PxU32 linkCount = data.getLinkCount();
 
 			PxU8 totalDof = 0;
+			PxU32 totalLocks = 0;
 			bool hasSphericalJoint = false;
 
 			for (PxU32 linkID = 1; linkID < linkCount; ++linkID)
@@ -3253,8 +3254,9 @@ namespace Dy
 				ArticulationJointTargetData& jointTranDatum = jointTranData[linkID];
 				
 				PX_CHECK_AND_RETURN(joint->jointType != PxArticulationJointType::eUNDEFINED, "FeatherstoneArticulation::jcalc application need to define valid joint type and motion");
+				const bool motionOrTypeDirty = bool(joint->dirtyFlag & (ArticulationJointCoreDirtyFlag::eMOTION | ArticulationJointCoreDirtyFlag::eJOINT_TYPE));
 				jointDatum.computeJointDof(joint, forceUpdate);
-				joint->setJointPose(jointDatum, data.mMotionMatrix[linkID], forceUpdate, mArticulationData.mRelativeQuat[linkID]);
+				joint->setJointPose(jointDatum, data.mMotionMatrix[linkID], forceUpdate || motionOrTypeDirty, mArticulationData.mRelativeQuat[linkID]);
 				jointTranDatum.setJointVelocityDrive(joint);
 				jointTranDatum.setJointPoseDrive(joint);
 
@@ -3264,6 +3266,7 @@ namespace Dy
 				jointDatum.jointOffset = totalDof;
 				joint->jointOffset = totalDof;
 				totalDof += jointDatum.dof;
+				totalLocks += jointDatum.lockedAxes;
 			}
 
 			if (totalDof != mArticulationData.getDofs())
@@ -3271,6 +3274,7 @@ namespace Dy
 				mArticulationData.resizeJointData(totalDof);
 				mArticulationData.setDofs(totalDof);
 			}
+			mArticulationData.setLocks(totalLocks);
 
 			mHasSphericalJoint = hasSphericalJoint;
 

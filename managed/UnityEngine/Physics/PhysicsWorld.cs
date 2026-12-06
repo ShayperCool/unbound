@@ -714,7 +714,7 @@ namespace Unbound.Runtime
                 var owner = FindRigidbody(c);
                 if (owner != null && owner.m_Body == 0) CreateBody(owner);
                 // By reference: a destroyed body is "null" to Unity's operators.
-                if (!c.m_ShapeDirty && attachment)
+                if (!c.m_ShapeDirty && attachment && !(Compat.ArticulationPhysicsMeasured && c.m_Shape == 0 && IsNonConvexCollider(c)))
                 {
                     var art = ArticulationForCollider(c, owner);
                     c.m_ShapeDirty = !ReferenceEquals(art, c.m_AttachedArticulation)
@@ -1239,6 +1239,8 @@ namespace Unbound.Runtime
                     controller.SyncFromTransform();
                     continue;
                 }
+                if (Compat.ArticulationPhysicsMeasured && c.m_Shape == 0 && c.m_StaticBody == 0 && IsNonConvexCollider(c))
+                    continue;
                 var rb = FindRigidbody(c);
                 var art = ArticulationForCollider(c, rb);
                 if (art != null) rb = null;

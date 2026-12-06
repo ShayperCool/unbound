@@ -56,14 +56,35 @@ namespace Unbound.Runtime
             return null;
         }
 
+        static ulong s_NextArticulationOrder;
+        static readonly List<ArticulationBody> s_SortedArticulations = new List<ArticulationBody>();
+        static readonly List<ArticulationBody> s_PendingArticulations = new List<ArticulationBody>();
+
+        static bool IsNonConvexCollider(Collider collider) =>
+            collider is TerrainCollider || (collider is MeshCollider mc && !mc.m_Convex);
+
         internal static void ArticulationHierarchyChanged(Transform moved = null, Transform oldParent = null)
         {
             bool any = Mark(s_Default);
             foreach (var space in s_Locals) any |= Mark(space);
-            if (!any || moved == null || !moved.m_GameObject.ActiveInHierarchyNoThrow) return;
-            var newParent = FindArticulation(moved.m_Parent, registeredOnly: true);
-            if (newParent == null || ReferenceEquals(newParent, FindArticulation(oldParent, registeredOnly: true))) return;
-            MatchSubtreeArticulations(moved, newParent);
+            if (moved != null && moved.m_GameObject.ActiveInHierarchyNoThrow)
+            {
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    // Reparenting a nonconvex collider that already has a live shape (e.g. a static
+                    // MeshCollider or TerrainCollider moving under an ArticulationBody) must rebuild
+                    // it. Colliders without an active shape are left unchanged until toggled or
+                    // re-enabled (matches Unity 6000.0.71f1, articulation-nonconvex */lifecycle-hits).
+                    MarkSubtreeNonConvexCollidersDirty(moved, requireShape: true);
+                    if (any) StampSubtreeLinkOrder(moved);
+                }
+                if (any)
+                {
+                    var newParent = FindArticulation(moved.m_Parent, registeredOnly: true);
+                    if (newParent != null && !ReferenceEquals(newParent, FindArticulation(oldParent, registeredOnly: true)))
+                        MatchSubtreeArticulations(moved, newParent);
+                }
+            }
 
             static bool Mark(Space space)
             {
@@ -71,6 +92,36 @@ namespace Unbound.Runtime
                 space.ArticulationsDirty = space.StructureDirty = true;
                 return true;
             }
+        }
+
+        static void StampSubtreeLinkOrder(Transform current)
+        {
+            if (current == null || current.m_GameObject == null || current.m_GameObject.m_Destroyed) return;
+            var components = current.m_GameObject.m_Components;
+            for (int i = 0; i < components.Count; i++)
+                if (components[i] is ArticulationBody body && !body.m_Destroyed && body.m_Space != null)
+                    body.m_LinkOrder = ++s_NextArticulationOrder;
+            foreach (var child in current.m_Children)
+                if (child.m_GameObject.ActiveInHierarchyNoThrow)
+                    StampSubtreeLinkOrder(child);
+        }
+
+        static void MarkSubtreeNonConvexCollidersDirty(Transform current, bool requireShape)
+        {
+            if (current == null || current.m_GameObject == null || current.m_GameObject.m_Destroyed) return;
+            var components = current.m_GameObject.m_Components;
+            for (int i = 0; i < components.Count; i++)
+            {
+                if (components[i] is Collider col && !col.m_Destroyed && col.m_Registered
+                    && (!requireShape || col.m_Shape != 0) && IsNonConvexCollider(col))
+                {
+                    col.m_ShapeDirty = true;
+                    SpaceOf(col.m_GameObject).StructureDirty = true;
+                }
+            }
+            foreach (var child in current.m_Children)
+                if (child.m_GameObject.ActiveInHierarchyNoThrow)
+                    MarkSubtreeNonConvexCollidersDirty(child, requireShape);
         }
 
         internal static void MatchArticulationChildren(Transform parentTransform, ArticulationBody newParent)
@@ -127,8 +178,10 @@ namespace Unbound.Runtime
             {
                 EnsureWorld();
                 body.m_Space = s_Space;
+                body.m_LinkOrder = ++s_NextArticulationOrder;
                 s_Space.Articulations.Add(body);
                 body.Changed();
+                MarkSubtreeNonConvexCollidersDirty(body.m_GameObject.m_Transform, requireShape: false);
             }
         }
 
@@ -144,7 +197,10 @@ namespace Unbound.Runtime
             body.m_Tree = null;
             body.SetNativeLink(0);
             body.m_ParentBody = null;
+            body.m_BuiltAnchorParent = null;
             space.ArticulationsDirty = space.StructureDirty = true;
+            if (Compat.ArticulationPhysicsMeasured && body.m_GameObject != null && !body.m_GameObject.m_Destroyed)
+                MarkSubtreeNonConvexCollidersDirty(body.m_GameObject.m_Transform, requireShape: false);
             if (matchChildren && !body.m_Destroyed && !body.m_GameObject.m_Destroyed
                 && body.m_GameObject.ActiveInHierarchyNoThrow
                 && body.m_GameObject.m_Transform.m_Parent is { } parent)
@@ -179,36 +235,49 @@ namespace Unbound.Runtime
             {
                 var parent = FindArticulation(body.transform.m_Parent, registeredOnly: true);
                 if (parent?.m_Space != s_Space) parent = null;
-                if (!ReferenceEquals(parent, body.m_ParentBody)) body.m_Changed = true;
+                if (!ReferenceEquals(parent, body.m_ParentBody))
+                {
+                    body.m_Changed = true;
+                    body.m_BuiltAnchorParent = null;
+                }
                 body.m_ParentBody = parent;
             }
-            // Visit parents first, including those added after their children.
-            var pending = new List<ArticulationBody>();
-            foreach (var body in s_Space.Articulations)
+            // Visit parents first, preserving existing tree link order ahead of newly attached
+            // subtrees (matches Unity 6000.0.71f1, articulation-topology reparent/*).
+            s_SortedArticulations.Clear();
+            s_SortedArticulations.AddRange(s_Space.Articulations);
+            if (Compat.ArticulationPhysicsMeasured)
+                s_SortedArticulations.Sort(static (a, b) => a.m_LinkOrder.CompareTo(b.m_LinkOrder));
+            s_PendingArticulations.Clear();
+            for (int idx = 0; idx < s_SortedArticulations.Count; idx++)
             {
+                var body = s_SortedArticulations[idx];
                 if (roots.ContainsKey(body)) continue;
-                pending.Clear();
+                s_PendingArticulations.Clear();
                 var current = body;
                 ArticulationBody root = null;
                 while (current != null && !roots.TryGetValue(current, out root))
                 {
-                    pending.Add(current);
+                    s_PendingArticulations.Add(current);
                     current = current.m_ParentBody;
                 }
                 if (root == null)
                 {
-                    root = pending[pending.Count - 1];
+                    root = s_PendingArticulations[s_PendingArticulations.Count - 1];
                     groups.Add(root, new List<ArticulationBody>());
                 }
                 var members = groups[root];
-                for (int i = pending.Count - 1; i >= 0; i--)
+                for (int i = s_PendingArticulations.Count - 1; i >= 0; i--)
                 {
-                    roots.Add(pending[i], root);
-                    members.Add(pending[i]);
+                    roots.Add(s_PendingArticulations[i], root);
+                    members.Add(s_PendingArticulations[i]);
                 }
             }
+            s_SortedArticulations.Clear();
+            s_PendingArticulations.Clear();
 
             var oldTrees = s_Space.ArticulationTrees;
+            var preservedVel = Compat.ArticulationPhysicsMeasured ? new Dictionary<ArticulationBody, (Vector3 Lin, Vector3 Ang)>() : null;
             bool retiring = false;
             foreach (var pair in oldTrees)
             {
@@ -222,6 +291,23 @@ namespace Unbound.Runtime
                             break;
                         }
                 retiring |= tree.Remove;
+                if (tree.Remove && preservedVel != null)
+                {
+                    // Links whose parent articulation did not change (and that remain in the same tree)
+                    // keep their link linear/angular velocity when a sibling branch is added or removed
+                    // (matches Unity 6000.0.71f1, articulation-topology reparent/detach-after-sib-vel,
+                    // reparent/attach-root-c2-vel).
+                    foreach (var body in tree.Members)
+                    {
+                        if (body.m_Link == 0 || body.m_Space != s_Space || body.m_Changed) continue;
+                        if (roots.TryGetValue(body, out var newRoot) && ReferenceEquals(newRoot, pair.Key))
+                        {
+                            preservedVel[body] = (
+                                B3.ua3_articulation_get_linear_velocity(body.m_Link),
+                                B3.ua3_articulation_get_angular_velocity(body.m_Link));
+                        }
+                    }
+                }
             }
 
             if (retiring) ForgetRetiringArticulationPairs();
@@ -259,6 +345,17 @@ namespace Unbound.Runtime
                 }
                 var tree = new ArticulationTree(pair.Value);
                 BuildArticulation(tree);
+                if (preservedVel != null && tree.Handle != 0)
+                {
+                    foreach (var body in tree.Members)
+                    {
+                        if (body.m_Link != 0 && preservedVel.TryGetValue(body, out var vel))
+                        {
+                            if (vel.Lin != Vector3.zero) B3.ua3_articulation_set_linear_velocity(body.m_Link, vel.Lin);
+                            if (vel.Ang != Vector3.zero) B3.ua3_articulation_set_angular_velocity(body.m_Link, vel.Ang);
+                        }
+                    }
+                }
                 trees.Add(root, tree);
                 tree.MassDirty = true;
                 s_Space.ArticulationMassDirty = true;

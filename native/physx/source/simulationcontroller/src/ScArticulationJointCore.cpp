@@ -160,6 +160,7 @@ void Sc::ArticulationJointCore::setJointType(PxArticulationJointType::Enum type)
 {
 	mCore.jointType = PxU8(type);
 	mArticulation->setDirty(true);
+	setDirty(Dy::ArticulationJointCoreDirtyFlag::eJOINT_TYPE);
 }
 
 PxArticulationJointType::Enum Sc::ArticulationJointCore::getJointType() const 

@@ -150,7 +150,7 @@ namespace UnityEngine
                 switch ((ArticulationJointType)body.m_Settings.JointType)
                 {
                     case ArticulationJointType.RevoluteJoint:
-                        if (body.twistLock != ArticulationDofLock.LockedMotion)
+                        if ((body.ActiveAxes() & 3u) != 0)
                         {
                             target?.Add(DegreesToRadians(ReadDriveField(body.m_XDrive, velocities)));
                             count++;
@@ -158,22 +158,25 @@ namespace UnityEngine
                         break;
 
                     case ArticulationJointType.PrismaticJoint:
-                        if (body.linearLockX != ArticulationDofLock.LockedMotion)
+                    {
+                        uint prisAxes = body.ActiveAxes();
+                        if (((prisAxes >> 6) & 3u) != 0)
                         {
                             target?.Add(ReadDriveField(body.m_XDrive, velocities));
                             count++;
                         }
-                        else if (body.linearLockY != ArticulationDofLock.LockedMotion)
+                        else if (((prisAxes >> 8) & 3u) != 0)
                         {
                             target?.Add(ReadDriveField(body.m_YDrive, velocities));
                             count++;
                         }
-                        else if (body.linearLockZ != ArticulationDofLock.LockedMotion)
+                        else if (((prisAxes >> 10) & 3u) != 0)
                         {
                             target?.Add(ReadDriveField(body.m_ZDrive, velocities));
                             count++;
                         }
                         break;
+                    }
 
                     case ArticulationJointType.SphericalJoint:
                         int dofs = body.CountDofs();
@@ -234,18 +237,21 @@ namespace UnityEngine
                 switch ((ArticulationJointType)body.m_Settings.JointType)
                 {
                     case ArticulationJointType.RevoluteJoint:
-                        if (body.twistLock != ArticulationDofLock.LockedMotion)
+                        if ((body.ActiveAxes() & 3u) != 0)
                             WriteAxisDrive(body, ArticulationDriveAxis.X, RadiansToDegrees(values[index++]), velocities);
                         break;
 
                     case ArticulationJointType.PrismaticJoint:
-                        if (body.linearLockX != ArticulationDofLock.LockedMotion)
+                    {
+                        uint prisAxes = body.ActiveAxes();
+                        if (((prisAxes >> 6) & 3u) != 0)
                             WriteAxisDrive(body, ArticulationDriveAxis.X, values[index++], velocities);
-                        else if (body.linearLockY != ArticulationDofLock.LockedMotion)
+                        else if (((prisAxes >> 8) & 3u) != 0)
                             WriteAxisDrive(body, ArticulationDriveAxis.Y, values[index++], velocities);
-                        else if (body.linearLockZ != ArticulationDofLock.LockedMotion)
+                        else if (((prisAxes >> 10) & 3u) != 0)
                             WriteAxisDrive(body, ArticulationDriveAxis.Z, values[index++], velocities);
                         break;
+                    }
 
                     case ArticulationJointType.SphericalJoint:
                         int dofs = body.CountDofs();

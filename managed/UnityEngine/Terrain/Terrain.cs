@@ -444,8 +444,11 @@ namespace UnityEngine
 
         public TerrainCollider() { }
 
+        const string HierarchyConflictError =
+            "TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting.";
+
         internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder() =>
-            m_TerrainData != null && (m_Registered || attachedRigidbody == null)
+            m_TerrainData != null && (m_Registered || (attachedRigidbody == null && attachedArticulationBody == null))
                 ? LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.TerrainGeometry())
                 : LowLevelPhysics.GeometryHolder.Invalid;
 
@@ -472,9 +475,13 @@ namespace UnityEngine
         {
             var data = m_TerrainData;
             if (data == null) return 0;
-            if (rigidbody != null)
+            if (rigidbody != null || m_AttachedArticulation != null)
             {
-                if (!m_WarnedRigidbody)
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    Debug.LogError(HierarchyConflictError, this);
+                }
+                else if (rigidbody != null && !m_WarnedRigidbody)
                 {
                     m_WarnedRigidbody = true;
                     Debug.LogWarning($"Unbound: the TerrainCollider of '{name}' is on a Rigidbody; terrains collide only as static colliders here.", this);

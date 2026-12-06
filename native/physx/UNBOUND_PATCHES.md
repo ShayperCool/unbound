@@ -3,7 +3,7 @@
 This is the complete source-patch inventory for the vendored PhysX 4.1.2 tree.
 [UNBOUND.md](UNBOUND.md) records its upstream revision,
 `a2c0428acab643e60618c681b501e86f7fd558cc`, and the directories retained at import.
-The local import is `9a4c8ad7`. Relative to that import, thirty-seven SDK source/header
+The local import is `9a4c8ad7`. Relative to that import, forty SDK source/header
 files have changes and one header is added, listed below. The import's directory exclusions and the
 Unbound build/shim code outside this directory are separate from these patches.
 
@@ -23,6 +23,7 @@ identified separately where relevant.
 | Read articulation joint drive forces in cache | [PxArticulationReducedCoordinate.h](include/PxArticulationReducedCoordinate.h), `PxArticulationCache::eDRIVEFORCE` & `jointDriveForce`; [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::createCache` & `getCacheDataSize`; [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::copyInternalStateToCache` | ArticulationBody batch |
 | Align articulation cache scratch block size to 16 bytes | [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::getScratchMemorySize` | ArticulationBody inverse dynamics |
 | Clear speculative CCD articulation bit on teardown | [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::~ArticulationSim` | ArticulationBody layers & CCD |
+| Refresh reduced-coordinate articulation joint DOFs and motion subspace on live edits | [DyArticulationCore.h](source/lowleveldynamics/include/DyArticulationCore.h), `Dy::ArticulationJointCoreDirtyFlag::eJOINT_TYPE`; [ScArticulationJointCore.cpp](source/simulationcontroller/src/ScArticulationJointCore.cpp), `Sc::ArticulationJointCore::setJointType`; [NpArticulationJointReducedCoordinate.cpp](source/physx/src/NpArticulationJointReducedCoordinate.cpp), `NpArticulationJointReducedCoordinate::setJointType`; [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `Dy::ArticulationJointCore::setJointPose` & `Dy::FeatherstoneArticulation::jcalc` | ArticulationBody live topology |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -159,6 +160,41 @@ reference `tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulati
 keys `ccd/static-speculative` followed by `ccd/static-live-to-continuous` and `ccd/dynamic-*`).
 Clearing `mSpeculativeCDDArticulationBitMap` in `~ArticulationSim` is an internal PhysX
 teardown fix, not a claim about Unity's internal PhysX patch.
+
+## Refresh reduced-coordinate articulation joint DOFs and motion subspace on live edits
+
+When a reduced-coordinate articulation joint's type or axis locks change after the articulation has
+been added to a scene and stepped, four upstream PhysX 4.1.2 gaps prevented the solver and cache
+from refreshing cleanly:
+
+1. `Sc::ArticulationJointCore::setJointType` did not mark `mCore.dirtyFlag` or notify the
+   articulation joint sim (`setDirty(Dy::ArticulationJointCoreDirtyFlag::eJOINT_TYPE)`).
+2. `NpArticulationJointReducedCoordinate::setJointType` did not increment the articulation's cache
+   version (`increaseCacheVersion()`), leaving cached `PxArticulationCache` instances with stale
+   DOF layouts.
+3. `Dy::ArticulationJointCore::setJointPose` only recomputed `motionMatrix` on `ePOSE`, not when
+   the joint type or active motion axes changed, leaving the spatial subspace matrix bound to the
+   prior joint configuration.
+4. `Dy::FeatherstoneArticulation::jcalc` did not accumulate `jointDatum.lockedAxes` into
+   `mArticulationData.setLocks(totalLocks)` when updating live joints (needed when switching to a
+   2-unlocked-axis spherical joint).
+
+The patch adds `Dy::ArticulationJointCoreDirtyFlag::eJOINT_TYPE` (`1 << 6`), sets it and increments
+the cache version on `setJointType`, forces `setJointPose` to refresh `motionMatrix` when `eMOTION`
+or `eJOINT_TYPE` is set, and updates `mArticulationData.setLocks(totalLocks)` in `jcalc`. Upstream
+`Dy::ArticulationJointCoreData::computeJointDof` is kept unchanged (retaining its `jointAxis`
+behavior across live axis switches, which matches the measured Unity 6000.0.71f1 captures).
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor supports live `ArticulationBody.jointType`
+transitions (`FixedJoint -> RevoluteJoint -> PrismaticJoint -> SphericalJoint -> FixedJoint`) and
+live axis-lock changes (prismatic X/Y/Z switching, `FreeMotion -> LimitedMotion`, and spherical
+3-DOF / 2-unlocked / 1-DOF transitions) after `Physics.Simulate`, updating `dofCount`,
+`GetDofStartIndices`, `GetJointPositions`, `GetDenseJacobian`, `GetJointGravityForces`, and
+subsequent motion immediately (`tests/projects/jointprojection`, `articulation-topology` profile,
+canonical reference `tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-topology/values.jsonl`,
+keys `joint/*`). Updating the joint dirty flag, `motionMatrix`, cache version, and
+locked-axis count is our PhysX 4.1.2 fix to reproduce these measured observations, not a claim
+about Unity's internal solver implementation.
 
 ## Refresh Discrete bodies moved by CCD
 
