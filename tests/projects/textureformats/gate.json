@@ -7,7 +7,9 @@
     "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device opengl-r16-byte --label \"gate-opengl-r16-byte-$(date +%s%N)\"",
     "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device vulkan-r16-byte --label \"gate-vulkan-r16-byte-$(date +%s%N)\"",
     "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device opengl-r16-float --label \"gate-opengl-r16-float-$(date +%s%N)\"",
-    "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device vulkan-r16-float --label \"gate-vulkan-r16-float-$(date +%s%N)\""
+    "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device vulkan-r16-float --label \"gate-vulkan-r16-float-$(date +%s%N)\"",
+    "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device opengl-r8-srgb --label \"gate-opengl-r8-srgb-$(date +%s%N)\"",
+    "python3 tests/projects/textureformats/run.py verify --release \"$UNBOUND_PROBE_UNITY_VERSION\" --device vulkan-r8-srgb --label \"gate-vulkan-r8-srgb-$(date +%s%N)\""
   ],
   "summary": "\\{\"reference_count\":.*\\}",
   "engine_paths": [

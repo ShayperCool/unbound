@@ -1863,6 +1863,189 @@ public static class TexFormatsProbe
 
     }
 
+    static void R8SrgbViews()
+    {
+        var device = SystemInfo.graphicsDeviceType;
+        Value("tex.r8srgb.device", Json(device.ToString()));
+        Value("tex.r8srgb.release", Json(Application.unityVersion));
+        Value("tex.r8srgb.colorSpace", Json(QualitySettings.activeColorSpace.ToString()));
+
+        foreach (var gf in new[] { GraphicsFormat.R8_UNorm, GraphicsFormat.R8_SRGB, GraphicsFormat.R8G8_UNorm, GraphicsFormat.R8G8_SRGB })
+            Support("tex.r8srgb.caps." + gf, gf);
+
+        byte[] r8Bytes = { 64, 192 };
+        byte[] rg16Bytes = { 64, 128, 192, 32 };
+        Color32[] set32 = { new Color32(100, 150, 200, 50), new Color32(220, 40, 80, 10) };
+
+        foreach (var (name, format, bytes) in new[]
+        {
+            ("R8", TextureFormat.R8, r8Bytes),
+            ("RG16", TextureFormat.RG16, rg16Bytes),
+        })
+        {
+            foreach (bool linear in new[] { true, false })
+            {
+                string key = "tex.r8srgb.tf." + name + (linear ? ".linear" : ".srgb");
+                var t = Own(new Texture2D(2, 1, format, false, linear));
+                t.filterMode = FilterMode.Point;
+                Value(key + ".graphicsFormat", Json(t.graphicsFormat.ToString()));
+                Value(key + ".format", Json(t.format.ToString()));
+                Value(key + ".isDataSRGB", B2(t.isDataSRGB));
+                t.LoadRawTextureData(bytes);
+                t.Apply(false, false);
+                Value(key + ".raw", Hex(t.GetRawTextureData()));
+                Value(key + ".getpixel", Texels(t));
+                Try(key + ".sample", () => Sampled(t, false));
+                Try(key + ".filter", () => Sampled(t, true));
+                t.SetPixels32(set32);
+                t.Apply(false, false);
+                Value(key + ".set32.raw", Hex(t.GetRawTextureData()));
+                Try(key + ".set32.sample", () => Sampled(t, false));
+            }
+
+            // CopyTexture between linear and sRGB Texture2D, and between RenderTexture and sRGB Texture2D.
+            string copyKey = "tex.r8srgb.copy." + name;
+            var srcLin = Own(new Texture2D(2, 1, format, false, true));
+            srcLin.LoadRawTextureData(bytes);
+            srcLin.Apply(false, false);
+            var dstSrgb = Own(new Texture2D(2, 1, format, false, false));
+            dstSrgb.Apply(false, false);
+            Graphics.CopyTexture(srcLin, dstSrgb);
+            Value(copyKey + ".tosrgb.raw", Hex(dstSrgb.GetRawTextureData()));
+            Try(copyKey + ".tosrgb.sample", () => Sampled(dstSrgb, false));
+
+            var srcSrgb = Own(new Texture2D(2, 1, format, false, false));
+            srcSrgb.LoadRawTextureData(bytes);
+            srcSrgb.Apply(false, false);
+            var dstLin = Own(new Texture2D(2, 1, format, false, true));
+            dstLin.Apply(false, false);
+            Graphics.CopyTexture(srcSrgb, dstLin);
+            Value(copyKey + ".tolinear.raw", Hex(dstLin.GetRawTextureData()));
+            Try(copyKey + ".tolinear.sample", () => Sampled(dstLin, false));
+
+            var rtFormat = format == TextureFormat.R8 ? GraphicsFormat.R8_UNorm : GraphicsFormat.R8G8_UNorm;
+            var rt = Target(Descriptor(rtFormat));
+            rt.Create();
+            s_Mat.SetVector("_Color", new Color(64f / 255f, 128f / 255f, 0.5f, 1f));
+            s_Mat.SetVector("_Color2", new Color(192f / 255f, 32f / 255f, 0.25f, 1f));
+            Graphics.Blit(null, rt, s_Mat, 2);
+            var dstFromRt = Own(new Texture2D(2, 1, format, false, false));
+            dstFromRt.Apply(false, false);
+            Graphics.CopyTexture(rt, dstFromRt);
+            Value(copyKey + ".fromrt.raw", Hex(dstFromRt.GetRawTextureData()));
+            Try(copyKey + ".fromrt.sample", () => Sampled(dstFromRt, false));
+
+            var rtDst = Target(Descriptor(rtFormat));
+            rtDst.Create();
+            Clear(rtDst, Color.black);
+            Graphics.CopyTexture(srcSrgb, rtDst);
+            Try(copyKey + ".tort.sample", () => Sampled(rtDst, false));
+            ReadPixels(copyKey + ".tort", rtDst);
+        }
+
+        // Direct GraphicsFormat Texture2D creation.
+        foreach (var (gf, bytes) in new[]
+        {
+            (GraphicsFormat.R8_UNorm, r8Bytes),
+            (GraphicsFormat.R8_SRGB, r8Bytes),
+            (GraphicsFormat.R8G8_UNorm, rg16Bytes),
+            (GraphicsFormat.R8G8_SRGB, rg16Bytes),
+        })
+        {
+            string key = "tex.r8srgb.gf." + gf;
+            Texture2D t = null;
+            try { t = Own(new Texture2D(2, 1, gf, TextureCreationFlags.None)); }
+            catch (Exception e) { Value(key + ".new", Json("throws:" + e.GetType().Name)); continue; }
+            Value(key + ".new", B2(t != null));
+            if (t == null) continue;
+            t.filterMode = FilterMode.Point;
+            Value(key + ".graphicsFormat", Json(t.graphicsFormat.ToString()));
+            Value(key + ".format", Json(t.format.ToString()));
+            Value(key + ".isDataSRGB", B2(t.isDataSRGB));
+            int need = t.GetRawTextureData().Length;
+            byte[] upload = need == bytes.Length ? bytes : new byte[need];
+            if (need != bytes.Length)
+            {
+                // Compatible RGBA8 fallback: expand R or RG into RGBA bytes.
+                int srcCh = bytes.Length / 2;
+                int dstCh = need / 2;
+                for (int px = 0; px < 2; px++)
+                {
+                    for (int c = 0; c < dstCh; c++)
+                        upload[px * dstCh + c] = c < srcCh ? bytes[px * srcCh + c] : (byte)(c == 3 ? 255 : 0);
+                }
+            }
+            Try(key + ".upload", () =>
+            {
+                t.SetPixelData(upload, 0);
+                t.Apply(false, false);
+                return "true";
+            });
+            Try(key + ".sample", () => Sampled(t, false));
+            Try(key + ".filter", () => Sampled(t, true));
+        }
+
+        // RenderTexture with R8_SRGB / R8G8_SRGB and RenderTextureFormat.R8 / RG16 sRGB.
+        foreach (var (name, make) in new (string, Func<RenderTexture>)[]
+        {
+            ("gf.R8_SRGB", () => Target(new RenderTextureDescriptor(2, 1, GraphicsFormat.R8_SRGB, 0) { msaaSamples = 1 })),
+            ("gf.R8G8_SRGB", () => Target(new RenderTextureDescriptor(2, 1, GraphicsFormat.R8G8_SRGB, 0) { msaaSamples = 1 })),
+            ("rtf.R8.srgb", () => Own(new RenderTexture(2, 1, 0, RenderTextureFormat.R8, RenderTextureReadWrite.sRGB) { filterMode = FilterMode.Point })),
+            ("rtf.RG16.srgb", () => Own(new RenderTexture(2, 1, 0, RenderTextureFormat.RG16, RenderTextureReadWrite.sRGB) { filterMode = FilterMode.Point })),
+        })
+        {
+            string key = "tex.r8srgb.rt." + name;
+            RenderTexture rt = null;
+            try { rt = make(); }
+            catch (Exception e) { Value(key + ".new", Json("throws:" + e.GetType().Name)); continue; }
+            Value(key + ".new", B2(rt != null));
+            if (rt == null) continue;
+            Value(key + ".graphicsFormat", Json(rt.graphicsFormat.ToString()));
+            Value(key + ".sRGB", B2(rt.sRGB));
+            bool created = rt.Create();
+            Value(key + ".create", B2(created));
+            if (!created) continue;
+            s_Mat.SetVector("_Color", new Color(0.25f, 0.5f, 0.75f, 1f));
+            s_Mat.SetVector("_Color2", new Color(0.75f, 0.125f, 0.5f, 1f));
+            Graphics.Blit(null, rt, s_Mat, 2);
+            Try(key + ".sample", () => Sampled(rt, false));
+            Try(key + ".filter", () => Sampled(rt, true));
+            ReadPixels(key, rt);
+        }
+
+        // Texture2DArray with R8 / RG16 sRGB.
+        byte[] r8Layer1 = { 128, 32 };
+        byte[] rg16Layer1 = { 128, 224, 32, 96 };
+        foreach (var (name, make, l0, l1) in new (string, Func<Texture2DArray>, byte[], byte[])[]
+        {
+            ("tf.R8.srgb", () => Own(new Texture2DArray(2, 1, 2, TextureFormat.R8, false, false)), r8Bytes, r8Layer1),
+            ("tf.RG16.srgb", () => Own(new Texture2DArray(2, 1, 2, TextureFormat.RG16, false, false)), rg16Bytes, rg16Layer1),
+            ("gf.R8_SRGB", () => Own(new Texture2DArray(2, 1, 2, GraphicsFormat.R8_SRGB, TextureCreationFlags.None)), r8Bytes, r8Layer1),
+        })
+        {
+            string key = "tex.r8srgb.array." + name;
+            Texture2DArray arr = null;
+            try { arr = make(); }
+            catch (Exception e) { Value(key + ".new", Json("throws:" + e.GetType().Name)); continue; }
+            Value(key + ".new", B2(arr != null));
+            if (arr == null) continue;
+            arr.filterMode = FilterMode.Point;
+            Value(key + ".graphicsFormat", Json(arr.graphicsFormat.ToString()));
+            Value(key + ".isDataSRGB", B2(arr.isDataSRGB));
+            arr.SetPixelData(l0, 0, 0);
+            arr.SetPixelData(l1, 0, 1);
+            arr.Apply(false, false);
+            s_Sample.SetTexture("_ArrayTex", arr);
+            for (int layer = 0; layer < 2; layer++)
+            {
+                s_Sample.SetFloat("_Layer", layer);
+                Graphics.Blit(null, s_Out2, s_Sample, 14);
+                Try(key + ".layer" + layer + ".sample", () => Floats(s_Out2));
+            }
+            s_Sample.SetTexture("_ArrayTex", null);
+        }
+    }
+
     public static void Record()
     {
         Rows.Clear();
@@ -1871,9 +2054,10 @@ public static class TexFormatsProbe
         var readbackCases = new[] { (name: "rt.unorm16Byte", floats: false), (name: "rt.unorm16Readback", floats: true) };
         var device = SystemInfo.graphicsDeviceType;
         if (device is not (GraphicsDeviceType.OpenGLCore or GraphicsDeviceType.Vulkan) &&
-            Array.Exists(readbackCases, item => Array.IndexOf(requestedCases, item.name) >= 0))
+            (Array.Exists(readbackCases, item => Array.IndexOf(requestedCases, item.name) >= 0) ||
+             Array.IndexOf(requestedCases, "tex.r8srgb") >= 0))
         {
-            Value("fatal", Json($"The R16 readback controls require OpenGL Core or Vulkan. Active API is {device}."));
+            Value("fatal", Json($"The requested Linux format controls require OpenGL Core or Vulkan. Active API is {device}."));
             WriteCapture();
             return;
         }
@@ -1886,6 +2070,10 @@ public static class TexFormatsProbe
         s_Out1 = Own(new RenderTexture(1, 1, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear));
         try
         {
+            if (Array.IndexOf(requestedCases, "tex.r8srgb") >= 0)
+            {
+                R8SrgbViews();
+            }
             foreach (var format in new[] { RenderTextureFormat.ARGB32, RenderTextureFormat.R16, RenderTextureFormat.RG32,
                          RenderTextureFormat.ARGB64, RenderTextureFormat.ARGB2101010 })
                 if (Runs("rt." + format)) NormTarget("rt." + format, format);

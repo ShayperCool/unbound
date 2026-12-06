@@ -55,7 +55,11 @@ R16_CASES = {
 }
 R16_DEVICES = {profile: 'Vulkan' if profile.startswith('vulkan-') else 'OpenGLCore'
                for profile in R16_CASES}
-VULKAN_DEVICES = ('vulkan', *(profile for profile, device in R16_DEVICES.items() if device == 'Vulkan'))
+R8_SRGB_CASE = 'tex.r8srgb'
+R8_SRGB_DEVICES = {'opengl-r8-srgb': 'OpenGLCore', 'vulkan-r8-srgb': 'Vulkan'}
+VULKAN_DEVICES = ('vulkan',
+                  *(profile for profile, device in R16_DEVICES.items() if device == 'Vulkan'),
+                  *(profile for profile, device in R8_SRGB_DEVICES.items() if device == 'Vulkan'))
 # Each R16 capture reads 30 tightly packed texels.
 R16_TEXELS = 30
 R16_INPUT_CHANNELS = {'r': 1, 'rg': 2, 'rgba': 4}
@@ -78,6 +82,8 @@ def device_cases():
     """The cases the device's reference was recorded with (None: every case)."""
     if DEVICE in R16_DEVICES:
         return R16_CASES[DEVICE]
+    if DEVICE in R8_SRGB_DEVICES:
+        return R8_SRGB_CASE
     if DEVICE in RESOLVE_DEVICES:
         return RESOLVE_CASES
     return {'vulkan': VULKAN_CASES, 'metal': METAL_CASES}.get(DEVICE)
@@ -86,13 +92,13 @@ def device_cases():
 def reference():
     if DEVICE == 'opengl':
         return reference_file(PROBE, 'jsonl')
-    if DEVICE in R16_DEVICES or DEVICE in RESOLVE_DEVICES:
+    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES:
         return reference_root(PROBE)/f'{DEVICE}.jsonl'
     return reference_root(PROBE)/('vulkan-q58.jsonl' if DEVICE == 'vulkan' else 'metal.jsonl')
 
 
 def residuals():
-    if DEVICE in R16_DEVICES or DEVICE in RESOLVE_DEVICES:
+    if DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES or DEVICE in RESOLVE_DEVICES:
         return None
     if DEVICE == 'opengl' and sys.platform == 'linux':
         return None
@@ -104,7 +110,7 @@ def copy_project(dest, release):
         sys.exit(f'refusing to overwrite project: {dest}')
     for part in ('Packages', 'ProjectSettings'):
         shutil.copytree(HELLO/part, dest/part)
-    if DEVICE == 'opengl-resolve-linear':
+    if DEVICE == 'opengl-resolve-linear' or DEVICE in R8_SRGB_DEVICES:
         settings = dest/'ProjectSettings'/'ProjectSettings.asset'
         settings.write_text(settings.read_text().replace('m_ActiveColorSpace: 0', 'm_ActiveColorSpace: 1'))
     (dest/'ProjectSettings/ProjectVersion.txt').write_text('m_EditorVersion: '+release+'\n')
@@ -136,10 +142,20 @@ def capture_problem(directory, publishing=False):
         return 'duplicate keys'
     if DEVICE in R16_DEVICES:
         return r16_capture_problem(values)
+    if DEVICE in R8_SRGB_DEVICES:
+        if values.get('tex.r8srgb.device') != R8_SRGB_DEVICES[DEVICE]:
+            return f'the capture did not record the {R8_SRGB_DEVICES[DEVICE]} device'
+        if values.get('tex.r8srgb.release') != unity_version():
+            return 'the capture did not record the requested Unity release'
+        if values.get('tex.r8srgb.colorSpace') != 'Linear':
+            return 'the capture did not run in Linear color space'
+        return None
     if publishing:
         r16_prefixes = tuple(case + '.' for case in R16_CONVERSIONS)
         if any(key.startswith(r16_prefixes) for key in values):
             return 'R16 readback records belong in a dedicated Linux profile'
+        if any(key.startswith(R8_SRGB_CASE + '.') for key in values):
+            return 'R8 sRGB view records belong in a dedicated Linux profile'
     return None
 
 
@@ -192,7 +208,7 @@ def editor(work, release):
     jobs = []
     cases = device_cases()
     editor_args = ['-executeMethod', 'TexFormatsRunner.Record']
-    if R16_DEVICES.get(DEVICE) == 'OpenGLCore':
+    if R16_DEVICES.get(DEVICE) == 'OpenGLCore' or R8_SRGB_DEVICES.get(DEVICE) == 'OpenGLCore':
         editor_args.append('-force-glcore')
     for repeat in REPEATS:
         project, out = work/'projects'/repeat, work/repeat
@@ -211,7 +227,7 @@ def editor(work, release):
     for repeat, problem in zip(REPEATS, problems):
         print(repeat, problem or 'complete')
     return int(any(r['exit_code'] != 0 or r.get('forced_exit') for r in results)
-               or (DEVICE in R16_DEVICES and any(problems)))
+               or ((DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES) and any(problems)))
 
 
 def publish(work, append=False):
@@ -294,7 +310,7 @@ def verify(work, release, cases):
     residual_file = residuals()
     if residual_file is not None:
         command.extend(['--residuals', str(residual_file)])
-    if only and DEVICE not in R16_DEVICES and DEVICE not in RESOLVE_DEVICES:
+    if only and DEVICE not in R16_DEVICES and DEVICE not in R8_SRGB_DEVICES and DEVICE not in RESOLVE_DEVICES:
         command.extend(['--only', only])
     return subprocess.run(command).returncode
 
@@ -305,18 +321,18 @@ def main():
     parser.add_argument('--cases', choices=('supported', 'all'), default='supported', help='verify: which cases')
     parser.add_argument('--label', required=True)
     parser.add_argument('--release', required=True)
-    parser.add_argument('--device', choices=('opengl', *RESOLVE_DEVICES, 'vulkan', 'metal', *R16_DEVICES), default='opengl')
+    parser.add_argument('--device', choices=('opengl', *RESOLVE_DEVICES, 'vulkan', 'metal', *R16_DEVICES, *R8_SRGB_DEVICES), default='opengl')
     parser.add_argument('--append', action='store_true', help='publish: append new keys, preserving every existing record')
     args = parser.parse_args()
     if not args.label or Path(args.label).name != args.label or args.label in ('.', '..'):
         parser.error('label must be a single directory name')
     global DEVICE
     DEVICE = args.device
-    if DEVICE in R16_DEVICES and sys.platform != 'linux':
+    if (DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES) and sys.platform != 'linux':
         if args.mode == 'verify':
-            print('textureformats: the R16 readback profiles require Linux')
+            print(f'textureformats: the {DEVICE} profile requires Linux')
             return 0
-        parser.error('the R16 readback profiles record Linux OpenGL Core or Vulkan')
+        parser.error(f'the {DEVICE} profile records Linux OpenGL Core or Vulkan')
     if DEVICE in RESOLVE_DEVICES and sys.platform != 'linux':
         if args.mode == 'verify':
             print('textureformats: OpenGL Core resolve profile requires Linux')
@@ -329,7 +345,7 @@ def main():
         DEVICE = 'metal'
     if DEVICE == 'metal' and not MACOS:
         parser.error('--device metal runs on macOS arm64 only')
-    if (DEVICE in ('vulkan', 'metal') or DEVICE in R16_DEVICES) and args.cases == 'all':
+    if (DEVICE in ('vulkan', 'metal') or DEVICE in R16_DEVICES or DEVICE in R8_SRGB_DEVICES) and args.cases == 'all':
         parser.error(f'the {DEVICE} reference covers its own cases; --cases all is not recorded')
     os.environ['UNBOUND_PROBE_UNITY_VERSION'] = args.release
     work = run_root(PROBE, args.label)

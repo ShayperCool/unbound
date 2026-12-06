@@ -253,6 +253,18 @@ impl GraphicsDevice {
         matches!(self, Self::Vulkan)
     }
 
+    /// Whether `Graphics.CopyTexture` between `R8G8_UNorm` and `R8G8_SRGB` (fallback RGBA8_SRGB
+    /// storage on devices without native `R8G8_SRGB`) converts/blits on the GPU: true on Linux
+    /// Vulkan (measured on Unity 6000.0.71f1, tests/projects/textureformats `vulkan-r8-srgb.jsonl`
+    /// `tex.r8srgb.copy.RG16.*`), where `RG8_UNorm -> RGBA8_SRGB` sRGB-encodes (leaving linear
+    /// values unchanged when sampled as sRGB, with blue=0) and `RGBA8_SRGB -> RG8_UNorm`
+    /// sRGB-decodes (storing the linear values into the UNorm target); false on OpenGL Core, which
+    /// leaves the destination GPU texels untouched (tests/projects/texturecompression
+    /// `channels.copy.*`, `opengl-r8-srgb.jsonl`).
+    pub fn copies_rg8_srgb_converted(self) -> bool {
+        matches!(self, Self::Vulkan)
+    }
+
     /// Whether `Graphics.CopyTexture` between an 8-bit four-channel texture stored blue first
     /// (Unity's `B8G8R8A8` formats on this device) and one stored red first copies the stored
     /// bytes, red and blue trading places: the macOS Editor's Metal device, in both directions,
@@ -598,6 +610,11 @@ mod tests {
             Vulkan.indirect_instance_id_from_start()
                 && !OpenGLCore.indirect_instance_id_from_start()
                 && !Metal.indirect_instance_id_from_start()
+        );
+        assert!(
+            Vulkan.copies_rg8_srgb_converted()
+                && !OpenGLCore.copies_rg8_srgb_converted()
+                && !Metal.copies_rg8_srgb_converted()
         );
         assert_eq!(GraphicsDevice::from_device_type(17), Some(OpenGLCore));
     }

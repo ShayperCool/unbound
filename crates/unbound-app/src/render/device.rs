@@ -149,6 +149,9 @@ pub struct DeviceConventions {
     /// Copies between blue-first and red-first 8-bit textures copy the stored bytes
     /// (`GraphicsDevice::stores_bgra_blue_first`).
     pub bgra_copies_bytes: bool,
+    /// Copies between `RG8_UNorm` and fallback `RGBA8_SRGB` (`R8G8_SRGB`) convert sRGB on the GPU
+    /// (`GraphicsDevice::copies_rg8_srgb_converted`).
+    pub rg8_srgb_copies_convert: bool,
 }
 
 impl DeviceConventions {
@@ -172,6 +175,7 @@ impl DeviceConventions {
             vertex_id_from_draw_start: device.vertex_id_from_draw_start(),
             indirect_instance_id_from_start: device.indirect_instance_id_from_start(),
             bgra_copies_bytes: device.stores_bgra_blue_first(),
+            rg8_srgb_copies_convert: device.copies_rg8_srgb_converted(),
         }
     }
 
