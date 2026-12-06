@@ -34,9 +34,6 @@ pub struct LightingMaterial {
 pub struct FixedFunction {
     /// `Lighting On`.
     pub lighting: bool,
-    /// A `"LightMode"="Vertex"` pass: lit by up to eight lights per vertex
-    /// (`unity_LightPosition`, ... in view space) instead of the main light.
-    pub vertex_lights: bool,
     pub material: LightingMaterial,
     /// `SeparateSpecular On`.
     pub separate_specular: bool,
@@ -117,17 +114,17 @@ pub fn generate(ff: &FixedFunction) -> Result<String> {
             }
             None => {}
         }
-        if ff.vertex_lights {
-            // Unity's emulation of fixed-function lighting: each light attenuated by distance
-            // (1 / (1 + k d²), nothing past its range) and spot cone, at half the color it is
-            // passed with; diffuse clamped per light. The ambient is half too
-            // (`glstate_lightmodel_ambient`, the ambient color halved, times the material's):
-            // VertexLit's `Combine texture * primary DOUBLE` brings the whole back to full
-            // (6000.0.71f1, tests/projects/lighting vertexlit_ambient: the unlit side is the
-            // ambient itself).
-            writeln!(
-                vertex,
-                "    float3 n = normalize(mul((float3x3)UNITY_MATRIX_IT_MV, v.normal));
+        // Unity's emulation of fixed-function lighting (both `"LightMode"="Vertex"` and
+        // untagged/`"Always"` passes with `Lighting On`): each light attenuated by distance
+        // (1 / (1 + k d²), nothing past its range) and spot cone, at half the color it is
+        // passed with; diffuse clamped per light. The ambient is half too
+        // (`glstate_lightmodel_ambient`, the ambient color halved, times the material's):
+        // VertexLit's `Combine texture * primary DOUBLE` brings the whole back to full
+        // (6000.0.71f1, tests/projects/lighting vertexlit_ambient: the unlit side is the
+        // ambient itself).
+        writeln!(
+            vertex,
+            "    float3 n = normalize(mul((float3x3)UNITY_MATRIX_IT_MV, v.normal));
     float3 viewPos = UnityObjectToViewPos(v.vertex);
     float3 viewDir = -normalize(viewPos);
     float shininessPower = {shininess}.x * 128.0;
@@ -153,24 +150,11 @@ pub fn generate(ff: &FixedFunction) -> Result<String> {
     lit.rgb = glstate_lightmodel_ambient.rgb * {ambient}.rgb + {emission}.rgb + diffuseLight;
     lit.a = {diffuse}.a;
     float3 specularColor = {specular}.rgb * specularLight;"
-            )?;
-        } else {
-            writeln!(
-            vertex,
-            "    float3 n = normalize(mul((float3x3)UNITY_MATRIX_IT_MV, v.normal));
-    float3 viewPos = UnityObjectToViewPos(v.vertex);
-    float3 l = normalize(mul((float3x3)UNITY_MATRIX_V, _WorldSpaceLightPos0.xyz));
-    float ndl = max(0.0, dot(n, l));
-    float3 h = normalize(l - normalize(viewPos));
-    float spec = pow(max(0.0, dot(n, h)), {shininess}.x * 128.0) * (ndl > 0.0);
-    fixed4 lit;
-    lit.rgb = glstate_lightmodel_ambient.rgb * 2.0 * {ambient}.rgb + {emission}.rgb + {diffuse}.rgb * _LightColor0.rgb * ndl;
-    lit.a = {diffuse}.a;
-    float3 specularColor = {specular}.rgb * _LightColor0.rgb * spec;"
         )?;
-        }
         if ff.separate_specular {
-            vertex.push_str("    o.color = saturate(lit);\n    o.specular = specularColor;\n");
+            vertex.push_str(
+                "    o.color = saturate(lit);\n    o.specular = saturate(specularColor);\n",
+            );
         } else {
             vertex.push_str(
                 "    o.color = saturate(fixed4(lit.rgb + specularColor, lit.a));\n    o.specular = 0;\n",
@@ -212,7 +196,9 @@ pub fn generate(ff: &FixedFunction) -> Result<String> {
         )?;
     }
     if ff.lighting && ff.separate_specular {
-        fragment.push_str("    ff_previous.rgb = saturate(ff_previous.rgb + i.specular);\n");
+        // Fragment separate specular adds unclamped, matching the Unity 6000.0.71f1 Editor
+        // (tests/projects/lighting vertexlit* silhouettes on HDR MSAA targets).
+        fragment.push_str("    ff_previous.rgb += i.specular;\n");
     }
     if let Some((comparison, reference)) = &ff.alpha_test {
         let reference = color(reference, &mut declare);
@@ -394,10 +380,13 @@ fn expression(tokens: &[String]) -> Result<String> {
         },
         _ => bail!("combine `{}` is not supported", tokens.join(" ")),
     };
+    // Combiner stages stay unclamped in the fragment program (only vertex lighting outputs are
+    // saturated), preserving extrapolated values and >1.0 scaled results for HDR MSAA resolve
+    // (matches the Unity 6000.0.71f1 Editor, tests/projects/lighting vertexlit*).
     Ok(if scale == 1 {
-        format!("saturate({value})")
+        value
     } else {
-        format!("saturate({value} * {scale})")
+        format!("({value} * {scale})")
     })
 }
 
@@ -424,17 +413,36 @@ mod tests {
     #[test]
     fn combiners_become_expressions() {
         let (rgb, alpha) = combine("texture * primary double, texture alpha").unwrap();
-        assert_eq!(rgb, "saturate((ff_texture * ff_primary) * 2)");
-        assert_eq!(alpha, "saturate(ff_texture.aaaa)");
+        assert_eq!(rgb, "((ff_texture * ff_primary) * 2)");
+        assert_eq!(alpha, "ff_texture.aaaa");
         let (rgb, _) = combine("texture lerp(texture) previous").unwrap();
-        assert_eq!(rgb, "saturate(lerp(ff_previous, ff_texture, ff_texture.a))");
+        assert_eq!(rgb, "lerp(ff_previous, ff_texture, ff_texture.a)");
         let (rgb, _) = combine("one - texture * primary").unwrap();
-        assert_eq!(rgb, "saturate(((1.0 - ff_texture) * ff_primary))");
+        assert_eq!(rgb, "((1.0 - ff_texture) * ff_primary)");
         let (rgb, _) = combine("previous * texture +- constant").unwrap();
-        assert_eq!(
-            rgb,
-            "saturate((ff_previous * ff_texture + ff_constant - 0.5))"
-        );
+        assert_eq!(rgb, "(ff_previous * ff_texture + ff_constant - 0.5)");
+    }
+
+    #[test]
+    fn lighting_saturates_vertex_outputs_and_leaves_fragment_unclamped() {
+        let ff = FixedFunction {
+            lighting: true,
+            separate_specular: true,
+            stages: vec![TextureStage {
+                texture: "_MainTex".into(),
+                combine: "texture * primary DOUBLE".into(),
+                constant: None,
+            }],
+            ..Default::default()
+        };
+        let source = generate(&ff).unwrap();
+        assert!(source.contains("for (int il = 0; il < 8; ++il)"));
+        assert!(source.contains("o.color = saturate(lit);"));
+        assert!(source.contains("o.specular = saturate(specularColor);"));
+        assert!(source.contains("fixed4 rgb = ((ff_texture * ff_primary) * 2);"));
+        assert!(source.contains("ff_previous.rgb += i.specular;"));
+        assert!(!source.contains("saturate(ff_previous.rgb + i.specular)"));
+        assert!(!source.contains("saturate(((ff_texture"));
     }
 
     #[test]

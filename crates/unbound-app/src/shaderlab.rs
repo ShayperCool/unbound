@@ -429,10 +429,6 @@ impl States {
         let f = &self.fixed;
         FixedFunction {
             lighting: f.lighting.unwrap_or(false),
-            vertex_lights: self
-                .tags
-                .get("LightMode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("Vertex")),
             material: f.material.clone().unwrap_or_default(),
             separate_specular: f.separate_specular.unwrap_or(false),
             color_material: f.color_material.clone(),
