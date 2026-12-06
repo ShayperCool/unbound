@@ -257,10 +257,103 @@ namespace Unbound.Tests
                 LightProbes.ExecuteMainThreadJobs();
                 Assert.Equal(3, done);
                 Assert.Equal(origExtraX0 + 30f, LightmapSettings.lightProbes.positions[8].x, 4);
+
+                // Two queued async jobs where the first completion calls synchronous Tetrahedralize
+                // and queues a fresh async job: must neither throw on empty queue nor drain the
+                // freshly queued job in the same ExecuteMainThreadJobs pass.
+                int reentrantDone = 0;
+                Action onReentrant = null;
+                onReentrant = () =>
+                {
+                    reentrantDone++;
+                    if (reentrantDone == 1)
+                    {
+                        Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(40f, 0f, 0f)), true));
+                        LightProbes.Tetrahedralize();
+                        Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(60f, 0f, 0f)), true));
+                        LightProbes.TetrahedralizeAsync();
+                    }
+                };
+                LightProbes.tetrahedralizationCompleted += onReentrant;
+                try
+                {
+                    Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(5f, 0f, 0f)), true));
+                    LightProbes.TetrahedralizeAsync();
+                    LightProbes.TetrahedralizeAsync();
+                    LightProbes.ExecuteMainThreadJobs();
+                    // First async completed (1) + sync Tetrahedralize inside callback (2); second
+                    // stale async was cleared and the new +60 async is deferred to the next frame.
+                    Assert.Equal(2, reentrantDone);
+                    Assert.Equal(origExtraX0 + 40f, LightmapSettings.lightProbes.positions[8].x, 4);
+
+                    LightProbes.ExecuteMainThreadJobs();
+                    Assert.Equal(3, reentrantDone);
+                    Assert.Equal(origExtraX0 + 60f, LightmapSettings.lightProbes.positions[8].x, 4);
+                }
+                finally
+                {
+                    LightProbes.tetrahedralizationCompleted -= onReentrant;
+                }
             }
             finally
             {
                 LightProbes.tetrahedralizationCompleted -= onDone;
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void SetPositionsSelfPreservesCombinedRenderSetAcrossActiveSwitchesAndInactiveBakedProbes()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var extraScene = scenes.Loaded("Extra", UniqueScenePath());
+                var emptyScene = scenes.Loaded("Empty");
+                var main = Tetrahedralized(MainBox, 1f);
+                var extra = Tetrahedralized(Box, 2f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), main);
+                LightProbes.SceneLoaded(extraScene.Handle.Value, NewLightingData(), extra);
+                LightProbes.Tetrahedralize();
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+
+                // Scenario 1: SetPositionsSelf on active scene must not drop combined 16-probe render set.
+                var shiftedMain = Shifted(MainBox, new Vector3(-10f, 0f, 0f));
+                Assert.True(main.SetPositionsSelf(shiftedMain, true));
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+                Assert.Equal(MainBox[0].x, LightmapSettings.lightProbes.positions[0].x, 4);
+
+                // Scenario 2 & 4: SetPositionsSelf + bakedProbes on inactive Extra must update Extra's
+                // own SH and preserve combined 16-probe render set when Extra becomes active.
+                var shiftedExtra = Shifted(Box, new Vector3(15f, 0f, 0f));
+                Assert.True(extra.SetPositionsSelf(shiftedExtra, true));
+                var extraBaked = new SphericalHarmonicsL2[Box.Length];
+                for (int i = 0; i < extraBaked.Length; i++) extraBaked[i][0, 0] = 7f;
+                extra.bakedProbes = extraBaked;
+                LightProbes.Tetrahedralize();
+
+                SceneManager.SetActiveScene(new Scene(extraScene.Handle));
+                Assert.Same(extra, LightmapSettings.lightProbes);
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+                Assert.Equal(shiftedExtra[0].x, LightmapSettings.lightProbes.positions[8].x, 4);
+                Assert.Equal(7f, LightmapSettings.lightProbes.bakedProbes[8][0, 0], 4);
+
+                // Scenario 3: SetPositionsSelf on Main, activate empty scene, Tetrahedralize, reactivate Main.
+                SceneManager.SetActiveScene(new Scene(mainScene.Handle));
+                var shiftedMain2 = Shifted(MainBox, new Vector3(-20f, 0f, 0f));
+                Assert.True(main.SetPositionsSelf(shiftedMain2, true));
+                SceneManager.SetActiveScene(new Scene(emptyScene.Handle));
+                Assert.Null(LightmapSettings.lightProbes);
+                LightProbes.Tetrahedralize();
+                SceneManager.SetActiveScene(new Scene(mainScene.Handle));
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+                Assert.Equal(shiftedMain2[0].x, LightmapSettings.lightProbes.positions[0].x, 4);
+            }
+            finally
+            {
                 LightmapSettings.Reset();
             }
         }
