@@ -397,13 +397,48 @@ namespace Unbound.Runtime
             return m_CachedMixerEffectNames ??= JsonSerializer.Deserialize<string[]>(Native.Call("audio-mixer-effect-names", "{}"), s_Json) ?? Array.Empty<string>();
         }
 
+        sealed class NativeAudioParamWire
+        {
+            public string Name { get; set; }
+            public string Description { get; set; }
+            public string Units { get; set; }
+            public uint DisplayScaleBits { get; set; }
+            public uint DisplayExponentBits { get; set; }
+            public uint MinRangeBits { get; set; }
+            public uint MaxRangeBits { get; set; }
+            public uint DefaultValueBits { get; set; }
+        }
+
         internal override NativeAudioParamDef[] MixerEffectParams(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
             SyncMixerPluginCache();
             if (m_CachedMixerEffectParams.TryGetValue(name, out var cached)) return cached;
             var json = Native.Call("audio-mixer-effect-params", JsonSerializer.Serialize(new { name }, s_Json));
-            var defs = json == "null" ? null : JsonSerializer.Deserialize<NativeAudioParamDef[]>(json, s_Json);
+            NativeAudioParamDef[] defs = null;
+            if (json != "null")
+            {
+                var wire = JsonSerializer.Deserialize<NativeAudioParamWire[]>(json, s_Json);
+                if (wire != null)
+                {
+                    defs = new NativeAudioParamDef[wire.Length];
+                    for (int i = 0; i < wire.Length; i++)
+                    {
+                        var w = wire[i];
+                        defs[i] = new NativeAudioParamDef
+                        {
+                            Name = w.Name,
+                            Description = w.Description,
+                            Units = w.Units,
+                            DisplayScale = BitConverter.UInt32BitsToSingle(w.DisplayScaleBits),
+                            DisplayExponent = BitConverter.UInt32BitsToSingle(w.DisplayExponentBits),
+                            MinRange = BitConverter.UInt32BitsToSingle(w.MinRangeBits),
+                            MaxRange = BitConverter.UInt32BitsToSingle(w.MaxRangeBits),
+                            DefaultValue = BitConverter.UInt32BitsToSingle(w.DefaultValueBits),
+                        };
+                    }
+                }
+            }
             m_CachedMixerEffectParams[name] = defs;
             return defs;
         }
@@ -419,22 +454,33 @@ namespace Unbound.Runtime
             return ok;
         }
 
-        internal override bool GetMixerEffectFloatBuffer(ulong groupHandle, string effectId, string name, float[] data)
+        internal override unsafe bool GetMixerEffectFloatBuffer(ulong groupHandle, string effectId, string name, float[] data)
         {
-            if (data == null || string.IsNullOrEmpty(effectId) || string.IsNullOrEmpty(name)) return false;
-            var req = JsonSerializer.Serialize(new { group = groupHandle, effectId, name, numSamples = data.Length }, s_Json);
-            using var doc = JsonDocument.Parse(Native.Call("audio-mixer-effect-float-buffer", req));
-            var root = doc.RootElement;
-            if (root.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            if (!Native.IsReady || Native.Api.AudioMixerEffectGetFloatBuffer == null
+                || data == null || data.Length == 0
+                || string.IsNullOrEmpty(effectId) || string.IsNullOrEmpty(name))
+                return false;
+            int idMax = Encoding.UTF8.GetMaxByteCount(effectId.Length);
+            int nameMax = Encoding.UTF8.GetMaxByteCount(name.Length);
+            byte[] idRented = null, nameRented = null;
+            Span<byte> idBuf = idMax <= 256 ? stackalloc byte[256] : (idRented = System.Buffers.ArrayPool<byte>.Shared.Rent(idMax));
+            Span<byte> nameBuf = nameMax <= 256 ? stackalloc byte[256] : (nameRented = System.Buffers.ArrayPool<byte>.Shared.Rent(nameMax));
+            try
             {
-                int i = 0;
-                foreach (var el in arr.EnumerateArray())
+                int idLen = Encoding.UTF8.GetBytes(effectId, idBuf);
+                int nameLen = Encoding.UTF8.GetBytes(name, nameBuf);
+                fixed (byte* idPtr = idBuf)
+                fixed (byte* namePtr = nameBuf)
+                fixed (float* dataPtr = data)
                 {
-                    if (i >= data.Length) break;
-                    data[i++] = el.GetSingle();
+                    return Native.Api.AudioMixerEffectGetFloatBuffer(groupHandle, idPtr, idLen, namePtr, nameLen, dataPtr, data.Length) != 0;
                 }
             }
-            return root.GetProperty("ok").GetBoolean();
+            finally
+            {
+                if (idRented != null) System.Buffers.ArrayPool<byte>.Shared.Return(idRented);
+                if (nameRented != null) System.Buffers.ArrayPool<byte>.Shared.Return(nameRented);
+            }
         }
     }
 

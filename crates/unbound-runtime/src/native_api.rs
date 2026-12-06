@@ -122,7 +122,8 @@ use std::ffi::c_void;
 /// 103: `unwrap_per_triangle_uv` (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
 /// 104: the `DefaultRenderingLayer` render command (pipeline-level default `unity_RenderingLayer`).
 /// 105: `video_audio_pull` (allocation-free pull of decoded video audio frames for `APIOnly`).
-pub const NATIVE_API_VERSION: u32 = 105;
+/// 106: direct `audio_mixer_effect_get_float_buffer` for native AudioMixer DSP `getfloatbuffer`.
+pub const NATIVE_API_VERSION: u32 = 106;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -455,6 +456,13 @@ pub struct NativeApi {
     /// (stream id, out interleaved float samples, sample capacity): writes whole decoded frames
     /// without zero-padding and returns the number of frames written (0 when no decoded frames are available).
     pub video_audio_pull: extern "C" fn(u64, *mut f32, i32) -> i32,
+    // Version 106: direct native AudioMixer DSP `getfloatbuffer` transfer (preserves non-finite floats).
+    /// (group handle, effect id UTF-8 bytes & len, buffer name UTF-8 bytes & len, out float buffer,
+    /// sample count): invokes the plugin's `getfloatbuffer` callback and returns 1 when the callback
+    /// returns non-zero (matching Unity 6000.0.71f1 `AudioMixerEffectController.GetFloatBuffer`),
+    /// else 0.
+    pub audio_mixer_effect_get_float_buffer:
+        extern "C" fn(u64, *const u8, i32, *const u8, i32, *mut f32, i32) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -533,6 +541,7 @@ pub fn api() -> NativeApi {
         gamepads_rumble,
         unwrap_per_triangle_uv,
         video_audio_pull,
+        audio_mixer_effect_get_float_buffer,
     }
 }
 
@@ -1551,6 +1560,34 @@ extern "C" fn audio_get_ambisonic_float(handle: u64, index: i32, out: *mut f32) 
             0
         }
     }
+}
+
+extern "C" fn audio_mixer_effect_get_float_buffer(
+    group: u64,
+    effect_id: *const u8,
+    effect_id_len: i32,
+    name: *const u8,
+    name_len: i32,
+    out: *mut f32,
+    num_samples: i32,
+) -> i32 {
+    if effect_id.is_null()
+        || name.is_null()
+        || out.is_null()
+        || effect_id_len <= 0
+        || name_len <= 0
+        || num_samples <= 0
+    {
+        return 0;
+    }
+    let effect_id = unsafe { text(effect_id, effect_id_len) };
+    let name = unsafe { text(name, name_len) };
+    let count = (num_samples as usize).min(1 << 20);
+    // SAFETY: managed pinned `data` of at least `num_samples` floats for the duration of this call.
+    let buf = unsafe { std::slice::from_raw_parts_mut(out, count) };
+    state::state()
+        .audio
+        .mixer_effect_get_float_buffer_into(group, effect_id, name, buf) as i32
 }
 
 extern "C" fn audio_update_source(handle: u64, packet: *const AudioSourcePacket) -> i32 {

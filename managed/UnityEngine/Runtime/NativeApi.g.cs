@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 105;
+        internal const uint CurrentVersion = 106;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -264,5 +264,12 @@ namespace Unbound.Runtime
         /// without zero-padding and returns the number of frames written (0 when no decoded frames are available).
         /// </summary>
         internal delegate* unmanaged<ulong, float*, int, int> VideoAudioPull;
+        /// <summary>
+        /// (group handle, effect id UTF-8 bytes &amp; len, buffer name UTF-8 bytes &amp; len, out float buffer,
+        /// sample count): invokes the plugin's `getfloatbuffer` callback and returns 1 when the callback
+        /// returns non-zero (matching Unity 6000.0.71f1 `AudioMixerEffectController.GetFloatBuffer`),
+        /// else 0.
+        /// </summary>
+        internal delegate* unmanaged<ulong, byte*, int, byte*, int, float*, int, int> AudioMixerEffectGetFloatBuffer;
     }
 }

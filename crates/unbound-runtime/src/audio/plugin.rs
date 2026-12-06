@@ -193,7 +193,6 @@ pub struct EffectDef {
     pub release: Option<ReleaseCallback>,
     pub reset: Option<ResetCallback>,
     pub process: Option<ProcessCallback>,
-    pub set_position: Option<SetPositionCallback>,
     pub set_float: Option<SetFloatParameterCallback>,
     pub get_float: Option<GetFloatParameterCallback>,
     pub get_float_buffer: Option<GetFloatBufferCallback>,
@@ -342,7 +341,6 @@ impl PluginRegistry {
                 release: def.release,
                 reset: def.reset,
                 process: def.process,
-                set_position: def.setposition,
                 set_float: def.setfloatparameter,
                 get_float: def.getfloatparameter,
                 get_float_buffer: def.getfloatbuffer,
@@ -676,15 +674,6 @@ impl PluginInstance {
 
     pub fn clear_sidechain(&mut self) {
         self.sidechain_buffer.fill(0.0);
-    }
-
-    pub fn set_position(&mut self, pos: u32) -> bool {
-        let Some(set_pos) = self.def.set_position else {
-            return false;
-        };
-        // SAFETY: `self.state` is a valid live instance created by `self.def.create`.
-        let res = unsafe { set_pos(self.state.as_mut() as *mut UnityAudioEffectState, pos) };
-        res == UNITY_AUDIODSP_OK
     }
 
     /// Invokes the plugin's `getfloatbuffer` callback.
@@ -2667,18 +2656,8 @@ mod tests {
     }
 
     #[test]
-    fn set_position_and_get_float_buffer_callbacks_match_unity_6000_0() {
+    fn get_float_buffer_callback_matches_unity_6000_0() {
         use std::ffi::CStr;
-        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-
-        static LAST_POS: AtomicU32 = AtomicU32::new(0);
-        static POS_CALLS: AtomicI32 = AtomicI32::new(0);
-
-        unsafe extern "C" fn set_pos(_state: *mut UnityAudioEffectState, pos: u32) -> i32 {
-            LAST_POS.store(pos, Ordering::Relaxed);
-            POS_CALLS.fetch_add(1, Ordering::Relaxed);
-            UNITY_AUDIODSP_OK
-        }
 
         unsafe extern "C" fn get_buf(
             _state: *mut UnityAudioEffectState,
@@ -2704,6 +2683,13 @@ mod tests {
                 }
                 return 1;
             }
+            if key == "NonFinite" {
+                let vals = [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.25f32];
+                for i in 0..n.min(vals.len()) {
+                    unsafe { *buffer.add(i) = vals[i] };
+                }
+                return UNITY_AUDIODSP_OK;
+            }
             1
         }
 
@@ -2716,7 +2702,6 @@ mod tests {
                     DEFS[i].structsize = size_of::<UnityAudioEffectDefinition>() as u32;
                     DEFS[i].paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
                     DEFS[i].flags = 0;
-                    DEFS[i].setposition = if i == 0 { Some(set_pos) } else { None };
                     DEFS[i].getfloatbuffer = if i == 0 { Some(get_buf) } else { None };
                     for (j, &b) in names[i].iter().enumerate() {
                         DEFS[i].name[j] = b as c_char;
@@ -2741,9 +2726,6 @@ mod tests {
             &cfg,
         )
         .unwrap();
-        assert!(with_cb.set_position(12345));
-        assert_eq!(LAST_POS.load(Ordering::Relaxed), 12345);
-        assert_eq!(POS_CALLS.load(Ordering::Relaxed), 1);
 
         // Unity 6000.0.71f1 GetFloatBuffer returns res != 0 (false on UNITY_AUDIODSP_OK, true on non-zero).
         let mut out = [0.0f32; 4];
@@ -2753,6 +2735,13 @@ mod tests {
         let mut out_nz = [0.0f32; 4];
         assert!(with_cb.get_float_buffer("ErrorNonZero", &mut out_nz));
         assert_eq!(out_nz, [1.25, 2.5, 3.75, 5.0]);
+
+        let mut out_nf = [0.0f32; 4];
+        assert!(!with_cb.get_float_buffer("NonFinite", &mut out_nf));
+        assert!(out_nf[0].is_nan());
+        assert!(out_nf[1].is_infinite() && out_nf[1].is_sign_negative());
+        assert!(out_nf[2].is_infinite() && out_nf[2].is_sign_positive());
+        assert_eq!(out_nf[3], 0.25);
 
         let mut out_unk = [0.0f32; 4];
         assert!(with_cb.get_float_buffer("Unknown", &mut out_unk));
@@ -2764,7 +2753,6 @@ mod tests {
             &cfg,
         )
         .unwrap();
-        assert!(!no_cb.set_position(1));
         assert!(!no_cb.get_float_buffer("Peak", &mut out_unk));
         assert_eq!(out_unk, [0.0; 4]);
     }
@@ -3014,19 +3002,34 @@ mod tests {
         ));
         m.update_suspension();
 
-        // Render 6 DSP blocks (1024 frames each). Gain param 10.0 clamps to 4.0 -> 0.1 * 4.0 = 0.4,
-        // plus sidechain 0.2 -> Master outputs 0.6, sender also mixes 0.2 -> total 0.8.
-        let mut out = vec![0.0f32; 1024 * 2];
-        for _ in 0..6 {
-            m.render(&mut out, 2);
+        // Block 0 (drained in 256-frame chunks) must already produce zero-latency output through
+        // all 3 native plugins in series (UnitGain -> UnitSC -> UnitSD): after the 64-frame voice
+        // startup fade, frame 128 of block 0 is already 0.1 * 4.0 + 0.2 (SendGrp) = 0.6
+        // (sidechain is muted on block 0 per Unity's 1-block startup mute).
+        let mut block0 = vec![0.0f32; 1024 * 2];
+        for chunk in block0.chunks_mut(256 * 2) {
+            m.render(chunk, 2);
         }
         assert_eq!(GAIN_LAST_LEN.load(Ordering::Relaxed), 1024);
+        assert!(
+            (block0[128 * 2] - 0.6).abs() < 0.02,
+            "expected zero-latency block 0 frame 128 output ~0.6 through 3 chained native plugins, got {}",
+            block0[128 * 2]
+        );
+
+        // Block 1 adds the 0.2 sidechain from SendGrp synchronously with zero extra latency -> 0.8.
+        let mut out = vec![0.0f32; 1024 * 2];
+        m.render(&mut out, 2);
         assert_eq!(
             SC_FLAGS.load(Ordering::Relaxed),
             state_flags::IS_PLAYING | state_flags::IS_SIDECHAIN_TARGET
         );
         assert_eq!(f32::from_bits(SD_TX.load(Ordering::Relaxed)), 7.5);
-        assert!((out[0] - 0.8).abs() < 0.02, "got {}", out[0]);
+        assert!(
+            (out[0] - 0.8).abs() < 0.02,
+            "expected block 1 output ~0.8 with sidechain, got {}",
+            out[0]
+        );
 
         // Reconfigure to 5.1 (6ch) releases and recreates the mixer plugin, and runs non-stereo spatializer.
         let cfg51 = MixerConfig {

@@ -355,32 +355,85 @@ AudioClip:
             Assert.False(noBufFx.GetFloatBuffer(mixer, "Peak", out float[] nb, 2));
             Assert.Equal(new[] { 0f, 0f }, nb);
 
-            // AudioMixerEffectPlugin.GetFloatBuffer always returns true.
+            // AudioMixerEffectPlugin.GetFloatBuffer always returns true on measured releases,
+            // and SetFloatParameter cancels a pending ClearFloat from the same frame.
             var plugin = new AudioMixerEffectPlugin { m_Controller = mixer, m_Effect = gainFx, m_ParamDefs = desc };
             Assert.True(plugin.GetFloatBuffer("Peak", out float[] pPeak, 2));
             Assert.Equal(new[] { 0.6f, 0.75f }, pPeak);
             Assert.True(plugin.GetFloatBuffer("NonZero", out float[] pNz, 2));
             Assert.Equal(1.25f, pNz[0]);
+
+            Assert.True(mixer.ClearFloat("Gain"));
+            Assert.True(plugin.SetFloatParameter("Gain", 2.25f));
+            mixer.Tick(0.016f, 0.016f);
+            Assert.True(mixer.GetFloat("Gain", out float afterTick));
+            Assert.Equal(2.25f, afterTick);
         }
 
         [Fact]
         public void NativeMixerEffectsAndDefinitionsFailLoudlyOnUnmeasuredRelease()
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);
-            m_Backend.RegisterVirtualMixerPlugin("ProbeGainUnmeasured", isSidechainTarget: false, Array.Empty<NativeAudioParamDef>());
-            var mixer = new AudioMixerController();
-            var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
-            var fx = new AudioMixerEffectController("ProbeGainUnmeasured") { m_EffectId = "fx-unm" };
-            master.m_Effects.Add(fx);
-            mixer.m_MasterGroup = master;
-            mixer.Build();
+            Stubs.Forget("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatBuffer");
+            Stubs.Forget("UnityEditor.Audio.AudioMixerEffectController.GetFloatBuffer");
+            Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectNames");
+            Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectParameterDesc");
+            Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.EffectCanBeSidechainTarget");
+            var logs = new List<string>();
+            var previous = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new CaptureHandler(logs);
+            try
+            {
+                m_Backend.RegisterVirtualMixerPlugin("ProbeGainUnmeasured", isSidechainTarget: false, Array.Empty<NativeAudioParamDef>());
+                m_Backend.RegisterVirtualMixerPlugin("ProbeScUnmeasured", isSidechainTarget: true, Array.Empty<NativeAudioParamDef>());
+                var mixer = new AudioMixerController();
+                var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
+                var fx = new AudioMixerEffectController("ProbeGainUnmeasured") { m_EffectId = "fx-unm" };
+                master.m_Effects.Add(fx);
+                mixer.m_MasterGroup = master;
+                mixer.Build();
 
-            Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
-            Assert.Empty(MixerEffectDefinitions.GetAudioEffectNames());
-            Assert.Null(MixerEffectDefinitions.GetAudioEffectParameterDesc("ProbeGainUnmeasured"));
-            Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(fx));
-            Assert.False(fx.GetFloatBuffer(mixer, "Peak", out float[] buf, 4));
-            Assert.Equal(4, buf.Length);
+                Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
+                Assert.Empty(MixerEffectDefinitions.GetAudioEffectNames());
+                Assert.Null(MixerEffectDefinitions.GetAudioEffectParameterDesc("ProbeGainUnmeasured"));
+                Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(fx));
+                Assert.False(fx.GetFloatBuffer(mixer, "Peak", out float[] buf, 4));
+                Assert.Equal(4, buf.Length);
+
+                // AudioMixerEffectPlugin.GetFloatBuffer must emit Stubs.NotImplemented and return false
+                // both with m_Effect == null and m_Effect != null.
+                var pluginNull = new AudioMixerEffectPlugin { m_Controller = mixer, m_Effect = null };
+                Assert.False(pluginNull.GetFloatBuffer("Peak", out float[] pNullBuf, 3));
+                Assert.Equal(3, pNullBuf.Length);
+                var pluginFx = new AudioMixerEffectPlugin { m_Controller = mixer, m_Effect = fx };
+                Assert.False(pluginFx.GetFloatBuffer("Peak", out float[] pFxBuf, 3));
+                Assert.Equal(3, pFxBuf.Length);
+
+                Assert.Contains(logs, l => l.Contains("AudioMixerEffectPlugin.GetFloatBuffer"));
+                Assert.Contains(logs, l => l.Contains("AudioMixerEffectController.GetFloatBuffer"));
+                Assert.Contains(logs, l => l.Contains("MixerEffectDefinitions.GetAudioEffectNames"));
+
+                // Send targeting a native IS_SIDECHAIN_TARGET effect on an unmeasured release fails loudly.
+                var scGroup = new AudioMixerGroupController(mixer) { m_Name = "ScTarget" };
+                var scFx = new AudioMixerEffectController("ProbeScUnmeasured") { m_EffectId = "fx-sc-unm", m_Bypass = true };
+                scGroup.m_Effects.Add(scFx);
+                var sendGroup = new AudioMixerGroupController(mixer) { m_Name = "Sender" };
+                var sendFx = new AudioMixerEffectController("Send") { m_EffectId = "fx-send-unm", m_SendTarget = scFx };
+                sendGroup.m_Effects.Add(sendFx);
+                master.m_Children.Add(scGroup);
+                master.m_Children.Add(sendGroup);
+                mixer.Build();
+                Assert.Throws<NotSupportedException>(() => sendGroup.DspConfiguration());
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previous;
+                Stubs.Forget("UnityEditor.Audio.AudioMixerEffectPlugin.GetFloatBuffer");
+                Stubs.Forget("UnityEditor.Audio.AudioMixerEffectController.GetFloatBuffer");
+                Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectNames");
+                Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.GetAudioEffectParameterDesc");
+                Stubs.Forget("UnityEditor.Audio.MixerEffectDefinitions.EffectCanBeSidechainTarget");
+            }
         }
 
         sealed class CaptureHandler : ILogHandler
