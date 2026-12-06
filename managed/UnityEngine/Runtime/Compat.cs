@@ -1419,11 +1419,19 @@ namespace Unbound.Runtime
         /// "Edit -> Project Settings... -> Input Manager"; earlier releases "Edit -> Settings -> Input".</summary>
         internal static string InputSettingsMenu => Major >= 6000 ? "Edit -> Project Settings... -> Input Manager" : "Edit -> Settings -> Input";
 
-        /// <summary>Start batches (a step's rate and burst births, and Emit(count)): their
-        /// initialization, birth ages and removal of births that die at their start, measured
-        /// by tests/projects/particlerandom and particlemeshshape texture/clip/* on
-        /// 6000.0.71f1. Other releases keep the per-particle emission path until measured.</summary>
+        /// <summary>Start batches (a step's rate and burst births, frame-level rate-over-distance
+        /// births, and Emit(count)): their initialization, birth ages and removal of births that die
+        /// at their start, measured by tests/projects/particlerandom and particlemeshshape
+        /// texture/clip/* on 6000.0.71f1. Other releases keep the per-particle emission path until
+        /// measured.</summary>
         internal static bool ParticleRateBatchesMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Particle rotational-speed storage lifecycle and GetParticles export: rotational
+        /// speed storage starts unallocated until a rotation module is active or script supplies a
+        /// nonzero angular velocity, stays allocated once enabled, and GetParticles leaves caller
+        /// buffer angularVelocity untouched while unallocated (measured on Unity 6000.0.71f1,
+        /// tests/projects/particlerandom). Other releases overwrite angularVelocity with zero.</summary>
+        internal static bool ParticleRotationSpeedStorageMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Combined shape modifiers measured by tests/projects/particlerandom.
         /// Other releases retain their existing sampling until measured.</summary>

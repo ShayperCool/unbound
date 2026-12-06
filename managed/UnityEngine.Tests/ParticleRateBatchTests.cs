@@ -151,5 +151,152 @@ namespace UnityEngine.Tests
                 Time.maximumParticleDeltaTime = previousMax;
             }
         }
+
+        // Frame-level rate-over-distance batching (Unity 6000.0.71f1, tests/projects/particlerandom
+        // moving/distance/*) with nonzero start speed, Transform velocity, start delay, and
+        // unmeasured-release fallback controls outside the probe fixture.
+        [Fact]
+        public void DistanceEmissionRunsAsOneFrameBatchYoungestFirstBeforeInternalSteps()
+        {
+            float previousMax = Time.maximumParticleDeltaTime;
+            try
+            {
+                Time.maximumParticleDeltaTime = 0.03f; // splits 0.05 s into two 0.025 s internal steps
+
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    var go = new GameObject("dist-custom-speed");
+                    go.SetActive(false);
+                    var ps = go.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        ps.useAutoRandomSeed = false;
+                        ps.randomSeed = 12345u;
+                        var m = ps.main;
+                        m.playOnAwake = false;
+                        m.duration = 5f;
+                        m.loop = true;
+                        m.startLifetime = 10f;
+                        m.startSpeed = 2f; // nonzero speed control outside moving/distance
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = ps.shape; sh.enabled = false;
+                        var e = ps.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        go.SetActive(true);
+
+                        var buf = new ParticleSystem.Particle[8];
+                        // Call 0: gained = 8 * 0.05 * 4 = 1.6 -> 1 particle, frac = 0.6/1.6 = 0.375, age = 0.01875
+                        ps.Simulate(0.05f, false, true, false);
+                        Assert.Equal(1, ps.GetParticles(buf));
+                        Assert.InRange(Math.Abs(buf[0].position.y - (-0.075f)), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[0].position.z - 0.0375f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[0].remainingLifetime - 9.98125f), 0f, 1e-4f);
+
+                        // Call 1: acc = 0.6 + 1.6 = 2.2 -> 2 particles in one 4-lane batch, youngest first:
+                        // slot 1: frac = 0.2/1.6 = 0.125 (age 0.00625, y = -0.025, z = 0.0125)
+                        // slot 2: frac = 1.2/1.6 = 0.75  (age 0.0375,  y = -0.15,  z = 0.075)
+                        ps.Simulate(0.05f, false, false, false);
+                        Assert.Equal(3, ps.GetParticles(buf));
+                        Assert.InRange(Math.Abs(buf[1].position.y - (-0.025f)), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[1].position.z - 0.0125f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[1].remainingLifetime - 9.99375f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[2].position.y - (-0.15f)), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[2].position.z - 0.075f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[2].remainingLifetime - 9.9625f), 0f, 1e-4f);
+                        // Seeds on call 1 come from lane 0 and lane 1 of batch group 1.
+                        Assert.Equal((24758u << 16) | 26753u, buf[1].randomSeed);
+                        Assert.Equal((62591u << 16) | 29342u, buf[2].randomSeed);
+
+                        // Call 2: 1 particle from lane 0 of batch group 2.
+                        ps.Simulate(0.05f, false, false, false);
+                        Assert.Equal(4, ps.GetParticles(buf));
+                        Assert.Equal((49609u << 16) | 55292u, buf[3].randomSeed);
+                        Assert.InRange(Math.Abs(buf[3].position.y - (-0.10f)), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[3].position.z - 0.05f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[3].remainingLifetime - 9.975f), 0f, 1e-4f);
+                    }
+                    finally { Object.DestroyImmediate(go); }
+
+                    // Transform velocity control: moving across 0.05 s emits youngest-first in one batch.
+                    var goMove = new GameObject("dist-transform");
+                    goMove.SetActive(false);
+                    var psMove = goMove.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        psMove.useAutoRandomSeed = false;
+                        psMove.randomSeed = 12345u;
+                        var m = psMove.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        var sh = psMove.shape; sh.enabled = false;
+                        var e = psMove.emission; e.rateOverTime = 0f; e.rateOverDistance = 10f;
+                        goMove.SetActive(true);
+                        psMove.Simulate(0.05f, false, true, false);
+                        Assert.Equal(0, psMove.particleCount);
+                        goMove.transform.position = new Vector3(0.25f, 0f, 0f);
+                        psMove.Simulate(0.05f, false, false, false);
+                        var buf = new ParticleSystem.Particle[4];
+                        Assert.Equal(2, psMove.GetParticles(buf));
+                        // gained = 2.5 -> rem = 0.5 -> slot 0 frac = 0.2 (younger, x = 0.20), slot 1 frac = 0.6 (older, x = 0.10)
+                        Assert.True(buf[0].remainingLifetime > buf[1].remainingLifetime);
+                        Assert.InRange(Math.Abs(buf[0].position.x - 0.20f), 0f, 1e-4f);
+                        Assert.InRange(Math.Abs(buf[1].position.x - 0.10f), 0f, 1e-4f);
+                    }
+                    finally { Object.DestroyImmediate(goMove); }
+
+                    // Start delay control: no distance emission while delay remains.
+                    var goDelay = new GameObject("dist-delay");
+                    goDelay.SetActive(false);
+                    var psDelay = goDelay.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psDelay.main;
+                        m.playOnAwake = false; m.duration = 5f; m.startDelay = 0.1f; m.startLifetime = 10f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psDelay.shape; sh.enabled = false;
+                        var e = psDelay.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        goDelay.SetActive(true);
+                        psDelay.Simulate(0.05f, false, true, false);
+                        Assert.Equal(0, psDelay.particleCount);
+                    }
+                    finally { Object.DestroyImmediate(goDelay); }
+                }
+
+                // Unmeasured release retains the legacy per-step distance emission path (oldest first).
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var go = new GameObject("dist-unmeasured");
+                    go.SetActive(false);
+                    var ps = go.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        ps.useAutoRandomSeed = false;
+                        ps.randomSeed = 12345u;
+                        var m = ps.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = ps.shape; sh.enabled = false;
+                        var e = ps.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        go.SetActive(true);
+                        ps.Simulate(0.05f, false, true, false);
+                        ps.Simulate(0.05f, false, false, false);
+                        var buf = new ParticleSystem.Particle[4];
+                        Assert.Equal(3, ps.GetParticles(buf));
+                        // Legacy per-step path emits the older particle before the younger one.
+                        Assert.True(buf[1].remainingLifetime < buf[2].remainingLifetime);
+                    }
+                    finally { Object.DestroyImmediate(go); }
+                }
+            }
+            finally
+            {
+                Time.maximumParticleDeltaTime = previousMax;
+            }
+        }
     }
 }

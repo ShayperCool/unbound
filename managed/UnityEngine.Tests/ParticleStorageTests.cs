@@ -1,3 +1,4 @@
+using Unity.Collections;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -199,6 +200,145 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Vector3(1f, 1f, 1f), particles[0].startSize3D);
             }
             finally { Object.DestroyImmediate(parent.gameObject); }
+        }
+
+        [Fact]
+        public void GetParticlesPreservesCallerAngularVelocityUntilRotationSpeedStorageIsAllocated()
+        {
+            var sentinel = new Vector3(11f, 22f, 33f);
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var ps = Make("angvel-measured");
+                var buf = new ParticleSystem.Particle[4];
+                var nativeBuf = new NativeArray<ParticleSystem.Particle>(4, Allocator.Temp);
+                try
+                {
+                    ps.Emit(1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, ps.GetParticles(buf));
+                    Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                    var n0 = nativeBuf[0];
+                    n0.angularVelocity3D = sentinel;
+                    nativeBuf[0] = n0;
+                    Assert.Equal(1, ps.GetParticles(nativeBuf));
+                    Assert.Equal(sentinel, nativeBuf[0].angularVelocity3D);
+
+                    // Enabling a rotation module and updating allocates rotational-speed storage.
+                    var rot = ps.rotationOverLifetime;
+                    rot.enabled = true;
+                    rot.z = 2f;
+                    ps.Simulate(0.02f, false, false, false);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, ps.GetParticles(buf));
+                    Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                    Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                    Assert.Equal(2f * Mathf.Rad2Deg, buf[0].angularVelocity3D.z, 3);
+
+                    // Disabling the rotation module keeps rotational-speed storage allocated.
+                    rot.enabled = false;
+                    ps.Clear(false);
+                    ps.Emit(1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, ps.GetParticles(buf));
+                    Assert.Equal(Vector3.zero, buf[0].angularVelocity3D);
+
+                    n0 = nativeBuf[0];
+                    n0.angularVelocity3D = sentinel;
+                    nativeBuf[0] = n0;
+                    Assert.Equal(1, ps.GetParticles(nativeBuf));
+                    Assert.Equal(Vector3.zero, nativeBuf[0].angularVelocity3D);
+                }
+                finally
+                {
+                    nativeBuf.Dispose();
+                    Object.DestroyImmediate(ps.gameObject);
+                }
+
+                // Script EmitParams with nonzero angularVelocity allocates rotational-speed storage;
+                // zero angularVelocity does not.
+                var psEmitZero = Make("angvel-emit-zero");
+                var psEmitReset = Make("angvel-emit-reset");
+                var psEmitNonZero = Make("angvel-emit-nonzero");
+                var psSetZero = Make("angvel-set-zero");
+                var psSetNonZero = Make("angvel-set-nonzero");
+                var psOldEmitZero = Make("angvel-oldemit-zero");
+                var psOldEmitNonZero = Make("angvel-oldemit-nonzero");
+                try
+                {
+                    psEmitZero.Emit(new ParticleSystem.EmitParams { angularVelocity = 0f }, 1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psEmitZero.GetParticles(buf));
+                    Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                    var resetEp = new ParticleSystem.EmitParams { angularVelocity = 15f };
+                    resetEp.ResetAngularVelocity();
+                    psEmitReset.Emit(resetEp, 1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psEmitReset.GetParticles(buf));
+                    Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                    psEmitNonZero.Emit(new ParticleSystem.EmitParams { angularVelocity = 15f }, 1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psEmitNonZero.GetParticles(buf));
+                    Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                    Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                    Assert.Equal(15f, buf[0].angularVelocity3D.z, 4);
+
+                    var zeroPart = new ParticleSystem.Particle { startLifetime = 2f, remainingLifetime = 2f, randomSeed = 1 };
+                    psSetZero.SetParticles(new[] { zeroPart }, 1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psSetZero.GetParticles(buf));
+                    Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                    var spinPart = new ParticleSystem.Particle { startLifetime = 2f, remainingLifetime = 2f, randomSeed = 2, angularVelocity = 25f };
+                    psSetNonZero.SetParticles(new[] { spinPart }, 1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psSetNonZero.GetParticles(buf));
+                    Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                    Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                    Assert.Equal(25f, buf[0].angularVelocity3D.z, 4);
+
+#pragma warning disable CS0618
+                    psOldEmitZero.Emit(zeroPart);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psOldEmitZero.GetParticles(buf));
+                    Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                    psOldEmitNonZero.Emit(spinPart);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, psOldEmitNonZero.GetParticles(buf));
+                    Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                    Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                    Assert.Equal(25f, buf[0].angularVelocity3D.z, 4);
+#pragma warning restore CS0618
+                }
+                finally
+                {
+                    Object.DestroyImmediate(psEmitZero.gameObject);
+                    Object.DestroyImmediate(psEmitReset.gameObject);
+                    Object.DestroyImmediate(psEmitNonZero.gameObject);
+                    Object.DestroyImmediate(psSetZero.gameObject);
+                    Object.DestroyImmediate(psSetNonZero.gameObject);
+                    Object.DestroyImmediate(psOldEmitZero.gameObject);
+                    Object.DestroyImmediate(psOldEmitNonZero.gameObject);
+                }
+            }
+
+            // Unmeasured release families retain the legacy zero-overwrite behavior.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var ps = Make("angvel-unmeasured");
+                var buf = new ParticleSystem.Particle[2];
+                try
+                {
+                    ps.Emit(1);
+                    buf[0].angularVelocity3D = sentinel;
+                    Assert.Equal(1, ps.GetParticles(buf));
+                    Assert.Equal(Vector3.zero, buf[0].angularVelocity3D);
+                }
+                finally { Object.DestroyImmediate(ps.gameObject); }
+            }
         }
     }
 

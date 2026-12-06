@@ -100,7 +100,9 @@ namespace UnityEngine
             m_CollectTriggers = true;
             try
             {
-                Advance(catchUp + dt, m_FrameDistance, true);
+                float total = catchUp + dt;
+                if (StartsInBatches) EmitDistanceBatch(total, m_StepRemainder + total);
+                Advance(total, m_FrameDistance, true);
             }
             finally { m_CollectTriggers = false; }
             return true;
@@ -523,7 +525,7 @@ namespace UnityEngine
                         EmitRate(t0, duration, false, 0f, duration, rateRandom);
                         CollectBursts(t0, duration, step, segment, duration);
                         EmitStepBursts(duration);
-                        EmitOverDistance(t0, duration, 0f, step, distance * ((duration - t0) / step));
+                        if (!m_UseRateBatch) EmitOverDistance(t0, duration, 0f, step, distance * ((duration - t0) / step));
                     }
                     if (planned) m_RateAccumulator = m_StepRateRemainder;
                     m_Time = duration;
@@ -535,7 +537,7 @@ namespace UnityEngine
                 {
                     EmitRate(t0, duration, false, rest, duration, rateRandom);
                     CollectBursts(t0, duration, step, BurstSegment.BeforeWrap, duration);
-                    EmitOverDistance(t0, duration, rest, step, distance * ((duration - t0) / step));
+                    if (!m_UseRateBatch) EmitOverDistance(t0, duration, rest, step, distance * ((duration - t0) / step));
                 }
                 else if (passBursts) CollectBursts(t0, duration, step, BurstSegment.BeforeWrap, duration, fire: false);
                 m_Loop++;
@@ -555,7 +557,7 @@ namespace UnityEngine
                 EmitRate(t0, t1, true, 0f, duration, rateRandom);
                 CollectBursts(t0, t1, step, segment, duration);
                 EmitStepBursts(t1);
-                EmitOverDistance(t0, t1, 0f, step, distance * ((t1 - t0) / step));
+                if (!m_UseRateBatch) EmitOverDistance(t0, t1, 0f, step, distance * ((t1 - t0) / step));
             }
             else if (passBursts) CollectBursts(t0, t1, step, segment, duration, fire: false);
             if (planned) m_RateAccumulator = m_StepRateRemainder;
@@ -806,12 +808,59 @@ namespace UnityEngine
         struct EmissionRequest
         {
             internal int count, spreadIndex, spreadCount;
-            internal float preAge, birthTime, speedNt;
-            internal bool rate;
+            internal float preAge, birthTime, speedNt, ageOffset, frameDt;
+            internal bool rate, distance;
         }
         readonly System.Collections.Generic.List<EmissionRequest> m_EmissionRequests = new();
         bool m_CollectRateBatch;
         int m_RateBatchStartLoop;
+
+        /// <summary>Frame-level rate-over-distance emission batch, run once per Play frame or
+        /// Simulate call before the internal simulation steps (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/particlerandom moving/distance/*): particles spawn youngest-first in one
+        /// aligned start batch, offset back along emitter velocity and pre-aged by
+        /// <c>dt * frac - ageOffset</c> so the subsequent internal steps integrate them to their
+        /// exact end-of-frame age and position.</summary>
+        internal void EmitDistanceBatch(float dt, float ageOffset)
+        {
+            if (m_GameObject == null || m_SubEmitterParent != null || m_StopEmitting || m_DelayRemaining != 0f
+                || !m_Emission.enabled || !(m_Emission.rateOverDistance.scalar > 0f) || !(dt > 0f))
+                return;
+            float duration = Mathf.Max(m_Main.duration, 0.0001f);
+            float endRaw = m_Time + ageOffset;
+            float tEnd = m_Main.loop ? endRaw % duration : Mathf.Min(duration, endRaw);
+            float rateRandom = NextEmissionValue();
+            float rate = Mathf.Max(0f, m_Emission.rateOverDistance.Evaluate(Mathf.Clamp01(tEnd / duration), rateRandom));
+            float gained = rate * dt * m_EmitterVelocity.magnitude;
+            float acc = m_DistanceAccumulator + gained;
+            int n = acc > 0f ? (int)Math.Min(Math.Floor(acc), int.MaxValue) : 0;
+            float remainder = acc - n;
+            m_DistanceAccumulator = remainder;
+            if (n <= 0) return;
+            float invGain = gained >= 1e-6f ? 1f / gained : 1f;
+            float frameDt = m_Main.simulationSpeed > 0f ? dt / m_Main.simulationSpeed : 0f;
+            m_StepRateDt = dt;
+            m_StepRateRemainder = remainder;
+            m_StepRateInvGain = invGain;
+            m_Context = MakeContext(dt);
+            m_HasContext = true;
+            m_EmissionRequests.Clear();
+            m_EmissionRequests.Add(new EmissionRequest
+            {
+                count = n,
+                distance = true,
+                birthTime = tEnd,
+                ageOffset = ageOffset,
+                frameDt = frameDt,
+                spreadIndex = -1,
+            });
+            try { FlushRateBatch(simulate: true); }
+            finally
+            {
+                m_EmissionRequests.Clear();
+                m_HasContext = false;
+            }
+        }
 
         void EmitRate(float a, float b, bool endIncluded, float extraAge, float duration, float rateRandom)
         {
@@ -866,24 +915,41 @@ namespace UnityEngine
                 int local = j - requestStart;
                 float age = request.preAge, birthTime = request.birthTime;
                 m_SpeedNt = request.speedNt;
-                if (request.rate)
+                Vector3 emitterPos;
+                float shapeTime;
+                if (request.distance)
                 {
-                    age = m_StepRateDt * Mathf.Max((m_StepRateRemainder + local) * m_StepRateInvGain, 1e-6f);
-                    birthTime = m_Time;
-                    m_SpeedNt = Mathf.Clamp01((birthTime - age) / duration);
+                    float frac = j < count ? Mathf.Clamp((m_StepRateRemainder + local) * m_StepRateInvGain, 1e-6f, 1f) : 1e-6f;
+                    float birthAge = m_StepRateDt * frac;
+                    age = birthAge - request.ageOffset;
+                    birthTime = request.birthTime;
+                    m_SpeedNt = Mathf.Clamp01((birthTime - birthAge) / duration);
+                    emitterPos = m_GameObject.m_Transform.position - m_EmitterVelocity * (frac * request.frameDt);
+                    shapeTime = m_TotalTime + m_StepRateDt - birthAge;
                 }
-                if (j >= count)
+                else
                 {
-                    // Unused lanes take the age of the batch's last request: a burst's (they can
-                    // expire at their start, tests/projects/particlemeshshape texture/clip/deathexpire),
-                    // a rate birth's minimum (particlerandom ratebatch/*).
-                    age = !simulate ? 0f : request.rate ? m_StepRateDt * 1e-6f : request.preAge;
-                    birthTime = m_Time;
-                    m_SpeedNt = Mathf.Clamp01((birthTime - age) / duration);
+                    if (request.rate)
+                    {
+                        age = m_StepRateDt * Mathf.Max((m_StepRateRemainder + local) * m_StepRateInvGain, 1e-6f);
+                        birthTime = m_Time;
+                        m_SpeedNt = Mathf.Clamp01((birthTime - age) / duration);
+                    }
+                    if (j >= count)
+                    {
+                        // Unused lanes take the age of the batch's last request: a burst's (they can
+                        // expire at their start, tests/projects/particlemeshshape texture/clip/deathexpire),
+                        // a rate birth's minimum (particlerandom ratebatch/*).
+                        age = !simulate ? 0f : request.rate ? m_StepRateDt * 1e-6f : request.preAge;
+                        birthTime = m_Time;
+                        m_SpeedNt = Mathf.Clamp01((birthTime - age) / duration);
+                    }
+                    emitterPos = EmitterPositionAt(age);
+                    shapeTime = m_TotalTime - age;
                 }
                 int index = aligned + j;
-                var emitter = Moved(emitterFrame, EmitterPositionAt(age));
-                m_ShapeTime = m_TotalTime - age;
+                var emitter = Moved(emitterFrame, emitterPos);
+                m_ShapeTime = shapeTime;
                 int spread = request.spreadIndex >= 0 ? request.spreadIndex : local;
                 int spreadCount = request.spreadIndex >= 0 ? request.spreadCount : request.count;
                 m_ShapeSampleDiscarded = j >= count;
@@ -1979,7 +2045,7 @@ namespace UnityEngine
             // A particle whose life ends exactly at the end of this step (kept at zero life until
             // the next) emits no Birth children in it, as one that dies inside it (6000.0.71f1,
             // tests/projects/particlerender birthstart/deathtie05 and deathin05, subcull/*).
-            if (c.BirthSubs && (p.m_AgePercent < 100f || c.BirthsInFinalStep)) BirthSubEmitters(ref p, ageBefore, p.m_StartLifetime - p.m_Lifetime, dt, before, in c.SimToWorld);
+            if (c.BirthSubs && dt > 0f && (p.m_AgePercent < 100f || c.BirthsInFinalStep)) BirthSubEmitters(ref p, ageBefore, p.m_StartLifetime - p.m_Lifetime, dt, before, in c.SimToWorld);
             return true;
         }
 
