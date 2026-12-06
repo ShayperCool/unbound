@@ -9,10 +9,12 @@ use super::mixer::{MAX_EXTRA_PAIRS, MixerConfig, speaker_mode};
 use super::modulated_delay::MAX_HISTORY_BYTES;
 use super::normalize::{Normalize, NormalizeSpec};
 use super::pitch::{PitchShifter, PitchSpec};
+use super::plugin::{self, InstanceKind, PluginInstance, PluginRegistry};
 use super::ramp::ParameterRamp;
 use super::reverb::{SfxReverb, SfxReverbSpec};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The group effect kinds the mixer runs, by the AudioMixer effect name the managed side sends.
 /// Every per-kind rule of the mixer is a method here.
@@ -35,6 +37,7 @@ pub(crate) enum EffectKind {
     Flange,
     Normalize,
     PitchShifter,
+    NativePlugin,
 }
 #[derive(Clone, Copy)]
 struct SlotWet {
@@ -119,7 +122,7 @@ impl EffectKind {
     /// only while active; Send and Receive use the placement rule below.
     pub(crate) fn fades_in_when_bypassed(self) -> bool {
         use EffectKind::*;
-        matches!(self, Echo | SfxReverb | DuckVolume) || self.bypass_keeps_state()
+        matches!(self, Echo | SfxReverb | DuckVolume | NativePlugin) || self.bypass_keeps_state()
     }
     /// Routing units following Attenuation retain the group input fade. Before it, they
     /// do not request a fade (tests/projects/mixerduck, startup placement controls).
@@ -301,6 +304,19 @@ pub struct EffectSpec {
     pub normalize: Option<NormalizeSpec>,
     #[serde(default)]
     pub pitch_shifter: Option<PitchSpec>,
+    /// Native AudioMixer DSP plugin parameters (in definition order) and release gate.
+    #[serde(default)]
+    pub native_plugin: Option<NativePluginSpec>,
+}
+
+/// Parameters for a native AudioMixer DSP plugin effect (`tests/projects/audionativedsp`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePluginSpec {
+    #[serde(default)]
+    pub params: Vec<f32>,
+    #[serde(default)]
+    pub measured: bool,
 }
 
 /// ParamEQ parameters as the mixer stores them: Hz, octaves and a linear gain.
@@ -430,13 +446,32 @@ impl EffectSpec {
                 self.id
             );
         }
+        if let Some(np) = &self.native_plugin {
+            anyhow::ensure!(
+                np.measured,
+                "AudioMixer native DSP plugin '{}' is measured only for the Unity 6000.0 release family (measured on 6000.0.71f1)",
+                self.kind
+            );
+            anyhow::ensure!(
+                np.params.iter().all(|v| v.is_finite()),
+                "AudioMixer native DSP plugin '{}' has a non-finite parameter",
+                self.kind
+            );
+        }
         anyhow::ensure!(
             self.send_level.is_finite() && self.send_level >= 0.0,
             "invalid AudioMixer send level {}",
             self.send_level
         );
         if let Some(level) = self.mix_level {
-            let policy = EffectKind::parse(&self.kind).and_then(EffectKind::wet_policy);
+            let policy = if self.native_plugin.is_some() {
+                Some(SlotWet {
+                    maximum: MAX_SLOT_GAIN,
+                    static_only: false,
+                })
+            } else {
+                EffectKind::parse(&self.kind).and_then(EffectKind::wet_policy)
+            };
             anyhow::ensure!(
                 policy.is_some(),
                 "AudioMixer wet mixing is unsupported for effect '{}'",
@@ -464,10 +499,20 @@ impl EffectSpec {
     /// Everything a group effect needs on this output, checked before the mixer changes any
     /// state: the checks of [`EffectSpec::validate`], and for an active effect (neither it nor
     /// its group bypassed) a supported kind, its parameters and its measured context.
+    #[cfg(test)]
     pub(crate) fn validate_in_group(
         &self,
         config: &MixerConfig,
         group_bypass: bool,
+    ) -> anyhow::Result<()> {
+        self.validate_in_group_with_plugins(config, group_bypass, None)
+    }
+
+    pub(crate) fn validate_in_group_with_plugins(
+        &self,
+        config: &MixerConfig,
+        group_bypass: bool,
+        plugins: Option<&PluginRegistry>,
     ) -> anyhow::Result<()> {
         self.validate(config.sample_rate, config.buffer_size)?;
         // tests/projects/audiopitch Prologic controls observe the stereo fallback at this pair.
@@ -488,8 +533,17 @@ impl EffectSpec {
         if self.bypass || group_bypass {
             return Ok(());
         }
-        let Some(kind) = EffectKind::parse(&self.kind) else {
-            anyhow::bail!("unsupported AudioMixer effect '{}'", self.kind);
+        let kind = match EffectKind::parse(&self.kind) {
+            Some(kind) => kind,
+            None => {
+                if self.native_plugin.is_some()
+                    && plugins.is_some_and(|p| p.find_mixer_effect(&self.kind).is_some())
+                {
+                    EffectKind::NativePlugin
+                } else {
+                    anyhow::bail!("unsupported AudioMixer effect '{}'", self.kind);
+                }
+            }
         };
         let parameters = match kind {
             EffectKind::Compressor => self.compressor.is_some(),
@@ -1019,6 +1073,93 @@ impl SlotMix<'_> {
     }
 }
 
+/// Live DSP runtime for one native AudioMixer plugin effect instance.
+///
+/// All buffers (`in_buf`, `out_buf`, and the plugin instance's pinned `sidechain_buffer`) are
+/// pre-allocated on the control thread for `config.buffer_size * config.output_channels()` so
+/// audio-thread processing performs zero allocations and always invokes `process` with whole
+/// DSP buffers of `config.buffer_size` frames.
+struct NativePluginRuntime {
+    instance: PluginInstance,
+    applied_params: Vec<f32>,
+    in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
+    filled: usize,
+    has_output: bool,
+    dsp_tick: u64,
+    dsp_frames: usize,
+    channels: usize,
+    sample_rate: u32,
+}
+
+impl NativePluginRuntime {
+    fn new(def: Arc<plugin::EffectDef>, config: &MixerConfig, params: &[f32]) -> Option<Self> {
+        let mut instance = PluginInstance::new(def.clone(), InstanceKind::MixerEffect, config)?;
+        let dsp_frames = config.buffer_size.max(1) as usize;
+        let channels = config.output_channels().max(1);
+        let num_params = def.num_parameters as usize;
+        let mut applied_params = Vec::with_capacity(num_params);
+        for i in 0..num_params {
+            let raw = params
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| def.params.get(i).map_or(0.0, |p| p.default_value));
+            let clamped = def.clamp_parameter(i, raw);
+            let _ = instance.set_float(i as i32, clamped);
+            applied_params.push(clamped);
+        }
+        Some(Self {
+            instance,
+            applied_params,
+            in_buf: vec![0.0; dsp_frames * channels],
+            out_buf: vec![0.0; dsp_frames * channels],
+            filled: 0,
+            has_output: false,
+            dsp_tick: 0,
+            dsp_frames,
+            channels,
+            sample_rate: config.sample_rate,
+        })
+    }
+
+    fn matches_config(&self, name: &str, config: &MixerConfig) -> bool {
+        self.instance.def().name == name
+            && self.sample_rate == config.sample_rate
+            && self.dsp_frames == config.buffer_size.max(1) as usize
+            && self.channels == config.output_channels().max(1)
+    }
+
+    fn update_params(&mut self, params: &[f32]) {
+        let num_params = self.instance.def().num_parameters as usize;
+        for i in 0..num_params {
+            let raw = params.get(i).copied().unwrap_or_else(|| {
+                self.instance
+                    .def()
+                    .params
+                    .get(i)
+                    .map_or(0.0, |p| p.default_value)
+            });
+            let clamped = self.instance.def().clamp_parameter(i, raw);
+            if self.applied_params.get(i).copied() != Some(clamped) {
+                let _ = self.instance.set_float(i as i32, clamped);
+                if i < self.applied_params.len() {
+                    self.applied_params[i] = clamped;
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.instance.reset();
+        self.instance.clear_sidechain();
+        self.in_buf.fill(0.0);
+        self.out_buf.fill(0.0);
+        self.filled = 0;
+        self.has_output = false;
+        self.dsp_tick = 0;
+    }
+}
+
 pub struct Effect {
     pub spec: EffectSpec,
     /// `spec.kind`, parsed once; None for a kind the mixer does not run (bypassed only).
@@ -1035,6 +1176,7 @@ pub struct Effect {
     pitch: Option<PitchShifter>,
     simple: SimpleFilter,
     eq: ParamEq,
+    native: Option<NativePluginRuntime>,
     /// Frames since the effect started, for the slot's startup ramp.
     frames: u64,
     scratch: Vec<f32>,
@@ -1057,12 +1199,27 @@ impl Effect {
     fn initial_connection(spec: &EffectSpec, value: f32) -> ParameterRamp {
         let measured = spec.surround_effects_measured
             && spec.slot_wet_transitions_measured
-            && EffectKind::parse(&spec.kind)
-                .is_some_and(|kind| kind.static_wet() || kind == EffectKind::SfxReverb);
+            && (spec.native_plugin.is_some()
+                || EffectKind::parse(&spec.kind)
+                    .is_some_and(|kind| kind.static_wet() || kind == EffectKind::SfxReverb));
         ParameterRamp::new(if measured { 0.0 } else { value })
     }
 
     pub fn new(spec: EffectSpec, rate: u32, buffer: u32) -> anyhow::Result<Self> {
+        let config = MixerConfig {
+            sample_rate: rate,
+            buffer_size: buffer,
+            ..Default::default()
+        };
+        Self::new_with_plugin(spec, &config, None)
+    }
+
+    pub(crate) fn new_with_plugin(
+        spec: EffectSpec,
+        config: &MixerConfig,
+        plugins: Option<&PluginRegistry>,
+    ) -> anyhow::Result<Self> {
+        let (rate, buffer) = (config.sample_rate, config.buffer_size);
         let mut effect = Self {
             spec: spec.clone(),
             kind: None,
@@ -1078,6 +1235,7 @@ impl Effect {
             pitch: None,
             simple: SimpleFilter::default(),
             eq: ParamEq::default(),
+            native: None,
             frames: 0,
             scratch: Vec::new(),
             cutoff: 5000.0,
@@ -1100,7 +1258,7 @@ impl Effect {
                 (1.0 - spec.mix_level.unwrap_or(1.0)).max(-1.0),
             ),
             buffer: buffer.max(1),
-            layout: 2,
+            layout: config.output_channels(),
             channel_offset: 0,
             gain: if spec.kind == EffectKind::Send.name() {
                 spec.send_level
@@ -1108,10 +1266,26 @@ impl Effect {
                 spec.gain
             },
         };
-        effect.update(spec, rate, buffer)?;
+        effect.update_with_plugin(spec, config, plugins)?;
         Ok(effect)
     }
+
     pub fn update(&mut self, spec: EffectSpec, rate: u32, buffer: u32) -> anyhow::Result<()> {
+        let config = MixerConfig {
+            sample_rate: rate,
+            buffer_size: buffer,
+            ..Default::default()
+        };
+        self.update_with_plugin(spec, &config, None)
+    }
+
+    pub(crate) fn update_with_plugin(
+        &mut self,
+        spec: EffectSpec,
+        config: &MixerConfig,
+        plugins: Option<&PluginRegistry>,
+    ) -> anyhow::Result<()> {
+        let (rate, buffer) = (config.sample_rate, config.buffer_size);
         if spec.chorus.is_some()
             && self
                 .chorus
@@ -1148,7 +1322,29 @@ impl Effect {
         {
             self.gain_ramp = ParameterRamp::new(self.gain);
         }
-        let kind = EffectKind::parse(&spec.kind);
+        let kind = EffectKind::parse(&spec.kind).or_else(|| {
+            spec.native_plugin
+                .as_ref()
+                .filter(|np| np.measured)
+                .map(|_| EffectKind::NativePlugin)
+        });
+        if kind == Some(EffectKind::NativePlugin) {
+            if let Some(np) = &spec.native_plugin {
+                if let Some(rt) = &mut self.native
+                    && rt.matches_config(&spec.kind, config)
+                {
+                    rt.update_params(&np.params);
+                } else if let Some(def) = plugins.and_then(|p| p.find_mixer_effect(&spec.kind)) {
+                    self.native = NativePluginRuntime::new(def, config, &np.params);
+                } else {
+                    self.native = None;
+                }
+            } else {
+                self.native = None;
+            }
+        } else {
+            self.native = None;
+        }
         // The Echo takes its delay when one of its own parameters is submitted; an update for
         // another unit, the slot's wet level or the group is no submission for it.
         if kind == Some(EffectKind::Echo)
@@ -1292,6 +1488,9 @@ impl Effect {
         }
         self.simple = SimpleFilter::default();
         self.eq.h = Default::default();
+        if let Some(native) = &mut self.native {
+            native.reset();
+        }
         self.frames = 0;
         self.send_from = self.spec.send_level;
         self.send_ramp = ParameterRamp::new(0.0);
@@ -1414,16 +1613,168 @@ impl Effect {
         self.frames = self.frames.saturating_add((samples.len() / 2) as u64);
         true
     }
+    pub(crate) fn get_float_buffer(&mut self, name: &str, out: &mut [f32]) -> bool {
+        if let Some(native) = &mut self.native {
+            return native.instance.get_float_buffer(name, out);
+        }
+        false
+    }
+
     /// Effects whose histories or detector are shared by all speakers.
     pub fn links_channels(&self) -> bool {
         matches!(
             self.kind,
-            Some(EffectKind::Compressor | EffectKind::DuckVolume)
+            Some(EffectKind::Compressor | EffectKind::DuckVolume | EffectKind::NativePlugin)
         ) || (self.spec.surround_effects_measured
             && matches!(
                 self.kind,
                 Some(EffectKind::SfxReverb | EffectKind::Normalize | EffectKind::Send)
             ))
+    }
+
+    /// Runs a native AudioMixer DSP plugin over every channel of the output layout, staging whole
+    /// `config.buffer_size`-frame blocks without audio-thread allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_native_plugin(
+        &mut self,
+        front: &mut [f32],
+        extra: &mut [&mut [f32]],
+        sidechains: &HashMap<String, Vec<f32>>,
+        sidechain_lanes: &[HashMap<String, Vec<f32>>],
+        bypass: bool,
+        listener_matrix: [f32; 16],
+    ) {
+        let live = self.live_slot();
+        let wet = self.spec.mix_level.filter(|_| !bypass && !self.spec.bypass);
+        let Some(rt) = &mut self.native else {
+            return;
+        };
+        if bypass || self.spec.bypass {
+            rt.filled = 0;
+            rt.has_output = false;
+            rt.out_buf.fill(0.0);
+            rt.instance.clear_sidechain();
+            return;
+        }
+        let n = front.len() / 2;
+        let ch = rt.channels.max(1);
+        let front_sc = sidechains.get(&self.spec.id).map(Vec::as_slice);
+        let mut extra_sc: [Option<&[f32]>; MAX_EXTRA_PAIRS] = [None; MAX_EXTRA_PAIRS];
+        for (pair, slot) in extra_sc.iter_mut().enumerate().take(extra.len()) {
+            *slot = sidechain_lanes
+                .get(pair)
+                .and_then(|m| m.get(&self.spec.id))
+                .map(Vec::as_slice);
+        }
+        let mut done = 0;
+        while done < n {
+            let take = (n - done).min(rt.dsp_frames - rt.filled);
+            let dst_base = rt.filled;
+            for f in 0..take {
+                let src_f = done + f;
+                let dst_f = dst_base + f;
+                let base = dst_f * ch;
+                if ch == 1 {
+                    rt.in_buf[base] = (front[src_f * 2] + front[src_f * 2 + 1]) * 0.5;
+                    let out = if rt.has_output { rt.out_buf[base] } else { 0.0 };
+                    front[src_f * 2] = out;
+                    front[src_f * 2 + 1] = out;
+                } else {
+                    rt.in_buf[base] = front[src_f * 2];
+                    rt.in_buf[base + 1] = front[src_f * 2 + 1];
+                    front[src_f * 2] = if rt.has_output { rt.out_buf[base] } else { 0.0 };
+                    front[src_f * 2 + 1] = if rt.has_output {
+                        rt.out_buf[base + 1]
+                    } else {
+                        0.0
+                    };
+                    for c in 2..ch {
+                        let pair = (c - 2) / 2;
+                        let lane_pos = src_f * 2 + (c - 2) % 2;
+                        if let Some(lane) = extra.get_mut(pair) {
+                            rt.in_buf[base + c] = lane[lane_pos];
+                            lane[lane_pos] = if rt.has_output {
+                                rt.out_buf[base + c]
+                            } else {
+                                0.0
+                            };
+                        } else {
+                            rt.in_buf[base + c] = 0.0;
+                        }
+                    }
+                }
+            }
+            if let Some(sc_buf) = rt.instance.sidechain_buffer_mut() {
+                for f in 0..take {
+                    let src_f = done + f;
+                    let base = (dst_base + f) * ch;
+                    if ch == 1 {
+                        sc_buf[base] =
+                            front_sc.map_or(0.0, |s| (s[src_f * 2] + s[src_f * 2 + 1]) * 0.5);
+                    } else {
+                        if let Some(s) = front_sc {
+                            sc_buf[base] = s[src_f * 2];
+                            sc_buf[base + 1] = s[src_f * 2 + 1];
+                        } else {
+                            sc_buf[base] = 0.0;
+                            sc_buf[base + 1] = 0.0;
+                        }
+                        for c in 2..ch {
+                            let pair = (c - 2) / 2;
+                            let lane_pos = src_f * 2 + (c - 2) % 2;
+                            sc_buf[base + c] = extra_sc[pair].map_or(0.0, |s| s[lane_pos]);
+                        }
+                    }
+                }
+            }
+            rt.filled += take;
+            done += take;
+            if rt.filled == rt.dsp_frames {
+                if let Some(sd) = rt.instance.spatializer_data_mut() {
+                    sd.listenermatrix = listener_matrix;
+                }
+                let skip = live && wet == Some(0.0);
+                if skip {
+                    rt.out_buf.copy_from_slice(&rt.in_buf);
+                    rt.instance.clear_sidechain();
+                } else {
+                    rt.out_buf.fill(0.0);
+                    let ok = rt.instance.process(
+                        &mut rt.in_buf,
+                        &mut rt.out_buf,
+                        rt.dsp_frames as u32,
+                        ch as i32,
+                        ch as i32,
+                        rt.dsp_tick,
+                        plugin::state_flags::IS_PLAYING,
+                    );
+                    if !ok {
+                        rt.out_buf.copy_from_slice(&rt.in_buf);
+                    }
+                    rt.dsp_tick = rt.dsp_tick.saturating_add(rt.dsp_frames as u64);
+                }
+                if wet.is_some() {
+                    let mut mix = SlotMix {
+                        level: wet,
+                        measured: self.spec.slot_wet_measured,
+                        live,
+                        audible: self.spec.mix_audible,
+                        age: self.frames as usize,
+                        period: self.buffer,
+                        channels: Some(ch),
+                        wet: &mut self.wet_ramp,
+                        dry: &mut self.dry_ramp,
+                    };
+                    for frame in 0..rt.dsp_frames {
+                        let range = frame * ch..(frame + 1) * ch;
+                        mix.finish(&mut rt.out_buf[range.clone()], &rt.in_buf[range], frame);
+                    }
+                }
+                self.frames = self.frames.saturating_add(rt.dsp_frames as u64);
+                rt.filled = 0;
+                rt.has_output = true;
+            }
+        }
     }
     /// A linked effect ([`Effect::links_channels`]) on every channel of a layout wider than
     /// stereo: `front` and the `extra` pairs, with each pair's sidechain blocks. A compressor
@@ -1613,6 +1964,7 @@ impl Effect {
             && self.kind.is_some_and(|kind| {
                 kind.static_wet()
                     || (kind == EffectKind::SfxReverb && self.spec.surround_effects_measured)
+                    || kind == EffectKind::NativePlugin
             })
     }
     pub fn process(&mut self, samples: &mut [f32], bypass: bool) {
@@ -1810,12 +2162,22 @@ pub struct GroupNode {
     pub energy: f64,
 }
 impl GroupNode {
-    pub fn update(&mut self, spec: GroupSpec, config: &MixerConfig) -> anyhow::Result<()> {
+    pub fn update(
+        &mut self,
+        spec: GroupSpec,
+        config: &MixerConfig,
+        plugins: Option<&PluginRegistry>,
+    ) -> anyhow::Result<()> {
         let (rate, buffer) = (config.sample_rate, config.buffer_size);
         for effect in &spec.effects {
             effect.validate(rate, buffer)?;
         }
-        self.effects = sync_effects(std::mem::take(&mut self.effects), &spec.effects, config)?;
+        self.effects = sync_effects(
+            std::mem::take(&mut self.effects),
+            &spec.effects,
+            config,
+            plugins,
+        )?;
         let block = self.buffer.len();
         self.lanes.truncate(config.extra_pairs());
         while self.lanes.len() < config.extra_pairs() {
@@ -1825,7 +2187,14 @@ impl GroupNode {
             });
         }
         for (pair, lane) in self.lanes.iter_mut().enumerate() {
-            lane.effects = sync_effects(std::mem::take(&mut lane.effects), &spec.effects, config)?;
+            // Extra channel pairs never create duplicate native plugin instances: native plugins
+            // run once across all layout channels on `self.effects`.
+            lane.effects = sync_effects(
+                std::mem::take(&mut lane.effects),
+                &spec.effects,
+                config,
+                None,
+            )?;
             for effect in &mut lane.effects {
                 effect.set_channel_offset((pair + 1) * 2);
             }
@@ -1861,6 +2230,7 @@ impl GroupNode {
         sidechains: &mut HashMap<String, Vec<f32>>,
         sidechain_lanes: &mut [HashMap<String, Vec<f32>>],
         muted: usize,
+        listener_matrix: [f32; 16],
     ) {
         let Self {
             spec,
@@ -1873,6 +2243,23 @@ impl GroupNode {
         let pairs = lanes.len().min(MAX_EXTRA_PAIRS);
         for (index, effect) in effects.iter_mut().enumerate() {
             let front = &mut buffer[..n * 2];
+            if effect.kind() == Some(EffectKind::NativePlugin) {
+                let mut lane_buffers = lanes.iter_mut();
+                let mut extra: [&mut [f32]; MAX_EXTRA_PAIRS] = std::array::from_fn(|_| {
+                    lane_buffers
+                        .next()
+                        .map_or(&mut [][..], |lane| &mut lane.buffer[..n * 2])
+                });
+                effect.process_native_plugin(
+                    front,
+                    &mut extra[..pairs],
+                    sidechains,
+                    sidechain_lanes,
+                    bypass,
+                    listener_matrix,
+                );
+                continue;
+            }
             if (effect.layout >= 2 || effect.measured_mono()) && effect.links_channels() {
                 let mut lane_buffers = lanes.iter_mut();
                 let mut extra: [&mut [f32]; MAX_EXTRA_PAIRS] = std::array::from_fn(|_| {
@@ -1910,8 +2297,8 @@ fn sync_effects(
     mut old: Vec<Effect>,
     specs: &[EffectSpec],
     config: &MixerConfig,
+    plugins: Option<&PluginRegistry>,
 ) -> anyhow::Result<Vec<Effect>> {
-    let (rate, buffer) = (config.sample_rate, config.buffer_size);
     specs
         .iter()
         .map(|s| {
@@ -1920,10 +2307,10 @@ fn sync_effects(
                 .position(|e| e.spec.id == s.id && e.spec.kind == s.kind)
             {
                 let mut effect = old.remove(index);
-                effect.update(s.clone(), rate, buffer)?;
+                effect.update_with_plugin(s.clone(), config, plugins)?;
                 Ok(effect)
             } else {
-                let mut effect = Effect::new(s.clone(), rate, buffer)?;
+                let mut effect = Effect::new_with_plugin(s.clone(), config, plugins)?;
                 effect.set_layout(config.output_channels());
                 Ok(effect)
             }

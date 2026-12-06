@@ -212,7 +212,7 @@ pub struct Panning {
 }
 
 impl Panning {
-    const FLAT: Self = Self {
+    pub(crate) const FLAT: Self = Self {
         direction: None,
         spread: 0.0,
         blend: 0.0,
@@ -254,7 +254,7 @@ const MONO_DOWNMIX_BEYOND_FRONT: f32 = 1.5;
 impl MonoGains {
     /// `pan`: `panStereo`; `panning`: the source's blend, attenuation, direction and spread;
     /// `measured`: the release's spatial profile (the listener position and spread rules).
-    fn new(pan: f32, panning: &Panning, measured: bool) -> Self {
+    pub(crate) fn new(pan: f32, panning: &Panning, measured: bool) -> Self {
         let Panning { blend, volume, .. } = *panning;
         let flat = 1.0 - blend;
         let [l2, r2] = balance(pan);
@@ -546,6 +546,10 @@ pub struct SpeakerLayout {
 }
 
 impl SpeakerLayout {
+    pub fn lfe_channel(&self) -> Option<usize> {
+        self.lfe
+    }
+
     /// The layout of `channels` output channels (4: quad, 5: 5.0, 6: 5.1, 8: 7.1).
     pub fn of(channels: usize) -> Option<Self> {
         // (output channel, x, z) as placed for each layout.

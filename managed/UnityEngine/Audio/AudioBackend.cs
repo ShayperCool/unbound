@@ -7,6 +7,18 @@ using UnityEngine;
 
 namespace Unbound.Runtime
 {
+    internal sealed class NativeAudioParamDef
+    {
+        public string Name { get; set; } = "";
+        public string Description { get; set; } = "";
+        public string Units { get; set; } = "";
+        public float DisplayScale { get; set; } = 1f;
+        public float DisplayExponent { get; set; } = 1f;
+        public float MinRange { get; set; }
+        public float MaxRange { get; set; }
+        public float DefaultValue { get; set; }
+    }
+
     /// <summary>The project's audio settings (ProjectSettings/AudioManager.asset).</summary>
     internal sealed class ProjectAudioSettings
     {
@@ -111,6 +123,10 @@ namespace Unbound.Runtime
         internal abstract bool GetSpatializerFloat(ulong handle, int index, out float value);
         internal abstract bool SetAmbisonicDecoderFloat(ulong handle, int index, float value);
         internal abstract bool GetAmbisonicDecoderFloat(ulong handle, int index, out float value);
+        internal abstract string[] MixerEffectNames();
+        internal abstract NativeAudioParamDef[] MixerEffectParams(string name);
+        internal abstract bool MixerEffectCanBeSidechainTarget(string name);
+        internal abstract bool GetMixerEffectFloatBuffer(ulong groupHandle, string effectId, string name, float[] data);
     }
 
     internal sealed unsafe class NativeAudioBackend : AudioBackend
@@ -359,6 +375,67 @@ namespace Unbound.Runtime
             value = ok ? v : 0f;
             return ok;
         }
+
+        int m_MixerPluginCacheEpoch = -1;
+        string[] m_CachedMixerEffectNames;
+        readonly Dictionary<string, NativeAudioParamDef[]> m_CachedMixerEffectParams = new Dictionary<string, NativeAudioParamDef[]>(StringComparer.Ordinal);
+        readonly Dictionary<string, bool> m_CachedMixerEffectSidechain = new Dictionary<string, bool>(StringComparer.Ordinal);
+
+        void SyncMixerPluginCache()
+        {
+            int epoch = NativePlugins.AudioPluginEpoch;
+            if (m_MixerPluginCacheEpoch == epoch) return;
+            m_MixerPluginCacheEpoch = epoch;
+            m_CachedMixerEffectNames = null;
+            m_CachedMixerEffectParams.Clear();
+            m_CachedMixerEffectSidechain.Clear();
+        }
+
+        internal override string[] MixerEffectNames()
+        {
+            SyncMixerPluginCache();
+            return m_CachedMixerEffectNames ??= JsonSerializer.Deserialize<string[]>(Native.Call("audio-mixer-effect-names", "{}"), s_Json) ?? Array.Empty<string>();
+        }
+
+        internal override NativeAudioParamDef[] MixerEffectParams(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            SyncMixerPluginCache();
+            if (m_CachedMixerEffectParams.TryGetValue(name, out var cached)) return cached;
+            var json = Native.Call("audio-mixer-effect-params", JsonSerializer.Serialize(new { name }, s_Json));
+            var defs = json == "null" ? null : JsonSerializer.Deserialize<NativeAudioParamDef[]>(json, s_Json);
+            m_CachedMixerEffectParams[name] = defs;
+            return defs;
+        }
+
+        internal override bool MixerEffectCanBeSidechainTarget(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            SyncMixerPluginCache();
+            if (m_CachedMixerEffectSidechain.TryGetValue(name, out var cached)) return cached;
+            using var doc = JsonDocument.Parse(Native.Call("audio-mixer-effect-sidechain", JsonSerializer.Serialize(new { name }, s_Json)));
+            bool ok = doc.RootElement.GetProperty("ok").GetBoolean();
+            m_CachedMixerEffectSidechain[name] = ok;
+            return ok;
+        }
+
+        internal override bool GetMixerEffectFloatBuffer(ulong groupHandle, string effectId, string name, float[] data)
+        {
+            if (data == null || string.IsNullOrEmpty(effectId) || string.IsNullOrEmpty(name)) return false;
+            var req = JsonSerializer.Serialize(new { group = groupHandle, effectId, name, numSamples = data.Length }, s_Json);
+            using var doc = JsonDocument.Parse(Native.Call("audio-mixer-effect-float-buffer", req));
+            var root = doc.RootElement;
+            if (root.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                int i = 0;
+                foreach (var el in arr.EnumerateArray())
+                {
+                    if (i >= data.Length) break;
+                    data[i++] = el.GetSingle();
+                }
+            }
+            return root.GetProperty("ok").GetBoolean();
+        }
     }
 
     /// <summary>
@@ -406,7 +483,10 @@ namespace Unbound.Runtime
             internal string Name;
             internal bool IsSpatializer;
             internal bool IsAmbisonic;
+            internal bool IsSidechainTarget;
+            internal NativeAudioParamDef[] ParamDefs;
             internal (float Min, float Max, float Default)[] Parameters;
+            internal Func<string, float[], bool> FloatBufferHandler;
         }
 
         readonly List<VirtualAudioPlugin> m_VirtualPlugins = new List<VirtualAudioPlugin>();
@@ -417,6 +497,22 @@ namespace Unbound.Runtime
         {
             if (string.IsNullOrEmpty(name) || m_VirtualPlugins.Exists(p => p.Name == name)) return;
             m_VirtualPlugins.Add(new VirtualAudioPlugin { Name = name, IsSpatializer = isSpatializer, IsAmbisonic = isAmbisonic, Parameters = parameters ?? Array.Empty<(float, float, float)>() });
+        }
+
+        internal void RegisterVirtualMixerPlugin(string name, bool isSidechainTarget, NativeAudioParamDef[] paramDefs, Func<string, float[], bool> floatBufferHandler = null)
+        {
+            if (string.IsNullOrEmpty(name) || m_VirtualPlugins.Exists(p => p.Name == name)) return;
+            var defs = paramDefs ?? Array.Empty<NativeAudioParamDef>();
+            var ranges = new (float, float, float)[defs.Length];
+            for (int i = 0; i < defs.Length; i++) ranges[i] = (defs[i].MinRange, defs[i].MaxRange, defs[i].DefaultValue);
+            m_VirtualPlugins.Add(new VirtualAudioPlugin
+            {
+                Name = name,
+                IsSidechainTarget = isSidechainTarget,
+                ParamDefs = defs,
+                Parameters = ranges,
+                FloatBufferHandler = floatBufferHandler,
+            });
         }
 
         VirtualAudioPlugin FindVirtualSpatializer(string name) =>
@@ -1002,6 +1098,53 @@ namespace Unbound.Runtime
             if (!(v < float.PositiveInfinity)) return false;
             value = v;
             return true;
+        }
+
+        internal readonly Dictionary<ulong, Dictionary<string, string>> m_GroupEffectKinds = new Dictionary<ulong, Dictionary<string, string>>();
+
+        internal override void UpdateGroup(UnityEngine.Audio.AudioMixerGroup group)
+        {
+            base.UpdateGroup(group);
+            if (group != null && group.m_Handle != 0)
+            {
+                if (!m_GroupEffectKinds.TryGetValue(group.m_Handle, out var map))
+                    m_GroupEffectKinds[group.m_Handle] = map = new Dictionary<string, string>(StringComparer.Ordinal);
+                map.Clear();
+                foreach (var e in group.m_Effects)
+                    if (!string.IsNullOrEmpty(e.m_EffectId)) map[e.m_EffectId] = e.m_EffectName;
+            }
+        }
+
+        internal override string[] MixerEffectNames()
+        {
+            var list = new List<string>();
+            foreach (var p in m_VirtualPlugins)
+                if (!p.IsSpatializer && !p.IsAmbisonic) list.Add(p.Name);
+            return list.ToArray();
+        }
+
+        internal override NativeAudioParamDef[] MixerEffectParams(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            var p = m_VirtualPlugins.Find(x => !x.IsSpatializer && !x.IsAmbisonic && x.Name == name);
+            if (p == null) return null;
+            return p.ParamDefs ?? Array.Empty<NativeAudioParamDef>();
+        }
+
+        internal override bool MixerEffectCanBeSidechainTarget(string name)
+        {
+            if (name == "Receive" || name == "Duck Volume") return true;
+            var p = m_VirtualPlugins.Find(x => !x.IsSpatializer && !x.IsAmbisonic && x.Name == name);
+            return p != null && p.IsSidechainTarget;
+        }
+
+        internal override bool GetMixerEffectFloatBuffer(ulong groupHandle, string effectId, string name, float[] data)
+        {
+            if (data == null || string.IsNullOrEmpty(effectId) || string.IsNullOrEmpty(name)) return false;
+            if (!m_GroupEffectKinds.TryGetValue(groupHandle, out var map) || !map.TryGetValue(effectId, out var kind))
+                return false;
+            var p = m_VirtualPlugins.Find(x => x.Name == kind);
+            return p?.FloatBufferHandler?.Invoke(name, data) ?? false;
         }
     }
 }

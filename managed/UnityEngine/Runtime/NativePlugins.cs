@@ -41,6 +41,8 @@ namespace Unbound.Runtime
         /// a plugin loads (read by every camera render, without the lock).</summary>
         static volatile IntPtr[] s_Queries = Array.Empty<IntPtr>();
         static bool s_WarnedOverride;
+        static int s_AudioPluginEpoch;
+        internal static int AudioPluginEpoch => System.Threading.Volatile.Read(ref s_AudioPluginEpoch);
 
         /// <summary>A native library was loaded (by its first call or by preloading): its
         /// <c>UnityPluginLoad</c> runs once.</summary>
@@ -70,6 +72,7 @@ namespace Unbound.Runtime
                 && NativeLibrary.TryGetExport(library, "UnityGetAudioEffectDefinitions", out var audioDefs))
             {
                 Native.Api.AudioPluginRegister((void*)audioDefs);
+                System.Threading.Interlocked.Increment(ref s_AudioPluginEpoch);
             }
             if (!NativeLibrary.TryGetExport(library, "UnityPluginLoad", out var load)) return;
             // The markers scripts made so far exist for the plugin's marker callbacks.

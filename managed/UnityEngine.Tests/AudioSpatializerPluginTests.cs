@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEditor.Audio;
 using UnityEngine;
+using UnityEngine.Audio;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -273,6 +275,112 @@ AudioClip:
                 if (plainClip != null) Object.DestroyImmediate(plainClip);
                 BundleFiles.Unregister(file, false);
             }
+        }
+
+        [Fact]
+        public void NativeMixerEffectDefinitionsAndGetFloatBufferMatchMeasuredProfile()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            m_Backend.RegisterVirtualMixerPlugin(
+                "ProbeGain",
+                isSidechainTarget: false,
+                new[]
+                {
+                    new NativeAudioParamDef { Name = "Gain", Description = "Linear gain", Units = "", DisplayScale = 1f, DisplayExponent = 1f, MinRange = 0f, MaxRange = 4f, DefaultValue = 0.5f },
+                    new NativeAudioParamDef { Name = "Bias", Description = "DC bias", Units = "", DisplayScale = 1f, DisplayExponent = 1f, MinRange = -1f, MaxRange = 1f, DefaultValue = 0f },
+                },
+                (name, data) =>
+                {
+                    if (name == "Peak") { if (data.Length > 0) data[0] = 0.6f; if (data.Length > 1) data[1] = 0.75f; return false; }
+                    if (name == "NonZero") { if (data.Length > 0) data[0] = 1.25f; return true; }
+                    return true;
+                });
+            m_Backend.RegisterVirtualMixerPlugin("ProbeSidechain", isSidechainTarget: true, Array.Empty<NativeAudioParamDef>());
+            m_Backend.RegisterVirtualMixerPlugin("ProbeNoBuf", isSidechainTarget: false, Array.Empty<NativeAudioParamDef>());
+
+            var names = MixerEffectDefinitions.GetAudioEffectNames();
+            Assert.Contains("ProbeGain", names);
+            Assert.Contains("ProbeSidechain", names);
+            Assert.Contains("ProbeNoBuf", names);
+            Assert.DoesNotContain("ProbeSpatializer", names);
+            Assert.DoesNotContain("ProbeAmbisonic", names);
+
+            var desc = MixerEffectDefinitions.GetAudioEffectParameterDesc("ProbeGain");
+            Assert.NotNull(desc);
+            Assert.Equal(2, desc.Length);
+            Assert.Equal("Gain", desc[0].name);
+            Assert.Equal(0.5f, desc[0].defaultValue);
+            Assert.Equal(4f, desc[0].maxRange);
+            Assert.Null(MixerEffectDefinitions.GetAudioEffectParameterDesc("DoesNotExist"));
+
+            var gainFx = new AudioMixerEffectController("ProbeGain") { m_EffectId = "fx-gain", m_EnableWetMix = true, m_MixLevelGuid = "wet" };
+            gainFx.m_ParameterGuids["Gain"] = "p-gain";
+            gainFx.m_ParameterGuids["Bias"] = "p-bias";
+            var scFx = new AudioMixerEffectController("ProbeSidechain") { m_EffectId = "fx-sc" };
+            var noBufFx = new AudioMixerEffectController("ProbeNoBuf") { m_EffectId = "fx-nobuf" };
+            var duckFx = new AudioMixerEffectController("Duck Volume") { m_EffectId = "fx-duck" };
+
+            Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(gainFx));
+            Assert.True(MixerEffectDefinitions.EffectCanBeSidechainTarget(scFx));
+            Assert.True(MixerEffectDefinitions.EffectCanBeSidechainTarget(duckFx));
+            Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(null));
+
+            var mixer = new AudioMixerController();
+            var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
+            var sendFx = new AudioMixerEffectController("Send") { m_EffectId = "fx-send", m_SendTarget = scFx, m_MixLevelGuid = "send-lvl" };
+            master.m_Effects.Add(gainFx);
+            master.m_Effects.Add(sendFx);
+            master.m_Effects.Add(scFx);
+            master.m_Effects.Add(noBufFx);
+            mixer.m_MasterGroup = master;
+            mixer.m_Exposed["Gain"] = "p-gain";
+            mixer.Build();
+
+            // Unset native parameter picks up native ParamDef default (0.5f); SetFloat preserves raw value.
+            Assert.True(mixer.GetFloat("Gain", out float g0));
+            Assert.Equal(0.5f, g0);
+            Assert.True(mixer.SetFloat("Gain", 10f));
+            Assert.True(mixer.GetFloat("Gain", out float gRaw));
+            Assert.Equal(10f, gRaw);
+
+            // DspConfiguration succeeds with native plugin, wet mix, and Send -> IS_SIDECHAIN_TARGET.
+            _ = master.Handle;
+            Assert.NotNull(master.DspConfiguration());
+
+            // AudioMixerEffectController.GetFloatBuffer mirrors Unity 6000.0.71f1 return semantics.
+            Assert.False(gainFx.GetFloatBuffer(mixer, "Peak", out float[] peak, 2));
+            Assert.Equal(new[] { 0.6f, 0.75f }, peak);
+            Assert.True(gainFx.GetFloatBuffer(mixer, "NonZero", out float[] nz, 2));
+            Assert.Equal(1.25f, nz[0]);
+            Assert.False(noBufFx.GetFloatBuffer(mixer, "Peak", out float[] nb, 2));
+            Assert.Equal(new[] { 0f, 0f }, nb);
+
+            // AudioMixerEffectPlugin.GetFloatBuffer always returns true.
+            var plugin = new AudioMixerEffectPlugin { m_Controller = mixer, m_Effect = gainFx, m_ParamDefs = desc };
+            Assert.True(plugin.GetFloatBuffer("Peak", out float[] pPeak, 2));
+            Assert.Equal(new[] { 0.6f, 0.75f }, pPeak);
+            Assert.True(plugin.GetFloatBuffer("NonZero", out float[] pNz, 2));
+            Assert.Equal(1.25f, pNz[0]);
+        }
+
+        [Fact]
+        public void NativeMixerEffectsAndDefinitionsFailLoudlyOnUnmeasuredRelease()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Unmeasured);
+            m_Backend.RegisterVirtualMixerPlugin("ProbeGainUnmeasured", isSidechainTarget: false, Array.Empty<NativeAudioParamDef>());
+            var mixer = new AudioMixerController();
+            var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
+            var fx = new AudioMixerEffectController("ProbeGainUnmeasured") { m_EffectId = "fx-unm" };
+            master.m_Effects.Add(fx);
+            mixer.m_MasterGroup = master;
+            mixer.Build();
+
+            Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
+            Assert.Empty(MixerEffectDefinitions.GetAudioEffectNames());
+            Assert.Null(MixerEffectDefinitions.GetAudioEffectParameterDesc("ProbeGainUnmeasured"));
+            Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(fx));
+            Assert.False(fx.GetFloatBuffer(mixer, "Peak", out float[] buf, 4));
+            Assert.Equal(4, buf.Length);
         }
 
         sealed class CaptureHandler : ILogHandler

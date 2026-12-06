@@ -698,6 +698,35 @@ impl Engine {
         self.mixer().get_ambisonic_float(handle, index)
     }
 
+    pub fn mixer_effect_names(&self) -> Vec<String> {
+        self.mixer().plugins.mixer_effect_names()
+    }
+
+    pub fn mixer_effect_params(&self, name: &str) -> Option<Vec<plugin::ParamDef>> {
+        self.mixer()
+            .plugins
+            .effect_param_defs(name)
+            .map(|defs| defs.to_vec())
+    }
+
+    pub fn mixer_effect_can_be_sidechain_target(&self, name: &str) -> bool {
+        self.mixer().plugins.effect_can_be_sidechain_target(name)
+    }
+
+    pub fn mixer_effect_get_float_buffer(
+        &self,
+        group_handle: u64,
+        effect_id: &str,
+        name: &str,
+        num_samples: usize,
+    ) -> (bool, Vec<f32>) {
+        let mut out = vec![0.0f32; num_samples];
+        let ok = self
+            .mixer()
+            .effect_get_float_buffer(group_handle, effect_id, name, &mut out);
+        (ok, out)
+    }
+
     pub fn dsp_time(&self) -> f64 {
         self.clock.seconds()
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEditor.Audio;
 
 namespace UnityEngine.Audio
 {
@@ -9,10 +10,10 @@ namespace UnityEngine.Audio
     /// volumes (dB) and pitches are parameters. A parameter's value comes from the current snapshot
     /// (blended during a transition), unless an exposed parameter is set by <c>SetFloat</c>.
     /// Each frame the audio update sends the group graph and current parameters to the native
-    /// mixer. Lowpass, Highpass, Echo, SFX Reverb, Send, Receive and Duck Volume process the summed
-    /// group signal in serialized effect order.
+    /// mixer. Lowpass, Highpass, Echo, SFX Reverb, Send, Receive, Duck Volume and native DSP
+    /// plugins process the summed group signal in serialized effect order.
     /// </summary>
-    [global::UnityEngine.@ExcludeFromPresetAttribute] [ClassId(241)]
+    [global::UnityEngine.@ExcludeFromPresetAttribute]
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class AudioMixer : Object
     {
         internal AudioMixerGroup m_OutputGroup;
@@ -433,6 +434,14 @@ namespace UnityEngine.Audio
                 var (names, defaults, _, _) = AudioMixerEffectController.Ranges(effect.m_EffectName);
                 for (int i = 0; names != null && i < names.Length; i++)
                     if (effect.Parameter(names[i]) is string guid) m_Defaults[guid] = defaults[i];
+                if (Compat.AudioSpatializerPluginsMeasured && !AudioMixerEffectController.Rule(effect.m_EffectName).Supported)
+                {
+                    var nativeParams = AudioBackend.Current.MixerEffectParams(effect.m_EffectName);
+                    if (nativeParams != null)
+                        for (int i = 0; i < nativeParams.Length; i++)
+                            if (effect.Parameter(nativeParams[i].Name) is string guid)
+                                m_Defaults[guid] = nativeParams[i].DefaultValue;
+                }
                 // A Send's level is its mix level, -80 dB until a snapshot sets it.
                 if (effect.m_MixLevelGuid != null) m_Defaults[effect.m_MixLevelGuid] = effect.m_EffectName == "Send" ? MinVolume : 0f;
             }
@@ -442,7 +451,6 @@ namespace UnityEngine.Audio
     }
 
     /// <summary>A group of a mixer (AudioMixerGroupController in the asset).</summary>
-    [ClassId(243)]
     public partial class AudioMixerGroup : Object, UnityEngine.Internal.ISubAssetNotDuplicatable
     {
         internal AudioMixer m_Mixer;
@@ -582,7 +590,14 @@ namespace UnityEngine.Audio
                 bool bypass = !routed && (m_BypassEffects || effect.m_Bypass);
                 bool reverb = effect.m_EffectName == AudioMixerEffectController.SfxReverb;
                 var rule = AudioMixerEffectController.Rule(effect.m_EffectName);
-                bool measured = rule.Supported;
+                var nativeParams = !rule.Supported && Compat.AudioSpatializerPluginsMeasured
+                    ? AudioBackend.Current.MixerEffectParams(effect.m_EffectName)
+                    : null;
+                bool isNativePlugin = nativeParams != null;
+                bool measured = rule.Supported || isNativePlugin;
+                bool wetAllowed = rule.Wet || isNativePlugin;
+                bool staticWet = rule.StaticWet;
+                float maxWetDb = isNativePlugin ? AudioMixerEffectController.MaximumStaticWetDb : rule.MaxWetDb;
                 if (!bypass && !reverb && !routed && !measured)
                     throw new NotSupportedException("Unsupported AudioMixer effect '" + effect.m_EffectName + "' in group '" + Path + "'");
                 bool simple = effect.m_EffectName == "Lowpass Simple" || effect.m_EffectName == "Highpass Simple";
@@ -591,16 +606,18 @@ namespace UnityEngine.Audio
                     throw new NotSupportedException("AudioMixer " + effect.m_EffectName + " Cutoff freq " + simpleCutoff + " is outside the Editor's range 10 to 22000");
                 // A send's target registers its group, which may have no source of its own.
                 var target = effect.m_EffectName == "Send" ? effect.m_SendTarget : null;
-                var targetGroup = target == null ? null : m_Mixer?.FindEffectGroup(target);
+                var targetGroup = target != null && AudioBackend.Current.MixerEffectCanBeSidechainTarget(target.m_EffectName)
+                    ? m_Mixer?.FindEffectGroup(target)
+                    : null;
                 if (targetGroup != null) _ = targetGroup.Handle;
-                if (!bypass && effect.m_EnableWetMix && !rule.Wet)
+                if (!bypass && effect.m_EnableWetMix && !wetAllowed)
                     throw new NotSupportedException("AudioMixer wet mixing is unsupported for effect '" + effect.m_EffectName + "' in group '" + Path + "'");
                 float wetDb = effect.m_MixLevelGuid != null ? m_Mixer.Value(effect.m_MixLevelGuid) : 0f;
-                if (!bypass && effect.m_EnableWetMix && (rule.StaticWet || (reverb && wetDb > 0f))) effect.RequireMeasuredOutput();
-                if (!bypass && effect.m_EnableWetMix && rule.StaticWet && !Compat.MixerStaticWetMeasured)
+                if (!bypass && effect.m_EnableWetMix && (staticWet || (reverb && wetDb > 0f))) effect.RequireMeasuredOutput();
+                if (!bypass && effect.m_EnableWetMix && staticWet && !Compat.MixerStaticWetMeasured)
                     throw new NotSupportedException("AudioMixer static wet mixing is measured only for " + Compat.MeasuredFamilies);
-                if (!bypass && effect.m_EnableWetMix && (!float.IsFinite(wetDb) || wetDb > rule.MaxWetDb))
-                    throw new NotSupportedException("AudioMixer wet level " + wetDb + " dB exceeds the measured maximum " + rule.MaxWetDb + " dB for effect '" + effect.m_EffectName + "' in group '" + Path + "'");
+                if (!bypass && effect.m_EnableWetMix && (!float.IsFinite(wetDb) || wetDb > maxWetDb))
+                    throw new NotSupportedException("AudioMixer wet level " + wetDb + " dB exceeds the measured maximum " + maxWetDb + " dB for effect '" + effect.m_EffectName + "' in group '" + Path + "'");
                 // tests/projects/mixerduck measures Send levels up to 0 dB.
                 if (targetGroup != null && !(wetDb <= 0f))
                     throw new NotSupportedException("AudioMixer send level " + wetDb + " dB above 0 dB is unmeasured in group '" + Path + "'");
@@ -619,7 +636,7 @@ namespace UnityEngine.Audio
                     wetMix = effect.Parameter("Wetmix") is string wet ? m_Mixer.Value(wet) : 1f,
                     sfx = reverb ? effect.SfxReverbConfiguration(m_Mixer) : null,
                     // Slot Wet uses dB, separately from an effect's own linear wet-tap controls.
-                    mixLevel = !bypass && rule.Wet && effect.m_EnableWetMix ? AudioMixer.DspGain(wetDb, rule.MaxWetDb) : (float?)null,
+                    mixLevel = !bypass && wetAllowed && effect.m_EnableWetMix ? AudioMixer.DspGain(wetDb, maxWetDb) : (float?)null,
                     slotWetMeasured = Compat.MixerStaticWetMeasured,
                     effectTransitionsMeasured = Compat.MixerEffectTransitionsMeasured,
                     surroundEffectsMeasured = Compat.AudioSurroundEffectsMeasured,
@@ -633,6 +650,7 @@ namespace UnityEngine.Audio
                     chorus = effect.m_EffectName == AudioMixerEffectController.Chorus && !bypass ? effect.ChorusConfiguration(m_Mixer) : null,
                     distortion = effect.m_EffectName == AudioMixerEffectController.Distortion && !bypass ? effect.DistortionConfiguration(m_Mixer) : (float?)null,
                     eq = effect.m_EffectName == AudioMixerEffectController.ParamEq && !bypass ? effect.ParamEqConfiguration(m_Mixer) : null,
+                    nativePlugin = isNativePlugin ? effect.NativePluginConfiguration(m_Mixer, nativeParams) : null,
                     sendTarget = targetGroup != null ? target.m_EffectId : null,
                     sendLevel = targetGroup != null ? AudioMixer.DspGain(wetDb) : 0f,
                 });
@@ -702,7 +720,6 @@ namespace UnityEngine.Audio
     }
 
     /// <summary>A snapshot: stored parameter values (and per-parameter transition types).</summary>
-    [ClassId(245)]
     public partial class AudioMixerSnapshot : Object, UnityEngine.Internal.ISubAssetNotDuplicatable
     {
         internal AudioMixer m_Mixer;
@@ -744,321 +761,6 @@ namespace UnityEngine.Audio
             m_TransitionTypes.Clear();
             if (body.Get("m_TransitionOverrides") is YNode overrides && overrides.Kind == YKind.Map)
                 for (int i = 0; i < overrides.Keys.Length; i++) m_TransitionTypes[overrides.Keys[i]] = overrides.Values[i].AsInt();
-        }
-    }
-}
-
-namespace Unbound.Runtime
-{
-    using UnityEngine;
-
-    /// <summary>An effect of a mixer group (AudioMixerEffectController): its parameters' GUIDs.</summary>
-    [ClassId(244)]
-    internal sealed class AudioMixerEffectController : Object, ISerializedAsset
-    {
-        internal string m_EffectName;
-        internal string m_EffectId;
-        internal bool m_Bypass, m_EnableWetMix;
-        internal string m_MixLevelGuid;
-        internal const string SfxReverb = "SFX Reverb";
-        // Editor parameter definitions of 6000.0.71f1 (the Manual's Room LF default of -10000 differs).
-        internal static readonly string[] SfxReverbParameters = {
-            "Dry Level", "Room", "Room HF", "Decay Time", "Decay HF Ratio", "Reflections", "Reflect Delay",
-            "Reverb", "Reverb Delay", "Diffusion", "Density", "HF Reference", "Room LF", "LF Reference" };
-        internal static readonly float[] SfxReverbDefaults = {
-            0f, -10000f, 0f, 1f, 0.5f, -10000f, 0.02f, 0f, 0.04f, 100f, 100f, 5000f, 0f, 250f };
-        internal const string DuckVolume = "Duck Volume";
-        // Parameter definitions of 6000.0.71f1. Native's runtime default Release Time is 0.3 s,
-        // not the Editor's 0.1 s: tests/projects/mixerduck (release01 against default).
-        internal static readonly string[] DuckParameters = {
-            "Threshold", "Ratio", "Attack Time", "Release Time", "Make-up Gain", "Knee", "Sidechain Mix" };
-        internal static readonly float[] DuckDefaults = { -10f, 2f, 0.1f, 0.3f, 0f, 10f, 1f };
-        static readonly float[] DuckMinimums = { -80f, 0.2f, 0f, 0f, -80f, 0f, 0f };
-        static readonly float[] DuckMaximums = { 0f, 10f, 10f, 10f, 40f, 50f, 1f };
-        internal const string Compressor = "Compressor";
-        internal const string ParamEq = "ParamEQ";
-        internal const string PitchShifter = "Pitch Shifter";
-        internal static readonly string[] PitchShifterParameters = { "Pitch", "FFT size", "Overlap", "Max channels" };
-        static readonly float[] PitchShifterDefaults = { 1f, 1024f, 4f, 0f };
-        static readonly float[] PitchShifterMinimums = { 0.5f, 256f, 1f, 0f };
-        static readonly float[] PitchShifterMaximums = { 2f, 4096f, 32f, 16f };
-        /// <summary>The output layouts of the Pitch Shifter captures (6000.0.71f1, tests/projects/audiopitch);
-        /// Prologic is unmeasured. The native mixer checks the same set (PITCH_SPEAKER_MODES).</summary>
-        static readonly AudioSpeakerMode[] PitchShifterSpeakerModes = { AudioSpeakerMode.Mono, AudioSpeakerMode.Stereo,
-            AudioSpeakerMode.Quad, AudioSpeakerMode.Surround, AudioSpeakerMode.Mode5point1, AudioSpeakerMode.Mode7point1 };
-        internal const string Normalize = "Normalize";
-        internal static readonly string[] NormalizeParameters = { "Fade in time", "Lowest volume", "Maximum amp" };
-        static readonly float[] NormalizeDefaults = { 5000f, 0.1f, 20f };
-        static readonly float[] NormalizeMinimums = { 0f, 0f, 0f };
-        static readonly float[] NormalizeMaximums = { 20000f, 1f, 100000f };
-        internal const string Flange = "Flange";
-        internal static readonly string[] FlangeParameters = { "Drymix", "Wetmix", "Depth", "Rate" };
-        static readonly float[] FlangeDefaults = { 0.45f, 0.55f, 1f, 0.1f };
-        static readonly float[] FlangeMinimums = { 0f, 0f, 0.01f, 0f };
-        static readonly float[] FlangeMaximums = { 1f, 1f, 1f, 20f };
-        internal const string Chorus = "Chorus";
-        internal static readonly string[] ChorusParameters = { "Dry mix", "Wet mix tap 1", "Wet mix tap 2", "Wet mix tap 3", "Delay", "Rate", "Depth", "Feedback" };
-        static readonly float[] ChorusDefaults = { 0.5f, 0.5f, 0.5f, 0.5f, 40f, 0.8f, 0.03f, 0f };
-        static readonly float[] ChorusMinimums = { 0f, 0f, 0f, 0f, 0f, 0f, 0f, -1f };
-        static readonly float[] ChorusMaximums = { 1f, 1f, 1f, 1f, 100f, 20f, 1f, 1f };
-        internal const string Distortion = "Distortion";
-        static readonly string[] DistortionParameters = { "Level" };
-        static readonly float[] DistortionDefaults = { 0.5f }, DistortionMinimums = { 0f }, DistortionMaximums = { 1f };
-        // Editor parameter definitions of 6000.0.71f1; tests/projects/mixercompressor measures the
-        // same values as Native's defaults for unset parameters.
-        internal static readonly string[] CompressorParameters = { "Threshold", "Attack", "Release", "Make up gain" };
-        static readonly float[] CompressorDefaults = { 0f, 50f, 50f, 0f };
-        static readonly float[] CompressorMinimums = { -60f, 10f, 20f, 0f };
-        static readonly float[] CompressorMaximums = { 0f, 200f, 1000f, 30f };
-        internal static readonly string[] ParamEqParameters = { "Center freq", "Octave range", "Frequency gain" };
-        static readonly float[] ParamEqDefaults = { 8000f, 1f, 1f };
-        static readonly float[] ParamEqMinimums = { 20f, 0.2f, 0.05f };
-        static readonly float[] ParamEqMaximums = { 22000f, 5f, 3f };
-        // Wet capability and measured maximum dB, alongside each supported effect kind.
-        const float MaximumStaticWetDb = 30f;
-        static readonly (string Name, bool Wet, bool StaticWet, float MaxWetDb)[] EffectKinds = {
-            ("Attenuation", false, false, 0), ("Lowpass", false, false, 0),
-            ("Highpass", false, false, 0), ("Echo", false, false, 0),
-            (SfxReverb, true, false, 0), ("Send", false, false, 0),
-            ("Receive", false, false, 0), (DuckVolume, false, false, 0),
-            (Compressor, false, false, 0), (ParamEq, false, false, 0),
-            ("Lowpass Simple", false, false, 0), ("Highpass Simple", false, false, 0),
-            (Distortion, true, true, MaximumStaticWetDb), (Chorus, true, true, MaximumStaticWetDb),
-            (Flange, true, true, MaximumStaticWetDb), (Normalize, true, true, MaximumStaticWetDb),
-            (PitchShifter, true, true, MaximumStaticWetDb) };
-        internal static (bool Supported, bool Wet, bool StaticWet, float MaxWetDb) Rule(string kind)
-        {
-            foreach (var rule in EffectKinds)
-                if (rule.Name == kind) return (true, rule.Wet, rule.StaticWet,
-                    kind == SfxReverb && Compat.AudioSurroundEffectsMeasured ? MaximumStaticWetDb : rule.MaxWetDb);
-            return (false, false, false, 0);
-        }
-        internal static float CutoffDefault(string effect) => effect == "Highpass Simple" ? 1000f : 5000f;
-        internal static (string[], float[], float[], float[]) Ranges(string effect) =>
-            effect == Compressor ? (CompressorParameters, CompressorDefaults, CompressorMinimums, CompressorMaximums)
-            : effect == ParamEq ? (ParamEqParameters, ParamEqDefaults, ParamEqMinimums, ParamEqMaximums)
-            : effect == PitchShifter ? (PitchShifterParameters, PitchShifterDefaults, PitchShifterMinimums, PitchShifterMaximums)
-            : effect == Normalize ? (NormalizeParameters, NormalizeDefaults, NormalizeMinimums, NormalizeMaximums)
-            : effect == Flange ? (FlangeParameters, FlangeDefaults, FlangeMinimums, FlangeMaximums)
-            : effect == Chorus ? (ChorusParameters, ChorusDefaults, ChorusMinimums, ChorusMaximums)
-            : effect == Distortion ? (DistortionParameters, DistortionDefaults, DistortionMinimums, DistortionMaximums)
-            : (null, null, null, null);
-        /// <summary>The effect's parameters; values outside the Editor's ranges (reachable through
-        /// exposed parameters) are unmeasured and fail.</summary>
-        float[] Values(UnityEngine.Audio.AudioMixer mixer)
-        {
-            var (names, defaults, minimums, maximums) = Ranges(m_EffectName);
-            var v = new float[names.Length];
-            for (int i = 0; i < v.Length; i++)
-            {
-                v[i] = Parameter(names[i]) is string guid ? mixer.Value(guid) : defaults[i];
-                if (Compat.MixerCompressorParametersMeasured && m_EffectName == Compressor) {
-                    if (!float.IsFinite(v[i])) throw new NotSupportedException("AudioMixer Compressor " + names[i] + " must be finite");
-                    v[i] = Mathf.Clamp(v[i], minimums[i], maximums[i]);
-                }
-                else if (!(v[i] >= minimums[i] && v[i] <= maximums[i]))
-                    throw new NotSupportedException("AudioMixer " + m_EffectName + " " + names[i] + " " + v[i] + " is outside the Editor's range " + minimums[i] + " to " + maximums[i]);
-            }
-            return v;
-        }
-        internal object CompressorConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            var v = Values(mixer);
-            return new { threshold = v[0], attack = v[1], release = v[2], makeupGain = v[3] };
-        }
-        /// <summary>Fails for a release whose DSP for this effect is not measured.</summary>
-        void RequireMeasured(bool measured)
-        {
-            if (!measured) throw new NotSupportedException("AudioMixer " + m_EffectName + " is measured only for " + Compat.MeasuredFamilies);
-        }
-        /// <summary>The output covered by Normalize and static slot wet mixing (6000.0.71f1 Linux
-        /// Editor, tests/projects/audionormalize, tests/projects/audiopitch). The native mixer checks
-        /// the same static-wet layout (MEASURED_LAYOUT in audio/effects.rs).</summary>
-        internal void RequireMeasuredOutput()
-        {
-            // The layout the mixer runs, which a narrower device lowers below the request.
-            var config = AudioSettings.GetConfiguration();
-            var mode = MeasuredOutputMode(config);
-            bool layout = mode == AudioSpeakerMode.Stereo || (Compat.AudioSurroundEffectsMeasured
-                && (mode == AudioSpeakerMode.Mono || MeasuredSpeakerOutput(mode)));
-            bool standard = (config.sampleRate == 48000 || config.sampleRate == 44100) && config.dspBufferSize == 1024;
-            if (!layout || !(standard || AdditionalMeasuredOutput(config, mode)))
-                throw new NotSupportedException("AudioMixer " + m_EffectName + " is measured only at 48000/44100 Hz with 1024-frame stereo output or measured mono/surround output, or the additional measured output settings");
-        }
-
-        // The Prologic profile observes a two-channel fallback at these original settings.
-        // Keep the requested configuration visible and use its measured layout for admission.
-        static AudioSpeakerMode MeasuredOutputMode(AudioConfiguration config)
-        {
-            var mode = AudioBackend.Current.ActiveSpeakerMode;
-            if (Compat.AudioSurroundEffectsMeasured && mode == AudioSpeakerMode.Prologic
-                && (config.sampleRate == 48000 || config.sampleRate == 44100) && config.dspBufferSize == 1024)
-                return AudioSpeakerMode.Stereo;
-            return mode;
-        }
-
-        // The grid measured by tests/projects/audiopitch's wide-pcm profile.
-        static readonly int[] AdditionalOutputRates = { 32000, 44100, 48000, 96000 };
-        static readonly int[] AdditionalOutputBuffers = { 32, 64, 128, 256, 340, 480, 512, 1024, 2048, 4096, 8192 };
-        static bool MeasuredSpeakerOutput(AudioSpeakerMode mode) => mode == AudioSpeakerMode.Stereo
-            || mode == AudioSpeakerMode.Quad || mode == AudioSpeakerMode.Surround
-            || mode == AudioSpeakerMode.Mode5point1 || mode == AudioSpeakerMode.Mode7point1;
-
-        static bool AdditionalMeasuredOutput(AudioConfiguration config, AudioSpeakerMode mode)
-        {
-            if (!Compat.AudioSurroundEffectsMeasured || !MeasuredSpeakerOutput(mode)) return false;
-            return Array.IndexOf(AdditionalOutputRates, config.sampleRate) >= 0
-                && Array.IndexOf(AdditionalOutputBuffers, config.dspBufferSize) >= 0
-                && !(config.sampleRate == 32000 && config.dspBufferSize == 340)
-                && !(config.sampleRate == 48000 && config.dspBufferSize == 256);
-        }
-        // Native 6000.0.71f1 keeps exposed values verbatim but clamps the DSP amount.
-        internal float DistortionConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            RequireMeasured(Compat.DistortionMeasured);
-            float value = Parameter("Level") is string guid ? mixer.Value(guid) : 0.5f;
-            if (!float.IsFinite(value)) throw new NotSupportedException("AudioMixer Distortion Level must be finite");
-            return Mathf.Clamp01(value);
-        }
-        // Unity 6000.0.71f1 captures retain exposed values and clamp only the DSP inputs.
-        internal object PitchShifterConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            RequireMeasured(Compat.MixerPitchShifterMeasured);
-            var v = new float[4];
-            for (int i = 0; i < v.Length; i++)
-            {
-                v[i] = Parameter(PitchShifterParameters[i]) is string guid ? mixer.Value(guid) : PitchShifterDefaults[i];
-                if (!float.IsFinite(v[i])) throw new NotSupportedException("AudioMixer Pitch Shifter " + PitchShifterParameters[i] + " must be finite");
-            }
-            int fftSize = 256;
-            while (fftSize < v[1] && fftSize < 4096) fftSize *= 2;
-            // The DSP takes the whole channel count of the clamped value (maxch_raw_* controls).
-            int maxChannels = (int)Mathf.Clamp(v[3], PitchShifterMinimums[3], PitchShifterMaximums[3]);
-            var config = AudioSettings.GetConfiguration();
-            var mode = MeasuredOutputMode(config);
-            bool standard = (config.sampleRate == 48000 || config.sampleRate == 44100)
-                && Array.IndexOf(PitchShifterSpeakerModes, mode) >= 0
-                && (config.dspBufferSize == 256 || config.dspBufferSize == 512 || config.dspBufferSize == 1024 || config.dspBufferSize == 2048);
-            if (!(standard || AdditionalMeasuredOutput(config, mode)))
-                throw new NotSupportedException("AudioMixer Pitch Shifter is measured only at 48000/44100 Hz with 256/512/1024/2048-frame mono, stereo, quad, 5.0, 5.1 or 7.1 output, or the additional measured output settings");
-            return new { pitch = Mathf.Clamp(v[0], 0.5f, 2f), fft_size = fftSize, max_channels = maxChannels };
-        }
-        internal object NormalizeConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            RequireMeasured(Compat.MixerNormalizeMeasured);
-            var v = new float[3];
-            for (int i = 0; i < v.Length; i++)
-            {
-                float value = Parameter(NormalizeParameters[i]) is string guid ? mixer.Value(guid) : NormalizeDefaults[i];
-                if (!float.IsFinite(value)) throw new NotSupportedException("AudioMixer Normalize " + NormalizeParameters[i] + " must be finite");
-                v[i] = Mathf.Clamp(value, NormalizeMinimums[i], NormalizeMaximums[i]);
-            }
-            RequireMeasuredOutput();
-            return new { fade = v[0], lowest = v[1], maximum = v[2] };
-        }
-        internal object FlangeConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            RequireMeasured(Compat.ModulatedDelayMeasured);
-            var v = new float[4];
-            for (int i = 0; i < v.Length; i++)
-            {
-                float value = Parameter(FlangeParameters[i]) is string guid ? mixer.Value(guid) : FlangeDefaults[i];
-                if (!float.IsFinite(value)) throw new NotSupportedException("AudioMixer Flange " + FlangeParameters[i] + " must be finite");
-                v[i] = Mathf.Clamp(value, FlangeMinimums[i], FlangeMaximums[i]);
-            }
-            return new { dry = v[0], wet = v[1], depth = v[2], rate = v[3] };
-        }
-        internal object ChorusConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            RequireMeasured(Compat.ModulatedDelayMeasured);
-            var v = new float[7];
-            for (int i = 0; i < v.Length; i++)
-            {
-                float value = Parameter(ChorusParameters[i]) is string guid ? mixer.Value(guid) : ChorusDefaults[i];
-                if (!float.IsFinite(value)) throw new NotSupportedException("AudioMixer Chorus " + ChorusParameters[i] + " must be finite");
-                v[i] = Mathf.Clamp(value, ChorusMinimums[i], ChorusMaximums[i]);
-            }
-            // Feedback is obsolete and has no measured effect, including the mixer's signed range.
-            float rawDelay = Parameter("Delay") is string delayGuid ? mixer.Value(delayGuid) : ChorusDefaults[4];
-            float? delay = rawDelay <= 100f ? Mathf.Max(0f, rawDelay) : null;
-            return new { dry = v[0], wet1 = v[1], wet2 = v[2], wet3 = v[3], delay, rate = v[5], depth = v[6] };
-        }
-        internal object ParamEqConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            var v = Values(mixer);
-            return new { center = v[0], octaves = v[1], gain = v[2] };
-        }
-        internal bool IsSidechain => m_EffectName == "Send" || m_EffectName == "Receive" || m_EffectName == DuckVolume;
-
-        internal void CollectTimedSidechainChanges(UnityEngine.Audio.AudioMixer mixer, Dictionary<string, float> target,
-            UnityEngine.Audio.AudioMixerSnapshot[] snapshots, float[] weights, HashSet<string> changing)
-        {
-            void Collect(string guid) { if (mixer.SnapshotTransitionChanges(guid, target, snapshots, weights)) changing.Add(guid); }
-            if (m_EffectName == "Send") Collect(m_MixLevelGuid);
-            else if (m_EffectName == DuckVolume)
-                foreach (var name in DuckParameters) Collect(Parameter(name));
-        }
-
-        internal AudioMixerEffectController m_SendTarget;
-        internal object DuckConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            var v = new float[DuckParameters.Length];
-            for (int i = 0; i < v.Length; i++)
-            {
-                string guid = Parameter(DuckParameters[i]);
-                v[i] = guid != null ? mixer.Value(guid) : DuckDefaults[i];
-                float minimum = DuckMinimums[i], maximum = DuckMaximums[i];
-                // Snapshot interpolation can round just beyond an endpoint. The 6000.0.71f1
-                // ratio boundary control retains that API value and keeps rendering. Allow
-                // one float step at the larger range bound for snapshot-owned parameters;
-                // explicit script values retain strict range validation, including pending clears.
-                float magnitude = Mathf.Max(Mathf.Abs(minimum), Mathf.Abs(maximum));
-                float rounding = Compat.MixerTimedSidechainMeasured && guid != null && !mixer.HasDspOverride(guid)
-                    ? MathF.BitIncrement(magnitude) - magnitude : 0f;
-                // Values outside the Editor's ranges (reachable through exposed parameters) are unmeasured.
-                if (!(v[i] >= minimum - rounding && v[i] <= maximum + rounding))
-                    throw new NotSupportedException("AudioMixer Duck Volume " + DuckParameters[i] + " " + v[i] + " is outside the Editor's range " + DuckMinimums[i] + " to " + DuckMaximums[i]);
-            }
-            return new {
-                threshold = v[0], ratio = v[1], attackTime = v[2], releaseTime = v[3],
-                makeupGain = v[4], knee = v[5], sidechainMix = v[6] };
-        }
-        internal object SfxReverbConfiguration(UnityEngine.Audio.AudioMixer mixer)
-        {
-            var v = new float[SfxReverbParameters.Length];
-            for (int i = 0; i < v.Length; i++)
-                v[i] = Parameter(SfxReverbParameters[i]) is string guid ? mixer.Value(guid) : SfxReverbDefaults[i];
-            return new {
-                dryLevel = v[0], room = v[1], roomHf = v[2], decayTime = v[3], decayHfRatio = v[4],
-                reflections = v[5], reflectDelay = v[6], reverb = v[7], reverbDelay = v[8], diffusion = v[9],
-                density = v[10], hfReference = v[11], roomLf = v[12], lfReference = v[13] };
-        }
-        internal readonly Dictionary<string, string> m_ParameterGuids = new Dictionary<string, string>(StringComparer.Ordinal);
-        internal string Parameter(string name) => m_ParameterGuids.TryGetValue(name, out var guid) ? guid : null;
-        internal readonly List<string> m_Parameters = new List<string>();
-
-        void ISerializedAsset.ReadSerialized(YNode body, IReferenceResolver resolver)
-        {
-            m_EffectName = body.Str("m_EffectName");
-            m_EffectId = body.Str("m_EffectID");
-            m_Bypass = body.Bool("m_Bypass");
-            m_EnableWetMix = body.Bool("m_EnableWetMix");
-            var send = body.Ref("m_SendTarget");
-            m_SendTarget = send.IsNull || resolver == null ? null : resolver.Resolve(send, typeof(AudioMixerEffectController)) as AudioMixerEffectController;
-            m_ParameterGuids.Clear();
-            m_Parameters.Clear();
-            var mix = UnityEngine.Audio.AudioMixerGroup.NullIfZero(body.Str("m_MixLevel"));
-            m_MixLevelGuid = mix;
-            if (mix != null) m_Parameters.Add(mix);
-            foreach (var item in body.Get("m_Parameters")?.Seq() ?? Array.Empty<YNode>())
-            {
-                var guid = UnityEngine.Audio.AudioMixerGroup.NullIfZero(item.Str("m_GUID"));
-                if (guid != null)
-                {
-                    m_Parameters.Add(guid);
-                    m_ParameterGuids[item.Str("m_ParameterName")] = guid;
-                }
-            }
         }
     }
 }
