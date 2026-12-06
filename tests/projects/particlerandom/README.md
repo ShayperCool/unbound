@@ -204,24 +204,32 @@ certified by this extension.
 
 ## Retained differences
 
-All raw values, missing/extra keys and failing indices remain in comparator output. The residual
-registry names only the following fields; it does not change numeric tolerances.
+All 6348 records in `tests/projects/particlerandom` now match strictly against the Unity
+6000.0.71f1 Editor reference with 0 known differences and 0 unexpected differences; all prior
+residual rules (`moving/distance/*`, `ANGULAR_CONTEXT`, and the obsolete `retained_emit_prefix`
+check) have been withdrawn from `compare.py` with numeric tolerances unchanged.
 
-- `shapemod/(Box|Cone|Sphere)/[01]{3}/emit/<seed>/1`: the second scripted Emit call, five
-  newborns after nine existing particles, has a buffer permutation even with zero modifiers.
-  All 33 fields agree by particle seed. Only the measured permutation of that newborn tail is
-  classified as known, after checking every field of the entire record. The nine old particles
-  must remain in place. Every raw failure stays printed; no particle sorting or stronger order
-  guarantee is imposed. These 72 newly exposed control records are outside modifier sampling.
-- Color, custom, played, sub-emitter and the later speed-modifier records report nonzero reference
-  angular velocity after the rotation scenarios, although they enable no rotation module. The
-  cause is unresolved. Only the recorded nonzero-reference/zero-candidate angular Z field is
-  classified as known; the raw values remain printed. No general initialization rule follows
-  from this capture.
+- `shapemod/(Box|Cone|Sphere)/[01]{3}/emit/<seed>/1`: resolved when scripted `Emit(count)` began
+  initializing particles through the shared aligned four-lane start batch.
+- `color/*`, `custom/*`, `subemit/*`, `played/*`, and `vol/speedmodifier9/*` (69 records):
+  resolved by matching Unity 6000.0.71f1 rotational-speed storage lifecycle and
+  [ParticleSystem.GetParticles](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/ParticleSystem.GetParticles.html)
+  export (`Compat.ParticleRotationSpeedStorageMeasured`): rotational-speed storage starts
+  unallocated until `rotationOverLifetime` or `rotationBySpeed` is enabled on update/emit or
+  script supplies a nonzero `angularVelocity` (`Emit(EmitParams, count)`, `SetParticles`,
+  `Emit(Particle)`), remains allocated once enabled, and `GetParticles` leaves each caller buffer
+  element's `angularVelocity` intact while unallocated. In the probe, the static `s_Buffer`
+  retains the 6 angular velocities written by `rotation/speed` across later systems that never
+  allocate rotational-speed storage.
+- `moving/distance/{1,2}` (2 records): resolved by running
+  [EmissionModule.rateOverDistance](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/ParticleSystem.EmissionModule-rateOverDistance.html)
+  once per Play frame or `Simulate` call before internal simulation steps
+  (`Compat.ParticleRateBatchesMeasured`), emitting into one aligned four-lane batch youngest-first
+  with birth positions offset back along emitter velocity and pre-aged by `dt * frac - ageOffset`
+  so internal steps integrate each particle to its exact end-of-frame age and position.
 
-Random modes in inherited velocity, lifetime by emitter speed, texture-sheet animation, collision
-and lights remain outside this probe. Their existing implementation is unchanged and is not
-certified by these measurements. Other Unity releases remain unmeasured.
+Other Unity release families remain unmeasured and retain their legacy fallback paths through
+`Compat`.
 
 ## Birth time-rate intervals, P7
 
@@ -404,7 +412,7 @@ the baseline comparisons stay in the validation cache.
 | Records | Measured 6000.0.71f1 behavior | Implementation |
 | --- | --- | --- |
 | `model/inherit/simulate/const/*`, `model/inherit/play/*/lifetimes`, `model/catchup/const/*` | Birth children multiply their start lifetime by the parent's remaining seconds after the parent's internal step, in Simulate and in Play, for constant, two-constant and curve parent lifetimes and constant or two-constant children. The catch-up skip bound is the child's own start lifetime, before inheritance. | One rule for every event type and context; the fraction path is gone. Played children are compared by seed and start lifetime only (`/lifetimes` rows: exact seed halves, toleranced lifetime). |
-| `inherit/{initial,current}/{two,curves}/*`, `lbes/{two,curves,below,zero,degenerate}/*`, `override/emitparams/*`, `moving/*` | From a custom emitter velocity in world space: Inherit Velocity and Lifetime by Emitter Speed take their random values from module salts. Initial adds constant modes to the start velocity once; its curve modes leave the start velocity and add the birth emitter velocity times the curve over the life as animated velocity. Lifetime by Emitter Speed maps the speed as speed·scale + offset, clamped, and multiplies the lifetime (its reciprocal divided) by the factor, kept above 0 by Unbound's floor of 0.0001 (the startLifetime setter's). A factor of 0 leaves no particle past its first step (any floor below the step gives that); a speed past an empty range reads 1. The factor also scales an EmitParams start lifetime, and Initial curve inheritance stays with an EmitParams velocity. With a custom emitter velocity the emitter counts as moving with it whatever its transform does: newborns sit back along it from the current position, emission over distance counts its distance. `moving/distance`: Unity starts a frame's distance births as one batch, youngest first (classified residual: same count and ages, other order and seeds). | Module salts; the birth velocity kept per particle for curve modes. |
+| `inherit/{initial,current}/{two,curves}/*`, `lbes/{two,curves,below,zero,degenerate}/*`, `override/emitparams/*`, `moving/*` | From a custom emitter velocity in world space: Inherit Velocity and Lifetime by Emitter Speed take their random values from module salts. Initial adds constant modes to the start velocity once; its curve modes leave the start velocity and add the birth emitter velocity times the curve over the life as animated velocity. Lifetime by Emitter Speed maps the speed as speed·scale + offset, clamped, and multiplies the lifetime (its reciprocal divided) by the factor, kept above 0 by Unbound's floor of 0.0001 (the startLifetime setter's). A factor of 0 leaves no particle past its first step (any floor below the step gives that); a speed past an empty range reads 1. The factor also scales an EmitParams start lifetime, and Initial curve inheritance stays with an EmitParams velocity. With a custom emitter velocity the emitter counts as moving with it whatever its transform does: newborns sit back along it from the current position, emission over distance counts its distance. `moving/distance`: starts a frame's distance births once before internal steps as one aligned batch, youngest first (all 3 records match strictly). | Module salts; the birth velocity kept per particle for curve modes; frame-level distance start batch (`Compat.ParticleRateBatchesMeasured`). |
 | `ring/{pause,loop}/{emit,rate,ratelong,short,emitparams,deathsub,ratedeath}/*` | A ring buffer of 12 filled past it by Emit calls and by rate emission (also past saturation, with 0.12 s lives and a maximum of 5, Emit with EmitParams, a Death sub-emitter): a start batch takes up to twice the maximum; past the maximum PauseUntilReplaced copies each extra particle into the ring's next slot (a persistent index) and keeps the maximum, the replaced particles firing their Death sub-emitters when a step's births replace them, not when an Emit call does; LoopUntilReplaced swaps each new particle with the ring's next slot and keeps up to twice the maximum, then takes no more; only its first maximum slots loop, the overflow ends its lives. Emit with EmitParams lays its particles out as a start batch (after an unaligned count its last ones come first) and shares the ring index. | The ring step after the batch's compaction. |
 | `collision/{two,curves,bounceonly,curve}/*` | Plane collisions with random bounce, lifetime loss and dampen: each collision pass (an internal step, 0.025 s here) with N hits draws one value per lane of four per-system lanes (seeded with the seed plus 367 per lane) per group of four hits, for bounce, then lifetime loss, then dampen; hit j (in particle order) takes lane j mod 4. Curve modes are read at time 0. | A queued response per pass once its hits are counted. |
 | `model/clock/*` | 0.613 exports as 0.613000035 and 2.9 as 2.89999986 without sub-emitters, with an unrelated Death sub-emitter and with a Birth one, for constant, two-constant and curve lifetimes, in Simulate and Play. | Every start lifetime takes the reciprocal estimate (compatibility flag `ParticleLifetimeReciprocalEstimate`). |

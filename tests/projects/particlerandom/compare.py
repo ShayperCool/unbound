@@ -11,15 +11,7 @@ import sys
 
 TOLERANCE = 2e-4
 PARTICLE_FIELDS = 33
-# Local field indices include the two seed halves. These are unresolved measurements, not
-# alternative tolerances. See README.md for their scope and observable effects.
-RESIDUALS = [
-    # (key pattern, particle fields, reason). Fields: 0-1 seed halves, 3 position y, 32 remaining lifetime.
-    (r'^moving/distance/', {0, 1, 3, 32},
-     'emission over distance from a custom emitter velocity: Unity starts a frame\'s distance births '
-     'as one batch, youngest first; Unbound starts them per internal step (same count and ages; open)'),
-]
-ANGULAR_CONTEXT = r'^(color/|custom/|subemit/|played/|vol/speedmodifier9/)'
+RESIDUALS = []
 
 
 def read(path):
@@ -52,25 +44,7 @@ def residual(key, index, reference, candidate):
     if index == 0 or stride(key) != PARTICLE_FIELDS or key.startswith('burst/'):
         return None
     particle, field = divmod(index - 1, PARTICLE_FIELDS)
-    if re.search(ANGULAR_CONTEXT, key) and field == 16 and reference != 0 and candidate == 0:
-        return 'nonzero reference angular velocity after rotation scenarios; cause unresolved'
     return next((reason for pattern, fields, reason in RESIDUALS if field in fields and re.search(pattern, key)), None)
-
-
-def retained_emit_prefix(key, reference, candidate):
-    # A separate scripted-Emit control: nine existing particles, then five new ones.
-    # Every field agrees by seed, including with all modifiers disabled. Preserve
-    # each raw differing index without imposing this observed buffer permutation.
-    if not re.fullmatch(r'shapemod/(Box|Cone|Sphere)/[01]{3}/emit/(12345|987654321|4242)/1', key):
-        return False
-    if reference[0] != 14 or candidate[0] != 14:
-        return False
-    slots = list(range(9)) + [11, 12, 13, 9, 10]
-    return all(near(key, 1 + particle * PARTICLE_FIELDS + field,
-                    reference[1 + particle * PARTICLE_FIELDS + field],
-                    candidate[1 + source * PARTICLE_FIELDS + field])
-               for particle, source in enumerate(slots) for field in range(PARTICLE_FIELDS))
-
 
 
 def main():
@@ -86,10 +60,7 @@ def main():
         failures = [i for i, (x, y) in enumerate(zip(ra, rb)) if not near(key, i, x, y)]
         if not failures:
             continue
-        emit_prefix = retained_emit_prefix(key, ra, rb)
-        reasons = {i: ('scripted Emit newborn prefix permutation; all fields agree by seed'
-                       if emit_prefix and i >= 1 + 9 * PARTICLE_FIELDS else residual(key, i, ra[i], rb[i]))
-                   for i in failures}
+        reasons = {i: residual(key, i, ra[i], rb[i]) for i in failures}
         if all(reasons.values()):
             known.append(key)
             print(f'{key}: known differences {reasons}: reference {ra}, candidate {rb}')
