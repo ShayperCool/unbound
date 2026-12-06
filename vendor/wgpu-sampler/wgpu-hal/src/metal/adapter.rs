@@ -771,7 +771,9 @@ impl super::CapabilitiesQuery {
             } else {
                 1
             },
-            format_b5: os_type != super::OsType::Macos,
+            format_b5: os_type != super::OsType::Macos
+                // Apple Silicon Macs (Apple GPU families) support packed 16-bit pixel formats.
+                || (family_check && device.supportsFamily(MTLGPUFamily::Apple1)),
             format_bc: os_type == super::OsType::Macos
                 || (available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
                     && device_class_responds_to(device, sel!(supportsBCTextureCompression))

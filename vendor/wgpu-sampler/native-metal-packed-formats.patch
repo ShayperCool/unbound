@@ -316,10 +316,21 @@ index 5d418c5fe..4e9cef778 100644
 +    Abgr4Unorm = 3,
 +}
 diff --git a/wgpu-hal/src/metal/adapter.rs b/wgpu-hal/src/metal/adapter.rs
-index c9c48c359..a8a0695ea 100644
+index c9c48c359..877e569cb 100644
 --- a/wgpu-hal/src/metal/adapter.rs
 +++ b/wgpu-hal/src/metal/adapter.rs
-@@ -1589,6 +1589,7 @@ impl super::CapabilitiesQuery {
+@@ -771,7 +771,9 @@ impl super::CapabilitiesQuery {
+             } else {
+                 1
+             },
+-            format_b5: os_type != super::OsType::Macos,
++            format_b5: os_type != super::OsType::Macos
++                // Apple Silicon Macs (Apple GPU families) support packed 16-bit pixel formats.
++                || (family_check && device.supportsFamily(MTLGPUFamily::Apple1)),
+             format_bc: os_type == super::OsType::Macos
+                 || (available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
+                     && device_class_responds_to(device, sel!(supportsBCTextureCompression))
+@@ -1589,6 +1591,7 @@ impl super::CapabilitiesQuery {
              format_eac_etc: self.format_eac_etc,
              format_astc: self.format_astc,
              format_astc_hdr: self.format_astc_hdr,
