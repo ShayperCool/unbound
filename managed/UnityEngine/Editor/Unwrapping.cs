@@ -107,7 +107,8 @@ namespace UnityEditor
                 }
 
                 var result = new Vector2[triIndexCount];
-                if (!Native.IsReady)
+                var unwrapFn = Native.Api.UnwrapPerTriangleUv;
+                if (!Native.IsReady || unwrapFn == null)
                 {
                     Stubs.Ignored("UnityEditor.Unwrapping.GeneratePerTriangleUV", "native host unavailable");
                     return result;
@@ -120,7 +121,7 @@ namespace UnityEditor
                 fixed (Vector2* pUv0 = uv0)
                 fixed (Vector2* pOut = result)
                 {
-                    status = Native.Api.UnwrapPerTriangleUv(
+                    status = unwrapFn(
                         (float*)pPos,
                         positions.Length,
                         pIdx,
