@@ -97,7 +97,7 @@ mod macos {
     pub(crate) fn initialize() {
         INIT.call_once(|| {
             // SAFETY: Both notification centers and constant CFStringRef names are valid
-            // process-lifetime symbols; the callback only writes an atomic bool.
+            // process-lifetime constants; the callback only writes an atomic bool.
             unsafe {
                 let distributed = CFNotificationCenterGetDistributedCenter();
                 if !distributed.is_null() {
