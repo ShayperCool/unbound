@@ -441,21 +441,20 @@ fn drive(
             _ => {}
         }
     }
-    // Bevy knows the pointer only while it is over the window and after it moved there; before
-    // that and while it is outside, on macOS the window system tells where it is, also outside
-    // the window (the macOS Editor reads the system cursor in Game view coordinates from its
-    // second frame, moved or not: host_pointer). Elsewhere, and for a locked cursor, the last
-    // position stays.
+    // On macOS, query AppKit directly every frame so the pointer tracks in-window, outside-window,
+    // post-warp (CGWarpMouseCursorPosition does not emit NSEvents), and locked-cursor warps
+    // accurately (matches the macOS Unity 6000.0.71f1 Editor, tests/projects/initialpointer and
+    // tests/projects/inputplatform macos_warp.py). Elsewhere, Bevy supplies the pointer while it is
+    // over the window and the last position stays otherwise.
     let mut pointer_known = true;
-    if let Some(position) = window.physical_cursor_position() {
-        driver.mouse = position;
-    } else if !cursors
+    let host_position = handles
         .single()
-        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked)
-        && let Ok(handle) = handles.single()
-        && let Some((x, y)) = host_pointer::position(host_pointer::PointerWindow::of(handle))
-    {
+        .ok()
+        .and_then(|handle| host_pointer::position(host_pointer::PointerWindow::of(handle)));
+    if let Some((x, y)) = host_position {
         driver.mouse = Vec2::new(x as f32, y as f32);
+    } else if let Some(position) = window.physical_cursor_position() {
+        driver.mouse = position;
     } else {
         pointer_known = false;
     }
@@ -562,7 +561,17 @@ fn drive(
             if let Some(warp) = warp
                 && let Ok(mut window) = windows.single_mut()
             {
-                warp_cursor(&mut window, warp, &mut driver.warp_outside_warned);
+                let pointer_window = handles
+                    .single()
+                    .ok()
+                    .map(host_pointer::PointerWindow::of)
+                    .unwrap_or(host_pointer::PointerWindow::None);
+                warp_cursor(
+                    &mut window,
+                    pointer_window,
+                    warp,
+                    &mut driver.warp_outside_warned,
+                );
             }
         } else if let Some(cursor) = &driver.cursor
             && (cursor.lock != 0 || !cursor.visible)
@@ -673,11 +682,20 @@ impl CursorImages {
     }
 }
 
-/// `Mouse.WarpCursorPosition`: Unity's screen coordinates (window pixels from the bottom left)
-/// as the window's (from the top left). Bevy moves the system's cursor when the window's cursor
-/// position changes, only to a position inside the window; one outside is reported (once) and
-/// not applied. The next frame reads the new position as a pointer move.
-fn warp_cursor(window: &mut Window, [x, y]: [f64; 2], warned: &mut bool) {
+/// `Mouse.WarpCursorPosition`: Unity's screen coordinates (window pixels from the bottom left).
+/// On macOS, warps directly through AppKit/CoreGraphics so coordinates outside the window and
+/// locked cursors are honored without re-associating mouse movement. Elsewhere, Bevy moves the
+/// system's cursor when the window's cursor position changes, only to a position inside the
+/// window; one outside is reported (once) and not applied.
+fn warp_cursor(
+    window: &mut Window,
+    pointer_window: host_pointer::PointerWindow,
+    [x, y]: [f64; 2],
+    warned: &mut bool,
+) {
+    if host_pointer::warp(pointer_window, x, y).is_some() {
+        return;
+    }
     let width = f64::from(window.physical_width());
     let height = f64::from(window.physical_height());
     let target = bevy::math::DVec2::new(x, height - y);
