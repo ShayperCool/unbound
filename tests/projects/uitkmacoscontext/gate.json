@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/uitkmacoscontext/run.py gate"
+  ],
+  "summary": "uitkmacoscontext (uxml|macos): .*",
+  "engine_paths": [
+    "managed/UnityEngine/UIElements/Controls/ContextualMenu.cs",
+    "managed/UnityEngine/UIElements/Controls/MultiColumn.cs",
+    "managed/UnityEngine/UIElements/Editor/UiEditorUtilities.cs",
+    "managed/UnityEngine/UIElements/Uxml/VisualTreeAsset.cs",
+    "managed/UnityEngine/Editor/EditorWindow.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/sliderdrag/Assets/Scenes/",
+    "tests/projects/sliderdrag/Packages/",
+    "tests/projects/sliderdrag/ProjectSettings/"
+  ]
+}
