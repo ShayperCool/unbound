@@ -450,6 +450,12 @@ namespace UnityEngine.Tests
                 Assert.Equal("", unsupMat.GetPassName(2));
                 Assert.Equal(-1, unsupMat.FindPass(""));
                 Assert.Equal("DepthOnly", unsupported.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
+
+                // Control: isSupported reports false independently even if error-shader pass metadata is unknown.
+                var unsupportedUnknownSubs = ShaderUtil.CreateShaderAsset("Shader \"Tests/TagQuery/UnsupportedNoSubs" + (++s_Made) + "\" { SubShader { Pass { } } }");
+                m_Shaders[unsupportedUnknownSubs.name] =
+                    "{\"found\":true,\"builtin\":false,\"supported\":false,\"subshaders_known\":false,\"keywords_known\":true,\"transient\":false,\"reason\":\"missing builtins\",\"subshaders\":[],\"keywords\":[]}";
+                Assert.False(unsupportedUnknownSubs.isSupported);
             }
 
             // Control on unmeasured release family: isSupported stays true, arbitrary tag names stay case-sensitive.

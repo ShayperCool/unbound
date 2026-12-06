@@ -557,7 +557,10 @@ fn shader_substitutions(
     let mut roots = vec![project.assets.clone()];
     roots.extend(project.packages.iter().map(|p| p.root.clone()));
     roots.push(unbound_app::shaderlab::generated_shaders(&project.root));
-    let index = unbound_app::shaderlab::ShaderIndex::scan(&roots);
+    let index = unbound_app::shaderlab::ShaderIndex::scan_for(
+        &roots,
+        unbound_compat::ShaderKeywordRules::for_release(project.version),
+    );
     Ok((device, index.substitutions(device)))
 }
 

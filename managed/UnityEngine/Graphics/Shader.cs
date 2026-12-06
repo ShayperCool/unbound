@@ -250,7 +250,7 @@ namespace UnityEngine
             {
                 if (!Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured) return true;
                 var d = Unbound.Runtime.ShaderDeclarations.Of(this);
-                return !d.SubShadersKnown || d.Supported;
+                return !d.Found || d.Supported;
             }
         }
 
