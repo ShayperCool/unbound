@@ -1185,8 +1185,9 @@ namespace UnityEngine.Tests
         }
 
         /// <summary>Quads, which the devices have no primitive for, draw as the device draws them
-        /// (tests/projects/brg procedural.c8): points on OpenGL Core, a triangle list on Vulkan; on
-        /// Metal, unmeasured, they are warned about and not drawn.</summary>
+        /// (tests/projects/brg procedural.c8): points on OpenGL Core, a triangle list on Vulkan and
+        /// on Metal for Unity 6000.0 (<see cref="Compat.RenderingMeasured"/>); on Metal under
+        /// unmeasured release families they are warned about and not drawn.</summary>
         [Theory]
         [InlineData("OpenGLCore")]
         [InlineData("Vulkan")]
@@ -1208,7 +1209,7 @@ namespace UnityEngine.Tests
                 material = group.RegisterMaterial(m_Material);
                 batch = AddBatch(group);
                 var items = Collect(Cull(), s_All);
-                if (device == "Metal")
+                if (device == "Metal" && !Compat.RenderingMeasured)
                 {
                     Assert.Empty(items);
                     Assert.NotEqual(0u, BatchCulling.s_Warned);
@@ -1216,6 +1217,15 @@ namespace UnityEngine.Tests
                 }
                 var drawn = device == "OpenGLCore" ? MeshTopology.Points : MeshTopology.Triangles;
                 Assert.Equal(ProceduralMeshes.SharedStandIn(drawn, 8).Sync(), Assert.Single(items).Mesh);
+                Assert.Equal(0u, BatchCulling.s_Warned);
+                if (device == "Metal")
+                {
+                    // Unmeasured release families keep Metal procedural quads gated and warned.
+                    using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
+                    Assert.False(Compat.RenderingMeasured);
+                    Assert.Empty(Collect(Cull(), s_All));
+                    Assert.NotEqual(0u, BatchCulling.s_Warned);
+                }
             }
             finally
             {
@@ -1235,6 +1245,7 @@ namespace UnityEngine.Tests
         [Theory]
         [InlineData("OpenGLCore")]
         [InlineData("Vulkan")]
+        [InlineData("Metal")]
         public void IndirectVisibleInstanceWindowsFollowTheBufferTarget(string device)
         {
             var previousDevice = GraphicsDeviceProfile.Current;
@@ -1266,7 +1277,7 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = new CapturingHandler(logged, previous);
                 var data = Cull();
                 var items = Collect(data, s_All);
-                if (device == "Vulkan")
+                if (device != "OpenGLCore")
                 {
                     Assert.Empty(items);
                     Assert.Empty(Collect(data, s_All));
@@ -1298,12 +1309,12 @@ namespace UnityEngine.Tests
         /// <summary>An indirect command reads its mesh's indices as its topology, whatever the
         /// submesh's (tests/projects/brg procedural and procedural_topologies: the cube's
         /// triangles as lines, points and a line strip); quads as the device draws them (points on
-        /// OpenGL Core, a triangle list on Vulkan); on Metal, unmeasured, they are warned about and
-        /// not drawn.</summary>
+        /// OpenGL Core, a triangle list on Vulkan and on Metal for Unity 6000.0); on Metal under
+        /// unmeasured release families they are warned about and not drawn.</summary>
         [Theory]
         [InlineData("OpenGLCore", (int)MeshTopology.Points)]
         [InlineData("Vulkan", (int)MeshTopology.Triangles)]
-        [InlineData("Metal", -1)]
+        [InlineData("Metal", (int)MeshTopology.Triangles)]
         public void IndirectCommandsReadTheirMeshAsTheirTopology(string device, int quads)
         {
             var previousDevice = GraphicsDeviceProfile.Current;
@@ -1334,11 +1345,12 @@ namespace UnityEngine.Tests
             Debug.unityLogger.logHandler = new CapturingHandler(logged, previous);
             try
             {
+                int expectedQuads = device == "Metal" && !Compat.RenderingMeasured ? -1 : quads;
                 var items = Collect(Cull(), s_All);
-                Assert.Equal(quads < 0 ? 3 : 4, items.Count);
-                Assert.Equal(quads < 0 ? 1 : 0, logged.Count(m => m.Contains("read as quads")));
+                Assert.Equal(expectedQuads < 0 ? 3 : 4, items.Count);
+                Assert.Equal(expectedQuads < 0 ? 1 : 0, logged.Count(m => m.Contains("read as quads")));
                 var read = new List<int> { (int)MeshTopology.Lines, (int)MeshTopology.Points, (int)MeshTopology.LineStrip };
-                if (quads >= 0) read.Add(quads);
+                if (expectedQuads >= 0) read.Add(expectedQuads);
                 for (int i = 0; i < items.Count; i++)
                 {
                     GfxStream.Flush();
@@ -1346,6 +1358,12 @@ namespace UnityEngine.Tests
                     Assert.True(Holds(GfxStream.Recorded, Bytes(DrawShapeOp, (byte)read[i], 0, 0u)), $"item {i}");
                 }
                 GfxStream.Flush();
+                if (device == "Metal" && Compat.RenderingMeasured)
+                {
+                    using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
+                    Assert.Equal(3, Collect(Cull(), s_All).Count);
+                    Assert.Equal(1, logged.Count(m => m.Contains("read as quads")));
+                }
             }
             finally
             {
