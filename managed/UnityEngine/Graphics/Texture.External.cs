@@ -6,9 +6,10 @@ namespace UnityEngine
 {
     public partial class Texture
     {
-        internal IntPtr m_ExternalTexture;
-        bool m_ExternalActive, m_ExternalBound;
-        ExternalTextureInfo m_ExternalDescription;
+        internal IntPtr m_ExternalTexture { get => m_BaseState.m_ExternalTexture; set => m_BaseState.m_ExternalTexture = value; }
+        bool m_ExternalActive { get => m_BaseState.m_ExternalActive; set => m_BaseState.m_ExternalActive = value; }
+        bool m_ExternalBound { get => m_BaseState.m_ExternalBound; set => m_BaseState.m_ExternalBound = value; }
+        ExternalTextureInfo m_ExternalDescription { get => m_BaseState.m_ExternalDescription; set => m_BaseState.m_ExternalDescription = value; }
         internal bool IsExternalTexture => m_ExternalActive;
 
         internal void BindExternalTexture(IntPtr pointer, TextureFormat format, bool linear, int depth = 1)

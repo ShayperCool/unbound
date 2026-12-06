@@ -27,17 +27,33 @@ namespace UnityEngine
         {
             internal string Name;
             internal HideFlags Flags;
+            internal bool AssetUnloaded;
             internal Object Current;
             internal readonly ConditionalWeakTable<Object, AliasMarker> Wrappers = new ConditionalWeakTable<Object, AliasMarker>();
         }
         sealed class AliasMarker { }
         static readonly AliasMarker s_AliasMarker = new AliasMarker();
+        bool m_AssetUnloaded;
+
+        /// <summary>True while a persistent asset has been unloaded via Resources.UnloadAsset and
+        /// has not been loaded again: hidden from Resources.FindObjectsOfTypeAll and
+        /// AssetDatabase.IsMainAssetAtPathLoaded until reloaded (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/unloadassetkinds).</summary>
+        internal bool IsAssetUnloaded
+        {
+            get => m_SharedIdentity != null ? m_SharedIdentity.AssetUnloaded : m_AssetUnloaded;
+            set
+            {
+                if (m_SharedIdentity == null) m_AssetUnloaded = value;
+                else m_SharedIdentity.AssetUnloaded = value;
+            }
+        }
 
         internal Object CreateReloadWrapper()
         {
             if (m_SharedIdentity == null)
             {
-                m_SharedIdentity = new SharedIdentity { Name = m_LocalName, Flags = m_HideFlags };
+                m_SharedIdentity = new SharedIdentity { Name = m_LocalName, Flags = m_HideFlags, AssetUnloaded = m_AssetUnloaded };
                 m_SharedIdentity.Wrappers.Add(this, s_AliasMarker);
             }
             var wrapper = (Object)MemberwiseClone();

@@ -12,33 +12,77 @@ namespace UnityEngine
     [ClassId(28)]
     [global::UnityEngine.@ExcludeFromPresetAttribute] [global::UnityEngine.@HelpURLAttribute("texture-type-default")] public sealed partial class Texture2D : Texture
     {
-        internal TextureFormat m_Format = TextureFormat.RGBA32;
-        internal bool m_ResizeMemoryPendingApply;
+        sealed class Texture2DState : Unbound.Runtime.ISharedAssetState
+        {
+            internal TextureFormat m_Format = TextureFormat.RGBA32;
+            internal bool m_ResizeMemoryPendingApply;
+            internal bool m_ScriptTextureStorage;
+            internal int m_MipCount = 1;
+            internal int m_GpuMipCount = 1;
+            internal bool m_IsReadable;
+            internal bool m_Linear;
+            internal int m_UsageMode;
+            internal Color32[] m_Pixels;
+            internal Color[] m_Hdr;
+            internal byte[] m_Raw;
+            internal byte[] m_SourceRaw;
+            internal bool m_PixelsDirty;
+            internal string m_AssetGuid;
+            internal uint m_ImportUpdateCount;
+            internal TextureFormat? m_SourceFormat;
+            internal int m_SourceMips;
+            internal bool m_AlphaIsTransparency;
+            internal bool m_IgnoreMipmapLimit;
+            internal bool m_QuietApply;
+            internal byte[] m_GpuTexels;
+            internal string m_ImportedFrom;
+            internal Color32[][] m_MipPixels;
+            internal Color[][] m_MipHdr;
+            internal byte[] m_UnreadableRaw;
+            internal byte[] m_Store;
+            internal int[] m_StoreOffsets;
+            internal GCHandle m_StorePin;
+            internal Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle m_StoreSafety;
+            internal Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle m_RetiredSafety;
+            internal GCHandle m_RetiredPin;
+            internal ulong[] m_BlockCellHashes;
+            internal bool m_BlockCellsDirty;
+            internal byte[] m_CrunchBlocks;
+            internal ulong m_CrunchHash;
+            internal int m_CrunchArchiveLength = -1;
+            internal bool m_StreamingRead, m_Streaming, m_StreamsLevels, m_StreamingCopy;
+            internal int m_StreamingPriority;
+            internal int m_RequestedMipmapLevel = -1, m_MinimumMipmapLevel = -1, m_LoadedMipmapLevel;
+        }
+        readonly Texture2DState m_State = new Texture2DState();
+
+        internal TextureFormat m_Format { get => m_State.m_Format; set => m_State.m_Format = value; }
+        internal bool m_ResizeMemoryPendingApply { get => m_State.m_ResizeMemoryPendingApply; set => m_State.m_ResizeMemoryPendingApply = value; }
         /// <summary>The texture started in a public runtime constructor, including empty images.</summary>
-        internal bool m_ScriptTextureStorage;
-        internal int m_MipCount = 1;
+        internal bool m_ScriptTextureStorage { get => m_State.m_ScriptTextureStorage; set => m_State.m_ScriptTextureStorage = value; }
+        internal int m_MipCount { get => m_State.m_MipCount; set => m_State.m_MipCount = value; }
         /// <summary>Mip levels of the renderer's copy, kept for sampler-only updates.</summary>
-        int m_GpuMipCount = 1;
-        internal bool m_IsReadable;
-        internal bool m_Linear;
+        int m_GpuMipCount { get => m_State.m_GpuMipCount; set => m_State.m_GpuMipCount = value; }
+        internal bool m_IsReadable { get => m_State.m_IsReadable; set => m_State.m_IsReadable = value; }
+        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
         /// <summary>How an imported lightmap stores its HDR radiance as bytes
         /// (<see cref="HdrDecode"/>; 1 double LDR, 2 RGBM, 0 none).</summary>
-        internal int m_UsageMode;
+        internal int m_UsageMode { get => m_State.m_UsageMode; set => m_State.m_UsageMode = value; }
         /// <summary>CPU pixels of a texture made by code, bottom row first.</summary>
-        internal Color32[] m_Pixels;
+        internal Color32[] m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
         /// <summary>The CPU pixels instead of <see cref="m_Pixels"/> for floating point formats
         /// (RGBAHalf, RFloat, ...): their values are not bytes.</summary>
-        internal Color[] m_Hdr;
+        internal Color[] m_Hdr { get => m_State.m_Hdr; set => m_State.m_Hdr = value; }
         /// <summary>A serialized texture's mip chain in its own format (Alpha8: a byte a pixel), kept
         /// instead of <see cref="m_Pixels"/> until a script reads or writes pixels.</summary>
-        byte[] m_Raw;
-        byte[] m_SourceRaw;
+        byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
+        byte[] m_SourceRaw { get => m_State.m_SourceRaw; set => m_State.m_SourceRaw = value; }
         internal long RawBytes => (m_Raw?.LongLength ?? 0) + (m_UnreadableRaw?.LongLength ?? 0) + (m_SourceRaw?.LongLength ?? 0) + (m_Store?.LongLength ?? 0);
-        internal bool m_PixelsDirty;
+        internal bool m_PixelsDirty { get => m_State.m_PixelsDirty; set => m_State.m_PixelsDirty = value; }
         /// <summary>The asset GUID of an imported texture.</summary>
-        internal string m_AssetGuid;
+        internal string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         /// <summary>The update count when the texture was (re)imported.</summary>
-        uint m_ImportUpdateCount;
+        uint m_ImportUpdateCount { get => m_State.m_ImportUpdateCount; set => m_State.m_ImportUpdateCount = value; }
 
         /// <summary>Whether the texels are still the import's: imported, no texels held on the CPU
         /// (which scripts may have written) and not updated since the import.</summary>
@@ -259,8 +303,8 @@ namespace UnityEngine
 
         /// <summary>A serialized texture's own format and mip count when Unbound keeps its pixels in
         /// another (an AssetBundle's block-compressed texture, decoded).</summary>
-        TextureFormat? m_SourceFormat;
-        int m_SourceMips;
+        TextureFormat? m_SourceFormat { get => m_State.m_SourceFormat; set => m_State.m_SourceFormat = value; }
+        int m_SourceMips { get => m_State.m_SourceMips; set => m_State.m_SourceMips = value; }
         internal override GraphicsFormat GraphicsFormatOf() =>
             GraphicsFormatUtility.Texture2DGraphicsFormat(format, !m_Linear && QualitySettings.activeColorSpace == ColorSpace.Linear);
         public override bool isReadable => m_IsReadable;
@@ -302,11 +346,11 @@ namespace UnityEngine
             m_IsReadable = false;
         }
         internal override int MipmapCount() => m_SourceMips > 0 ? m_SourceMips : m_MipCount;
-        public bool alphaIsTransparency { get; set; }
+        public bool alphaIsTransparency { get => m_State.m_AlphaIsTransparency; set => m_State.m_AlphaIsTransparency = value; }
         internal bool isPreProcessed => false;
         [Unbound.EditorFaithful("virtual texturing is an HDRP-only, opt-in player setting: no texture of a built-in or URP project is VT-only")]
         public bool vtOnly => false;
-        internal bool m_IgnoreMipmapLimit;
+        internal bool m_IgnoreMipmapLimit { get => m_State.m_IgnoreMipmapLimit; set => m_State.m_IgnoreMipmapLimit = value; }
 
         /// <summary>Whether the quality level's mipmap limit leaves the texture whole. Only a
         /// readable texture's flag can be set (matches the Unity 6000.0.71f1 Editor,
@@ -550,7 +594,7 @@ namespace UnityEngine
 
         public void Apply(bool updateMipmaps) => Apply(updateMipmaps, false);
 
-        bool m_QuietApply;
+        bool m_QuietApply { get => m_State.m_QuietApply; set => m_State.m_QuietApply = value; }
 
         /// <summary>Apply by the engine itself (not a script's edit): the asset is not marked
         /// dirty, and an unreadable result keeps following the texture mipmap limit (only a script's
@@ -1033,7 +1077,7 @@ namespace UnityEngine
         }
 
         /// <summary>The one- and two-channel upload texels of the last <see cref="UploadPixels"/>.</summary>
-        byte[] m_GpuTexels;
+        byte[] m_GpuTexels { get => m_State.m_GpuTexels; set => m_State.m_GpuTexels = value; }
 
         unsafe void UploadPixels()
         {
@@ -1092,7 +1136,7 @@ namespace UnityEngine
 
         /// <summary>The texture file this texture was imported from. Unlike <see cref="m_AssetGuid"/>
         /// it stays when a script reinitializes the texture: unloading reads the file again.</summary>
-        internal string m_ImportedFrom;
+        internal string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
 
         /// <summary>Whether a texture file made this texture (it can be imported again in place).</summary>
         internal bool IsImported => m_ImportedFrom != null;
@@ -1267,7 +1311,11 @@ namespace UnityEngine
             var hex = body.Str("_typelessdata");
             if (hex.Length == 0) hex = body.Str("image data");
             m_Pixels = null;
+            m_Hdr = null;
             m_Raw = null;
+            m_UnreadableRaw = null;
+            m_AssetGuid = null;
+            m_ImportedFrom = null;
             int count = Math.Max(0, m_Width * m_Height);
             if (hex.Length == 0 || count == 0) m_Pixels = new Color32[count];
             else

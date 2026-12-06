@@ -20,9 +20,14 @@ namespace UnityEngine
     /// </summary>
     public sealed partial class Texture2D
     {
-        bool m_StreamingRead, m_Streaming, m_StreamsLevels, m_StreamingCopy;
-        int m_StreamingPriority;
-        int m_RequestedMipmapLevel = -1, m_MinimumMipmapLevel = -1, m_LoadedMipmapLevel;
+        bool m_StreamingRead { get => m_State.m_StreamingRead; set => m_State.m_StreamingRead = value; }
+        bool m_Streaming { get => m_State.m_Streaming; set => m_State.m_Streaming = value; }
+        bool m_StreamsLevels { get => m_State.m_StreamsLevels; set => m_State.m_StreamsLevels = value; }
+        bool m_StreamingCopy { get => m_State.m_StreamingCopy; set => m_State.m_StreamingCopy = value; }
+        int m_StreamingPriority { get => m_State.m_StreamingPriority; set => m_State.m_StreamingPriority = value; }
+        int m_RequestedMipmapLevel { get => m_State.m_RequestedMipmapLevel; set => m_State.m_RequestedMipmapLevel = value; }
+        int m_MinimumMipmapLevel { get => m_State.m_MinimumMipmapLevel; set => m_State.m_MinimumMipmapLevel = value; }
+        int m_LoadedMipmapLevel { get => m_State.m_LoadedMipmapLevel; set => m_State.m_LoadedMipmapLevel = value; }
 
         /// <summary>A streaming texture's minimum level before a script sets one (any size measured: 3, 7 and 11 mips).</summary>
         const int k_StreamingMinimumLevel = 8;

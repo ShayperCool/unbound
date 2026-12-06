@@ -34,7 +34,7 @@ namespace UnityEngine
         }
 
         /// <summary>The path id of a font of the Editor's resources (its face for TextCore).</summary>
-        internal long m_UaEditorResourceId;
+        internal long m_UaEditorResourceId { get => m_State.m_UaEditorResourceId; set => m_State.m_UaEditorResourceId = value; }
     }
 }
 

@@ -9,7 +9,7 @@ namespace UnityEngine
     public sealed partial class Sprite
     {
         // The authored offset is independent of the original rectangle, e.g. trimmed meshes.
-        Vector2? m_SerializedTextureRectOffset;
+        Vector2? m_SerializedTextureRectOffset { get => m_State.m_SerializedTextureRectOffset; set => m_State.m_SerializedTextureRectOffset = value; }
 
         internal static void ValidateSerialized(YNode body) => ReadSpriteData(body);
 

@@ -11,10 +11,10 @@ namespace UnityEngine
     {
         /// <summary>The avatar a Humanoid model's clip is converted with (its model's, or the one it
         /// copies).</summary>
-        internal Avatar m_HumanAvatar;
+        internal Avatar m_HumanAvatar { get => m_State.m_HumanAvatar; set => m_State.m_HumanAvatar = value; }
         /// <summary>A model clip's start on its take (seconds; 0 for other clips): its curves' key
         /// times are the take's less this.</summary>
-        internal float m_TakeStart;
+        internal float m_TakeStart { get => m_State.m_TakeStart; set => m_State.m_TakeStart = value; }
         const int AnimatorClassId = CurveBinding.AnimatorClassId;
 
         /// <summary>The index of a curve among the humanoid curves (-1: none): a curve on the
@@ -22,7 +22,7 @@ namespace UnityEngine
         /// unmeasured).</summary>
         static int HumanCurveIndexOf(CurveBinding b) =>
             b.ClassId == AnimatorClassId ? HumanClipImport.CurveIndex(b.Attribute) : -1;
-        bool m_HumanConverted;
+        bool m_HumanConverted { get => m_State.m_HumanConverted; set => m_State.m_HumanConverted = value; }
 
         /// <summary>Whether the clip animates a human (root, goal or muscle curves on the Animator);
         /// MotionT/MotionQ alone are a generic root node's motion.</summary>
@@ -52,10 +52,10 @@ namespace UnityEngine
             }
         }
 
-        HumanClipMotion m_HumanClipMotion;
-        int m_HumanClipMotionVersion = -1;
-        bool[] m_HumanPresent;
-        ClipCurve[] m_HumanCurves;
+        HumanClipMotion m_HumanClipMotion { get => m_State.m_HumanClipMotion; set => m_State.m_HumanClipMotion = value; }
+        int m_HumanClipMotionVersion { get => m_State.m_HumanClipMotionVersion; set => m_State.m_HumanClipMotionVersion = value; }
+        bool[] m_HumanPresent { get => m_State.m_HumanPresent; set => m_State.m_HumanPresent = value; }
+        ClipCurve[] m_HumanCurves { get => m_State.m_HumanCurves; set => m_State.m_HumanCurves = value; }
 
         /// <summary>Per muscle curve index, the clip's curve (null when it has none).</summary>
         internal ClipCurve[] HumanCurves
@@ -142,7 +142,7 @@ namespace UnityEngine
         /// tests/projects/rootcurves).</summary>
         internal bool BodyMovesRoot(Animator animator) => animator.Human == null && HasBodyMotion;
 
-        float[] m_BodyValues;
+        float[] m_BodyValues { get => m_State.m_BodyValues; set => m_State.m_BodyValues = value; }
 
         /// <summary>The body's motion at a clip time (<see cref="HumanRootMotion.MotionX"/>: its
         /// position and yaw with the clip's Bake Into Pose and Based Upon settings), in the clip's
@@ -190,7 +190,7 @@ namespace UnityEngine
         internal override bool GetIsHumanMotion() => humanMotion;
 
         /// <summary>The humanoid curves in m_Curves are mirrored.</summary>
-        internal bool m_HumanMirrored;
+        internal bool m_HumanMirrored { get => m_State.m_HumanMirrored; set => m_State.m_HumanMirrored = value; }
 
         /// <summary>Converts a Humanoid model's transform curves into muscle curves (once), then
         /// mirrors the humanoid curves of a mirrored clip (again when the setting changes back:
@@ -222,10 +222,10 @@ namespace UnityEngine
                     "uses unmirrored defaults for the missing goal components in this Unity release family; Foot IK can place the legs differently");
         }
 
-        AnimationClip m_StateMirrored;
-        int m_StateMirroredVersion;
+        AnimationClip m_StateMirrored { get => m_State.m_StateMirrored; set => m_State.m_StateMirrored = value; }
+        int m_StateMirroredVersion { get => m_State.m_StateMirroredVersion; set => m_State.m_StateMirroredVersion = value; }
         /// <summary>The clip a <see cref="StateMirrored"/> copy plays for.</summary>
-        AnimationClip m_StateMirrorSource;
+        AnimationClip m_StateMirrorSource { get => m_State.m_StateMirrorSource; set => m_State.m_StateMirrorSource = value; }
 
         /// <summary>The clip as game code sees it: a mirrored state's playback copy stands for the
         /// clip it was made from (events, clip infos, parameter curves).</summary>

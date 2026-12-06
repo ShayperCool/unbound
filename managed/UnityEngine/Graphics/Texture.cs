@@ -22,20 +22,50 @@ namespace UnityEngine
 
         [Unbound.EditorFaithful("no mipmap streaming: no streaming debug data; measured: tests/projects/runtimeapis texture.streaming_debug_properties")]
         public static void SetStreamingTextureMaterialDebugProperties(int materialTextureSlot) { }
+        sealed class TextureBaseState : Unbound.Runtime.ISharedAssetState
+        {
+            internal ulong m_NativeHandle;
+            internal int m_Width;
+            internal int m_Height;
+            internal bool m_AstcMemoryPendingUpload;
+            internal int m_AstcFallbackBytes;
+            internal FilterMode m_FilterMode = FilterMode.Bilinear;
+            internal TextureWrapMode m_WrapModeU = TextureWrapMode.Repeat;
+            internal TextureWrapMode m_WrapModeV = TextureWrapMode.Repeat;
+            internal TextureWrapMode m_WrapModeW = TextureWrapMode.Repeat;
+            internal int m_AnisoLevel = 1;
+            internal float m_MipMapBias;
+            internal uint m_UpdateCount;
+            internal Hash128 m_ImageContentsHash;
+            internal int m_FrozenMipmapLimit = -1;
+            internal string m_MipmapLimitGroupName;
+            internal bool m_MipmapLimitGroupLoaded;
+            internal bool m_RegisteredGrouped;
+            internal bool m_RegisteredImportedCandidate;
+            internal int m_SentMipmapLimit;
+            internal bool m_SentMipmapLimitFixed;
+            internal ulong m_SentMipmapLimitHandle;
+            internal IntPtr m_ExternalTexture;
+            internal bool m_ExternalActive;
+            internal bool m_ExternalBound;
+            internal ExternalTextureInfo m_ExternalDescription;
+        }
+        readonly TextureBaseState m_BaseState = new TextureBaseState();
+
         /// <summary>The renderer's id of the texture (0: none yet).</summary>
-        internal ulong m_NativeHandle;
-        internal int m_Width;
-        internal int m_Height;
+        internal ulong m_NativeHandle { get => m_BaseState.m_NativeHandle; set => m_BaseState.m_NativeHandle = value; }
+        internal int m_Width { get => m_BaseState.m_Width; set => m_BaseState.m_Width = value; }
+        internal int m_Height { get => m_BaseState.m_Height; set => m_BaseState.m_Height = value; }
         /// <summary>CPU blocks of an uninitialized ASTC texture before the measured fallback upload.</summary>
-        internal bool m_AstcMemoryPendingUpload;
+        internal bool m_AstcMemoryPendingUpload { get => m_BaseState.m_AstcMemoryPendingUpload; set => m_BaseState.m_AstcMemoryPendingUpload = value; }
         /// <summary>Software ASTC setup bytes attributed to this texture by the profiler.</summary>
-        internal int m_AstcFallbackBytes;
-        FilterMode m_FilterMode = FilterMode.Bilinear;
-        TextureWrapMode m_WrapModeU = TextureWrapMode.Repeat;
-        TextureWrapMode m_WrapModeV = TextureWrapMode.Repeat;
-        internal TextureWrapMode m_WrapModeW = TextureWrapMode.Repeat;
-        int m_AnisoLevel = 1;
-        float m_MipMapBias;
+        internal int m_AstcFallbackBytes { get => m_BaseState.m_AstcFallbackBytes; set => m_BaseState.m_AstcFallbackBytes = value; }
+        FilterMode m_FilterMode { get => m_BaseState.m_FilterMode; set => m_BaseState.m_FilterMode = value; }
+        TextureWrapMode m_WrapModeU { get => m_BaseState.m_WrapModeU; set => m_BaseState.m_WrapModeU = value; }
+        TextureWrapMode m_WrapModeV { get => m_BaseState.m_WrapModeV; set => m_BaseState.m_WrapModeV = value; }
+        internal TextureWrapMode m_WrapModeW { get => m_BaseState.m_WrapModeW; set => m_BaseState.m_WrapModeW = value; }
+        int m_AnisoLevel { get => m_BaseState.m_AnisoLevel; set => m_BaseState.m_AnisoLevel = value; }
+        float m_MipMapBias { get => m_BaseState.m_MipMapBias; set => m_BaseState.m_MipMapBias = value; }
 
         protected Texture() { }
 
@@ -115,9 +145,9 @@ namespace UnityEngine
         /// <summary>The mip count of the kind of texture (mipmapCount is not virtual in Unity: game
         /// code may call it without virtual dispatch).</summary>
         internal virtual int MipmapCount() => 1;
-        uint m_UpdateCount;
+        uint m_UpdateCount { get => m_BaseState.m_UpdateCount; set => m_BaseState.m_UpdateCount = value; }
         public uint updateCount => m_UpdateCount;
-        public Hash128 imageContentsHash { get; set; }
+        public Hash128 imageContentsHash { get => m_BaseState.m_ImageContentsHash; set => m_BaseState.m_ImageContentsHash = value; }
 
         internal virtual void OnSamplerChanged() => EmitSamplingProperties();
 
@@ -172,14 +202,14 @@ namespace UnityEngine
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/mipmaplimit scriptLocked.*; the
         /// Scripting API's Texture2D.Apply and Texture2DArray.Apply say so for both); it follows the
         /// limit again once it has pixels of its own again (Init, a reload).</summary>
-        internal int m_FrozenMipmapLimit = -1;
+        internal int m_FrozenMipmapLimit { get => m_BaseState.m_FrozenMipmapLimit; set => m_BaseState.m_FrozenMipmapLimit = value; }
 
         internal int FrozenMipmapLimit => m_FrozenMipmapLimit;
 
-        internal string m_MipmapLimitGroupName;
-        internal bool m_MipmapLimitGroupLoaded;
-        internal bool m_RegisteredGrouped;
-        internal bool m_RegisteredImportedCandidate;
+        internal string m_MipmapLimitGroupName { get => m_BaseState.m_MipmapLimitGroupName; set => m_BaseState.m_MipmapLimitGroupName = value; }
+        internal bool m_MipmapLimitGroupLoaded { get => m_BaseState.m_MipmapLimitGroupLoaded; set => m_BaseState.m_MipmapLimitGroupLoaded = value; }
+        internal bool m_RegisteredGrouped { get => m_BaseState.m_RegisteredGrouped; set => m_BaseState.m_RegisteredGrouped = value; }
+        internal bool m_RegisteredImportedCandidate { get => m_BaseState.m_RegisteredImportedCandidate; set => m_BaseState.m_RegisteredImportedCandidate = value; }
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_GroupedTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
         static readonly System.Collections.Generic.List<WeakReference<Texture>> s_ImportedMipmapTextures = new System.Collections.Generic.List<WeakReference<Texture>>();
 
@@ -321,9 +351,9 @@ namespace UnityEngine
 
         /// <summary>What the renderer holds for <see cref="m_SentMipmapLimitHandle"/>: the most mips
         /// it drops and whether that is a fixed count.</summary>
-        int m_SentMipmapLimit;
-        bool m_SentMipmapLimitFixed;
-        ulong m_SentMipmapLimitHandle;
+        int m_SentMipmapLimit { get => m_BaseState.m_SentMipmapLimit; set => m_BaseState.m_SentMipmapLimit = value; }
+        bool m_SentMipmapLimitFixed { get => m_BaseState.m_SentMipmapLimitFixed; set => m_BaseState.m_SentMipmapLimitFixed = value; }
+        ulong m_SentMipmapLimitHandle { get => m_BaseState.m_SentMipmapLimitHandle; set => m_BaseState.m_SentMipmapLimitHandle = value; }
 
         /// <summary>Tells the renderer the most top mips this texture drops under the quality
         /// level's limit (or the fixed count of a frozen or grouped texture), when that changed.</summary>

@@ -933,26 +933,45 @@ namespace Unbound.Runtime
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
             var source = NativeGlyphSource.Open(new { guid = info.Guid });
             if (source == null) throw new InvalidOperationException("the font could not be opened");
-            var settings = source.Settings ?? new NativeGlyphSource.FontSettingsJson();
             Font font;
             using (ObjectRegistry.AsAssets())
             {
-                font = new Font { m_Name = name, IsPersistentAsset = true };
-                if (settings.FontNames != null && settings.FontNames.Length > 0) font.m_FontNames = settings.FontNames;
-                font.m_FallbackGuids = settings.FallbackFonts ?? Array.Empty<string>();
-                font.m_ShouldRoundAdvanceValue = settings.ShouldRoundAdvanceValue;
-                font.m_CharacterPadding = settings.CharacterPadding;
-                font.m_CharacterSpacing = settings.CharacterSpacing;
-                font.m_RenderingMode = settings.RenderingMode;
-                font.InitFromSource(source, settings.FontSize, name, settings.AscentCalculationMode);
-                // A font with a fixed character set is not dynamic: its glyphs have the import size.
-                font.m_Dynamic = settings.TextureCase == -2;
+                font = new Font { m_Name = name, IsPersistentAsset = true, m_ImportedGuid = info.Guid };
+                ApplyImport(font, source, name);
             }
             var file = new LoadedFile { MainObject = font };
             file.Objects[FontFileId] = font;
             if (font.material != null) file.Objects[MaterialFileId] = font.material;
             if (font.m_Texture != null) file.Objects[TextureFileId] = font.m_Texture;
             return file;
+        }
+
+        static void ApplyImport(Font font, NativeGlyphSource source, string name)
+        {
+            var settings = source.Settings ?? new NativeGlyphSource.FontSettingsJson();
+            font.m_Name = name;
+            font.m_FontNames = settings.FontNames != null && settings.FontNames.Length > 0
+                ? settings.FontNames
+                : Array.Empty<string>();
+            font.m_FallbackFonts.Clear();
+            font.m_FallbackGuids = settings.FallbackFonts ?? Array.Empty<string>();
+            font.m_ShouldRoundAdvanceValue = settings.ShouldRoundAdvanceValue;
+            font.m_CharacterPadding = settings.CharacterPadding;
+            font.m_CharacterSpacing = settings.CharacterSpacing;
+            font.m_RenderingMode = settings.RenderingMode;
+            font.InitFromSource(source, settings.FontSize, name, settings.AscentCalculationMode);
+            // A font with a fixed character set is not dynamic: its glyphs have the import size.
+            font.m_Dynamic = settings.TextureCase == -2;
+        }
+
+        internal static bool ReloadImported(Font font, string assetName)
+        {
+            if (string.IsNullOrEmpty(font.m_ImportedGuid)) return false;
+            var source = NativeGlyphSource.Open(new { guid = font.m_ImportedGuid });
+            if (source == null) return false;
+            ApplyImport(font, source, assetName);
+            font.SetHideFlagsQuietly(HideFlags.None);
+            return true;
         }
     }
 }

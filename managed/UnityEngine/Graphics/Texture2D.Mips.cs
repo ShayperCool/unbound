@@ -8,9 +8,9 @@ namespace UnityEngine
     public sealed partial class Texture2D
     {
         // Level zero remains in m_Pixels/m_Hdr for font atlases and other engine users.
-        Color32[][] m_MipPixels;
-        Color[][] m_MipHdr;
-        byte[] m_UnreadableRaw;
+        Color32[][] m_MipPixels { get => m_State.m_MipPixels; set => m_State.m_MipPixels = value; }
+        Color[][] m_MipHdr { get => m_State.m_MipHdr; set => m_State.m_MipHdr = value; }
+        byte[] m_UnreadableRaw { get => m_State.m_UnreadableRaw; set => m_State.m_UnreadableRaw = value; }
 
         int MipWidth(int mip) => Math.Max(1, m_Width >> mip);
         int MipHeight(int mip) => Math.Max(1, m_Height >> mip);

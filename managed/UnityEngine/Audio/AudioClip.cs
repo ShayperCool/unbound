@@ -26,37 +26,67 @@ namespace UnityEngine
 
         public delegate void PCMSetPositionCallback(int position);
 
-        internal ulong m_Handle;
-        internal int m_Samples;
-        internal int m_Channels;
-        internal int m_Frequency;
-        internal AudioClipLoadType m_LoadType;
-        internal bool m_PreloadAudioData = true;
-        internal bool m_Ambisonic;
-        internal bool m_LoadInBackground;
+        sealed class AudioClipState : Unbound.Runtime.ISharedAssetState
+        {
+            internal ulong m_Handle;
+            internal int m_Samples;
+            internal int m_Channels;
+            internal int m_Frequency;
+            internal AudioClipLoadType m_LoadType;
+            internal bool m_PreloadAudioData = true;
+            internal bool m_Ambisonic;
+            internal bool m_LoadInBackground;
+            internal ClipLoadStatus m_LoadStatus = new ClipLoadStatus();
+            internal bool m_OwnsLoadStatus = true;
+            internal bool m_CloneAwaitingLoadRequest;
+            internal bool m_IsAsset;
+            internal bool m_Stream;
+            internal bool m_CreateStreamRequested;
+            internal bool m_OwnsStartupMemory;
+            internal int m_CompressionFormat;
+            internal bool m_IsTracker;
+            internal AudioSource m_StreamBufferOwner;
+            internal AudioClip m_StreamBufferPrevious;
+            internal AudioClip m_StreamBufferNext;
+            internal bool m_StreamBufferMain;
+            internal DownloadedForm m_Download;
+            internal string m_ImportedFrom;
+            internal SharedClipData m_SharedData;
+        }
+        readonly AudioClipState m_State = new AudioClipState();
+
+        internal ulong m_Handle { get => m_State.m_Handle; set => m_State.m_Handle = value; }
+        internal int m_Samples { get => m_State.m_Samples; set => m_State.m_Samples = value; }
+        internal int m_Channels { get => m_State.m_Channels; set => m_State.m_Channels = value; }
+        internal int m_Frequency { get => m_State.m_Frequency; set => m_State.m_Frequency = value; }
+        internal AudioClipLoadType m_LoadType { get => m_State.m_LoadType; set => m_State.m_LoadType = value; }
+        internal bool m_PreloadAudioData { get => m_State.m_PreloadAudioData; set => m_State.m_PreloadAudioData = value; }
+        internal bool m_Ambisonic { get => m_State.m_Ambisonic; set => m_State.m_Ambisonic = value; }
+        internal bool m_LoadInBackground { get => m_State.m_LoadInBackground; set => m_State.m_LoadInBackground = value; }
         sealed class ClipLoadStatus
         {
             internal AudioDataLoadState State = AudioDataLoadState.Unloaded;
         }
-        ClipLoadStatus m_LoadStatus = new ClipLoadStatus();
-        bool m_OwnsLoadStatus = true;
-        bool m_CloneAwaitingLoadRequest;
+        ClipLoadStatus m_LoadStatus { get => m_State.m_LoadStatus; set => m_State.m_LoadStatus = value; }
+        bool m_OwnsLoadStatus { get => m_State.m_OwnsLoadStatus; set => m_State.m_OwnsLoadStatus = value; }
+        bool m_CloneAwaitingLoadRequest { get => m_State.m_CloneAwaitingLoadRequest; set => m_State.m_CloneAwaitingLoadRequest = value; }
         internal AudioDataLoadState m_LoadState { get => m_LoadStatus.State; set => m_LoadStatus.State = value; }
         /// <summary>Made from an asset file (UnloadAudioData works on those only).</summary>
-        internal bool m_IsAsset;
-        internal bool m_Stream;
+        internal bool m_IsAsset { get => m_State.m_IsAsset; set => m_State.m_IsAsset = value; }
+        internal bool m_Stream { get => m_State.m_Stream; set => m_State.m_Stream = value; }
         /// <summary>The creation option, independent of the callback playback strategy.</summary>
-        [NonSerialized] internal bool m_CreateStreamRequested;
-        [NonSerialized] internal bool m_OwnsStartupMemory;
+        internal bool m_CreateStreamRequested { get => m_State.m_CreateStreamRequested; set => m_State.m_CreateStreamRequested = value; }
+        internal bool m_OwnsStartupMemory { get => m_State.m_OwnsStartupMemory; set => m_State.m_OwnsStartupMemory = value; }
         /// <summary><c>AudioCompressionFormat</c> of an asset's data.</summary>
-        internal int m_CompressionFormat;
+        internal int m_CompressionFormat { get => m_State.m_CompressionFormat; set => m_State.m_CompressionFormat = value; }
         /// <summary>True when this clip came from a tracker module (.mod, .xm, .s3m, .it).</summary>
-        internal bool m_IsTracker;
+        internal bool m_IsTracker { get => m_State.m_IsTracker; set => m_State.m_IsTracker = value; }
         // One node per streamed clip; the latest voice owns its cached buffer.
         // Control-thread transfers and cleanup unlink in constant time.
-        internal AudioSource m_StreamBufferOwner;
-        internal AudioClip m_StreamBufferPrevious, m_StreamBufferNext;
-        internal bool m_StreamBufferMain;
+        internal AudioSource m_StreamBufferOwner { get => m_State.m_StreamBufferOwner; set => m_State.m_StreamBufferOwner = value; }
+        internal AudioClip m_StreamBufferPrevious { get => m_State.m_StreamBufferPrevious; set => m_State.m_StreamBufferPrevious = value; }
+        internal AudioClip m_StreamBufferNext { get => m_State.m_StreamBufferNext; set => m_State.m_StreamBufferNext = value; }
+        internal bool m_StreamBufferMain { get => m_State.m_StreamBufferMain; set => m_State.m_StreamBufferMain = value; }
 
         internal bool TracksStreamBuffer => m_IsAsset && m_LoadType == AudioClipLoadType.Streaming && Compat.StreamingClipBufferLifetimeMeasured;
 
@@ -363,7 +393,7 @@ namespace UnityEngine
         /// its samples read back as the clip's load type would let them, which stays DecompressOnLoad.</summary>
         internal enum DownloadedForm { None, Decompressed, Compressed, Streamed }
 
-        internal DownloadedForm m_Download;
+        internal DownloadedForm m_Download { get => m_State.m_Download; set => m_State.m_Download = value; }
 
         internal static void LogStreamedTrackerDownloadError() =>
             Debug.LogError("Tracker files (XM/IT/MOD/S3M) cannot be streamed in realtime but must be fully downloaded before they can play.");
@@ -452,7 +482,7 @@ namespace UnityEngine
         }
 
         /// <summary>The audio file an imported clip comes from (null for other clips).</summary>
-        string m_ImportedFrom;
+        string m_ImportedFrom { get => m_State.m_ImportedFrom; set => m_State.m_ImportedFrom = value; }
 
         /// <summary>The properties an import gives; its data loads now when it preloads.</summary>
         void ApplyImport(in AudioClipInfo info)
