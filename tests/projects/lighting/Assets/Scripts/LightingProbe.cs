@@ -470,6 +470,13 @@ public class LightingProbe : MonoBehaviour
                 Spot(new Vector3(0f, 2f, 0.5f), new Vector3(0f, 0f, 0.5f), 90f, 4f, 1f, Color.white);
                 Capture(dir, "falloff_spot");
             }
+
+            // Control outside LightMode=Vertex: untagged fixed-function pass with Lighting On and
+            // SeparateSpecular On uses the same 8-light vertex lighting and unclamped combiner.
+            Stage(new Material(Shader.Find("Probe/AlwaysLit")) { color = Color.white });
+            Point(new Vector3(0f, 1.5f, -0.5f), Color.white, 4f, 1.5f);
+            Directional(new Vector3(50f, -30f, 0f), new Color(1f, 0.7f, 0.4f), 0.7f);
+            Capture(dir, "vertexlit_always");
         }
 #if UNITY_EDITOR
         UnityEditor.EditorApplication.Exit(0);

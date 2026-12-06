@@ -42,14 +42,11 @@ spot cookie (`Soft.psd` from `unity default resources`) match the Editor within 
 across `textures_point`, `textures_spot`, `point_range`, `spot`, `shadow_spot`, and `shadow_point`;
 the gate below lists every remaining difference.
 
-Suite gate (6000.0.71f1, Linux GPU, two identical runs of 2026-11-16): both devices' images are gated by `compare_images.py --gate`, OpenGL Core with
-`image-residuals.json` (28 of 31 images listed) and Vulkan with `image-residuals-vulkan.json` (24 of
-27), each entry with its pixel count, largest difference and reason: directional shadow edges
-(pixels along shadow boundaries, 35 to 564 pixels on OpenGL Core and 38 to 419 on Vulkan, mean
-difference at most 0.02, after frustum-corner cascade spheres); 1–2/255 sRGB rounding pixels on
-point/spot lighting (mean 0.00); and VertexLit's silhouette pixels (13 to 20, up to 44/255; not
-traced). The directional shadow edges and VertexLit silhouettes are open in docs/COMPATIBILITY_GAPS.md
-(built-in lighting images). Any other difference fails.
+Suite gate (6000.0.71f1, Linux GPU, two identical runs of 2026-11-16; `vertexlit_always` control added from two identical Linux GPU runs on OpenGL Core and Vulkan): both devices' images are gated by `compare_images.py --gate`, OpenGL Core with
+`image-residuals.json` (23 of 32 images listed; 9 exact, worst mean 0.00) and Vulkan with `image-residuals-vulkan.json` (23 of
+28; 5 exact, worst mean 0.00), each entry with its pixel count, largest difference and reason: directional shadows now match
+exact on `shadow_directional_hard_mask` (both devices), `shadow_directional_hard` and `shadow_shadows_only` (OpenGL Core), and within 1–5 pixels of 1–2/255 on the remaining directional shadow scenes (`shadow_two_sided` 2 px up to 4/255 along the tilted quad edge) after switching built-in shadow maps to `D16_UNorm` (`DefaultFormat.Shadow`), using strict `Greater` comparison for Vulkan reversed-Z shadow samplers, passing exact camera clip planes into `_ProjectionParams`/`_ZBufferParams`, and computing analytic far-plane rays for the screen-space shadow collector; 1–2/255 sRGB rounding pixels on
+point/spot lighting (mean 0.00); and VertexLit silhouettes now match exact on `vertexlit_ambient`, `vertexlit_point`, `vertexlit_directional`, and the untagged `Always` `Lighting On` control `vertexlit_always` (`Probe/AlwaysLit`, both devices) and within 1 pixel of 1/255 on `vertexlit` and `vertexlit_no_pixel_lights` after keeping fixed-function fragment combiners and separate specular unclamped while saturating vertex lighting outputs. Any other difference fails.
 
 VertexLit controls (`vertexlit_ambient`, `vertexlit_point`, `vertexlit_directional`,
 `vertexlit_no_pixel_lights`: the ambient alone, one point light, one directional light, the two

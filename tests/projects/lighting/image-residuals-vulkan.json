@@ -40,29 +40,24 @@
   "reason": "small rounding at range fade: 80 pixels up to 2/255 (was 4383 up to 12/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_cascades": {
-  "pixels": 178,
-  "worst": 9,
-  "reason": "shadow edges: 178 pixels up to 9/255 along shadow boundaries (was 212 up to 14 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 1,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 1 pixel up to 1/255 (was 178 up to 9 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_hard": {
-  "pixels": 53,
-  "worst": 16,
-  "reason": "shadow edges: 53 pixels up to 16/255 along shadow boundaries (was 59 up to 16 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
- },
- "shadow_directional_hard_mask": {
-  "pixels": 90,
-  "worst": 19,
-  "reason": "shadow edges: 90 pixels up to 19/255 along shadow boundaries (was 101 up to 19 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 1,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 1 pixel up to 1/255 (was 53 up to 16 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_soft": {
-  "pixels": 295,
-  "worst": 7,
-  "reason": "shadow edges: 295 pixels up to 7/255 along shadow boundaries (was 296 up to 7 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 3,
+  "worst": 2,
+  "reason": "small rounding along soft shadow boundary: 3 pixels up to 2/255 (was 295 up to 7 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_soft_mask": {
-  "pixels": 198,
-  "worst": 8,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 3,
+  "worst": 2,
+  "reason": "small rounding along soft shadow boundary: 3 pixels up to 2/255 (was 198 up to 8 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_point": {
   "pixels": 26,
@@ -70,9 +65,9 @@
   "reason": "1-LSB sRGB rounding: 26 pixels up to 1/255 (was 4029 up to 6/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_shadows_only": {
-  "pixels": 117,
-  "worst": 16,
-  "reason": "shadow edges: 117 pixels up to 16/255 along shadow boundaries (was 122 up to 16 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 2,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 2 pixels up to 1/255 (was 117 up to 16 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_spot": {
   "pixels": 4,
@@ -80,14 +75,14 @@
   "reason": "1-LSB sRGB rounding: 4 pixels up to 1/255 (was 4295 up to 48/255 before Soft.psd default spot cookie and 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_two_directionals": {
-  "pixels": 419,
-  "worst": 11,
-  "reason": "shadow edges: 419 pixels up to 11/255 along shadow boundaries (was 437 up to 11 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 3,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 3 pixels up to 1/255 (was 419 up to 11 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "shadow_two_sided": {
-  "pixels": 38,
-  "worst": 6,
-  "reason": "shadow edges: 38 pixels up to 6/255 along shadow boundaries (was 43 up to 6 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
+  "pixels": 2,
+  "worst": 4,
+  "reason": "shadow edges: 2 pixels up to 4/255 along the tilted quad boundary (was 38 up to 6 before D16_UNorm shadow map, Vulkan Greater shadow compare, exact clip planes, and analytic collector rays); 6000.0.71f1, Linux GPU"
  },
  "spot": {
   "pixels": 11,
@@ -115,8 +110,8 @@
   "reason": "1-LSB sRGB rounding: 112 pixels up to 1/255 (was 9704 up to 6/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "vertexlit": {
-  "pixels": 20,
-  "worst": 44,
-  "reason": "VertexLit: silhouette pixels of the spheres (the unlit side matches the ambient since the ambient fix), not traced; 6000.0.71f1, Linux GPU, run of 2026-11-16; 19 pixels up to 44 before Camera.projectionMatrix and worldToCameraMatrix took the Editor's bits (two identical runs of 2026-11-26)"
+  "pixels": 1,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 1 pixel up to 1/255 (was 20 silhouette pixels up to 44 before unclamped fixed-function combiners and separate specular); 6000.0.71f1, Linux GPU"
  }
 }
