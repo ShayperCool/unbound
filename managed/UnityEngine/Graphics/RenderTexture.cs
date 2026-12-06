@@ -416,10 +416,9 @@ namespace UnityEngine
         [global::System.@ObsoleteAttribute("This function has no effect.", false)] [Unbound.EditorFaithful("only silences a tile-GPU restore warning: nothing a game observes")]
         public void MarkRestoreExpected() { }
 
-        /// <summary>Shadow sampling mode switching is measured for Unity 6000.0 on OpenGL Core and
-        /// Vulkan; Metal and other release families retain their unmeasured stubs.</summary>
-        internal static bool ShadowSamplingMeasured =>
-            Compat.RenderingMeasured && SystemInfo.graphicsDeviceType != GraphicsDeviceType.Metal;
+        /// <summary>Shadow sampling mode switching is measured for Unity 6000.0 on OpenGL Core,
+        /// Vulkan and Metal; other release families retain their unmeasured stubs.</summary>
+        internal static bool ShadowSamplingMeasured => Compat.RenderingMeasured;
 
         internal bool IsDepthOnly =>
             m_Descriptor.graphicsFormat == GraphicsFormat.None && m_Descriptor.depthStencilFormat != GraphicsFormat.None;

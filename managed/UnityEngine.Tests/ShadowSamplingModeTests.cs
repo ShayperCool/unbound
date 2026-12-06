@@ -313,7 +313,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MultipleShadowMapsInNonSrpBufferWarnLoudlyAndMetalRemainsGated()
+        public void MultipleShadowMapsInNonSrpBufferWarnLoudlyAndMetalFollowsCompatProfile()
         {
             var shadowA = MakeDepthRt(ShadowSamplingMode.CompareDepths);
             var shadowB = MakeDepthRt(ShadowSamplingMode.CompareDepths);
@@ -353,14 +353,14 @@ namespace UnityEngine.Tests
                     Assert.Equal(ShadowSamplingMode.RawDepth, shadowB.descriptor.shadowSamplingMode);
                 }
 
-                // Metal remains gated even on a measured Unity 6000.0 release.
+                // Metal is measured on Unity 6000.0 and retains unmeasured stubs on non-6000.0 releases.
                 var metalTarget = MakeDepthRt(ShadowSamplingMode.CompareDepths);
                 capture.Entries.Clear();
                 var previousProfile = GraphicsDeviceProfile.Current;
                 try
                 {
                     GraphicsDeviceProfile.Select("Metal");
-                    Assert.False(RenderTexture.ShadowSamplingMeasured);
+                    Assert.Equal(Compat.RenderingMeasured, RenderTexture.ShadowSamplingMeasured);
                     Stubs.Forget("CommandBuffer.SetShadowSamplingMode");
                     Stubs.Forget("UnityEngine.RenderTexture.SetShadowSamplingMode");
                     GfxStream.Flush();
@@ -369,16 +369,61 @@ namespace UnityEngine.Tests
                     metalCmd.SetShadowSamplingMode(metalTarget, ShadowSamplingMode.RawDepth);
                     metalCmd.ExecuteIn(new CommandBuffer.Context());
                     metalCmd.Release();
-                    metalTarget.SetShadowSamplingMode(ShadowSamplingMode.RawDepth);
 
-                    Assert.Equal(0, GfxStream.Recorded.Length);
-                    Assert.Equal(ShadowSamplingMode.CompareDepths, metalTarget.descriptor.shadowSamplingMode);
-                    Assert.Equal(FilterMode.Bilinear, metalTarget.filterMode);
-                    Assert.Contains(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode") && e.Message.Contains("is not honoured yet"));
-                    Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
+                    if (Compat.RenderingMeasured)
+                    {
+                        // Two 11-byte ShadowSamplingModeOp records: RawDepth+Point, then restored CompareDepths+Bilinear.
+                        Assert.Equal(22, GfxStream.Recorded.Length);
+                        Assert.Equal((byte)40, GfxStream.Recorded[0]);
+                        Assert.Equal((byte)0, GfxStream.Recorded[9]);
+                        Assert.Equal((byte)0, GfxStream.Recorded[10]);
+                        Assert.Equal((byte)40, GfxStream.Recorded[11]);
+                        Assert.Equal((byte)1, GfxStream.Recorded[20]);
+                        Assert.Equal((byte)1, GfxStream.Recorded[21]);
+                        Assert.Equal(ShadowSamplingMode.CompareDepths, metalTarget.descriptor.shadowSamplingMode);
+                        Assert.Equal(FilterMode.Bilinear, metalTarget.filterMode);
+                        Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode"));
+
+                        GfxStream.Flush();
+                        metalTarget.SetShadowSamplingMode(ShadowSamplingMode.RawDepth);
+                        Assert.Equal(11, GfxStream.Recorded.Length);
+                        Assert.Equal(ShadowSamplingMode.RawDepth, metalTarget.descriptor.shadowSamplingMode);
+                        Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
+
+                        // Non-6000.0 release on Metal retains unmeasured stubs.
+                        capture.Entries.Clear();
+                        metalTarget.SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
+                        using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
+                        Assert.False(RenderTexture.ShadowSamplingMeasured);
+                        Stubs.Forget("CommandBuffer.SetShadowSamplingMode");
+                        Stubs.Forget("UnityEngine.RenderTexture.SetShadowSamplingMode");
+                        GfxStream.Flush();
+
+                        var unmeasuredCmd = new CommandBuffer();
+                        unmeasuredCmd.SetShadowSamplingMode(metalTarget, ShadowSamplingMode.RawDepth);
+                        unmeasuredCmd.ExecuteIn(new CommandBuffer.Context());
+                        unmeasuredCmd.Release();
+                        metalTarget.SetShadowSamplingMode(ShadowSamplingMode.RawDepth);
+
+                        Assert.Equal(0, GfxStream.Recorded.Length);
+                        Assert.Equal(ShadowSamplingMode.CompareDepths, metalTarget.descriptor.shadowSamplingMode);
+                        Assert.Equal(FilterMode.Bilinear, metalTarget.filterMode);
+                        Assert.Contains(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode") && e.Message.Contains("is not honoured yet"));
+                        Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
+                    }
+                    else
+                    {
+                        metalTarget.SetShadowSamplingMode(ShadowSamplingMode.RawDepth);
+                        Assert.Equal(0, GfxStream.Recorded.Length);
+                        Assert.Equal(ShadowSamplingMode.CompareDepths, metalTarget.descriptor.shadowSamplingMode);
+                        Assert.Equal(FilterMode.Bilinear, metalTarget.filterMode);
+                        Assert.Contains(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode") && e.Message.Contains("is not honoured yet"));
+                        Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
+                    }
                 }
                 finally
                 {
+                    GfxStream.Flush();
                     GraphicsDeviceProfile.Select(previousProfile.Type.ToString());
                 }
             }
