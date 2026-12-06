@@ -193,7 +193,6 @@ namespace UnityEngine
                 if (Compat.ArticulationPhysicsMeasured && value && this is MeshCollider mc && !mc.m_Convex)
                 {
                     Debug.LogError(MeshCollider.ConcaveTriggerError, this);
-                    UnityEditor.EditorUtility.MarkObjectDirty(this);
                     return;
                 }
                 if (m_IsTrigger == value) return;
@@ -210,7 +209,9 @@ namespace UnityEngine
                 if (m_Registered)
                 {
                     W.Flush();
-                    return Compat.ArticulationPhysicsMeasured ? (m_Shape != 0 ? m_AttachedBody : null) : m_AttachedBody;
+                    return Compat.ArticulationPhysicsMeasured
+                        ? ((m_Shape != 0 || this is WheelCollider) ? m_AttachedBody : null)
+                        : m_AttachedBody;
                 }
                 return W.AuthoredColliderBody(this) as Rigidbody;
             }
@@ -777,7 +778,6 @@ namespace UnityEngine
                 if (Compat.ArticulationPhysicsMeasured && !value && m_IsTrigger)
                 {
                     Debug.LogError(ConcaveTriggerError, this);
-                    UnityEditor.EditorUtility.MarkObjectDirty(this);
                     return;
                 }
                 if (m_Convex != value && Compat.ColliderLifetimeMeasured) m_StaticActorDirty = true;
