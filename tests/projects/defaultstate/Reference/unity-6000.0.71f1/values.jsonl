@@ -18642,4 +18642,9 @@
 {"key":"UnityEditorInternal.PackageManifestImporter/Property/UnityEditor.AssetImporter/userData","status":"getter-threw","value":"System.NullReferenceException"}
 {"key":"UnityEditorInternal.PackageManifestImporter/Property/UnityEngine.Object/hideFlags","status":"getter-threw","value":"System.NullReferenceException"}
 {"key":"UnityEditorInternal.PackageManifestImporter/Property/UnityEngine.Object/name","status":"getter-threw","value":"System.NullReferenceException"}
+{"key":"UnityEditor.VersionControl.ChangeSets/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.VersionControl.ChangeSets/Property/System.Collections.Generic.List`1<UnityEditor.VersionControl.ChangeSet>/Capacity","status":"value","value":"0"}
+{"key":"UnityEditor.VersionControl.ChangeSets/Property/System.Collections.Generic.List`1<UnityEditor.VersionControl.ChangeSet>/Count","status":"value","value":"0"}
+{"key":"UnityEditor.VersionControl.ChangeSets/Property/System.Collections.Generic.List`1<UnityEditor.VersionControl.ChangeSet>/Item(System.Int32)","status":"not-readable","value":"indexer-requires-arguments"}
+{"key":"UnityEditor.VersionControl.ConfigField/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"complete","status":"value","value":"1"}

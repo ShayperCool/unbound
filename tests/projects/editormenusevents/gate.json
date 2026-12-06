@@ -1,0 +1,25 @@
+{
+  "commands": [
+    "python3 tests/projects/editormenusevents/run.py gate"
+  ],
+  "summary": "editormenusevents: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorConnection.cs",
+    "managed/UnityEngine/Editor/EditorSceneManager.cs",
+    "managed/UnityEngine/Editor/GameObjectUtility.cs",
+    "managed/UnityEngine/Editor/Menu.cs",
+    "managed/UnityEngine/Editor/ObjectChangeEvents.cs",
+    "managed/UnityEngine/Editor/ObjectFactory.cs",
+    "managed/UnityEngine/Editor/Undo.cs",
+    "managed/UnityEngine/Editor/VersionControl.cs",
+    "managed/UnityEngine/Platform/PlayerConnection.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/ConnectionMessageRegistry.cs",
+    "tests/projects/editormenusevents/",
+    "tests/projects/analyticssession/Packages/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
