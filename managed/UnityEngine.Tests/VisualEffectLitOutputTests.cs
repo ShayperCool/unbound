@@ -142,5 +142,130 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(effect.gameObject);
             }
         }
+
+        [Fact]
+        public void AnEffectsRendererBindsLightProbesAcrossModesAndAnchor()
+        {
+            var previousProbes = LightmapSettings.lightProbes;
+            var previousStrategy = GraphicsSettings.lightProbeOutsideHullStrategy;
+            var effect = new GameObject("vfx probes").AddComponent<VisualEffect>();
+            var anchorGo = new GameObject("vfx anchor");
+            int shArId = Shader.PropertyToID("unity_SHAr");
+            int ownId = Shader.PropertyToID("_VfxOwnProbeTestProp");
+            try
+            {
+                Assert.True(effect.TryGetComponent<VFXRenderer>(out var renderer));
+                Assert.Equal(LightProbeUsage.Off, renderer.lightProbeUsage);
+
+                // Two distinct probe clusters: red at x <= -1, blue at x >= +1.
+                const string json = @"{
+                    ""positions"": [-2,0,-1, -2,0,1, -2,2,-1, -2,2,1,  2,0,-1, 2,0,1, 2,2,-1, 2,2,1],
+                    ""coefficients"": [
+                        1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,
+                        1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,
+                        1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,
+                        1,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,
+                        0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0,
+                        0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0,
+                        0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0,
+                        0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0
+                    ],
+                    ""hullRays"": [],
+                    ""tetrahedra"": []
+                }";
+                var probes = LightProbes.FromJson(System.Text.Json.JsonDocument.Parse(json).RootElement);
+                LightmapSettings.lightProbes = probes;
+                var own = new Dictionary<int, object> { [ownId] = 42f };
+                var keywords = new List<string>();
+
+                using (DrawPropertyPool.Begin())
+                {
+                    using (TestRelease.Pin("6000.0.71f1"))
+                    {
+                    // LightProbeUsage.Off: preserves draw properties without binding per-draw SH.
+                    effect.transform.position = new Vector3(-2f, 1f, 0f);
+                    var off = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.Same(own, off);
+                    Assert.False(off.ContainsKey(shArId));
+
+                    // LightProbeUsage.BlendProbes on the red side binds red SH and preserves VFX own properties.
+                    renderer.lightProbeUsage = LightProbeUsage.BlendProbes;
+                    var left = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.Equal(42f, left[ownId]);
+                    var leftAr = (Vector4)left[shArId];
+                    var leftAb = (Vector4)left[Shader.PropertyToID("unity_SHAb")];
+                    Assert.True(leftAr.w > 0.2f && leftAb.w < 0.01f, $"expected red SH at left, got Ar.w={leftAr.w} Ab.w={leftAb.w}");
+
+                    // Moving the VFX emitter to the blue side updates interpolated SH.
+                    effect.transform.position = new Vector3(2f, 1f, 0f);
+                    var right = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    var rightAr = (Vector4)right[shArId];
+                    var rightAb = (Vector4)right[Shader.PropertyToID("unity_SHAb")];
+                    Assert.True(rightAb.w > 0.2f && rightAr.w < 0.01f, $"expected blue SH at right, got Ar.w={rightAr.w} Ab.w={rightAb.w}");
+
+                    // probeAnchor overrides the emitter's bounds center.
+                    effect.transform.position = new Vector3(-2f, 1f, 0f);
+                    anchorGo.transform.position = new Vector3(2f, 1f, 0f);
+                    renderer.probeAnchor = anchorGo.transform;
+                    var anchored = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.True(((Vector4)anchored[Shader.PropertyToID("unity_SHAb")]).w > 0.2f);
+                    renderer.probeAnchor = null;
+
+                    // LightProbeUsage.UseProxyVolume without proxyVolumes (as in URP 17) falls back to BlendProbes.
+                    renderer.lightProbeUsage = LightProbeUsage.UseProxyVolume;
+                    var lppvFallback = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.True(((Vector4)lppvFallback[shArId]).w > 0.2f);
+
+                    // LightProbeUsage.CustomProvided on VFXRenderer binds zero SH (black): VFX outputs
+                    // draw with their own property sheets rather than Renderer.SetPropertyBlock.
+                    renderer.lightProbeUsage = LightProbeUsage.CustomProvided;
+                    var customSh = new SphericalHarmonicsL2();
+                    customSh.AddAmbientLight(new Color(0f, 1f, 0f, 1f));
+                    var mpb = new MaterialPropertyBlock();
+                    mpb.CopySHCoefficientArraysFrom(new[] { customSh });
+                    renderer.SetPropertyBlock(mpb);
+                    var custom = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.Equal(42f, custom[ownId]);
+                    Assert.Equal(Vector4.zero, (Vector4)custom[shArId]);
+                    Assert.Equal(Vector4.zero, (Vector4)custom[Shader.PropertyToID("unity_SHAg")]);
+                    Assert.Equal(Vector4.zero, (Vector4)custom[Shader.PropertyToID("unity_SHAb")]);
+
+                    // Outside probe AABB: kLightProbeUseAmbientProbe keeps the ambient probe; switching to
+                    // kLightProbeSearchTetrahedralHull interpolates from the probe hull.
+                    renderer.lightProbeUsage = LightProbeUsage.BlendProbes;
+                    effect.transform.position = new Vector3(-6f, 1f, 0f);
+                    GraphicsSettings.lightProbeOutsideHullStrategy = LightProbeOutsideHullStrategy.kLightProbeUseAmbientProbe;
+                    var outsideAmbient = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.Same(own, outsideAmbient);
+                    Assert.False(outsideAmbient.ContainsKey(shArId));
+
+                    GraphicsSettings.lightProbeOutsideHullStrategy = LightProbeOutsideHullStrategy.kLightProbeSearchTetrahedralHull;
+                    var outsideSearch = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.True(((Vector4)outsideSearch[shArId]).w > 0.2f);
+                    GraphicsSettings.lightProbeOutsideHullStrategy = LightProbeOutsideHullStrategy.kLightProbeUseAmbientProbe;
+
+                    // Non-finite transform position falls back cleanly to origin without NaN SH.
+                    effect.transform.position = new Vector3(float.NaN, 0f, 0f);
+                    var nanSafe = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                    Assert.True(float.IsFinite(((Vector4)nanSafe[shArId]).w));
+                    }
+
+                    // Unmeasured release family keeps VFXRenderer unbound.
+                    effect.transform.position = new Vector3(-2f, 1f, 0f);
+                    using (TestRelease.Pin(TestRelease.Unmeasured))
+                    {
+                        var unmeasured = FrameBuilder.ApplyRendererLighting(renderer, null, own, keywords, lightmaps: true, probes: true, proxyVolumes: false, srp: true);
+                        Assert.Same(own, unmeasured);
+                    }
+                }
+            }
+            finally
+            {
+                GraphicsSettings.lightProbeOutsideHullStrategy = previousStrategy;
+                LightmapSettings.lightProbes = previousProbes;
+                Object.DestroyImmediate(effect.gameObject);
+                Object.DestroyImmediate(anchorGo);
+            }
+        }
     }
 }

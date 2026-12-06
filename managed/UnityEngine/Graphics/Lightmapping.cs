@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
@@ -354,8 +353,7 @@ namespace UnityEngine
             bool blended = renderer.lightProbeUsage is LightProbeUsage.BlendProbes or LightProbeUsage.CustomProvided
                 || (renderer.lightProbeUsage == LightProbeUsage.UseProxyVolume && LightProbeProxyVolume.Of(renderer) == null);
             if (!blended) return Vector4.one;
-            var anchor = renderer.probeAnchor;
-            var position = anchor != null ? anchor.position : renderer.bounds.center;
+            var position = ProbeInterpolationPosition(renderer);
             if (renderer.m_ProbeOcclusionFrame == Time.frameCount && renderer.m_ProbeOcclusionAt == position) return renderer.m_ProbeOcclusion;
             var renderSet = LightProbes.CurrentRenderSet;
             if (renderSet.Positions.Length == 0) return Vector4.one;
@@ -526,6 +524,12 @@ namespace UnityEngine
             if (realtime) return GraphicsSettings.currentRenderPipeline != null ? WithProbe(default, properties, copy: false, renderer) : properties;
             if (probes && renderer.lightProbeUsage == LightProbeUsage.CustomProvided)
             {
+                // VFXRenderer draws through its own output property sheets rather than
+                // Renderer.SetPropertyBlock; with no custom SH on the draw, CustomProvided binds
+                // zero SH (black) rather than the ambient probe (Unity 6000.0.71f1,
+                // tests/projects/vfxlitprobes).
+                if (renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
+                    return WithProbe(default, properties, owner: renderer);
                 properties = ProvidedProbes(properties, renderer.m_PropertyBlock);
                 // Its occlusion, when its block has none, is the probes' as in normal lighting
                 // (LightProbeUsage.CustomProvided's documentation).
@@ -548,14 +552,26 @@ namespace UnityEngine
             if (!probes || renderSet.Positions.Length == 0
                 || (renderer.lightProbeUsage != LightProbeUsage.BlendProbes && renderer.lightProbeUsage != LightProbeUsage.UseProxyVolume))
                 return properties;
-            var anchor = renderer.probeAnchor;
-            var position = anchor != null ? anchor.position : renderer.bounds.center;
+            var position = ProbeInterpolationPosition(renderer);
+            if (Compat.RenderingMeasured && renderSet.UseAmbientOutsideBounds(position)) return properties;
             int cell = renderer.m_ProbeCell;
             if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion)) return properties;
             renderer.m_ProbeCell = cell;
             KeepOcclusion(renderer, occlusion, position);
             properties = WithProbe(sh, properties, owner: renderer);
             return WithOcclusion(renderer, occlusion, properties);
+        }
+
+        static Vector3 ProbeInterpolationPosition(Renderer renderer)
+        {
+            var anchor = renderer.probeAnchor;
+            if (anchor != null) return anchor.position;
+            var bounds = renderer.bounds;
+            var c = bounds.center;
+            var e = bounds.extents;
+            return float.IsFinite(c.x) && float.IsFinite(c.y) && float.IsFinite(c.z)
+                && float.IsFinite(e.x) && float.IsFinite(e.y) && float.IsFinite(e.z)
+                ? c : Vector3.zero;
         }
 
         static void KeepOcclusion(Renderer renderer, Vector4 occlusion, Vector3 position)
@@ -627,6 +643,11 @@ namespace UnityEngine
         }
 
         static readonly int s_ProbesOcclusion = Shader.PropertyToID("unity_ProbesOcclusion");
+        static readonly int[] s_ProvidedProbeIds =
+        {
+            s_ShIds[0], s_ShIds[1], s_ShIds[2], s_ShIds[3], s_ShIds[4], s_ShIds[5], s_ShIds[6],
+            s_ProbesOcclusion,
+        };
 
         /// <summary>A renderer with LightProbeUsage.CustomProvided: the probe its property block's
         /// arrays (MaterialPropertyBlock.CopySHCoefficientArraysFrom) hold first is its own
@@ -637,7 +658,7 @@ namespace UnityEngine
         static Dictionary<int, object> ProvidedProbes(Dictionary<int, object> properties, MaterialPropertyBlock block)
         {
             Dictionary<int, object> result = null;
-            foreach (var id in s_ShIds.Append(s_ProbesOcclusion))
+            foreach (var id in s_ProvidedProbeIds)
             {
                 object value = null;
                 if ((properties == null || !properties.TryGetValue(id, out value)) && block != null) block.m_Values.TryGetValue(id, out value);

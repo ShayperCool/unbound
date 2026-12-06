@@ -593,6 +593,14 @@ namespace UnityEngine.Rendering
 
     /// <summary>The project's graphics settings: the default render pipeline (a quality level may
     /// override it) and each pipeline's global settings asset.</summary>
+    public enum LightProbeOutsideHullStrategy
+    {
+        [InspectorName("Find closest Light Probe")]
+        kLightProbeSearchTetrahedralHull = 0,
+        [InspectorName("Use Ambient Probe")]
+        kLightProbeUseAmbientProbe = 1,
+    }
+
     public sealed partial class GraphicsSettings : Object
     {
         GraphicsSettings() { }
@@ -893,6 +901,7 @@ namespace UnityEngine.Rendering
         public static bool useScriptableRenderPipelineBatching { get; set; }
         public static TransparencySortMode transparencySortMode { get; set; }
         public static Vector3 transparencySortAxis { get; set; } = new Vector3(0f, 0f, 1f);
+        public static LightProbeOutsideHullStrategy lightProbeOutsideHullStrategy { get; set; } = LightProbeOutsideHullStrategy.kLightProbeUseAmbientProbe;
         [global::System.@ObsoleteAttribute("This property is obsolete. Use RenderingLayerMask API and Tags & Layers project settings instead. #from(23.3)")] public static uint defaultRenderingLayerMask { get; set; } = 1;
         public static bool realtimeDirectRectangularAreaLights { get; set; }
         public static bool logWhenShaderIsCompiled { get; set; }

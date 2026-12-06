@@ -664,6 +664,7 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
         "transparencySortMode": graphics.as_ref().and_then(|g| g.get("m_TransparencySortMode")).and_then(Value::as_i64).unwrap_or(0),
         "transparencySortAxis": sort_axis,
         "defaultRenderingPath": graphics.as_ref().and_then(|g| g.get("m_DefaultRenderingPath")).and_then(Value::as_i64).unwrap_or(1),
+        "lightProbeOutsideHullStrategy": graphics.as_ref().and_then(|g| g.get("m_LightProbeOutsideHullStrategy")).and_then(Value::as_i64).unwrap_or(1),
         "lightsUseLinearIntensity": flag("m_LightsUseLinearIntensity"),
         "lightsUseColorTemperature": flag("m_LightsUseColorTemperature"),
         "qualityLevels": levels,
@@ -1146,6 +1147,46 @@ mod mobile_hint_tests {
             layers[2],
             json!({ "name": "OmittedLocked", "id": 1002, "locked": false })
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_pipeline_reads_light_probe_outside_hull_strategy() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-lp-hull-strategy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        std::fs::create_dir_all(dir.join("Packages")).unwrap();
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        // Missing GraphicsSettings.asset defaults to kLightProbeUseAmbientProbe (1).
+        let project = Project::open(&dir).unwrap();
+        assert_eq!(
+            render_pipeline(&project, "Standalone")["lightProbeOutsideHullStrategy"],
+            json!(1)
+        );
+
+        // Explicit kLightProbeSearchTetrahedralHull (0).
+        std::fs::write(
+            dir.join("ProjectSettings/GraphicsSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!30 &1\nGraphicsSettings:\n  m_LightProbeOutsideHullStrategy: 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            render_pipeline(&project, "Standalone")["lightProbeOutsideHullStrategy"],
+            json!(0)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

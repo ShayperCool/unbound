@@ -167,6 +167,8 @@ public sealed class RenderPipelineConfig
     /// <summary>GraphicsSettings' m_DefaultRenderingPath: what cameras that use the player settings
     /// render with.</summary>
     public int DefaultRenderingPath { get; set; } = 1;
+    /// <summary>GraphicsSettings' m_LightProbeOutsideHullStrategy (1 = kLightProbeUseAmbientProbe).</summary>
+    public int LightProbeOutsideHullStrategy { get; set; } = 1;
     public List<QualityLevelConfig> QualityLevels { get; set; } = new();
     public List<AllQualityLevelConfig> AllQualityLevels { get; set; } = new();
     public int CurrentQuality { get; set; }
@@ -505,6 +507,7 @@ public static unsafe class Game
         UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = rp.LightsUseLinearIntensity;
         UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature = rp.LightsUseColorTemperature;
         UnityEngine.Rendering.GraphicsSettings.transparencySortMode = (UnityEngine.TransparencySortMode)rp.TransparencySortMode;
+        UnityEngine.Rendering.GraphicsSettings.lightProbeOutsideHullStrategy = (UnityEngine.Rendering.LightProbeOutsideHullStrategy)rp.LightProbeOutsideHullStrategy;
         var shaderRefs = new Dictionary<string, (string, long)>();
         foreach (var (setting, reference) in rp.ShaderRefs)
             if (Ref(reference) is { } r) shaderRefs[setting] = r;

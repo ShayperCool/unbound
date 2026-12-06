@@ -80,6 +80,10 @@ namespace UnityEngine
         bool OutsideBounds(Vector3 p) => m_HasBounds &&
             !(p.x >= m_Min.x && p.x <= m_Max.x && p.y >= m_Min.y && p.y <= m_Max.y && p.z >= m_Min.z && p.z <= m_Max.z);
 
+        internal bool UseAmbientOutsideBounds(Vector3 p) =>
+            GraphicsSettings.lightProbeOutsideHullStrategy != LightProbeOutsideHullStrategy.kLightProbeSearchTetrahedralHull
+            && OutsideBounds(p);
+
         internal static readonly ProbeSet Empty = new ProbeSet();
 
         /// <summary>Gives the probes baked coefficients (LightProbes.bakedProbes): what
@@ -165,7 +169,7 @@ namespace UnityEngine
         {
             sh = default;
             occlusion = Vector4.one;
-            if (Probes.Length == 0 || !(Baked || Realtime) || OutsideBounds(p))
+            if (Probes.Length == 0 || !(Baked || Realtime) || UseAmbientOutsideBounds(p))
             {
                 cell = -1;
                 return false;

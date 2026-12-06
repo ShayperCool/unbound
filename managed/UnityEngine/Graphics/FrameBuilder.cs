@@ -1396,6 +1396,26 @@ namespace Unbound.Runtime
             return merged;
         }
 
+        /// <summary>Applies per-renderer baked lighting, probes, and wind to a draw's properties
+        /// (shared by mesh-like renderers and <see cref="UnityEngine.VFX.VFXRenderer"/>).</summary>
+        internal static Dictionary<int, object> ApplyRendererLighting(Renderer renderer, Material material,
+            Dictionary<int, object> properties, List<string> keywords, bool lightmaps, bool probes, bool proxyVolumes, bool srp)
+        {
+            if (IsMeshLike(renderer))
+            {
+                properties = BakedLighting.Apply(renderer, properties, keywords, lightmaps, probes, proxyVolumes);
+                if (s_ShadowmaskLight != null)
+                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, keywords);
+                properties = ReflectionProbe.Apply(renderer, properties, srp);
+                properties = SpeedTreeWindSystem.Apply(renderer, material, properties);
+            }
+            else if (renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
+            {
+                properties = BakedLighting.Apply(renderer, properties, keywords, lightmaps: false, probes, proxyVolumes);
+            }
+            return properties;
+        }
+
         /// <summary>A draw, with what the baked lighting gives its renderer (lightmap or light
         /// probes, <see cref="BakedLighting.Apply"/>): its keywords are on for the draw alone.</summary>
         static void EmitDraw(in DrawItem item, ulong material, int pass, bool lightmaps = true, bool probes = true,
@@ -1408,14 +1428,8 @@ namespace Unbound.Runtime
             s_DrawCount++;
             s_DrawKeywords.Clear();
             var properties = item.Properties;
-            if (IsMeshLike(item.Renderer))
-            {
-                properties = BakedLighting.Apply(item.Renderer, properties, s_DrawKeywords, lightmaps, probes, proxyVolumes);
-                if (s_ShadowmaskLight != null)
-                    properties = BakedLighting.ApplyShadowmask(item.Renderer, s_ShadowmaskLight, lightmaps, properties, s_DrawKeywords);
-                properties = ReflectionProbe.Apply(item.Renderer, properties, srp);
-                properties = SpeedTreeWindSystem.Apply(item.Renderer, item.Material, properties);
-            }
+            if (item.Renderer != null)
+                properties = ApplyRendererLighting(item.Renderer, item.Material, properties, s_DrawKeywords, lightmaps, probes, proxyVolumes, srp);
             else if (item.Lighting != null)
             {
                 var lighting = item.Lighting;
