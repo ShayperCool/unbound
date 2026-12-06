@@ -461,6 +461,90 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void UnloadingAndForgettingBakedSceneDoesNotResurrectProbesOnActiveEmptyScene()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var main = Tetrahedralized(MainBox, 3f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), main);
+
+                var emptyScene = scenes.Loaded("EmptyActive");
+                SceneManager.SetActiveScene(new Scene(emptyScene.Handle));
+                Assert.Null(LightmapSettings.lightProbes);
+
+                // Unload and forget Main while EmptyActive is active: LightmapSettings.lightProbes
+                // must remain null (never resurrecting Main's probes).
+                SceneManagerInternal.Unload(mainScene);
+                Assert.Null(LightmapSettings.lightProbes);
+
+                // Retetrahedralizing with no staged scenes clears the global render set instead of
+                // restoring the unloaded Main probes.
+                LightProbes.Tetrahedralize();
+                Assert.Null(LightmapSettings.lightProbes);
+                Assert.Empty(LightProbes.CurrentRenderSet.Positions);
+
+                LightProbes.TetrahedralizeAsync();
+                LightProbes.ExecuteMainThreadJobs();
+                Assert.Null(LightmapSettings.lightProbes);
+                Assert.Empty(LightProbes.CurrentRenderSet.Positions);
+            }
+            finally
+            {
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void GetInstantiatedLightProbesForScenePreservesDirtyPositionsForRebuild()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var shared = Tetrahedralized(MainBox, 4f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), shared);
+
+                // Modify shared positions before instantiating the scene's LightProbes.
+                var scaled = MainBox.Select(p => new Vector3(p.x * 2f + 12f, p.y, p.z)).ToArray();
+                Assert.True(shared.SetPositionsSelf(scaled, true));
+
+                var inst = LightProbes.GetInstantiatedLightProbesForScene(new Scene(mainScene.Handle));
+                Assert.NotSame(shared, inst);
+
+                var insideScaled = new Vector3(14f, 1.2f, 0.1f);
+                var outsideScaled = new Vector3(18f, 1.2f, 0.1f);
+
+                // Both sync Tetrahedralize and TetrahedralizeAsync must rebuild cells from the dirty
+                // positions rather than skipping rebuild and publishing stale baked cell matrices.
+                LightProbes.Tetrahedralize();
+                Assert.Equal(scaled[0].x, LightmapSettings.lightProbes.positions[0].x, 4);
+                LightProbes.GetInterpolatedProbe(insideScaled, null, out var shIn);
+                Assert.Equal(4f, shIn[0, 0], 4);
+                int cell = -1;
+                Assert.True(LightProbes.CurrentRenderSet.Interpolate(outsideScaled, ref cell, out var shOut));
+                Assert.True(LightProbes.CurrentRenderSet.IsOuterCell(cell));
+                Assert.Equal(4f, shOut[0, 0], 4);
+
+                LightProbes.TetrahedralizeAsync();
+                LightProbes.ExecuteMainThreadJobs();
+                cell = -1;
+                Assert.True(LightProbes.CurrentRenderSet.Interpolate(outsideScaled, ref cell, out var shOutAsync));
+                Assert.True(LightProbes.CurrentRenderSet.IsOuterCell(cell));
+                Assert.Equal(4f, shOutAsync[0, 0], 4);
+            }
+            finally
+            {
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
         public void UnmeasuredFamilyRetainsLegacyFallbackBehavior()
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
