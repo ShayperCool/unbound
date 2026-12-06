@@ -99,9 +99,11 @@ public class ParticleCollision2DProbe : MonoBehaviour
         m_SpriteTex.Apply(false, false);
 
         m_RampSprite = Sprite.Create(m_SpriteTex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f);
+        // OverridePhysicsShape expects vertices in sprite rect pixel space ([0, 16] with pivot (8, 8) and ppu 16),
+        // producing a 45-degree triangular ramp spanning (0, 0)-(1, 0)-(1, 1) in tile space.
         m_RampSprite.OverridePhysicsShape(new List<Vector2[]>
         {
-            new[] { new Vector2(-0.5f, -0.5f), new Vector2(0.5f, -0.5f), new Vector2(0.5f, 0.5f) },
+            new[] { new Vector2(0f, 0f), new Vector2(16f, 0f), new Vector2(16f, 16f) },
         });
 
         m_RampTile = ScriptableObject.CreateInstance<Tile>();
@@ -349,6 +351,8 @@ public class ParticleCollision2DProbe : MonoBehaviour
     {
         foreach (bool enableDynamic in new[] { false, true })
         {
+            // Create validBox FIRST so Box2D's broadphase visits dynBox, layerBox, and trigBox BEFORE validBox.
+            var valid = MakeBox("validBox", new Vector2(3f, 0f), new Vector2(2f, 0.2f), LayerA);
             var trig = MakeBox("trigBox", new Vector2(-3f, 0f), new Vector2(2f, 0.2f), LayerA);
             trig.isTrigger = true;
             var otherLayer = MakeBox("layerBox", new Vector2(-1f, 0f), new Vector2(2f, 0.2f), LayerB);
@@ -356,7 +360,6 @@ public class ParticleCollision2DProbe : MonoBehaviour
             var dynRb = dynBox.gameObject.AddComponent<Rigidbody2D>();
             dynRb.bodyType = RigidbodyType2D.Dynamic;
             dynRb.gravityScale = 0f;
-            var valid = MakeBox("validBox", new Vector2(3f, 0f), new Vector2(2f, 0.2f), LayerA);
             Physics2D.SyncTransforms();
 
             var ps = MakeSystem("ps_filter", m =>
@@ -649,6 +652,8 @@ public class ParticleCollision2DProbe : MonoBehaviour
                     MakeParticle(new Vector3(1.5f, 1.2f, 0f), new Vector3(0f, -10f, 0f), seed: 81),
                     MakeParticle(new Vector3(2.5f, 1.2f, 0f), new Vector3(0f, -10f, 0f), seed: 82),
                     MakeParticle(new Vector3(3.5f, 1.2f, 0f), new Vector3(0f, -10f, 0f), seed: 83),
+                    MakeParticle(new Vector3(-0.2f, 0.5f, 0f), new Vector3(10f, 0f, 0f), seed: 84),
+                    MakeParticle(new Vector3(4.2f, 0.5f, 0f), new Vector3(-10f, 0f, 0f), seed: 85),
                 });
                 ps.Simulate(Step, false, false, false);
 
