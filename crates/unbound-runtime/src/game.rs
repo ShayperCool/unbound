@@ -155,11 +155,47 @@ pub struct FrameInput {
     pub warp_applied: i32,
     pub warp_x: f32,
     pub warp_y: f32,
+    /// macOS Cocoa tablet proximity and point events sampled since the last frame.
+    pub pen_events: *const PenEvent,
+    pub pen_event_count: i32,
 }
 
 impl FrameInput {
     /// Marks measured Linux X11 locked-cursor motion (`tests/projects/inputplatform` `linux_warp.py`).
     pub const RAW_MOTION_LINUX_X11_LOCKED: i32 = 2;
+}
+
+/// A macOS Cocoa tablet proximity or point event; the layout matches `PenEvent` in the managed
+/// engine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PenEvent {
+    /// `KIND_PROXIMITY` (`1`) or `KIND_POINT` (`2`).
+    pub kind: i32,
+    /// For proximity: non-zero when entering proximity. For point: AppKit tablet `buttonMask`.
+    pub flags: u32,
+    /// For proximity: non-zero when the pointing device is an eraser (`NSPointingDeviceTypeEraser`).
+    /// For point: display index (`0` for primary).
+    pub extra: i32,
+    /// Point position in window physical pixels from the top left (same convention as
+    /// `FrameInput::mouse_x`/`mouse_y`).
+    pub pos_x: f32,
+    pub pos_y: f32,
+    /// Scaled tablet motion delta in Unity screen coordinates (`deltaX * 0.25`, `deltaY * -0.25`).
+    pub delta_x: f32,
+    pub delta_y: f32,
+    /// Tablet tilt in Unity Input System coordinates (`tilt.x`, `-tilt.y`).
+    pub tilt_x: f32,
+    pub tilt_y: f32,
+    /// Tablet pressure (`0..1`).
+    pub pressure: f32,
+    /// Normalized tablet rotation (`rotation / 360.0`).
+    pub twist: f32,
+}
+
+impl PenEvent {
+    pub const KIND_PROXIMITY: i32 = 1;
+    pub const KIND_POINT: i32 = 2;
 }
 
 /// A key press or release; the layout matches `KeyEvent` in the managed engine.
@@ -725,6 +761,8 @@ impl Game {
                 warp_applied: 0,
                 warp_x: 0.0,
                 warp_y: 0.0,
+                pen_events: std::ptr::null(),
+                pen_event_count: 0,
                 fixed_step: 0.0,
             };
             self.apply_changes();
@@ -753,10 +791,10 @@ impl Drop for Game {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameInput;
+    use super::{FrameInput, PenEvent};
     #[test]
     fn frame_layout_matches_managed_cached_input_versions() {
-        assert_eq!(std::mem::size_of::<FrameInput>(), 136);
+        assert_eq!(std::mem::size_of::<FrameInput>(), 152);
         assert_eq!(std::mem::offset_of!(FrameInput, display_version), 96);
         assert_eq!(std::mem::offset_of!(FrameInput, ime_version), 104);
         assert_eq!(std::mem::offset_of!(FrameInput, fixed_step), 112);
@@ -764,5 +802,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FrameInput, warp_applied), 124);
         assert_eq!(std::mem::offset_of!(FrameInput, warp_x), 128);
         assert_eq!(std::mem::offset_of!(FrameInput, warp_y), 132);
+        assert_eq!(std::mem::offset_of!(FrameInput, pen_events), 136);
+        assert_eq!(std::mem::offset_of!(FrameInput, pen_event_count), 144);
+        assert_eq!(std::mem::size_of::<PenEvent>(), 44);
     }
 }

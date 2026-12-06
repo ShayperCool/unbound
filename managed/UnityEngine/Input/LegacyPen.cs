@@ -32,17 +32,19 @@ namespace UnityEngine
         public Vector2 deltaPos;
     }
 
-    /// <summary>Pen input of the legacy Input Manager. On Linux and macOS Unity 6000.0.71f1 with
-    /// the legacy Input Manager enabled (<c>tests/projects/gamepad</c> <c>linux_pen.py</c> and
-    /// <c>macos_pen.py</c>), Unity delivers no legacy pen events: <c>penEventCount</c> is 0,
-    /// <c>GetPenEvent</c> throws <see cref="ArgumentException"/>, <c>GetLastPenContactEvent</c>
-    /// returns default, <c>ResetPenEvents</c>/<c>ClearLastPenContactEvent</c> are silent no-ops,
-    /// and all five enforce the main thread. Projects with <c>activeInputHandler == 1</c> (legacy
-    /// Input Manager disabled), other platforms, and other release families remain unmeasured and
-    /// keep the diagnostic warnings.</summary>
+    /// <summary>Pen input of the legacy Input Manager. On Linux Unity 6000.0.71f1 with the legacy
+    /// Input Manager enabled (<c>tests/projects/gamepad</c> <c>linux_pen.py</c>) and on macOS Unity
+    /// 6000.0.71f1 across <c>activeInputHandler</c> 0, 1, and 2 (<c>macos_pen.py</c>), Unity
+    /// delivers no legacy pen events: <c>penEventCount</c> is 0, <c>GetPenEvent</c> throws
+    /// <see cref="ArgumentException"/>, <c>GetLastPenContactEvent</c> returns default,
+    /// <c>ResetPenEvents</c>/<c>ClearLastPenContactEvent</c> are silent no-ops, and all five
+    /// enforce the main thread (never throwing <see cref="InvalidOperationException"/> under
+    /// <c>activeInputHandler == 1</c> on macOS 6000.0). Linux with <c>activeInputHandler == 1</c>,
+    /// other platforms, and other release families remain unmeasured and keep the diagnostic
+    /// warnings.</summary>
     public partial class Input
     {
-        static bool LegacyPenActive => Compat.LegacyPenMeasured && !s_InputManagerDisabled;
+        static bool LegacyPenActive => Compat.MacPenMeasured || (Compat.LegacyPenMeasured && !s_InputManagerDisabled);
 
         /// <summary>The last pen contact, for the engine's own UI input (which must not warn).</summary>
         internal static PenData LastPenContact => default;

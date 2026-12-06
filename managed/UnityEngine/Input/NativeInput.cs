@@ -17,12 +17,15 @@ namespace Unbound.Runtime
     /// </summary>
     internal static unsafe class NativeInput
     {
-        // Device ids the Linux Editor gives its window devices (managed allocations follow).
+        // Device ids the native layer gives its built-in devices (managed allocations follow).
         internal const int MouseId = 1;
         internal const int KeyboardId = 2;
-        // The descriptions it reports (the "Gtk" interface).
+        internal const int PenId = 3;
+        // The descriptions it reports (the "Gtk" interface for Mouse/Keyboard as measured on Linux;
+        // the "OSX" interface for Pen as measured on macOS 6000.0.71f1).
         const string MouseDescription = "{\"interface\":\"Gtk\",\"type\":\"Mouse\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
         const string KeyboardDescription = "{\"interface\":\"Gtk\",\"type\":\"Keyboard\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
+        const string PenDescription = "{\"interface\":\"OSX\",\"type\":\"Pen\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\"}";
         const string KeyboardLayout = "English (US)";
 
         // Event types and state formats (FourCCs, as the package reads them).
@@ -33,6 +36,7 @@ namespace Unbound.Runtime
         const int ConfigurationEventType = 0x44434647; // 'DCFG'
         const int KeyboardFormat = 0x4B455953; // 'KEYS'
         const int MouseFormat = 0x4D4F5553; // 'MOUS'
+        const int PenFormat = 0x50454E20; // 'PEN '
         const int GamepadFormat = 0x47504144; // 'GPAD'
         const int LinuxJoystickFormat = 0x4C4A4F59; // 'LJOY'
         const int DeviceRemoveEventType = 0x4452454D; // 'DREM'
@@ -41,6 +45,8 @@ namespace Unbound.Runtime
         // the mouse state 32 bytes: position, delta, scroll, buttons, display index, click count.
         const int KeyboardStateSize = 20;
         const int MouseStateSize = 32;
+        // The pen state (PenState): position, delta, tilt, pressure, twist, buttons, display index.
+        const int PenStateSize = 36;
         // The gamepad state: buttons (32 bits), the sticks, the triggers.
         const int GamepadStateSize = 28;
 
@@ -55,6 +61,8 @@ namespace Unbound.Runtime
         const int SetImeCursorPositionCommand = 0x494D4550; // 'IMEP'
         // Mouse.WarpCursorPosition: a Vector2 payload, the position in player window space.
         const int WarpMousePositionCommand = 0x57504D53; // 'WPMS'
+        // RequestResetCommand: resets the macOS Pen device state and queues a zeroed state event.
+        const int RequestResetCommand = 0x52534554; // 'RSET'
         // Gamepad dual-motor rumble: two floats (lowFrequency, highFrequency).
         const int DualMotorRumbleCommand = 0x524D424C; // 'RMBL'
 
@@ -62,7 +70,7 @@ namespace Unbound.Runtime
         /// (Player Settings' active input handling is the Input System package or both).</summary>
         internal static bool Enabled = false;
 
-        static int s_NextDeviceId = KeyboardId + 1;
+        static int s_NextDeviceId = PenId + 1;
         static bool s_DevicesReported;
         static bool s_KeyboardConfigurationRead;
         static string s_KeyboardLayout;
@@ -88,6 +96,14 @@ namespace Unbound.Runtime
         static ulong s_ImeVersionSeen = ulong.MaxValue;
         static bool s_LastImeSelected;
         static string s_LastImeComposition = "";
+        // macOS Pen state last queued to the Input System pen device.
+        static Vector2 s_PenPosition;
+        static Vector2 s_PenTilt;
+        static float s_PenPressure;
+        static float s_PenTwist;
+        static ushort s_PenButtons;
+        static ushort s_PenDisplayIndex;
+        static bool s_PenIsEraser;
 
         sealed class Pad
         {
@@ -225,13 +241,17 @@ namespace Unbound.Runtime
             s_DevicesReported = true;
             NativeInputSystem.NotifyDeviceDiscovered(MouseId, MouseDescription);
             NativeInputSystem.NotifyDeviceDiscovered(KeyboardId, KeyboardDescription);
+            if (Compat.MacPenMeasured)
+                NativeInputSystem.NotifyDeviceDiscovered(PenId, PenDescription);
         }
 
         // ------------------------------------------------------------------ device commands
 
         internal static long DeviceCommand(int deviceId, int code, IntPtr data, int sizeInBytes)
         {
-            if (!Enabled || data == IntPtr.Zero) return GenericFailure;
+            if (!Enabled) return GenericFailure;
+            if (deviceId == PenId && Compat.MacPenMeasured) return PenCommand(code);
+            if (data == IntPtr.Zero) return GenericFailure;
             if (deviceId == MouseId) return MouseCommand(code, (byte*)data, sizeInBytes);
             if (deviceId != KeyboardId) return GamepadCommand(deviceId, code, (byte*)data, sizeInBytes);
             // data points at the command's payload, after its 8-byte header.
@@ -325,6 +345,18 @@ namespace Unbound.Runtime
             return RequestWarp(position) ? GenericSuccess : GenericFailure;
         }
 
+        /// <summary>The macOS Pen answers only <c>RequestResetCommand</c> (<c>'RSET'</c>),
+        /// clearing its state and eraser flag and queuing a zeroed <c>'PEN '</c> state event
+        /// (matches the Unity 6000.0.71f1 macOS Editor, <c>tests/projects/gamepad</c>
+        /// <c>macos_pen.py</c>).</summary>
+        static long PenCommand(int code)
+        {
+            if (code != RequestResetCommand) return GenericFailure;
+            ResetPenState();
+            QueuePenState(Vector2.zero, CurrentTime);
+            return GenericSuccess;
+        }
+
         /// <summary>Hands a warp to the window; tests replace it.</summary>
         internal static Func<Vector2, bool> RequestWarp = SendWarp;
 
@@ -383,6 +415,7 @@ namespace Unbound.Runtime
             KeyAndButtonEvents(input, time);
             ImeEvents(input, time);
             MouseButtonsAndWheel(input, time);
+            PenEvents(input, time);
             GamepadEvents(time);
         }
 
@@ -608,6 +641,7 @@ namespace Unbound.Runtime
             s_ImeVersionSeen = ulong.MaxValue;
             s_LastImeSelected = false;
             s_LastImeComposition = "";
+            ResetPenState();
             ResetWindowPointer();
             lock (s_Lock)
             {
@@ -906,6 +940,78 @@ namespace Unbound.Runtime
             state[4] = scroll.x;
             state[5] = scroll.y;
             *(ushort*)(e + EventHeaderSize + 4 + 24) = s_MouseButtons;
+            QueueEvent((IntPtr)e);
+        }
+
+        /// <summary>Clears tracked macOS Pen state (domain reload, RSET, and tests).</summary>
+        internal static void ResetPenState()
+        {
+            s_PenPosition = Vector2.zero;
+            s_PenTilt = Vector2.zero;
+            s_PenPressure = 0f;
+            s_PenTwist = 0f;
+            s_PenButtons = 0;
+            s_PenDisplayIndex = 0;
+            s_PenIsEraser = false;
+        }
+
+        // PenButton bit indices in PenState.buttons (Input System PenButton enum).
+        const ushort PenTipBit = 1 << 0;
+        const ushort PenEraserBit = 1 << 1;
+        const ushort PenInRangeBit = 1 << 4;
+
+        /// <summary>Turns macOS Cocoa tablet proximity and point events sampled since the last
+        /// frame into <c>'PEN '</c> state events for the Input System <c>Pen</c> device (matches
+        /// the Unity 6000.0.71f1 macOS Editor, <c>tests/projects/gamepad</c> <c>macos_pen.py</c>).
+        /// </summary>
+        static void PenEvents(FrameInput* input, double time)
+        {
+            if (!Compat.MacPenMeasured || input->PenEvents == null || input->PenEventCount <= 0) return;
+            for (int i = 0; i < input->PenEventCount; i++)
+            {
+                var ev = input->PenEvents[i];
+                if (ev.Kind == PenEvent.KindProximity)
+                {
+                    if (ev.Flags != 0) s_PenButtons |= PenInRangeBit;
+                    else s_PenButtons &= unchecked((ushort)~PenInRangeBit);
+                    s_PenIsEraser = ev.Extra != 0;
+                    QueuePenState(Vector2.zero, time);
+                }
+                else if (ev.Kind == PenEvent.KindPoint)
+                {
+                    s_PenPosition = new Vector2(ev.PosX, input->ScreenHeight - ev.PosY);
+                    s_PenTilt = new Vector2(ev.TiltX, ev.TiltY);
+                    s_PenPressure = ev.Pressure;
+                    s_PenTwist = ev.Twist;
+                    s_PenDisplayIndex = (ushort)Math.Clamp(ev.Extra, 0, ushort.MaxValue);
+                    ushort buttons = (ushort)(s_PenButtons & PenInRangeBit);
+                    if ((ev.Flags & 1u) != 0)
+                        buttons |= s_PenIsEraser ? PenEraserBit : PenTipBit;
+                    buttons |= (ushort)(((ev.Flags >> 1) & 3u) << 2);
+                    s_PenButtons = buttons;
+                    QueuePenState(new Vector2(ev.DeltaX, ev.DeltaY), time);
+                }
+            }
+        }
+
+        static void QueuePenState(Vector2 delta, double time)
+        {
+            const int size = EventHeaderSize + 4 + PenStateSize;
+            byte* e = stackalloc byte[size];
+            new Span<byte>(e, size).Clear();
+            Header(e, StateEventType, size, PenId, time);
+            *(int*)(e + EventHeaderSize) = PenFormat;
+            var state = (float*)(e + EventHeaderSize + 4);
+            state[0] = s_PenPosition.x;
+            state[1] = s_PenPosition.y;
+            state[2] = delta.x;
+            state[3] = delta.y;
+            state[4] = s_PenTilt.x;
+            state[5] = s_PenTilt.y;
+            state[6] = s_PenPressure;
+            state[7] = s_PenTwist;
+            *(ushort*)(e + EventHeaderSize + 4 + 32) = s_PenButtons;
+            *(ushort*)(e + EventHeaderSize + 4 + 34) = s_PenDisplayIndex;
             QueueEvent((IntPtr)e);
         }
 

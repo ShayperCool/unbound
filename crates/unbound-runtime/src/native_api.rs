@@ -126,7 +126,8 @@ use std::ffi::c_void;
 /// 107: host-confirmed cursor warp baseline (`warp_applied`, `warp_x`, `warp_y`) at the end of `FrameInput`.
 /// 108: allocation-free GPU frame timing queries (`gpu_submitted_frame_id`, `gpu_frame_time_ns`) for Metal `FrameTimingManager`.
 /// 109: GPU graphics fence command-stream signal (`SignalFence` opcode 42) and lock-free completion query (`graphics_fence_completed`).
-pub const NATIVE_API_VERSION: u32 = 109;
+/// 110: macOS Cocoa tablet event buffer (`pen_events`, `pen_event_count`) at the end of `FrameInput`.
+pub const NATIVE_API_VERSION: u32 = 110;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

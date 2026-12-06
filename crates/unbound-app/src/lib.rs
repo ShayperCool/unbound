@@ -18,6 +18,7 @@ mod host_display;
 mod host_ime;
 #[cfg(target_os = "linux")]
 mod host_keyboard;
+mod host_pen;
 mod host_pointer;
 
 /// Opens the host keymap before the managed keyboard is discovered.
@@ -66,7 +67,7 @@ use std::{
     },
     time::Instant,
 };
-pub use unbound_runtime::{FrameInput, KeyEvent};
+pub use unbound_runtime::{FrameInput, KeyEvent, PenEvent};
 
 /// What produces frames: the managed game, or a synthetic producer (tests, demos). Called on
 /// the main thread only.
@@ -114,6 +115,9 @@ pub struct AppOptions {
     /// True when the project's Unity release family has measured macOS cursor-warp behaviour
     /// (`MeasuredFamily::Unity6000_0`). Unmeasured families retain the prior in-window window path.
     pub mac_warp_measured: bool,
+    /// True when the project's Unity release family has measured macOS Input System `Pen` device
+    /// and Cocoa tablet event behaviour (`MeasuredFamily::Unity6000_0`).
+    pub mac_pen_measured: bool,
     /// True when the project's Unity release family has measured Linux X11 cursor-warp,
     /// outside-window pointer, and locked/confined cursor behaviour (`MeasuredFamily::Unity6000_0`).
     /// Unmeasured families and Wayland retain the prior in-window window path.
@@ -135,6 +139,7 @@ impl Default for AppOptions {
             shader_compiler: None,
             remote: None,
             mac_warp_measured: false,
+            mac_pen_measured: false,
             linux_warp_measured: false,
             ime_supported: false,
         }
@@ -167,6 +172,7 @@ struct Driver {
     keys: input::KeySet,
     text: String,
     key_events: Vec<KeyEvent>,
+    pen_events: Vec<PenEvent>,
     mouse: Vec2,
     quit_requested: bool,
     remote: remote::RemoteInput,
@@ -182,6 +188,8 @@ struct Driver {
     warp_outside_warned: bool,
     /// True when the project's Unity release family has measured macOS cursor-warp behaviour.
     mac_warp_measured: bool,
+    /// True when the project's Unity release family has measured macOS Input System `Pen` behaviour.
+    mac_pen_measured: bool,
     /// True when the project's Unity release family has measured Linux X11 cursor-warp behaviour.
     linux_warp_measured: bool,
     /// Post-warp cursor position (window physical pixels from the top left) confirmed by the host
@@ -347,6 +355,7 @@ pub fn run(
         keys: input::KeySet::default(),
         text: String::new(),
         key_events: Vec::new(),
+        pen_events: Vec::new(),
         mouse: Vec2::ZERO,
         quit_requested: false,
         remote: remote::RemoteInput::default(),
@@ -356,6 +365,7 @@ pub fn run(
         cursor_images: CursorImages::default(),
         warp_outside_warned: false,
         mac_warp_measured: options.mac_warp_measured,
+        mac_pen_measured: options.mac_pen_measured,
         linux_warp_measured: options.linux_warp_measured,
         applied_warp: None,
         pending_locked_warp_jump: None,
@@ -520,6 +530,12 @@ fn drive(
         unbound_runtime::ime::attach(true);
     } else {
         unbound_runtime::ime::attach(false);
+    }
+    if cfg!(target_os = "macos") && driver.mac_pen_measured && settings.remote.is_none() {
+        host_pen::ensure_monitor();
+        host_pen::drain_into(pointer_window, &mut driver.pen_events);
+    } else {
+        driver.pen_events.clear();
     }
     // Key and mouse button changes in the order they happened: several may fall between two
     // frames (a click within a frame is a press and a release). Also capture the last
@@ -847,6 +863,8 @@ fn drive(
         warp_applied: i32::from(applied_warp.is_some()),
         warp_x: applied_warp.map_or(0.0, |p| p.x),
         warp_y: applied_warp.map_or(0.0, |p| p.y),
+        pen_events: driver.pen_events.as_ptr(),
+        pen_event_count: driver.pen_events.len() as i32,
         fixed_step: 0.0,
     };
     let keep_going = driver.inner.frame(&input);

@@ -40,10 +40,13 @@ namespace Unbound.Runtime
         /// unmeasured.</summary>
         internal static bool LegacyPenMeasured => (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>macOS 6000.0.71f1 legacy pen capability main-thread checks
-        /// (tests/projects/gamepad macos_pen.py: Input.stylusTouchSupported and
-        /// Input.touchPressureSupported enforce the main thread). Other platforms and release
-        /// families keep the prior unmeasured behavior.</summary>
+        /// <summary>macOS 6000.0.71f1 pen parity (tests/projects/gamepad macos_pen.py):
+        /// legacy pen APIs and capability getters (Input.stylusTouchSupported and
+        /// Input.touchPressureSupported) enforce the main thread across activeInputHandler 0, 1,
+        /// and 2 without throwing InvalidOperationException under activeInputHandler == 1;
+        /// Input System discovers a native "OSX"/"Pen" device, answers RequestResetCommand ('RSET'),
+        /// and delivers Cocoa tablet proximity/point 'PEN ' state events. Other platforms and
+        /// release families keep their prior unmeasured behavior.</summary>
         internal static bool MacPenMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>macOS 6000.0.71f1 <c>Mouse.WarpCursorPosition</c> behaviour

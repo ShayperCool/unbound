@@ -17,7 +17,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheVersionIncludesCachedDisplayAndImeFrameVersions()
         {
-            Assert.Equal(109u, NativeApi.CurrentVersion);
+            Assert.Equal(110u, NativeApi.CurrentVersion);
             Assert.Equal(36, System.Runtime.InteropServices.Marshal.SizeOf<AudioClipInfo>());
             Assert.Equal(32, (int)System.Runtime.InteropServices.Marshal.OffsetOf<AudioClipInfo>("IsTracker"));
             Assert.Equal(5, AudioCallbackKind.PrepareRenderBuffer);
@@ -27,11 +27,14 @@ namespace UnityEngine.Tests
             Assert.Equal(52, (int)System.Runtime.InteropServices.Marshal.OffsetOf<ImportedTextureInfo>("TextureFormat"));
             Assert.Equal(56, (int)System.Runtime.InteropServices.Marshal.OffsetOf<ImportedTextureInfo>("UsageMode"));
             Assert.Equal(60, (int)System.Runtime.InteropServices.Marshal.OffsetOf<ImportedTextureInfo>("IgnoreMipmapLimit"));
-            Assert.Equal(136, System.Runtime.InteropServices.Marshal.SizeOf<FrameInput>());
+            Assert.Equal(152, System.Runtime.InteropServices.Marshal.SizeOf<FrameInput>());
             Assert.Equal(120, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("PointerKnown"));
             Assert.Equal(124, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("WarpApplied"));
             Assert.Equal(128, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("WarpX"));
             Assert.Equal(132, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("WarpY"));
+            Assert.Equal(136, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("PenEvents"));
+            Assert.Equal(144, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("PenEventCount"));
+            Assert.Equal(44, System.Runtime.InteropServices.Marshal.SizeOf<PenEvent>());
             Assert.Equal(112, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("FixedStep"));
             Assert.Equal(96, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("DisplayVersion"));
             Assert.Equal(104, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("ImeVersion"));

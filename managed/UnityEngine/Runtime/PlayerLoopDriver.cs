@@ -59,6 +59,29 @@ namespace Unbound.Runtime
         internal int WarpApplied;
         internal float WarpX;
         internal float WarpY;
+        /// <summary>macOS Cocoa tablet proximity and point events sampled since the last frame.</summary>
+        internal PenEvent* PenEvents;
+        internal int PenEventCount;
+    }
+
+    /// <summary>A macOS Cocoa tablet proximity or point event; matches Rust <c>PenEvent</c>.</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    internal struct PenEvent
+    {
+        internal const int KindProximity = 1;
+        internal const int KindPoint = 2;
+
+        internal int Kind;
+        internal uint Flags;
+        internal int Extra;
+        internal float PosX;
+        internal float PosY;
+        internal float DeltaX;
+        internal float DeltaY;
+        internal float TiltX;
+        internal float TiltY;
+        internal float Pressure;
+        internal float Twist;
     }
 
     /// <summary>A key press or release; <see cref="TextStart"/> and <see cref="TextLength"/> are
