@@ -143,9 +143,23 @@ def assemble(probe, out, base=None):
     return target
 
 
+def _unique_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f'duplicate JSON field {key!r}')
+        obj[key] = value
+    return obj
+
+
 def read_values(path):
-    rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
-    if not rows or rows[-1] != COMPLETE:
+    rows = [
+        json.loads(line, object_pairs_hook=_unique_json_object)
+        for line in Path(path).read_text().splitlines()
+        if line.strip()
+    ]
+    if (not rows or not isinstance(rows[-1], dict) or set(rows[-1].keys()) != {'k', 'v'}
+            or rows[-1]['k'] != COMPLETE['k'] or rows[-1]['v'] is not True):
         raise ValueError(f'{path} has no completion marker')
     values = {}
     for row in rows[:-1]:
