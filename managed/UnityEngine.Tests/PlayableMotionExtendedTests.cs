@@ -440,5 +440,131 @@ namespace UnityEngine.Tests
             }
             finally { g.Destroy(); }
         }
+
+        [Fact]
+        public void GenericOnlyOffsetGraphOnHumanoidKeepsLoudDiagnosticAndRootCurves()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
+            int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == diagnostic).Value;
+
+            var go = HumanRig(out var anim, out var avatar, applyRootMotion: true);
+            var clip = GenericRootClip(Vector3.zero, new Vector3(4f, 0f, 0f));
+            var g = PlayableGraph.Create("generic-offset-on-human");
+            g.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var off = AnimationOffsetPlayable.Create(g, Vector3.zero, Quaternion.identity, 1);
+                g.Connect(AnimationClipPlayable.Create(g, clip), 0, off, 0);
+                off.SetInputWeight(0, 1f);
+                AnimationPlayableOutput.Create(g, "Out", anim).SetSourcePlayable(off);
+                int before = Hits();
+                g.Evaluate(0f);
+                g.Evaluate(0.25f);
+                Assert.True(Hits() > before);
+                Near.Equal(new Vector3(1f, 0f, 0f), go.transform.position, 1e-4f);
+                Near.Equal(Vector3.zero, anim.deltaPosition, 1e-5f);
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(avatar);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
+        [Fact]
+        public void OffsetOverEulerClipWithQuaternionAlsoBoundAppliesOffsetWithoutRootMotion()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var go = GenericRig(out var anim, applyRootMotion: false);
+            var quatClip = new AnimationClip();
+            quatClip.SetCurve("", typeof(Transform), "m_LocalRotation.w", AnimationCurve.Constant(0f, 1f, 1f));
+            var eulerClip = GenericRootClip(Vector3.zero, new Vector3(2f, 0f, 0f), 10f, 50f);
+            var g = PlayableGraph.Create("offset-euler-and-quat-bound");
+            g.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var off = AnimationOffsetPlayable.Create(g, Vector3.zero, Quaternion.Euler(0f, 90f, 0f), 1);
+                g.Connect(AnimationClipPlayable.Create(g, eulerClip), 0, off, 0);
+                off.SetInputWeight(0, 1f);
+                var mixer = AnimationMixerPlayable.Create(g, 2);
+                g.Connect(AnimationClipPlayable.Create(g, quatClip), 0, mixer, 0); mixer.SetInputWeight(0, 0f);
+                g.Connect(off, 0, mixer, 1); mixer.SetInputWeight(1, 1f);
+                AnimationPlayableOutput.Create(g, "Out", anim).SetSourcePlayable(mixer);
+                g.Evaluate(0f);
+                g.Evaluate(0.25f); // Euler yaw=20 deg + offset 90 deg = 110 deg.
+                Assert.True(Quaternion.Angle(Quaternion.Euler(0f, 110f, 0f), go.transform.localRotation) < 0.05f);
+            }
+            finally
+            {
+                g.Destroy();
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(quatClip);
+                Object.DestroyImmediate(eulerClip);
+            }
+        }
+
+        [Fact]
+        public void MotionXToDeltaDisconnectedAndAdditiveReferencePassStayClean()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            const string notComputed = "Animator root motion of this playable graph output";
+            int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == notComputed).Value;
+
+            // Disconnected MotionXToDelta produces zero motion without warning.
+            var go1 = GenericRig(out var anim1, applyRootMotion: true);
+            var g1 = PlayableGraph.Create("m2d-disconnected");
+            g1.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var m2d = AnimationMotionXToDeltaPlayable.Create(g1);
+                AnimationPlayableOutput.Create(g1, "Out", anim1).SetSourcePlayable(m2d);
+                int before = Hits();
+                g1.Evaluate(0f);
+                g1.Evaluate(0.25f);
+                Assert.Equal(before, Hits());
+                Near.Equal(Vector3.zero, anim1.deltaPosition, 1e-5f);
+            }
+            finally
+            {
+                g1.Destroy();
+                Object.DestroyImmediate(go1);
+            }
+
+            // MotionXToDelta in an additive layer does not corrupt previous state on reference pass.
+            var go2 = GenericRig(out var anim2, applyRootMotion: true);
+            var clip = GenericRootClip(Vector3.zero, new Vector3(4f, 0f, 0f));
+            var g2 = PlayableGraph.Create("m2d-additive-ref");
+            g2.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var m2d = AnimationMotionXToDeltaPlayable.Create(g2);
+                m2d.SetAbsoluteMotion(false);
+                g2.Connect(AnimationClipPlayable.Create(g2, clip), 0, m2d, 0);
+                m2d.SetInputWeight(0, 1f);
+                var lm = AnimationLayerMixerPlayable.Create(g2, 2);
+                g2.Connect(AnimationClipPlayable.Create(g2, clip), 0, lm, 0); lm.SetInputWeight(0, 1f);
+                g2.Connect(m2d, 0, lm, 1); lm.SetInputWeight(1, 0.5f);
+                lm.SetLayerAdditive(1, true);
+                AnimationPlayableOutput.Create(g2, "Out", anim2).SetSourcePlayable(lm);
+                g2.Evaluate(0f);
+                g2.Evaluate(0.25f);
+                g2.Evaluate(0.25f);
+                // Re-wire m2d directly as base layer and verify relative state wasn't reset to t=0.
+                lm.SetLayerAdditive(1, false);
+                lm.SetInputWeight(0, 0f);
+                lm.SetInputWeight(1, 1f);
+                g2.Evaluate(0.25f); // 0.5 -> 0.75: delta = +1.0 (not +3.0 from t=0!)
+                Near.Equal(1f, anim2.deltaPosition.x, 1e-4f);
+            }
+            finally
+            {
+                g2.Destroy();
+                Object.DestroyImmediate(go2);
+                Object.DestroyImmediate(clip);
+            }
+        }
     }
 }
