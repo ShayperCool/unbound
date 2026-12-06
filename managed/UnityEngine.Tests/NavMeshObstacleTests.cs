@@ -457,6 +457,120 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void OrientedBoxClampedCornerContactResolvesAlongXOnMeasuredRelease()
+        {
+            // Control outside obstacle-shapes: a 27-degree yawed, 18-degree rolled, non-uniformly
+            // scaled box whose clipped hull has an acute corner where the centroid-wedge edge
+            // projection clamps to an endpoint (t <= 0 or t >= 1).
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var rot = Quaternion.Euler(0f, 27f, 0f);
+            var boxAg = new DotRecast.Detour.Crowd.DtCrowdAgent(1)
+            {
+                npos = new DotRecast.Core.Numerics.RcVec3f(0f, 1.0f, 0f),
+                option = new DotRecast.Detour.Crowd.DtCrowdAgentParams
+                {
+                    boxObstacle = true,
+                    boxHalfExtents = new DotRecast.Core.Numerics.RcVec3f(1.1f, 0.45f, 0.7f),
+                    boxAxisX = NavMesh.V(rot * Vector3.right),
+                    boxAxisY = NavMesh.V(rot * Vector3.up),
+                    boxAxisZ = NavMesh.V(rot * Vector3.forward),
+                },
+            };
+            Span<float> hx = stackalloc float[32];
+            Span<float> hz = stackalloc float[32];
+            var probeAg = new DotRecast.Detour.Crowd.DtCrowdAgent(0)
+            {
+                npos = new DotRecast.Core.Numerics.RcVec3f(0f, 0f, 0f),
+                option = new DotRecast.Detour.Crowd.DtCrowdAgentParams { height = 2f, radius = 0.5f },
+            };
+            int n = DotRecast.Detour.Crowd.DtCrowd.ClipBoxHull(probeAg, boxAg, hx, hz);
+            Assert.Equal(4, n);
+
+            // Pick a hull corner vertex V and place the agent slightly outside V along the outward
+            // bisecting ray so the wedge edge projection clamps to V (t <= 0 or t >= 1).
+            float sumX = 0f, sumZ = 0f;
+            for (int i = 0; i < n; i++) { sumX += hx[i]; sumZ += hz[i]; }
+            float centX = sumX / n, centZ = sumZ / n;
+
+            bool checkedClamped = false;
+            bool checkedInterior = false;
+            float clampedX = 0f, clampedZ = 0f;
+            for (int prev = n - 1, curr = 0; curr < n; prev = curr++)
+            {
+                float ax = hx[prev], az = hz[prev];
+                float bx = hx[curr], bz = hz[curr];
+                float abx = bx - ax, abz = bz - az;
+                float edgeLen = MathF.Sqrt(abx * abx + abz * abz);
+                if (edgeLen < 0.2f) continue;
+
+                // Outward edge normal for CW hull: (-abz, abx) / edgeLen.
+                float nx = -abz / edgeLen, nz = abx / edgeLen;
+
+                // Control 1 (interior projection, 0 < t < 1): agent outside edge midpoint pushes along normal.
+                if (!checkedInterior)
+                {
+                    float mx = 0.5f * (ax + bx) + nx * 0.2f;
+                    float mz = 0.5f * (az + bz) + nz * 0.2f;
+                    probeAg.npos = new DotRecast.Core.Numerics.RcVec3f(mx, 0f, mz);
+                    Assert.True(DotRecast.Detour.Crowd.DtCrowd.TryOverlapBox(probeAg, boxAg, out float cx, out float cz, out float pen));
+                    Assert.Equal(0.3f, pen, 3);
+                    float cLen = MathF.Sqrt(cx * cx + cz * cz);
+                    Assert.Equal(nx, -cx / cLen, 3);
+                    Assert.Equal(nz, -cz / cLen, 3);
+                    checkedInterior = true;
+                }
+
+                // Control 2 (clamped endpoint, t <= 0): agent slightly past vertex A along the
+                // centroid-to-A ray, nudged slightly into edge AB's wedge so AB owns the wedge
+                // while projection onto AB clamps to vertex A (t <= 0). Distance ~0.42 keeps the
+                // push strictly within the clamped corner (exiting contact without sliding onto
+                // a neighbouring face).
+                float vx = ax - centX, vz = az - centZ;
+                float vLen = MathF.Sqrt(vx * vx + vz * vz);
+                float midX = 0.5f * (ax + bx) - centX, midZ = 0.5f * (az + bz) - centZ;
+                float mLen = MathF.Sqrt(midX * midX + midZ * midZ);
+                float px = ax + (vx / vLen) * 0.42f + (midX / mLen) * 0.01f;
+                float pz = az + (vz / vLen) * 0.42f + (midZ / mLen) * 0.01f;
+                float tCheck = ((px - ax) * abx + (pz - az) * abz) / (edgeLen * edgeLen);
+                float aCross = (ax - centX) * (pz - centZ) - (az - centZ) * (px - centX);
+                float bCrossCheck = (bx - centX) * (pz - centZ) - (bz - centZ) * (px - centX);
+                // Pick a corner on the -X side so pushing along -X moves strictly away from the box.
+                if (!checkedClamped && px < centX && tCheck <= 0f && aCross <= 0f && bCrossCheck >= 0f)
+                {
+                    probeAg.npos = new DotRecast.Core.Numerics.RcVec3f(px, 0f, pz);
+                    Assert.True(DotRecast.Detour.Crowd.DtCrowd.TryOverlapBox(probeAg, boxAg, out float cx, out float cz, out float pen));
+                    float expectedDist = MathF.Sqrt((px - ax) * (px - ax) + (pz - az) * (pz - az));
+                    Assert.Equal(0.5f - expectedDist, pen, 3);
+                    Assert.Equal(0f, cz);
+                    Assert.Equal(bCrossCheck, cx, 4);
+                    clampedX = px;
+                    clampedZ = pz;
+                    checkedClamped = true;
+                }
+            }
+            Assert.True(checkedInterior, "did not exercise interior edge contact");
+            Assert.True(checkedClamped, "did not exercise clamped corner contact");
+
+            // Stepping a live agent on the clamped corner pushes strictly along -X on 6000.0.
+            var go = new GameObject("clamped-box");
+            m_Objects.Add(go);
+            go.transform.SetPositionAndRotation(new Vector3(0f, 1.0f, 0f), rot);
+            var obs = go.AddComponent<NavMeshObstacle>();
+            obs.shape = NavMeshObstacleShape.Box;
+            obs.size = new Vector3(2.2f, 0.9f, 1.4f);
+
+            var agGo = new GameObject("clamped-agent");
+            m_Objects.Add(agGo);
+            agGo.transform.position = new Vector3(clampedX, 0f, clampedZ);
+            var ag = agGo.AddComponent<NavMeshAgent>();
+            float startZ = ag.nextPosition.z;
+            float startX = ag.nextPosition.x;
+            Step();
+            Assert.True(ag.nextPosition.x < startX - 0.03f, $"expected -X push from {startX}, got {ag.nextPosition.x}");
+            Assert.Equal(startZ, ag.nextPosition.z, 4);
+        }
+
+        [Fact]
         public void PaddedMovingSegmentMidpointTaperReducesTimeToImpactNearCenter()
         {
             // Moving segment TOI applies midpoint taper 0.5 + 0.5*(1 - 2s)^2, giving half the TOI

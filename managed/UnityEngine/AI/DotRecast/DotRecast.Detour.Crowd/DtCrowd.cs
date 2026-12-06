@@ -1242,10 +1242,18 @@ namespace DotRecast.Detour.Crowd
 
                     // Adjust the path over the off-mesh connection.
                     RcFixedArray2<long> refs = new RcFixedArray2<long>();
+                    RcVec3f entryCornerPos = ag.corners[ag.ncorners - 1].pos;
                     if (ag.corridor.MoveOverOffmeshConnection(ag.corners[ag.ncorners - 1].refs, refs.AsSpan(), ag.npos, ref anim.startPos,
                             ref anim.endPos, out var linkEnd, _navQuery))
                     {
                         anim.initPos = ag.npos;
+                        if (_config.linkEntryFromPathCorner)
+                        {
+                            // Unbound: Unity 6000.0.71f1 begins link traversal at the straight-path
+                            // entry corner rather than re-projecting the agent's position onto the
+                            // link start segment (tests/projects/navpath link.wide).
+                            anim.startPos = entryCornerPos;
+                        }
                         anim.polyRef = refs[1];
                         anim.active = true;
                         anim.distance = 0.0f;
@@ -1608,40 +1616,63 @@ namespace DotRecast.Detour.Crowd
                 if (acx * vz - acz * vx > 0f)
                     continue;
                 float bcx = bx - centX, bcz = bz - centZ;
-                if (bcx * vz - bcz * vx < 0f)
+                float bCross = bcx * vz - bcz * vx;
+                if (bCross < 0f)
                     continue;
 
                 float abx = bx - ax, abz = bz - az;
                 float lenSq = abx * abx + abz * abz;
-                float cx, cz;
+                float distSq;
+                float outX, outZ;
                 if (lenSq == 0f)
                 {
-                    cx = ax;
-                    cz = az;
+                    distSq = ax * ax + az * az;
+                    // Unbound: matches Unity 6000.0.71f1 hull-overlap edge fallback on a zero-length edge.
+                    outX = az;
+                    outZ = 0f;
                 }
                 else
                 {
                     float t = (-ax * abx - az * abz) / lenSq;
-                    if (t <= 0f) { cx = ax; cz = az; }
-                    else if (t >= 1f) { cx = bx; cz = bz; }
-                    else { float omt = 1f - t; cx = ax * omt + bx * t; cz = az * omt + bz * t; }
+                    if (t <= 0f)
+                    {
+                        distSq = ax * ax + az * az;
+                        // Unbound: when projection clamps to a hull edge endpoint, Unity 6000.0.71f1
+                        // preserves penetration distance to that endpoint while resolving contact
+                        // along X using the positive edge-wedge cross product
+                        // (tests/projects/navpath obstacle-shapes).
+                        outX = bCross;
+                        outZ = 0f;
+                    }
+                    else if (t >= 1f)
+                    {
+                        distSq = bx * bx + bz * bz;
+                        outX = bCross;
+                        outZ = 0f;
+                    }
+                    else
+                    {
+                        float omt = 1f - t;
+                        outX = ax * omt + bx * t;
+                        outZ = az * omt + bz * t;
+                        distSq = outX * outX + outZ * outZ;
+                    }
                 }
 
-                float distSq = cx * cx + cz * cz;
                 // Clockwise hull: origin lies strictly inside when AB x (0 - A) < 0.
                 float side = abx * (-az) - (-ax) * abz;
                 float agentRadius = ag.option.radius;
                 if (side < 0f)
                 {
-                    closestX = cx;
-                    closestZ = cz;
+                    closestX = outX;
+                    closestZ = outZ;
                     pen = MathF.Sqrt(distSq) + agentRadius;
                     return true;
                 }
                 if (distSq < agentRadius * agentRadius)
                 {
-                    closestX = cx;
-                    closestZ = cz;
+                    closestX = outX;
+                    closestZ = outZ;
                     pen = agentRadius - MathF.Sqrt(distSq);
                     return true;
                 }
@@ -1965,9 +1996,16 @@ namespace DotRecast.Detour.Crowd
                             if (!TryOverlapBox(ag, nei, out float cx, out float cz, out float boxPen) || boxPen <= 0f)
                                 continue;
                             float cLen = MathF.Sqrt(cx * cx + cz * cz);
-                            var boxDir = cLen > CapsuleSurfaceNormalEpsilon
-                                ? new RcVec3f(-cx / cLen, 0f, -cz / cLen)
-                                : new RcVec3f(1f, 0f, 0f);
+                            RcVec3f boxDir;
+                            if (cLen > CapsuleSurfaceNormalEpsilon)
+                            {
+                                float invLen = 1f / cLen;
+                                boxDir = new RcVec3f(-(cx * invLen), 0f, -(cz * invLen));
+                            }
+                            else
+                            {
+                                boxDir = new RcVec3f(1f, 0f, 0f);
+                            }
                             ag.disp = RcVec.Mad(ag.disp, boxDir, boxPen * _config.collisionResolveFactor);
                             w += 1f;
                             continue;

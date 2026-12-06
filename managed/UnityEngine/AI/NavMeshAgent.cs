@@ -1355,6 +1355,7 @@ namespace Unbound.Runtime
                     joinMovedCorridorStart = Compat.NavMeshCorridorJoinMeasured,
                     resolveAgentOverlapsIn3D = Compat.NavMeshAgentOverlap3DMeasured,
                     weightedWallProjection = Compat.NavMeshWallProjectionMeasured,
+                    linkEntryFromPathCorner = Compat.NavMeshLinkEntryCornerMeasured,
                 };
                 crowd = new DtCrowd(config, surface.Mesh, i => AreaFilter.Of(-1));
                 crowd.tryEnterConnection = polyRef => TryEnterLink(surface, polyRef);

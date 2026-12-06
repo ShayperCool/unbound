@@ -38,6 +38,7 @@ namespace DotRecast.Detour.Crowd
         public float collisionResolveFactor = 0.7f;
         public bool resolveAgentOverlapsIn3D;
         public bool weightedWallProjection;
+        public bool linkEntryFromPathCorner;
         public int maxObstacleAvoidanceCircles = 104; // Max obstacle circles in avoidance query (Unity's primitive pool cap)
         public int maxObstacleAvoidanceSegments = DtLocalBoundary.MAX_LOCAL_SEGS; // Max number of neighbour segments to consider in obstacle avoidance processing
         public int maxObstacleAvoidanceMovingSegments = 104; // Max padded moving segments from capsule/box obstacles in avoidance query
