@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/audionativedsp/run.py gate"
+  ],
+  "summary": "audionativedsp: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-project/src/plugins.rs",
+    "crates/unbound-runtime/src/audio/",
+    "crates/unbound-runtime/src/native_api.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Audio/",
+    "managed/UnityEngine/Editor/",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/NativePlugins.cs",
+    "tests/projects/audionativedsp/",
+    "tests/projects/video/"
+  ]
+}
