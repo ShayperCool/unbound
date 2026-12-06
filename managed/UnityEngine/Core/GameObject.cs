@@ -277,14 +277,14 @@ namespace UnityEngine
             MainThreadCheck.Check("SetActive");
             ThrowIfDestroyed();
             if (m_IsActive == value) return;
+            bool wasActive = ActiveInHierarchyNoThrow;
+            m_IsActive = value;
+            UnityEditor.EditorUtility.MarkObjectDirty(this);
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
                 Debug.LogError("GameObject is already being activated or deactivated.", this);
                 return;
             }
-            bool wasActive = ActiveInHierarchyNoThrow;
-            m_IsActive = value;
-            UnityEditor.EditorUtility.MarkObjectDirty(this);
             bool isActive = ActiveInHierarchyNoThrow;
             if (wasActive != isActive)
                 Lifecycle.OnHierarchyActiveChanged(this, isActive);
