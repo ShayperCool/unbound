@@ -14,7 +14,8 @@ public static class ProbeRunner
     static ProbeRunner()
     {
         if (Environment.GetEnvironmentVariable("GAMEPAD_PROBE_OUT") == null || UnityEngine.Application.isBatchMode || EditorApplication.isPlayingOrWillChangePlaymode) return;
-        if (Environment.GetEnvironmentVariable("GAMEPAD_RUMBLE_JOYSTICK") == "macos-pen") return;
+        var extra = Environment.GetEnvironmentVariable("GAMEPAD_RUMBLE_JOYSTICK");
+        if (extra != null && extra.StartsWith("macos-pen", StringComparison.Ordinal)) return;
         if (SessionState.GetBool("GamepadProbe.started", false)) return;
         EditorApplication.delayCall += () =>
         {
@@ -29,8 +30,11 @@ public static class ProbeRunner
         PlayerSettings.runInBackground = true;
         UnityEngine.Application.runInBackground = true;
         EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity");
-        PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
-        PlayModeWindow.SetPlayModeFocused(true);
+        if (!UnityEngine.Application.isBatchMode)
+        {
+            PlayModeWindow.SetViewType(PlayModeWindow.PlayModeViewTypes.GameView);
+            PlayModeWindow.SetPlayModeFocused(true);
+        }
         EditorApplication.isPaused = false;
         EditorApplication.EnterPlaymode();
     }

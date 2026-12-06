@@ -148,8 +148,49 @@ def compare(reference, unbound):
             out = [r for r in out if "event" not in r]
         return out
 
+    # On macOS 6000.0 (measured in tests/projects/gamepad macos_pen.py), the native input layer
+    # also reports the built-in OSX Pen device (id 3, stateSize 52, RSET=1, SoftReset on Play
+    # mode entry) while Mouse/Keyboard stay as measured on Linux. When comparing against the Linux
+    # reference on macOS, assert those exact measured Pen records rather than ignoring them.
+    macos_pen_overlay = sys.platform == "darwin" and not any(
+        r.get("k") == "device" and r.get("name") == "Pen" for r in reference
+    )
+    macos_pen_device = {
+        "k": "device",
+        "id": 3,
+        "name": "Pen",
+        "layout": "Pen",
+        "native": True,
+        "description": "{\n    \"interface\": \"OSX\",\n    \"type\": \"Pen\",\n    \"product\": \"\",\n    \"serial\": \"\",\n    \"version\": \"\",\n    \"manufacturer\": \"\",\n    \"capabilities\": \"\"\n}",
+        "usages": "",
+        "canRunInBackground": False,
+        "enabled": True,
+        "updateBeforeRender": False,
+        "stateSize": 52,
+    }
+    macos_pen_ioctls = [
+        {"k": "ioctl", "device": "Pen", "type": "QENB", "result": -1, "payload": "false"},
+        {"k": "ioctl", "device": "Pen", "type": "QRIB", "result": -1, "payload": "false"},
+        {"k": "ioctl", "device": "Pen", "type": "KBLT", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "DIMS", "result": -1, "payload": "[0,0]"},
+        {"k": "ioctl", "device": "Pen", "type": "SMPL", "result": -1, "payload": "0"},
+        {"k": "ioctl", "device": "Pen", "type": "EWPS", "result": -1, "payload": "[100,100]"},
+        {"k": "ioctl", "device": "Pen", "type": "SYNC", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "ZZZZ", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "IMEM", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "IMEM-off", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "IMEP", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "ENBL", "result": -1, "payload": ""},
+        {"k": "ioctl", "device": "Pen", "type": "RSET", "result": 1, "payload": ""},
+    ]
+
     for kind in STARTUP:
         a = startup(reference, kind)
+        if macos_pen_overlay:
+            if kind == "device":
+                a = a + [macos_pen_device]
+            elif kind == "ioctl":
+                a = a + macos_pen_ioctls
         b = startup(unbound, kind)
         if a != b:
             for x, y in zip(a + [None] * len(b), b + [None] * len(a)):
@@ -161,6 +202,11 @@ def compare(reference, unbound):
         kinds = ("update", "lateUpdate", "deviceChange", "playMode", "selected", "ui")
         return [strip(r, ()) for r in records if r["k"] in kinds and r["f"] <= 2]
     a, b = first_frames(reference), first_frames(unbound)
+    if macos_pen_overlay:
+        kb_reset = {"f": 1, "k": "deviceChange", "device": "Keyboard", "change": "HardReset"}
+        if kb_reset in a:
+            idx = a.index(kb_reset) + 1
+            a = a[:idx] + [{"f": 1, "k": "deviceChange", "device": "Pen", "change": "SoftReset"}] + a[idx:]
     if a != b:
         problems.append(f"first frames: Editor {json.dumps(a)} / Unbound {json.dumps(b)}")
     for name, records in (("Editor", reference), ("Unbound", unbound)):

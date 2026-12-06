@@ -1,14 +1,19 @@
 {
   "exclusive": true,
   "engine_paths": [
+    "crates/unbound-app/src/host_pen.rs",
+    "crates/unbound-app/src/lib.rs",
+    "crates/unbound-runtime/src/game.rs",
     "crates/unbound-runtime/src/gamepads.rs",
     "crates/unbound-runtime/src/config.rs",
+    "crates/unbound/src/commands.rs",
     "managed/Unbound.Host/Game.cs",
     "managed/UnityEngine/Input/Gamepads.cs",
     "managed/UnityEngine/Input/LegacyPen.cs",
     "managed/UnityEngine/Input/InputForUI/InputManagerProvider.cs",
     "managed/UnityEngine/Input/NativeInput.cs",
     "managed/UnityEngine/Core/Input.cs",
-    "managed/UnityEngine/Runtime/Compat.cs"
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs"
   ]
 }

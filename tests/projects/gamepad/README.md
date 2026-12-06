@@ -91,21 +91,41 @@ returns `default(PenData)`, `ResetPenEvents`/`ClearLastPenContactEvent` are sile
 five enforce the main thread, and the virtual stylus produces no `Pen` or `Joystick` devices.
 Reference: `Reference/unity-6000.0.71f1/linux-pen.jsonl`.
 
-## macOS legacy pen input
+## macOS pen input (legacy and Input System)
 
-`macos_pen.py` records and checks macOS Unity 6000.0.71f1 behavior for legacy pen APIs
-(`Input.penEventCount`, `Input.GetPenEvent`, `Input.GetLastPenContactEvent`,
-`Input.ResetPenEvents`, `Input.ClearLastPenContactEvent`, `Input.stylusTouchSupported`,
-`Input.touchPressureSupported`), main-thread enforcement on all seven APIs, live synthetic Cocoa
-tablet press/drag/release events (timestamped `NSEvent` with `NSEventSubtypeTabletPoint`,
-`windowNumber` targeting the Game view / window, pressure, and tilt, verified via positive
-`downReceived` / `upReceived` receipt on both the Editor and Unbound), and repeated calls after
-`ResetPenEvents`/`ClearLastPenContactEvent`. On macOS Unity 6000.0.71f1 (two byte-identical
-windowed macOS Editor captures), legacy pen APIs deliver no events even during and after received
-tablet contact and release: `penEventCount` is 0, `GetPenEvent` throws
-`ArgumentException("Invalid pen event index.")` for any index (`-1`, `0`, `1`, `int.MaxValue`),
-`GetLastPenContactEvent` returns `default(PenData)`, `ResetPenEvents` and
-`ClearLastPenContactEvent` are silent no-ops, `stylusTouchSupported` and `touchPressureSupported`
-are `false`, and all seven enforce the main thread with `UnityException`. (Input System `Pen`
-device enumeration on macOS is separate from the legacy pen APIs and remains unmeasured.)
-Reference: `Reference/unity-6000.0.71f1/macos-pen.jsonl`.
+`macos_pen.py` records and checks five macOS Unity 6000.0.71f1 profiles (each published from two
+independent byte-identical macOS Editor captures):
+
+- `legacy` (`Reference/unity-6000.0.71f1/macos-pen.jsonl`, windowed, `activeInputHandler == 2`):
+  legacy pen APIs (`Input.penEventCount`, `Input.GetPenEvent`, `Input.GetLastPenContactEvent`,
+  `Input.ResetPenEvents`, `Input.ClearLastPenContactEvent`, `Input.stylusTouchSupported`,
+  `Input.touchPressureSupported`), main-thread enforcement on all seven APIs, live synthetic Cocoa
+  tablet press/drag/release events (`NSEventSubtypeTabletPoint`, verified via positive
+  `downReceived` / `upReceived` receipt on both the Editor and Unbound), and repeated calls after
+  `ResetPenEvents`/`ClearLastPenContactEvent`. Legacy pen APIs deliver no events even during and
+  after received tablet contact and release: `penEventCount` is 0, `GetPenEvent` throws
+  `ArgumentException("Invalid pen event index.")` for any index (`-1`, `0`, `1`, `int.MaxValue`),
+  `GetLastPenContactEvent` returns `default(PenData)`, `ResetPenEvents`/`ClearLastPenContactEvent`
+  are silent no-ops, `stylusTouchSupported`/`touchPressureSupported` are `false`, and all seven
+  enforce the main thread with `UnityException`.
+- `inputsystem` (`Reference/unity-6000.0.71f1/macos-pen-inputsystem.jsonl`, windowed,
+  `activeInputHandler == 1`): Input System `Pen` device enumeration (`id: 3`, `name/layout: "Pen"`,
+  `interface: "OSX"`, `deviceClass: "Pen"`, `format: "PEN "`, `sizeInBits: 416`, `controls: 28`,
+  `Pen.current != null`, `InputSystem.ListEnabledActions()` bindings on `<Pen>/*`), device IOCTLs
+  (`RequestResetCommand` `'RSET'` returns `1`; `QENB`/`QRIB`/`SYNC`/`ENBL`/`DIMS`/`ZZZZ` return
+  `-1`), all seven legacy pen APIs under `activeInputHandler == 1` (none throw
+  `InvalidOperationException`, zero logs, all seven enforce the main thread; controls
+  `Input.GetMouseButton(0)` and `Input.mousePosition` throw `InvalidOperationException` on the
+  main thread and `UnityException` on worker threads), and live posted Cocoa tablet events
+  (`NSEventTypeTabletProximity` enter/leave for pen and eraser, `NSEventSubtypeTabletPoint` tip,
+  barrel1/barrel2, pressure, tilt with negated Y, rotation normalized by `/ 360.0` to `twist`,
+  scaled `delta` `(dx * 0.25, dy * -0.25)` resetting to `[0, 0]` on the next frame, eraser routing,
+  `'RSET'` clearing both state and eraser mode, and post-`'RSET'` tip routing).
+- `batch-h1` (`Reference/unity-6000.0.71f1/macos-pen-batch-h1.jsonl`, `-batchmode`,
+  `activeInputHandler == 1`), `legacy-only` (`macos-pen-legacy-only.jsonl`, `-batchmode`,
+  `activeInputHandler == 0`), and `both-batch` (`macos-pen-both-batch.jsonl`, `-batchmode`,
+  `activeInputHandler == 2`): confirm `Pen` is enumerated in `-batchmode` under
+  `activeInputHandler == 1` and `2`, absent (`0` Input System devices, `Pen.current == null`)
+  under `activeInputHandler == 0`, and that all seven legacy pen APIs behave identically across
+  all three `activeInputHandler` settings while `Input.GetMouseButton(0)`/`Input.mousePosition`
+  refuse only under `activeInputHandler == 1`.

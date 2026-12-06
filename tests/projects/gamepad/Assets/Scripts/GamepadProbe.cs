@@ -10,6 +10,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Controls;
 using UnityEngine.InputSystem.EnhancedTouch;
 using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.InputSystem.Utilities;
 
 /// <summary>
 /// A gamepad as the Editor sees one: a virtual Xbox 360 pad made through Linux's uinput (by this
@@ -257,6 +258,7 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacCG)] static extern uint CGMainDisplayID();
     [DllImport(MacCG)] static extern MacCGRect CGDisplayBounds(uint display);
     [DllImport(MacCG)] static extern IntPtr CGEventCreateMouseEvent(IntPtr source, uint mouseType, MacCGPoint pos, uint mouseButton);
+    [DllImport(MacCG)] static extern void CGEventSetType(IntPtr ev, uint type);
     [DllImport(MacCG)] static extern void CGEventSetTimestamp(IntPtr ev, ulong timestamp);
     [DllImport(MacCG)] static extern void CGEventSetIntegerValueField(IntPtr ev, uint field, long value);
     [DllImport(MacCG)] static extern void CGEventSetDoubleValueField(IntPtr ev, uint field, double value);
@@ -265,6 +267,7 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacObjC)] static extern IntPtr sel_registerName(string name);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtr(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrPtr(IntPtr obj, IntPtr sel, IntPtr a1);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern void MacSendVoidPtrBool(IntPtr obj, IntPtr sel, IntPtr a1, [MarshalAs(UnmanagedType.I1)] bool a2);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern IntPtr MacSendPtrPoint(IntPtr obj, IntPtr sel, MacCGPoint a1);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGPoint MacSendPoint(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGPoint MacSendPointPointPtr(IntPtr obj, IntPtr sel, MacCGPoint a1, IntPtr a2);
@@ -272,12 +275,15 @@ public class GamepadProbe : MonoBehaviour
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern ulong MacSendULong(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern long MacSendLong(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern short MacSendShort(IntPtr obj, IntPtr sel);
+    [DllImport(MacObjC, EntryPoint = "objc_msgSend")] [return: MarshalAs(UnmanagedType.I1)] static extern bool MacSendBool(IntPtr obj, IntPtr sel);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] [return: MarshalAs(UnmanagedType.I1)] static extern bool MacSendBoolPtr(IntPtr obj, IntPtr sel, IntPtr a1);
     [DllImport("/usr/lib/libSystem.B.dylib")] static extern ulong clock_gettime_nsec_np(int clockId);
     [DllImport(MacObjC, EntryPoint = "objc_msgSend")] static extern MacCGRect MacSendRect(IntPtr obj, IntPtr sel);
 
     bool m_MacDownReceived;
     bool m_MacUpReceived;
+    InputAction[] m_PenActions;
+    Vector2 m_PenPeakDelta;
 
     void OnGUI()
     {
@@ -495,6 +501,286 @@ public class GamepadProbe : MonoBehaviour
                 Record("complete", "\"ok\":true");
                 Finish("macos-pen.jsonl");
                 break;
+        }
+    }
+
+    static bool PostMacTabletProximity(bool entering, int pointingDeviceType)
+    {
+        IntPtr nsAppClass = objc_getClass("NSApplication");
+        IntPtr nsEventClass = objc_getClass("NSEvent");
+        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
+        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
+        if (nsApp == IntPtr.Zero) return false;
+        double screenH = CGDisplayBounds(CGMainDisplayID()).H;
+        if (!TryFindMacTargetWindow(nsApp, screenH, out IntPtr win, out MacCGPoint basePt)) return false;
+        long winNum = MacSendLong(win, sel_registerName("windowNumber"));
+        if (winNum <= 0) return false;
+        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, 5, basePt, 0);
+        if (cgEv == IntPtr.Zero) return false;
+        try
+        {
+            CGEventSetType(cgEv, 24); // kCGEventTabletProximity
+            CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
+            CGEventSetIntegerValueField(cgEv, 51, winNum);
+            CGEventSetIntegerValueField(cgEv, 38, entering ? 1 : 0); // kCGTabletProximityEventEnterProximity
+            CGEventSetIntegerValueField(cgEv, 37, pointingDeviceType); // kCGTabletProximityEventPointerType
+            IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
+            if (nsEv == IntPtr.Zero) return false;
+            if (MacSendULong(nsEv, sel_registerName("type")) != 24) return false;
+            if (MacSendBool(nsEv, sel_registerName("isEnteringProximity")) != entering) return false;
+            if ((int)MacSendULong(nsEv, sel_registerName("pointingDeviceType")) != pointingDeviceType) return false;
+            MacSendVoidPtrBool(nsApp, sel_registerName("postEvent:atStart:"), nsEv, false);
+            return true;
+        }
+        finally { CFRelease(cgEv); }
+    }
+
+    static bool PostMacTabletPoint(int buttons, double pressure, double tiltX, double tiltY, double rotation, double dx, double dy)
+    {
+        IntPtr nsAppClass = objc_getClass("NSApplication");
+        IntPtr nsEventClass = objc_getClass("NSEvent");
+        if (nsAppClass == IntPtr.Zero || nsEventClass == IntPtr.Zero) return false;
+        IntPtr nsApp = MacSendPtr(nsAppClass, sel_registerName("sharedApplication"));
+        if (nsApp == IntPtr.Zero) return false;
+        double screenH = CGDisplayBounds(CGMainDisplayID()).H;
+        if (!TryFindMacTargetWindow(nsApp, screenH, out IntPtr win, out MacCGPoint basePt)) return false;
+        long winNum = MacSendLong(win, sel_registerName("windowNumber"));
+        if (winNum <= 0) return false;
+        IntPtr cgEv = CGEventCreateMouseEvent(IntPtr.Zero, 5 /*MouseMoved*/, basePt, 0);
+        if (cgEv == IntPtr.Zero) return false;
+        try
+        {
+            CGEventSetTimestamp(cgEv, clock_gettime_nsec_np(8));
+            CGEventSetIntegerValueField(cgEv, 51, winNum);
+            CGEventSetIntegerValueField(cgEv, 7, 1);         // kCGEventMouseSubtypeTabletPoint
+            CGEventSetIntegerValueField(cgEv, 4, (long)dx);  // kCGMouseEventDeltaX
+            CGEventSetIntegerValueField(cgEv, 5, (long)dy);  // kCGMouseEventDeltaY
+            CGEventSetIntegerValueField(cgEv, 18, buttons);  // kCGTabletEventPointButtons
+            CGEventSetDoubleValueField(cgEv, 19, pressure);  // kCGTabletEventPointPressure
+            CGEventSetDoubleValueField(cgEv, 20, tiltX);     // kCGTabletEventTiltX
+            CGEventSetDoubleValueField(cgEv, 21, tiltY);     // kCGTabletEventTiltY
+            CGEventSetDoubleValueField(cgEv, 22, rotation);  // kCGTabletEventRotation
+            IntPtr nsEv = MacSendPtrPtr(nsEventClass, sel_registerName("eventWithCGEvent:"), cgEv);
+            if (nsEv == IntPtr.Zero) return false;
+            if (MacSendShort(nsEv, sel_registerName("subtype")) != 1) return false;
+            MacSendVoidPtrBool(nsApp, sel_registerName("postEvent:atStart:"), nsEv, false);
+            return true;
+        }
+        finally { CFRelease(cgEv); }
+    }
+
+    void EnsurePenActions()
+    {
+        if (m_PenActions != null) return;
+        m_PenActions = new[]
+        {
+            new InputAction("PenTip", binding: "<Pen>/tip"),
+            new InputAction("PenPressure", binding: "<Pen>/pressure"),
+            new InputAction("PenTilt", binding: "<Pen>/tilt"),
+            new InputAction("PenTwist", binding: "<Pen>/twist"),
+            new InputAction("PenEraser", binding: "<Pen>/eraser"),
+            new InputAction("PenBarrel1", binding: "<Pen>/barrel1"),
+            new InputAction("PenInRange", binding: "<Pen>/inRange"),
+        };
+        foreach (var a in m_PenActions) a.Enable();
+    }
+
+    static string PenDescriptorJson(Pen pen, bool includeEnabled)
+    {
+        if (pen == null) return "null";
+        var d = pen.description;
+        var enabledPart = includeEnabled ? $",\"enabled\":{B(pen.enabled)}" : "";
+        return $"{{\"id\":{pen.deviceId},\"name\":{J(pen.name)},\"layout\":{J(pen.layout)},\"type\":{J(pen.GetType().FullName)}," +
+               $"\"native\":{B(pen.native)},\"interface\":{J(d.interfaceName)},\"deviceClass\":{J(d.deviceClass)}," +
+               $"\"product\":{J(d.product)},\"manufacturer\":{J(d.manufacturer)},\"version\":{J(d.version)}," +
+               $"\"serial\":{J(d.serial)},\"capabilities\":{J(d.capabilities)},\"usages\":{J(string.Join(",", pen.usages))}," +
+               $"\"canRunInBackground\":{B(pen.canRunInBackground)}{enabledPart}," +
+               $"\"updateBeforeRender\":{B(pen.updateBeforeRender)},\"format\":{J(pen.stateBlock.format.ToString())}," +
+               $"\"sizeInBits\":{pen.stateBlock.sizeInBits},\"controls\":{pen.allControls.Count}}}";
+    }
+
+    void RecordMacPenDiscoveryAndLegacy(bool includeEnabled, bool recordDeviceCount)
+    {
+        EnsurePenActions();
+        var pen = Pen.current;
+        int penCount = InputSystem.devices.Count(d => d is Pen);
+        var enabledActions = string.Join(",", InputSystem.ListEnabledActions()
+            .Where(a => a.name != null && a.name.StartsWith("Pen", StringComparison.Ordinal))
+            .OrderBy(a => a.name, StringComparer.Ordinal)
+            .Select(a => J(a.name + ":" + a.bindings.Count)));
+        var devCountPart = recordDeviceCount ? $"\"deviceCount\":{InputSystem.devices.Count}," : "";
+        Record("pen-discovery",
+            $"{devCountPart}\"penCount\":{penCount},\"penCurrent\":{B(pen != null)}," +
+            $"\"pen\":{PenDescriptorJson(pen, includeEnabled)},\"enabledActions\":[{enabledActions}]");
+
+        if (pen != null)
+        {
+            var qenb = QueryEnabledStateCommand.Create();
+            var qrib = QueryCanRunInBackground.Create();
+            var sync = RequestSyncCommand.Create();
+            var enbl = EnableDeviceCommand.Create();
+            var rset = RequestResetCommand.Create();
+            var dims = QueryDimensionsCommand.Create();
+            var zzzz = new InputDeviceCommand(new FourCC('Z', 'Z', 'Z', 'Z'), 0);
+            Record("pen-ioctls",
+                $"\"QENB\":{pen.ExecuteCommand(ref qenb)},\"QRIB\":{pen.ExecuteCommand(ref qrib)}," +
+                $"\"SYNC\":{pen.ExecuteCommand(ref sync)},\"ENBL\":{pen.ExecuteCommand(ref enbl)}," +
+                $"\"RSET\":{pen.ExecuteCommand(ref rset)},\"DIMS\":{pen.ExecuteCommand(ref dims)}," +
+                $"\"ZZZZ\":{pen.ExecuteCommand(ref zzzz)}");
+        }
+
+        var logs = new List<string>();
+        Application.LogCallback cb = (cond, _, type) => logs.Add(type + ":" + cond);
+        Application.logMessageReceived += cb;
+        int count = -1;
+        PenData last = default;
+        string cCount, get0, getNeg, get1, getMax, cLast, reset, clear, cStylus, cPressure, cMouseBtn, cMousePos;
+        bool stylusTouch = false, touchPressure = false;
+        try
+        {
+            cCount = TryCall(() => { count = Input.penEventCount; });
+            get0 = TryCall(() => { _ = Input.GetPenEvent(0); });
+            getNeg = TryCall(() => { _ = Input.GetPenEvent(-1); });
+            get1 = TryCall(() => { _ = Input.GetPenEvent(1); });
+            getMax = TryCall(() => { _ = Input.GetPenEvent(int.MaxValue); });
+            cLast = TryCall(() => { last = Input.GetLastPenContactEvent(); });
+            reset = TryCall(() => Input.ResetPenEvents());
+            clear = TryCall(() => Input.ClearLastPenContactEvent());
+            cStylus = TryCall(() => { stylusTouch = Input.stylusTouchSupported; });
+            cPressure = TryCall(() => { touchPressure = Input.touchPressureSupported; });
+            cMouseBtn = TryCall(() => { _ = Input.GetMouseButton(0); });
+            cMousePos = TryCall(() => { _ = Input.mousePosition; });
+        }
+        finally { Application.logMessageReceived -= cb; }
+
+        Record("legacy-main",
+            $"\"countCall\":{J(cCount)},\"count\":{count},\"get0\":{J(get0)},\"getNeg\":{J(getNeg)},\"get1\":{J(get1)},\"getMax\":{J(getMax)}," +
+            $"\"lastCall\":{J(cLast)},\"last\":{PenDataJson(last)},\"reset\":{J(reset)},\"clear\":{J(clear)}," +
+            $"\"stylusCall\":{J(cStylus)},\"stylusTouch\":{B(stylusTouch)},\"pressureCall\":{J(cPressure)},\"touchPressure\":{B(touchPressure)}," +
+            $"\"mouseBtn\":{J(cMouseBtn)},\"mousePos\":{J(cMousePos)},\"logs\":[{string.Join(",", logs.Select(J))}]");
+
+        Record("legacy-worker",
+            $"\"workerCount\":{J(WorkerCall(() => { _ = Input.penEventCount; }))}," +
+            $"\"workerGet0\":{J(WorkerCall(() => { _ = Input.GetPenEvent(0); }))}," +
+            $"\"workerLast\":{J(WorkerCall(() => { _ = Input.GetLastPenContactEvent(); }))}," +
+            $"\"workerReset\":{J(WorkerCall(() => Input.ResetPenEvents()))}," +
+            $"\"workerClear\":{J(WorkerCall(() => Input.ClearLastPenContactEvent()))}," +
+            $"\"workerStylusTouch\":{J(WorkerCall(() => { _ = Input.stylusTouchSupported; }))}," +
+            $"\"workerTouchPressure\":{J(WorkerCall(() => { _ = Input.touchPressureSupported; }))}," +
+            $"\"workerMousePos\":{J(WorkerCall(() => { _ = Input.mousePosition; }))}");
+    }
+
+    string MacPenStateSnapshot(bool recordPeakDelta)
+    {
+        var pen = Pen.current;
+        if (pen == null) return "null";
+        var mouse = Mouse.current;
+        var pos = pen.position.ReadValue();
+        var delta = pen.delta.ReadValue();
+        var tilt = pen.tilt.ReadValue();
+        var peakPart = recordPeakDelta ? $"\"peakDelta\":[{F(m_PenPeakDelta.x)},{F(m_PenPeakDelta.y)}]," : "";
+        return $"{{\"posChanged\":{B(pos != Vector2.zero)},\"posZero\":{B(pos == Vector2.zero)},{peakPart}" +
+               $"\"settledDelta\":[{F(delta.x)},{F(delta.y)}],\"tilt\":[{F(tilt.x)},{F(tilt.y)}]," +
+               $"\"pressure\":{F(pen.pressure.ReadValue())},\"twist\":{F(pen.twist.ReadValue())}," +
+               $"\"tip\":{B(pen.tip.isPressed)},\"press\":{B(pen.press.isPressed)},\"eraser\":{B(pen.eraser.isPressed)}," +
+               $"\"inRange\":{B(pen.inRange.isPressed)},\"b1\":{B(pen.firstBarrelButton.isPressed)},\"b2\":{B(pen.secondBarrelButton.isPressed)}," +
+               $"\"actionTip\":{B(m_PenActions[0].IsPressed())},\"actionPressure\":{F(m_PenActions[1].ReadValue<float>())}," +
+               $"\"mouseLeft\":{B(mouse != null && mouse.leftButton.isPressed)}," +
+               $"\"legacyCount\":{Input.penEventCount},\"legacyLast\":{PenDataJson(Input.GetLastPenContactEvent())}}}";
+    }
+
+    void MacPenInputSystemStep()
+    {
+        var curPen = Pen.current;
+        if (curPen != null)
+        {
+            var d = curPen.delta.ReadValue();
+            if (d != Vector2.zero) m_PenPeakDelta = d;
+        }
+        switch (m_Frame)
+        {
+            case 3:
+                RecordMacPenDiscoveryAndLegacy(includeEnabled: true, recordDeviceCount: false);
+                break;
+            case 6:
+                m_PenPeakDelta = Vector2.zero;
+                Record("ev-prox-in", $"\"ok\":{B(PostMacTabletProximity(true, 1))}");
+                break;
+            case 9:
+                Record("state-prox-in", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 10:
+                m_PenPeakDelta = Vector2.zero;
+                Record("ev-tip-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.75, 0.25, -0.5, 90.0, 8, -4))}");
+                break;
+            case 13:
+                Record("state-tip-down", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: true)}");
+                break;
+            case 14:
+                m_PenPeakDelta = Vector2.zero;
+                Record("ev-barrel", $"\"ok\":{B(PostMacTabletPoint(7, 0.5, -0.25, 0.5, 180.0, 4, 4))}");
+                break;
+            case 17:
+                Record("state-barrel", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: true)}");
+                break;
+            case 18:
+                m_PenPeakDelta = Vector2.zero;
+                Record("ev-tip-up", $"\"ok\":{B(PostMacTabletPoint(0, 0.0, 0.0, 0.0, 0.0, 0, 0))}");
+                break;
+            case 21:
+                Record("state-tip-up", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 22:
+                Record("ev-eraser-prox", $"\"ok\":{B(PostMacTabletProximity(true, 3))}");
+                break;
+            case 25:
+                Record("ev-eraser-down", $"\"ok\":{B(PostMacTabletPoint(1, 0.6, 0.1, 0.2, 270.0, 0, 0))}");
+                break;
+            case 28:
+                Record("state-eraser-down", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 29:
+                Record("ev-prox-out", $"\"ok\":{B(PostMacTabletProximity(false, 3))}");
+                break;
+            case 32:
+                Record("state-prox-out", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 33:
+            {
+                long rc = -99;
+                if (Pen.current != null)
+                {
+                    var rset = RequestResetCommand.Create();
+                    rc = Pen.current.ExecuteCommand(ref rset);
+                }
+                Record("ev-rset", $"\"rc\":{rc}");
+                break;
+            }
+            case 36:
+                Record("state-after-rset", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 37:
+                m_PenPeakDelta = Vector2.zero;
+                Record("ev-post-rset-tip", $"\"ok\":{B(PostMacTabletPoint(1, 0.5, 0.0, 0.0, 0.0, 0, 0))}");
+                break;
+            case 40:
+                Record("state-post-rset-tip", $"\"pen\":{MacPenStateSnapshot(recordPeakDelta: false)}");
+                break;
+            case 42:
+                Record("complete", "\"ok\":true");
+                Finish("macos-pen-inputsystem.jsonl");
+                break;
+        }
+    }
+
+    void MacPenBatchStep(string outFile, bool recordDeviceCount)
+    {
+        if (m_Frame == 3)
+            RecordMacPenDiscoveryAndLegacy(includeEnabled: false, recordDeviceCount: recordDeviceCount);
+        else if (m_Frame == 5)
+        {
+            Record("complete", "\"ok\":true");
+            Finish(outFile);
         }
     }
 
@@ -1112,6 +1398,10 @@ public class GamepadProbe : MonoBehaviour
             else if (s_ExtraProbe == "joystick") RichJoystickStep();
             else if (s_ExtraProbe == "pen") PenStep();
             else if (s_ExtraProbe == "macos-pen") MacPenStep();
+            else if (s_ExtraProbe == "macos-pen-inputsystem") MacPenInputSystemStep();
+            else if (s_ExtraProbe == "macos-pen-batch-h1") MacPenBatchStep("macos-pen-batch-h1.jsonl", recordDeviceCount: false);
+            else if (s_ExtraProbe == "macos-pen-legacy-only") MacPenBatchStep("macos-pen-legacy-only.jsonl", recordDeviceCount: true);
+            else if (s_ExtraProbe == "macos-pen-both-batch") MacPenBatchStep("macos-pen-both-batch.jsonl", recordDeviceCount: false);
             return;
         }
         if (s_HatProbe != null)
