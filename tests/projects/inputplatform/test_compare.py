@@ -53,6 +53,32 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(any('clipboard.clear' in e for e in errors))
         self.assertTrue(any('clipboard.nontext' in e for e in errors))
 
+    def test_macos_clipboard_restore_preserves_newer_external_copy(self):
+        import macos_clipboard
+
+        restored = []
+        self.assertTrue(
+            macos_clipboard.restore_if_unchanged(
+                [('public.utf8-plain-text', b'before')],
+                expected_change_count=42,
+                get_change_count=lambda: 42,
+                restore=lambda s: restored.append(s),
+            )
+        )
+        self.assertEqual(1, len(restored))
+
+        # If another process copied after the probe's final write, changeCount advances and we must not overwrite it.
+        restored.clear()
+        self.assertFalse(
+            macos_clipboard.restore_if_unchanged(
+                [('public.utf8-plain-text', b'before')],
+                expected_change_count=42,
+                get_change_count=lambda: 43,
+                restore=lambda s: restored.append(s),
+            )
+        )
+        self.assertEqual([], restored)
+
 
 if __name__ == '__main__':
     unittest.main()
