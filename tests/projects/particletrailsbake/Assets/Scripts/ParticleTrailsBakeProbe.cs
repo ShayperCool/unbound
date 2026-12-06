@@ -1225,13 +1225,15 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             }
         }
 
-        // 2h2. Small, large, and extreme anisotropic Hierarchy scales on Local-aligned Mesh
+        // 2h2. Small, large, and extreme anisotropic Hierarchy scales on Local-aligned Mesh (both sides of singular cutoff + rotated child under collapsed parent)
         foreach (var (sTag, sVec) in new[]
         {
             ("0001", new Vector3(0.001f, 0.001f, 0.001f)),
             ("00003", new Vector3(0.0003f, 0.0003f, 0.0003f)),
             ("200000", new Vector3(200000f, 200000f, 200000f)),
             ("anisoTiny", new Vector3(1e-13f, 1f, 0.5f)),
+            ("anisoDrop5e7", new Vector3(5e-7f, 1f, 0.5f)),
+            ("anisoKeep7e7", new Vector3(7e-7f, 1f, 0.5f)),
             ("anisoHuge", new Vector3(1e15f, 1f, 0.5f)),
         })
         {
@@ -1251,6 +1253,35 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             RecordMesh("bakemesh.smallScale.Local.Hierarchy." + sTag + ".rs", ms, includeTangents: true);
             DestroyImmediate(ms);
             DestroyImmediate(ps.gameObject);
+        }
+
+        foreach (var (rTag, pScale, cScale) in new[]
+        {
+            ("rotParentZero", new Vector3(0f, 1f, 0.5f), Vector3.one),
+            ("rotParentTiny", new Vector3(1e-8f, 1f, 0.5f), Vector3.one),
+            ("rotParentZeroChildScale", new Vector3(0f, 1f, 0.5f), new Vector3(2f, 0.5f, 3f)),
+        })
+        {
+            var pGo = new GameObject("bakemesh_parent_" + rTag);
+            pGo.transform.localScale = pScale;
+            var ps = MakeSystem("bakemesh_child_" + rTag, (s, r) =>
+            {
+                var m = s.main;
+                m.simulationSpace = ParticleSystemSimulationSpace.Local;
+                m.scalingMode = ParticleSystemScalingMode.Hierarchy;
+                r.renderMode = ParticleSystemRenderMode.Mesh;
+                r.mesh = m_Tetra;
+                r.alignment = ParticleSystemRenderSpace.Local;
+            });
+            ps.transform.SetParent(pGo.transform, false);
+            ps.transform.localRotation = Quaternion.Euler(15f, 30f, -25f);
+            ps.transform.localScale = cScale;
+            Emit(ps, Vector3.zero, Vector3.zero, size: 1f, seed: 423u);
+            var ms = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeMesh(ms, m_AltCam, ParticleSystemBakeMeshOptions.BakeRotationAndScale);
+            RecordMesh("bakemesh.smallScale.Local.Hierarchy." + rTag + ".rs", ms, includeTangents: true);
+            DestroyImmediate(ms);
+            DestroyImmediate(pGo);
         }
 
         // 2i. VerticalBillboard & Billboard with camera pointing away (depth <= 0) vs facing camera
