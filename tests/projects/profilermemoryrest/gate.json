@@ -1,0 +1,27 @@
+{
+  "commands": [
+    "python3 tests/projects/profilermemoryrest/run.py gate --release 6000.0.71f1"
+  ],
+  "summary": "profilermemoryrest (?:metal|opengl|vulkan): .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/AssetImporters.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/Material.Profiler.cs",
+    "managed/UnityEngine/Graphics/Material.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Graphics/ShaderLab.cs",
+    "managed/UnityEngine/Graphics/Sprite.cs",
+    "managed/UnityEngine/Graphics/Srp/Keywords.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
+    "managed/UnityEngine/Profiling/MemorySizes.cs",
+    "managed/UnityEngine/Profiling/Profiling.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/U2D/SpriteDataAccess.cs",
+    "tests/projects/formatmapping/Assets/Scenes/",
+    "tests/projects/formatmapping/Assets/Scenes.meta",
+    "tests/projects/formatmapping/Packages/",
+    "tests/projects/formatmapping/ProjectSettings/"
+  ]
+}
