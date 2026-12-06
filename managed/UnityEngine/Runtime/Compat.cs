@@ -47,6 +47,12 @@ namespace Unbound.Runtime
         /// release families keep the prior unmeasured behaviour.</summary>
         internal static bool MacWarpCursorMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>macOS 6000.0.71f1 IME parity (tests/projects/macime):
+        /// Carbon TIS input-source selection, NSTextInputClient composition/commit/cancel,
+        /// Input System IME events/commands, and main-thread enforcement. Other platforms and
+        /// release families keep the prior unmeasured behavior.</summary>
+        internal static bool MacImeMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 

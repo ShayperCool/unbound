@@ -28,6 +28,8 @@ namespace Unbound.Runtime
         // Event types and state formats (FourCCs, as the package reads them).
         const int StateEventType = 0x53544154; // 'STAT'
         const int TextEventType = 0x54455854; // 'TEXT'
+        const int ImeCompositionEventType = 0x494D4553; // 'IMES'
+        const int ImeCharBufferSize = 64;
         const int ConfigurationEventType = 0x44434647; // 'DCFG'
         const int KeyboardFormat = 0x4B455953; // 'KEYS'
         const int MouseFormat = 0x4D4F5553; // 'MOUS'
@@ -47,6 +49,10 @@ namespace Unbound.Runtime
         const long GenericSuccess = 1;
         const int KeyboardLayoutCommand = 0x4B424C54; // 'KBLT'
         const int KeyNameCommand = 0x4B594346; // 'KYCF'
+        // Keyboard.SetIMEEnabled: a single byte payload.
+        const int EnableImeCompositionCommand = 0x494D454D; // 'IMEM'
+        // Keyboard.SetIMECursorPosition: a Vector2 payload.
+        const int SetImeCursorPositionCommand = 0x494D4550; // 'IMEP'
         // Mouse.WarpCursorPosition: a Vector2 payload, the position in player window space.
         const int WarpMousePositionCommand = 0x57504D53; // 'WPMS'
         // Gamepad dual-motor rumble: two floats (lowFrequency, highFrequency).
@@ -78,6 +84,10 @@ namespace Unbound.Runtime
         static bool s_HaveWindowMouse;
         static Vector2 s_WindowMouse;
         static int s_MouseFrames;
+        // IME state last queued to the Input System keyboard device.
+        static ulong s_ImeVersionSeen = ulong.MaxValue;
+        static bool s_LastImeSelected;
+        static string s_LastImeComposition = "";
 
         sealed class Pad
         {
@@ -240,6 +250,19 @@ namespace Unbound.Runtime
                     *(int*)data = scanCode;
                     return WriteString((byte*)data + 4, sizeInBytes - 4, name) ? GenericSuccess : GenericFailure;
                 }
+                case EnableImeCompositionCommand:
+                {
+                    if (!Compat.MacImeMeasured || sizeInBytes < 1) return GenericFailure;
+                    Input.SetTextFieldInput(((byte*)data)[0] != 0);
+                    return GenericSuccess;
+                }
+                case SetImeCursorPositionCommand:
+                {
+                    if (!Compat.MacImeMeasured || sizeInBytes < 8) return GenericFailure;
+                    var pos = new Vector2(((float*)data)[0], ((float*)data)[1]);
+                    Input.SetCompositionCursorPos(pos, warn: false);
+                    return GenericSuccess;
+                }
                 default:
                     return GenericFailure;
             }
@@ -357,6 +380,7 @@ namespace Unbound.Runtime
             double time = CurrentTime;
             MouseMove(input, time);
             KeyAndButtonEvents(input, time);
+            ImeEvents(input, time);
             MouseButtonsAndWheel(input, time);
             GamepadEvents(time);
         }
@@ -580,6 +604,9 @@ namespace Unbound.Runtime
             Array.Clear(s_HostKeyNames);
             Array.Clear(s_Keys);
             s_MouseButtons = 0;
+            s_ImeVersionSeen = ulong.MaxValue;
+            s_LastImeSelected = false;
+            s_LastImeComposition = "";
             ResetWindowPointer();
             lock (s_Lock)
             {
@@ -726,6 +753,44 @@ namespace Unbound.Runtime
             byte* e = stackalloc byte[size];
             Header(e, TextEventType, size, KeyboardId, time);
             *(int*)(e + EventHeaderSize) = character;
+            QueueEvent((IntPtr)e);
+        }
+
+        // Key.IMESelected occupies bit 111 of KeyboardState (byte 13, bit 7); Input System 1.19
+        // remaps bit 111 to its final synthetic button bit during event preprocessing.
+        const int ImeSelectedBit = 111;
+
+        static void ImeEvents(FrameInput* input, double time)
+        {
+            if (!Compat.MacImeMeasured) return;
+            if (s_ImeVersionSeen == input->ImeVersion) return;
+            s_ImeVersionSeen = input->ImeVersion;
+            bool selected = Input.ImeSelectedInternal;
+            if (selected != s_LastImeSelected)
+            {
+                if (selected) s_Keys[ImeSelectedBit >> 3] |= (byte)(1 << (ImeSelectedBit & 7));
+                else s_Keys[ImeSelectedBit >> 3] &= unchecked((byte)~(1 << (ImeSelectedBit & 7)));
+                s_LastImeSelected = selected;
+                QueueKeyboardState(time);
+            }
+            string composition = Input.CompositionString;
+            if (composition != s_LastImeComposition)
+            {
+                s_LastImeComposition = composition;
+                QueueImeComposition(composition, time);
+            }
+        }
+
+        static void QueueImeComposition(string composition, double time)
+        {
+            const int size = EventHeaderSize + 4 + (ImeCharBufferSize * sizeof(char));
+            byte* e = stackalloc byte[size];
+            new Span<byte>(e, size).Clear();
+            Header(e, ImeCompositionEventType, size, KeyboardId, time);
+            int count = Math.Min(composition.Length, ImeCharBufferSize);
+            *(int*)(e + EventHeaderSize) = count;
+            char* chars = (char*)(e + EventHeaderSize + 4);
+            for (int i = 0; i < count; i++) chars[i] = composition[i];
             QueueEvent((IntPtr)e);
         }
 
