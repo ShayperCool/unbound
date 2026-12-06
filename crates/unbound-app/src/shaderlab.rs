@@ -630,15 +630,18 @@ impl PassInfo {
 /// `excluded.Mixed*`). Scoped to the combinations measured in that fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassDropRule {
-    /// Untagged (no `LightMode` tag) or `Vertex`: excluding this pass rejects the entire SubShader
-    /// (`MixedUntagged`, `MixedVertex`).
+    /// Untagged (no `LightMode` tag) or VertexLit (`Vertex`, `VertexLM`, `VertexLMRGBM`):
+    /// excluding this pass rejects the entire SubShader (`MixedUntagged`, `MixedVertex`,
+    /// `MixedVertexLM`, `MixedVertexLMRGBM`).
     RejectSubShader,
     /// Measured built-in `LightMode`: excluding this pass also drops remaining passes sharing the
-    /// same `mode` bit or the same render `path` bit (`ForwardBase`/`ForwardAdd` in `MixedForward`,
-    /// `ShadowCaster` same-mode siblings in `MixedShadow`/`MixedShadowSibling`).
+    /// same `mode` bit or the same render `path` bit (`ForwardBase`/`ForwardAdd` in `MixedForward`;
+    /// same-mode siblings for `ShadowCaster`, `Always`, `Deferred`, `Meta`, `MotionVectors` in
+    /// `MixedShadow*`/`MixedAlways`/`MixedDeferred`/`MixedMeta`/`MixedMotionVectors`).
     DropModeAndPath { mode: u8, path: u8 },
-    /// Custom/SRP `LightMode` (or unmeasured modes): excluding this pass drops only that pass
-    /// (`MixedSrp`).
+    /// Custom/SRP `LightMode` (including `SRPDefaultUnlit`, `PrepassBase`, `PrepassFinal`, or
+    /// empty `""`): excluding this pass drops only that pass (`MixedSrp`, `MixedSrpDefaultUnlit`,
+    /// `MixedPrepass*`).
     DropPassOnly,
 }
 
@@ -652,7 +655,10 @@ fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
     let Some(mode) = mode else {
         return PassDropRule::RejectSubShader;
     };
-    if mode.eq_ignore_ascii_case("Vertex") {
+    if mode.eq_ignore_ascii_case("Vertex")
+        || mode.eq_ignore_ascii_case("VertexLM")
+        || mode.eq_ignore_ascii_case("VertexLMRGBM")
+    {
         PassDropRule::RejectSubShader
     } else if mode.eq_ignore_ascii_case("ForwardBase") {
         PassDropRule::DropModeAndPath {
@@ -667,6 +673,26 @@ fn pass_drop_rule(pass: &PassInfo) -> PassDropRule {
     } else if mode.eq_ignore_ascii_case("ShadowCaster") {
         PassDropRule::DropModeAndPath {
             mode: 1 << 2,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("Always") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 3,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("Deferred") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 4,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("Meta") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 5,
+            path: 0,
+        }
+    } else if mode.eq_ignore_ascii_case("MotionVectors") {
+        PassDropRule::DropModeAndPath {
+            mode: 1 << 6,
             path: 0,
         }
     } else {
@@ -3115,14 +3141,41 @@ mod tests {
         assert!(lab.subshaders[0].unsupported);
         assert_eq!(names(&lab), ["Sub1"]);
 
-        // Vertex excluded pass rejects the entire SubShader (measured 6000.0).
-        let v = "Shader \"V\" { SubShader { \
-            Pass { Name \"DropV\" Tags { \"LightMode\"=\"Vertex\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
-            Pass { Name \"KeepC\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } \
-            SubShader { Pass { Name \"Sub1\" } } }";
-        let lab = ShaderLab::parse_file_for(v, Path::new(""), "glcore").unwrap();
-        assert!(lab.subshaders[0].unsupported);
-        assert_eq!(names(&lab), ["Sub1"]);
+        // Vertex / VertexLM / VertexLMRGBM excluded passes reject the entire SubShader (measured 6000.0).
+        for mode in ["Vertex", "VertexLM", "VertexLMRGBM"] {
+            let v = format!(
+                "Shader \"V\" {{ SubShader {{ \
+                Pass {{ Name \"DropV\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL }} \
+                Pass {{ Name \"KeepC\" Tags {{ \"LightMode\"=\"CustomMode\" }} HLSLPROGRAM\n#pragma vertex v\nENDHLSL }} }} \
+                SubShader {{ Pass {{ Name \"Sub1\" }} }} }}"
+            );
+            let lab = ShaderLab::parse_file_for(&v, Path::new(""), "glcore").unwrap();
+            assert!(lab.subshaders[0].unsupported, "{mode}");
+            assert_eq!(names(&lab), ["Sub1"], "{mode}");
+        }
+
+        // Excluded Always / Deferred / Meta / MotionVectors drop same-mode siblings while keeping
+        // custom passes (measured 6000.0).
+        for mode in ["Always", "Deferred", "Meta", "MotionVectors"] {
+            let s = format!(
+                "Shader \"M\" {{ SubShader {{ \
+                Pass {{ Name \"Drop0\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL }} \
+                Pass {{ Name \"Sib1\" Tags {{ \"LightMode\"=\"{mode}\" }} HLSLPROGRAM\n#pragma vertex v\nENDHLSL }} \
+                Pass {{ Name \"KeepC\" Tags {{ \"LightMode\"=\"CustomMode\" }} HLSLPROGRAM\n#pragma vertex v\nENDHLSL }} }} }}"
+            );
+            let lab = ShaderLab::parse_file_for(&s, Path::new(""), "glcore").unwrap();
+            assert!(!lab.subshaders[0].unsupported, "{mode}");
+            assert_eq!(names(&lab), ["KeepC"], "{mode}");
+        }
+
+        // Excluded SRPDefaultUnlit drops only the excluded pass, keeping same-mode and custom siblings.
+        let srp_unlit = "Shader \"SU\" { SubShader { \
+            Pass { Name \"Drop0\" Tags { \"LightMode\"=\"SRPDefaultUnlit\" } HLSLPROGRAM\n#pragma only_renderers d3d11\nENDHLSL } \
+            Pass { Name \"Sib1\" Tags { \"LightMode\"=\"SRPDefaultUnlit\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } \
+            Pass { Name \"KeepC\" Tags { \"LightMode\"=\"CustomMode\" } HLSLPROGRAM\n#pragma vertex v\nENDHLSL } } }";
+        let lab = ShaderLab::parse_file_for(srp_unlit, Path::new(""), "glcore").unwrap();
+        assert!(!lab.subshaders[0].unsupported);
+        assert_eq!(names(&lab), ["Sib1", "KeepC"]);
 
         // Excluded ForwardAdd also drops sibling ForwardBase in the same render path (measured 6000.0),
         // while an unmeasured release family (`rules = None`) preserves ForwardBase.
