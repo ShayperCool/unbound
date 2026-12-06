@@ -220,6 +220,14 @@
 {"k":"uxml.diag.DiagRefTypeTpl.cols","v":1}
 {"k":"uxml.diag.DiagRefTypeTpl.sorts","v":0}
 {"k":"uxml.diag.DiagRefTypeTpl.col0","v":"ht=<null>|ct=HeaderCell|mh=False|mc=True"}
+{"k":"uxml.diag.DiagRefType2Tpl.loaded","v":true}
+{"k":"uxml.diag.DiagRefType2Tpl.importLogCount","v":3}
+{"k":"uxml.diag.DiagRefType2Tpl.importLogs","v":"Error:Failed to load '<project>/Assets/Resources/HeaderCell.uxml'. File may be corrupted or was serialized with a newer version of Unity. | Exception:ArgumentException: Object of type 'UnityEngine.Material' cannot be converted to type 'UnityEngine.UIElements.VisualTreeAsset'. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : Ambiguous asset reference detected. Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab27' resolved to 'Assets/Resources/DummyMat.mat', but URL path hints at 'Assets/Resources/RowCell.uxml', which is also valid asset path. Update the URL 'project://database/Assets/Resources/RowCell.uxml?fileID=2100000&guid=7a11b2c3d4e54f6a890123456789ab27&type=2' to remove this warning."}
+{"k":"uxml.diag.DiagRefType2Tpl.clone1Logs","v":""}
+{"k":"uxml.diag.DiagRefType2Tpl.clone2Logs","v":""}
+{"k":"uxml.diag.DiagRefType2Tpl.cols","v":1}
+{"k":"uxml.diag.DiagRefType2Tpl.sorts","v":0}
+{"k":"uxml.diag.DiagRefType2Tpl.col0","v":"ht=<null>|ct=<null>|mh=False|mc=False"}
 {"k":"uxml.diag.DiagRootedValidGuidTpl.loaded","v":true}
 {"k":"uxml.diag.DiagRootedValidGuidTpl.importLogCount","v":2}
 {"k":"uxml.diag.DiagRootedValidGuidTpl.importLogs","v":"Warning:Invalid AssetDatabase path: /Assets/Resources/RowCell.uxml. Use path relative to the project folder. | Warning:(4,14): Semantic - The specified URI does not exist in the current project : Asset reference to GUID '7a11b2c3d4e54f6a890123456789ab03' was moved from '/Assets/Resources/RowCell.uxml' to 'Assets/Resources/HeaderCell.uxml'. Update the URL 'project://database//Assets/Resources/RowCell.uxml?fileID=9197481963319205126&guid=7a11b2c3d4e54f6a890123456789ab03&type=3' to remove this warning."}

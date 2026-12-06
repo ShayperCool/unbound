@@ -413,8 +413,10 @@ namespace Unbound.UIElements
                     bool suppressPathHintWarn = a.Value.StartsWith("?", StringComparison.Ordinal)
                         || a.Value.StartsWith("project://?", StringComparison.Ordinal);
                     string warningMessage = null;
-                    if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, parsed.AssetType, out _, out var resolvedPath, out var resolvedName))
+                    if (TryResolveExactAsset(asset, parsed.Guid, parsed.FileId, parsed.AssetType, out var resolvedObj, out var resolvedPath, out var resolvedName))
                     {
+                        if (resolvedObj != null && !(resolvedObj is VisualTreeAsset))
+                            Debug.LogException(new ArgumentException($"Object of type '{resolvedObj.GetType().FullName}' cannot be converted to type 'UnityEngine.UIElements.VisualTreeAsset'."));
                         if (!suppressPathHintWarn && !string.IsNullOrEmpty(parsed.ProjectPath)
                             && !string.Equals(resolvedPath, parsed.ProjectPath, StringComparison.Ordinal))
                         {
@@ -438,6 +440,13 @@ namespace Unbound.UIElements
                     var guidInfo = LookupInfoByGuid(parsed.Guid);
                     if (guidInfo != null)
                     {
+                        if (parsed.AssetType == 2 && !string.Equals(guidInfo.Kind, "yaml", StringComparison.Ordinal))
+                        {
+                            var fullPath = string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                                ? guidInfo.Path
+                                : Path.Combine(ProjectInfo.ProjectPath, guidInfo.Path).Replace('\\', '/');
+                            Debug.LogError($"Failed to load '{fullPath}'. File may be corrupted or was serialized with a newer version of Unity.");
+                        }
                         if (!suppressPathHintWarn && !string.Equals(guidInfo.Path, parsed.ProjectPath, StringComparison.Ordinal))
                         {
                             Debug.LogWarning($"{where}{missingPrefix}Asset reference to GUID '{parsed.Guid}' resolved to '{guidInfo.Path}', but URL path hints at '{parsed.ProjectPath}'. Update the URL '{a.Value}' to remove this warning.");

@@ -635,35 +635,86 @@ namespace UnityEngine.Tests
             Assert.Contains(slashImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("The specified URI does not exist in the current project : Assets/Resources/"));
             Assert.Empty(slashCloneLogs);
 
-            // Full reference numeric type validation and single rooted-path warning on valid full references.
+            // Full reference numeric type validation against real loadable assets:
+            // imported UXML resolves for type=1 and type=3, and is rejected for type=0 and type=2;
+            // native YAML resolves for type=2 and is rejected for type=3.
             const string hdrGuid = "7a11b2c3d4e54f6a890123456789ab03";
-            const string rowGuid = "7a11b2c3d4e54f6a890123456789ab04";
+            const string matGuid = "7a11b2c3d4e54f6a890123456789ab27";
             var prevOverride = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
+            var loadableHdr = ImportUxml("HeaderCell", "<ui:Label text=\"H\" />");
+            loadableHdr.name = "HeaderCell";
+            var matShader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Test/RefTypeMat\" { SubShader { Pass {} } }", false);
+            var loadableMat = new Material(matShader) { name = "DummyMat", IsPersistentAsset = true };
+            var hdrFile = new Unbound.Runtime.LoadedFile { Guid = hdrGuid, Path = "Assets/Resources/HeaderCell.uxml", MainObject = loadableHdr };
+            hdrFile.Objects[Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId] = loadableHdr;
+            var matFile = new Unbound.Runtime.LoadedFile { Guid = matGuid, Path = "Assets/Resources/DummyMat.mat", MainObject = loadableMat };
+            matFile.Objects[2100000L] = loadableMat;
+            Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(hdrFile);
+            Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(matFile);
             Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = g => g == hdrGuid
-                ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = hdrGuid, Path = "Assets/Resources/HeaderCell.uxml", Kind = "uxml" }
-                : g == rowGuid
-                    ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = rowGuid, Path = "Assets/Resources/RowCell.uxml", Kind = "uxml" }
+                ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = hdrGuid, Path = "Assets/Resources/HeaderCell.uxml", Kind = "uxml", MainFileId = Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId }
+                : g == matGuid
+                    ? new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = matGuid, Path = "Assets/Resources/DummyMat.mat", Kind = "yaml", MainFileId = 2100000L }
                     : null;
             try
             {
-                VisualTreeAsset typeZeroVta = null;
-                var typeZeroLogs = CaptureLogs(() => typeZeroVta = ImportUxml("TypeZeroTest", $@"
+                // Valid types (1 and 3) resolve the registered loadable VisualTreeAsset.
+                VisualTreeAsset validTypeVta = null;
+                var validTypeLogs = CaptureLogs(() => validTypeVta = ImportUxml("ValidRefTypes", $@"
+                    <ui:MultiColumnListView name=""mlv"">
+                        <ui:Columns>
+                            <ui:Column name=""a"" header-template=""project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=1"" cell-template=""project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=3"" />
+                        </ui:Columns>
+                    </ui:MultiColumnListView>"));
+                Assert.Empty(validTypeLogs);
+                var validTypeRoot = new VisualElement();
+                validTypeVta.CloneTree(validTypeRoot);
+                var validTypeCol = validTypeRoot.Q<MultiColumnListView>("mlv").columns[0];
+                Assert.Same(loadableHdr, validTypeCol.headerTemplate);
+                Assert.Same(loadableHdr, validTypeCol.cellTemplate);
+
+                // Rejected types (0 and 2) leave the same loadable VisualTreeAsset unset.
+                VisualTreeAsset rejectedTypeVta = null;
+                var rejectedTypeLogs = CaptureLogs(() => rejectedTypeVta = ImportUxml("RejectedRefTypes", $@"
                     <ui:MultiColumnListView name=""mlv"">
                         <ui:Columns>
                             <ui:Column name=""a"" header-template=""project://database/Assets/Resources/RowCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=0"" cell-template=""project://database/Assets/Resources/HeaderCell.uxml?fileID=9197481963319205126&amp;guid={hdrGuid}&amp;type=2"" />
                         </ui:Columns>
                     </ui:MultiColumnListView>"));
-                Assert.Single(typeZeroLogs);
-                Assert.Contains("resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml'", typeZeroLogs[0].Message);
-                var typeZeroRoot = new VisualElement();
-                typeZeroVta.CloneTree(typeZeroRoot);
-                var typeZeroCol = typeZeroRoot.Q<MultiColumnListView>("mlv").columns[0];
-                Assert.Null(typeZeroCol.headerTemplate);
-                Assert.Null(typeZeroCol.cellTemplate);
+                Assert.Contains(rejectedTypeLogs, l => l.Type == LogType.Warning && l.Message.Contains("resolved to 'Assets/Resources/HeaderCell.uxml', but URL path hints at 'Assets/Resources/RowCell.uxml'"));
+                Assert.Contains(rejectedTypeLogs, l => l.Type == LogType.Error && l.Message.Contains("Failed to load") && l.Message.Contains("Assets/Resources/HeaderCell.uxml"));
+                var rejectedTypeRoot = new VisualElement();
+                rejectedTypeVta.CloneTree(rejectedTypeRoot);
+                var rejectedTypeCol = rejectedTypeRoot.Q<MultiColumnListView>("mlv").columns[0];
+                Assert.Null(rejectedTypeCol.headerTemplate);
+                Assert.Null(rejectedTypeCol.cellTemplate);
+
+                // Native YAML resolves for type=2 (moved warning on missing hint) and is rejected for type=3 (path-hint mismatch warning).
+                VisualTreeAsset yamlTypeVta = null;
+                var yamlTypeLogs = CaptureLogs(() => yamlTypeVta = ImportUxml("YamlRefTypes", $@"
+                    <ui:MultiColumnListView name=""mlv"">
+                        <ui:Columns>
+                            <ui:Column name=""a"" header-template=""project://database/Assets/Resources/MovedMat.mat?fileID=2100000&amp;guid={matGuid}&amp;type=2"" cell-template=""project://database/Assets/Resources/MovedMat.mat?fileID=2100000&amp;guid={matGuid}&amp;type=3"" />
+                        </ui:Columns>
+                    </ui:MultiColumnListView>"));
+                Assert.Contains(yamlTypeLogs, l => l.Type == LogType.Exception && l.Message.Contains("Object of type 'UnityEngine.Material' cannot be converted to type 'UnityEngine.UIElements.VisualTreeAsset'."));
+                Assert.Contains(yamlTypeLogs, l => l.Type == LogType.Warning && l.Message.Contains("was moved from 'Assets/Resources/MovedMat.mat' to 'Assets/Resources/DummyMat.mat'"));
+                Assert.Contains(yamlTypeLogs, l => l.Type == LogType.Warning && l.Message.Contains("resolved to 'Assets/Resources/DummyMat.mat', but URL path hints at 'Assets/Resources/MovedMat.mat'"));
+                var yamlTypeRoot = new VisualElement();
+                yamlTypeVta.CloneTree(yamlTypeRoot);
+                var yamlTypeCol = yamlTypeRoot.Q<MultiColumnListView>("mlv").columns[0];
+                Assert.Null(yamlTypeCol.headerTemplate);
+                Assert.Null(yamlTypeCol.cellTemplate);
             }
             finally
             {
                 Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevOverride;
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(hdrGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(hdrGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(matGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.ForgetPersistentIds(matGuid);
+                Object.DestroyImmediate(loadableMat, true);
+                Object.DestroyImmediate(matShader, true);
             }
         }
 
