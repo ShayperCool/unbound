@@ -39,6 +39,14 @@ namespace Unbound.Runtime
         /// families keep the prior unmeasured behavior.</summary>
         internal static bool MacPenMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>macOS 6000.0.71f1 <c>Mouse.WarpCursorPosition</c> behaviour
+        /// (tests/projects/inputplatform macos_warp.py): warps arrive asynchronously on the next
+        /// frame with zero synthetic delta in both <c>Mouse.current.delta</c> and
+        /// <c>Input.mousePositionDelta</c>, including outside-window targets and while
+        /// <c>Cursor.lockState</c> is <c>Locked</c> or <c>Confined</c>. Other platforms and
+        /// release families keep the prior unmeasured behaviour.</summary>
+        internal static bool MacWarpCursorMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 

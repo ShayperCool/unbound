@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngineInternal.Input;
@@ -161,6 +162,165 @@ namespace UnityEngine.Tests
                 Assert.True(answers[i].Result == results[i], $"Mouse {answers[i].Label}: the Editor answered {answers[i].Result}, Unbound {results[i]}");
             Assert.Equal(-1, results[answers.Count]);
             Assert.Empty(warps);
+        }
+
+        static List<byte[]> TakeEvents()
+        {
+            var events = new List<byte[]>();
+            NativeInputSystem.onUpdate = (_, ptr) =>
+            {
+                var buffer = (NativeInputEventBuffer*)ptr;
+                byte* p = (byte*)buffer->eventBuffer;
+                for (int i = 0; i < buffer->eventCount; i++)
+                {
+                    int size = ((NativeInputEvent*)p)->sizeInBytes;
+                    var bytes = new byte[size];
+                    Marshal.Copy((IntPtr)p, bytes, 0, size);
+                    events.Add(bytes);
+                    p += (size + 3) & ~3;
+                }
+                buffer->eventCount = 0;
+                buffer->sizeInBytes = 0;
+            };
+            try { NativeInput.Update(NativeInputUpdateType.Dynamic); }
+            finally { NativeInputSystem.onUpdate = null; }
+            return events;
+        }
+
+        static void StepFrame(float unityX, float unityY, int width = 640, int height = 360, float rawX = 0f, float rawY = 0f, int rawMotion = 1)
+        {
+            var keys = new byte[64];
+            fixed (byte* k = keys)
+            {
+                var input = new FrameInput
+                {
+                    Keys = k,
+                    ScreenWidth = width,
+                    ScreenHeight = height,
+                    MouseX = unityX,
+                    MouseY = height - unityY,
+                    PointerKnown = 1,
+                    RawMotion = rawMotion,
+                    RawMotionX = rawX,
+                    RawMotionY = rawY,
+                };
+                Screen.BeginFrame(&input);
+                Input.BeginFrame(&input);
+                NativeInput.BeginFrame(&input);
+            }
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        public void MacWarpProducesZeroDeltaForInWindowOutsideWindowSamePositionAndLocked(string release)
+        {
+            using var pinned = TestRelease.Pin(release);
+            bool expectMacMeasured = OperatingSystem.IsMacOS() && release == TestRelease.Measured;
+            Assert.Equal(expectMacMeasured, Compat.MacWarpCursorMeasured);
+
+            bool prevDisabled = Input.s_InputManagerDisabled;
+            bool prevReports = NativeInput.ReportsUnmovedPointer;
+            int prevFrame = Time.s_FrameCount;
+            int prevScreenWidth = Screen.width;
+            int prevScreenHeight = Screen.height;
+            Input.s_InputManagerDisabled = false;
+            NativeInput.ReportsUnmovedPointer = false;
+            Cursor.lockState = CursorLockMode.None;
+            Screen.ResetRenderingResolutionForTests();
+            NativeInput.ResetWindowPointer();
+
+            try
+            {
+                WithWarps(() =>
+                {
+                    TakeEvents();
+                    // Advance past frame 1 and establish initial mouse position at (100, 50).
+                    Time.s_FrameCount = 1;
+                    StepFrame(90f, 40f);
+                    TakeEvents();
+
+                    Time.s_FrameCount = 2;
+                    StepFrame(100f, 50f);
+                    TakeEvents();
+
+                    // In-window warp: (100, 50) -> (240, 140)
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, 240f, 140f));
+                    Time.s_FrameCount = 3;
+                    StepFrame(240f, 140f);
+                    var evIn = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(240f, 140f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(240f, 140f), new Vector2(BitConverter.ToSingle(evIn, 24), BitConverter.ToSingle(evIn, 28)));
+                    var expectedDeltaIn = expectMacMeasured ? Vector2.zero : new Vector2(140f, 90f);
+                    Assert.Equal(expectedDeltaIn, (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(expectedDeltaIn, new Vector2(BitConverter.ToSingle(evIn, 32), BitConverter.ToSingle(evIn, 36)));
+
+                    // Subsequent non-warp move must still produce a normal delta (warp suppression is one-shot).
+                    Time.s_FrameCount = 4;
+                    StepFrame(250f, 155f);
+                    var evMove = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(10f, 15f), (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(new Vector2(10f, 15f), new Vector2(BitConverter.ToSingle(evMove, 32), BitConverter.ToSingle(evMove, 36)));
+
+                    // Outside-window warp: (-40, 400)
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, -40f, 400f));
+                    Time.s_FrameCount = 5;
+                    StepFrame(-40f, 400f);
+                    var evOut = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(-40f, 400f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(-40f, 400f), new Vector2(BitConverter.ToSingle(evOut, 24), BitConverter.ToSingle(evOut, 28)));
+                    var expectedDeltaOut = expectMacMeasured ? Vector2.zero : new Vector2(-290f, 245f);
+                    Assert.Equal(expectedDeltaOut, (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(expectedDeltaOut, new Vector2(BitConverter.ToSingle(evOut, 32), BitConverter.ToSingle(evOut, 36)));
+
+                    // Same-position warp: (-40, 400) -> (-40, 400)
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, -40f, 400f));
+                    Time.s_FrameCount = 6;
+                    StepFrame(-40f, 400f);
+                    var evSame = TakeEvents();
+                    Assert.Equal(Vector2.zero, (Vector2)Input.mousePositionDelta);
+                    if (expectMacMeasured)
+                    {
+                        var same = Assert.Single(evSame);
+                        Assert.Equal(new Vector2(-40f, 400f), new Vector2(BitConverter.ToSingle(same, 24), BitConverter.ToSingle(same, 28)));
+                        Assert.Equal(Vector2.zero, new Vector2(BitConverter.ToSingle(same, 32), BitConverter.ToSingle(same, 36)));
+                    }
+                    else
+                    {
+                        Assert.Empty(evSame);
+                    }
+
+                    // Locked cursor warp: (180, 90) with zero raw motion -> delta (0, 0); with raw motion -> raw motion.
+                    Cursor.lockState = CursorLockMode.Locked;
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, 180f, 90f));
+                    Time.s_FrameCount = 7;
+                    StepFrame(180f, 90f, rawX: 0f, rawY: 0f);
+                    var evLocked = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(180f, 90f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(180f, 90f), new Vector2(BitConverter.ToSingle(evLocked, 24), BitConverter.ToSingle(evLocked, 28)));
+                    Assert.Equal(Vector2.zero, (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(Vector2.zero, new Vector2(BitConverter.ToSingle(evLocked, 32), BitConverter.ToSingle(evLocked, 36)));
+
+                    Assert.Equal(1, Command(NativeInput.MouseId, Warp, 300f, 170f));
+                    Time.s_FrameCount = 8;
+                    StepFrame(300f, 170f, rawX: 5f, rawY: -3f);
+                    var evLockedRaw = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(300f, 170f), (Vector2)Input.mousePosition);
+                    Assert.Equal(new Vector2(5f, 3f), (Vector2)Input.mousePositionDelta);
+                    Assert.Equal(new Vector2(5f, 3f), new Vector2(BitConverter.ToSingle(evLockedRaw, 32), BitConverter.ToSingle(evLockedRaw, 36)));
+                });
+            }
+            finally
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Time.s_FrameCount = prevFrame;
+                Input.s_InputManagerDisabled = prevDisabled;
+                NativeInput.ReportsUnmovedPointer = prevReports;
+                NativeInput.ResetWindowPointer();
+                Screen.ResetRenderingResolutionForTests();
+                Screen.Update(prevScreenWidth, prevScreenHeight);
+                Screen.ConsumeSizeChanged();
+            }
         }
     }
 }
