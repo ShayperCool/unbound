@@ -540,7 +540,7 @@ namespace UnityEngine
             public float voxelSize
             {
                 get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.voxelSize;
-                set => W.voxelSize = Compat.ParticleCollisionVoxelCacheMeasured ? Mathf.Max(value, 1e-4f) : value;
+                set => W.voxelSize = Compat.ParticleCollisionVoxelCacheMeasured && value < 1e-4f ? 1e-4f : value;
             }
             public float radiusScale { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.radiusScale; set => W.radiusScale = value; }
             public bool sendCollisionMessages { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.sendCollisionMessages; set => W.sendCollisionMessages = value; }

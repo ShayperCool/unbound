@@ -9,6 +9,7 @@
     "managed/UnityEngine/Particles/ParticleSystem.Simulation.cs",
     "managed/UnityEngine/Particles/ParticleSystem.cs",
     "managed/UnityEngine/Particles/ParticleSystemModules.cs",
-    "managed/UnityEngine/Runtime/Compat.cs"
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Messages.cs"
   ]
 }

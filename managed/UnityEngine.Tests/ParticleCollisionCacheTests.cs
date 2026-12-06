@@ -475,26 +475,33 @@ namespace UnityEngine.Tests
             Assert.Equal(expectedSlots, bounced);
         }
 
-        [Fact]
-        public void SimulateAfterPlayPassesZeroRayBudgetInMeasuredRelease()
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public void SimulateAfterPlayPassesZeroRayBudgetAndUsesOnlyCachedPlanes(bool warmCache, bool expectedBounce)
         {
-            var ps = Dropping(ParticleSystemCollisionQuality.Medium, height: 1.5f, speed: 5f, count: 1);
+            // Seed 1 particle before Play so frame 0 starts with m_Count == 1 and receives m_AssignedRays > 0.
+            var ps = SpreadDropping(ParticleSystemCollisionQuality.Medium, count: 1, height: warmCache ? 0.8f : 1.5f, speed: 5f, voxelSize: 0.5f, useBurst: false);
             var box = m_Objects[0] as GameObject;
-            box.transform.position = new Vector3(0f, -50f, 0f);
-            Physics.SyncTransforms();
+            if (!warmCache)
+            {
+                box.transform.position = new Vector3(0f, -50f, 0f);
+                Physics.SyncTransforms();
+            }
             ps.Play();
-            // Play one frame so m_AssignedRays > 0, with box out of reach so nothing is cached.
             Frame();
+            int assigned = (int)typeof(ParticleSystem).GetField("m_AssignedRays", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ps)!;
+            Assert.True(assigned > 0, $"expected played frame with seeded particle to receive rays, got {assigned}");
             ps.Pause();
-            box.transform.position = new Vector3(0f, -1f, 0f);
+            box.transform.position = new Vector3(0f, warmCache ? -50f : -1f, 0f);
             Physics.SyncTransforms();
             for (int f = 0; f < 25; f++)
                 ps.Simulate(Dt, true, false, false);
-            Assert.True(Only(ps).velocity.y < 0f);
+            Assert.Equal(expectedBounce, Only(ps).velocity.y > 0f);
         }
 
         [Fact]
-        public void VoxelSizeClampsAndPreservesCachedPlanesAcrossChanges()
+        public void VoxelSizeClampsPreservesNaNAndKeepsCachedPlanesAcrossChanges()
         {
             var ps = Dropping(ParticleSystemCollisionQuality.Low, height: 0.45f, speed: 2.0f, count: 1);
             var c = ps.collision;
@@ -502,6 +509,10 @@ namespace UnityEngine.Tests
             Assert.Equal(1e-4f, c.voxelSize);
             c.voxelSize = 0f;
             Assert.Equal(1e-4f, c.voxelSize);
+            c.voxelSize = float.NegativeInfinity;
+            Assert.Equal(1e-4f, c.voxelSize);
+            c.voxelSize = float.NaN;
+            Assert.True(float.IsNaN(c.voxelSize));
 
             // Start near origin so voxel (0, 0, 0) stays the same across voxelSize 0.5 -> 1.0.
             // Frame 4 caches at y~0.25; frame 9 queries and misses (leaving cache intact); frame 11 crosses y=0 on a non-query frame.

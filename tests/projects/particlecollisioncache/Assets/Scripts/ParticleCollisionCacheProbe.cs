@@ -333,12 +333,13 @@ public class ParticleCollisionCacheProbe : MonoBehaviour
     {
         QualitySettings.particleRaycastBudget = 4096;
 
-        // 4a. Play 1 frame with box out of reach (nothing cached), pause, move box in reach, Simulate.
+        // 4a. Seed 1 particle before Play so frame 0 receives rays, with box out of reach (nothing
+        // cached), pause, move box in reach, Simulate -> zero rays, falls through at vy = -5.
         {
             var box = MakeBox("box_sim_miss", new Vector3(0f, -50f, 0f), new Vector3(20f, 2f, 20f));
             Physics.SyncTransforms();
-            var ps = MakeSingleColumnSystem("ps_sim_miss", ParticleSystemCollisionQuality.Medium,
-                count: 1, height: 1.5f, speed: 5f, voxelSize: 0.5f);
+            var ps = MakeSpreadSystem("ps_sim_miss", ParticleSystemCollisionQuality.Medium,
+                count: 1, height: 1.5f, speed: 5f, voxelSize: 0.5f, useBurst: false);
             ps.Play();
             yield return null;
             ps.Pause();
@@ -349,12 +350,13 @@ public class ParticleCollisionCacheProbe : MonoBehaviour
             Cleanup(ps.gameObject, box);
         }
 
-        // 4b. Play 1 frame with box in reach (caches plane), pause, move box away, Simulate -> bounces!
+        // 4b. Seed 1 particle before Play with box in reach (frame 0 queries and caches plane),
+        // pause, move box away, Simulate -> collides with cached plane and bounces at vy = +5.
         {
             var box = MakeBox("box_sim_hit", new Vector3(0f, -1f, 0f), new Vector3(20f, 2f, 20f));
             Physics.SyncTransforms();
-            var ps = MakeSingleColumnSystem("ps_sim_hit", ParticleSystemCollisionQuality.Medium,
-                count: 1, height: 0.8f, speed: 5f, voxelSize: 0.5f);
+            var ps = MakeSpreadSystem("ps_sim_hit", ParticleSystemCollisionQuality.Medium,
+                count: 1, height: 0.8f, speed: 5f, voxelSize: 0.5f, useBurst: false);
             ps.Play();
             yield return null;
             ps.Pause();
@@ -480,9 +482,13 @@ public class ParticleCollisionCacheProbe : MonoBehaviour
             float vZero = c.voxelSize;
             c.voxelSize = 0.00005f;
             float vTiny = c.voxelSize;
+            c.voxelSize = float.NegativeInfinity;
+            float vNegInf = c.voxelSize;
+            c.voxelSize = float.NaN;
+            bool vNan = float.IsNaN(c.voxelSize);
             c.voxelSize = 0.5f;
             float vHalf = c.voxelSize;
-            Row("voxel_size/clamp", "[" + F(vNeg) + "," + F(vZero) + "," + F(vTiny) + "," + F(vHalf) + "]");
+            Row("voxel_size/clamp", "[" + F(vNeg) + "," + F(vZero) + "," + F(vTiny) + "," + F(vNegInf) + "," + (vNan ? "true" : "false") + "," + F(vHalf) + "]");
             Cleanup(ps.gameObject);
         }
 

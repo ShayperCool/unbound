@@ -39,7 +39,7 @@
 {"k":"newborn_chunks/set6/slots","v":[0,1,2,3,4,5]}
 {"k":"newborn_chunks/set6/yvy","v":[[0.3639994,3.199999],[0.3639994,3.199999],[0.3639994,3.199999],[0.3639994,3.199999],[0.3639994,3.199999],[0.3639994,3.199999]]}
 {"k":"simulate_zero/after_play_uncached/yvy","v":[[-1.10000014,-5]]}
-{"k":"simulate_zero/after_play_cached/yvy","v":[[-0.49999994,-5]]}
+{"k":"simulate_zero/after_play_cached/yvy","v":[[0.700000167,5]]}
 {"k":"stale_collider/moved/slots","v":[0,1]}
 {"k":"stale_collider/moved/yvy","v":[[0.4919993,3.199999],[0.4919993,3.199999]]}
 {"k":"stale_collider/moved/events","v":[2,1,1]}
@@ -57,7 +57,7 @@
 {"k":"moved_refresh/low/yvy","v":[[0.04799924,3.2],[0.04799924,3.2]]}
 {"k":"rolling_budget/two_frames/slots","v":[0,1,2,3,4,5,6,7]}
 {"k":"rolling_budget/two_frames/yvy","v":[[0.5999997,5],[0.5999997,5],[0.5999997,5],[0.5999997,5],[0.5999996,5],[0.5999996,5],[0.5999996,5],[0.5999996,5],[-0.399999559,-5],[-0.399999559,-5],[-0.399999559,-5],[-0.399999559,-5]]}
-{"k":"voxel_size/clamp","v":[0.0001,0.0001,0.0001,0.5]}
+{"k":"voxel_size/clamp","v":[0.0001,0.0001,0.0001,0.0001,true,0.5]}
 {"k":"voxel_size/change_origin/yvy","v":[[0.3899999,2]]}
 {"k":"voxel_size/reach_0.25/yvy","v":[[-0.163999438,-3.2]]}
 {"k":"voxel_size/reach_0.5/yvy","v":[[0.3639994,3.199999]]}
