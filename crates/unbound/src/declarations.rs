@@ -1068,70 +1068,66 @@ impl State {
         Ok(())
     }
 
-    /// All passes (name, own canonical tags, effective `LightMode`) a `UsePass "Shader/PASS"`
-    /// expands to from the first supported SubShader of `Shader` containing a match (resolving
-    /// chained `UsePass` entries within each SubShader before advancing).
+    /// All passes a `UsePass "Shader/PASS"` expands to. Under Unity 6000.0 (`inputs.rules` is
+    /// `Some`), searches supported SubShaders of `Shader` in order (expanding chained `UsePass`
+    /// entries within each SubShader before advancing) and returns all matching passes from the
+    /// first matching SubShader with their exact `PassInfo`. Under unmeasured release families
+    /// (`inputs.rules` is `None`), preserves the single-pass `declared_pass` lookup.
     fn use_pass_metas(
         &mut self,
         inputs: &Inputs,
         target: &str,
         depth: u32,
-    ) -> Result<Vec<(String, Vec<(String, String)>, Option<String>)>, Unknown> {
+    ) -> Result<Vec<ResolvedUsePass>, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
+        let measured = inputs.rules.is_some();
         if let Some(lab) = self.project(inputs).get(shader).cloned() {
-            for sub in lab.subshaders.iter().filter(|s| !s.unsupported) {
-                let mut matched = Vec::new();
-                for candidate in &sub.passes {
-                    if let Some(next) = &candidate.use_pass {
-                        if depth >= 4 {
-                            continue;
-                        }
-                        if let Ok(expanded) = self.use_pass_metas(inputs, next, depth + 1) {
-                            for entry in expanded {
-                                if entry.0.eq_ignore_ascii_case(pass) {
-                                    matched.push(entry);
+            if measured {
+                for sub in lab.subshaders.iter().filter(|s| !s.unsupported) {
+                    let mut matched = Vec::new();
+                    for candidate in &sub.passes {
+                        if let Some(next) = &candidate.use_pass {
+                            if depth >= 4 {
+                                continue;
+                            }
+                            if let Ok(expanded) = self.use_pass_metas(inputs, next, depth + 1) {
+                                for entry in expanded {
+                                    if entry.name.eq_ignore_ascii_case(pass)
+                                        && (sub.dropped.is_empty()
+                                            || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                                &sub.dropped,
+                                                entry.effective_mode.as_deref(),
+                                            ))
+                                    {
+                                        matched.push(entry);
+                                    }
                                 }
                             }
+                        } else if candidate.name.eq_ignore_ascii_case(pass) {
+                            matched.push(ResolvedUsePass {
+                                name: candidate.name.clone(),
+                                tags: canonical_tags_for_rules(candidate.own_tags.iter(), true),
+                                effective_mode: pass_effective_light_mode(candidate),
+                                pass: Some(candidate.clone()),
+                            });
                         }
-                    } else if candidate.name.eq_ignore_ascii_case(pass) {
-                        let effective_mode = candidate
-                            .states
-                            .tags
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
-                            .map(|(_, v)| v.clone());
-                        matched.push((
-                            candidate.name.clone(),
-                            canonical_tags_for_rules(
-                                candidate.own_tags.iter(),
-                                inputs.rules.is_some(),
-                            ),
-                            effective_mode,
-                        ));
                     }
-                }
-                if !matched.is_empty() {
-                    return Ok(matched);
+                    if !matched.is_empty() {
+                        return Ok(matched);
+                    }
                 }
             }
             let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
             return match &found.use_pass {
                 Some(next) if depth < 4 => self.use_pass_metas(inputs, next, depth + 1),
                 Some(_) => Err(unresolved()),
-                None => {
-                    let effective_mode = found
-                        .states
-                        .tags
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
-                        .map(|(_, v)| v.clone());
-                    Ok(vec![(
-                        found.name.clone(),
-                        canonical_tags_for_rules(found.own_tags.iter(), inputs.rules.is_some()),
-                        effective_mode,
-                    )])
-                }
+                None => Ok(vec![ResolvedUsePass {
+                    name: found.name.clone(),
+                    tags: canonical_tags_for_rules(found.own_tags.iter(), measured),
+                    effective_mode: pass_effective_light_mode(&found),
+                    pass: Some(found),
+                }]),
             };
         }
         let map = self.builtin(inputs).map_err(|u| {
@@ -1143,6 +1139,27 @@ impl State {
         let Some(b) = map.get(shader) else {
             return Err(unresolved());
         };
+        if !measured {
+            return b
+                .subshaders
+                .iter()
+                .flat_map(|s| s.passes.iter())
+                .find(|p| p.name.eq_ignore_ascii_case(pass))
+                .map(|p| {
+                    let effective_mode = p
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+                        .map(|(_, v)| v.clone());
+                    vec![ResolvedUsePass {
+                        name: p.name.clone(),
+                        tags: p.tags.clone(),
+                        effective_mode,
+                        pass: None,
+                    }]
+                })
+                .ok_or_else(unresolved);
+        }
         for sub in &b.subshaders {
             let matched: Vec<_> = sub
                 .passes
@@ -1154,7 +1171,12 @@ impl State {
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
                         .map(|(_, v)| v.clone());
-                    (p.name.clone(), p.tags.clone(), effective_mode)
+                    ResolvedUsePass {
+                        name: p.name.clone(),
+                        tags: p.tags.clone(),
+                        effective_mode,
+                        pass: None,
+                    }
                 })
                 .collect();
             if !matched.is_empty() {
@@ -1164,23 +1186,21 @@ impl State {
         Err(unresolved())
     }
 
-    /// The pass a `UsePass` names, with its program: a project shader's, else one of Unity's
-    /// built-in shader sources'.
-    fn use_pass_program(
+    /// All passes a `UsePass` names, with their programs: a project shader's, else one of Unity's
+    /// built-in shader sources'. Uses the same SubShader-order and chained-`UsePass` resolution
+    /// as [`State::use_pass_metas`] on measured releases, and preserves single-pass `declared_pass`
+    /// lookup on unmeasured releases.
+    fn use_pass_programs(
         &mut self,
         inputs: &Inputs,
         target: &str,
         depth: u32,
-    ) -> Result<PassInfo, Unknown> {
+    ) -> Result<Vec<PassInfo>, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
-        let find = |lab: &ShaderLab| {
-            lab.supported_pass(pass)
-                .or_else(|| lab.declared_pass(pass))
-                .cloned()
-        };
-        let found = match self.project(inputs).get(shader).map(find) {
-            Some(found) => found,
+        let measured = inputs.rules.is_some();
+        let lab = match self.project(inputs).get(shader).cloned() {
+            Some(lab) => lab,
             None => {
                 let (_, index) = self.sources(inputs).map_err(|u| {
                     Unknown::transient(format!(
@@ -1188,14 +1208,44 @@ impl State {
                         u.reason
                     ))
                 })?;
-                index.get(shader).and_then(find)
+                index.get(shader).cloned().ok_or_else(unresolved)?
+            }
+        };
+        if measured {
+            for sub in lab.subshaders.iter().filter(|s| !s.unsupported) {
+                let mut matched = Vec::new();
+                for candidate in &sub.passes {
+                    if let Some(next) = &candidate.use_pass {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        if let Ok(expanded) = self.use_pass_programs(inputs, next, depth + 1) {
+                            for p in expanded {
+                                if p.name.eq_ignore_ascii_case(pass)
+                                    && (sub.dropped.is_empty()
+                                        || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                            &sub.dropped,
+                                            pass_effective_light_mode(&p).as_deref(),
+                                        ))
+                                {
+                                    matched.push(p);
+                                }
+                            }
+                        }
+                    } else if candidate.name.eq_ignore_ascii_case(pass) {
+                        matched.push(candidate.clone());
+                    }
+                }
+                if !matched.is_empty() {
+                    return Ok(matched);
+                }
             }
         }
-        .ok_or_else(unresolved)?;
+        let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
         match &found.use_pass {
-            Some(next) if depth < 4 => self.use_pass_program(inputs, next, depth + 1),
+            Some(next) if depth < 4 => self.use_pass_programs(inputs, next, depth + 1),
             Some(_) => Err(unresolved()),
-            None => Ok(found),
+            None => Ok(vec![found]),
         }
     }
 
@@ -1293,8 +1343,11 @@ impl State {
             return false;
         };
         !entries.is_empty()
-            && entries.iter().all(|(_, _, mode)| {
-                unbound_app::shaderlab::pass_dropped_by_excluded_siblings(dropped, mode.as_deref())
+            && entries.iter().all(|entry| {
+                unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                    dropped,
+                    entry.effective_mode.as_deref(),
+                )
             })
     }
 
@@ -1396,32 +1449,7 @@ impl State {
                     continue;
                 }
                 let is_grab = pass.grab.is_some();
-                let expanded: Vec<(String, Vec<(String, String)>)> = if is_grab {
-                    vec![(String::new(), one_tag("LightMode", "GrabPass"))]
-                } else if let Some(target) = &pass.use_pass {
-                    let entries = self.use_pass_metas(inputs, target, 0)?;
-                    entries
-                        .into_iter()
-                        .filter(|(_, _, mode)| {
-                            include_unsupported
-                                || inputs.rules.is_none()
-                                || sub.dropped.is_empty()
-                                || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
-                                    &sub.dropped,
-                                    mode.as_deref(),
-                                )
-                        })
-                        .map(|(n, t, _)| (n, t))
-                        .collect()
-                } else {
-                    vec![(
-                        pass.name.clone(),
-                        canonical_tags_for_rules(pass.own_tags.iter(), inputs.rules.is_some()),
-                    )]
-                };
-                let (choices, stage_keywords, stages, source_code) =
-                    self.pass_program_metadata(inputs, pass);
-                // A UsePass's program is another shader's: not followed here.
+                // A UsePass's program is another shader's: not followed here for instancing.
                 let procedural = match (&pass.use_pass, &pass.program) {
                     (None, Some(program)) => procedural_instancing(&program.code),
                     (None, None) => Some(false),
@@ -1432,17 +1460,89 @@ impl State {
                     (None, None) => Some(false),
                     (Some(_), _) => None,
                 };
-                for (name, tags) in expanded {
+                if is_grab {
+                    let tags = one_tag("LightMode", "GrabPass");
+                    let (choices, stage_keywords, stages, source_code) =
+                        self.pass_program_metadata_direct(inputs, pass);
                     passes.push(pass_json(
-                        &name,
+                        "",
                         &tags,
-                        choices.clone(),
+                        choices,
                         procedural,
                         pass_instancing,
-                        is_grab,
+                        true,
                         source_code.as_deref(),
                         stages,
-                        stage_keywords.clone(),
+                        stage_keywords,
+                    ));
+                } else if let Some(target) = &pass.use_pass {
+                    let entries = self.use_pass_metas(inputs, target, 0)?;
+                    let needs_builtin_programs = entries.iter().any(|e| e.pass.is_none());
+                    let builtin_programs = if needs_builtin_programs {
+                        Some(self.use_pass_programs(inputs, target, 0))
+                    } else {
+                        None
+                    };
+                    for (idx, entry) in entries.into_iter().enumerate() {
+                        if !include_unsupported
+                            && inputs.rules.is_some()
+                            && !sub.dropped.is_empty()
+                            && unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                &sub.dropped,
+                                entry.effective_mode.as_deref(),
+                            )
+                        {
+                            continue;
+                        }
+                        let (choices, stage_keywords, stages, source_code) =
+                            if let Some(resolved_pass) = &entry.pass {
+                                self.pass_program_metadata_direct(inputs, resolved_pass)
+                            } else {
+                                match builtin_programs.as_ref() {
+                                    Some(Ok(list)) => {
+                                        match list.get(idx).or_else(|| list.first()) {
+                                            Some(p) => self.pass_program_metadata_direct(inputs, p),
+                                            None => (
+                                                Err(Unknown::fixed(format!(
+                                                    "its UsePass \"{target}\" names no pass"
+                                                ))),
+                                                None,
+                                                None,
+                                                None,
+                                            ),
+                                        }
+                                    }
+                                    Some(Err(u)) => (Err(u.clone()), None, None, None),
+                                    None => unreachable!(),
+                                }
+                            };
+                        passes.push(pass_json(
+                            &entry.name,
+                            &entry.tags,
+                            choices,
+                            procedural,
+                            pass_instancing,
+                            false,
+                            source_code.as_deref(),
+                            stages,
+                            stage_keywords,
+                        ));
+                    }
+                } else {
+                    let tags =
+                        canonical_tags_for_rules(pass.own_tags.iter(), inputs.rules.is_some());
+                    let (choices, stage_keywords, stages, source_code) =
+                        self.pass_program_metadata_direct(inputs, pass);
+                    passes.push(pass_json(
+                        &pass.name,
+                        &tags,
+                        choices,
+                        procedural,
+                        pass_instancing,
+                        false,
+                        source_code.as_deref(),
+                        stages,
+                        stage_keywords,
                     ));
                 }
             }
@@ -1456,8 +1556,9 @@ impl State {
         Ok(out)
     }
 
-    /// Variant choices, per-stage keywords, declared shader stages, and source code of a pass.
-    fn pass_program_metadata(
+    /// Variant choices, per-stage keywords, declared shader stages, and source code of an
+    /// already-resolved pass (not following `pass.use_pass`).
+    fn pass_program_metadata_direct(
         &mut self,
         inputs: &Inputs,
         pass: &PassInfo,
@@ -1467,13 +1568,6 @@ impl State {
         Option<u8>,
         Option<String>,
     ) {
-        let pass = match &pass.use_pass {
-            Some(target) => match self.use_pass_program(inputs, target, 0) {
-                Ok(p) => p,
-                Err(u) => return (Err(u), None, None, None),
-            },
-            None => pass.clone(),
-        };
         if pass.grab.is_some() {
             return (
                 Err(Unknown::fixed("this pass's variant choices are not read")),
@@ -1550,49 +1644,51 @@ impl State {
                 if pass.grab.is_some() {
                     continue;
                 }
-                let pass = match &pass.use_pass {
-                    Some(target) => self.use_pass_program(inputs, target, 0)?,
-                    None => pass.clone(),
+                let expanded_passes = match &pass.use_pass {
+                    Some(target) => self.use_pass_programs(inputs, target, 0)?,
+                    None => vec![pass.clone()],
                 };
-                if pass.glsl {
-                    return Err(Unknown::fixed("a GLSLPROGRAM pass's keywords are not read"));
-                }
-                let Some(program) = &pass.program else {
-                    if pass.states.fog_mode.is_some() {
-                        return Err(Unknown::fixed(
-                            "a fixed-function pass with explicit Fog Mode is not measured",
-                        ));
+                for pass in expanded_passes {
+                    if pass.glsl {
+                        return Err(Unknown::fixed("a GLSLPROGRAM pass's keywords are not read"));
                     }
-                    if pass.states.fixed.lighting == Some(true) {
-                        return Err(Unknown::fixed(
-                            "a fixed-function pass with Lighting On is not measured",
-                        ));
+                    let Some(program) = &pass.program else {
+                        if pass.states.fog_mode.is_some() {
+                            return Err(Unknown::fixed(
+                                "a fixed-function pass with explicit Fog Mode is not measured",
+                            ));
+                        }
+                        if pass.states.fixed.lighting == Some(true) {
+                            return Err(Unknown::fixed(
+                                "a fixed-function pass with Lighting On is not measured",
+                            ));
+                        }
+                        space.add_fixed_function();
+                        continue;
+                    };
+                    if program.surface && surface_done {
+                        continue;
                     }
-                    space.add_fixed_function();
-                    continue;
-                };
-                if program.surface && surface_done {
-                    continue;
+                    let p = unbound_shaders::Program {
+                        file: program.file.clone(),
+                        source: program.code.clone(),
+                        cg: program.cg,
+                        light_mode: pass.states.tags.get("LightMode").cloned(),
+                    };
+                    let compiler = self.compiler(inputs)?;
+                    let pragmas = compiler.pragma_lines(&p).map_err(|e| {
+                        Unknown::fixed(format!(
+                            "a pass's keyword declarations cannot be read: {e:#}"
+                        ))
+                    })?;
+                    let added = if program.surface {
+                        surface_done = true;
+                        space.add_surface(&pragmas, &surface_options(&program.code))
+                    } else {
+                        space.add_program(&pragmas)
+                    };
+                    added.map_err(|e| Unknown::fixed(format!("{e:#}")))?;
                 }
-                let p = unbound_shaders::Program {
-                    file: program.file.clone(),
-                    source: program.code.clone(),
-                    cg: program.cg,
-                    light_mode: pass.states.tags.get("LightMode").cloned(),
-                };
-                let compiler = self.compiler(inputs)?;
-                let pragmas = compiler.pragma_lines(&p).map_err(|e| {
-                    Unknown::fixed(format!(
-                        "a pass's keyword declarations cannot be read: {e:#}"
-                    ))
-                })?;
-                let added = if program.surface {
-                    surface_done = true;
-                    space.add_surface(&pragmas, &surface_options(&program.code))
-                } else {
-                    space.add_program(&pragmas)
-                };
-                added.map_err(|e| Unknown::fixed(format!("{e:#}")))?;
             }
         }
         Ok(space.keywords)
@@ -1616,6 +1712,23 @@ impl State {
             .compute_keywords(&program)
             .map_err(|e| Unknown::fixed(format!("its keyword declarations cannot be read: {e:#}")))
     }
+}
+
+struct ResolvedUsePass {
+    name: String,
+    tags: Vec<(String, String)>,
+    effective_mode: Option<String>,
+    /// Exact project `PassInfo` when resolved from a project shader; `None` when resolved from
+    /// Unity's serialized built-in declarations (whose source program is loaded lazily).
+    pass: Option<PassInfo>,
+}
+
+fn pass_effective_light_mode(pass: &PassInfo) -> Option<String> {
+    pass.states
+        .tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+        .map(|(_, v)| v.clone())
 }
 
 /// A surface program's `#pragma surface` options: the words after its function and lighting

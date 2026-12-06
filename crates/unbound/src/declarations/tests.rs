@@ -1290,13 +1290,14 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     let subs2 = ans2["subshaders"].as_array().unwrap();
     assert_eq!(names(&subs2[0]), ["KeepPF"], "{ans2}");
 
-    // Duplicate pass names in a donor SubShader expand all matches in order, and a chained UsePass
-    // in SubShader 0 takes precedence over a direct pass in SubShader 1.
+    // Duplicate pass names in a donor SubShader expand all matches in order with each pass's own
+    // program metadata, and a chained UsePass in SubShader 0 takes precedence over a direct pass
+    // in SubShader 1 for both tags and program metadata.
     scratch2.write(
         "Assets/DupDonor.shader",
         "Shader \"Tests/DupDonorDecl\" { SubShader { \
-         Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } } \
-         Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } } } }",
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"First\" } HLSLPROGRAM\n#pragma multi_compile _ KW_DUP_FIRST\n#pragma vertex vert\nENDHLSL } \
+         Pass { Name \"DUP\" Tags { \"LightMode\"=\"Second\" } HLSLPROGRAM\n#pragma multi_compile _ KW_DUP_SECOND\n#pragma vertex vert\nENDHLSL } } }",
     );
     scratch2.write(
         "Assets/DupUser.shader",
@@ -1304,22 +1305,35 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     );
     scratch2.write(
         "Assets/ChainLeaf.shader",
-        "Shader \"Tests/ChainLeafDecl\" { SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromLeaf\" } } } }",
+        "Shader \"Tests/ChainLeafDecl\" { SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromLeaf\" } HLSLPROGRAM\n#pragma multi_compile _ KW_CHAIN_LEAF\n#pragma vertex vert\nENDHLSL } } }",
     );
     scratch2.write(
         "Assets/ChainMid.shader",
         "Shader \"Tests/ChainMidDecl\" { \
          SubShader { UsePass \"Tests/ChainLeafDecl/CH\" } \
-         SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromSub1\" } } } }",
+         SubShader { Pass { Name \"CH\" Tags { \"LightMode\"=\"FromSub1\" } HLSLPROGRAM\n#pragma multi_compile _ KW_CHAIN_SUB1\n#pragma vertex vert\nENDHLSL } } }",
     );
     scratch2.write(
         "Assets/ChainTop.shader",
         "Shader \"Tests/ChainTopDecl\" { SubShader { UsePass \"Tests/ChainMidDecl/CH\" } }",
     );
+    scratch2.write(
+        "Assets/MixedDupDonor.shader",
+        "Shader \"Tests/MixedDupDonorDecl\" { SubShader { \
+         Pass { Name \"MIX\" Tags { \"LightMode\"=\"PrepassBase\" } } \
+         Pass { Name \"MIX\" Tags { \"LightMode\"=\"CustomKeep\" } } } }",
+    );
+    scratch2.write(
+        "Assets/MixedDupUser.shader",
+        "Shader \"Tests/MixedDupUserDecl\" { SubShader {\n\
+         Pass { Name \"DropPB\" Tags { \"LightMode\"=\"PrepassBase\" } HLSLPROGRAM\n#pragma only_renderers d3d11\n#pragma vertex vert\nENDHLSL }\n\
+         UsePass \"Tests/MixedDupDonorDecl/MIX\"\n\
+         } }",
+    );
     let provider3 = Provider::new(inputs(
         &scratch2,
         scratch2.0.join("CGIncludes"),
-        data2,
+        data2.clone(),
         MEASURED,
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
@@ -1335,21 +1349,70 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
             .unwrap()
     }
     let dup_ans = ask(&provider3, "Tests/DupUserDecl");
-    let dup_modes: Vec<&str> = dup_ans["subshaders"][0]["passes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(light_mode_of)
-        .collect();
+    let dup_passes = dup_ans["subshaders"][0]["passes"].as_array().unwrap();
+    let dup_modes: Vec<&str> = dup_passes.iter().map(light_mode_of).collect();
     assert_eq!(dup_modes, ["First", "Second"], "{dup_ans}");
+    assert!(
+        dup_passes[0]["source_code"]
+            .as_str()
+            .unwrap()
+            .contains("KW_DUP_FIRST"),
+        "{dup_ans}"
+    );
+    assert!(
+        dup_passes[1]["source_code"]
+            .as_str()
+            .unwrap()
+            .contains("KW_DUP_SECOND"),
+        "{dup_ans}"
+    );
     let chain_ans = ask(&provider3, "Tests/ChainTopDecl");
-    let chain_modes: Vec<&str> = chain_ans["subshaders"][0]["passes"]
+    let chain_passes = chain_ans["subshaders"][0]["passes"].as_array().unwrap();
+    let chain_modes: Vec<&str> = chain_passes.iter().map(light_mode_of).collect();
+    assert_eq!(chain_modes, ["FromLeaf"], "{chain_ans}");
+    assert!(
+        chain_passes[0]["source_code"]
+            .as_str()
+            .unwrap()
+            .contains("KW_CHAIN_LEAF"),
+        "{chain_ans}"
+    );
+    fn kw_names(v: &Value) -> Vec<&str> {
+        v["keywords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|k| k["name"].as_str())
+            .filter(|n| n.starts_with("KW_"))
+            .collect()
+    }
+    assert_eq!(
+        kw_names(&dup_ans),
+        ["KW_DUP_FIRST", "KW_DUP_SECOND"],
+        "{dup_ans}"
+    );
+    assert_eq!(kw_names(&chain_ans), ["KW_CHAIN_LEAF"], "{chain_ans}");
+    let mixed_dup_ans = ask(&provider3, "Tests/MixedDupUserDecl");
+    let mixed_dup_modes: Vec<&str> = mixed_dup_ans["subshaders"][0]["passes"]
         .as_array()
         .unwrap()
         .iter()
         .map(light_mode_of)
         .collect();
-    assert_eq!(chain_modes, ["FromLeaf"], "{chain_ans}");
+    assert_eq!(mixed_dup_modes, ["CustomKeep"], "{mixed_dup_ans}");
+
+    // Unmeasured release family (`rules = None`): preserves single-pass UsePass lookup without
+    // duplicate expansion.
+    let provider_unm = Provider::new(inputs(
+        &scratch2,
+        scratch2.0.join("CGIncludes"),
+        data2,
+        None,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let unm_dup = ask(&provider_unm, "Tests/DupUserDecl");
+    assert_eq!(unm_dup["subshaders_known"], false, "{unm_dup}");
 }
 
 #[test]

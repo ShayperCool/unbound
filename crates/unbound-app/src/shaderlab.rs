@@ -822,6 +822,9 @@ pub struct ShaderLab {
     /// Every pass of the SubShader the active render pipeline uses ([`ShaderLab::select`]; the
     /// built-in one's when parsed); surface shaders: their generated forward pass.
     pub passes: Vec<PassInfo>,
+    /// Device-excluded passes of the selected SubShader (used when expanding `UsePass` entries
+    /// under Unity 6000.0 sibling-exclusion rules).
+    pub(crate) selected_dropped: Vec<PassInfo>,
     /// That SubShader's tags.
     pub tags: HashMap<String, String>,
     /// Whether a SubShader was found for the render pipeline.
@@ -872,6 +875,7 @@ impl ShaderLab {
                 .iter()
                 .flat_map(|sub| sub.passes.clone())
                 .collect();
+            self.selected_dropped.clear();
             return;
         }
         match self.renderer_pick(pipeline, selection) {
@@ -880,11 +884,13 @@ impl ShaderLab {
                 self.has_subshader = true;
                 self.tags = sub.tags.clone();
                 self.passes = sub.passes.clone();
+                self.selected_dropped = sub.dropped.clone();
             }
             None => {
                 self.has_subshader = false;
                 self.tags = HashMap::new();
                 self.passes = Vec::new();
+                self.selected_dropped.clear();
             }
         }
     }
@@ -2828,6 +2834,7 @@ impl ShaderIndex {
         lab.has_subshader = true;
         lab.tags = sub.tags.clone();
         lab.passes = sub.passes.clone();
+        lab.selected_dropped = sub.dropped.clone();
         self.resolve_use_passes(&mut lab, 0);
         Some(lab)
     }
@@ -2842,6 +2849,7 @@ impl ShaderIndex {
         for sub in subs {
             let mut selected = lab.clone();
             selected.passes = sub.passes;
+            selected.selected_dropped = sub.dropped;
             selected.tags = sub.tags;
             selected.has_subshader = true;
             self.resolve_use_passes(&mut selected, 0);
@@ -2977,7 +2985,13 @@ impl ShaderIndex {
                         depth + 1,
                     ) {
                         for p in expanded {
-                            if p.name.eq_ignore_ascii_case(pass_name) {
+                            if p.name.eq_ignore_ascii_case(pass_name)
+                                && (sub.dropped.is_empty()
+                                    || !pass_dropped_by_excluded_siblings(
+                                        &sub.dropped,
+                                        pass_light_mode(&p),
+                                    ))
+                            {
                                 matched.push(p);
                             }
                         }
@@ -3068,27 +3082,41 @@ impl ShaderIndex {
                 .and_then(|t| t.rsplit_once('/'))
                 .map(|(shader, name)| (shader.to_string(), name.to_string()));
             if let Some((shader, pass_name)) = target
-                && let Some(other) = self.load_at(&shader, depth + 1)
+                && let Some(mut other) = self.load_at(&shader, depth + 1)
             {
                 if other.drops_pass(&pass_name) {
                     continue;
                 }
-                if let Some(found_list) =
-                    self.resolve_use_pass_targets(Some(&other), &shader, &pass_name, depth + 1)
-                {
-                    let use_pass = pass.use_pass.take();
-                    if self.measured_selection() {
+                if self.measured_selection() {
+                    if let Some(found_list) =
+                        self.resolve_use_pass_targets(Some(&other), &shader, &pass_name, depth + 1)
+                    {
+                        let use_pass = pass.use_pass.take();
                         for mut found in found_list {
+                            if !lab.selected_dropped.is_empty()
+                                && pass_dropped_by_excluded_siblings(
+                                    &lab.selected_dropped,
+                                    pass_light_mode(&found),
+                                )
+                            {
+                                continue;
+                            }
                             found.use_pass = use_pass.clone();
                             lab.passes.push(found);
                         }
                         continue;
                     }
-                    if let Some(mut found) = found_list.into_iter().next() {
+                } else {
+                    self.resolve_use_passes(&mut other, depth + 1);
+                    if let Some(found) = other
+                        .passes
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(&pass_name))
+                    {
                         // The pass itself, its name included (a UsePass pass keeps the target's name).
-                        found.use_pass = use_pass;
-                        lab.passes.push(found);
-                        continue;
+                        let use_pass = pass.use_pass.take();
+                        pass = found.clone();
+                        pass.use_pass = use_pass;
                     }
                 }
             }
@@ -4040,7 +4068,9 @@ Pass { Name "TAIL" }
         std::fs::remove_dir_all(&dir2).ok();
         assert_eq!(meas_names, ["KeepPF"]);
         assert_eq!(direct_names, ["PB"]);
-        assert_eq!(unm_names, ["PB", "KeepPF"]);
+        // Unmeasured release preserves the pre-P024 selected-SubShader-only UsePass lookup
+        // (Donor SubShader 0 lacks PB, leaving the UsePass placeholder unresolved with empty name).
+        assert_eq!(unm_names, ["", "KeepPF"]);
 
         // Duplicate matching passes in one SubShader are all imported in declaration order, and a
         // chained UsePass in SubShader 0 takes precedence over a direct pass in SubShader 1.
@@ -4094,6 +4124,48 @@ Pass { Name "TAIL" }
         std::fs::remove_dir_all(&dir3).ok();
         assert_eq!(dup_modes, [Some("First".into()), Some("Second".into())]);
         assert_eq!(chain_modes, [Some("FromLeaf".into())]);
+
+        // Mixed LightMode duplicates: when a UsePass imports two same-named passes and only one
+        // shares an excluded built-in LightMode, the renderer drops only the excluded sibling so
+        // pass indices match declarations; unmeasured releases keep the pre-P024 single-pass path.
+        let dir4 =
+            std::env::temp_dir().join(format!("unbound-usepass-mixed-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir4).unwrap();
+        std::fs::write(
+            dir4.join("MixedDupDonor.shader"),
+            "Shader \"Tests/MixedDupDonor\" { SubShader { \
+             Pass { Name \"MIX\" Tags { \"LightMode\"=\"PrepassBase\" } } \
+             Pass { Name \"MIX\" Tags { \"LightMode\"=\"CustomKeep\" } } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir4.join("MixedDupUser.shader"),
+            format!(
+                "Shader \"Tests/MixedDupUser\" {{ SubShader {{ \
+                 Pass {{ Name \"DropPB\" Tags {{ \"LightMode\"=\"PrepassBase\" }} HLSLPROGRAM\n#pragma exclude_renderers {renderer}\nENDHLSL }} \
+                 UsePass \"Tests/MixedDupDonor/MIX\" }} }}"
+            ),
+        )
+        .unwrap();
+        let mut idx4_meas = ShaderIndex::scan(std::slice::from_ref(&dir4));
+        let mixed_dup_modes: Vec<Option<String>> = idx4_meas
+            .get("Tests/MixedDupUser")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.states.tags.get("LightMode").cloned())
+            .collect();
+        let mut idx4_unm = ShaderIndex::scan_for(std::slice::from_ref(&dir4), None);
+        let unm_dup_modes: Vec<Option<String>> = idx4_unm
+            .get("Tests/MixedDupUser")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.states.tags.get("LightMode").cloned())
+            .collect();
+        std::fs::remove_dir_all(&dir4).ok();
+        assert_eq!(mixed_dup_modes, [Some("CustomKeep".into())]);
+        assert_eq!(unm_dup_modes, [Some("PrepassBase".into())]);
     }
 
     /// Every shader of a real project parses: `UNBOUND_TEST_PROJECT=<unity project> cargo test`.
