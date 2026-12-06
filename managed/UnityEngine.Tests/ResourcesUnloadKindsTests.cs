@@ -137,7 +137,22 @@ namespace Unbound.Tests
                 Assert.Equal(FilterMode.Bilinear, texture.filterMode);
                 Assert.Equal(9001UL, texture.m_NativeHandle);
                 Assert.Null(texture.m_Pixels);
-                Assert.Same(texture, AssetDatabaseRuntime.Load(guid, AssetImporters.Texture2DFileId, typeof(Texture2D)));
+                if (Compat.UnloadAssetKindsMeasured)
+                {
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(Texture2D)), o => o.GetInstanceID() == texture.GetInstanceID());
+                    var reloaded = AssetDatabaseRuntime.Load(guid, AssetImporters.Texture2DFileId, typeof(Texture2D)) as Texture2D;
+                    Assert.NotNull(reloaded);
+                    Assert.NotSame(texture, reloaded);
+                    Assert.True(texture == reloaded);
+                    Assert.Equal(texture.GetInstanceID(), reloaded.GetInstanceID());
+                    Assert.Contains(Resources.FindObjectsOfTypeAll(typeof(Texture2D)), o => o.GetInstanceID() == texture.GetInstanceID());
+                    reloaded.filterMode = FilterMode.Trilinear;
+                    Assert.Equal(FilterMode.Trilinear, texture.filterMode);
+                }
+                else
+                {
+                    Assert.Same(texture, AssetDatabaseRuntime.Load(guid, AssetImporters.Texture2DFileId, typeof(Texture2D)));
+                }
             }
             finally
             {
@@ -245,7 +260,22 @@ Mesh:
                 var data = new float[4];
                 Assert.True(clip.GetData(data, 0));
                 Assert.Equal(saved, data);
-                Assert.Same(clip, AssetDatabaseRuntime.Load(guid, AudioClipImporter.AudioClipFileId, typeof(AudioClip)));
+                if (Compat.UnloadAssetKindsMeasured)
+                {
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(AudioClip)), o => o.GetInstanceID() == clip.GetInstanceID());
+                    var reloaded = AssetDatabaseRuntime.Load(guid, AudioClipImporter.AudioClipFileId, typeof(AudioClip)) as AudioClip;
+                    Assert.NotNull(reloaded);
+                    Assert.NotSame(clip, reloaded);
+                    Assert.True(clip == reloaded);
+                    Assert.Equal(clip.GetInstanceID(), reloaded.GetInstanceID());
+                    Assert.Contains(Resources.FindObjectsOfTypeAll(typeof(AudioClip)), o => o.GetInstanceID() == clip.GetInstanceID());
+                    reloaded.name = "AliasedClip";
+                    Assert.Equal("AliasedClip", clip.name);
+                }
+                else
+                {
+                    Assert.Same(clip, AssetDatabaseRuntime.Load(guid, AudioClipImporter.AudioClipFileId, typeof(AudioClip)));
+                }
             }
             finally
             {
@@ -513,6 +543,219 @@ Mesh:
                 Object.DestroyImmediate(mesh, true);
                 Object.DestroyImmediate(text, true);
                 File.Delete(textPath);
+            }
+        }
+
+        const string SerializedTexture2DYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!28 &2800000
+Texture2D:
+  m_ObjectHideFlags: 0
+  m_Name: SerTex
+  m_ForcedFallbackFormat: 4
+  m_DownscaleFallback: 0
+  m_IsAlphaChannelOptional: 0
+  serializedVersion: 3
+  m_Width: 1
+  m_Height: 1
+  m_CompleteImageSize: 4
+  m_MipsStripped: 0
+  m_TextureFormat: 4
+  m_MipCount: 1
+  m_IsReadable: 1
+  m_IsPreProcessed: 0
+  m_IgnoreMipmapLimit: 0
+  m_MipmapLimitGroupName: 
+  m_StreamingMipmaps: 0
+  m_StreamingMipmapsPriority: 0
+  m_ImageCount: 1
+  m_TextureDimension: 2
+  m_TextureSettings:
+    serializedVersion: 2
+    m_FilterMode: 1
+    m_Aniso: 1
+    m_MipBias: 0
+    m_WrapU: 0
+    m_WrapV: 0
+    m_WrapW: 0
+  m_LightmapFormat: 0
+  m_ColorSpace: 1
+  m_PlatformBlob: 
+  image data: 4
+  _typelessdata: ff0000ff
+  m_StreamData:
+    serializedVersion: 2
+    offset: 0
+    size: 0
+    path: 
+";
+
+        const string SerializedCubemapYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!89 &8900000
+Cubemap:
+  m_ObjectHideFlags: 0
+  m_Name: SerCube
+  serializedVersion: 3
+  m_Width: 1
+  m_Height: 1
+  m_CompleteImageSize: 24
+  m_TextureFormat: 4
+  m_MipCount: 1
+  m_IsReadable: 1
+  m_ImageCount: 6
+  m_TextureDimension: 4
+  m_TextureSettings:
+    serializedVersion: 2
+    m_FilterMode: 1
+    m_Aniso: 1
+    m_MipBias: 0
+    m_WrapU: 1
+    m_WrapV: 1
+    m_WrapW: 1
+  m_ColorSpace: 1
+  image data: 24
+  _typelessdata: ff0000ffff0000ffff0000ffff0000ffff0000ffff0000ff
+";
+
+        const string SerializedAnimationClipYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_ObjectHideFlags: 0
+  m_Name: SerClip
+  serializedVersion: 7
+  m_Legacy: 0
+  m_Compressed: 0
+  m_UseHighQualityCurve: 1
+  m_SampleRate: 30
+  m_WrapMode: 0
+";
+
+        [Fact]
+        public void SerializedTextureCubemapAndClipUnloadAndAliasOnMeasuredRelease()
+        {
+            const string texGuid = "c0de0000000000000000000000000021";
+            const string cubeGuid = "c0de0000000000000000000000000022";
+            const string clipGuid = "c0de0000000000000000000000000023";
+            var prevReload = AssetDatabaseRuntime.ReloadDocuments;
+            AssetDatabaseRuntime.ReloadDocuments = g => g switch
+            {
+                texGuid => UnityYaml.Parse(SerializedTexture2DYaml),
+                cubeGuid => UnityYaml.Parse(SerializedCubemapYaml),
+                clipGuid => UnityYaml.Parse(SerializedAnimationClipYaml),
+                _ => null
+            };
+            var tex = new Texture2D(1, 1) { name = "SerTex", IsPersistentAsset = true };
+            var texFile = Loaded(texGuid, "Assets/Resources/SerTex.asset", 2800000, tex);
+            tex.ReadSerialized(UnityYaml.Parse(SerializedTexture2DYaml)[0].Body, texFile);
+
+            var cube = new Cubemap(1, TextureFormat.RGBA32, false) { name = "SerCube", IsPersistentAsset = true };
+            var cubeFile = Loaded(cubeGuid, "Assets/Resources/SerCube.asset", 8900000, cube);
+            cube.ReadSerialized(UnityYaml.Parse(SerializedCubemapYaml)[0].Body, cubeFile);
+
+            var clip = new AnimationClip { name = "SerClip", IsPersistentAsset = true };
+            var clipFile = Loaded(clipGuid, "Assets/Resources/SerClip.anim", 7400000, clip);
+            clip.ReadSerialized(UnityYaml.Parse(SerializedAnimationClipYaml)[0].Body, clipFile);
+            try
+            {
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+                {
+                    // Serialized Texture2D
+                    tex.filterMode = FilterMode.Point;
+                    tex.SetPixel(0, 0, Color.magenta);
+                    tex.Apply(false, false);
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(tex)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(Texture2D)), o => o.GetInstanceID() == tex.GetInstanceID());
+                    var reloadedTex = AssetDatabaseRuntime.Load(texGuid, 2800000, typeof(Texture2D)) as Texture2D;
+                    Assert.NotNull(reloadedTex);
+                    Assert.NotSame(tex, reloadedTex);
+                    Assert.True(tex == reloadedTex);
+                    Assert.Equal(FilterMode.Bilinear, reloadedTex.filterMode);
+                    Assert.Equal(Color.red, reloadedTex.GetPixel(0, 0));
+                    reloadedTex.filterMode = FilterMode.Trilinear;
+                    Assert.Equal(FilterMode.Trilinear, tex.filterMode);
+
+                    // Serialized Cubemap
+                    cube.filterMode = FilterMode.Point;
+                    cube.SetPixel(CubemapFace.PositiveX, 0, 0, Color.magenta);
+                    cube.Apply(false, false);
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(cube)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(Cubemap)), o => o.GetInstanceID() == cube.GetInstanceID());
+                    var reloadedCube = AssetDatabaseRuntime.Load(cubeGuid, 8900000, typeof(Cubemap)) as Cubemap;
+                    Assert.NotNull(reloadedCube);
+                    Assert.NotSame(cube, reloadedCube);
+                    Assert.True(cube == reloadedCube);
+                    Assert.Equal(FilterMode.Bilinear, reloadedCube.filterMode);
+                    Assert.Equal(Color.red, reloadedCube.GetPixel(CubemapFace.PositiveX, 0, 0));
+                    reloadedCube.filterMode = FilterMode.Trilinear;
+                    Assert.Equal(FilterMode.Trilinear, cube.filterMode);
+
+                    // Serialized AnimationClip
+                    clip.name = "MutClip";
+                    clip.frameRate = 99f;
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(clip)));
+                    Assert.DoesNotContain(Resources.FindObjectsOfTypeAll(typeof(AnimationClip)), o => o.GetInstanceID() == clip.GetInstanceID());
+                    var reloadedClip = AssetDatabaseRuntime.Load(clipGuid, 7400000, typeof(AnimationClip)) as AnimationClip;
+                    Assert.NotNull(reloadedClip);
+                    Assert.NotSame(clip, reloadedClip);
+                    Assert.True(clip == reloadedClip);
+                    Assert.Equal("SerClip", reloadedClip.name);
+                    Assert.Equal(30f, reloadedClip.frameRate);
+                    reloadedClip.frameRate = 45f;
+                    Assert.Equal(45f, clip.frameRate);
+                }
+
+                // Control: unmeasured release refuses serialized Cubemap / AnimationClip without unloading.
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+                {
+                    clip.frameRate = 77f;
+                    int before = Hits("Resources.UnloadAsset(AnimationClip)");
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(clip)));
+                    Assert.Equal(before + 1, Hits("Resources.UnloadAsset(AnimationClip)"));
+                    Assert.Equal(77f, clip.frameRate);
+                }
+            }
+            finally
+            {
+                AssetDatabaseRuntime.ReloadDocuments = prevReload;
+                foreach (var g in new[] { texGuid, cubeGuid, clipGuid }) AssetDatabaseRuntime.Invalidate(g);
+                Object.DestroyImmediate(tex, true);
+                Object.DestroyImmediate(cube, true);
+                Object.DestroyImmediate(clip, true);
+            }
+        }
+
+        [Fact]
+        public void ClonedAssetsKeepIndependentSharedState()
+        {
+            var tex = new Texture2D(2, 2) { filterMode = FilterMode.Point };
+            var texClone = Object.Instantiate(tex);
+            var cube = new Cubemap(2, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+            var cubeClone = Object.Instantiate(cube);
+            var sprite = Sprite.Create(tex, new Rect(0, 0, 2, 2), new Vector2(0.5f, 0.5f), 100f);
+            var spriteClone = Object.Instantiate(sprite);
+            try
+            {
+                texClone.filterMode = FilterMode.Trilinear;
+                Assert.Equal(FilterMode.Point, tex.filterMode);
+                Assert.Equal(FilterMode.Trilinear, texClone.filterMode);
+
+                cubeClone.filterMode = FilterMode.Trilinear;
+                Assert.Equal(FilterMode.Point, cube.filterMode);
+                Assert.Equal(FilterMode.Trilinear, cubeClone.filterMode);
+
+                Assert.NotSame(sprite, spriteClone);
+                Assert.Equal(sprite.rect, spriteClone.rect);
+            }
+            finally
+            {
+                Object.DestroyImmediate(spriteClone);
+                Object.DestroyImmediate(sprite);
+                Object.DestroyImmediate(cubeClone);
+                Object.DestroyImmediate(cube);
+                Object.DestroyImmediate(texClone);
+                Object.DestroyImmediate(tex);
             }
         }
     }

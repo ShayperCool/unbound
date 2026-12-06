@@ -22,7 +22,7 @@ namespace UnityEngine.Tests
             var texture = new Texture2D(4, 4) { m_AssetGuid = "0123456789abcdef0123456789abcdef" };
             texture.m_Pixels = null;
             texture.m_Hdr = null;
-            typeof(Texture2D).GetField("m_Store", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(texture, null);
+            typeof(Texture2D).GetProperty("m_Store", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(texture, null);
             return texture;
         }
 

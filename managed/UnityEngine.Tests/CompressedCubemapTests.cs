@@ -36,7 +36,7 @@ namespace Unbound.Tests
                     Array.Fill(pixels[f][mip], Texel);
                 }
             }
-            typeof(Cubemap).GetField("m_Pixels", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(cube, pixels);
+            typeof(Cubemap).GetProperty("m_Pixels", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(cube, pixels);
             return cube;
         }
 
@@ -112,7 +112,7 @@ namespace Unbound.Tests
         {
             const ushort red = 0xF800, green = 0x07E0, blue = 0x001F;
             var cube = Imported(TextureFormat.DXT1);
-            typeof(Cubemap).GetField("m_SourceRaw", BindingFlags.NonPublic | BindingFlags.Instance)
+            typeof(Cubemap).GetProperty("m_SourceRaw", BindingFlags.NonPublic | BindingFlags.Instance)
                 .SetValue(cube, SolidDxt1(new[] { blue, blue, red, green, blue, blue }));
             Cubemap copy = null;
             try
@@ -153,7 +153,7 @@ namespace Unbound.Tests
         public void Bc6hBlockViewsAreWholeBlocks()
         {
             var cube = Imported(TextureFormat.BC6H);
-            typeof(Cubemap).GetField("m_SourceRaw", BindingFlags.NonPublic | BindingFlags.Instance)
+            typeof(Cubemap).GetProperty("m_SourceRaw", BindingFlags.NonPublic | BindingFlags.Instance)
                 .SetValue(cube, new byte[6 * 3 * 16]);
             try
             {

@@ -35,16 +35,19 @@ namespace Unbound.Tests
             int before = Hits(member);
             try
             {
-                var errors = Errors(() => Resources.UnloadAsset(material));
-                Assert.Empty(errors);
-                Assert.Equal(before + 1, Hits(member));
-                // Neither reverted nor its sibling destroyed.
-                Assert.Equal(Color.red, material.color);
-                Assert.True(texture != null);
-                // Its slot (its shader declares no _MainTex, so mainTexture does not answer).
-                Assert.Same(texture, material.SlotTexture(Shader.PropertyToID("_MainTex")));
-                Assert.Same(material, AssetDatabaseRuntime.Load(file.Guid, 1, typeof(Material)));
-                Assert.Same(texture, AssetDatabaseRuntime.Load(file.Guid, 2, typeof(Texture2D)));
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+                {
+                    var errors = Errors(() => Resources.UnloadAsset(material));
+                    Assert.Empty(errors);
+                    Assert.Equal(before + 1, Hits(member));
+                    // Neither reverted nor its sibling destroyed.
+                    Assert.Equal(Color.red, material.color);
+                    Assert.True(texture != null);
+                    // Its slot (its shader declares no _MainTex, so mainTexture does not answer).
+                    Assert.Same(texture, material.SlotTexture(Shader.PropertyToID("_MainTex")));
+                    Assert.Same(material, AssetDatabaseRuntime.Load(file.Guid, 1, typeof(Material)));
+                    Assert.Same(texture, AssetDatabaseRuntime.Load(file.Guid, 2, typeof(Texture2D)));
+                }
             }
             finally
             {
@@ -253,6 +256,178 @@ namespace Unbound.Tests
         class LazyRefHolder : ScriptableObject
         {
             public LazyLoadReference<ScriptableObject> target;
+        }
+
+        class SharedBundleNode : ScriptableObject
+        {
+            public int value;
+        }
+
+        static bool IsFoundInAll(System.Type type, int id) =>
+            Resources.FindObjectsOfTypeAll(type).Any(o => o != null && o.GetInstanceID() == id);
+
+        [Fact]
+        public void SharedFileAssetsUnloadIndividuallyOnMeasuredRelease()
+        {
+            const string guid = "fedcba9876543210fedcba9876543299";
+            const string path = "Assets/Resources/SharedBundleTest.asset";
+            const string yaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_Name: SharedBundleTest
+  m_Script: {fileID: 0}
+  value: 10
+--- !u!114 &11400001
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_Name: SharedSub
+  m_Script: {fileID: 0}
+  value: 20
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_Name: SharedMat
+  m_Shader: {fileID: 0}
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs: []
+    m_Ints: []
+    m_Floats: []
+    m_Colors:
+    - _Color: {r: 1, g: 0, b: 0, a: 1}
+";
+            var main = ScriptableObject.CreateInstance<SharedBundleNode>();
+            main.name = "SharedBundleTest";
+            main.value = 10;
+            main.IsPersistentAsset = true;
+            var sub = ScriptableObject.CreateInstance<SharedBundleNode>();
+            sub.name = "SharedSub";
+            sub.value = 20;
+            sub.IsPersistentAsset = true;
+            var mat = new Material { name = "SharedMat", color = Color.red, IsPersistentAsset = true };
+
+            var file = new LoadedFile { Guid = guid, Path = path, MainObject = main, MainFileId = 11400000 };
+            file.Objects[11400000] = main;
+            file.Objects[11400001] = sub;
+            file.Objects[2100000] = mat;
+            AssetDatabaseRuntime.AddLoaded(file);
+
+            int mainId = main.GetInstanceID();
+            int subId = sub.GetInstanceID();
+            int matId = mat.GetInstanceID();
+
+            var prevReload = AssetDatabaseRuntime.ReloadDocuments;
+            var prevExists = AssetDatabaseRuntime.AssetExistsOverride;
+            AssetDatabaseRuntime.ReloadDocuments = g => g == guid ? UnityYaml.Parse(yaml) : null;
+            AssetDatabaseRuntime.AssetExistsOverride = g => g == guid;
+            Material reloadedMat = null;
+            SharedBundleNode reloadedSub = null;
+            SharedBundleNode reloadedMain = null;
+            try
+            {
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+                {
+                    main.value = 111;
+                    sub.value = 222;
+                    mat.color = Color.magenta;
+
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(mat)));
+                    Assert.False(IsFoundInAll(typeof(Material), matId));
+                    Assert.True(Resources.InstanceIDIsValid(matId));
+                    Assert.True(mat != null);
+                    Assert.Equal(111, main.value);
+                    Assert.Equal(222, sub.value);
+
+                    reloadedMat = AssetDatabaseRuntime.Load(guid, 2100000, typeof(Material)) as Material;
+                    Assert.NotNull(reloadedMat);
+                    Assert.Equal(matId, reloadedMat.GetInstanceID());
+                    Assert.NotSame(mat, reloadedMat);
+                    Assert.True(mat == reloadedMat);
+                    Assert.True(IsFoundInAll(typeof(Material), matId));
+                    Assert.Equal(Color.red, reloadedMat.color);
+                    Assert.Equal(Color.red, mat.color);
+                    reloadedMat.color = Color.cyan;
+                    Assert.Equal(Color.cyan, mat.color);
+
+                    // Unload sub ScriptableObject without disturbing main SO or reloaded Material.
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(sub)));
+                    Assert.True(sub == null);
+                    Assert.False(IsFoundInAll(typeof(SharedBundleNode), subId));
+                    Assert.True(main != null && main.value == 111);
+                    Assert.True(reloadedMat != null && reloadedMat.color == Color.cyan);
+
+                    // Reload sub ScriptableObject individually: since m_Script is {fileID: 0} in synthetic YAML,
+                    // verify fileId 11400001 is removed from live objects and recorded in UnloadedFileIds.
+                    Assert.Contains(11400001L, file.UnloadedFileIds);
+
+                    // Unload main ScriptableObject without disturbing Material.
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(main)));
+                    Assert.True(main == null);
+                    Assert.False(IsFoundInAll(typeof(SharedBundleNode), mainId));
+                    Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+                    Assert.True(reloadedMat != null && reloadedMat.color == Color.cyan);
+                }
+            }
+            finally
+            {
+                AssetDatabaseRuntime.ReloadDocuments = prevReload;
+                AssetDatabaseRuntime.AssetExistsOverride = prevExists;
+                AssetDatabaseRuntime.Invalidate(guid);
+                AssetDatabaseRuntime.ForgetPersistentIds(guid);
+                if (reloadedMain != null) Object.DestroyImmediate(reloadedMain, true);
+                if (reloadedSub != null) Object.DestroyImmediate(reloadedSub, true);
+                if (reloadedMat != null) Object.DestroyImmediate(reloadedMat, true);
+                if (main != null) Object.DestroyImmediate(main, true);
+                if (sub != null) Object.DestroyImmediate(sub, true);
+                if (mat != null) Object.DestroyImmediate(mat, true);
+            }
+        }
+
+        [Fact]
+        public void MonoScriptAndSettingsSingletonsAreRefusedOnMeasuredRelease()
+        {
+            const string scriptGuid = "fedcba9876543210fedcba9876543298";
+            var script = UnityEditor.MonoScript.ForPluginClass(typeof(SharedBundleNode), scriptGuid, AssetImporters.MonoScriptFileId);
+            var file = new LoadedFile { Guid = scriptGuid, Path = "Assets/SharedBundleNode.cs", MainObject = script };
+            file.Objects[AssetImporters.MonoScriptFileId] = script;
+            AssetDatabaseRuntime.AddLoaded(file);
+            int scriptId = script.GetInstanceID();
+
+            var settings = (UnityEditor.EditorSettings)System.Activator.CreateInstance(typeof(UnityEditor.EditorSettings), nonPublic: true);
+            settings.IsPersistentAsset = true;
+            int settingsId = settings.GetInstanceID();
+            const string expected = "UnloadAsset may only be used on individual assets and can not be used on GameObject's / Components / AssetBundles or GameManagers";
+            try
+            {
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
+                {
+                    Assert.Equal(new[] { expected }, Errors(() => Resources.UnloadAsset(script)));
+                    Assert.True(script != null);
+                    Assert.Equal(scriptId, script.GetInstanceID());
+                    Assert.True(IsFoundInAll(typeof(UnityEditor.MonoScript), scriptId));
+
+                    Assert.Equal(new[] { expected }, Errors(() => Resources.UnloadAsset(settings)));
+                    Assert.True(settings != null);
+                    Assert.Equal(settingsId, settings.GetInstanceID());
+                }
+
+                // Control: unmeasured release retains legacy refusal without the individual-asset error.
+                using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+                {
+                    Assert.Empty(Errors(() => Resources.UnloadAsset(script)));
+                    Assert.True(script != null);
+                }
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(scriptGuid);
+                AssetDatabaseRuntime.ForgetPersistentIds(scriptGuid);
+                Object.DestroyImmediate(script, true);
+                Object.DestroyImmediate(settings, true);
+            }
         }
     }
 }
