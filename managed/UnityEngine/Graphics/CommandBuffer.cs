@@ -149,6 +149,8 @@ namespace UnityEngine.Rendering
         /// cmd.*; other releases unmeasured, empty).</summary>
         const string DefaultName = "Unnamed command buffer";
         string m_Name = Compat.DefaultConstructorStateMeasured ? DefaultName : "";
+        CommandBufferExecutionFlags m_ExecutionFlags;
+        bool m_Disposed;
         // What a camera's halos depend on (Unbound.Runtime.Halos): the color-only and other
         // ClearRenderTarget commands and the SetGlobalFloat commands recorded.
         int m_ColorClears, m_OtherClears, m_GlobalFloats;
@@ -157,6 +159,8 @@ namespace UnityEngine.Rendering
         internal int ColorClears => m_ColorClears;
         internal int OtherClears => m_OtherClears;
         internal int GlobalFloats => m_GlobalFloats;
+        internal CommandBufferExecutionFlags ExecutionFlags => m_ExecutionFlags;
+        internal bool IsDisposed => m_Disposed;
 
         public CommandBuffer() { }
 
@@ -192,9 +196,18 @@ namespace UnityEngine.Rendering
             ReleaseOwnedArrays();
         }
 
-        public void Dispose() => Clear();
+        public void Dispose()
+        {
+            Clear();
+            m_Disposed = true;
+        }
 
         public void Release() => Dispose();
+
+        internal void EnsureNotDisposed()
+        {
+            if (m_Disposed) throw new NullReferenceException();
+        }
 
         void Add(Action<Context> command, int size = UnmeasuredCommandSize)
         {
@@ -224,6 +237,7 @@ namespace UnityEngine.Rendering
                 foreach (var command in m_Commands)
                 {
                     try { command(context); }
+                    catch (InvalidOperationException) when (GraphicsFences.IsDeadlockException) { throw; }
                     catch (Exception e) { Debug.LogException(e); }
                 }
             }
@@ -1185,7 +1199,7 @@ namespace UnityEngine.Rendering
         public void SetInvertCulling(bool invertCulling) => Add(c => GL.invertCulling = invertCulling, 5);
         public void SetWireframe(bool enable) => Add(c => GL.wireframe = enable, 5);
         [Unbound.EditorFaithful("no-op is equivalent: the flags only restrict which commands a buffer may hold (async compute validation)")]
-        public void SetExecutionFlags(CommandBufferExecutionFlags flags) { }
+        public void SetExecutionFlags(CommandBufferExecutionFlags flags) => m_ExecutionFlags = flags;
         public void SetInstanceMultiplier(uint multiplier) => Add(c => GfxStream.InstanceMultiplier(multiplier), 8);
         // Profiler samples: nothing a game observes (no profiler is attached) but their size.
         public void BeginSample(string name) => Grow(16);

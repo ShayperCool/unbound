@@ -25,11 +25,17 @@ namespace Unbound.Tests
         public void MeasuredRenderingRulesApplyToTheMeasuredFamilyOnly(string release, bool measured)
         {
             string version = ProjectInfo.UnityVersion;
+            var prevDevice = GraphicsDeviceProfile.Current;
+            var prevThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
             try
             {
+                GraphicsDeviceProfile.Select("OpenGLCore");
                 ProjectInfo.UnityVersion = release;
                 Assert.Equal(measured, Compat.RenderingMeasured);
                 Assert.Equal(measured ? 2 : 0, Compat.GraphicsFenceFrames);
+                GraphicsDeviceProfile.Select("Metal");
+                Assert.Equal(measured ? 1 : 0, Compat.GraphicsFenceFrames);
+                GraphicsDeviceProfile.Select("OpenGLCore");
                 Assert.Equal(measured, Compat.ZeroIndexedInstancesDrawOne);
                 Assert.Equal(measured, Compat.ZeroProceduralInstancesDrawOne);
                 Assert.Equal(measured, Compat.DrawMeshInstancedProceduralRejectsNonPositiveCount);
@@ -38,7 +44,11 @@ namespace Unbound.Tests
                 Assert.Equal(measured, Compat.SingleSubpassClearFillsOutputs);
                 Assert.Equal(measured ? new Vector4(511, 1023, 65536, 0) : Vector4.zero, Compat.MeshInstanceBatchLimits);
             }
-            finally { ProjectInfo.UnityVersion = version; }
+            finally
+            {
+                ProjectInfo.UnityVersion = version;
+                GraphicsDeviceProfile.Select(prevDevice.Type.ToString(), prevThreading);
+            }
         }
 
         [Theory]
