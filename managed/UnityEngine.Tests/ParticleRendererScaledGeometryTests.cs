@@ -702,6 +702,24 @@ namespace UnityEngine.Tests
                 for (int i = 0; i < 4; i++) Assert.Equal(0.6f, baked.vertices[i].z, 4);
                 AssertNear(new Vector3(-0.1f, 0.2f, 0.6f), baked.vertices[0], 1e-4f);
                 AssertNear(new Vector3(0.4f, -1.8f, 0.6f), baked.vertices[2], 1e-4f);
+
+                // Small nonzero velocities keep XZ orientation with normal -Y; near-parallel +Z preserves cross orientation.
+                var r = ps.GetComponent<ParticleSystemRenderer>();
+                r.pivot = Vector3.zero;
+                var main = ps.main;
+                main.startSize3D = false;
+
+                ps.Clear();
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = new Vector3(0f, 1e-8f, 0f), startSize = 2f, startLifetime = 5f }, 1);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                AssertNear(new Vector3(1f, 0f, 1f), baked.vertices[0], 1e-4f);
+                AssertNear(new Vector3(0f, -1f, 0f), baked.normals[0], 1e-4f);
+
+                ps.Clear();
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = new Vector3(1e-5f, 2e-5f, 1f), startSize = 2f, startLifetime = 5f }, 1);
+                r.BakeMesh(baked, cam, ParticleSystemBakeMeshOptions.Default);
+                AssertNear(new Vector3(0.4472f, -1.3416f, 0f), baked.vertices[0], 1e-3f);
+                AssertNear(new Vector3(0f, 0f, -1f), baked.normals[0], 1e-4f);
             }
             finally
             {
