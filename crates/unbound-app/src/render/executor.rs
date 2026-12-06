@@ -1172,6 +1172,9 @@ pub struct UnityRenderer {
     /// Metal hardware GPU frame timing (`metal_timing`).
     #[cfg(target_os = "macos")]
     metal_timing: Option<metal_timing::MetalFrameTiming>,
+    /// Metal command-queue handle for GPU graphics fence completion signaling.
+    #[cfg(target_os = "macos")]
+    metal_fence_queue: Option<metal_timing::MetalFenceSignaler>,
     /// The Editor's Metal encoder over the current target exists: something was drawn into it
     /// since it was set, or a plugin's encoder was left begun, and no plugin ended it since
     /// (`plugins_metal`).
@@ -1390,6 +1393,8 @@ impl UnityRenderer {
                 == unbound_compat::GraphicsDevice::Metal)
                 .then(|| metal_timing::MetalFrameTiming::new(&device, &queue))
                 .flatten(),
+            #[cfg(target_os = "macos")]
+            metal_fence_queue: metal_timing::MetalFenceSignaler::new(&queue),
             frames_completed: Default::default(),
             plugin_pass_open: false,
             conventions,
@@ -4749,6 +4754,12 @@ impl UnityRenderer {
                     Command::StateOverride(o) => self.state.state_override = o,
                     Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
                     Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
+                    Command::SignalFence(sequence) => {
+                        if sequence > 0 {
+                            self.flush_ops(&mut passes, &mut open);
+                            self.signal_graphics_fence(sequence);
+                        }
+                    }
                     Command::MipmapLimit(limit) => {
                         let limit = limit.max(0) as u32;
                         if limit != self.mipmap_limit {
@@ -5444,6 +5455,7 @@ impl UnityRenderer {
             });
         }
         if end_frame {
+            let _ = self.device.poll(wgpu::PollType::Poll);
             let slot = self.screen_slot;
             let space = self.color_space;
             let screen = self.ensure_screen(slot).view(space).0.clone();
@@ -7458,6 +7470,31 @@ impl UnityRenderer {
     #[cfg(target_os = "macos")]
     pub(crate) fn metal_timing_ring(&self) -> Option<Arc<metal_timing::MetalGpuTimingRing>> {
         self.metal_timing.as_ref().map(|t| t.ring())
+    }
+
+    pub(crate) fn graphics_fence_completed_atomic(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.fence_completed)
+    }
+
+    /// Signals a GPU graphics fence sequence after all prior submitted queue work completes.
+    /// On macOS Metal, commits a marker command buffer on the same `MTLCommandQueue` whose
+    /// completion handler advances `fence_completed` atomically on Metal's completion thread.
+    /// On OpenGL Core and Vulkan, registers a `wgpu::Queue::on_submitted_work_done` callback
+    /// polled on `EndFrame` and explicit fence polls.
+    pub(super) fn signal_graphics_fence(&mut self, sequence: u64) {
+        use std::sync::atomic::Ordering;
+        self.fence_issued = self.fence_issued.max(sequence);
+        #[cfg(target_os = "macos")]
+        if let Some(signaler) = self.metal_fence_queue.as_ref()
+            && signaler.signal(sequence, &self.fence_completed)
+        {
+            return;
+        }
+        let completed = Arc::clone(&self.fence_completed);
+        self.queue.submit([]);
+        self.queue.on_submitted_work_done(move || {
+            completed.fetch_max(sequence, Ordering::Release);
+        });
     }
 
     /// Submits GPU work to `self.queue`, bracketing it with hardware Metal GPU timing markers on

@@ -519,5 +519,13 @@ namespace Unbound.Runtime
             var fn = s_Api.GpuFrameTimeNs;
             return s_Ready && gpuFrameId != 0 && fn != null ? fn(gpuFrameId) : 0;
         }
+
+        /// <summary>Highest 1-based <c>Command::SignalFence</c> sequence confirmed completed by
+        /// the GPU, or 0 when unavailable or none has completed yet (lock-free, zero allocations).</summary>
+        internal static ulong GraphicsFenceCompleted()
+        {
+            var fn = s_Api.GraphicsFenceCompleted;
+            return s_Ready && fn != null ? fn() : 0;
+        }
     }
 }

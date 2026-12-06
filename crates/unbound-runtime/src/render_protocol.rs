@@ -938,6 +938,11 @@ pub trait RenderBackend: Send + Sync {
     fn gpu_frame_time_ns(&self, _gpu_frame_id: u64) -> u64 {
         0
     }
+    /// Highest 1-based `Command::SignalFence` sequence confirmed completed by the GPU (`0` when
+    /// none has completed yet or no GPU backend is active).
+    fn graphics_fence_completed(&self) -> u64 {
+        0
+    }
     /// A compute kernel's thread group size: (file, kernel, keywords).
     fn kernel_threads(
         &self,

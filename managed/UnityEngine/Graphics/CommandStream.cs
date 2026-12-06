@@ -44,7 +44,9 @@ namespace Unbound.Runtime
             // NativeApi 102.
             ShadowSamplingModeOp = 40,
             // NativeApi 104.
-            DefaultRenderingLayerOp = 41;
+            DefaultRenderingLayerOp = 41,
+            // NativeApi 109.
+            SignalFenceOp = 42;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -833,6 +835,14 @@ namespace Unbound.Runtime
         }
 
         internal static void ResetDefaultRenderingLayerForTests() => s_DefaultRenderingLayer = 1u;
+
+        /// <summary>Appends a <c>Command::SignalFence</c> marker to the render stream in strict
+        /// submission order without allocating or flushing the stream.</summary>
+        internal static void SignalFence(ulong sequence)
+        {
+            U8(SignalFenceOp);
+            U64(sequence);
+        }
 
         static readonly List<PropertyValue> s_Properties = new List<PropertyValue>();
 

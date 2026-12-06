@@ -822,11 +822,7 @@ fn main() {
         if insert {
             self.fence_issued += 1;
             let sequence = self.fence_issued;
-            let completed = self.fence_completed.clone();
-            self.queue.submit([]);
-            self.queue.on_submitted_work_done(move || {
-                completed.fetch_max(sequence, Ordering::Release);
-            });
+            self.signal_graphics_fence(sequence);
             Ok(sequence)
         } else {
             self.device
