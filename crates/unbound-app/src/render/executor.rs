@@ -1143,6 +1143,9 @@ pub struct UnityRenderer {
     /// Whether a comparison binding may read a depth texture's stored depth where the texture's
     /// own state does not compare ([`resources::stored_depth_reads`]).
     stored_depth_reads: bool,
+    /// Whether comparing where texture state disables comparison should emit an unmeasured-device
+    /// fallback warning ([`resources::warns_stored_depth_fallback`]).
+    warn_stored_depth_fallback: bool,
     /// True when the active backend is desktop OpenGL/EGL (enables scoped EGL context pinning).
     is_gles: bool,
     /// The Vulkan device's plugin interface (None: plugins see OpenGL Core's, `plugins`).
@@ -1367,6 +1370,7 @@ impl UnityRenderer {
             plugin_pass_open: false,
             conventions,
             stored_depth_reads: resources::stored_depth_reads(&adapter_info),
+            warn_stored_depth_fallback: resources::warns_stored_depth_fallback(&adapter_info),
             is_gles: adapter_info.backend == wgpu::Backend::Gl,
             adapter,
             device,
@@ -2735,7 +2739,8 @@ impl UnityRenderer {
                     slot.inline.is_some(),
                     self.stored_depth_reads,
                 );
-                if state == Some(false) && slot.inline.is_none() && !self.stored_depth_reads {
+                if state == Some(false) && slot.inline.is_none() && self.warn_stored_depth_fallback
+                {
                     self.warn_once(
                         resources::STORED_DEPTH_WARNING.into(),
                         resources::stored_depth_warning,
