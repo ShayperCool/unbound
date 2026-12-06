@@ -268,7 +268,7 @@ namespace UnityEngine.Tests
                 var texture = (Texture2D)Activator.CreateInstance(typeof(Texture2D), true);
                 texture.m_Width = texture.m_Height = 4;
                 texture.m_NativeHandle = handle;
-                Field(typeof(Texture2D), "m_Format").SetValue(texture, format);
+                texture.m_Format = format;
                 return texture;
             }
 
