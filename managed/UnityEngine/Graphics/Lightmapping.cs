@@ -47,6 +47,9 @@ namespace UnityEngine
             set => s_Lightmaps = value == null ? Array.Empty<LightmapData>() : Array.ConvertAll(value, l => l?.Copy());
         }
 
+        internal static LightmapData GetLightmapNoAlloc(int index) =>
+            (uint)index < (uint)s_Lightmaps.Length ? s_Lightmaps[index] : null;
+
         public static LightmapsMode lightmapsMode { get => s_Mode; set => s_Mode = value; }
 
         public static LightProbes lightProbes

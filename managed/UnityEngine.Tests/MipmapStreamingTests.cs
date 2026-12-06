@@ -626,5 +626,153 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(tex);
             }
         }
+
+        [Fact]
+        public void ActiveMipmapLimitIsConsistentAcrossRequestedLoadedAndRetain()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64, mips: true, priority: 2);
+            tex.ignoreMipmapLimit = false;
+            Texture2D createdWhileActive = null;
+            try
+            {
+                QualitySettings.globalTextureMipmapLimit = 2;
+                QualitySettings.streamingMipmapsMaxLevelReduction = 2;
+                QualitySettings.streamingMipmapsActive = true;
+                Assert.Equal(2, tex.activeMipmapLimit);
+
+                // Creating/cloning while active initializes loadedMipmapLevel >= activeMipmapLimit (not maxRed - limit = 0).
+                createdWhileActive = Streaming(64, mips: true, priority: 2);
+                createdWhileActive.ignoreMipmapLimit = false;
+                Assert.Equal(2, createdWhileActive.loadedMipmapLevel);
+
+                StepStreamingFrame();
+                // Requesting level 2 (at the mipmap limit) is accepted and matches loadedMipmapLevel.
+                tex.requestedMipmapLevel = 2;
+                StepStreamingFrame();
+                Assert.Equal(2, tex.requestedMipmapLevel);
+                Assert.Equal(2, tex.desiredMipmapLevel);
+                Assert.Equal(2, tex.loadedMipmapLevel);
+                Assert.True(tex.IsRequestedMipmapLevelLoaded());
+
+                // Requesting level 0 (finer than activeMipmapLimit 2) clamps desired/loaded to 2 -> not loaded.
+                tex.requestedMipmapLevel = 0;
+                StepStreamingFrame();
+                Assert.Equal(0, tex.requestedMipmapLevel);
+                Assert.Equal(2, tex.desiredMipmapLevel);
+                Assert.Equal(2, tex.loadedMipmapLevel);
+                Assert.False(tex.IsRequestedMipmapLevelLoaded());
+
+                // Raising globalTextureMipmapLimit while active never retains mips finer than the new limit.
+                QualitySettings.globalTextureMipmapLimit = 0;
+                tex.requestedMipmapLevel = 0;
+                StepStreamingFrame();
+                Assert.Equal(0, tex.loadedMipmapLevel);
+                tex.ClearRequestedMipmapLevel();
+                QualitySettings.globalTextureMipmapLimit = 2;
+                StepStreamingFrame();
+                Assert.Equal(2, tex.loadedMipmapLevel);
+                Assert.Equal(Texture.desiredTextureMemory, Texture.targetTextureMemory);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+                if (createdWhileActive != null) Object.DestroyImmediate(createdWhileActive);
+            }
+        }
+
+        [Fact]
+        public void TotalDesiredAndTargetMemoryInitializeWithoutPriorCounterQuery()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64);
+            try
+            {
+                // Reading ONLY totalTextureMemory (without touching streamingTextureCount first):
+                // 0 before Update(), populated after the next Update().
+                Assert.Equal(0UL, Texture.totalTextureMemory);
+                StepStreamingFrame();
+                Assert.True(Texture.totalTextureMemory > 0UL);
+                Assert.Equal(Texture.totalTextureMemory, Texture.desiredTextureMemory);
+                Assert.Equal(Texture.totalTextureMemory, Texture.targetTextureMemory);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void SmallStreamingTextureMipSizeNeverUndercountsMemory()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tiny = Streaming(4);
+            try
+            {
+                QualitySettings.streamingMipmapsMaxLevelReduction = 5;
+                Texture.streamingTextureDiscardUnusedMips = true;
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                Assert.Equal(5, tiny.calculatedMipmapLevel);
+                Assert.Equal(5, tiny.desiredMipmapLevel);
+                Assert.Equal(2, tiny.loadedMipmapLevel);
+                Assert.True(Texture.desiredTextureMemory > Texture.nonStreamingTextureMemory);
+                Assert.True(Texture.targetTextureMemory >= Texture.currentTextureMemory);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tiny);
+            }
+        }
+
+        [Fact]
+        public void ReinitializeToNoMipsAndTakeImportKeepStreamingTrackingConsistent()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var tex = Streaming(64, mips: true);
+            var fresh = Streaming(32, mips: true, priority: 3);
+            try
+            {
+                ulong initialStreaming = Texture.streamingTextureCount;
+                Assert.True(initialStreaming >= 2UL);
+
+                // Reinitialize to 1 mip moves texture to non-streaming and disables streaming levels.
+                Assert.True(tex.Reinitialize(64, 64, TextureFormat.RGBA32, false));
+                Assert.Equal(initialStreaming - 1UL, Texture.streamingTextureCount);
+                Assert.Equal(-1, tex.minimumMipmapLevel);
+                tex.requestedMipmapLevel = 1;
+                Assert.Equal(-1, tex.requestedMipmapLevel);
+
+                // In-place TakeImport with shared native handle preserves tracking for survivor after fresh is destroyed.
+                tex.Reinitialize(64, 64, TextureFormat.RGBA32, true);
+                Assert.Equal(initialStreaming, Texture.streamingTextureCount);
+                tex.m_NativeHandle = 123456789UL;
+                fresh.m_NativeHandle = 123456789UL;
+                Assert.Null(tex.TakeImport(fresh));
+                Object.DestroyImmediate(fresh);
+                fresh = null;
+                tex.m_NativeHandle = 0;
+
+                Assert.Equal(initialStreaming - 1UL, Texture.streamingTextureCount);
+                Assert.Equal(3, tex.streamingMipmapsPriority);
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                Assert.Equal(2, tex.calculatedMipmapLevel);
+            }
+            finally
+            {
+                tex.m_NativeHandle = 0;
+                Object.DestroyImmediate(tex);
+                if (fresh != null)
+                {
+                    fresh.m_NativeHandle = 0;
+                    Object.DestroyImmediate(fresh);
+                }
+            }
+        }
     }
 }
