@@ -103,9 +103,9 @@ actual host AppKit cursor displacement in points, immediate unlocked HID motion 
 subtraction including single zero-delta native `NSEvent` delivery and subsequent locked motion, and
 a live CoreGraphics interposer trace verifying that unlocked/`Confined` warps cancel suppression via
 `CGAssociateMouseAndMouseCursorPosition(true)` while same-frame and settled locked warps keep the
-cursor disassociated until unlock; live physical locked motion after a warp is verified on Unbound's
-host path and has no hardware-motion Editor reference capture) on macOS, and reports not applicable
-with 0 failures on other operating systems.
+cursor disassociated until unlock; post-warp locked motion is verified on Unbound's host path with
+injected `CGEvent` mouse-move events and has no live hardware Editor reference capture) on macOS,
+and reports not applicable with 0 failures on other operating systems.
 
 ## Limits and follow-ups
 
