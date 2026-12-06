@@ -810,7 +810,18 @@ impl ShaderCompiler {
         if let Some(p) = self.pragmas.get(&key) {
             return Ok(p.clone());
         }
-        let mut pragmas = Pragmas::read(&self.discover(program, linear)?);
+        let discovered = self.discover(program, linear)?;
+        self.finish_pragmas(key, program, linear, &discovered)
+    }
+
+    fn finish_pragmas(
+        &mut self,
+        key: (Program, bool),
+        program: &Program,
+        linear: bool,
+        discovered: &[preprocess::Pragma],
+    ) -> Result<Pragmas> {
+        let mut pragmas = Pragmas::read(discovered);
         if let Some(words) = pragmas.surface.take() {
             let pass = surface::Surface::parse(&words)?.program(program, None);
             pragmas = Pragmas::read(&self.discover(&pass, linear)?);
@@ -1356,18 +1367,23 @@ impl ShaderCompiler {
                 });
             }
         }
-        let pragmas = match self.pragmas(program, linear) {
-            Ok(p) => p,
-            Err(e) => {
-                let text = format!("{e:#}");
-                let line = self.extract_preprocess_line(&text, &program.source, program.cg);
-                out.push(Diagnostic {
-                    message: first_line(&text),
-                    details: text,
-                    line,
-                    is_warning: false,
-                });
-                return out;
+        let key = (program.clone(), linear);
+        let pragmas = if let Some(p) = self.pragmas.get(&key) {
+            p.clone()
+        } else {
+            match self.finish_pragmas(key, program, linear, &discovered.pragmas) {
+                Ok(p) => p,
+                Err(e) => {
+                    let text = format!("{e:#}");
+                    let line = self.extract_preprocess_line(&text, &program.source, program.cg);
+                    out.push(Diagnostic {
+                        message: first_line(&text),
+                        details: text,
+                        line,
+                        is_warning: false,
+                    });
+                    return out;
+                }
             }
         };
         if pragmas.unsupported.is_some() {

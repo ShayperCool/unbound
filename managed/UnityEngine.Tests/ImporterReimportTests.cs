@@ -193,30 +193,70 @@ namespace UnityEngine.Tests
             using var _ = TestRelease.Pin("6000.0.71f1");
             const string oldName = "Tests/ImporterReimportOldName";
             const string newName = "Tests/ImporterReimportNewName";
+            const string oldSourceKey = "Tests/ImporterReimportOldKey";
+            const string newSourceKey = "Tests/ImporterReimportNewKey";
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.ResetForTests();
+            ShaderPassInfo.s_CallForTests = drawnName => drawnName switch
+            {
+                oldSourceKey => "{\"shader\":\"" + drawnName + "\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"PassOld\",\"tags\":{}}]}",
+                newSourceKey => "{\"shader\":\"" + drawnName + "\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"PassNew\",\"tags\":{}}]}",
+                _ => "{\"shader\":\"" + drawnName + "\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"PassRenamed\",\"tags\":{}}]}",
+            };
             var shader = MakeTestShader(oldName, "Assets/RenameTest.shader");
+            shader.m_SourceKey = oldSourceKey;
             shader.PropertiesChanged(layoutKnown: true);
             Shader.Register(shader);
-            var fresh = MakeTestShader(newName, "Assets/RenameTest.shader");
-            fresh.PropertiesChanged(layoutKnown: true);
-            Shader.Register(fresh);
+            var sameNameFresh = MakeTestShader(oldName, "Assets/RenameTest.shader");
+            sameNameFresh.m_SourceKey = newSourceKey;
+            sameNameFresh.PropertiesChanged(layoutKnown: true);
+            var renamedFresh = MakeTestShader(newName, "Assets/RenameTest.shader");
+            renamedFresh.PropertiesChanged(layoutKnown: true);
+            Shader.Register(renamedFresh);
             try
             {
-                // Populate m_PassInfo before reimport.
-                var _info = shader.PassInfo;
-                var expectedLayout = fresh.ProfilerPropertyLayout;
+                // Populate m_PassInfo before reimport under the same shader name, then update m_SourceKey.
+                var infoBefore = shader.PassInfo;
+                Assert.NotNull(infoBefore);
+                Assert.Single(infoBefore.Passes);
+                Assert.Equal("PassOld", infoBefore.Passes[0].Name);
+
+                shader.TakeImport(sameNameFresh);
+                UnityEngine.Object.DestroyImmediate(sameNameFresh);
+                sameNameFresh = null;
+
+                var infoAfterSameName = shader.PassInfo;
+                Assert.NotNull(infoAfterSameName);
+                Assert.Single(infoAfterSameName.Passes);
+                Assert.Equal("PassNew", infoAfterSameName.Passes[0].Name);
+
+                var expectedLayout = renamedFresh.ProfilerPropertyLayout;
                 Assert.NotNull(expectedLayout);
 
-                shader.TakeImport(fresh);
-                UnityEngine.Object.DestroyImmediate(fresh);
+                shader.TakeImport(renamedFresh);
+                UnityEngine.Object.DestroyImmediate(renamedFresh);
+                renamedFresh = null;
 
                 Assert.Equal(newName, shader.name);
                 Assert.Same(shader, Shader.Find(newName));
                 Assert.Null(Shader.Find(oldName));
                 Assert.Equal(expectedLayout, shader.ProfilerPropertyLayout);
+                var infoAfterRename = shader.PassInfo;
+                Assert.NotNull(infoAfterRename);
+                Assert.Single(infoAfterRename.Passes);
+                Assert.Equal("PassRenamed", infoAfterRename.Passes[0].Name);
             }
             finally
             {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
                 Shader.Unregister(shader);
+                if (sameNameFresh != null) UnityEngine.Object.DestroyImmediate(sameNameFresh);
+                if (renamedFresh != null)
+                {
+                    Shader.Unregister(renamedFresh);
+                    UnityEngine.Object.DestroyImmediate(renamedFresh);
+                }
                 UnityEngine.Object.DestroyImmediate(shader);
             }
         }

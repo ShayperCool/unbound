@@ -1448,11 +1448,12 @@ fn surface_add_states(code: &str) -> Option<States> {
 /// A ShaderLab command as Unbound matches it: Unity reads them case-insensitively (the screen-space
 /// shadow collector writes `Subshader`).
 fn command(word: &str) -> &str {
-    const KNOWN: [&str; 31] = [
+    const KNOWN: [&str; 33] = [
         "Properties",
         "SubShader",
         "Category",
         "Fallback",
+        "Dependency",
         "Pass",
         "UsePass",
         "GrabPass",
@@ -1480,6 +1481,7 @@ fn command(word: &str) -> &str {
         "AlphaToMask",
         "Conservative",
         "CustomEditor",
+        "CustomEditorForRenderPipeline",
     ];
     KNOWN
         .iter()
@@ -3869,6 +3871,9 @@ Pass { Name "TAIL" }
 
         let multiline = "Shader \"Tests/Multiline\" {\n    SubShader {\n        Blend SrcAlpha\n            OneMinusSrcAlpha\n        Pass {\n            Color (\n                1, 0, 0, 1\n            )\n        }\n    }\n}\n";
         assert!(ShaderLab::syntax_errors(multiline).is_empty());
+
+        let case_insensitive_top = "Shader \"Tests/CaseInsensitiveTop\" {\n    SubShader { Pass { Color (1,1,1,1) } }\n    dependency \"BaseMapShader\" = \"Hidden/Base\"\n    customeditorforrenderpipeline \"MyEditor\" \"MyPipeline\"\n}\n";
+        assert!(ShaderLab::syntax_errors(case_insensitive_top).is_empty());
 
         let trailing_junk = "Shader \"Tests/Junk\" {\n    SubShader {\n        Cull Off\n        BogusNextLine\n    }\n}\n";
         let errs = ShaderLab::syntax_errors(trailing_junk);
