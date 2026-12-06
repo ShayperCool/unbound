@@ -1532,6 +1532,8 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                 shader_roots,
                 shader_compiler: Some(shader_compiler),
                 remote: None,
+                mac_warp_measured: project.version.measured_family()
+                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
             },
         )?;
         let code = *exit.lock().unwrap();
@@ -1798,6 +1800,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             shader_roots,
             shader_compiler: Some(shader_compiler),
             remote,
+            mac_warp_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
         },
     )
 }

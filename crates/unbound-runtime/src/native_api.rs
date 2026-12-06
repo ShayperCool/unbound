@@ -123,7 +123,8 @@ use std::ffi::c_void;
 /// 104: the `DefaultRenderingLayer` render command (pipeline-level default `unity_RenderingLayer`).
 /// 105: `video_audio_pull` (allocation-free pull of decoded video audio frames for `APIOnly`).
 /// 106: direct `audio_mixer_effect_get_float_buffer` for native AudioMixer DSP `getfloatbuffer`.
-pub const NATIVE_API_VERSION: u32 = 106;
+/// 107: host-confirmed cursor warp baseline (`warp_applied`, `warp_x`, `warp_y`) at the end of `FrameInput`.
+pub const NATIVE_API_VERSION: u32 = 107;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

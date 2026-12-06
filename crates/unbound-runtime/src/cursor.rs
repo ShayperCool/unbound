@@ -12,6 +12,15 @@ pub struct CursorImage {
     pub hotspot: (u16, u16),
 }
 
+/// A pending `Mouse.WarpCursorPosition` request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorWarp {
+    /// Unity's screen coordinates (window physical pixels from the bottom left).
+    pub position: [f64; 2],
+    /// True when the macOS 6000.0 measured warp path (`Compat.MacWarpCursorMeasured`) is active.
+    pub mac_measured: bool,
+}
+
 /// What the game asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CursorState {
@@ -20,9 +29,8 @@ pub struct CursorState {
     pub visible: bool,
     /// None: the system's arrow.
     pub image: Option<CursorImage>,
-    /// A `Mouse.WarpCursorPosition` not yet applied: Unity's screen coordinates (window pixels
-    /// from the bottom left). One-shot: [`changed`] hands it out once.
-    pub warp: Option<[f64; 2]>,
+    /// A `Mouse.WarpCursorPosition` not yet applied. One-shot: [`changed`] hands it out once.
+    pub warp: Option<CursorWarp>,
 }
 
 impl Default for CursorState {
@@ -85,8 +93,17 @@ pub fn set(request: &str) -> Result<String> {
             [x, y] => Some([x.as_f64()?, y.as_f64()?]),
             _ => None,
         });
+        let mac_measured = json
+            .get("mac_measured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         match position {
-            Some([x, y]) if x.is_finite() && y.is_finite() => state.warp = Some([x, y]),
+            Some([x, y]) if x.is_finite() && y.is_finite() => {
+                state.warp = Some(CursorWarp {
+                    position: [x, y],
+                    mac_measured,
+                })
+            }
             _ => bail!("cursor warp: {warp} is not a finite [x, y] position"),
         }
     }
@@ -108,4 +125,35 @@ pub fn changed(seen: &mut u64) -> Option<CursorState> {
         stored.warp = None;
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_warp_parses_mac_measured_and_defaults_false() {
+        let mut seen = 0;
+        let _ = changed(&mut seen);
+
+        set(r#"{"warp":[120.5,80.0]}"#).unwrap();
+        let state = changed(&mut seen).unwrap();
+        assert_eq!(
+            state.warp,
+            Some(CursorWarp {
+                position: [120.5, 80.0],
+                mac_measured: false,
+            })
+        );
+
+        set(r#"{"warp":[-40.0,400.0],"mac_measured":true}"#).unwrap();
+        let state = changed(&mut seen).unwrap();
+        assert_eq!(
+            state.warp,
+            Some(CursorWarp {
+                position: [-40.0, 400.0],
+                mac_measured: true,
+            })
+        );
+    }
 }
