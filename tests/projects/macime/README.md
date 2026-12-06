@@ -23,7 +23,8 @@ UNBOUND=/path/to/unbound python3 tests/projects/macime/run.py check --release 60
     `textFieldInput`).
   - `On` / `Off` / `Auto` mode and cursor position round-trips across `Input` and `GUIUtility`.
   - All six `Input` IME accessors throw `UnityException` off the main thread.
-  - Zero warnings or errors logged.
+  - Zero IME warnings or errors logged (batchmode logs 0 warnings total; windowed logs only
+    the `PanelSettings` theme warning matching the Editor).
 - **Configured macOS input source (`Carbon` TIS)**:
   - `ime_control.py` snapshots the active macOS keyboard input source and enabled state of
     `com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese`, switches between `com.apple.keylayout.ABC`
@@ -32,15 +33,19 @@ UNBOUND=/path/to/unbound python3 tests/projects/macime/run.py check --release 60
     under `ABC` and `true` under Japanese Romaji IME across `Auto`, `On`, and `Off`.
   - Batch/headless: `Input.imeIsSelected` remains `false` without warnings.
 - **Input System `Keyboard` IME commands**:
-  - `Keyboard.current.SetIMEEnabled(true/false)` leaves `Input.imeCompositionMode` unchanged.
-  - `Keyboard.current.SetIMECursorPosition(Vector2)` updates `Input.compositionCursorPos`.
+  - `EnableIMECompositionCommand` (`Keyboard.current.SetIMEEnabled(true/false)`) returns `1`,
+    updates `GUIUtility.textFieldInput`, and leaves `Input.imeCompositionMode` unchanged.
+  - `SetIMECursorPositionCommand` (`Keyboard.current.SetIMECursorPosition(Vector2)`) returns `1`
+    and updates `Input.compositionCursorPos`.
 - **AppKit `NSTextInputClient` composition, commit, and cancel** (windowed):
   - `setMarkedText:selectedRange:replacementRange:` updates `Input.compositionString`, fires
     `Keyboard.current.onIMECompositionChange`, and delivers a zero-character IMGUI `KeyDown`
     event without populating `Input.inputString` or `Keyboard.current.onTextInput`.
   - `insertText:replacementRange:` clears `Input.compositionString`, fires
     `Keyboard.current.onTextInput` and `Keyboard.current.onIMECompositionChange("")`,
-    and delivers IMGUI `KeyDown` character events without populating `Input.inputString`.
+    and delivers IMGUI `KeyDown` character events; `Input.inputString` receives the committed
+    text when an IME input source is selected (`nstext.commit.jp`) and stays empty under a
+    plain keyboard layout (`nstext.commit`).
   - Clearing marked text (`setMarkedText:@""` / `unmarkText`) ends composition without committing text.
 - **Text-field integration** (windowed):
   - IMGUI `GUI.TextField` under `IMECompositionMode.Auto`: sets `GUIUtility.textFieldInput`
