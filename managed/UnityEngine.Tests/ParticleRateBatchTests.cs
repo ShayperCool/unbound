@@ -245,24 +245,217 @@ namespace UnityEngine.Tests
                     }
                     finally { Object.DestroyImmediate(goMove); }
 
-                    // Start delay control: no distance emission while delay remains.
+                    // Start delay control: no distance emission while delay remains; mid-frame expiry emits over the remaining span.
                     var goDelay = new GameObject("dist-delay");
                     goDelay.SetActive(false);
                     var psDelay = goDelay.AddComponent<ParticleSystem>();
                     try
                     {
                         var m = psDelay.main;
-                        m.playOnAwake = false; m.duration = 5f; m.startDelay = 0.1f; m.startLifetime = 10f;
+                        m.playOnAwake = false; m.duration = 5f; m.startDelay = 0.02f; m.startLifetime = 10f;
                         m.simulationSpace = ParticleSystemSimulationSpace.World;
                         m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
                         m.emitterVelocity = new Vector3(0f, 4f, 0f);
                         var sh = psDelay.shape; sh.enabled = false;
-                        var e = psDelay.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        var e = psDelay.emission; e.rateOverTime = 0f; e.rateOverDistance = 10f;
                         goDelay.SetActive(true);
-                        psDelay.Simulate(0.05f, false, true, false);
+                        psDelay.Simulate(0.01f, false, true, false);
                         Assert.Equal(0, psDelay.particleCount);
+                        // 0.01 s delay left, 0.04 s emitting -> gained = 10 * (0.04 * 4) = 1.6 -> 1 particle
+                        psDelay.Simulate(0.05f, false, false, false);
+                        Assert.Equal(1, psDelay.particleCount);
                     }
                     finally { Object.DestroyImmediate(goDelay); }
+
+                    // Fixed-timestep Simulate controls: sub-step remainder emits nothing, non-multiple remainder keeps positive ages.
+                    float prevFixed = Time.fixedDeltaTime;
+                    var goFixed = new GameObject("dist-fixed");
+                    goFixed.SetActive(false);
+                    var psFixed = goFixed.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        Time.fixedDeltaTime = 0.02f;
+                        var m = psFixed.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 2f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psFixed.shape; sh.enabled = false;
+                        var e = psFixed.emission; e.rateOverTime = 0f; e.rateOverDistance = 20f;
+                        goFixed.SetActive(true);
+
+                        // 0.01 s < fixedDeltaTime (0.02 s): 0 fixed steps run -> 0 particles, no negative age.
+                        psFixed.Simulate(0.01f, false, true, true);
+                        Assert.Equal(0, psFixed.particleCount);
+
+                        // +0.04 s -> remainder 0.05 s -> 2 fixed steps (0.04 s), leaving 0.01 s unstepped; all ages strictly positive.
+                        psFixed.Simulate(0.04f, false, false, true);
+                        var fbuf = new ParticleSystem.Particle[8];
+                        int fn = psFixed.GetParticles(fbuf);
+                        Assert.True(fn > 0);
+                        for (int i = 0; i < fn; i++)
+                        {
+                            Assert.InRange(fbuf[i].remainingLifetime, 0f, fbuf[i].startLifetime);
+                            Assert.True(fbuf[i].position.z >= 0f);
+                        }
+                    }
+                    finally
+                    {
+                        Time.fixedDeltaTime = prevFixed;
+                        Object.DestroyImmediate(goFixed);
+                    }
+
+                    // Transform velocity with simulationSpeed != 1 uses actual world distance (not scaled by simulationSpeed).
+                    var goSpeed = new GameObject("dist-simspeed");
+                    goSpeed.SetActive(false);
+                    var psSpeed = goSpeed.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psSpeed.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpeed = 2f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        var sh = psSpeed.shape; sh.enabled = false;
+                        var e = psSpeed.emission; e.rateOverTime = 0f; e.rateOverDistance = 10f;
+                        goSpeed.SetActive(true);
+                        psSpeed.Simulate(0.05f, false, true, false);
+                        goSpeed.transform.position = new Vector3(0.25f, 0f, 0f);
+                        psSpeed.Simulate(0.05f, false, false, false);
+                        var sbuf = new ParticleSystem.Particle[8];
+                        // gained = 10 * 0.25 = 2.5 -> 2 particles (NOT 5 from 2x simulationSpeed), both within [0, 0.25]
+                        Assert.Equal(2, psSpeed.GetParticles(sbuf));
+                        Assert.InRange(sbuf[0].position.x, 0f, 0.25f);
+                        Assert.InRange(sbuf[1].position.x, 0f, 0.25f);
+                    }
+                    finally { Object.DestroyImmediate(goSpeed); }
+
+                    // Mid-frame non-looping duration expiry clips distance emission to remaining duration.
+                    var goDur = new GameObject("dist-duration");
+                    goDur.SetActive(false);
+                    var psDur = goDur.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psDur.main;
+                        m.playOnAwake = false; m.duration = 0.05f; m.loop = false; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psDur.shape; sh.enabled = false;
+                        var e = psDur.emission; e.rateOverTime = 0f; e.rateOverDistance = 10f;
+                        goDur.SetActive(true);
+                        // Only first 0.05 s emits (distance = 0.2 -> gained = 2.0 -> 2 particles); unclipped 0.10 s would be 4.
+                        psDur.Simulate(0.10f, false, true, false);
+                        Assert.Equal(2, psDur.particleCount);
+                    }
+                    finally { Object.DestroyImmediate(goDur); }
+
+                    // Non-playing system with live particles in FrameUpdate does not emit distance particles.
+                    var goNonPlay = new GameObject("dist-nonplaying");
+                    goNonPlay.SetActive(false);
+                    var psNonPlay = goNonPlay.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        var m = psNonPlay.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psNonPlay.shape; sh.enabled = false;
+                        var e = psNonPlay.emission; e.rateOverTime = 0f; e.rateOverDistance = 10f;
+                        goNonPlay.SetActive(true);
+                        psNonPlay.SetParticles(new[] { new ParticleSystem.Particle { startLifetime = 5f, remainingLifetime = 5f, randomSeed = 1 } }, 1);
+                        Assert.False(psNonPlay.isPlaying);
+                        float prevDt = Time.s_DeltaTime;
+                        try
+                        {
+                            Time.s_DeltaTime = 0.05f;
+                            psNonPlay.FrameUpdate();
+                            Assert.Equal(1, psNonPlay.particleCount);
+                        }
+                        finally { Time.s_DeltaTime = prevDt; }
+                    }
+                    finally { Object.DestroyImmediate(goNonPlay); }
+
+                    // Reversed TwoConstants(min: 10, max: 0) still emits over distance.
+                    var goRev = new GameObject("dist-reversed");
+                    goRev.SetActive(false);
+                    var psRev = goRev.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        psRev.useAutoRandomSeed = false; psRev.randomSeed = 12345u;
+                        var m = psRev.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f; m.startSpeed = 0f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psRev.shape; sh.enabled = false;
+                        var e = psRev.emission; e.rateOverTime = 0f; e.rateOverDistance = new ParticleSystem.MinMaxCurve(10f, 0f);
+                        goRev.SetActive(true);
+                        psRev.Simulate(0.05f, false, true, false);
+                        psRev.Simulate(0.05f, false, false, false);
+                        Assert.True(psRev.particleCount > 0);
+                    }
+                    finally { Object.DestroyImmediate(goRev); }
+
+                    // Stationary emitter with rateOverDistance > 0 does not perturb emission RNG.
+                    var goStatA = new GameObject("dist-stationary-off");
+                    var goStatB = new GameObject("dist-stationary-on");
+                    goStatA.SetActive(false); goStatB.SetActive(false);
+                    var psStatA = goStatA.AddComponent<ParticleSystem>();
+                    var psStatB = goStatB.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        foreach (var p in new[] { psStatA, psStatB })
+                        {
+                            p.useAutoRandomSeed = false; p.randomSeed = 777u;
+                            var m = p.main; m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f;
+                            var sh = p.shape; sh.enabled = false;
+                            var e = p.emission; e.rateOverTime = new ParticleSystem.MinMaxCurve(20f, 60f);
+                        }
+                        var eb = psStatB.emission; eb.rateOverDistance = 12f;
+                        goStatA.SetActive(true); goStatB.SetActive(true);
+                        psStatA.Simulate(0.05f, false, true, false);
+                        psStatB.Simulate(0.05f, false, true, false);
+                        psStatA.Simulate(0.05f, false, false, false);
+                        psStatB.Simulate(0.05f, false, false, false);
+                        Assert.Equal(psStatA.particleCount, psStatB.particleCount);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(goStatA);
+                        Object.DestroyImmediate(goStatB);
+                    }
+
+                    // Non-linear modules (gravity & LimitVelocity) integrate forward from birth without negative-dt distortion.
+                    var goNonLin = new GameObject("dist-nonlinear");
+                    goNonLin.SetActive(false);
+                    var psNonLin = goNonLin.AddComponent<ParticleSystem>();
+                    try
+                    {
+                        psNonLin.useAutoRandomSeed = false; psNonLin.randomSeed = 12345u;
+                        var m = psNonLin.main;
+                        m.playOnAwake = false; m.duration = 5f; m.loop = true; m.startLifetime = 10f;
+                        m.startSpeed = 10f;
+                        m.gravityModifier = 1f;
+                        m.simulationSpace = ParticleSystemSimulationSpace.World;
+                        m.emitterVelocityMode = ParticleSystemEmitterVelocityMode.Custom;
+                        m.emitterVelocity = new Vector3(0f, 4f, 0f);
+                        var sh = psNonLin.shape; sh.enabled = false;
+                        var e = psNonLin.emission; e.rateOverTime = 0f; e.rateOverDistance = 8f;
+                        var lv = psNonLin.limitVelocityOverLifetime;
+                        lv.enabled = true; lv.limit = 2f; lv.dampen = 0.5f;
+                        goNonLin.SetActive(true);
+                        psNonLin.Simulate(0.05f, false, true, false);
+                        psNonLin.Simulate(0.05f, false, false, false);
+                        var nbuf = new ParticleSystem.Particle[8];
+                        Assert.Equal(3, psNonLin.GetParticles(nbuf));
+                        // LimitVelocity must damp speed below initial 10 m/s, never amplify it; gravity pulls -Y (not +Y).
+                        Assert.True(nbuf[1].velocity.z < 10f);
+                        Assert.True(nbuf[2].velocity.z < 10f);
+                        Assert.True(nbuf[1].velocity.y < 0f);
+                        Assert.True(nbuf[1].position.y < -0.025f);
+                    }
+                    finally { Object.DestroyImmediate(goNonLin); }
                 }
 
                 // Unmeasured release retains the legacy per-step distance emission path (oldest first).

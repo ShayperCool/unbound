@@ -176,11 +176,11 @@ namespace UnityEngine
         /// rotations, non-uniform sizes, rotation speeds. A script's TriggerSubEmitter into a child
         /// does not refresh it, so a child that never updated since a module asked for more keeps
         /// its first layout (6000.0.71f1, tests/projects/particleseedaxis inherit_*).</summary>
-        bool m_Storage3DRotation, m_Storage3DSize, m_StorageRotationSpeed;
+        internal bool m_Storage3DRotation, m_Storage3DSize, m_StorageRotationSpeed;
 
         /// <summary>A script supplied particles through the 3D setters (SetParticles, Emit with
         /// EmitParams): their storage stays 3D until a playback starts with no particles left.</summary>
-        bool m_ScriptRotation3D, m_ScriptSize3D;
+        internal bool m_ScriptRotation3D, m_ScriptSize3D;
 
         /// <summary>The storage the current modules ask for, with what a script supplied: on every
         /// update, script emission and SetParticles. Also takes away what they no longer ask for
@@ -199,7 +199,8 @@ namespace UnityEngine
                 : rotationSpeed;
         }
 
-        static bool HasNonZeroAngularVelocity(in Vector3 angularVelocity) => !(angularVelocity.sqrMagnitude == 0f);
+        internal static bool HasNonZeroAngularVelocity(in Vector3 angularVelocity) =>
+            angularVelocity.x != 0f || angularVelocity.y != 0f || angularVelocity.z != 0f;
 
         /// <summary>A particle a script supplied through its 3D setters keeps its 3D values.</summary>
         void KeepSupplied3D(uint flags)
@@ -496,25 +497,36 @@ namespace UnityEngine
                     {
                         float step = Mathf.Max(Time.fixedDeltaTime, 0.0001f);
                         ps.m_StepRemainder += total;
-                        if (!stopped && total > 0f && ps.StartsInBatches)
-                            ps.EmitDistanceBatch(total, ps.m_StepRemainder);
                         int count = (int)Math.Min(ps.m_StepRemainder / step, 100000f);
                         float distance = ps.m_FrameDistance / Math.Max(count, 1);
-                        for (int guard = 0; ps.m_StepRemainder >= step && guard < 100000; guard++)
+                        if (!stopped) ps.BeginDistanceBatch();
+                        try
                         {
-                            if (stopped) ps.AdvanceStoppedClock(step, distance, carry: false);
-                            else ps.Advance(step, distance, false, (float)guard / Math.Max(count, 1), (float)(guard + 1) / Math.Max(count, 1), carry: false);
-                            ps.m_StepRemainder -= step;
+                            for (int guard = 0; ps.m_StepRemainder >= step && guard < 100000; guard++)
+                            {
+                                if (stopped) ps.AdvanceStoppedClock(step, distance, carry: false);
+                                else ps.Advance(step, distance, false, (float)guard / Math.Max(count, 1), (float)(guard + 1) / Math.Max(count, 1), carry: false);
+                                ps.m_StepRemainder -= step;
+                            }
+                            if (!stopped) ps.FlushDistanceBatch();
                         }
+                        finally { ps.m_CollectDistanceBatch = false; }
                     }
                     // Native's non-fixed Simulate ignores calls below ten microseconds;
                     // this call boundary is distinct from Advance's subdivision remainder.
                     else if (total >= 1e-5f)
                     {
-                        if (!stopped && ps.StartsInBatches)
-                            ps.EmitDistanceBatch(total, ps.m_StepRemainder + total);
                         if (stopped) ps.AdvanceStoppedClock(total, ps.m_FrameDistance);
-                        else ps.Advance(total, ps.m_FrameDistance, false);
+                        else
+                        {
+                            ps.BeginDistanceBatch();
+                            try
+                            {
+                                ps.Advance(total, ps.m_FrameDistance, false);
+                                ps.FlushDistanceBatch();
+                            }
+                            finally { ps.m_CollectDistanceBatch = false; }
+                        }
                     }
                     ps.m_IsPaused = true;
                     ps.m_SteppedBySimulate = true;
@@ -645,6 +657,7 @@ namespace UnityEngine
         public void Emit(Particle particle)
         {
             SyncForWrite();
+            KeepSupplied3D(particle.m_Flags);
             if (Compat.ParticleRotationSpeedStorageMeasured && HasNonZeroAngularVelocity(in particle.m_AngularVelocity))
                 m_StorageRotationSpeed = true;
             int index = Allocate();
@@ -941,7 +954,12 @@ namespace UnityEngine
         {
             if (count <= 0) return;
             MaterializeAxisOfRotation();
-            for (int k = 0; k < count; k++) WriteParticle(slots[k], particles[k]);
+            if (Compat.ParticleRotationSpeedStorageMeasured) m_StorageRotationSpeed = true;
+            for (int k = 0; k < count; k++)
+            {
+                KeepSupplied3D(particles[k].m_Flags);
+                WriteParticle(slots[k], particles[k]);
+            }
             var written = new HashSet<int>();
             var dead = new List<int>();
             for (int k = 0; k < count; k++)
@@ -970,8 +988,20 @@ namespace UnityEngine
 
         public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles, int size, int offset)
         {
-            SyncForRead();
             if (particles == null) throw new ArgumentNullException(nameof(particles));
+            return GetParticlesCore(particles.AsSpan(), size, offset);
+        }
+
+        public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles, int size) => GetParticles(particles, size, 0);
+
+        public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles) => GetParticles(particles, -1, 0);
+
+        public int GetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size, int offset)
+            => GetParticlesCore(particles.AsSpan(), size, offset);
+
+        int GetParticlesCore(Span<Particle> particles, int size, int offset)
+        {
+            SyncForRead();
             if (size < 0) size = particles.Length;
             offset = Math.Max(0, offset);
             int n = Math.Min(Math.Min(size, particles.Length), m_Count - offset);
@@ -984,45 +1014,6 @@ namespace UnityEngine
                     // Matches Unity 6000.0.71f1 (tests/projects/particlerandom): when rotational-speed
                     // storage has not been allocated, GetParticles leaves each caller buffer element's
                     // angularVelocity intact.
-                    for (int i = 0; i < n; i++)
-                    {
-                        var preserved = particles[i].m_AngularVelocity;
-                        particles[i] = m_Particles[offset + i];
-                        particles[i].m_AngularVelocity = preserved;
-                    }
-                    return n;
-                }
-                if (!m_Storage3DRotation)
-                {
-                    for (int i = 0; i < n; i++)
-                    {
-                        var p = m_Particles[offset + i];
-                        p.m_AngularVelocity = new Vector3(0f, 0f, p.m_AngularVelocity.z);
-                        particles[i] = p;
-                    }
-                    return n;
-                }
-            }
-            Array.Copy(m_Particles, offset, particles, 0, n);
-            return n;
-        }
-
-        public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles, int size) => GetParticles(particles, size, 0);
-
-        public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles) => GetParticles(particles, -1, 0);
-
-        public int GetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size, int offset)
-        {
-            SyncForRead();
-            if (size < 0) size = particles.Length;
-            offset = Math.Max(0, offset);
-            int n = Math.Min(Math.Min(size, particles.Length), m_Count - offset);
-            if (n <= 0) return 0;
-            MaterializeAxisOfRotation();
-            if (Compat.ParticleRotationSpeedStorageMeasured)
-            {
-                if (!m_StorageRotationSpeed)
-                {
                     for (int i = 0; i < n; i++)
                     {
                         var preserved = particles[i].m_AngularVelocity;
@@ -1043,7 +1034,7 @@ namespace UnityEngine
                     return n;
                 }
             }
-            for (int i = 0; i < n; i++) particles[i] = m_Particles[offset + i];
+            m_Particles.AsSpan(offset, n).CopyTo(particles);
             return n;
         }
 

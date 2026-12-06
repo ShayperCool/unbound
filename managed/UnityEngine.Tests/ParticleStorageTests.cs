@@ -299,6 +299,88 @@ namespace UnityEngine.Tests
                     Assert.Equal(0f, buf[0].angularVelocity3D.y);
                     Assert.Equal(25f, buf[0].angularVelocity3D.z, 4);
 
+                    // 1D rotational-speed storage masks nonzero caller X/Y to zero while exporting Z.
+                    buf[0].angularVelocity3D = new Vector3(99f, 88f, 77f);
+                    Assert.Equal(1, psSetNonZero.GetParticles(buf));
+                    Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                    Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                    Assert.Equal(25f, buf[0].angularVelocity3D.z, 4);
+
+                    // SetParticles(NativeArray<Particle>) follows the same zero vs nonzero rule.
+                    var psSetNativeZero = Make("angvel-set-native-zero");
+                    var psSetNativeNonZero = Make("angvel-set-native-nonzero");
+                    var psTiny = Make("angvel-tiny");
+                    var psOldEmit3D = Make("angvel-oldemit-3d");
+                    var psTrigger = Make("angvel-trigger");
+                    var setNativeZero = new NativeArray<ParticleSystem.Particle>(1, Allocator.Temp);
+                    var setNativeSpin = new NativeArray<ParticleSystem.Particle>(1, Allocator.Temp);
+                    try
+                    {
+                        setNativeZero[0] = zeroPart;
+                        psSetNativeZero.SetParticles(setNativeZero, 1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psSetNativeZero.GetParticles(buf));
+                        Assert.Equal(sentinel, buf[0].angularVelocity3D);
+
+                        setNativeSpin[0] = spinPart;
+                        psSetNativeNonZero.SetParticles(setNativeSpin, 1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psSetNativeNonZero.GetParticles(buf));
+                        Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                        Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                        Assert.Equal(25f, buf[0].angularVelocity3D.z, 4);
+
+                        // Sub-1e-19f nonzero angularVelocity must not underflow sqrMagnitude.
+                        var tinyPart = new ParticleSystem.Particle { startLifetime = 2f, remainingLifetime = 2f, randomSeed = 3, angularVelocity = 1e-25f };
+                        psTiny.SetParticles(new[] { tinyPart }, 1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psTiny.GetParticles(buf));
+                        Assert.Equal(0f, buf[0].angularVelocity3D.x);
+                        Assert.Equal(0f, buf[0].angularVelocity3D.y);
+                        Assert.NotEqual(sentinel.z, buf[0].angularVelocity3D.z);
+
+#pragma warning disable CS0618
+                        // Deprecated Emit(Particle) with 3D angularVelocity3D preserves all 3 components.
+                        var spin3D = new ParticleSystem.Particle
+                        {
+                            startLifetime = 2f,
+                            remainingLifetime = 2f,
+                            randomSeed = 4,
+                            angularVelocity3D = new Vector3(10f, 20f, 30f),
+                        };
+                        psOldEmit3D.Emit(spin3D);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psOldEmit3D.GetParticles(buf));
+                        Assert.Equal(10f, buf[0].angularVelocity3D.x, 4);
+                        Assert.Equal(20f, buf[0].angularVelocity3D.y, 4);
+                        Assert.Equal(30f, buf[0].angularVelocity3D.z, 4);
+#pragma warning restore CS0618
+
+                        // WriteParticlesAt (SetTriggerParticles write-back) exposes written angularVelocity.
+                        psTrigger.Emit(1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psTrigger.GetParticles(buf));
+                        Assert.Equal(sentinel, buf[0].angularVelocity3D);
+                        var trigWritten = buf[0];
+                        trigWritten.angularVelocity3D = new Vector3(5f, 6f, 7f);
+                        psTrigger.WriteParticlesAt(new[] { 0 }, new[] { trigWritten }, 1);
+                        buf[0].angularVelocity3D = sentinel;
+                        Assert.Equal(1, psTrigger.GetParticles(buf));
+                        Assert.Equal(5f, buf[0].angularVelocity3D.x, 4);
+                        Assert.Equal(6f, buf[0].angularVelocity3D.y, 4);
+                        Assert.Equal(7f, buf[0].angularVelocity3D.z, 4);
+                    }
+                    finally
+                    {
+                        setNativeZero.Dispose();
+                        setNativeSpin.Dispose();
+                        Object.DestroyImmediate(psSetNativeZero.gameObject);
+                        Object.DestroyImmediate(psSetNativeNonZero.gameObject);
+                        Object.DestroyImmediate(psTiny.gameObject);
+                        Object.DestroyImmediate(psOldEmit3D.gameObject);
+                        Object.DestroyImmediate(psTrigger.gameObject);
+                    }
+
 #pragma warning disable CS0618
                     psOldEmitZero.Emit(zeroPart);
                     buf[0].angularVelocity3D = sentinel;

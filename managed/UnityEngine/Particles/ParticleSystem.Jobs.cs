@@ -327,7 +327,14 @@ namespace Unbound.Runtime
                 p.m_Velocity = Get(ref m_Data->velocities, i);
                 if (m_Data->axisOfRotations.x != null) p.m_AxisOfRotation = Get(ref m_Axes, i);
                 p.m_Rotation = Get(ref m_Data->rotations, i);
-                p.m_AngularVelocity = Get(ref m_Data->rotationalSpeeds, i);
+                var rotSpeed = Get(ref m_Data->rotationalSpeeds, i);
+                p.m_AngularVelocity = rotSpeed;
+                if (Compat.ParticleRotationSpeedStorageMeasured && ParticleSystem.HasNonZeroAngularVelocity(in rotSpeed))
+                {
+                    ps.m_StorageRotationSpeed = true;
+                    if (rotSpeed.x != 0f || rotSpeed.y != 0f)
+                        ps.m_Storage3DRotation = ps.m_ScriptRotation3D = true;
+                }
                 p.m_StartSize = Get(ref m_Data->sizes, i);
                 p.m_StartColor = colors[i];
                 if (alive[i] != p.m_AgePercent || inverse[i] != p.m_InvStartLifetime)
