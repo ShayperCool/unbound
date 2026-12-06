@@ -602,6 +602,39 @@ public class InputPlatformProbe : MonoBehaviour
             }
             Add("lockedMotion.second.delta", V(secondDelta));
             Add("lockedMotion.second.legacyDelta", V(secondLegacyDelta));
+
+            // Single zero-delta native NSEvent after a locked warp (simulating physical motion
+            // that exactly cancels the warp jump inside one event, which winit drops): must still
+            // consume the pending warp correction and report -quartzJump, leaving the next event
+            // untouched.
+            Mouse.current.WarpCursorPosition(new Vector2(140, 80));
+            yield return null;
+            Vector2 zeroEventDelta = Vector2.zero;
+            Vector2 zeroEventLegacyDelta = Vector2.zero;
+            PostMacLockedMouseDelta(0, 0);
+            for (int i = 0; i < 15; i++)
+            {
+                yield return null;
+                zeroEventDelta += Mouse.current.delta.ReadValue();
+                zeroEventLegacyDelta += (Vector2)Input.mousePositionDelta;
+                if (zeroEventDelta != Vector2.zero && zeroEventLegacyDelta != Vector2.zero) break;
+            }
+            Add("lockedMotion.zeroEvent.delta", V(zeroEventDelta));
+            Add("lockedMotion.zeroEvent.legacyDelta", V(zeroEventLegacyDelta));
+
+            Vector2 afterZeroDelta = Vector2.zero;
+            Vector2 afterZeroLegacyDelta = Vector2.zero;
+            PostMacLockedMouseDelta(7, -4);
+            for (int i = 0; i < 15; i++)
+            {
+                yield return null;
+                afterZeroDelta += Mouse.current.delta.ReadValue();
+                afterZeroLegacyDelta += (Vector2)Input.mousePositionDelta;
+                if (afterZeroDelta != Vector2.zero && afterZeroLegacyDelta != Vector2.zero) break;
+            }
+            Add("lockedMotion.afterZero.delta", V(afterZeroDelta));
+            Add("lockedMotion.afterZero.legacyDelta", V(afterZeroLegacyDelta));
+
             AppendCgTraceMarker("before_unlock");
             Cursor.lockState = CursorLockMode.None;
             yield return null;
