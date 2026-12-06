@@ -477,6 +477,50 @@ public class LightingProbe : MonoBehaviour
             Point(new Vector3(0f, 1.5f, -0.5f), Color.white, 4f, 1.5f);
             Directional(new Vector3(50f, -30f, 0f), new Color(1f, 0.7f, 0.4f), 0.7f);
             Capture(dir, "vertexlit_always");
+
+            // Equal-depth comparison control (D16_UNorm cleared to 0.5, sampled at ref 0.5):
+            // left half graphics SampleCmpLevelZero, right half compute SampleCmpLevelZero.
+            // OpenGL Core uses LessEqual (white); Vulkan uses strict Greater (black).
+            {
+                var depthDesc = new RenderTextureDescriptor(16, 16, UnityEngine.Experimental.Rendering.GraphicsFormat.None, UnityEngine.Experimental.Rendering.GraphicsFormat.D16_UNorm)
+                {
+                    shadowSamplingMode = ShadowSamplingMode.CompareDepths,
+                };
+                var depthRt = new RenderTexture(depthDesc) { filterMode = FilterMode.Point };
+                depthRt.Create();
+                var clearCmd = new CommandBuffer();
+                clearCmd.SetRenderTarget(depthRt);
+                clearCmd.ClearRenderTarget(true, false, Color.black, 0.5f);
+                Graphics.ExecuteCommandBuffer(clearCmd);
+                clearCmd.Release();
+
+                var cs = Resources.Load<ComputeShader>("CompareEqCompute");
+                var outBuf = new ComputeBuffer(1, sizeof(float));
+                int kernel = cs.FindKernel("CSMain");
+                cs.SetTexture(kernel, "_Shadow", depthRt);
+                cs.SetBuffer(kernel, "_Out", outBuf);
+                cs.Dispatch(kernel, 1, 1, 1);
+                var computeVals = new float[1];
+                outBuf.GetData(computeVals);
+                outBuf.Release();
+
+                var eqMat = new Material(Shader.Find("Probe/CompareEq"));
+                eqMat.SetTexture("_Shadow", depthRt);
+                eqMat.SetFloat("_ComputeVal", computeVals[0]);
+                var dst = new RenderTexture(Width, Height, 0, RenderTextureFormat.ARGB32);
+                dst.Create();
+                Graphics.Blit(null, dst, eqMat);
+                RenderTexture.active = dst;
+                var tex = new Texture2D(Width, Height, TextureFormat.RGBA32, false);
+                tex.ReadPixels(new Rect(0, 0, Width, Height), 0, 0);
+                tex.Apply();
+                RenderTexture.active = null;
+                File.WriteAllBytes(Path.Combine(dir, "shadow_compare_eq.png"), tex.EncodeToPNG());
+                DestroyImmediate(tex);
+                DestroyImmediate(dst);
+                DestroyImmediate(eqMat);
+                DestroyImmediate(depthRt);
+            }
         }
 #if UNITY_EDITOR
         UnityEditor.EditorApplication.Exit(0);

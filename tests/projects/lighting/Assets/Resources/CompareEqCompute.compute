@@ -1,0 +1,9 @@
+#pragma kernel CSMain
+Texture2D<float> _Shadow;
+SamplerComparisonState sampler_Shadow;
+RWStructuredBuffer<float> _Out;
+[numthreads(1,1,1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    _Out[0] = _Shadow.SampleCmpLevelZero(sampler_Shadow, float2(0.5, 0.5), 0.5);
+}
