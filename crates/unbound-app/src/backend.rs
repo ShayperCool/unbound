@@ -43,6 +43,9 @@ trait Rendering: Send + 'static {
     ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
         None
     }
+    fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
 }
 
 impl Rendering for UnityRenderer {
@@ -63,6 +66,10 @@ impl Rendering for UnityRenderer {
         &self,
     ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
         UnityRenderer::metal_timing_ring(self)
+    }
+
+    fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        Some(UnityRenderer::graphics_fence_completed_atomic(self))
     }
 }
 
@@ -377,6 +384,8 @@ struct Backend<R: Rendering> {
     #[cfg(target_os = "macos")]
     metal_timing:
         std::sync::OnceLock<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>>,
+    /// Lock-free GPU graphics fence completion sequence shared with `UnityRenderer`.
+    fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl<R: Rendering> Default for Backend<R> {
@@ -389,6 +398,7 @@ impl<R: Rendering> Default for Backend<R> {
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             metal_timing: std::sync::OnceLock::new(),
+            fence_completed: std::sync::OnceLock::new(),
         }
     }
 }
@@ -468,6 +478,9 @@ impl<R: Rendering> Backend<R> {
         #[cfg(target_os = "macos")]
         if let Some(ring) = renderer.metal_timing_ring() {
             let _ = self.metal_timing.set(ring);
+        }
+        if let Some(fence_completed) = renderer.graphics_fence_completed_atomic() {
+            let _ = self.fence_completed.set(fence_completed);
         }
         let mut inner = self.inner.lock().unwrap();
         for pending in std::mem::take(&mut inner.pending) {
@@ -818,6 +831,13 @@ impl RenderBackend for GpuBackend {
             .metal_timing
             .get()
             .map_or(0, |ring| ring.gpu_frame_time_ns(gpu_frame_id))
+    }
+
+    fn graphics_fence_completed(&self) -> u64 {
+        self.0
+            .fence_completed
+            .get()
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 

@@ -125,7 +125,8 @@ use std::ffi::c_void;
 /// 106: direct `audio_mixer_effect_get_float_buffer` for native AudioMixer DSP `getfloatbuffer`.
 /// 107: host-confirmed cursor warp baseline (`warp_applied`, `warp_x`, `warp_y`) at the end of `FrameInput`.
 /// 108: allocation-free GPU frame timing queries (`gpu_submitted_frame_id`, `gpu_frame_time_ns`) for Metal `FrameTimingManager`.
-pub const NATIVE_API_VERSION: u32 = 108;
+/// 109: GPU graphics fence command-stream signal (`SignalFence` opcode 42) and lock-free completion query (`graphics_fence_completed`).
+pub const NATIVE_API_VERSION: u32 = 109;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -472,6 +473,10 @@ pub struct NativeApi {
     /// Returns the completed GPU execution duration in nanoseconds for the rendered frame with
     /// 1-based `gpu_frame_id`, or 0 when unavailable or not yet completed on the GPU.
     pub gpu_frame_time_ns: extern "C" fn(u64) -> u64,
+    // Version 109: lock-free GPU graphics fence completion sequence query.
+    /// Returns the highest 1-based `Command::SignalFence` sequence confirmed completed by the GPU
+    /// (0 when none has completed yet or no GPU backend is active).
+    pub graphics_fence_completed: extern "C" fn() -> u64,
 }
 
 pub fn api() -> NativeApi {
@@ -553,6 +558,7 @@ pub fn api() -> NativeApi {
         audio_mixer_effect_get_float_buffer,
         gpu_submitted_frame_id,
         gpu_frame_time_ns,
+        graphics_fence_completed,
     }
 }
 
@@ -1662,6 +1668,10 @@ extern "C" fn gpu_submitted_frame_id() -> u64 {
 
 extern "C" fn gpu_frame_time_ns(gpu_frame_id: u64) -> u64 {
     state::backend().gpu_frame_time_ns(gpu_frame_id)
+}
+
+extern "C" fn graphics_fence_completed() -> u64 {
+    state::backend().graphics_fence_completed()
 }
 
 extern "C" fn audio_advance(delta_time: f64) {

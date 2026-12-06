@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 108;
+        internal const uint CurrentVersion = 109;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -281,5 +281,10 @@ namespace Unbound.Runtime
         /// 1-based `gpu_frame_id`, or 0 when unavailable or not yet completed on the GPU.
         /// </summary>
         internal delegate* unmanaged<ulong, ulong> GpuFrameTimeNs;
+        /// <summary>
+        /// Returns the highest 1-based `Command::SignalFence` sequence confirmed completed by the GPU
+        /// (0 when none has completed yet or no GPU backend is active).
+        /// </summary>
+        internal delegate* unmanaged<ulong> GraphicsFenceCompleted;
     }
 }

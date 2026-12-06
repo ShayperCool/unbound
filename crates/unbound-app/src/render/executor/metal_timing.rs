@@ -382,6 +382,49 @@ impl MetalFrameTiming {
     }
 }
 
+/// Lightweight Metal command-queue handle used to signal GPU graphics fence completion sequences
+/// via native `MTLCommandBuffer` completion handlers on the renderer's `MTLCommandQueue`.
+///
+/// Metal executes command buffers on a single `MTLCommandQueue` in strict FIFO commit order, so a
+/// marker command buffer committed immediately after the flushed `wgpu` work runs its completion
+/// handler on Metal's completion thread once all prior GPU passes/dispatches have finished —
+/// updating the shared atomic without blocking or polling the render thread.
+pub(super) struct MetalFenceSignaler {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+}
+
+// SAFETY: `MTLCommandQueue` is thread-safe for command buffer creation/commit (as held by wgpu's
+// Metal backend); `MetalFenceSignaler` is owned by `UnityRenderer`.
+unsafe impl Send for MetalFenceSignaler {}
+
+impl MetalFenceSignaler {
+    /// Retains `wgpu`'s underlying `MTLCommandQueue` when running on Metal, else `None`.
+    pub(super) fn new(queue: &wgpu::Queue) -> Option<Self> {
+        // SAFETY: Retaining the raw `MTLCommandQueue` keeps it valid alongside wgpu's queue
+        // without mutating wgpu-managed state.
+        let raw_queue = unsafe { queue.as_hal::<Metal>() }?.as_raw().retain();
+        Some(Self { queue: raw_queue })
+    }
+
+    /// Commits a minimal Metal command buffer whose completion handler advances `completed` to at
+    /// least `sequence`. Returns `true` if the command buffer was committed.
+    pub(super) fn signal(&self, sequence: u64, completed: &Arc<AtomicU64>) -> bool {
+        autoreleasepool(|_| {
+            let Some(cb) = self.queue.commandBuffer() else {
+                return false;
+            };
+            let target = Arc::clone(completed);
+            let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                target.fetch_max(sequence, Ordering::Release);
+            });
+            // SAFETY: `block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
+            unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            cb.commit();
+            true
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +566,37 @@ mod tests {
             ring.gpu_frame_time_ns(2) > 0,
             "submitted Metal frame should report > 0 ns"
         );
+    }
+
+    #[test]
+    fn metal_fence_signaler_advances_completed_sequence_in_order() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) =
+            bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let (device, queue) =
+            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("Metal device");
+        let signaler = MetalFenceSignaler::new(&queue).expect("MetalFenceSignaler");
+        let completed = Arc::new(AtomicU64::new(0));
+
+        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        queue.submit([encoder.finish()]);
+        assert!(signaler.signal(7, &completed));
+        assert!(signaler.signal(19, &completed));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while completed.load(Ordering::Acquire) < 19 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(completed.load(Ordering::Acquire), 19);
     }
 }
