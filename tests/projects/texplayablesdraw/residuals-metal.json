@@ -1,0 +1,5 @@
+{
+  "TexturePlayableOutput uses Graphics.CopyTexture for same-size targets, here from the cached 32-bit DefaultFormat.LDR temporary texture (B8G8R8A8_SRGB on Metal) into an 8x8 128-bit ARGBFloat (R32G32B32A32_SFloat) target. Unity's Scripting API requires compatible formats for Graphics.CopyTexture, and Metal's blit copy requires compatible pixel formats and sizes (failing Metal API Validation when enabled and reinterpreting raw bytes into NaN without it). Unbound validates format compatibility and skips the incompatible copy with a warning, leaving the target untouched (magenta) as on OpenGL Core.": [
+    "cam.diffFormat"
+  ]
+}
