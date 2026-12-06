@@ -19,13 +19,26 @@ HEAVY = Path.home() / '.cache/compat/with-heavy-job'
 MACOS = sys.platform == 'darwin' and platform.machine() == 'arm64'
 
 
-def lib_ext():
-    return '.dylib' if MACOS else '.so'
+INFO_PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CFBundleExecutable</key>
+\t<string>{executable}</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>com.unbound.probe.{bundle}</string>
+\t<key>CFBundlePackageType</key>
+\t<string>BNDL</string>
+</dict>
+</plist>
+'''
 
 
-def plugin_meta(guid: str, preloaded: bool) -> str:
+def plugin_meta(guid: str, preloaded: bool, folder: bool = False) -> str:
     text = (PROBE / 'Plugins/plugin.meta.template').read_text()
     text = text.replace('@GUID@', guid).replace('@PRELOADED@', '1' if preloaded else '0')
+    if folder:
+        text = text.replace('PluginImporter:\n', 'folderAsset: yes\nPluginImporter:\n', 1)
     if MACOS:
         return text.replace('CPU: x86_64', 'CPU: ARM64').replace('OS: Linux', 'OS: OSX')
     return text
@@ -35,18 +48,32 @@ def build_plugins(project: Path):
     plugins = project / 'Assets/Plugins' / ('macOS' if MACOS else 'x86_64')
     plugins.mkdir(parents=True, exist_ok=True)
     cc = shlex.split(os.environ.get('CC') or 'cc')
+    launcher = [str(HEAVY), '--kind', 'build'] if HEAVY.is_file() else []
     src = PROBE / 'Plugins/native_dsp_probe.c'
-    ext = lib_ext()
-    base_name = 'libAudioPluginNativeDspProbe'
-    out_lib = plugins / (base_name + ext)
-    cmd = [
-        str(HEAVY), '--kind', 'build', *cc,
-        '-shared', '-fPIC', '-O2', '-fvisibility=hidden',
-        '-o', str(out_lib), str(src), '-lm', '-lpthread',
-    ]
-    subprocess.run(cmd, check=True)
-    (plugins / (base_name + ext + '.meta')).write_text(
-        plugin_meta('b8410300000000000000000000000001', preloaded=True))
+    guid = 'b8410300000000000000000000000001'
+    if MACOS:
+        bundle_name = 'AudioPluginNativeDspProbe'
+        bundle = plugins / f'{bundle_name}.bundle'
+        contents = bundle / 'Contents'
+        (contents / 'MacOS').mkdir(parents=True, exist_ok=True)
+        (contents / 'Info.plist').write_text(INFO_PLIST.format(executable=bundle_name, bundle=bundle_name))
+        out_bin = contents / 'MacOS' / bundle_name
+        cmd = [
+            *launcher, *cc, '-bundle', '-arch', 'arm64', '-O2', '-fvisibility=hidden',
+            '-o', str(out_bin), str(src), '-lm', '-lpthread',
+        ]
+        subprocess.run(cmd, check=True)
+        (plugins / f'{bundle_name}.bundle.meta').write_text(plugin_meta(guid, preloaded=True, folder=True))
+    else:
+        base_name = 'libAudioPluginNativeDspProbe'
+        out_lib = plugins / (base_name + '.so')
+        cmd = [
+            *launcher, *cc,
+            '-shared', '-fPIC', '-O2', '-fvisibility=hidden',
+            '-o', str(out_lib), str(src), '-lm', '-lpthread',
+        ]
+        subprocess.run(cmd, check=True)
+        (plugins / (base_name + '.so.meta')).write_text(plugin_meta(guid, preloaded=True))
 
 
 def start_surround_server(root: Path):
@@ -116,10 +143,16 @@ def main():
     parser.add_argument('mode', choices=('record', 'publish', 'gate'))
     parser.add_argument('labels', nargs='*')
     parser.add_argument('--label', default=None)
+    parser.add_argument('--profile', choices=('default', 'macos-stereo'), default=None)
     args = parser.parse_args()
     label = args.label or time.strftime('check-%Y%m%d-%H%M%S-') + str(os.getpid())
     base = (PROBE.parent / 'video', BASE)
     if args.mode == 'record':
+        if MACOS:
+            return value_probe.record(
+                PROBE, 'ProbeRunner.Record', 'AUDIO_NATIVE_DSP_OUT', label,
+                batch=True, timeout=300, base=base, macos_batch=True, configure=build_and_import,
+            )
         pulse_dir = value_probe.run_root(PROBE, label + '-pulse')
         server, address = start_surround_server(pulse_dir)
         try:
@@ -131,8 +164,35 @@ def main():
         finally:
             stop_surround_server(server, address)
     if args.mode == 'publish':
-        return value_probe.publish(PROBE, args.labels)
-    return value_probe.gate(
+        profile = args.profile or ('macos-stereo' if MACOS else None)
+        if profile == 'default':
+            profile = None
+        return value_probe.publish(PROBE, args.labels, profile=profile)
+    # Run the 2-channel macOS CoreAudio Stereo fallback profile (when published) and the
+    # 8-channel surround reference last so the default `audionativedsp: N/N values match...`
+    # summary line matches gate.json on both Linux and macOS.
+    if args.profile == 'macos-stereo':
+        return value_probe.gate(
+            PROBE, 'AUDIO_NATIVE_DSP_OUT', label,
+            tolerance=0.002,
+            engine_args=['--frames', '5000', '--size', '320x180'],
+            base=base,
+            configure=build_plugins,
+            profile='macos-stereo',
+            engine_env=lambda _out: {'UNBOUND_AUDIO_DEVICE_CHANNELS': '2'},
+        )
+    rc = 0
+    if args.profile is None and (value_probe.reference_dir(PROBE, profile='macos-stereo') / value_probe.VALUES).is_file():
+        rc = value_probe.gate(
+            PROBE, 'AUDIO_NATIVE_DSP_OUT', label + '-macos-stereo',
+            tolerance=0.002,
+            engine_args=['--frames', '5000', '--size', '320x180'],
+            base=base,
+            configure=build_plugins,
+            profile='macos-stereo',
+            engine_env=lambda _out: {'UNBOUND_AUDIO_DEVICE_CHANNELS': '2'},
+        )
+    rc_default = value_probe.gate(
         PROBE, 'AUDIO_NATIVE_DSP_OUT', label,
         tolerance=0.002,
         engine_args=['--frames', '5000', '--size', '320x180'],
@@ -140,6 +200,7 @@ def main():
         configure=build_plugins,
         engine_env=lambda _out: {'UNBOUND_AUDIO_DEVICE_CHANNELS': '8'},
     )
+    return 1 if (rc or rc_default) else 0
 
 
 if __name__ == '__main__':
