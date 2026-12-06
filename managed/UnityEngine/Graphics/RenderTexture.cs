@@ -676,7 +676,7 @@ namespace UnityEngine
         /// 8-bit R/RG/RGBA (BGRA as RGBA) as themselves (as linear RGBA8, with a warning, where the device cannot
         /// keep them), 8/16/32-bit integer formats as themselves, RGBA8 otherwise (an sRGB view for
         /// sRGB ones; other signed normalized formats with a warning: they lose their sign).</summary>
-        internal int PacketFormat() => PacketFormatOf(m_Descriptor.graphicsFormat, m_Descriptor.depthStencilFormat, name);
+        internal int PacketFormat() => PacketFormatOf(m_Descriptor.graphicsFormat, m_Descriptor.depthStencilFormat, m_Name);
 
         internal static int PacketFormatOf(GraphicsFormat f, GraphicsFormat depthStencilFormat, string label)
         {

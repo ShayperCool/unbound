@@ -626,6 +626,20 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void RenderTexturePacketFormat_DestroyedWrapper_DoesNotThrow()
+        {
+            var rt = new RenderTexture(16, 16, GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormat.None)
+            {
+                name = "DestroyedPacketFormatProbe",
+            };
+            int liveFormat = rt.PacketFormat();
+            Object.DestroyImmediate(rt);
+            Assert.Throws<MissingReferenceException>(() => _ = rt.name);
+            Assert.Equal(liveFormat, rt.PacketFormat());
+            Assert.NotEqual(0UL, rt.EnsureCreated());
+        }
+
         sealed class CaptureHandler : ILogHandler
         {
             readonly List<string> m_Logs;
