@@ -81,7 +81,7 @@ first of the polygons put before the corridor's common one, from the agent's own
 polygon further along is joined to the furthest such polygon, and the polygons between are left
 out. An agent that steps off a tile corner into the tile beside its path's first polygons walks on
 instead of steering back to the corner. This takes `near` (2 configurations) and `speeds` (1) to
-match; `corners` matches but for 9 listed records (`residuals.json`): three agents moved along a
-45-degree line through a tile corner, within about 1e-6 m of the vertex, where Unity drops the
-corner from the third frame and Unbound keeps it. Other releases keep Detour's merge alone
-through Compat, unmeasured there.
+match; accumulating straight-ray shortcut costs fractionally over `t` (`(tEnd - tStart) * areaCost`)
+and scaling once by total ray length (`Compat.NavMeshRaycastFractionalCostMeasured`) closes the final
+9 `corners` records (`residuals.json` is empty, 0 differing configurations across all sets). Other
+releases keep Detour's merge and per-segment straight-ray cost sums through Compat, unmeasured there.
