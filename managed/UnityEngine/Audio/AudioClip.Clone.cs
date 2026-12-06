@@ -46,9 +46,8 @@ namespace UnityEngine
                 copy.m_LoadType = m_LoadType;
                 copy.m_CompressionFormat = m_CompressionFormat;
                 copy.m_IsTracker = m_IsTracker;
-                bool sharesLoadStatus = Compat.StreamingClipBufferLifetimeMeasured
-                    ? !UsesAssetStreamBuffer
-                    : m_LoadType != AudioClipLoadType.Streaming;
+                bool sharesLoadStatus = m_LoadType != AudioClipLoadType.Streaming
+                    && (!Compat.StreamingClipBufferLifetimeMeasured || !UsesAssetStreamBuffer);
                 if (sharesLoadStatus && loadState == AudioDataLoadState.Loaded)
                 {
                     copy.m_LoadStatus = m_LoadStatus;

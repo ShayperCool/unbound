@@ -864,7 +864,9 @@ namespace Unbound.Runtime
                         return false;
                     }
                     source.CompletedMain = null;
-                    double position = Math.Clamp(source.Pending, 0, clip.Frames);
+                    double position = Compat.StreamingClipBufferLifetimeMeasured
+                        ? Math.Clamp(source.Pending, 0, clip.Frames)
+                        : source.Pending;
                     source.Pending = 0;
                     float effPitch = Compat.StreamingClipBufferLifetimeMeasured && clip.DisallowsNegativePitch && source.Params.Pitch < 0f ? 0f : source.Params.Pitch;
                     if (position == 0 && effPitch < 0 && !clip.Stream) position = clip.Frames;
@@ -897,6 +899,7 @@ namespace Unbound.Runtime
                     if (!m_Clips.TryGetValue(command.Clip, out var shot)) return false;
                     float shotPitch = Compat.StreamingClipBufferLifetimeMeasured && shot.DisallowsNegativePitch && source.Params.Pitch < 0f ? 0f : source.Params.Pitch;
                     source.OneShots.Add(new Voice { Clip = command.Clip, Position = shotPitch < 0 && !shot.Stream ? shot.Frames : 0, StartAt = now, StreamToken = command.StreamToken });
+                    source.CompletedShots.EnsureCapacity(source.CompletedShots.Count + source.OneShots.Count);
                     break;
                 case AudioCommandKind.Seek:
                 {
@@ -996,9 +999,25 @@ namespace Unbound.Runtime
             long buffers = (long)Math.Floor(m_Owed * rate / buffer);
             if (buffers > 0)
             {
-                Advance(buffers * buffer);
+                for (long i = 0; i < buffers; i++)
+                {
+                    if (!HasActiveVoice())
+                    {
+                        m_Frames += (buffers - i) * buffer;
+                        break;
+                    }
+                    Advance(buffer);
+                }
                 m_Owed -= (double)(buffers * buffer) / rate;
             }
+        }
+
+        bool HasActiveVoice()
+        {
+            foreach (var source in m_Sources.Values)
+                if (source.Main != null || source.OneShots.Count > 0)
+                    return true;
+            return false;
         }
 
         void Advance(long n)

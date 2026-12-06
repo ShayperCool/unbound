@@ -122,6 +122,13 @@ namespace UnityEngine.Tests
             m_Backend.AdvanceClock(0.2);
             Assert.False(sv.isPlaying);
             Assert.Equal(0, sv.timeSamples);
+
+            // Replacing an idle clip preserves unclamped pending seek on Play in unmeasured families.
+            var shorter = Clip(frames: 1000, channels: 2, stream: false);
+            sv.timeSamples = 3000;
+            sv.clip = shorter;
+            sv.Play();
+            Assert.Equal(3000, sv.timeSamples);
         }
         [Fact]
         public void RejectedDisabledPlayDoesNotStealBufferAndResetDetachesAllOwners()
@@ -301,11 +308,11 @@ namespace UnityEngine.Tests
             Assert.Equal(0f, s1.time);
             Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
 
-            // PlayOneShot completion releases loadState on the first update while isPlaying stays true
-            // for one frontier buffer and turns false on the following update.
+            // PlayOneShot completion releases loadState on the first update after the completing
+            // buffer (36 * 1024 > 36000) while isPlaying stays true until the next buffer's update.
             s1.PlayOneShot(clip);
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
-            m_Backend.AdvanceClock(1.0);
+            m_Backend.AdvanceClock(36 * 1024.0 / 48000.0);
             Assert.True(s1.isPlaying);
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
             AudioSystem.Update();
@@ -456,7 +463,11 @@ namespace UnityEngine.Tests
             var vorbis4Cim = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.Vorbis);
             var pcm4Cim = Clip(frames: 36000, channels: 4, loadType: AudioClipLoadType.CompressedInMemory, format: AudioCompressionFormat.PCM);
             var pcmLong = Clip(frames: 36000, channels: 2, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.PCM);
+            var pcmShort = Clip(frames: 23999, channels: 2, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.PCM);
+            var vorbisShort = Clip(frames: 11265, channels: 1, loadType: AudioClipLoadType.Streaming, format: AudioCompressionFormat.Vorbis);
             Assert.True(pcmLong.LoadAudioData());
+            Assert.True(pcmShort.LoadAudioData());
+            Assert.True(vorbisShort.LoadAudioData());
 
             var vorbisClone = Object.Instantiate(vorbis4Cim); m_Objects.Add(vorbisClone);
             Assert.Equal(AudioDataLoadState.Loaded, vorbis4Cim.loadState);
@@ -472,12 +483,27 @@ namespace UnityEngine.Tests
             Assert.Equal(AudioDataLoadState.Loaded, pcm4Cim.loadState);
             Assert.Equal(AudioDataLoadState.Loaded, pcm4Clone.loadState);
 
-            var pcmLongClone = Object.Instantiate(pcmLong); m_Objects.Add(pcmLongClone);
-            Assert.Equal(AudioDataLoadState.Loaded, pcmLong.loadState);
-            Assert.Equal(AudioDataLoadState.Unloaded, pcmLongClone.loadState);
-            Assert.True(pcmLongClone.UnloadAudioData());
-            Assert.Equal(AudioDataLoadState.Loaded, pcmLong.loadState);
-            Assert.Equal(AudioDataLoadState.Unloaded, pcmLongClone.loadState);
+            foreach (var orig in new[] { pcmLong, pcmShort, vorbisShort })
+            {
+                var clone = Object.Instantiate(orig); m_Objects.Add(clone);
+                Assert.Equal(AudioDataLoadState.Loaded, orig.loadState);
+                Assert.Equal(AudioDataLoadState.Unloaded, clone.loadState);
+                Assert.True(clone.UnloadAudioData());
+                Assert.Equal(AudioDataLoadState.Loaded, orig.loadState);
+                Assert.Equal(AudioDataLoadState.Unloaded, clone.loadState);
+            }
+        }
+        [Fact]
+        public void VirtualOneShotRetiresOnFirstBufferFrontierAcrossMultiBufferAdvance()
+        {
+            var shortShot = Clip(frames: 512, channels: 2, format: AudioCompressionFormat.PCM);
+            var source = Source(null);
+            source.PlayOneShot(shortShot);
+            // Advancing two 1024-frame buffers in one call completes the 512-sample shot on
+            // the first buffer (1024) and advances past it (2048), so the next update retires it.
+            m_Backend.AdvanceClock(2048.0 / 48000.0);
+            AudioSystem.Update();
+            Assert.False(source.isPlaying);
         }
         [Fact]
         public void LivePrologicMultichannelRejectionReleasesStreamBuffer()

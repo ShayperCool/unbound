@@ -1288,6 +1288,23 @@ pub struct Source {
 }
 
 impl Source {
+    fn tracked_stream_tokens(&self) -> usize {
+        usize::from(self.main.as_ref().is_some_and(|v| v.stream_token != 0))
+            + usize::from(
+                self.completed_main
+                    .is_some_and(|v| !v.stream_released && v.stream_token != 0),
+            )
+            + self
+                .one_shots
+                .iter()
+                .filter(|v| v.stream_token != 0)
+                .count()
+            + self
+                .completed_shots
+                .iter()
+                .filter(|v| !v.stream_released && v.stream_token != 0)
+                .count()
+    }
     /// Sizes the scripts', plugins' and components' buffers for `config` on the control thread, so
     /// the first render after Play, Stop or a configuration change does not allocate.
     fn reserve_buffers(&mut self, config: &MixerConfig) {
@@ -1687,6 +1704,8 @@ pub struct Mixer {
     voice_priority: Vec<(u64, i32, f32)>,
     /// Main-thread scratch buffer of stream tokens retired during `update_suspension`.
     completed_stream_tokens: Vec<(u64, i32)>,
+    /// Live + unreleased-completed voices with a non-zero `stream_token` across all sources.
+    tracked_stream_tokens: usize,
     groups: HashMap<u64, Group>,
     group_nodes: HashMap<u64, GroupNode>,
     group_order: Vec<u64>,
@@ -1885,6 +1904,7 @@ impl Mixer {
             sources: HashMap::new(),
             voice_priority: Vec::new(),
             completed_stream_tokens: Vec::new(),
+            tracked_stream_tokens: 0,
             groups: HashMap::new(),
             group_nodes: HashMap::new(),
             group_order: Vec::new(),
@@ -2080,6 +2100,7 @@ impl Mixer {
         self.warn_surround_reverb();
         // The next frame packet sets the zone up again at the new rate.
         self.zone = None;
+        self.tracked_stream_tokens = 0;
         for source in self.sources.values_mut() {
             source.main = None;
             source.one_shots.clear();
@@ -2433,12 +2454,18 @@ impl Mixer {
             if let Some(main) = source.main.take()
                 && main.stream_token != 0
             {
+                self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                 self.completed_stream_tokens
                     .push((handle, main.stream_token));
             }
             source.pending_position = 0.0;
             source.saved_seek_position = 0.0;
-            source.completed_main = None;
+            if let Some(cm) = source.completed_main.take()
+                && !cm.stream_released
+                && cm.stream_token != 0
+            {
+                self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
+            }
             rejected = true;
         }
         source.one_shots.retain(|voice| {
@@ -2446,6 +2473,7 @@ impl Mixer {
             if !keep {
                 rejected = true;
                 if voice.stream_token != 0 {
+                    self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                     self.completed_stream_tokens
                         .push((handle, voice.stream_token));
                 }
@@ -2594,7 +2622,11 @@ impl Mixer {
     }
 
     pub fn release_source(&mut self, handle: u64) {
-        self.sources.remove(&handle);
+        if let Some(source) = self.sources.remove(&handle) {
+            self.tracked_stream_tokens = self
+                .tracked_stream_tokens
+                .saturating_sub(source.tracked_stream_tokens());
+        }
     }
 
     pub fn source(&self, handle: u64) -> Option<&Source> {
@@ -2750,6 +2782,7 @@ impl Mixer {
                 if !shot.stream_released && (shot.rejected || self.frames >= shot.end) {
                     shot.stream_released = true;
                     if shot.stream_token != 0 {
+                        self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                         self.completed_stream_tokens
                             .push((handle, shot.stream_token));
                     }
@@ -2761,6 +2794,7 @@ impl Mixer {
             if let Some(main) = &mut source.completed_main {
                 if main.rejected {
                     if !main.stream_released && main.stream_token != 0 {
+                        self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                         self.completed_stream_tokens
                             .push((handle, main.stream_token));
                     }
@@ -2775,6 +2809,8 @@ impl Mixer {
                                 0.0
                             };
                             if main.stream_token != 0 {
+                                self.tracked_stream_tokens =
+                                    self.tracked_stream_tokens.saturating_sub(1);
                                 self.completed_stream_tokens
                                     .push((handle, main.stream_token));
                             }
@@ -2918,6 +2954,7 @@ impl Mixer {
             group_nodes,
             defer_voice_submission,
             completed_stream_tokens,
+            tracked_stream_tokens,
             ..
         } = self;
         let source = sources.entry(handle).or_default();
@@ -2941,6 +2978,14 @@ impl Mixer {
                 {
                     main.paused = false;
                     if cmd.stream_token != 0 {
+                        if main.stream_token == 0 {
+                            *tracked_stream_tokens += 1;
+                            if completed_stream_tokens.capacity() < *tracked_stream_tokens {
+                                completed_stream_tokens.reserve(
+                                    *tracked_stream_tokens - completed_stream_tokens.len(),
+                                );
+                            }
+                        }
                         main.stream_token = cmd.stream_token;
                     }
                     source.filter_paused = false;
@@ -2950,13 +2995,23 @@ impl Mixer {
                 source.played = true;
                 source.components_stopped = false;
                 source.filter_paused = false;
-                source.completed_main = None;
+                if let Some(cm) = source.completed_main.take()
+                    && !cm.stream_released
+                    && cm.stream_token != 0
+                {
+                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                }
                 if source.one_shots.is_empty() && !source.params.has(source_flags::FILTER) {
                     source.filtered.clear();
                     source.filtered_offset = 0;
                 }
                 let clip_handle = source.params.clip;
                 if clip_handle == 0 && source.params.has(source_flags::FILTER) {
+                    if let Some(old) = source.main.take()
+                        && old.stream_token != 0
+                    {
+                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    }
                     source.generator =
                         GeneratorState::restarted(std::mem::take(&mut source.generator));
                     // Native clipless generators ignore both scheduled boundaries.
@@ -2967,7 +3022,11 @@ impl Mixer {
                     return true;
                 }
                 let Some(clip) = clips.get(&clip_handle) else {
-                    source.main = None;
+                    if let Some(old) = source.main.take()
+                        && old.stream_token != 0
+                    {
+                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    }
                     return false;
                 };
                 if source.params.has(source_flags::SPATIALIZE) {
@@ -2998,7 +3057,11 @@ impl Mixer {
                 } else {
                     source.ambisonic_dsp = None;
                 }
-                let mut position = source.pending_position.clamp(0.0, clip.frames as f64);
+                let mut position = if output_rules.stream_completion {
+                    source.pending_position.clamp(0.0, clip.frames as f64)
+                } else {
+                    source.pending_position
+                };
                 source.pending_position = 0.0;
                 let effective_pitch = if output_rules.stream_completion
                     && clip.disallows_negative_pitch
@@ -3016,10 +3079,18 @@ impl Mixer {
                 // Play following playOnAwake on enable. The independent submission probe
                 // distinguishes replay, Stop/Play, two Play calls and disable/enable.
                 let restart_pending = source.main.as_ref().is_some_and(|v| !v.submitted);
+                if let Some(old) = source.main.take()
+                    && old.stream_token != 0
+                {
+                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                }
                 let mut voice = Voice::new(clip_handle, position, start_frame(cmd.time), 1.0);
                 voice.submitted = !deferred || restart_pending;
                 voice.start_pending = deferred;
                 voice.stream_token = cmd.stream_token;
+                if cmd.stream_token != 0 {
+                    *tracked_stream_tokens += 1;
+                }
                 if clip.stream {
                     voice.position = 0.0;
                     voice.stream = Some(StreamState::at((position as usize).min(clip.frames)));
@@ -3037,6 +3108,8 @@ impl Mixer {
                 source.main = Some(voice);
             }
             command::STOP => {
+                *tracked_stream_tokens =
+                    tracked_stream_tokens.saturating_sub(source.tracked_stream_tokens());
                 source.main = None;
                 source.one_shots.clear();
                 source.completed_shots.clear();
@@ -3063,8 +3136,17 @@ impl Mixer {
                 source.lanes.iter_mut().for_each(FilterChain::restart);
             }
             command::STOP_MAIN => {
-                source.completed_main = None;
-                source.main = None;
+                if let Some(cm) = source.completed_main.take()
+                    && !cm.stream_released
+                    && cm.stream_token != 0
+                {
+                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                }
+                if let Some(old) = source.main.take()
+                    && old.stream_token != 0
+                {
+                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                }
                 source.pending_position = 0.0;
                 source.saved_seek_position = 0.0;
             }
@@ -3105,6 +3187,9 @@ impl Mixer {
                 let mut voice = Voice::new(cmd.clip, position, now, cmd.volume_scale);
                 voice.submitted = !deferred;
                 voice.stream_token = cmd.stream_token;
+                if cmd.stream_token != 0 {
+                    *tracked_stream_tokens += 1;
+                }
                 if clip.stream {
                     voice.stream = Some(StreamState::default());
                 }
@@ -3157,22 +3242,8 @@ impl Mixer {
             }
             _ => return false,
         }
-        if cmd.stream_token != 0 {
-            let tracked: usize = sources
-                .values()
-                .map(|s| {
-                    usize::from(s.main.as_ref().is_some_and(|v| v.stream_token != 0))
-                        + usize::from(s.completed_main.is_some_and(|v| v.stream_token != 0))
-                        + s.one_shots.iter().filter(|v| v.stream_token != 0).count()
-                        + s.completed_shots
-                            .iter()
-                            .filter(|v| v.stream_token != 0)
-                            .count()
-                })
-                .sum();
-            if completed_stream_tokens.capacity() < tracked {
-                completed_stream_tokens.reserve(tracked - completed_stream_tokens.len());
-            }
+        if cmd.stream_token != 0 && completed_stream_tokens.capacity() < *tracked_stream_tokens {
+            completed_stream_tokens.reserve(*tracked_stream_tokens - completed_stream_tokens.len());
         }
         true
     }
@@ -11849,6 +11920,7 @@ mod tests {
         m.update_suspension();
         assert_eq!(m.completed_stream_tokens.capacity(), tokens_cap);
         assert_eq!(EVENTS.with(|e| e.borrow().len()), 8);
+        assert_eq!(m.tracked_stream_tokens, 0);
 
         // Live multichannel rejection in Prologic spatial mode retires active stream tokens.
         EVENTS.with(|e| e.borrow_mut().clear());
@@ -11898,6 +11970,29 @@ mod tests {
                 (callback::STREAM_VOICE_COMPLETED, 11, 302),
             ]
         );
+        assert_eq!(prologic.tracked_stream_tokens, 0);
+
+        // Unmeasured release preserves unclamped pending seek across clip replacement.
+        legacy.add_clip(20, Clip::new(1, 48000, vec![0.25; 4096]));
+        legacy.add_clip(21, Clip::new(1, 48000, vec![0.25; 1000]));
+        source_with(&mut legacy, 22, 20, |_| {});
+        legacy.command(
+            22,
+            &AudioSourceCommand {
+                kind: command::SEEK,
+                time: 3000.0,
+                ..Default::default()
+            },
+        );
+        source_with(&mut legacy, 22, 21, |_| {});
+        legacy.command(
+            22,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        assert_eq!(legacy.source_state(22).position, 3000.0);
 
         // Negative pitch on a compressed clip stalls silently at 0 while PCM plays backward.
         let mut comp = Clip::new(1, 48000, vec![0.5; 4096]);
