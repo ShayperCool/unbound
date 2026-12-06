@@ -168,8 +168,13 @@ namespace UnityEngine
         {
             // Kept red first, a B8G8R8A8 color tells the renderer its order, which a copy into or
             // out of a red-first texture moves on a device storing it blue first (Metal).
-            if ((packet->RenderTarget & TexturePacket.ScreenOrder) == 0 && TexturePacket.IsBlueFirst(GraphicsFormatOf()))
+            // Non-render-target 16-bit packed textures keep their declared packing too so copies
+            // to or from native packed targets only repack when both sides share the same format.
+            var gf = GraphicsFormatOf();
+            if ((packet->RenderTarget & TexturePacket.ScreenOrder) == 0 && TexturePacket.IsBlueFirst(gf))
                 packet->RenderTarget |= TexturePacket.BlueFirst;
+            if ((packet->RenderTarget & RenderTexture.PackedMask) == 0)
+                packet->RenderTarget |= RenderTexture.PackedChannelBitsOf(gf);
             Unbound.Runtime.Native.UploadTexture(m_NativeHandle, packet);
             if (m_MipMapBias != 0f) EmitSamplerMetadata();
             SyncMipmapLimit();

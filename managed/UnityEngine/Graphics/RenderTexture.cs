@@ -788,7 +788,8 @@ namespace UnityEngine
         };
 
         // Texture packet flag: process automatic mip updates at attachment transitions.
-        internal const int DeferredMipUpdates = 8, RetainedMsaaResolve = 16, DepthSamplerState = 128;
+        internal const int DeferredMipUpdates = 8, RetainedMsaaResolve = 16, DepthSamplerState = 128,
+            PackedMask = 3 << 17;
         const int BindMultisampled = 32, CompareDepth = 64,
             ScreenOrder = TexturePacket.ScreenOrder, Packed565 = 1 << 17, Packed5551 = 2 << 17, Packed4444 = 3 << 17;
 

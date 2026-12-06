@@ -475,6 +475,7 @@ namespace UnityEngine
                     WrapV = (int)wrapV,
                     WrapW = (int)wrapW,
                     AnisoLevel = aniso,
+                    RenderTarget = RenderTexture.PackedChannelBitsOf(GraphicsFormatUtility.GetGraphicsFormat(Format, false)),
                     Layers = Layers,
                     Dimension = (int)(dimension ?? (Volume ? TextureDimension.Tex3D : TextureDimension.Tex2DArray)),
                 };

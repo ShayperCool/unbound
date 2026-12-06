@@ -828,6 +828,59 @@ enum FramebufferTransfer {
 /// `CaptureScreenshotIntoRenderTexture`, a script's `CopyTexture` of `CameraTarget`; the batch-mode
 /// macOS Editor copies nothing there, tests/projects/nativegfx `residuals-metal.json`). Textures
 /// stored blue first elsewhere (a plugin's) keep their exact-storage rule (`raw_copy_compatible`).
+/// Channel repacking between an expanded 8-bit texture (`native_packed == None`) and a native
+/// Metal 16-bit packed target (`native_packed != None`) of the **same** declared packed format.
+/// Returns `None` when the declared formats differ (e.g., RGBA32 or RGBA4444 into RGB565) so
+/// `CopyTexture` never silently re-encodes unrelated formats.
+fn packed_copy_kind(
+    src_declared: u8,
+    src_packed: wgpu::MetalPackedFormat,
+    src_format: wgpu::TextureFormat,
+    dst_declared: u8,
+    dst_packed: wgpu::MetalPackedFormat,
+    dst_format: wgpu::TextureFormat,
+) -> Option<CopyKind> {
+    if src_packed == dst_packed || src_declared == 0 || src_declared != dst_declared {
+        return None;
+    }
+    match (
+        src_packed,
+        src_format.remove_srgb_suffix(),
+        dst_packed,
+        dst_format.remove_srgb_suffix(),
+    ) {
+        (
+            wgpu::MetalPackedFormat::None,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::MetalPackedFormat::B5g6r5Unorm,
+            _,
+        ) => Some(CopyKind::ToMetalB5g6r5),
+        (
+            wgpu::MetalPackedFormat::None,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::MetalPackedFormat::A1bgr5Unorm,
+            _,
+        ) => Some(CopyKind::ToMetalA1bgr5),
+        (
+            wgpu::MetalPackedFormat::None,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::MetalPackedFormat::Abgr4Unorm,
+            _,
+        ) => Some(CopyKind::ToMetalAbgr4),
+        (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Rgba8Unorm)
+            if src_packed != wgpu::MetalPackedFormat::None =>
+        {
+            Some(CopyKind::ToRgba8)
+        }
+        (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Bgra8Unorm)
+            if src_packed != wgpu::MetalPackedFormat::None =>
+        {
+            Some(CopyKind::ToBgra8)
+        }
+        _ => None,
+    }
+}
+
 fn channel_copy_kind(
     source: wgpu::TextureFormat,
     destination: wgpu::TextureFormat,
@@ -6986,6 +7039,7 @@ impl UnityRenderer {
             });
             return None;
         }
+        let declared_packed = |handle| self.textures.get(&handle).map_or(0, |t| t.packed);
         let native_packed = |handle| {
             self.textures
                 .get(&handle)
@@ -6993,48 +7047,21 @@ impl UnityRenderer {
         };
         let src_packed = native_packed(source);
         let dst_packed = native_packed(destination);
-        let packed_copy_kind = if src_packed != dst_packed {
-            match (
+        let packed_copy = if src_packed != dst_packed {
+            let Some(kind) = packed_copy_kind(
+                declared_packed(source),
                 src_packed,
-                src.format().remove_srgb_suffix(),
+                src.format(),
+                declared_packed(destination),
                 dst_packed,
-                dst.format().remove_srgb_suffix(),
-            ) {
-                (
-                    wgpu::MetalPackedFormat::None,
-                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
-                    wgpu::MetalPackedFormat::B5g6r5Unorm,
-                    _,
-                ) => Some(CopyKind::ToMetalB5g6r5),
-                (
-                    wgpu::MetalPackedFormat::None,
-                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
-                    wgpu::MetalPackedFormat::A1bgr5Unorm,
-                    _,
-                ) => Some(CopyKind::ToMetalA1bgr5),
-                (
-                    wgpu::MetalPackedFormat::None,
-                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
-                    wgpu::MetalPackedFormat::Abgr4Unorm,
-                    _,
-                ) => Some(CopyKind::ToMetalAbgr4),
-                (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Rgba8Unorm)
-                    if src_packed != wgpu::MetalPackedFormat::None =>
-                {
-                    Some(CopyKind::ToRgba8)
-                }
-                (_, _, wgpu::MetalPackedFormat::None, wgpu::TextureFormat::Bgra8Unorm)
-                    if src_packed != wgpu::MetalPackedFormat::None =>
-                {
-                    Some(CopyKind::ToBgra8)
-                }
-                _ => {
-                    self.warn_once(format!("copypacked-{source}-{destination}"), || {
-                        "CopyTexture between differing native packed formats: skipped".into()
-                    });
-                    return None;
-                }
-            }
+                dst.format(),
+            ) else {
+                self.warn_once(format!("copypacked-{source}-{destination}"), || {
+                    "CopyTexture between differing packed formats: skipped".into()
+                });
+                return None;
+            };
+            Some(kind)
         } else {
             None
         };
@@ -7091,7 +7118,7 @@ impl UnityRenderer {
         } else {
             None
         };
-        let channel_kind = packed_copy_kind
+        let channel_kind = packed_copy
             .or_else(|| {
                 bytes_swap
                     .then(|| swapped_copy_kind(src.format(), dst.format()))
@@ -8814,6 +8841,92 @@ mod tests {
         );
         assert_eq!(channel_copy_kind(F::Bgra8Unorm, F::Rgba8Unorm, false), None);
         assert_eq!(channel_copy_kind(F::Rgba8Unorm, F::Bgra8Unorm, false), None);
+    }
+
+    #[test]
+    fn packed_copies_only_repack_matching_declared_formats() {
+        use wgpu::MetalPackedFormat as P;
+        use wgpu::TextureFormat as F;
+        // Matching declared format between expanded Texture2D and native Metal packed target.
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_565,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+            ),
+            Some(CopyKind::ToMetalB5g6r5)
+        );
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+                owned::PACKED_565,
+                P::None,
+                F::Rgba8Unorm,
+            ),
+            Some(CopyKind::ToRgba8)
+        );
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_4444,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_4444,
+                P::Abgr4Unorm,
+                F::Rg8Unorm,
+            ),
+            Some(CopyKind::ToMetalAbgr4)
+        );
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_5551,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_5551,
+                P::A1bgr5Unorm,
+                F::Rg8Unorm,
+            ),
+            Some(CopyKind::ToMetalA1bgr5)
+        );
+        // Mismatched declared formats (RGBA32 -> RGB565, RGBA4444 -> RGB565, RGB565 -> RGBA32)
+        // are rejected so CopyTexture never silently re-encodes unrelated formats.
+        assert_eq!(
+            packed_copy_kind(
+                0,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+            ),
+            None
+        );
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_4444,
+                P::None,
+                F::Rgba8Unorm,
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+            ),
+            None
+        );
+        assert_eq!(
+            packed_copy_kind(
+                owned::PACKED_565,
+                P::B5g6r5Unorm,
+                F::Rg8Unorm,
+                0,
+                P::None,
+                F::Rgba8Unorm,
+            ),
+            None
+        );
     }
 
     /// A copy between a B8G8R8A8 texture and a red-first one, where the device stores the first
