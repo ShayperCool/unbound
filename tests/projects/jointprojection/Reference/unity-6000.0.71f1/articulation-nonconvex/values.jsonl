@@ -1,0 +1,33 @@
+{"k":"mesh/root-mov-ray-drop-owner-valid","v":[false,false,false,false,[0,0,0]]}
+{"k":"mesh/root-mov-err","v":"Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshRoot_root-mov\", Mesh asset path \"\", Mesh name \"ConcaveL\""}
+{"k":"mesh/root-immov-ray-drop-owner-valid","v":[false,false,false,false,[0,0,0]]}
+{"k":"mesh/root-immov-err","v":"Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshRoot_root-immov\", Mesh asset path \"\", Mesh name \"ConcaveL\""}
+{"k":"mesh/child-and-sub","v":[false,false,false,false]}
+{"k":"mesh/child-and-sub-err","v":"Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshTreeRoot/MeshTreeChild\", Mesh asset path \"\", Mesh name \"ConcaveL\"\nError:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshTreeRoot/MeshTreeChild/MeshSubCollider\", Mesh asset path \"\", Mesh name \"ConcaveL\""}
+{"k":"mesh/toggle-1-concave","v":[false,false,false,[0,0,0]]}
+{"k":"mesh/toggle-1-err","v":"Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshToggle\", Mesh asset path \"\", Mesh name \"OffsetBox\""}
+{"k":"mesh/toggle-2-convex","v":[true,true,true,[2,0,0]]}
+{"k":"mesh/toggle-2-err","v":""}
+{"k":"mesh/toggle-3-concave-again","v":[false,false,false,[0,0,0]]}
+{"k":"mesh/toggle-3-err","v":""}
+{"k":"mesh/trigger-convex-off","v":[true,true]}
+{"k":"mesh/trigger-convex-off-err","v":"Error:Triggers on concave MeshColliders are not supported"}
+{"k":"mesh/trigger-on-concave","v":[false,false]}
+{"k":"mesh/trigger-on-concave-err","v":"Error:Triggers on concave MeshColliders are not supported"}
+{"k":"mesh/lifecycle-hits","v":[false,true,false,false,true,false]}
+{"k":"mesh/lifecycle-errs","v":["",""]}
+{"k":"mesh/swap-hit","v":false}
+{"k":"mesh/swap-errs","v":["","Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshSwapArt\", Mesh asset path \"\", Mesh name \"OffsetBox\"","Error:Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshSwapArt\", Mesh asset path \"\", Mesh name \"OffsetBox2\""]}
+{"k":"terrain/same-go-null","v":[true,true,true]}
+{"k":"terrain/same-go-errs","v":["Log:Can't add component 'TerrainCollider' to TerrainConflictAb because it conflicts with the existing 'ArticulationBody' derived component!","Log:Can't add component 'ArticulationBody' to TerrainConflictTc because it conflicts with the existing 'TerrainCollider' derived component!","Log:Can't add component 'TerrainCollider' to TerrainConflictRb because it conflicts with the existing 'Rigidbody' derived component!"]}
+{"k":"terrain/child-mov-rays-drop-owner-valid","v":[false,false,false,false,false]}
+{"k":"terrain/child-mov-err","v":"Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting."}
+{"k":"terrain/child-immov-rays-drop-owner-valid","v":[false,false,false,false,false]}
+{"k":"terrain/child-immov-err","v":"Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting."}
+{"k":"terrain/lifecycle-hits","v":[false,true,true,false,false,true,false]}
+{"k":"terrain/lifecycle-errs","v":["Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting.","","Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting.","","Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting."]}
+{"k":"terrain/rb-dyn-hit-owner","v":[false,false]}
+{"k":"terrain/rb-dyn-err","v":"Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting."}
+{"k":"terrain/rb-kin-hit-owner","v":[false,false]}
+{"k":"terrain/rb-kin-err","v":"Error:TerrainCollider cannot be part of Rigidbody or ArticulationBody hierarchies. It's recommended to change parenting."}
+{"k":"complete","v":true}

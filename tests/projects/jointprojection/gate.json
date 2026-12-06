@@ -12,9 +12,11 @@
     "python3 tests/projects/jointprojection/articulations.py gate mass-$$ --profile articulation-mass",
     "python3 tests/projects/jointprojection/articulations.py gate batch-$$ --profile articulation-batch",
     "python3 tests/projects/jointprojection/articulations.py gate invdyn-$$ --profile articulation-invdyn",
-    "python3 tests/projects/jointprojection/articulations.py gate layers-ccd-$$ --profile articulation-layers-ccd"
+    "python3 tests/projects/jointprojection/articulations.py gate layers-ccd-$$ --profile articulation-layers-ccd",
+    "python3 tests/projects/jointprojection/articulations.py gate nonconvex-$$ --profile articulation-nonconvex",
+    "python3 tests/projects/jointprojection/articulations.py gate topology-$$ --profile articulation-topology"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch|invdyn|layers-ccd))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch|invdyn|layers-ccd|nonconvex|topology))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",
@@ -27,16 +29,21 @@
     "managed/UnityEngine/Physics/PhysicsWorld.Articulations.cs",
     "native/physx/include/PxArticulationReducedCoordinate.h",
     "native/physx/include/PxRigidBody.h",
+    "native/physx/source/lowleveldynamics/include/DyArticulationCore.h",
     "native/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp",
+    "native/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp",
     "native/physx/source/physx/src/NpRigidBodyTemplate.h",
     "native/physx/source/physx/src/buffering/ScbBody.h",
     "native/physx/source/simulationcontroller/include/ScBodyCore.h",
+    "native/physx/source/simulationcontroller/src/ScArticulationJointCore.cpp",
     "native/physx/source/simulationcontroller/src/ScArticulationSim.cpp",
     "native/physx/source/simulationcontroller/src/ScBodyCore.cpp",
     "native/physx/source/simulationcontroller/src/ScBodySim.cpp",
     "native/unbound_physx.cpp",
     "managed/UnityEngine/Physics/Collider.cs",
     "managed/UnityEngine/Physics/PhysicsTypes.cs",
-    "managed/UnityEngine/Physics/PhysicsWorld.cs"
+    "managed/UnityEngine/Physics/PhysicsWorld.cs",
+    "managed/UnityEngine/Runtime/Components.cs",
+    "managed/UnityEngine/Terrain/Terrain.cs"
   ]
 }
