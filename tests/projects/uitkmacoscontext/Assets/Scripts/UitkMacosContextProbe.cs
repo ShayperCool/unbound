@@ -243,6 +243,55 @@ public sealed class UitkMacosContextProbe : MonoBehaviour
         var veCols = host.Q<VisualElement>("veWithCols");
         Put("uxml.veWithCols.found", veCols != null);
         Put("uxml.veWithCols.childCount", veCols.childCount);
+
+        // 8. Import-time vs clone-time diagnostics for duplicate collections and column templates.
+        RecordDiagFixture("DiagDupCols");
+        RecordDiagFixture("DiagDupSorts");
+        RecordDiagFixture("DiagMissingTpl");
+        RecordDiagFixture("DiagEmptyTpl");
+        RecordDiagFixture("DiagSpaceTpl");
+        RecordDiagFixture("DiagWrongTypeTpl");
+    }
+
+    static List<string> CaptureDiagnostics(Action action)
+    {
+        var logs = new List<string>();
+        Application.LogCallback cb = (msg, _, type) =>
+        {
+            if (type == LogType.Warning || type == LogType.Error || type == LogType.Exception)
+                logs.Add($"{type}:{msg.Trim()}");
+        };
+        Application.logMessageReceived += cb;
+        try { action(); }
+        finally { Application.logMessageReceived -= cb; }
+        return logs;
+    }
+
+    void RecordDiagFixture(string name)
+    {
+        string path = $"Assets/Resources/{name}.uxml";
+        var importLogs = CaptureDiagnostics(() => AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate));
+        var asset = Resources.Load<VisualTreeAsset>(name);
+        Put($"uxml.diag.{name}.loaded", asset != null);
+        Put($"uxml.diag.{name}.importLogCount", importLogs.Count);
+        Put($"uxml.diag.{name}.importLogs", string.Join(" | ", importLogs));
+        if (asset == null) return;
+
+        var c1Host = new VisualElement();
+        var clone1Logs = CaptureDiagnostics(() => asset.CloneTree(c1Host));
+        var c2Host = new VisualElement();
+        var clone2Logs = CaptureDiagnostics(() => asset.CloneTree(c2Host));
+        Put($"uxml.diag.{name}.clone1Logs", string.Join(" | ", clone1Logs));
+        Put($"uxml.diag.{name}.clone2Logs", string.Join(" | ", clone2Logs));
+
+        var view = c1Host.Q<MultiColumnListView>("m");
+        Put($"uxml.diag.{name}.cols", view != null ? view.columns.Count : -1);
+        Put($"uxml.diag.{name}.sorts", view != null ? view.sortColumnDescriptions.Count : -1);
+        if (view != null && view.columns.Count > 0)
+        {
+            var col = view.columns[0];
+            Put($"uxml.diag.{name}.col0", $"ht={(col.headerTemplate != null ? col.headerTemplate.name : "<null>")}|ct={(col.cellTemplate != null ? col.cellTemplate.name : "<null>")}|mh={col.makeHeader != null}|mc={col.makeCell != null}");
+        }
     }
 
     void RecordMacosContextualMenu(VisualElement root)

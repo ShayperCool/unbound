@@ -352,7 +352,8 @@ namespace UnityEngine.Tests
         {
             var hdrTpl = ImportUxml("HdrTpl", "<ui:Label name=\"hdrLabel\" text=\"CustomHdr\" />");
             var cellTpl = ImportUxml("CellTpl", "<ui:Label name=\"cellLabel\" text=\"CustomCell\" />");
-            var vta = ImportUxml("ColumnsTest", @"
+            VisualTreeAsset vta = null;
+            var importLogs = CaptureLogs(() => vta = ImportUxml("ColumnsTest", @"
                 <ui:MultiColumnListView name=""mlv"" sorting-mode=""Default"" sorting-enabled=""false"">
                     <ui:Columns primary-column-name=""colB"" stretch-mode=""Grow"" reorderable=""false"" resizable=""false"" resize-preview=""true"">
                         <ui:Column name=""colA"" title=""Title A"" width=""120px"" min-width=""50px"" max-width=""300px"" stretchable=""true"" sortable=""false"" resizable=""false"" optional=""false"" visible=""true"" binding-path=""propA"" />
@@ -390,10 +391,11 @@ namespace UnityEngine.Tests
                 <ui:VisualElement name=""plain"">
                     <ui:Columns><ui:Column name=""x"" /></ui:Columns>
                 </ui:VisualElement>
-            ", new Dictionary<string, VisualTreeAsset> { ["HdrTpl"] = hdrTpl, ["CellTpl"] = cellTpl });
+            ", new Dictionary<string, VisualTreeAsset> { ["HdrTpl"] = hdrTpl, ["CellTpl"] = cellTpl }));
 
             var root = new VisualElement();
-            var logs = CaptureLogs(() => vta.CloneTree(root));
+            var clone1Logs = CaptureLogs(() => vta.CloneTree(root));
+            var clone2Logs = CaptureLogs(() => vta.CloneTree(new VisualElement()));
 
             var mlv = root.Q<MultiColumnListView>("mlv");
             var mlvEmpty = root.Q<MultiColumnListView>("mlvEmpty");
@@ -411,9 +413,11 @@ namespace UnityEngine.Tests
                 return;
             }
 
-            // Duplicate <Columns> and <SortColumnDescriptions> emit Unity's multiple-UxmlObjects warning.
-            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns"));
-            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions"));
+            // Duplicate UXML object warning fires twice during import (once per non-list reference
+            // field on the view, reporting the first duplicate type) and never during CloneTree.
+            Assert.Equal(2, importLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.Columns")));
+            Assert.Empty(clone1Logs);
+            Assert.Empty(clone2Logs);
 
             Assert.Equal(ColumnSortingMode.Default, mlv.sortingMode);
             Assert.NotNull(mlv.viewController);
@@ -519,33 +523,52 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MissingColumnTemplateReferencesEmitDiagnostics()
+        public void MissingColumnTemplateReferencesAndDuplicateCollectionsEmitImportTimeDiagnosticsOnly()
         {
             if (!Unbound.Runtime.Compat.UitkRuntimeControlsMeasured) return;
 
-            var vta = ImportUxml("MissingColumnTemplates", @"
+            VisualTreeAsset missingVta = null;
+            var missingImportLogs = CaptureLogs(() => missingVta = ImportUxml("MissingColumnTemplates", @"
                 <ui:MultiColumnListView name=""mlv"">
                     <ui:Columns>
                         <ui:Column name=""missing"" header-template=""MissingHeader.uxml"" cell-template=""MissingCell.uxml"" />
-                        <ui:Column name=""empty"" header-template="""" cell-template=""   "" />
+                        <ui:Column name=""empty"" header-template="""" cell-template="""" />
+                        <ui:Column name=""spaces"" header-template=""   "" cell-template=""   "" />
                     </ui:Columns>
-                </ui:MultiColumnListView>");
+                </ui:MultiColumnListView>"));
 
             var root = new VisualElement();
-            var logs = CaptureLogs(() => vta.CloneTree(root));
+            var clone1Logs = CaptureLogs(() => missingVta.CloneTree(root));
+            var clone2Logs = CaptureLogs(() => missingVta.CloneTree(new VisualElement()));
 
             var mlv = root.Q<MultiColumnListView>("mlv");
-            Assert.Equal(2, mlv.columns.Count);
+            Assert.Equal(3, mlv.columns.Count);
             Assert.Null(mlv.columns[0].headerTemplate);
             Assert.Null(mlv.columns[0].makeHeader);
             Assert.Null(mlv.columns[0].cellTemplate);
             Assert.Null(mlv.columns[0].makeCell);
             Assert.Null(mlv.columns[1].headerTemplate);
             Assert.Null(mlv.columns[1].cellTemplate);
+            Assert.Null(mlv.columns[2].headerTemplate);
+            Assert.Null(mlv.columns[2].cellTemplate);
 
-            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingHeader.uxml"));
-            Assert.Contains(logs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingCell.uxml"));
-            Assert.Equal(2, logs.Count(l => l.Type == LogType.Warning && l.Message.Contains("The specified URL is empty or invalid")));
+            Assert.Equal(4, missingImportLogs.Count);
+            Assert.Contains(missingImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingHeader.uxml"));
+            Assert.Contains(missingImportLogs, l => l.Type == LogType.Warning && l.Message.Contains("does not exist in the current project") && l.Message.Contains("MissingCell.uxml"));
+            Assert.Equal(2, missingImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("The specified URL is empty or invalid : ''")));
+            Assert.Empty(clone1Logs);
+            Assert.Empty(clone2Logs);
+
+            // Duplicate <SortColumnDescriptions> warns twice on import and never on clone.
+            VisualTreeAsset dupSortVta = null;
+            var dupSortImportLogs = CaptureLogs(() => dupSortVta = ImportUxml("DupSortsOnly", @"
+                <ui:MultiColumnListView name=""mlv"">
+                    <ui:SortColumnDescriptions><ui:SortColumnDescription column-name=""a"" /></ui:SortColumnDescriptions>
+                    <ui:SortColumnDescriptions><ui:SortColumnDescription column-name=""b"" /></ui:SortColumnDescriptions>
+                </ui:MultiColumnListView>"));
+            var dupSortCloneLogs = CaptureLogs(() => dupSortVta.CloneTree(new VisualElement()));
+            Assert.Equal(2, dupSortImportLogs.Count(l => l.Type == LogType.Warning && l.Message.Contains("Multiple UxmlObjects Found for UxmlObjectReference Field UnityEngine.UIElements.SortColumnDescriptions")));
+            Assert.Empty(dupSortCloneLogs);
         }
 
         [Fact]
