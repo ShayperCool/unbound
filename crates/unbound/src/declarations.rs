@@ -1079,7 +1079,11 @@ impl State {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
         if let Some(lab) = self.project(inputs).get(shader).cloned() {
-            let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
+            let found = lab
+                .supported_pass(pass)
+                .or_else(|| lab.declared_pass(pass))
+                .cloned()
+                .ok_or_else(unresolved)?;
             return match &found.use_pass {
                 Some(next) if depth < 4 => self.use_pass_meta(inputs, next, depth + 1),
                 Some(_) => Err(unresolved()),
@@ -1116,7 +1120,11 @@ impl State {
     ) -> Result<PassInfo, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
-        let find = |lab: &ShaderLab| lab.declared_pass(pass).cloned();
+        let find = |lab: &ShaderLab| {
+            lab.supported_pass(pass)
+                .or_else(|| lab.declared_pass(pass))
+                .cloned()
+        };
         let found = match self.project(inputs).get(shader).map(find) {
             Some(found) => found,
             None => {

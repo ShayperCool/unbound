@@ -1018,6 +1018,17 @@ impl ShaderLab {
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
+    /// The first pass by this name (compared case-insensitively) in a device-supported SubShader,
+    /// matching Unity's `UsePass` lookup (searches supported SubShaders in order for the first one
+    /// containing the named pass).
+    pub fn supported_pass(&self, name: &str) -> Option<&PassInfo> {
+        self.subshaders
+            .iter()
+            .filter(|s| !s.unsupported)
+            .flat_map(|s| s.passes.iter())
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
     /// Whether a pass by this name (compared case-insensitively) is one the device does not run
     /// and no SubShader runs one by the name.
     pub fn drops_pass(&self, name: &str) -> bool {
@@ -2889,9 +2900,9 @@ impl ShaderIndex {
                 else {
                     continue;
                 };
-                if let Some(light_mode) =
-                    self.resolve_use_pass_light_mode(lab, shader, pass_name, depth + 1)
-                    && pass_dropped_by_excluded_siblings(&sub.dropped, light_mode.as_deref())
+                if let Some(resolved) =
+                    self.resolve_use_pass_target(Some(lab), shader, pass_name, depth + 1)
+                    && pass_dropped_by_excluded_siblings(&sub.dropped, pass_light_mode(&resolved))
                 {
                     dropped_here.push(pass_idx);
                 }
@@ -2924,35 +2935,62 @@ impl ShaderIndex {
         }
     }
 
-    fn resolve_use_pass_light_mode(
+    /// Resolves `UsePass "shader/pass_name"` by searching supported SubShaders of `shader` in
+    /// order for the first one containing `pass_name` (following chained `UsePass` entries up to
+    /// depth 4). Shared by sibling exclusion filtering and rendering `UsePass` expansion.
+    fn resolve_use_pass_target(
         &self,
-        current: &ShaderLab,
+        current: Option<&ShaderLab>,
         shader: &str,
         pass_name: &str,
         depth: u32,
-    ) -> Option<Option<String>> {
+    ) -> Option<PassInfo> {
         if depth > 4 {
             return None;
         }
-        if shader == current.name {
-            let found = current
-                .subshaders
-                .iter()
-                .filter(|s| !s.unsupported)
-                .flat_map(|s| s.passes.iter())
-                .find(|p| p.name.eq_ignore_ascii_case(pass_name))?;
-            return Some(pass_light_mode(found).map(str::to_string));
+        let owned;
+        let target_lab = if let Some(cur) = current.filter(|c| c.name == shader) {
+            cur
+        } else {
+            owned = self.load_at(shader, depth)?;
+            if owned.drops_pass(pass_name) {
+                return None;
+            }
+            &owned
+        };
+        if let Some(found) = target_lab.supported_pass(pass_name) {
+            return match &found.use_pass {
+                Some(next) => {
+                    let (next_shader, next_pass) = next.rsplit_once('/')?;
+                    self.resolve_use_pass_target(
+                        Some(target_lab),
+                        next_shader,
+                        next_pass,
+                        depth + 1,
+                    )
+                }
+                None => Some(found.clone()),
+            };
         }
-        let mut other = self.load_at(shader, depth)?;
-        if other.drops_pass(pass_name) {
-            return None;
+        for sub in target_lab.subshaders.iter().filter(|s| !s.unsupported) {
+            for pass in &sub.passes {
+                let Some((next_shader, next_pass)) =
+                    pass.use_pass.as_deref().and_then(|t| t.rsplit_once('/'))
+                else {
+                    continue;
+                };
+                if let Some(resolved) = self.resolve_use_pass_target(
+                    Some(target_lab),
+                    next_shader,
+                    next_pass,
+                    depth + 1,
+                ) && resolved.name.eq_ignore_ascii_case(pass_name)
+                {
+                    return Some(resolved);
+                }
+            }
         }
-        self.resolve_use_passes(&mut other, depth);
-        let found = other
-            .passes
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(pass_name))?;
-        Some(pass_light_mode(found).map(str::to_string))
+        None
     }
 
     /// Every SubShader substitution of the indexed shaders ([`ShaderLab::substitution`]) on
@@ -3030,20 +3068,17 @@ impl ShaderIndex {
                 .and_then(|t| t.rsplit_once('/'))
                 .map(|(shader, name)| (shader.to_string(), name.to_string()));
             if let Some((shader, pass_name)) = target
-                && let Some(mut other) = self.load_at(&shader, depth + 1)
+                && let Some(other) = self.load_at(&shader, depth + 1)
             {
                 if other.drops_pass(&pass_name) {
                     continue;
                 }
-                self.resolve_use_passes(&mut other, depth + 1);
-                if let Some(found) = other
-                    .passes
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&pass_name))
+                if let Some(found) =
+                    self.resolve_use_pass_target(Some(&other), &shader, &pass_name, depth + 1)
                 {
                     // The pass itself, its name included (a UsePass pass keeps the target's name).
                     let use_pass = pass.use_pass.take();
-                    pass = found.clone();
+                    pass = found;
                     pass.use_pass = use_pass;
                 }
             }
@@ -3949,7 +3984,9 @@ Pass { Name "TAIL" }
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(
             dir2.join("Donor.shader"),
-            "Shader \"Tests/Donor\" { SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
+            "Shader \"Tests/Donor\" { \
+             SubShader { Pass { Name \"UNRELATED\" Tags { \"LightMode\"=\"CustomOther\" } } } \
+             SubShader { Pass { Name \"PB\" Tags { \"LightMode\"=\"PrepassBase\" } } } }",
         )
         .unwrap();
         std::fs::write(
@@ -3962,9 +3999,21 @@ Pass { Name "TAIL" }
             ),
         )
         .unwrap();
+        std::fs::write(
+            dir2.join("DirectUse.shader"),
+            "Shader \"Tests/DirectUse\" { SubShader { UsePass \"Tests/Donor/PB\" } }",
+        )
+        .unwrap();
         let mut idx_meas = ShaderIndex::scan(std::slice::from_ref(&dir2));
         let meas_names: Vec<String> = idx_meas
             .get("Tests/MixedUp")
+            .unwrap()
+            .passes
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let direct_names: Vec<String> = idx_meas
+            .get("Tests/DirectUse")
             .unwrap()
             .passes
             .iter()
@@ -3980,6 +4029,7 @@ Pass { Name "TAIL" }
             .collect();
         std::fs::remove_dir_all(&dir2).ok();
         assert_eq!(meas_names, ["KeepPF"]);
+        assert_eq!(direct_names, ["PB"]);
         assert_eq!(unm_names, ["PB", "KeepPF"]);
     }
 
