@@ -263,7 +263,7 @@ namespace UnityEditor
             void Leaves(SerializedNode node)
             {
                 if (!node.Dirty && !node.Replaced) return;
-                if (node.Children.Count == 0) { changed.Add(node); return; }
+                if (node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node)) { changed.Add(node); return; }
                 foreach (var child in node.Children) Leaves(child);
             }
             Leaves(m_UnboundRoot);
@@ -303,7 +303,12 @@ namespace UnityEditor
                 ObjectChangeEvents.NoteProperties(target);
             }
             var own = SerializedTree.Find(m_UnboundRoot, path);
-            if (own != null && !own.Dirty) own.Value = SerializedTree.CopyLeaf(values[0], own.Shape);
+            if (own != null && !own.Dirty)
+            {
+                own.Value = SerializedTree.CopyLeaf(values[0], own.Shape);
+                if (own.Shape == Shape.String && (own.TypeTree || Compat.SerializedPropertyArrayMeasured))
+                    SerializedTree.PopulateStringChars(own, own.TypeTree);
+            }
             m_OtherRoots = null;
             m_IsDifferentCacheDirty = true;
             m_ObjectVersion++;
@@ -342,7 +347,7 @@ namespace UnityEditor
             void Walk(SerializedNode node)
             {
                 if (!node.Dirty && !node.Replaced) return;
-                if (node.Parent != null && (node.Replaced || node.Children.Count == 0
+                if (node.Parent != null && (node.Replaced || node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node)
                     || (node.Kind == SerializedNodeKind.Array && SerializedTree.IsResized(node))))
                 {
                     paths.Add(node.Path);
@@ -414,7 +419,7 @@ namespace UnityEditor
                     else if (Changed(node)) Count(node.Path);
                     return;
                 }
-                if (node.Children.Count == 0)
+                if (node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node))
                 {
                     if (Changed(node)) Count(node.Path);
                     return;
@@ -645,7 +650,9 @@ namespace UnityEditor
             }
         }
 
-        public bool hasChildren => N.Children.Count > 0;
+        public bool hasChildren => N.Children.Count > 0
+            || (Compat.SerializedPropertyArrayMeasured && (N.Kind == SerializedNodeKind.ManagedReference
+                || N.Shape == Shape.AnimationCurve || N.Shape == Shape.Gradient));
 
         public bool hasVisibleChildren => SerializedTree.HasVisibleChildren(N);
 
@@ -730,7 +737,9 @@ namespace UnityEditor
 
         public IEnumerator GetEnumerator()
         {
-            if (N.Kind == SerializedNodeKind.Array)
+            var n = N;
+            if (n.Kind == SerializedNodeKind.Array
+                || (Compat.SerializedPropertyArrayMeasured && n.Kind == SerializedNodeKind.ArrayContainer && n.Parent?.Kind == SerializedNodeKind.Array))
             {
                 for (int i = 0; i < arraySize; i++)
                     yield return GetArrayElementAtIndex(i);
@@ -768,13 +777,15 @@ namespace UnityEditor
         // ------------------------------------------------------------ arrays
 
         public bool isArray => N.Kind == SerializedNodeKind.Array || N.PropertyType == SerializedPropertyType.String
-            || (N.TypeTree && N.Kind == SerializedNodeKind.ArrayContainer);
+            || ((Compat.SerializedPropertyArrayMeasured || N.TypeTree) && N.Kind == SerializedNodeKind.ArrayContainer);
 
         public bool isFixedBuffer
         {
             get
             {
-                Unbound.Runtime.Stubs.Ignored("SerializedProperty.isFixedBuffer", "is not honoured yet: Unbound serializes no fixed buffers");
+                _ = N;
+                if (!Compat.SerializedPropertyArrayMeasured)
+                    Unbound.Runtime.Stubs.Ignored("SerializedProperty.isFixedBuffer", "is not honoured yet: Unbound serializes no fixed buffers");
                 return false;
             }
         }
@@ -788,12 +799,48 @@ namespace UnityEditor
             }
         }
 
+        static SerializedNode ArrayContainerOf(SerializedNode n)
+        {
+            if (n == null) return null;
+            if (n.Kind == SerializedNodeKind.ArrayContainer) return n;
+            if ((n.Kind == SerializedNodeKind.Array || (n.Kind == SerializedNodeKind.Leaf && n.Shape == Shape.String))
+                && n.Children.Count > 0 && n.Children[0].Kind == SerializedNodeKind.ArrayContainer)
+                return n.Children[0];
+            return null;
+        }
+
+        static int StringByteCount(SerializedNode n)
+        {
+            var text = n.Shape == Shape.PropertyName
+                ? PropertyNameUtils.StringFromPropertyName((PropertyName)n.Value)
+                : n.Value as string ?? "";
+            return System.Text.Encoding.UTF8.GetByteCount(text);
+        }
+
         /// <summary>The smallest size of the array across the targets.</summary>
         public int minArraySize
         {
             get
             {
                 var n = N;
+                if (Compat.SerializedPropertyArrayMeasured)
+                {
+                    var container = ArrayContainerOf(n);
+                    if (container == null)
+                    {
+                        if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf)
+                            return StringByteCount(n);
+                        return 0;
+                    }
+                    int minMeasured = container.Children.Count - 1;
+                    if (m_SerializedObject.isEditingMultipleObjects)
+                        foreach (var root in m_SerializedObject.OtherRoots())
+                        {
+                            var other = root == null ? null : ArrayContainerOf(SerializedTree.Find(root, n.Path));
+                            if (other != null) minMeasured = Math.Min(minMeasured, other.Children.Count - 1);
+                        }
+                    return minMeasured;
+                }
                 if (n.Kind != SerializedNodeKind.Array) return 0;
                 int min = n.ArrayCount;
                 if (m_SerializedObject.isEditingMultipleObjects)
@@ -811,6 +858,24 @@ namespace UnityEditor
             get
             {
                 var n = N;
+                if (Compat.SerializedPropertyArrayMeasured)
+                {
+                    var owner = n.Kind == SerializedNodeKind.ArrayContainer ? n.Parent
+                        : n.Kind == SerializedNodeKind.ArraySize ? n.Parent?.Parent
+                        : n;
+                    if (owner == null) return "";
+                    if (owner.Kind == SerializedNodeKind.Array && owner.TypeTree && owner.Schema?.Child("Array")?.Child("data") is TypeTreeNode ttElement)
+                        return ttElement.TypeName;
+                    if (owner.Kind == SerializedNodeKind.Array)
+                    {
+                        if (owner.ElementTypeName != null) return owner.ElementTypeName;
+                        if (owner.ElementShape == Shape.ManagedReference) return "managedReference<>";
+                        if (owner.ElementShape == Shape.Composite) return owner.ElementType.Name;
+                        return SerializedTree.TypeNameOf(owner.ElementType, owner.ElementShape);
+                    }
+                    if (owner.PropertyType == SerializedPropertyType.String) return "char";
+                    return "";
+                }
                 // A type tree's array: its element's type name.
                 if (n.Kind == SerializedNodeKind.Array && n.TypeTree && n.Schema?.Child("Array")?.Child("data") is TypeTreeNode element)
                     return element.TypeName;
@@ -828,6 +893,14 @@ namespace UnityEditor
             get
             {
                 var n = N;
+                if (Compat.SerializedPropertyArrayMeasured)
+                {
+                    var container = ArrayContainerOf(n);
+                    if (container != null) return m_SerializedObject.isEditingMultipleObjects ? minArraySize : container.Children.Count - 1;
+                    if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf)
+                        return StringByteCount(n);
+                    return 0;
+                }
                 if (n.Kind == SerializedNodeKind.Array) return m_SerializedObject.isEditingMultipleObjects ? minArraySize : n.ArrayCount;
                 if (n.TypeTree && n.Kind == SerializedNodeKind.ArrayContainer) return n.Children.Count - 1;
                 if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf)
@@ -839,13 +912,16 @@ namespace UnityEditor
             set
             {
                 var n = N;
-                if (n.Kind != SerializedNodeKind.Array)
+                var array = n.Kind == SerializedNodeKind.Array ? n
+                    : Compat.SerializedPropertyArrayMeasured && n.Kind == SerializedNodeKind.ArrayContainer && n.Parent?.Kind == SerializedNodeKind.Array ? n.Parent
+                    : null;
+                if (array == null)
                 {
                     Debug.LogError("Property is not an array.");
                     return;
                 }
                 var otherRoots = m_SerializedObject.isEditingMultipleObjects ? m_SerializedObject.OtherRoots() : null;
-                if (SerializedTree.Resize(n, value, otherRoots)) Changed(structural: true);
+                if (SerializedTree.Resize(array, value, otherRoots)) Changed(structural: true);
             }
         }
 
@@ -853,6 +929,8 @@ namespace UnityEditor
         {
             var n = N;
             if (n.Kind == SerializedNodeKind.Array) return n;
+            if (Compat.SerializedPropertyArrayMeasured && n.Kind == SerializedNodeKind.ArrayContainer && n.Parent?.Kind == SerializedNodeKind.Array)
+                return n.Parent;
             Debug.LogError($"Property '{n.Path}' is not an array.");
             return null;
         }
@@ -867,6 +945,12 @@ namespace UnityEditor
         public SerializedProperty GetArrayElementAtIndex(int index)
         {
             var n = N;
+            if (Compat.SerializedPropertyArrayMeasured)
+            {
+                var container = ArrayContainerOf(n);
+                if (container == null || index < 0 || index + 1 >= container.Children.Count) return null;
+                return new SerializedProperty(m_SerializedObject, container.Children[index + 1]);
+            }
             if (n.Kind != SerializedNodeKind.Array || index < 0 || index >= n.ArrayCount) return null;
             return new SerializedProperty(m_SerializedObject, n.Element(index));
         }

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -246,7 +247,8 @@ namespace Unbound.Runtime
             get
             {
                 if (Kind == SerializedNodeKind.Root) return Name;
-                if (IsElement && PropertyType == SerializedPropertyType.Generic
+                if (IsElement && (PropertyType == SerializedPropertyType.Generic
+                    || (Compat.SerializedPropertyArrayMeasured && PropertyType == SerializedPropertyType.ManagedReference))
                     && Children.Count > 0 && Children[0].Shape == Shape.String
                     && Children[0].Value is string firstStr && firstStr.Length > 0)
                     return firstStr;
@@ -260,6 +262,7 @@ namespace Unbound.Runtime
         internal Shape Shape;
         internal Type ElementType;
         internal Shape ElementShape;
+        internal string ElementTypeName;
         internal SerializedPropertyType PropertyType;
         internal bool Hidden;
         internal bool ReadOnly;
@@ -324,6 +327,7 @@ namespace Unbound.Runtime
             internal bool ReadOnly;
             internal Type ElementType;
             internal Shape ElementShape;
+            internal string ElementTypeName;
             internal bool FixedSize;
             internal bool FixedOrder;
             internal Func<Object, object> Get;
@@ -378,11 +382,13 @@ namespace Unbound.Runtime
                 catch (Exception) { value = null; }
                 var node = Make(root, native.Name, -1, native.Type, native.Shape, native.ElementType, native.ElementShape, value, ctx, 0);
                 node.TypeName = native.TypeName;
+                node.ElementTypeName = native.ElementTypeName;
                 node.Hidden = native.Hidden;
                 node.ReadOnly = native.ReadOnly;
                 node.FixedSize = native.FixedSize;
                 node.FixedOrder = native.FixedOrder;
                 SetNativeReferenceTypeNames(node);
+                if (Compat.SerializedPropertyArrayMeasured && node.Hidden) PropagateHidden(node);
                 node.TypeName = native.TypeName;
                 node.Accessor = new DelegateAccessor(native.Get, native.Set);
                 AddChild(root, node);
@@ -405,6 +411,21 @@ namespace Unbound.Runtime
         {
             if (node.Shape == Shape.UnityObject) node.TypeName = "PPtr<" + node.ClrType.Name + ">";
             foreach (var child in node.Children) SetNativeReferenceTypeNames(child);
+            if (Compat.SerializedPropertyArrayMeasured && node.Kind == SerializedNodeKind.Array && node.ElementShape == Shape.UnityObject)
+            {
+                node.ElementTypeName ??= "PPtr<" + node.ElementType.Name + ">";
+                var container = node.ArrayContainer;
+                if (container != null)
+                    for (int i = 1; i < container.Children.Count; i++)
+                        container.Children[i].TypeName = node.ElementTypeName;
+            }
+        }
+
+        internal static void PropagateHidden(SerializedNode node)
+        {
+            node.Hidden = true;
+            for (int i = 0; i < node.Children.Count; i++)
+                PropagateHidden(node.Children[i]);
         }
 
         [Serializable]
@@ -453,6 +474,7 @@ namespace Unbound.Runtime
             var node = Make(parent, member.Name, -1, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, value, ctx, nesting);
             node.Accessor = new FieldAccessor(member.Field);
             node.Hidden = member.Field.IsDefined(typeof(HideInInspector), false);
+            if (Compat.SerializedPropertyArrayMeasured && node.Hidden) PropagateHidden(node);
             node.Tooltip = member.Field.GetCustomAttribute<TooltipAttribute>(false)?.tooltip;
             return node;
         }
@@ -500,20 +522,27 @@ namespace Unbound.Runtime
                 case Shape.Array:
                 case Shape.List:
                 {
+                    bool measured = Compat.SerializedPropertyArrayMeasured;
                     node.Kind = SerializedNodeKind.Array;
                     node.PropertyType = SerializedPropertyType.Generic;
-                    node.TypeName = "vector";
+                    node.TypeName = measured && (elementShape == Shape.Composite || elementShape == Shape.ManagedReference)
+                        ? elementType.Name
+                        : "vector";
                     var container = new SerializedNode
                     {
-                        Kind = SerializedNodeKind.ArrayContainer, Parent = node, Name = "Array", Depth = node.Depth + 1,
-                        ClrType = type, Shape = shape, TypeName = "Array", PropertyType = SerializedPropertyType.Generic, Hidden = true,
+                        Kind = SerializedNodeKind.ArrayContainer, Parent = node, Name = "Array",
+                        Depth = measured ? node.Depth : node.Depth + 1,
+                        ClrType = type, Shape = shape, TypeName = "Array", PropertyType = SerializedPropertyType.Generic,
+                        Hidden = !measured,
                     };
                     container.Path = ChildPath(node, container);
                     AddChild(node, container);
                     var size = new SerializedNode
                     {
                         Kind = SerializedNodeKind.ArraySize, Parent = container, Name = "size", Depth = container.Depth + 1,
-                        ClrType = typeof(int), Shape = Shape.Int, TypeName = "int", PropertyType = SerializedPropertyType.ArraySize,
+                        ClrType = typeof(int), Shape = Shape.Int,
+                        TypeName = measured ? "ArraySize" : "int",
+                        PropertyType = SerializedPropertyType.ArraySize,
                     };
                     size.Path = ChildPath(container, size);
                     AddChild(container, size);
@@ -527,7 +556,9 @@ namespace Unbound.Runtime
                     node.Kind = SerializedNodeKind.ManagedReference;
                     node.PropertyType = SerializedPropertyType.ManagedReference;
                     node.Value = value;
-                    node.TypeName = "managedReference<" + (value?.GetType() ?? type).Name + ">";
+                    node.TypeName = Compat.SerializedPropertyArrayMeasured && value == null
+                        ? "managedReference<>"
+                        : "managedReference<" + (value?.GetType() ?? type).Name + ">";
                     if (value != null && !ContainsReference(ctx.ReferencePath, value) && nesting < MaxNesting)
                     {
                         ctx.ReferencePath.Add(value);
@@ -548,10 +579,92 @@ namespace Unbound.Runtime
                     node.PropertyType = PropertyTypeOf(shape);
                     node.TypeName = TypeNameOf(type, shape);
                     AddComponents(node);
+                    if (Compat.SerializedPropertyArrayMeasured)
+                    {
+                        if (shape == Shape.String) PopulateStringChars(node);
+                        else if (shape == Shape.UnityObject) AddObjectReferenceParts(node);
+                    }
                     break;
             }
             return node;
         }
+
+        static readonly ComponentDef s_PPtrFileId = new ComponentDef
+        {
+            Name = "m_FileID", Type = typeof(int), Shape = Shape.Int, Hidden = true, TypeName = "int",
+            Get = whole => whole is Object o && !(o.m_InstanceID == 0 && o.m_Destroyed) ? o.GetInstanceID() : 0,
+            With = (whole, _) => whole,
+        };
+
+        static readonly ComponentDef s_PPtrPathId = new ComponentDef
+        {
+            Name = "m_PathID", Type = typeof(long), Shape = Shape.Long, Hidden = true, TypeName = "long",
+            Get = _ => 0L,
+            With = (whole, _) => whole,
+        };
+
+        /// <summary>Populates a string node's hidden UTF-8 char array children (`Array`, `Array.size`,
+        /// `Array.data[i]`), matching Unity 6000.0.71f1 (tests/projects/serializedarray).</summary>
+        internal static void PopulateStringChars(SerializedNode node, bool typeTree = false)
+        {
+            node.Children.Clear();
+            var text = node.Value as string ?? "";
+            var container = new SerializedNode
+            {
+                Parent = node, Kind = SerializedNodeKind.ArrayContainer, Name = "Array", TypeName = "Array", Depth = node.Depth,
+                PropertyType = SerializedPropertyType.Generic, Hidden = true, TypeTree = typeTree, Path = node.Path + ".Array",
+            };
+            AddChild(node, container);
+            bool hideElements = !typeTree || Compat.SerializedPropertyArrayMeasured || node.Hidden;
+            var size = new SerializedNode
+            {
+                Parent = container, Kind = SerializedNodeKind.ArraySize, Name = "size", TypeName = "ArraySize", Depth = node.Depth + 1,
+                PropertyType = SerializedPropertyType.ArraySize, Shape = Shape.Int, ClrType = typeof(int), TypeTree = typeTree, ReadOnly = true,
+                Hidden = hideElements, Path = container.Path + ".size",
+            };
+            AddChild(container, size);
+            if (text.Length == 0) return;
+            var bytes = Encoding.UTF8.GetBytes(text);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                AddChild(container, new SerializedNode
+                {
+                    Parent = container, Kind = SerializedNodeKind.Leaf, Name = "data", Index = i, TypeName = "char", Depth = node.Depth + 1,
+                    PropertyType = SerializedPropertyType.Integer, Shape = Shape.SByte, ClrType = typeof(sbyte), Value = unchecked((sbyte)bytes[i]),
+                    TypeTree = typeTree, ReadOnly = true, Hidden = hideElements, Path = container.Path + ".data[" + i.ToString(CultureInfo.InvariantCulture) + "]",
+                });
+            }
+        }
+
+        static void AddObjectReferenceParts(SerializedNode pptr)
+        {
+            AddObjectReferencePart(pptr, s_PPtrFileId);
+            AddObjectReferencePart(pptr, s_PPtrPathId);
+        }
+
+        static void AddObjectReferencePart(SerializedNode pptr, ComponentDef def)
+        {
+            AddChild(pptr, new SerializedNode
+            {
+                Kind = SerializedNodeKind.Component,
+                Parent = pptr,
+                Name = def.Name,
+                Depth = pptr.Depth + 1,
+                ClrType = def.Type,
+                Shape = def.Shape,
+                Component = def,
+                PropertyType = SerializedPropertyType.Integer,
+                TypeName = def.TypeName,
+                ReadOnly = true,
+                Hidden = true,
+                Path = pptr.Path + "." + def.Name,
+            });
+        }
+
+        /// <summary>Whether a leaf's children are synthetic views of its value (a string's UTF-8
+        /// chars or a PPtr's file/path IDs) rather than editable struct components.</summary>
+        internal static bool IsAtomicLeaf(SerializedNode node) =>
+            node.Kind == SerializedNodeKind.Leaf && (node.Shape == Shape.String || node.Shape == Shape.UnityObject);
 
         static bool ContainsReference(List<object> path, object value)
         {
@@ -687,7 +800,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_Component", Type = typeof(List<ComponentPair>), Shape = Shape.List, TypeName = "vector",
-                    ElementType = typeof(ComponentPair), ElementShape = Shape.Composite, FixedSize = true, FixedOrder = true,
+                    ElementType = typeof(ComponentPair), ElementShape = Shape.Composite,
+                    Hidden = Compat.SerializedPropertyArrayMeasured, FixedSize = true, FixedOrder = true,
                     Get = ComponentPairs, Set = SetComponentPairs,
                 };
                 yield return new NativeField
@@ -812,6 +926,16 @@ namespace Unbound.Runtime
                     };
                 }
             }
+            else if (target is Renderer && Compat.SerializedPropertyArrayMeasured)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Materials", Type = typeof(Material[]), Shape = Shape.Array, TypeName = "vector",
+                    ElementType = typeof(Material), ElementShape = Shape.UnityObject, ElementTypeName = "PPtr<Material>",
+                    Get = o => ((Renderer)o).sharedMaterials,
+                    Set = (o, v) => ((Renderer)o).sharedMaterials = (Material[])v,
+                };
+            }
             else if (target is PlayerSettings)
             {
                 yield return NameField(hidden: false);
@@ -864,6 +988,7 @@ namespace Unbound.Runtime
                 {
                     Name = "m_ScriptableObjects", Type = typeof(List<ScriptableObject>), Shape = Shape.List, TypeName = "vector",
                     ElementType = typeof(ScriptableObject), ElementShape = Shape.UnityObject,
+                    ElementTypeName = Compat.SerializedPropertyArrayMeasured ? "PPtr<MonoBehaviour>" : null,
                     Get = o => ((Sprite)o).m_ScriptableObjects != null
                         ? new List<ScriptableObject>(((Sprite)o).m_ScriptableObjects)
                         : new List<ScriptableObject>(),
@@ -1007,17 +1132,18 @@ namespace Unbound.Runtime
         /// <summary>The type name Unity's serialization (the type tree) gives a value.</summary>
         internal static string TypeNameOf(Type type, Shape shape)
         {
+            bool measured = Compat.SerializedPropertyArrayMeasured;
             switch (shape)
             {
                 case Shape.Bool: return "bool";
-                case Shape.SByte: return "SInt8";
-                case Shape.Byte: return "UInt8";
-                case Shape.Short: return "SInt16";
-                case Shape.UShort: return "UInt16";
+                case Shape.SByte: return measured ? "sbyte" : "SInt8";
+                case Shape.Byte: return measured ? "byte" : "UInt8";
+                case Shape.Short: return measured ? "short" : "SInt16";
+                case Shape.UShort: return measured ? "ushort" : "UInt16";
                 case Shape.Int: return "int";
-                case Shape.UInt: return "unsigned int";
-                case Shape.Long: return "SInt64";
-                case Shape.ULong: return "UInt64";
+                case Shape.UInt: return measured ? "uint" : "unsigned int";
+                case Shape.Long: return measured ? "long" : "SInt64";
+                case Shape.ULong: return measured ? "ulong" : "UInt64";
                 case Shape.Float: return "float";
                 case Shape.Double: return "double";
                 case Shape.Char: return "char";
@@ -1050,6 +1176,7 @@ namespace Unbound.Runtime
         internal static SerializedPropertyNumericType NumericTypeOf(SerializedNode node)
         {
             if (node.Kind == SerializedNodeKind.ArraySize) return SerializedPropertyNumericType.Int32;
+            if (Compat.SerializedPropertyArrayMeasured && node.TypeName == "char") return SerializedPropertyNumericType.Unknown;
             var shape = node.Shape;
             if (shape == Shape.Enum)
             {
@@ -1112,20 +1239,36 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The next visible property: hidden properties are skipped with their children,
-        /// except the `Array` node of an array, whose size and elements are visible.</summary>
+        /// except the `Array` node of a visible array, whose size and elements are visible.</summary>
         internal static SerializedNode NextVisible(SerializedNode node, bool enterChildren)
         {
+            if (Compat.SerializedPropertyArrayMeasured)
+            {
+                if (node.Hidden && node.Kind != SerializedNodeKind.Root) enterChildren = false;
+                else if (node.Shape == Shape.String || node.Shape == Shape.UnityObject) enterChildren = false;
+                var next = Next(node, enterChildren);
+                while (next != null && (next.Hidden || next.Kind == SerializedNodeKind.ArrayContainer))
+                    next = Next(next, !next.Hidden && next.Kind == SerializedNodeKind.ArrayContainer);
+                return next;
+            }
             // A native string's characters and a reference's IDs are never visible.
             if (node.TypeTree && (node.Shape == Shape.String || node.Shape == Shape.UnityObject)) enterChildren = false;
-            var next = Next(node, enterChildren);
-            while (next != null && next.Hidden)
-                next = Next(next, next.Kind == SerializedNodeKind.ArrayContainer);
-            return next;
+            var legacyNext = Next(node, enterChildren);
+            while (legacyNext != null && legacyNext.Hidden)
+                legacyNext = Next(legacyNext, legacyNext.Kind == SerializedNodeKind.ArrayContainer);
+            return legacyNext;
         }
 
         internal static bool HasVisibleChildren(SerializedNode node)
         {
             if (node.Shape == Shape.Color || node.Shape == Shape.Color32) return false;
+            if (Compat.SerializedPropertyArrayMeasured)
+            {
+                if (node.Hidden && node.Kind != SerializedNodeKind.Root) return false;
+                foreach (var child in node.Children)
+                    if (!child.Hidden) return true;
+                return false;
+            }
             foreach (var child in node.Children)
                 if (!child.Hidden || child.Kind == SerializedNodeKind.ArrayContainer) return true;
             return false;
@@ -1164,7 +1307,8 @@ namespace Unbound.Runtime
                 case SerializedNodeKind.Leaf:
                     if (!force && ValueEquals(node.Value, value)) return false;
                     node.Value = CopyLeaf(value, node.Shape);
-                    if (node.TypeTree && node.Shape == Shape.String) TypeTreeSerialized.Chars(node);
+                    if (node.Shape == Shape.String && (node.TypeTree || Compat.SerializedPropertyArrayMeasured))
+                        PopulateStringChars(node, node.TypeTree);
                     MarkReplaced(node);
                     return true;
                 default:
@@ -1198,6 +1342,7 @@ namespace Unbound.Runtime
                 node.Value = fresh.Value;
                 node.TypeName = fresh.TypeName;
             }
+            if (Compat.SerializedPropertyArrayMeasured && node.Hidden) PropagateHidden(node);
             MarkReplaced(node);
             node.EditPath = null;
         }
@@ -1253,7 +1398,7 @@ namespace Unbound.Runtime
             {
                 case SerializedNodeKind.Leaf:
                 case SerializedNodeKind.Component:
-                    if (source.Replaced || source.Children.Count == 0)
+                    if (source.Replaced || source.Children.Count == 0 || IsAtomicLeaf(source))
                     {
                         if (target.ClrType == source.ClrType && !target.ReadOnly) SetValue(target, GetValue(source));
                         return;
@@ -1378,7 +1523,8 @@ namespace Unbound.Runtime
                 if (child.Kind != SerializedNodeKind.Component) AddHash(ref hash, child);
         }
 
-        static bool HasParts(SerializedNode node) => node.Children.Count > 0 && node.Children[0].Kind == SerializedNodeKind.Component;
+        static bool HasParts(SerializedNode node) =>
+            !IsAtomicLeaf(node) && node.Children.Count > 0 && node.Children[0].Kind == SerializedNodeKind.Component;
 
         // The parts of a value, read from the value once, recursively for parts with parts.
         static void AddPartsHash(ref HashCode hash, SerializedNode node, object value)
@@ -1408,8 +1554,13 @@ namespace Unbound.Runtime
             var source = index < count ? array.Element(index) : count > 0 ? array.Element(count - 1) : null;
             if (source != null) element = Clone(source, container);
             else if (array.TypeTree) element = TypeTreeSerialized.NewElement(array, index);
-            else element = Make(container, "data", index, array.ElementType, array.ElementShape, null, Shape.Unsupported, null,
-                                new BuildContext { Zero = true }, Nesting(array) + 1);
+            else
+            {
+                element = Make(container, "data", index, array.ElementType, array.ElementShape, null, Shape.Unsupported, null,
+                               new BuildContext { Zero = true }, Nesting(array) + 1);
+                if (array.ElementTypeName != null) element.TypeName = array.ElementTypeName;
+            }
+            if (Compat.SerializedPropertyArrayMeasured && array.Hidden) PropagateHidden(element);
             element.Index = index;
             container.Children.Insert(index + 1, element);
             Reindex(container);
@@ -1598,7 +1749,7 @@ namespace Unbound.Runtime
             switch (node.Kind)
             {
                 case SerializedNodeKind.Leaf:
-                    return node.Children.Count == 0 || live == null
+                    return node.Children.Count == 0 || IsAtomicLeaf(node) || live == null
                         ? CopyLeaf(node.Value, node.Shape) : ApplyComponents(node, live);
                 case SerializedNodeKind.Composite:
                     if (live == null) return Build(node, null, primary);

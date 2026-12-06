@@ -905,7 +905,7 @@ namespace Unbound.Runtime
                 var container = Node(node, arrayS, -1, null);
                 container.Kind = SerializedNodeKind.ArrayContainer;
                 container.Depth = node.Depth;
-                container.Hidden = true;
+                container.Hidden = Compat.SerializedPropertyArrayMeasured ? node.Hidden : true;
                 Add(node, container);
                 var sizeS = arrayS.Child("size");
                 var size = Node(container, sizeS, -1, null);
@@ -920,6 +920,7 @@ namespace Unbound.Runtime
                 if (!(s.Name == "m_PerPlatformDefaultQuality" && parent.Kind == SerializedNodeKind.Root && parent.TypeName == "QualitySettings"))
                     foreach (var item in Items(s, y))
                         Add(container, Build(container, elementS, item, i++));
+                if (Compat.SerializedPropertyArrayMeasured && node.Hidden) SerializedTree.PropagateHidden(node);
                 return node;
             }
             if (s.Children.Length == 0)
@@ -1059,34 +1060,7 @@ namespace Unbound.Runtime
         static string DefaultString(TypeTreeNode s) => s.Default is JsonElement d && d.ValueKind == JsonValueKind.String ? d.GetString() : "";
 
         /// <summary>A string's characters, as the Editor iterates a native string: an array of chars.</summary>
-        internal static void Chars(SerializedNode node)
-        {
-            node.Children.Clear();
-            var text = (string)node.Value ?? "";
-            var container = new SerializedNode
-            {
-                Parent = node, Kind = SerializedNodeKind.ArrayContainer, Name = "Array", TypeName = "Array", Depth = node.Depth,
-                PropertyType = SerializedPropertyType.Generic, Hidden = true, TypeTree = true, Path = node.Path + ".Array",
-            };
-            Add(node, container);
-            var size = new SerializedNode
-            {
-                Parent = container, Kind = SerializedNodeKind.ArraySize, Name = "size", TypeName = "ArraySize", Depth = node.Depth + 1,
-                PropertyType = SerializedPropertyType.ArraySize, Shape = Shape.Int, ClrType = typeof(int), TypeTree = true, ReadOnly = true,
-                Hidden = node.Hidden, Path = container.Path + ".size",
-            };
-            Add(container, size);
-            var bytes = Encoding.UTF8.GetBytes(text);
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                Add(container, new SerializedNode
-                {
-                    Parent = container, Kind = SerializedNodeKind.Leaf, Name = "data", Index = i, TypeName = "char", Depth = node.Depth + 1,
-                    PropertyType = SerializedPropertyType.Integer, Shape = Shape.SByte, ClrType = typeof(sbyte), Value = unchecked((sbyte)bytes[i]),
-                    TypeTree = true, ReadOnly = true, Hidden = node.Hidden, Path = container.Path + ".data[" + i.ToString(CultureInfo.InvariantCulture) + "]",
-                });
-            }
-        }
+        internal static void Chars(SerializedNode node) => SerializedTree.PopulateStringChars(node, typeTree: true);
 
         static SerializedNode PPtrPart(SerializedNode pptr, TypeTreeNode s)
         {
