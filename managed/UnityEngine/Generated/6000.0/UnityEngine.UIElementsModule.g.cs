@@ -1776,7 +1776,6 @@ namespace UnityEngine.UIElements
     }
     unsafe partial struct Length
     {
-        [global::Unbound.Stub] internal static global::UnityEngine.UIElements.Length ParseString(string str, global::UnityEngine.UIElements.Length defaultValue = default) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Length.ParseString"); return default; }
         [global::Unbound.Stub]
         internal unsafe partial class PropertyBag : global::Unity.Properties.ContainerPropertyBag<global::UnityEngine.UIElements.Length>
         {
@@ -3471,13 +3470,10 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] internal static global::UnityEngine.Color editorPlayModeTintColor;
         [global::Unbound.Stub] internal static float singleLineHeight;
         public const string hiddenClassName = "unity-hidden";
-        [global::Unbound.Stub] internal static bool s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
         [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEngine.UIElements.Panel> s_PanelsIterationList;
         [global::Unbound.Stub] internal static readonly string s_RepaintProfilerMarkerName;
         [global::Unbound.Stub] internal static readonly string s_EventProfilerMarkerName;
         [global::Unbound.Stub] internal static char[] s_Modifiers;
-        [global::Unbound.Stub] internal static void EnableOSXContextualMenuEventsOnNonOSXPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms"); }
-        [global::Unbound.Stub] internal static void ResetOSXContextualMenuEventsOnNonOSXPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ResetOSXContextualMenuEventsOnNonOSXPlatforms"); }
         [global::Unbound.Stub] public static void RegisterCachedPanel(int instanceID, global::UnityEngine.UIElements.Panel panel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.RegisterCachedPanel"); }
         [global::Unbound.Stub] public static void RemoveCachedPanel(int instanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.RemoveCachedPanel"); }
         [global::Unbound.Stub] public static bool TryGetPanel(int instanceID, out global::UnityEngine.UIElements.Panel panel) { panel = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.TryGetPanel"); return default; }
@@ -3491,7 +3487,6 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] internal static string ParseMenuName(string menuName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ParseMenuName"); return default; }
         [global::Unbound.Stub] internal static void InMemoryAssetsHierarchyHaveBeenChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.InMemoryAssetsHierarchyHaveBeenChanged"); }
         [global::Unbound.Stub] internal static void InMemoryAssetsStyleHaveBeenChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.InMemoryAssetsStyleHaveBeenChanged"); }
-        public static bool isOSXContextualMenuPlatform { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.isOSXContextualMenuPlatform"); return default; } }
         internal static int m_InMemoryAssetsHierarchyVersion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.m_InMemoryAssetsHierarchyVersion"); return default; } }
         internal static int m_InMemoryAssetsStyleVersion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.m_InMemoryAssetsStyleVersion"); return default; } }
     }

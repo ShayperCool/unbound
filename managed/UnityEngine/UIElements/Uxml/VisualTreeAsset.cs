@@ -371,7 +371,7 @@ namespace Unbound.UIElements
                             var o = node.Overrides[i];
                             node.Overrides[i] = new UxmlAttributeOverride(o.ElementName, o.AttributeName, o.Value, kept);
                         }
-                foreach (var child in node.Children) Repoint(child);
+                    foreach (var child in node.Children) Repoint(child);
             }
             Repoint(kept.m_UaRoot);
             // An unchanged file imports to the tree the elements were made from: nothing is stale.
@@ -734,6 +734,8 @@ namespace Unbound.UIElements
                 source = Resolve(node, out type, out var factories, out var hint);
                 if (source == ElementSource.Unknown && UxmlObjectType(node) is Type objectType)
                 {
+                    if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && UxmlMultiColumn.IsMultiColumnObjectType(objectType))
+                        return null;
                     // UXML objects (a multi-column view's <Columns> and <SortColumnDescriptions>)
                     // describe their parent's data, not elements: not read yet.
                     Unbound.Runtime.Stubs.Ignored($"UXML object <{node.Type}> ({objectType.FullName})", "is not read yet: its parent is created without it");
@@ -781,6 +783,8 @@ namespace Unbound.UIElements
                 element.uaInlineRule = node.InlineSheet.rules.Length > 0 ? node.InlineSheet.rules[0] : null;
                 element.UaStyleChanged();
             }
+            if (Unbound.Runtime.Compat.UitkRuntimeControlsMeasured && (element is MultiColumnListView || element is MultiColumnTreeView))
+                UxmlMultiColumn.Apply(asset, element, node);
             foreach (var child in node.Children)
             {
                 if (IsBindings(child))
@@ -828,8 +832,12 @@ namespace Unbound.UIElements
         static void ApplyAttributes(VisualTreeAsset asset, VisualElement element, UxmlNode node)
         {
             List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null, minMaxAttributes = null;
+            bool skipSortingEnabled = Unbound.Runtime.Compat.UitkRuntimeControlsMeasured
+                && (element is MultiColumnListView || element is MultiColumnTreeView)
+                && node.Attr("sorting-mode") != null;
             foreach (var a in Ordered(node))
             {
+                if (skipSortingEnabled && a.Key == "sorting-enabled") continue;
                 if (!Gather(element, a, ref enumAttributes, ref componentAttributes, ref minMaxAttributes)) ApplyAttribute(element, a.Key, a.Value, asset: node.SourceOf(a.Key, asset), node: node);
             }
             ApplyEnumFieldAttributes(asset, node, element, enumAttributes);
@@ -988,8 +996,12 @@ namespace Unbound.UIElements
         {
             var members = UxmlTypeIndex.MembersOf(type);
             List<KeyValuePair<string, string>> enumAttributes = null, componentAttributes = null, minMaxAttributes = null;
+            bool skipSortingEnabled = Unbound.Runtime.Compat.UitkRuntimeControlsMeasured
+                && (element is MultiColumnListView || element is MultiColumnTreeView)
+                && node.Attr("sorting-mode") != null;
             foreach (var a in Ordered(node))
             {
+                if (skipSortingEnabled && a.Key == "sorting-enabled") continue;
                 UxmlMember member = null;
                 if (!IsStructural(a.Key) && (members.ByName.TryGetValue(a.Key, out member) || members.ByObsoleteName.TryGetValue(a.Key, out member)))
                 {

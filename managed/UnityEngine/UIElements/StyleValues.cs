@@ -67,6 +67,43 @@ namespace UnityEngine.UIElements
             }
             return number;
         }
+
+        /// <summary>Parses a length string (`"120px"`, `"25%"`, `"80"`, `"auto"`, `"none"`),
+        /// returning <paramref name="defaultValue"/> when empty or unrecognized (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/uitkmacoscontext uxml profile).</summary>
+        internal static Length ParseString(string str, Length defaultValue = default)
+        {
+            if (string.IsNullOrEmpty(str)) return defaultValue;
+            var span = str.AsSpan().Trim();
+            if (span.Length == 0) return defaultValue;
+            if (char.IsLetter(span[0]))
+            {
+                if (span.Equals("auto".AsSpan(), StringComparison.OrdinalIgnoreCase)) return Auto();
+                if (span.Equals("none".AsSpan(), StringComparison.OrdinalIgnoreCase)) return None();
+                return defaultValue;
+            }
+            int numLen = 0;
+            int unitStart = -1;
+            for (int i = 0; i < span.Length; i++)
+            {
+                char c = span[i];
+                if (char.IsNumber(c) || c == '.') { numLen++; continue; }
+                if (char.IsLetter(c) || c == '%') { unitStart = i; break; }
+                return defaultValue;
+            }
+            float val = defaultValue.value;
+            LengthUnit u = defaultValue.unit;
+            if (float.TryParse(span.Slice(0, numLen), NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture.NumberFormat, out var parsed))
+                val = parsed;
+            if (unitStart <= 0) u = LengthUnit.Pixel;
+            else
+            {
+                var unitSpan = span.Slice(unitStart);
+                if (unitSpan.Equals("px".AsSpan(), StringComparison.OrdinalIgnoreCase)) u = LengthUnit.Pixel;
+                else if (unitSpan.Equals("%".AsSpan(), StringComparison.Ordinal)) u = LengthUnit.Percent;
+            }
+            return new Length(val, u);
+        }
     }
 
     public partial struct StyleLength : IStyleValue<Length>, IEquatable<StyleLength>
