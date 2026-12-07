@@ -1053,7 +1053,8 @@ namespace UnityEngine
                             segmentSides.Add(side.sqrMagnitude > 0f ? side : view.Right);
                         }
                     }
-                    float smoothingWidth = (trail.Ribbon ? maximumSize * T.widthOverTrail.scalar : trail.Width) * uniformScale;
+                    float ribbonBaseWidth = T.sizeAffectsWidth || !Compat.ParticleTrailsAndBakeMeasured ? maximumSize : 1f;
+                    float smoothingWidth = (trail.Ribbon ? ribbonBaseWidth * T.widthOverTrail.scalar : trail.Width) * uniformScale;
                     for (int i = 1; i < segmentSides.Count; i++)
                     {
                         float length = distances[i + 1] - distances[i];
