@@ -168,7 +168,7 @@ public class LightProbesUnloadGeometry : MonoBehaviour
         large.Add(new Vector3(0.04f, 0f, 0f)); // dup of (0,0,0)
         large.Add(new Vector3(0.08f, 0f, 0f)); // chained dup of (0.04,0,0)
         large.Add(new Vector3(3.0f, 3.0f, 4.0f + 0.049f)); // dup of last
-        large.Add(new Vector3(3.0f, 3.0f, 4.0f + 0.051f)); // kept (81st unique)
+        large.Add(new Vector3(3.0f, 3.0f, 4.0f + 0.051f)); // chained dup of discarded 4.049f
         UnityEditor.Lightmapping.Tetrahedralize(large.ToArray(), out var largeIdx, out var largePos);
         Record("lm.large_dedup.pos_count", largePos.Length.ToString(CultureInfo.InvariantCulture));
         Record("lm.large_dedup.has_cells", (largeIdx.Length > 0 && largeIdx.Length % 4 == 0).ToString());

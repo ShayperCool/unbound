@@ -688,6 +688,67 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void UnloadSceneAsyncActiveSceneChangedCallbackGuardsReentrancy()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            bool callbackRan = false;
+            AsyncOperation reentrantPrevUnload = null;
+            AsyncOperation reentrantNextUnload = null;
+            bool setActiveThrew = false;
+            bool prevIsLoadedInCallback = true;
+            int loadedCountInCallback = -1;
+            UnityEngine.Events.UnityAction<Scene, Scene> onActive = (prev, next) =>
+            {
+                if (prev.name != "Extra") return;
+                callbackRan = true;
+                prevIsLoadedInCallback = prev.isLoaded;
+                loadedCountInCallback = SceneManager.loadedSceneCount;
+                reentrantPrevUnload = SceneManager.UnloadSceneAsync(prev);
+                reentrantNextUnload = SceneManager.UnloadSceneAsync(next);
+                try
+                {
+                    SceneManager.SetActiveScene(prev);
+                }
+                catch (ArgumentException)
+                {
+                    setActiveThrew = true;
+                }
+            };
+            SceneManager.activeSceneChanged += onActive;
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var extraScene = scenes.Loaded("Extra", UniqueScenePath());
+                var extra = new Scene(extraScene.Handle);
+                SceneManager.SetActiveScene(extra);
+
+                var op = SceneManager.UnloadSceneAsync(extra);
+                Assert.NotNull(op);
+                Assert.True(callbackRan);
+                Assert.False(prevIsLoadedInCallback);
+                Assert.Equal(1, loadedCountInCallback);
+                Assert.Null(reentrantPrevUnload);
+                Assert.Null(reentrantNextUnload);
+                Assert.True(setActiveThrew);
+                Assert.Equal("Main", SceneManager.GetActiveScene().name);
+
+                SceneManagerInternal.ProcessPending();
+                Assert.True(op.isDone);
+                Assert.False(extra.IsValid());
+                Assert.Equal(1, SceneManager.sceneCount);
+                Assert.Equal(1, SceneManager.loadedSceneCount);
+            }
+            finally
+            {
+                SceneManager.activeSceneChanged -= onActive;
+                SceneManagerInternal.ResetPending();
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
         public void UnmeasuredFamilyRetainsLegacyFallbackBehavior()
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);

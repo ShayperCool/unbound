@@ -1079,23 +1079,22 @@ namespace UnityEngine.SceneManagement
             }
             if (asynchronously && Compat.DestroyPhasesMeasured)
             {
+                SceneData nextActive = null;
                 if (Compat.LightProbesRuntimeMeasured)
                 {
                     if (SceneRegistry.Active == data)
                     {
-                        var nextActive = FirstLoadedScene(excluding: data);
+                        nextActive = FirstLoadedScene(excluding: data);
                         if (nextActive == null)
                         {
                             Debug.LogWarning("Unloading the last loaded scene is not supported.");
                             return null;
                         }
-                        SceneRegistry.Active = nextActive;
-                        SceneManager.Internal_ActiveSceneChanged(new Scene(data.Handle), new Scene(nextActive.Handle));
                     }
-                    // Mark Unloading immediately so isLoaded is false and loadedSceneCount
-                    // decrements as soon as UnloadSceneAsync returns, while the scene remains valid
-                    // and listed until teardown finishes (matches Unity 6000.0.71f1,
-                    // tests/projects/lightprobes Reference lifecycle.jsonl row 11).
+                    // Mark Unloading and enqueue before firing activeSceneChanged so re-entrant
+                    // callbacks see isLoaded == false, decremented loadedSceneCount, duplicate/
+                    // last-scene unload guards, SetActiveScene rejection, and queue ordering
+                    // (matches Unity 6000.0.71f1, tests/projects/lightprobes Reference lifecycle.jsonl row 11).
                     data.LoadingState = Scene.LoadingState.Unloading;
                 }
                 var operation = new AsyncOperation();
@@ -1103,8 +1102,17 @@ namespace UnityEngine.SceneManagement
                     if (!data.IsLoaded) return;
                     int minRemaining = Compat.LightProbesRuntimeMeasured ? 1 : 2;
                     if (LoadedSceneCount() >= minRemaining) FinishUnload(data);
-                    else Debug.LogWarning("Unloading the last loaded scene is not supported.");
+                    else
+                    {
+                        if (Compat.LightProbesRuntimeMeasured) data.LoadingState = Scene.LoadingState.Loaded;
+                        Debug.LogWarning("Unloading the last loaded scene is not supported.");
+                    }
                 }, SceneOperationQueue.Kind.Unload, async: true, frame: Time.frameCount);
+                if (nextActive != null)
+                {
+                    SceneRegistry.Active = nextActive;
+                    SceneManager.Internal_ActiveSceneChanged(new Scene(data.Handle), new Scene(nextActive.Handle));
+                }
                 return operation;
             }
             FinishUnload(data);

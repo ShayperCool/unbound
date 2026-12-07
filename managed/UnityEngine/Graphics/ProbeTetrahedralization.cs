@@ -77,16 +77,16 @@ namespace UnityEngine
                     for (int k = 0; k < bucket.Count; k++)
                     {
                         int j = bucket[k];
-                        if (j >= limit || j >= best) continue;
-                        if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) best = j;
+                        if (j >= limit || j >= best) break;
+                        if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) { best = j; break; }
                     }
                 }
             }
             for (int k = 0; k < overflow.Count; k++)
             {
                 int j = overflow[k];
-                if (j >= limit || j >= best) continue;
-                if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) best = j;
+                if (j >= limit || j >= best) break;
+                if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) { best = j; break; }
             }
             return best == int.MaxValue ? -1 : best;
         }

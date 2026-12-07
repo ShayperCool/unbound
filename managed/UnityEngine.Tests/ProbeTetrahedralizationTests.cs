@@ -588,9 +588,16 @@ namespace Unbound.Tests
             pts.Add(new Vector3(0.04f, 0f, 0f));          // within 0.05 of (0,0,0)
             pts.Add(new Vector3(0.08f, 0f, 0f));          // chained duplicate of discarded 0.04
             pts.Add(new Vector3(3f, 3f, 4.049f));         // within 0.05 of (3,3,4)
-            pts.Add(new Vector3(3f, 3f, 4.051f));         // kept (81st)
-            pts.Add(new Vector3(1e16f, 0f, 0f));          // overflow bucket (82nd)
+            pts.Add(new Vector3(3f, 3f, 4.051f));         // chained duplicate of discarded 4.049
+            pts.Add(new Vector3(-0.025f, 0f, 0f));        // negative coordinate straddling cell 0/-1 boundary (dup of 0,0,0)
+            pts.Add(new Vector3(-5f, -5f, -5f));          // distinct negative point
+            pts.Add(new Vector3(-5f + 0.049f, -5f, -5f)); // duplicate straddling negative cell boundary
+            pts.Add(new Vector3(0.050001f - 0.02f, 2f, 2f)); // distinct near cell boundary
+            pts.Add(new Vector3(0.050001f + 0.02f, 2f, 2f)); // within 0.04 across cell boundary -> dup
+            pts.Add(new Vector3(1e16f, 0f, 0f));          // overflow bucket
             pts.Add(new Vector3(1e16f, 0f, 0f));          // duplicate in overflow bucket
+            pts.Add(new Vector3(float.NaN, 0f, 0f));      // non-finite overflow (NaN is never < epsSq)
+            pts.Add(new Vector3(float.PositiveInfinity, 0f, 0f)); // non-finite overflow
             var arr = pts.ToArray();
             Assert.True(ProbeTetrahedralization.HasDuplicatePositions(arr));
 
@@ -605,29 +612,46 @@ namespace Unbound.Tests
                     if ((arr[j] - arr[i]).sqrMagnitude < epsSq) { dup = true; break; }
                 if (!dup) expected.Add(arr[i]);
             }
-            Assert.Equal(expected, actual);
+            Assert.Equal(expected.Count, actual.Length);
+            for (int i = 0; i < expected.Count; i++)
+            {
+                Assert.Equal(float.IsNaN(expected[i].x), float.IsNaN(actual[i].x));
+                if (!float.IsNaN(expected[i].x)) Assert.Equal(expected[i], actual[i]);
+            }
 
-            // Large multi-scene Combine deduplication overwrites the first matching earlier probe.
+            // Large multi-scene Combine deduplication overwrites the smallest-index matching earlier probe
+            // even when multiple earlier probes lie within 0.05 m of the incoming probe.
+            var firstPositions = new List<Vector3>();
+            for (int ix = 0; ix < 4; ix++)
+            for (int iy = 0; iy < 4; iy++)
+            for (int iz = 0; iz < 5; iz++)
+                firstPositions.Add(new Vector3(ix, iy, iz)); // 80 points
+            firstPositions[5] = new Vector3(10.0f, 0f, 0f);
+            firstPositions[70] = new Vector3(10.06f, 0f, 0f); // 0.06 m from [5]; incoming at 10.03 is 0.03 m from both
             var first = new ProbeSet
             {
-                Positions = expected.Take(80).ToArray(),
+                Positions = firstPositions.ToArray(),
                 Probes = Enumerable.Range(0, 80).Select(_ => { var sh = default(UnityEngine.Rendering.SphericalHarmonicsL2); sh[0, 0] = 1f; return sh; }).ToArray(),
                 Occlusion = Enumerable.Repeat(Vector4.one, 80).ToArray(),
             };
             var second = new ProbeSet
             {
-                Positions = new[] { new Vector3(0.02f, 0f, 0f), new Vector3(10f, 10f, 10f) },
+                Positions = new[] { new Vector3(0.02f, 0f, 0f), new Vector3(10.03f, 0f, 0f), new Vector3(20f, 20f, 20f) },
                 Probes = new[]
                 {
                     new UnityEngine.Rendering.SphericalHarmonicsL2 { [0, 0] = 9f },
+                    new UnityEngine.Rendering.SphericalHarmonicsL2 { [0, 0] = 7f },
                     new UnityEngine.Rendering.SphericalHarmonicsL2 { [0, 0] = 5f },
                 },
-                Occlusion = new[] { new Vector4(0.25f, 1f, 1f, 1f), Vector4.one },
+                Occlusion = new[] { new Vector4(0.25f, 1f, 1f, 1f), new Vector4(0.5f, 1f, 1f, 1f), Vector4.one },
             };
             var combined = ProbeTetrahedralization.Combine(new List<ProbeSet> { first, second }, deduplicate: true);
             Assert.Equal(81, combined.Positions.Length);
             Assert.Equal(9f, combined.Probes[0][0, 0]);
             Assert.Equal(0.25f, combined.Occlusion[0].x);
+            Assert.Equal(7f, combined.Probes[5][0, 0]);
+            Assert.Equal(0.5f, combined.Occlusion[5].x);
+            Assert.Equal(1f, combined.Probes[70][0, 0]);
             Assert.Equal(5f, combined.Probes[80][0, 0]);
         }
     }
