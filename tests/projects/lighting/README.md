@@ -20,6 +20,15 @@ OpenGL Core ones (mean difference at most 0.01); its shadow globals differ: the 
 `unity_LightShadowBias.x` is half the OpenGL Core one, negated (clip depth from 0 to 1, reversed),
 as is a spot light's; a point light's is half of it; and the shadow matrices map depth reversed.
 
+The macOS arm64 Metal Editor's capture (`Reference/unity-6000.0.71f1/metal`, two byte-identical
+batchmode captures, all 33 PNGs and 13 text dumps) has byte-identical `shadow_globals*.txt` to
+Vulkan and white `shadow_compare_eq` (both graphics and compute `SampleCmpLevelZero` at equal
+depth `0.5` return `1.0`, confirming Metal reversed-Z `GreaterEqual` comparison). On macOS arm64
+the suite gates against `Reference/unity-6000.0.71f1/metal` with `image-residuals-metal.json`
+(14 of 33 images exact including `shadow_compare_eq`, `shadow_directional_hard`,
+`shadow_directional_hard_mask`, `shadow_directional_soft_mask`, `shadow_two_sided`, and all 6
+`vertexlit*` scenes; 18 within 1/255 rounding, `point_range` up to 3/255, worst mean 0.01).
+
 Run Unbound (in a window: the images need a GPU) and compare:
 
     LIGHTING_PROBE_OUT=/tmp/lighting unbound run -p tests/projects/lighting --frames 10 --size 320x180 --no-watch

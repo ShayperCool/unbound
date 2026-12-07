@@ -1,0 +1,97 @@
+{
+ "directional_point": {
+  "pixels": 73,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 73 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "falloff_point": {
+  "pixels": 52,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 52 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "falloff_spot": {
+  "pixels": 5,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 5 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "five_points": {
+  "pixels": 232,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 232 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "legacy_diffuse": {
+  "pixels": 118,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 118 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "pixel_light_count": {
+  "pixels": 31,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 31 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "point": {
+  "pixels": 44,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 44 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "point_range": {
+  "pixels": 175,
+  "worst": 3,
+  "reason": "small rounding at range fade: 175 pixels up to 3/255 (mean 0.01, 0 px > 8); 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_cascades": {
+  "pixels": 1,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 1 pixel up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_directional_soft": {
+  "pixels": 1,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 1 pixel up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_point": {
+  "pixels": 47,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 47 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_shadows_only": {
+  "pixels": 2,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 2 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_spot": {
+  "pixels": 11,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 11 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "shadow_two_directionals": {
+  "pixels": 4,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 4 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "spot": {
+  "pixels": 6,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 6 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "spot_cookie": {
+  "pixels": 8,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 8 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "textures_point": {
+  "pixels": 340,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding near d2=1: 340 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "textures_spot": {
+  "pixels": 164,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 164 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ },
+ "two_points": {
+  "pixels": 171,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 171 pixels up to 1/255; 6000.0.71f1, macOS arm64 Metal"
+ }
+}

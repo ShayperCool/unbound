@@ -413,15 +413,21 @@ def recipes(release):
                       py('compare.py', single_ref(), '{work}/out.jsonl', verdict='summary'),
                       # Exact images, apart from the residuals image-residuals.json records.
                       py('compare_images.py', ref('images'), '{work}/images', '--gate', '{probe}/image-residuals.json')]
-    R['lighting'] = [run('--frames', '10', '--size', '320x180', '--no-watch', '--force-glcore',
-                         env={'LIGHTING_PROBE_OUT': '{work}/out'}),
-                     py('particles/compare_images.py', ref('images'), '{work}/out', '--gate', '{probe}/image-residuals.json')]
-    # On the Vulkan device too, against the Vulkan Editor's capture (shadow biases differ).
-    if (PROJECTS/'lighting/Reference'/f'unity-{release}'/'vulkan').is_dir():
-        R['lighting'] += [run('--frames', '10', '--size', '320x180', '--no-watch', '--force-vulkan',
-                              env={'LIGHTING_PROBE_OUT': '{work}/out-vulkan'}),
-                          py('particles/compare_images.py', ref('unity-{release}/vulkan'), '{work}/out-vulkan',
-                             '--gate', '{probe}/image-residuals-vulkan.json')]
+    if MACOS_ARM64 and (PROJECTS/'lighting/Reference'/f'unity-{release}'/'metal').is_dir():
+        R['lighting'] = [run('--frames', '10', '--size', '320x180', '--no-watch',
+                             env={'LIGHTING_PROBE_OUT': '{work}/out-metal'}),
+                         py('particles/compare_images.py', ref('unity-{release}/metal'), '{work}/out-metal',
+                            '--gate', '{probe}/image-residuals-metal.json')]
+    else:
+        R['lighting'] = [run('--frames', '10', '--size', '320x180', '--no-watch', '--force-glcore',
+                             env={'LIGHTING_PROBE_OUT': '{work}/out'}),
+                         py('particles/compare_images.py', ref('images'), '{work}/out', '--gate', '{probe}/image-residuals.json')]
+        # On the Vulkan device too, against the Vulkan Editor's capture (shadow biases differ).
+        if (PROJECTS/'lighting/Reference'/f'unity-{release}'/'vulkan').is_dir():
+            R['lighting'] += [run('--frames', '10', '--size', '320x180', '--no-watch', '--force-vulkan',
+                                  env={'LIGHTING_PROBE_OUT': '{work}/out-vulkan'}),
+                              py('particles/compare_images.py', ref('unity-{release}/vulkan'), '{work}/out-vulkan',
+                                 '--gate', '{probe}/image-residuals-vulkan.json')]
     R['materials'] = classic('MATERIALS_PROBE_OUT', 'out.json', ['--no-watch', '--frames', '10'],
                              [single_ref('json'), '{work}/out.json'], verdict='exit')
     R['builtinrp'] = classic('BUILTIN_PROBE_OUT', 'out', ['--frames', '30', '--size', '640x480', '--no-watch'],

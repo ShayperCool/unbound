@@ -84,6 +84,20 @@ class MetalReferenceTests(unittest.TestCase):
         with unittest.mock.patch.object(suite, 'MACOS_ARM64', False):
             self.assertEqual(suite.step_argv(step, values)[0], str(self.probe/'Reference/unity-R.png'))
 
+    def test_lighting_selects_metal_reference_on_macos_arm64(self):
+        with unittest.mock.patch.object(suite, 'MACOS_ARM64', True):
+            steps = suite.recipes('6000.0.71f1')['lighting']
+        self.assertEqual(len(steps), 2)
+        self.assertNotIn('--force-glcore', steps[0].argv)
+        self.assertNotIn('--force-vulkan', steps[0].argv)
+        self.assertIn('{probe}/Reference/unity-{release}/metal', steps[1].argv)
+        self.assertIn('{probe}/image-residuals-metal.json', steps[1].argv)
+        with unittest.mock.patch.object(suite, 'MACOS_ARM64', False):
+            linux_steps = suite.recipes('6000.0.71f1')['lighting']
+        self.assertEqual(len(linux_steps), 4)
+        self.assertIn('--force-glcore', linux_steps[0].argv)
+        self.assertIn('--force-vulkan', linux_steps[2].argv)
+
 
 class WorseTests(unittest.TestCase):
     def test_more_differences(self):
