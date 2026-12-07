@@ -283,7 +283,17 @@ namespace Unbound.Runtime
             {
                 s_FacadeContext.SetFacadeDir(facadeDir);
             }
-            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, assemblies, collectible);
+            s_Context = null;
+            var skippedReferences = new HashSet<GameAssembly>();
+            var loadable = new List<GameAssembly>(assemblies.Count);
+            foreach (var a in assemblies)
+            {
+                if (IsRuntimeProvidedReferenceAssembly(a, s_FacadeContext))
+                    skippedReferences.Add(a);
+                else
+                    loadable.Add(a);
+            }
+            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, loadable, collectible);
             if (!s_DefaultResolvingHooked)
             {
                 s_DefaultResolvingHooked = true;
@@ -304,6 +314,7 @@ namespace Unbound.Runtime
             Physics2DWorld.ClearCaches();
             foreach (var a in assemblies)
             {
+                if (skippedReferences.Contains(a)) continue;
                 Assembly assembly;
                 try
                 {
@@ -324,6 +335,32 @@ namespace Unbound.Runtime
                 IndexScripts(assembly, a);
             }
             ApplyExecutionOrders();
+        }
+
+        /// <summary>Whether <paramref name="a"/> is a reference-only assembly (carries
+        /// <see cref="System.Runtime.CompilerServices.ReferenceAssemblyAttribute"/>) whose identity
+        /// is already provided by the runtime, framework directory, or module facades. CoreCLR
+        /// refuses to load reference assemblies for execution (0x80131058), so skipping them lets
+        /// the runtime's executable implementation bind cleanly.</summary>
+        internal static bool IsRuntimeProvidedReferenceAssembly(GameAssembly a, FacadeLoadContext facades = null)
+        {
+            if (a == null || !PeImage.IsReferenceAssembly(a.Dll)) return false;
+            var identityName = GameLoadContext.IdentityName(a);
+            if (string.IsNullOrEmpty(identityName)) return false;
+            if (facades != null && facades.Handles(identityName)) return true;
+            if (!string.IsNullOrEmpty(FrameworkDir))
+            {
+                var framework = Path.Combine(FrameworkDir, identityName + ".dll");
+                if (File.Exists(framework) && !PeImage.IsReferenceAssembly(framework)) return true;
+            }
+            try
+            {
+                return AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName(identityName)) != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         /// <summary>Drops every engine reference to the current collectible game domain and begins
@@ -990,6 +1027,54 @@ namespace Unbound.Runtime
         const int ComImageFlagsILOnly = 0x1;
         const int ComImageFlags32BitRequired = 0x2;
         const int ComImageFlags32BitPreferred = 0x20000;
+
+        /// <summary>Whether the PE image at <paramref name="path"/> carries
+        /// <c>System.Runtime.CompilerServices.ReferenceAssemblyAttribute</c> (metadata-only
+        /// reference assembly).</summary>
+        internal static bool IsReferenceAssembly(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
+                if (!pe.HasMetadata) return false;
+                var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                if (!reader.IsAssembly) return false;
+                foreach (var handle in reader.GetAssemblyDefinition().GetCustomAttributes())
+                {
+                    var attr = reader.GetCustomAttribute(handle);
+                    string attrNs = null, attrName = null;
+                    if (attr.Constructor.Kind == System.Reflection.Metadata.HandleKind.MemberReference)
+                    {
+                        var mr = reader.GetMemberReference((System.Reflection.Metadata.MemberReferenceHandle)attr.Constructor);
+                        if (mr.Parent.Kind == System.Reflection.Metadata.HandleKind.TypeReference)
+                        {
+                            var tr = reader.GetTypeReference((System.Reflection.Metadata.TypeReferenceHandle)mr.Parent);
+                            attrNs = reader.GetString(tr.Namespace);
+                            attrName = reader.GetString(tr.Name);
+                        }
+                        else if (mr.Parent.Kind == System.Reflection.Metadata.HandleKind.TypeDefinition)
+                        {
+                            var td = reader.GetTypeDefinition((System.Reflection.Metadata.TypeDefinitionHandle)mr.Parent);
+                            attrNs = reader.GetString(td.Namespace);
+                            attrName = reader.GetString(td.Name);
+                        }
+                    }
+                    else if (attr.Constructor.Kind == System.Reflection.Metadata.HandleKind.MethodDefinition)
+                    {
+                        var md = reader.GetMethodDefinition((System.Reflection.Metadata.MethodDefinitionHandle)attr.Constructor);
+                        var td = reader.GetTypeDefinition(md.GetDeclaringType());
+                        attrNs = reader.GetString(td.Namespace);
+                        attrName = reader.GetString(td.Name);
+                    }
+                    if (attrNs == "System.Runtime.CompilerServices" && attrName == "ReferenceAssemblyAttribute")
+                        return true;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
 
         /// <summary>The file name of the PDB the image's CodeView debug entry names; null when it
         /// names none.</summary>
