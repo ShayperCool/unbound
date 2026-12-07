@@ -2189,18 +2189,18 @@ mod tests {
         roof.quad(
             [
                 [0.0, 0.0, 0.0],
-                [0.0, 0.0, 2.0],
-                [cos, -sin, 2.0],
-                [cos, -sin, 0.0],
+                [0.0, 0.0, 1.3],
+                [0.4 * cos, -0.4 * sin, 1.3],
+                [0.4 * cos, -0.4 * sin, 0.0],
             ],
             [sin, cos, 0.0],
         );
         roof.quad(
             [
                 [0.0, 0.0, 0.0],
-                [-cos, -sin, 0.0],
-                [-cos, -sin, 2.0],
-                [0.0, 0.0, 2.0],
+                [-0.4 * cos, -0.4 * sin, 0.0],
+                [-0.4 * cos, -0.4 * sin, 1.3],
+                [0.0, 0.0, 1.3],
             ],
             [-sin, cos, 0.0],
         );
@@ -2639,9 +2639,15 @@ mod tests {
         assert_eq!(charts.triangles.len(), 6);
         assert!(charts.uvs.iter().flatten().all(|v| v.is_finite()));
 
-        // Singular scale (0, 0.6, 0.6) on a unit cube: flattens 4 side faces to zero area and
-        // zeroes all normals; produces the two non-zero faces plus degenerate chart(s).
-        let base = solid([1.0, 1.0, 1.0]);
+        // Singular scale (0, 0.6, 0.6) on a unit cube with per-face UV islands: flattens 4 side
+        // faces to zero area and zeroes all normals; produces the 2 non-zero faces plus 4
+        // degenerate groups (which `realtime_uv` merges into one 1-block degenerate chart).
+        let mut base = solid([1.0, 1.0, 1.0]);
+        for (face, chunk) in base.uvs.chunks_exact_mut(4).enumerate() {
+            for uv in chunk {
+                uv[0] += face as f32 * 2.0;
+            }
+        }
         let flat_x = [0.0, 0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0, 0.6];
         let (positions, normals) =
             crate::instance::apply(&flat_x, &base.positions, &base.normals).unwrap();
@@ -2655,7 +2661,7 @@ mod tests {
             &LIMITS,
         )
         .unwrap();
-        assert!(flat_charts.triangles.len() >= 2);
+        assert_eq!(flat_charts.triangles.len(), 6);
         assert!(flat_charts.uvs.iter().flatten().all(|v| v.is_finite()));
     }
 
