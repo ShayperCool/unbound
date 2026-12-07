@@ -18670,4 +18670,8 @@
 {"key":"UnityEditorInternal.AssemblyDefinitionReferenceImporter/Property/UnityEditor.AssetImporter/userData","status":"getter-threw","value":"System.NullReferenceException"}
 {"key":"UnityEditorInternal.AssemblyDefinitionReferenceImporter/Property/UnityEngine.Object/hideFlags","status":"getter-threw","value":"System.NullReferenceException"}
 {"key":"UnityEditorInternal.AssemblyDefinitionReferenceImporter/Property/UnityEngine.Object/name","status":"getter-threw","value":"System.NullReferenceException"}
+{"key":"UnityEditor.ColorPresetLibrary/@factory","status":"value","value":"scriptable"}
+{"key":"UnityEditor.ColorPresetLibrary/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
+{"key":"UnityEditor.ColorPresetLibrary/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEditor.PresetLibrary/@factory","status":"excluded","value":"abstract"}
 {"key":"complete","status":"value","value":"1"}

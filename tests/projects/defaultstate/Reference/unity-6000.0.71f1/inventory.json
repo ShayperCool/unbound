@@ -1477,6 +1477,12 @@
       "type": "UnityEditor.ColorPickerHDRConfig"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.ColorPresetLibrary"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
@@ -2531,6 +2537,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditor.PreferenceItem"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "abstract",
+      "type": "UnityEditor.PresetLibrary"
     },
     {
       "category": "struct",

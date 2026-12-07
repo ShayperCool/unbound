@@ -1,5 +1,13 @@
 # Default state of implemented API types
 
+The `ColorPresetLibrary` slice adds 4 rows (`UnityEditor.PresetLibrary/@factory` `abstract`, and
+`UnityEditor.ColorPresetLibrary` `@factory` `scriptable`, `hideFlags` `0`, and `name` `""`) and 2
+inventory entries for newly hand-written `UnityEditor.PresetLibrary` and
+`UnityEditor.ColorPresetLibrary`, appended before the completion row from two independent Linux GPU
+Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier row and inventory entry is
+unchanged, and the two text-asset identity rows record their shifted implementation values
+(`-25202` and `-25228`).
+
 The assembly definition importer slice adds 18 rows (9 per type: `@factory` `class` and 8 inherited
 `AssetImporter`/`Object` getters throwing `System.NullReferenceException` on a bare instance) and 2
 inventory entries for newly hand-written `UnityEditorInternal.AssemblyDefinitionImporter` and
