@@ -98,11 +98,21 @@ namespace UnityEngine
         /// region both levels share (the Editor's GPU side of this case is unmeasured).</summary>
         internal void CopyRetainedLevel(Texture2D destination, int sourceMip = 0, int destinationMip = 0)
         {
-            if (!EnsureRetainedPixels() || !destination.EnsureRetainedPixels()) return;
+            if (!EnsureRetainedPixels()) return;
+            if (!destination.EnsureRetainedPixels())
+            {
+                DropIfNotReadable();
+                return;
+            }
             if (RawMipSize(sourceMip) != destination.RawMipSize(destinationMip))
             {
                 if (sourceMip == 0 && destinationMip == 0)
                     CopyRetainedPixels(destination, 0, 0, Math.Min(m_Width, destination.m_Width), Math.Min(m_Height, destination.m_Height), 0, 0);
+                else
+                {
+                    destination.DropIfNotReadable();
+                    DropIfNotReadable();
+                }
                 return;
             }
             destination.DecodeLevel(EncodeLevel(sourceMip), destinationMip);
@@ -115,7 +125,12 @@ namespace UnityEngine
         /// non-readable mipmapped textures avoid repeated full-chain decode/encode per level.</summary>
         internal void CopyRetainedAllLevels(Texture2D destination, int mips)
         {
-            if (mips <= 0 || !EnsureRetainedPixels() || !destination.EnsureRetainedPixels()) return;
+            if (mips <= 0 || !EnsureRetainedPixels()) return;
+            if (!destination.EnsureRetainedPixels())
+            {
+                DropIfNotReadable();
+                return;
+            }
             bool copied = false;
             for (int mip = 0; mip < mips; mip++)
             {

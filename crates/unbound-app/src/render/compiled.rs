@@ -5134,7 +5134,6 @@ mod tests {
             globals_revision: 1,
             textures_generation: 1,
             main_texture_handle: 0,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &cb,
             instance: None,
