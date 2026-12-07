@@ -8,6 +8,7 @@ mod lighting;
 
 use crate::ProjectArgs;
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -109,7 +110,6 @@ fn message_coverage(
     project: &Project,
     args: &ProjectArgs,
     runtime: &unbound_host::ManagedRuntime,
-    asset_files: &[&str],
 ) -> Result<MessageCoverage> {
     let mode = crate::commands::mode(args);
     let graph = project.script_graph(mode, &args.target)?;
@@ -143,7 +143,7 @@ fn message_coverage(
     let mut coverage: MessageCoverage = runtime
         .call(
             "message-coverage",
-            &json!({ "compilation": request, "assetFiles": asset_files }),
+            &json!({ "compilation": request, "assetFiles": [] }),
         )
         .context("checking the project's unsupported script messages")?;
     for message in &mut coverage.messages {
@@ -167,8 +167,23 @@ fn message_line(message: &UnsupportedMessage) -> String {
 fn scan(text: &str, path: &str, found: &mut BTreeMap<i32, Found>) {
     let mut current: Option<i32> = None;
     let mut expect_name = false;
+    let mut checked_doc: Option<String> = None;
+    let flush_checked = |current: Option<i32>,
+                         checked_doc: &mut Option<String>,
+                         found: &mut BTreeMap<i32, Found>| {
+        if let (Some(id), Some(buf)) = (current, checked_doc.take()) {
+            found
+                .entry(id)
+                .or_default()
+                .documents
+                .entry(path.to_string())
+                .or_default()
+                .push_str(&buf);
+        }
+    };
     for line in text.lines() {
         if let Some(header) = line.strip_prefix("--- !u!") {
+            flush_checked(current, &mut checked_doc, found);
             let mut parts = header.split_whitespace();
             let class_id = parts.next().and_then(|id| id.parse::<i32>().ok());
             let stripped = parts.any(|p| p == "stripped");
@@ -177,22 +192,23 @@ fn scan(text: &str, path: &str, found: &mut BTreeMap<i32, Found>) {
             if let Some(id) = current {
                 let entry = found.entry(id).or_default();
                 entry.objects += 1;
-                entry.files.insert(path.to_string());
+                if !entry.files.contains(path) {
+                    entry.files.insert(path.to_string());
+                }
                 if CHECKED_CLASSES.contains(&id) {
-                    entry
-                        .documents
-                        .entry(path.to_string())
-                        .or_default()
-                        .push_str(&format!("--- !u!{header}\n"));
+                    let mut buf = String::with_capacity(header.len() + 64);
+                    buf.push_str("--- !u!");
+                    buf.push_str(header);
+                    buf.push('\n');
+                    checked_doc = Some(buf);
                 }
             }
             continue;
         }
         let Some(id) = current else { continue };
-        if CHECKED_CLASSES.contains(&id) {
-            let document = found.get_mut(&id).unwrap().documents.get_mut(path).unwrap();
-            document.push_str(line);
-            document.push('\n');
+        if let Some(buf) = &mut checked_doc {
+            buf.push_str(line);
+            buf.push('\n');
         }
         if expect_name {
             if let Some(name) = line.strip_suffix(':').filter(|n| !n.starts_with(' ')) {
@@ -221,11 +237,12 @@ fn scan(text: &str, path: &str, found: &mut BTreeMap<i32, Found>) {
         if DATA_KEYS.contains(&key) {
             let value = value.trim();
             let null = value.starts_with("{fileID: 0}") || value.starts_with("{fileID: 0,");
-            if value.starts_with("{fileID:") && !null {
+            if value.starts_with("{fileID:") && !null && !entry.referenced.contains(key) {
                 entry.referenced.insert(key.to_string());
             }
         }
     }
+    flush_checked(current, &mut checked_doc, found);
 }
 
 /// The same class inventory for binary documents after the shared serialized-file decoder.
@@ -234,11 +251,18 @@ fn scan_binary(documents: &[unbound_yaml::Document], path: &str, found: &mut BTr
         let entry = found.entry(doc.class_id).or_default();
         entry.type_name = doc.type_name.clone();
         entry.objects += 1;
-        entry.files.insert(path.into());
+        if !entry.files.contains(path) {
+            entry.files.insert(path.into());
+        }
         if let unbound_yaml::Value::Map(map) = &doc.body {
             for (key, value) in map.iter() {
-                entry.keys.insert(key.into());
-                if DATA_KEYS.contains(&key) && value.as_ref().is_some_and(|r| !r.is_null()) {
+                if !entry.keys.contains(key) {
+                    entry.keys.insert(key.into());
+                }
+                if DATA_KEYS.contains(&key)
+                    && value.as_ref().is_some_and(|r| !r.is_null())
+                    && !entry.referenced.contains(key)
+                {
                     entry.referenced.insert(key.into());
                 }
             }
@@ -246,17 +270,20 @@ fn scan_binary(documents: &[unbound_yaml::Document], path: &str, found: &mut BTr
     }
 }
 
-/// The file's bytes when it is Unity YAML (`%YAML 1.1`); other files are not read past the header.
-fn read_yaml(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut bytes = vec![0u8; 9];
-    file.read_exact(&mut bytes).ok()?;
-    if bytes != b"%YAML 1.1" {
-        return None;
+fn merge_found(target: &mut BTreeMap<i32, Found>, chunk: BTreeMap<i32, Found>) {
+    for (class_id, incoming) in chunk {
+        let entry = target.entry(class_id).or_default();
+        if entry.type_name.is_empty() && !incoming.type_name.is_empty() {
+            entry.type_name = incoming.type_name;
+        }
+        entry.objects += incoming.objects;
+        entry.files.extend(incoming.files);
+        entry.keys.extend(incoming.keys);
+        entry.referenced.extend(incoming.referenced);
+        for (path, docs) in incoming.documents {
+            entry.documents.entry(path).or_default().push_str(&docs);
+        }
     }
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
 }
 
 /// `a, b, c +4`: the first files.
@@ -279,27 +306,59 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
     let project_seconds = start.elapsed().as_secs_f64();
     let db = project.asset_db();
     let database_seconds = start.elapsed().as_secs_f64() - project_seconds;
+    let non_folders: Vec<&unbound_project::assetdb::Asset> =
+        db.iter().filter(|a| !a.is_folder).collect();
+    let chunks: Vec<_> = non_folders
+        .par_chunks(128)
+        .enumerate()
+        .map(|(chunk_idx, assets)| {
+            let base = chunk_idx * 128;
+            let mut local_found = BTreeMap::new();
+            let mut local_files = 0usize;
+            let mut local_serialized = Vec::new();
+            let mut local_warnings = Vec::new();
+            for (offset, asset) in assets.iter().enumerate() {
+                // Unity serialized files only (YAML, binary serialized, UnityFS bundles);
+                // imported source files are not objects here.
+                let Some(classified) = fields::read_serialized_file(&asset.file) else {
+                    continue;
+                };
+                local_serialized.push(base + offset);
+                local_files += 1;
+                match classified {
+                    Ok((fields::SerializedKind::Yaml, bytes)) => {
+                        let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                        let text = String::from_utf8_lossy(slice);
+                        scan(&text, &asset.path, &mut local_found);
+                    }
+                    Ok((kind, bytes)) => match fields::parse_non_yaml(kind, &bytes) {
+                        Ok(documents) => scan_binary(&documents, &asset.path, &mut local_found),
+                        Err(error) => local_warnings
+                            .push(format!("serialized scan {}: {error:#}", asset.path)),
+                    },
+                    Err(error) => {
+                        local_warnings.push(format!("serialized scan {}: {error:#}", asset.path))
+                    }
+                }
+            }
+            (local_found, local_files, local_serialized, local_warnings)
+        })
+        .collect();
     let mut found = BTreeMap::new();
     let mut files = 0usize;
-    for asset in db.iter().filter(|a| !a.is_folder) {
-        // Unity YAML only (scenes, prefabs, YAML assets); imported files are not objects here.
-        if let Some(bytes) = read_yaml(&asset.file) {
-            files += 1;
-            let text = String::from_utf8_lossy(&bytes);
-            scan(&text, &asset.path, &mut found);
-        } else if let Some(result) = fields::read_documents(&asset.file) {
-            files += 1;
-            match result {
-                Ok(documents) => scan_binary(&documents, &asset.path, &mut found),
-                Err(error) => tracing::warn!("serialized scan {}: {error:#}", asset.path),
-            }
+    let mut serialized_assets = Vec::new();
+    for (local_found, local_files, local_serialized, local_warnings) in chunks {
+        for warning in local_warnings {
+            tracing::warn!("{warning}");
         }
+        merge_found(&mut found, local_found);
+        files += local_files;
+        serialized_assets.extend(local_serialized.into_iter().map(|i| non_folders[i]));
     }
-    let play_mode_atlases = project.settings.play_mode_atlases(
-        db.iter()
-            .filter(|asset| !asset.is_folder)
-            .map(|asset| asset.path.as_str()),
-    );
+    serialized_assets.sort_by(|a, b| a.path.cmp(&b.path));
+    let play_mode_atlases = project
+        .settings
+        .play_mode_atlases(non_folders.iter().map(|asset| asset.path.as_str()));
     let inventory_seconds = start.elapsed().as_secs_f64();
     let message_start = Instant::now();
     let request: Vec<FoundRequest> = found
@@ -320,19 +379,13 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             &json!({ "release": release, "classes": request }),
         )
         .context("classifying the project's classes")?;
-    let asset_files: Vec<&str> = db
-        .iter()
-        .filter(|asset| !asset.is_folder)
-        .map(|asset| asset.path.as_str())
-        .collect();
-    let messages = message_coverage(&project, args, &runtime, &asset_files)?;
+    let messages = message_coverage(&project, args, &runtime)?;
     let message_seconds = message_start.elapsed().as_secs_f64();
     // Model files of formats Unbound does not import, with why; one whose .meta names a
     // ScriptedImporter or overrides its importer with one may be imported by a project's
     // importer and is left out.
-    let unimported_models: Vec<(String, &str)> = db
+    let unimported_models: Vec<(String, &str)> = non_folders
         .iter()
-        .filter(|asset| !asset.is_folder)
         .filter_map(|asset| {
             let reason = unbound_assets::model::unsupported_format(&asset.file)?;
             let scripted = unbound_assets::meta::scripted_importer_of(&asset.file).is_some()
@@ -343,6 +396,8 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
     let fields_start = Instant::now();
     let field_coverage = fields::report(
         &project,
+        &db,
+        &serialized_assets,
         &runtime,
         &coverage
             .classes
@@ -353,7 +408,7 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
     )?;
     let fields_seconds = fields_start.elapsed().as_secs_f64();
     let settings_start = Instant::now();
-    let settings_coverage = fields::settings_report(&project, &runtime, &args.target)?;
+    let settings_coverage = fields::settings_report(&project, &db, &runtime, &args.target)?;
     let shaders_start = Instant::now();
     let (shader_device, shader_substitutions) = shader_substitutions(&project)?;
     let shaders_seconds = shaders_start.elapsed().as_secs_f64();
@@ -718,5 +773,36 @@ mod tests {
         assert!(found[&850595691].documents.is_empty());
         assert!(found[&850595691].keys.contains("m_EnableRealtimeLightmaps"));
         assert!(found[&28].documents.is_empty());
+    }
+
+    #[test]
+    fn merge_found_preserves_first_type_name_and_accumulates_chunks() {
+        let mut a = BTreeMap::new();
+        scan(
+            "%YAML 1.1\n--- !u!213 &1\nSprite:\n  m_Name: first\n--- !u!196 &2\nNavMeshSettings:\n  m_NavMeshData: {fileID: 0}\n",
+            "Assets/a.asset",
+            &mut a,
+        );
+        let mut b = BTreeMap::new();
+        scan(
+            "%YAML 1.1\n--- !u!213 &3\nSpriteAlt:\n  m_Rect: 1\n--- !u!196 &4\nNavMeshSettings:\n  m_NavMeshData: {fileID: 5, guid: 0123, type: 2}\n",
+            "Assets/b.asset",
+            &mut b,
+        );
+        merge_found(&mut a, b);
+        let sprite = &a[&213];
+        assert_eq!(sprite.type_name, "Sprite");
+        assert_eq!(sprite.objects, 2);
+        assert_eq!(
+            sprite.files,
+            BTreeSet::from(["Assets/a.asset".into(), "Assets/b.asset".into()])
+        );
+        assert_eq!(
+            sprite.keys,
+            BTreeSet::from(["m_Name".into(), "m_Rect".into()])
+        );
+        assert!(sprite.documents.contains_key("Assets/a.asset"));
+        assert!(sprite.documents.contains_key("Assets/b.asset"));
+        assert!(a[&196].referenced.contains("m_NavMeshData"));
     }
 }

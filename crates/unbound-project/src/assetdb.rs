@@ -138,7 +138,15 @@ impl AssetDb {
         }
         let read: Vec<_> = metas
             .into_par_iter()
-            .map(|(meta, file, path)| (read_meta_header(&meta), file, path))
+            .map(|(meta, file, path)| {
+                let header = read_meta_header(&meta);
+                let is_folder = header
+                    .guid
+                    .is_some()
+                    .then(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
+                    .flatten();
+                (header, is_folder, file, path)
+            })
             .collect();
         let mut db = AssetDb::default();
         // The `Assets` folder is an asset of its own (GetAllAssetPaths lists it; it loads as a
@@ -172,7 +180,7 @@ impl AssetDb {
                 });
             }
         }
-        for (header, file, path) in read {
+        for (header, is_folder, file, path) in read {
             let MetaHeader {
                 guid,
                 labels,
@@ -183,9 +191,9 @@ impl AssetDb {
                 db.problems.push(format!("{path}: .meta has no guid"));
                 continue;
             };
-            if !file.exists() {
+            let Some(is_folder) = is_folder else {
                 continue; // an orphaned .meta: Unity deletes these
-            }
+            };
             if let Some(&other) = db.by_guid.get(&guid) {
                 db.problems.push(format!(
                     "{path}: guid {guid} already used by {}",
@@ -198,7 +206,7 @@ impl AssetDb {
             db.by_path.insert(path.to_ascii_lowercase(), index);
             db.assets.push(Asset {
                 guid,
-                is_folder: file.is_dir(),
+                is_folder,
                 path,
                 file,
                 labels,
