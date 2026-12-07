@@ -288,6 +288,78 @@ impl Bundle {
         self.files.iter().find(|f| f.path == path)
     }
 
+    /// Serializes this archive as a UnityFS format 8 bundle (128 KiB LZ4 blocks, LZ4-compressed
+    /// block and directory table at the end), readable by [`Bundle::parse`] and Unity 6000.0.
+    pub fn write(&self) -> Vec<u8> {
+        const VERSION: u32 = 8;
+        const CHUNK: usize = 128 * 1024;
+        const COMP_NONE: u16 = 0;
+        const COMP_LZ4: u16 = 2;
+        const FLAGS_INFO_AT_END_LZ4: u32 = 0x02 | 0x40 | 0x80;
+
+        // Concatenate all files into a contiguous uncompressed stream and record directory nodes.
+        let mut nodes = Vec::with_capacity(self.files.len());
+        let mut stream = Vec::new();
+        for f in &self.files {
+            let offset = stream.len() as i64;
+            let size = f.data.len() as i64;
+            stream.extend_from_slice(&f.data);
+            nodes.push((offset, size, f.flags, f.path.as_str()));
+        }
+
+        // Split the stream into 128 KiB blocks, LZ4-compressing each when it shrinks.
+        let mut blocks = Vec::new();
+        let mut body = Vec::new();
+        for chunk in stream.chunks(CHUNK) {
+            let compressed = lz4_flex::block::compress(chunk);
+            if compressed.len() < chunk.len() {
+                blocks.push((chunk.len() as u32, compressed.len() as u32, COMP_LZ4));
+                body.extend_from_slice(&compressed);
+            } else {
+                blocks.push((chunk.len() as u32, chunk.len() as u32, COMP_NONE));
+                body.extend_from_slice(chunk);
+            }
+        }
+
+        // Build and LZ4-compress the block and directory info table.
+        let mut info = Vec::new();
+        info.extend_from_slice(&[0u8; 16]);
+        info.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+        for &(size, stored, flags) in &blocks {
+            info.extend_from_slice(&size.to_be_bytes());
+            info.extend_from_slice(&stored.to_be_bytes());
+            info.extend_from_slice(&flags.to_be_bytes());
+        }
+        info.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
+        for &(offset, size, flags, path) in &nodes {
+            info.extend_from_slice(&offset.to_be_bytes());
+            info.extend_from_slice(&size.to_be_bytes());
+            info.extend_from_slice(&flags.to_be_bytes());
+            info.extend_from_slice(path.as_bytes());
+            info.push(0);
+        }
+        let compressed_info = lz4_flex::block::compress(&info);
+
+        // Write header, 16-byte align, data blocks, then info table at end.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"UnityFS\0");
+        out.extend_from_slice(&VERSION.to_be_bytes());
+        out.extend_from_slice(b"5.x.x\0");
+        out.extend_from_slice(self.unity_version.as_bytes());
+        out.push(0);
+        let size_at = out.len();
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&(compressed_info.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        out.extend_from_slice(&FLAGS_INFO_AT_END_LZ4.to_be_bytes());
+        out.resize(out.len().next_multiple_of(16), 0);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&compressed_info);
+        let total = out.len() as i64;
+        out[size_at..size_at + 8].copy_from_slice(&total.to_be_bytes());
+        out
+    }
+
     /// The serialized files (CAB files and built scenes).
     pub fn serialized_files(&self) -> impl Iterator<Item = &BundleFile> {
         self.files
@@ -815,5 +887,47 @@ mod crc_tests {
         // Other archive kinds stay unsupported.
         let error = Bundle::parse_with_crc(b"UnityWeb\0\0\0\0\x03", crc).unwrap_err();
         assert!(format!("{error:#}").contains("not a UnityFS AssetBundle"));
+    }
+
+    #[test]
+    fn written_bundles_round_trip_with_crc() {
+        let cases = [
+            Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: Vec::new(),
+            },
+            Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: vec![
+                    BundleFile {
+                        path: "4d/4d00.caw".into(),
+                        flags: 0,
+                        data: b"small".to_vec(),
+                    },
+                    BundleFile {
+                        path: "4d/4d00.rsc.ref".into(),
+                        flags: 0,
+                        data: (0..300_000usize).map(|i| ((i * 7) % 251) as u8).collect(),
+                    },
+                    BundleFile {
+                        path: "4d/4d00.iws.ref".into(),
+                        flags: 4,
+                        data: vec![0xAB; 200_000],
+                    },
+                ],
+            },
+        ];
+        for bundle in cases {
+            let bytes = bundle.write();
+            let content: Vec<u8> = bundle
+                .files
+                .iter()
+                .flat_map(|f| f.data.iter().copied())
+                .collect();
+            let crc = crc32fast::hash(&content);
+            let parsed = Bundle::parse_with_crc(&bytes, crc).unwrap();
+            assert_eq!(parsed.unity_version, bundle.unity_version);
+            same_files(&parsed, &bundle);
+        }
     }
 }

@@ -230,18 +230,21 @@ namespace UnityEngine.Tests
             var environment = new LightingSettings { bakedGI = false, realtimeGI = false };
             // (The project's own assets: Assets/ here.)
             System.Func<string, bool> own = path => path.StartsWith("Assets/", System.StringComparison.Ordinal);
-            string Unwritten(LightingSettings settings, string folder, bool made, bool lightmaps = false, string probes = null) =>
-                RealtimeGI.Unwritten(settings, folder, made, lightmaps, probes, own);
+            string Unwritten(LightingSettings settings, string folder, bool made, bool lightmaps = false, string probes = null, bool realtimeMade = true) =>
+                RealtimeGI.Unwritten(settings, folder, made, lightmaps, probes, own, realtimeMade);
             try
             {
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
                     // Control: an environment bake that made all of it, of a scene in Assets/.
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", made: true));
-                    // Realtime GI on, or no Lighting Settings: not written.
+                    // No Lighting Settings: not written.
                     Assert.Contains("without Lighting Settings", Unwritten(null, "Assets/Scenes/Lit", true));
+                    // Realtime GI on: written when realtime GI was made, refused when it failed or probes failed.
                     environment.realtimeGI = true;
-                    Assert.Contains("without realtime", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, realtimeMade: true));
+                    Assert.Contains("realtime global illumination", Unwritten(environment, "Assets/Scenes/Lit", true, realtimeMade: false));
+                    Assert.Equal("why", Unwritten(environment, "Assets/Scenes/Lit", true, probes: "why", realtimeMade: true));
                     environment.realtimeGI = false;
                     // Baked GI (non-directional, without the Shadowmask Lighting Mode): written with
                     // its lightmaps, not without them or with light probes.

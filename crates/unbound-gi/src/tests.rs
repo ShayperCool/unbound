@@ -5003,3 +5003,227 @@ fn room_edge_automatic_charts_match_the_editors_precompute() {
         );
     }
 }
+
+#[test]
+fn written_realtime_lighting_data_reloads_and_lights_identically() {
+    use crate::precompute::bake::{BakeRenderer, bake};
+    use unbound_assets::lighting_data::{
+        Baked, Environment, LIGHTING_DATA_PATH_ID, LightProbes, ProbeSet as AssetProbeSet,
+        Realtime, RealtimeAtlas, RealtimeRenderer, RealtimeSystem,
+    };
+    use unbound_assets::serialized::SerializedFile;
+
+    let editor = room_data();
+    let names = renderer_names("Room");
+    let ids: Vec<i64> = renderer_order("Room")
+        .into_iter()
+        .filter(|id| editor.renderers.iter().any(|r| r.0 == *id))
+        .collect();
+    let meshes: Vec<(Vec<[f32; 3]>, crate::realtime_uv::Output)> = ids
+        .iter()
+        .map(|id| {
+            let &(_, scale, at) = ROOM_SHAPES.iter().find(|r| r.0 == names[id]).unwrap();
+            (
+                CUBE_POSITIONS
+                    .iter()
+                    .map(|p| std::array::from_fn(|i| p[i] * scale[i] + at[i]))
+                    .collect(),
+                cube_uvs(scale, 0.5),
+            )
+        })
+        .collect();
+    let renderers: Vec<BakeRenderer> = ids
+        .iter()
+        .zip(&meshes)
+        .map(|(&id, (positions, uvs))| {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for p in positions {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+            BakeRenderer {
+                id: (id, 0),
+                positions,
+                normals: &CUBE_NORMALS,
+                triangles: &CUBE_TRIANGLES,
+                uvs,
+                bounds: (lo, hi),
+                cluster_size: 1.0,
+                modelling_tolerance: 0.01,
+                group: 0,
+                settings: crate::precompute::transport::DEFAULT_SETTINGS,
+            }
+        })
+        .collect();
+    let baked = bake(&renderers, &ROOM_PROBES).unwrap().data;
+    let bundle_bytes = baked.write_bundle("6000.0.71f1").unwrap();
+    let s = &baked.systems[0];
+    let atlas_size = baked.atlas_sizes[s.atlas] as f32;
+    let (w, h) = (s.transport.width as f32, s.transport.height as f32);
+    let rt_renderers: Vec<RealtimeRenderer> = (0..baked.renderers.len())
+        .map(|k| {
+            let st = baked.renderer_st[k];
+            RealtimeRenderer {
+                object_id: baked.renderers[k].0,
+                prefab_id: baked.renderers[k].1,
+                system_id: 0,
+                st_in_system: st,
+                dynamic_lightmap_index: s.atlas as i32,
+                dynamic_scale_offset: [
+                    st[0] * w / atlas_size,
+                    st[1] * h / atlas_size,
+                    (st[2] * w + s.atlas_offset.0 as f32) / atlas_size,
+                    (st[3] * h + s.atlas_offset.1 as f32) / atlas_size,
+                ],
+                instance_hash: [k as u8; 16],
+                geometry_hash: [k as u8 + 16; 16],
+            }
+        })
+        .collect();
+    let asset_bytes = unbound_assets::lighting_data::baked(
+        &Environment {
+            unity_version: "6000.0.71f1".into(),
+            scene_guid: [0x12; 16],
+            lightmaps_mode: 0,
+            ambient_probe: [0.0; 27],
+            reflection_guid: None,
+        },
+        &Baked {
+            light_probes: Some(LightProbes {
+                positions: ROOM_PROBES.to_vec(),
+                sets: vec![AssetProbeSet {
+                    offset: 0,
+                    size: ROOM_PROBES.len() as i32,
+                    hash: baked.probe_sets[0].hash,
+                }],
+                coefficients: Vec::new(),
+                occlusion: Vec::new(),
+                tetrahedra: Vec::new(),
+                hull_rays: Vec::new(),
+            }),
+            realtime: Some(Realtime {
+                systems: vec![RealtimeSystem {
+                    renderer_index: s.first_renderer as i32,
+                    renderer_size: s.renderer_count as i32,
+                    atlas_index: s.atlas as i32,
+                    atlas_offset_x: s.atlas_offset.0 as i32,
+                    atlas_offset_y: s.atlas_offset.1 as i32,
+                    input_hash: s.input_hash,
+                    radiosity_hash: s.hash,
+                }],
+                atlases: vec![RealtimeAtlas {
+                    atlas_size: baked.atlas_sizes[0] as i32,
+                    atlas_hash: [0x34; 16],
+                    first_system_id: 0,
+                }],
+                renderers: rt_renderers,
+                probe_sets: vec![baked.probe_sets[0].hash],
+                enlighten_data: bundle_bytes,
+            }),
+            ..Baked::default()
+        },
+    )
+    .unwrap();
+
+    // Reload directly from the serialized LightingData.asset bytes.
+    let file = SerializedFile::parse(&asset_bytes).unwrap();
+    let ld_value = file.read(LIGHTING_DATA_PATH_ID).unwrap();
+    let reloaded = crate::data::read_precomputed(&ld_value).unwrap().unwrap();
+    assert_eq!(reloaded.systems.len(), 1);
+    assert_eq!(reloaded.atlas_sizes, baked.atlas_sizes);
+    assert_eq!(reloaded.renderers, baked.renderers);
+    assert_eq!(reloaded.renderer_st, baked.renderer_st);
+    assert_eq!(reloaded.probe_sets.len(), 1);
+    assert_eq!(reloaded.probe_sets[0].hash, baked.probe_sets[0].hash);
+    assert_eq!(reloaded.systems[0].chart_mask, baked.systems[0].chart_mask);
+    assert!(reloaded.systems[0].visibility.is_ok());
+
+    // Solve both in-memory baked and reloaded data on BASE and confirm they match closely.
+    let solve = |pre: &Precomputed| {
+        let mut r = Replay::new();
+        r.solver = SystemSolver::new(Arc::new(pre.systems[0].clone())).unwrap();
+        r.probes = ProbeSetSolver::new(
+            Arc::new(pre.probe_sets[0].clone()),
+            std::slice::from_ref(&r.solver),
+        )
+        .unwrap();
+        r.data = pre.clone();
+        r.set(BASE);
+        r.converge();
+        let mut out = vec![[0.0f32; 27]; pre.probe_sets[0].probes.len()];
+        let env = vec![[0.0f32; 3]; crate::data::ENVIRONMENT_VALUES];
+        r.probes.solve(
+            std::slice::from_ref(&r.solver),
+            &env,
+            BASE.indirect_scale,
+            &mut out,
+        );
+        (r.solver.encoded().to_vec(), out)
+    };
+    let (enc_mem, probes_mem) = solve(&baked);
+    let (enc_disk, probes_disk) = solve(&reloaded);
+    assert_eq!(enc_mem.len(), enc_disk.len());
+    let mut max_texel_diff = 0.0f32;
+    for (&a, &b) in enc_mem.iter().zip(&enc_disk) {
+        let (da, db) = (
+            crate::solver::decode_rgb9e5(a),
+            crate::solver::decode_rgb9e5(b),
+        );
+        for c in 0..3 {
+            max_texel_diff = max_texel_diff.max((da[c] - db[c]).abs());
+        }
+    }
+    // In-memory bake holds per-point float positions/normals; `.iws.ref` quantizes positions
+    // to 8 bits per cluster box and shares one 8-bit normal per quad of four points.
+    assert!(
+        max_texel_diff < 0.025,
+        "reloaded lightmap differs from in-memory bake by {max_texel_diff}"
+    );
+    let mut max_probe_diff = 0.0f32;
+    for (pa, pb) in probes_mem.iter().zip(&probes_disk) {
+        for k in 0..27 {
+            max_probe_diff = max_probe_diff.max((pa[k] - pb[k]).abs());
+        }
+    }
+    assert!(
+        max_probe_diff < 0.01,
+        "reloaded light probes differ from in-memory bake by {max_probe_diff}"
+    );
+    // A second round-trip of already-quantized data must preserve lightmaps bit-for-bit
+    // and keep re-quantized probe SH weights within one quantization step.
+    let bundle2 = reloaded.write_bundle("6000.0.71f1").unwrap();
+    let mut ld_value2 = ld_value.clone();
+    if let unbound_yaml::Value::Map(ref mut map) = ld_value2 {
+        *map.get_mut("m_EnlightenData").unwrap() =
+            unbound_yaml::Value::Scalar(bundle2.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let reloaded2 = crate::data::read_precomputed(&ld_value2).unwrap().unwrap();
+    let (enc_disk2, probes_disk2) = solve(&reloaded2);
+    assert_eq!(enc_disk, enc_disk2);
+    let mut max_probe_diff2 = 0.0f32;
+    for (pa, pb) in probes_disk.iter().zip(&probes_disk2) {
+        for k in 0..27 {
+            max_probe_diff2 = max_probe_diff2.max((pa[k] - pb[k]).abs());
+        }
+    }
+    assert!(
+        max_probe_diff2 < 1e-3,
+        "second round-trip light probes differ by {max_probe_diff2}"
+    );
+    // Also check LightingData reader accepts the realtime-only LightProbes (empty baked SH).
+    let parsed_ld = unbound_assets::lighting::try_read_lighting_data(&file, LIGHTING_DATA_PATH_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed_ld.renderers.len(), editor.renderers.len());
+    assert!(
+        parsed_ld
+            .renderers
+            .iter()
+            .all(|r| r.lightmap_index == 65535 && r.lightmap_index_dynamic == 0)
+    );
+    let lp = parsed_ld.probes.unwrap();
+    assert_eq!(lp.positions.len(), ROOM_PROBES.len());
+    assert!(lp.coefficients.is_empty());
+}

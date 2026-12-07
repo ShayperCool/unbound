@@ -95,6 +95,8 @@ namespace UnityEngine
             /// coefficients as read back.</summary>
             internal ProbeSet Probes;
             internal float[] ProbeCoefficients = Array.Empty<float>();
+            /// <summary>The realtime probe sets baked for this scene (hash, probe count).</summary>
+            internal (byte[] Hash, int Size)[] ProbeSets = Array.Empty<(byte[], int)>();
             /// <summary>The environment version the native scene has.</summary>
             internal int EnvironmentVersion = -1;
             /// <summary>The scene's environment lighting is baked (Lighting Settings): the
@@ -278,7 +280,20 @@ namespace UnityEngine
                 loaded.DirectionalityNote = $"{file.Path}: the directionality of its precomputed realtime GI cannot be read, so its realtime lightmaps are drawn as non-directional ones: {directionality.GetProperty("error").GetString()}";
             else if (directionality.GetProperty("copies").GetBoolean())
                 loaded.DirectionalityNote = $"{file.Path}: its precomputed realtime GI copies lightmap texels, whose directionality is not measured against the Editor (docs/REALTIME_GI.md).";
-            BindProbes(loaded, root.GetProperty("probes"), file);
+            var probesJson = root.GetProperty("probes");
+            if (probesJson.TryGetProperty("sets", out var setsJson) && setsJson.ValueKind == JsonValueKind.Array)
+            {
+                var probeSets = new List<(byte[], int)>();
+                foreach (var item in setsJson.EnumerateArray())
+                {
+                    var hashArr = item.GetProperty("hash");
+                    var hash = new byte[16];
+                    for (int k = 0; k < 16; k++) hash[k] = hashArr[k].GetByte();
+                    probeSets.Add((hash, item.GetProperty("size").GetInt32()));
+                }
+                loaded.ProbeSets = probeSets.ToArray();
+            }
+            BindProbes(loaded, probesJson, file);
             if (!s_Registered)
             {
                 s_Registered = true;
@@ -308,6 +323,16 @@ namespace UnityEngine
             for (int i = 0; i < s_Scenes.Count; i++)
                 if (index < s_Scenes[i].Atlases.Length) return true;
             return false;
+        }
+
+        /// <summary>The live baked realtime GI handle and light probe metadata for <paramref name="scene"/>,
+        /// or null when the scene has no active realtime GI.</summary>
+        internal static (ulong Handle, (byte[] Hash, int Size)[] ProbeSets, Vector3[] ProbePositions)? ActiveRealtime(int scene)
+        {
+            for (int i = s_Scenes.Count - 1; i >= 0; i--)
+                if (s_Scenes[i].Scene == scene)
+                    return (s_Scenes[i].Handle, s_Scenes[i].ProbeSets, s_Scenes[i].Probes?.Positions ?? Array.Empty<Vector3>());
+            return null;
         }
 
         static void Release(int index)

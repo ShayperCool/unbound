@@ -99,6 +99,7 @@ namespace UnityEditor
                 scene.BakedOnOpen = false;
                 scene.LightingDataWritten = true;
             }
+            RealtimeGI.ClearWrittenLightingData();
             lightingDataAssetCleared?.Invoke();
         }
 

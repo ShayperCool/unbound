@@ -1951,6 +1951,10 @@ pub struct LightingDataRequest {
     /// Its light probes: as the bake's reply gives them, with their cells.
     #[serde(default)]
     light_probes: Option<LightProbesData>,
+    /// Live baked realtime GI scene handle whose precomputed data is embedded into
+    /// `m_EnlightenSceneMapping` and `m_EnlightenData`.
+    #[serde(default)]
+    realtime_handle: Option<u64>,
 }
 
 /// A bake's light probes as the bake's reply gives them (`lightProbes`), with the cells their
@@ -2070,8 +2074,9 @@ pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
         light_probes: request
             .light_probes
             .map(|p| -> Result<lighting_data::LightProbes> {
+                let realtime_only = request.realtime_handle.is_some() && p.coefficients.is_empty();
                 ensure!(
-                    p.coefficients.len() == 27 * p.positions.len(),
+                    realtime_only || p.coefficients.len() == 27 * p.positions.len(),
                     "{} coefficients for {} light probes",
                     p.coefficients.len(),
                     p.positions.len()
@@ -2116,6 +2121,10 @@ pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
                     hull_rays: p.hull_rays,
                 })
             })
+            .transpose()?,
+        realtime: request
+            .realtime_handle
+            .map(|h| crate::realtime_gi::realtime_lighting_data(h, &request.unity_version))
             .transpose()?,
     };
     let bytes = lighting_data::baked(

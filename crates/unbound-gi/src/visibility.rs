@@ -109,6 +109,41 @@ impl Visibility {
         })
     }
 
+    /// Serializes this visibility data in the `.vis` format read by [`Visibility::read`].
+    pub fn write(&self) -> Vec<u8> {
+        let table_at: usize = 0x240;
+        let data_at = table_at + 4 * self.streams.len();
+        let payload_len = data_at + self.data.len();
+        let mut out = vec![0u8; START + payload_len];
+        let write_u32 = |buf: &mut [u8], at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u16 = |buf: &mut [u8], at: usize, v: u16| {
+            buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        write_u32(&mut out, 0, payload_len as u32);
+        let p = &mut out[START..];
+        write_u32(p, 0x00, MAGIC);
+        write_u32(p, 0x04, VERSION as u32);
+        write_u32(p, 0x1c, self.values_per_byte as u32);
+        write_u32(p, 0x20, (4 * self.streams.len()) as u32);
+        write_u32(p, 0x24, table_at as u32);
+        write_u32(p, 0x28, self.data.len() as u32);
+        write_u32(p, 0x2c, data_at as u32);
+        write_u32(p, 0x30, self.streams.len() as u32);
+        write_u32(p, 0x34, self.directions_per_stream as u32);
+        write_u32(p, 0x38, self.rings.len() as u32);
+        for (r, &(first, n)) in self.rings.iter().enumerate() {
+            write_u16(p, 0x40 + 2 * r, first as u16);
+            write_u16(p, 0x140 + 2 * r, n as u16);
+        }
+        for (s, range) in self.streams.iter().enumerate() {
+            write_u32(p, table_at + 4 * s, range.start as u32);
+        }
+        p[data_at..data_at + self.data.len()].copy_from_slice(&self.data);
+        out
+    }
+
     /// The rings of latitude: each ring's first direction and number of directions.
     pub fn rings(&self) -> &[(u32, u32)] {
         &self.rings
@@ -525,6 +560,23 @@ mod tests {
         // A system without clusters reads nothing.
         v.cluster_visibility([0.0, 1.0, 0.0], &mut Vec::new(), &mut [])
             .unwrap();
+    }
+
+    #[test]
+    fn written_visibility_reads_back() {
+        let rings = ring_layout(7);
+        let directions: usize = rings.iter().map(|r| r.1 as usize).sum();
+        let clusters = 13;
+        let values: Vec<Vec<u8>> = (0..directions)
+            .map(|d| (0..clusters).map(|c| ((d + c * 3) % 4) as u8).collect())
+            .collect();
+        let made = Visibility::from_values(rings.clone(), 4, 8, &values).unwrap();
+        let bytes = made.write();
+        let back = Visibility::read(&bytes).unwrap();
+        assert_eq!(back.rings(), &rings[..]);
+        for d in 0..directions {
+            assert_eq!(back.values(d, clusters).unwrap(), values[d]);
+        }
     }
 
     #[test]

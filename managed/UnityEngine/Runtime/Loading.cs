@@ -1266,18 +1266,22 @@ namespace Unbound.Runtime
                 // bake in Edit mode (Lightmapping.Bake), whose lighting data the scene then names
                 // in place of what its file names.
                 bool scriptBaked = scene != null && RealtimeGI.ScriptBakedThisSession(scene.Path);
-                if (scriptBaked) references.Data = default;
+                ObjectRef? writtenBake = scriptBaked ? RealtimeGI.WrittenLightingData(scene.Path) : null;
+                if (writtenBake is ObjectRef written) references.Data = written;
+                else if (scriptBaked) references.Data = default;
                 var resolvedData = RenderSettings.ReadLightingData(references.Data, resolver as LoadedFile, first, scene?.Handle.Value ?? 0);
                 // Unresolved m_LightingDataAsset references (missing GUID or stale sub-asset fileID)
                 // behave as null lighting data in Unity 6000.0.71f1.
-                if (!scriptBaked) references.Data = resolvedData;
-                bool bake = scene != null && (scriptBaked || (AsksForBake(doc.Body, references.Data)
+                if (!scriptBaked || writtenBake.HasValue) references.Data = resolvedData;
+                bool loadedWritten = writtenBake.HasValue && !references.Data.IsNull;
+                bool bake = scene != null && ((scriptBaked && !loadedWritten) || (AsksForBake(doc.Body, references.Data)
                     && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
-                // With the environment lighting that bake made of it.
-                if (scriptBaked) RealtimeGI.ReapplyEnvironment(scene.Path, resolver);
+                // With the environment lighting that bake made of it (when not loaded from the written asset).
+                if (scriptBaked && !loadedWritten) RealtimeGI.ReapplyEnvironment(scene.Path, resolver);
                 if (scene != null)
                 {
                     scene.LightingDataRef = references.Data;
+                    if (loadedWritten) scene.LightingDataWritten = true;
                     scene.BakedOnOpen = bake;
                     var settings = references.Settings;
                     scene.LightingSettings = settings.IsNull || resolver == null ? null : resolver.Resolve(settings, typeof(LightingSettings)) as LightingSettings;

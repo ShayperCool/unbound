@@ -34,6 +34,17 @@ namespace UnityEngine
 
         internal static bool ScriptBakedThisSession(string path) => !string.IsNullOrEmpty(path) && s_ScriptBakedScenes.Contains(path);
 
+        /// <summary>The lighting data written to disk by <see cref="BakeInEditMode"/> for each
+        /// scene path this session, so reloading the unsaved scene (e.g. entering Play mode) loads
+        /// the written <c>LightingData.asset</c> from disk instead of re-baking.</summary>
+        static readonly Dictionary<string, ObjectRef> s_WrittenLightingData =
+            new Dictionary<string, ObjectRef>(StringComparer.OrdinalIgnoreCase);
+
+        internal static ObjectRef? WrittenLightingData(string path) =>
+            !string.IsNullOrEmpty(path) && s_WrittenLightingData.TryGetValue(path, out var data) ? data : (ObjectRef?)null;
+
+        internal static void ClearWrittenLightingData() => s_WrittenLightingData.Clear();
+
         /// <summary>The files the loaded scenes were made from, by scene handle: an Edit-mode bake
         /// bakes the renderers they made.</summary>
         static readonly Dictionary<int, LoadedFile> s_SceneFiles = new Dictionary<int, LoadedFile>();
@@ -86,6 +97,7 @@ namespace UnityEngine
                 }
                 Baking = true;
                 bool first = true;
+                var pendingWrites = new List<(Unbound.Runtime.SceneData Scene, LoadedFile File, LightingSettings Settings, EnvironmentBake Environment, BakeResult Baked, bool RealtimeMade)>();
                 foreach (var scene in Unbound.Runtime.SceneRegistry.Loaded.ToArray())
                 {
                     if (s_CancelRequested) break;
@@ -109,17 +121,20 @@ namespace UnityEngine
                     scene.BakedOnOpen = true;
                     SceneLoaded(scene.Handle.Value, default, file, settings, first, bake: true, scriptBake: true);
                     var environment = BakeEnvironment(file);
+                    bool realtimeMade = settings == null || !settings.realtimeGI
+                        || ActiveRealtime(scene.Handle.Value).HasValue
+                        || !HasRealtimeContributors(file);
                     // The lightmaps are made where their lighting data would be written (all else
                     // given: the decision WriteLightingData makes with what the bake made).
                     // (A renderer the bake does not take, said above, changes their light: none.)
                     bool lightmaps = settings != null && settings.bakedGI && Native.IsReady && !added
                         && Unwritten(settings, FolderOf(scene), environment.Made,
-                            lightmapsMade: true, probes: null) == null;
+                            lightmapsMade: true, probes: null, realtimeMade: realtimeMade) == null;
                     // (Its baked lightmaps and probes are said where they are not made; a renderer
                     // added after the load is said above.)
                     NoteBakeParts(file, settings, ScriptBake, bakedMade: lightmaps || added);
                     var baked = BakedAtlas.Lay(file, settings, images: lightmaps);
-                    WriteLightingData(scene, file, settings, environment, lightmaps ? baked : null);
+                    pendingWrites.Add((scene, file, settings, environment, lightmaps ? baked : null, realtimeMade));
                     first = false;
                     UnityEditor.SceneManagement.EditorSceneManager.Dirty(scene);
                 }
@@ -140,6 +155,11 @@ namespace UnityEngine
                     {
                         UnityEditor.Lightmapping.RaiseLightingDataUpdated();
                     }
+                }
+                if (!s_CancelRequested)
+                {
+                    foreach (var p in pendingWrites)
+                        WriteLightingData(p.Scene, p.File, p.Settings, p.Environment, p.Baked, p.RealtimeMade);
                 }
             }
             finally
@@ -295,22 +315,41 @@ namespace UnityEngine
         /// tests/projects/apvbake, tests/projects/urpbake). <paramref name="editable"/>: whether a
         /// path is of the project's own assets (AssetDatabase's answer by default).</summary>
         internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade,
-            bool lightmapsMade, string probes, Func<string, bool> editable = null) =>
+            bool lightmapsMade, string probes, Func<string, bool> editable = null, bool realtimeMade = true) =>
             settings == null ? "a scene without Lighting Settings (the defaults') is not written yet"
-            : settings.realtimeGI ? "Unbound writes it for a bake without realtime global illumination"
-            : settings.bakedGI && probes != null ? probes
+            : (settings.bakedGI || settings.realtimeGI) && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
             // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
             // ambient occlusion including Extract Ambient Occlusion, and any Indirect Intensity;
             // tests/projects/urpbake measures URP combinations across directional lightmaps,
-            // every Lighting Mode, compressed lightmaps, LightProbeGroups, and environment-only.)
+            // every Lighting Mode, compressed lightmaps, LightProbeGroups, and environment-only;
+            // tests/projects/realtimegi measures realtime GI bakes.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
             : !environmentMade ? "this bake did not make all of the environment lighting (said)"
             : !(editable ?? UnityEditor.AssetDatabase.Editable)(folder) ? "the scene is not in the project's own assets"
             : settings.bakedGI && !lightmapsMade ? "this bake did not make all of its lightmaps' light (said)"
+            : settings.realtimeGI && !realtimeMade ? "this bake did not make its realtime global illumination (said)"
             : null;
+
+        /// <summary>Whether the scene has any active enabled MeshRenderer or Terrain with
+        /// Contribute Global Illumination that a realtime GI bake would include.</summary>
+        static bool HasRealtimeContributors(LoadedFile file)
+        {
+            if (file == null) return false;
+            var lowerLods = LowerLods(file);
+            foreach (var obj in file.Objects.Values)
+            {
+                if (obj is MeshRenderer mr && mr != null && mr.enabled && mr.gameObject.activeInHierarchy
+                    && (mr.gameObject.m_StaticEditorFlags & ContributeGI) != 0 && !lowerLods.Contains(mr))
+                    return true;
+                if (obj is Terrain t && t != null && t.enabled && t.gameObject.activeInHierarchy
+                    && (t.gameObject.m_StaticEditorFlags & ContributeGI) != 0)
+                    return true;
+            }
+            return false;
+        }
 
         /// <summary>What a bake does to its lightmaps' direct light and indirect and sky's light,
         /// each part as <c>{"denoise": bool, "filter": filter}</c>: with the Auto filtering both
@@ -438,45 +477,88 @@ namespace UnityEngine
         /// the points, <see cref="ProbeTetrahedralization.Written"/>), or null where it has none;
         /// <paramref name="why"/> is null, or why they are not written (what of them is not
         /// measured).</summary>
-        internal static object LightProbesOf(LoadedFile file, BakeResult baked, out string why)
+        internal static object LightProbesOf(LoadedFile file, BakeResult baked, out string why,
+            (byte[] Hash, int Size)[] realtimeSets = null, Vector3[] realtimePositions = null)
         {
             why = null;
-            if (baked == null) return null;
-            if (baked.LightProbes is not JsonElement made)
+            if (baked != null)
             {
-                if (file != null && HasProbeGroups(file)) why = "the bake made no light probes of its own";
-                return null;
+                if (baked.LightProbes is not JsonElement made)
+                {
+                    if (file != null && HasProbeGroups(file)) why = "the bake made no light probes of its own";
+                    return null;
+                }
+                if (made.GetProperty("unmeasured") is { ValueKind: JsonValueKind.String } reason)
+                {
+                    why = reason.GetString() + " is not measured";
+                    return null;
+                }
+                var points = made.GetProperty("positions");
+                var positions = new Vector3[points.GetArrayLength()];
+                for (int i = 0; i < positions.Length; i++)
+                    positions[i] = new Vector3(points[i][0].GetSingle(), points[i][1].GetSingle(), points[i][2].GetSingle());
+                var cells = ProbeTetrahedralization.Written(positions);
+                if (cells == null || cells.Degenerate)
+                {
+                    why = cells == null ? "light probes all in one plane are not measured"
+                        : "a light probe hull cell without a matrix of its own is not measured";
+                    return null;
+                }
+                var tetrahedra = new object[cells.Indices.Length];
+                for (int c = 0; c < tetrahedra.Length; c++)
+                    tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
+                var rays = new float[cells.HullRays.Length][];
+                for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
+                object setsObj = made.GetProperty("sets");
+                if (realtimeSets is { Length: > 0 })
+                {
+                    var combined = new List<object>();
+                    foreach (var s in made.GetProperty("sets").EnumerateArray()) combined.Add(s);
+                    foreach (var (hash, size) in realtimeSets)
+                        combined.Add(new { offset = 0, size, hash = Array.ConvertAll(hash, b => (int)b) });
+                    setsObj = combined;
+                }
+                return new
+                {
+                    positions = points,
+                    sets = setsObj,
+                    coefficients = made.GetProperty("coefficients"),
+                    occlusion = made.GetProperty("occlusion"),
+                    tetrahedra,
+                    hullRays = rays,
+                };
             }
-            if (made.GetProperty("unmeasured") is { ValueKind: JsonValueKind.String } reason)
+            if (realtimePositions is { Length: > 0 } && realtimeSets is { Length: > 0 })
             {
-                why = reason.GetString() + " is not measured";
-                return null;
+                var cells = ProbeTetrahedralization.Written(realtimePositions);
+                if (cells == null || cells.Degenerate)
+                {
+                    why = cells == null ? "light probes all in one plane are not measured"
+                        : "a light probe hull cell without a matrix of its own is not measured";
+                    return null;
+                }
+                var posArr = new float[realtimePositions.Length][];
+                for (int i = 0; i < realtimePositions.Length; i++)
+                    posArr[i] = new[] { realtimePositions[i].x, realtimePositions[i].y, realtimePositions[i].z };
+                var rtSets = new object[realtimeSets.Length];
+                for (int i = 0; i < realtimeSets.Length; i++)
+                    rtSets[i] = new { offset = 0, size = realtimeSets[i].Size, hash = Array.ConvertAll(realtimeSets[i].Hash, b => (int)b) };
+                var tetrahedra = new object[cells.Indices.Length];
+                for (int c = 0; c < tetrahedra.Length; c++)
+                    tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
+                var rays = new float[cells.HullRays.Length][];
+                for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
+                return new
+                {
+                    positions = posArr,
+                    sets = rtSets,
+                    coefficients = Array.Empty<float>(),
+                    occlusion = Array.Empty<object>(),
+                    tetrahedra,
+                    hullRays = rays,
+                };
             }
-            var points = made.GetProperty("positions");
-            var positions = new Vector3[points.GetArrayLength()];
-            for (int i = 0; i < positions.Length; i++)
-                positions[i] = new Vector3(points[i][0].GetSingle(), points[i][1].GetSingle(), points[i][2].GetSingle());
-            var cells = ProbeTetrahedralization.Written(positions);
-            if (cells == null || cells.Degenerate)
-            {
-                why = cells == null ? "light probes all in one plane are not measured"
-                    : "a light probe hull cell without a matrix of its own is not measured";
-                return null;
-            }
-            var tetrahedra = new object[cells.Indices.Length];
-            for (int c = 0; c < tetrahedra.Length; c++)
-                tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
-            var rays = new float[cells.HullRays.Length][];
-            for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
-            return new
-            {
-                positions = points,
-                sets = made.GetProperty("sets"),
-                coefficients = made.GetProperty("coefficients"),
-                occlusion = made.GetProperty("occlusion"),
-                tetrahedra,
-                hullRays = rays,
-            };
+            return null;
         }
 
         /// <summary>A renderer's lightmap index in the lighting data for none of its own.</summary>
@@ -637,16 +719,19 @@ namespace UnityEngine
         /// written yet. The files are the Editor's but for the GUIDs of the new assets.
         /// </summary>
         internal static void WriteLightingData(Unbound.Runtime.SceneData scene, LoadedFile file, LightingSettings settings, EnvironmentBake environment,
-            BakeResult baked = null)
+            BakeResult baked = null, bool realtimeMade = true)
         {
             scene.LightingDataWritten = false;
             string folder = FolderOf(scene);
+            var realtime = settings != null && settings.realtimeGI ? ActiveRealtime(scene.Handle.Value) : null;
             // (Without the native side, as in managed tests, nothing is made or written.)
-            var lightProbes = LightProbesOf(file, baked, out string probes);
+            var lightProbes = LightProbesOf(file, baked, out string probes,
+                realtime?.ProbeSets, realtime?.ProbePositions);
             string unwritten = Unwritten(settings, folder, Native.IsReady && environment.Made,
-                baked?.Images is { Length: > 0 }, probes);
+                baked?.Images is { Length: > 0 }, probes, realtimeMade: realtimeMade);
             if (unwritten != null)
             {
+                if (!string.IsNullOrEmpty(scene.Path)) s_WrittenLightingData.Remove(scene.Path);
                 string name = folder == null ? "an untitled scene" : scene.Path;
                 Warn("script-bake-asset:" + name, $"{name}: Lightmapping.Bake writes its lighting data (LightingData.asset beside it) in the Editor, which the scene then names; {unwritten}: Unbound keeps this bake for the session (LibraryUnbound/RealtimeGI) without writing it.");
                 return;
@@ -701,11 +786,13 @@ namespace UnityEngine
                 renderers,
                 lights,
                 lightProbes,
+                realtimeHandle = realtime?.Handle,
             }))).RootElement;
             var dataGuid = UnityEditor.AssetDatabase.WriteBakedFile(folder + "/" + LightingDataFile, Convert.FromBase64String(data.GetProperty("data").GetString()), LightingDataFileId);
             if (string.IsNullOrEmpty(dataGuid)) return;
             scene.LightingDataRef = new ObjectRef(LightingDataFileId, dataGuid, 2);
             scene.LightingDataWritten = true;
+            if (!string.IsNullOrEmpty(scene.Path)) s_WrittenLightingData[scene.Path] = scene.LightingDataRef;
             // The scene reflects the written image, as the Editor's does.
             if (!string.IsNullOrEmpty(imageGuid) && RenderSettings.BakedReflection(imageGuid, ReflectionCubeFileId) is { } imported)
             {

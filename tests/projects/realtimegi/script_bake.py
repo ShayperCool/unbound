@@ -20,9 +20,9 @@ bakes it twice with `Lightmapping.Bake`, recording the answers, the events and t
 them (the scene's lighting data, dirty flag, files, renderers' realtime lightmap indices), then
 enters Play mode, where `Assets/Scripts/EditBakeProbe.cs` records what is drawn. The Editor runs
 it with `-executeMethod EditBake.Record` in batch mode on the GPU (Linux); Unbound with
-`unbound test` in Edit mode, where it starts itself. Records under `REPORTED` describe the
-lighting data asset the Editor writes into the project, which Unbound does not write (it says
-so): they are listed, not gated."""
+`unbound test --graphics` in Edit mode, where it starts itself. Records under `REPORTED` are the
+Editor's edit-mode denoiser log messages: they are listed, not gated; the lighting data asset
+records (files, lightingData, eventData, play.lightingData) are all gated."""
 import argparse
 import json
 import os
@@ -46,22 +46,21 @@ SCENE = 'Assets/Scenes/RoomScriptBake.unity'
 
 
 EDIT = 'edit.jsonl'
-# Edit-mode records of the lighting data asset the Editor writes into the project (the asset and
-# its .meta beside the scene, the scene naming it, at each event and after), which Unbound does
-# not write (it says so), and of the Editor's own log during the bake (on this machine an
-# assertion about its denoiser library): listed, not gated.
-REPORTED = tuple(f'edit.{bake}.{key}' for bake in ('first', 'second')
-                 for key in ('files', 'lightingData', 'eventData', 'log')) + ('play.lightingData',)
+# Edit-mode log during the bake (on this machine the Editor logs an assertion about its
+# denoiser library): listed, not gated. The written LightingData.asset records (files,
+# lightingData, eventData, play.lightingData) are all gated.
+REPORTED = tuple(f'edit.{bake}.log' for bake in ('first', 'second'))
 # How many times the Editor sends an event in a row during a bake (lightingDataUpdated as its
 # work goes on: 22 and 14 times in the two bakes of the reference) is not specified (Scripting
-# API: "called when any lighting data changes"): the events are compared by their runs.
-RUNS = ('edit.first.events', 'edit.second.events')
+# API: "called when any lighting data changes"): the events and per-event data are compared by
+# their runs.
+RUNS = ('edit.first.events', 'edit.second.events', 'edit.first.eventData', 'edit.second.eventData')
 
 
 def runs(events):
     """The events with each run of one event (and state) as one."""
     out = []
-    for event in events.split(', ') if events else []:
+    for event in re.split(r'(?<=\)), ', events) if ')' in events else (events.split(', ') if events else []):
         if not out or out[-1] != event:
             out.append(event)
     return ', '.join(out)
@@ -127,7 +126,7 @@ def engine(label, edit=False):
     if edit:
         env = dict(os.environ, REALTIME_GI_EDIT_BAKE_OUT=str(out/EDIT), REALTIME_GI_EDIT_BAKE_AUTO='1')
         command = [str(HEAVY), '--kind', 'engine-gpu', 'timeout', '900', cli, 'test', '-p', str(project),
-                   '--platform', 'EditMode']
+                   '--platform', 'EditMode', '--graphics']
         target = out/EDIT
     else:
         env = dict(os.environ, REALTIME_GI_SCRIPT_BAKE_OUT=str(out/OUT))
@@ -184,7 +183,7 @@ def compare(candidate, edit=False):
     matched = sum(key in actual and (actual[key] == value or (edit and key in RUNS and runs(actual[key]) == runs(value)))
                   for key, value in expected.items())
     name = 'scriptbake-edit' if edit else 'scriptbake'
-    print(f'{name}: {matched}/{len(expected)} records match; {failed} differ; {reported} reported (not written by Unbound)')
+    print(f'{name}: {matched}/{len(expected)} records match; {failed} differ; {reported} reported')
     return int(failed != 0)
 
 

@@ -87,6 +87,9 @@ struct Scene {
     /// The systems are Unbound's own precompute (`bake`), laid out with the realtime lightmap
     /// UVs its arithmetic makes, not the Editor's data.
     own_bake: bool,
+    /// Kept for `own_bake` scenes so `baked-gi-lighting-data` can write the scene's
+    /// `LightingData.asset` directly from the baked precompute.
+    precomputed: Option<unbound_gi::data::Precomputed>,
     /// Per system, its renderers' scale and offset within it.
     renderer_st: Vec<Vec<[f32; 4]>>,
     atlases: Vec<Atlas>,
@@ -276,6 +279,17 @@ fn register(
     ranges: &[([u8; 16], usize, usize)],
     own_bake: bool,
 ) -> Result<Json> {
+    let precomputed = own_bake.then(|| data.clone());
+    let probe_sets_json = data
+        .probe_sets
+        .iter()
+        .map(|ps| {
+            json!({
+                "hash": ps.hash,
+                "size": ps.probes.len(),
+            })
+        })
+        .collect::<Vec<_>>();
     let systems_json = data
         .systems
         .iter()
@@ -363,6 +377,7 @@ fn register(
             Scene {
                 systems,
                 own_bake,
+                precomputed,
                 renderer_st,
                 atlases,
                 solver_lights: Vec::new(),
@@ -386,9 +401,99 @@ fn register(
         "handle": handle,
         "atlases": data.atlas_sizes,
         "systems": systems_json,
-        "probes": { "count": probe_count, "error": probe_error },
+        "probes": { "count": probe_count, "error": probe_error, "sets": probe_sets_json },
         "directionality": { "error": directionality_error, "copies": copies },
     }))
+}
+
+/// Builds the realtime GI section of `LightingData.asset` (`m_EnlightenSceneMapping`,
+/// `m_EnlightenData` bundle, and per-renderer dynamic lightmap placements) from a live baked scene.
+pub(crate) fn realtime_lighting_data(
+    handle: u64,
+    unity_version: &str,
+) -> Result<unbound_assets::lighting_data::Realtime> {
+    use unbound_assets::lighting_data::{
+        Realtime, RealtimeAtlas, RealtimeRenderer, RealtimeSystem,
+    };
+    let precomputed = with_scene(handle, |scene| {
+        scene
+            .precomputed
+            .clone()
+            .context("realtime GI scene has no baked precompute to serialize")
+    })?;
+    let enlighten_data = precomputed.write_bundle(unity_version)?;
+    let hash16 = |tag: &[u8], a: i64, b: i64| -> [u8; 16] {
+        let mut h = blake3::Hasher::new();
+        h.update(tag);
+        h.update(&a.to_le_bytes());
+        h.update(&b.to_le_bytes());
+        h.finalize().as_bytes()[..16].try_into().unwrap()
+    };
+    let systems = precomputed
+        .systems
+        .iter()
+        .map(|s| RealtimeSystem {
+            renderer_index: s.first_renderer as i32,
+            renderer_size: s.renderer_count as i32,
+            atlas_index: s.atlas as i32,
+            atlas_offset_x: s.atlas_offset.0 as i32,
+            atlas_offset_y: s.atlas_offset.1 as i32,
+            input_hash: s.input_hash,
+            radiosity_hash: s.hash,
+        })
+        .collect();
+    let atlases = precomputed
+        .atlas_sizes
+        .iter()
+        .enumerate()
+        .map(|(atlas_idx, &size)| {
+            let first_system_id = precomputed
+                .systems
+                .iter()
+                .position(|s| s.atlas == atlas_idx)
+                .unwrap_or(0) as i32;
+            RealtimeAtlas {
+                atlas_size: size as i32,
+                atlas_hash: hash16(b"UBGI-ATLAS", atlas_idx as i64, size as i64),
+                first_system_id,
+            }
+        })
+        .collect();
+    let mut renderers = Vec::with_capacity(precomputed.renderers.len());
+    for (sys_idx, s) in precomputed.systems.iter().enumerate() {
+        let atlas_size = precomputed.atlas_sizes[s.atlas] as f32;
+        let w = s.transport.width as f32;
+        let h = s.transport.height as f32;
+        let (ox, oy) = (s.atlas_offset.0 as f32, s.atlas_offset.1 as f32);
+        for k in s.first_renderer..s.first_renderer + s.renderer_count {
+            let (object_id, prefab_id) = precomputed.renderers[k];
+            let st = precomputed.renderer_st[k];
+            let dynamic_scale_offset = [
+                st[0] * w / atlas_size,
+                st[1] * h / atlas_size,
+                (st[2] * w + ox) / atlas_size,
+                (st[3] * h + oy) / atlas_size,
+            ];
+            renderers.push(RealtimeRenderer {
+                object_id,
+                prefab_id,
+                system_id: sys_idx as i32,
+                st_in_system: st,
+                dynamic_lightmap_index: s.atlas as i32,
+                dynamic_scale_offset,
+                instance_hash: hash16(b"UBGI-INST", object_id, prefab_id),
+                geometry_hash: hash16(b"UBGI-GEOM", object_id, prefab_id),
+            });
+        }
+    }
+    let probe_sets = precomputed.probe_sets.iter().map(|ps| ps.hash).collect();
+    Ok(Realtime {
+        systems,
+        atlases,
+        renderers,
+        probe_sets,
+        enlighten_data,
+    })
 }
 
 pub fn release(handle: u64) {
@@ -1632,7 +1737,12 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert!(ranges.iter().all(|r| (r.1, r.2) == (0, 9)));
         let reply = register(data, &ranges, false).unwrap();
-        assert_eq!(reply["probes"], json!({ "count": 9, "error": null }));
+        assert_eq!(reply["probes"]["count"], json!(9));
+        assert!(reply["probes"]["error"].is_null());
+        let sets = reply["probes"]["sets"].as_array().unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0]["size"], json!(9));
+        assert_eq!(sets[0]["hash"].as_array().unwrap().len(), 16);
         let handle = reply["handle"].as_u64().unwrap();
         set_material(handle, 0, 0, &vec![200u8; 4 * 52 * 52]).unwrap();
         let mut frame = GiFrame {

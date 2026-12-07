@@ -156,6 +156,51 @@ pub struct Baked {
     pub lights: Vec<BakedLight>,
     /// The bake's light probes, where it has any.
     pub light_probes: Option<LightProbes>,
+    /// Precomputed realtime GI mapping and payload bundle, where realtime GI is baked.
+    pub realtime: Option<Realtime>,
+}
+
+/// Precomputed realtime GI data written into `LightingDataAsset` (`m_EnlightenSceneMapping`,
+/// `m_EnlightenSceneMappingRendererIDs`, `m_EnlightenData`, and dynamic lightmap fields on
+/// `m_LightmappedRendererData`).
+#[derive(Clone, Debug, Default)]
+pub struct Realtime {
+    pub systems: Vec<RealtimeSystem>,
+    pub atlases: Vec<RealtimeAtlas>,
+    pub renderers: Vec<RealtimeRenderer>,
+    pub probe_sets: Vec<[u8; 16]>,
+    /// UnityFS archive bytes stored in `m_EnlightenData`.
+    pub enlighten_data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RealtimeSystem {
+    pub renderer_index: i32,
+    pub renderer_size: i32,
+    pub atlas_index: i32,
+    pub atlas_offset_x: i32,
+    pub atlas_offset_y: i32,
+    pub input_hash: [u8; 16],
+    pub radiosity_hash: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RealtimeAtlas {
+    pub atlas_size: i32,
+    pub atlas_hash: [u8; 16],
+    pub first_system_id: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RealtimeRenderer {
+    pub object_id: i64,
+    pub prefab_id: i64,
+    pub system_id: i32,
+    pub st_in_system: [f32; 4],
+    pub dynamic_lightmap_index: i32,
+    pub dynamic_scale_offset: [f32; 4],
+    pub instance_hash: [u8; 16],
+    pub geometry_hash: [u8; 16],
 }
 
 /// A bake's light probes as its LightProbes object keeps them.
@@ -324,40 +369,82 @@ pub fn baked(environment: &Environment, baked: &Baked) -> Result<Vec<u8>> {
     set(&mut data, "m_AOTextures", Value::Seq(ao_textures))?;
     let mut renderers = Vec::new();
     let mut renderer_ids = Vec::new();
-    for r in &baked.renderers {
-        let mut entry = element_default(&types[data_type], "m_LightmappedRendererData")?;
-        // As the Editor writes a renderer without realtime GI or terrain: no dynamic lightmap,
-        // identity scale and offsets (tests/projects/bakedbuffers lightingData.json).
-        entry.set_field(
-            "lightmapIndexDynamic",
-            Value::Scalar(NO_DYNAMIC_LIGHTMAP.into()),
-        )?;
-        for field in [
-            "terrainDynamicUVST",
-            "terrainChunkDynamicUVST",
-            "lightmapSTDynamic",
-        ] {
-            let st = entry
-                .get_mut_field(field)
-                .with_context(|| format!("no {field}"))?;
-            for (name, v) in ["x", "y", "z", "w"]
-                .iter()
-                .zip(["1.0", "1.0", "0.0", "0.0"])
-            {
-                st.set_field(name, Value::Scalar(v.into()))?;
-            }
-        }
-        entry.set_field("lightmapIndex", Value::Scalar(r.lightmap_index.to_string()))?;
-        let st = entry.get_mut_field("lightmapST").context("no lightmapST")?;
-        for (name, v) in ["x", "y", "z", "w"].iter().zip(r.scale_offset) {
+    let set_st = |entry: &mut Value, field: &str, values: [f32; 4]| -> Result<()> {
+        let st = entry
+            .get_mut_field(field)
+            .with_context(|| format!("no {field}"))?;
+        for (name, v) in ["x", "y", "z", "w"].iter().zip(values) {
             st.set_field(name, Value::Scalar(format!("{v:?}")))?;
         }
+        Ok(())
+    };
+    let set_hash = |parent: &mut Value, field: &str, bytes: &[u8; 16]| -> Result<()> {
+        let h = parent
+            .get_mut_field(field)
+            .with_context(|| format!("no {field}"))?;
+        for (k, b) in bytes.iter().enumerate() {
+            h.set_field(&format!("bytes[{k}]"), Value::Scalar(b.to_string()))?;
+        }
+        Ok(())
+    };
+    let identity_st = [1.0f32, 1.0, 0.0, 0.0];
+    let mut realtime_by_id = std::collections::HashMap::new();
+    if let Some(rt) = &baked.realtime {
+        for r in &rt.renderers {
+            realtime_by_id.insert((r.object_id, r.prefab_id), *r);
+        }
+    }
+    let mut written_ids = std::collections::HashSet::new();
+    for r in &baked.renderers {
+        let mut entry = element_default(&types[data_type], "m_LightmappedRendererData")?;
+        if let Some(dyn_r) = realtime_by_id.get(&(r.file_id, 0)) {
+            entry.set_field(
+                "lightmapIndexDynamic",
+                Value::Scalar(dyn_r.dynamic_lightmap_index.to_string()),
+            )?;
+            set_st(&mut entry, "lightmapSTDynamic", dyn_r.dynamic_scale_offset)?;
+        } else {
+            // As the Editor writes a renderer without realtime GI or terrain: no dynamic lightmap,
+            // identity scale and offsets (tests/projects/bakedbuffers lightingData.json).
+            entry.set_field(
+                "lightmapIndexDynamic",
+                Value::Scalar(NO_DYNAMIC_LIGHTMAP.into()),
+            )?;
+            set_st(&mut entry, "lightmapSTDynamic", identity_st)?;
+        }
+        set_st(&mut entry, "terrainDynamicUVST", identity_st)?;
+        set_st(&mut entry, "terrainChunkDynamicUVST", identity_st)?;
+        entry.set_field("lightmapIndex", Value::Scalar(r.lightmap_index.to_string()))?;
+        set_st(&mut entry, "lightmapST", r.scale_offset)?;
         renderers.push(entry);
         renderer_ids.push(object_id(
             &types[data_type],
             "m_LightmappedRendererDataIDs",
             r.file_id,
         )?);
+        written_ids.insert((r.file_id, 0));
+    }
+    if let Some(rt) = &baked.realtime {
+        for r in &rt.renderers {
+            if !written_ids.insert((r.object_id, r.prefab_id)) {
+                continue;
+            }
+            let mut entry = element_default(&types[data_type], "m_LightmappedRendererData")?;
+            entry.set_field("lightmapIndex", Value::Scalar(NO_DYNAMIC_LIGHTMAP.into()))?;
+            set_st(&mut entry, "lightmapST", identity_st)?;
+            entry.set_field(
+                "lightmapIndexDynamic",
+                Value::Scalar(r.dynamic_lightmap_index.to_string()),
+            )?;
+            set_st(&mut entry, "lightmapSTDynamic", r.dynamic_scale_offset)?;
+            set_st(&mut entry, "terrainDynamicUVST", identity_st)?;
+            set_st(&mut entry, "terrainChunkDynamicUVST", identity_st)?;
+            renderers.push(entry);
+            let mut id = element_default(&types[data_type], "m_LightmappedRendererDataIDs")?;
+            id.set_field("targetObject", Value::Scalar(r.object_id.to_string()))?;
+            id.set_field("targetPrefab", Value::Scalar(r.prefab_id.to_string()))?;
+            renderer_ids.push(id);
+        }
     }
     set(
         &mut data,
@@ -369,6 +456,69 @@ pub fn baked(environment: &Environment, baked: &Baked) -> Result<Vec<u8>> {
         "m_LightmappedRendererDataIDs",
         Value::Seq(renderer_ids),
     )?;
+    if let Some(rt) = &baked.realtime {
+        let mut mapped_renderers = Vec::with_capacity(rt.renderers.len());
+        let mut mapped_ids = Vec::with_capacity(rt.renderers.len());
+        for r in &rt.renderers {
+            let mut entry =
+                element_default(&types[data_type], "m_EnlightenSceneMapping/m_Renderers")?;
+            entry.set_field("systemId", Value::Scalar(r.system_id.to_string()))?;
+            set_st(&mut entry, "dynamicLightmapSTInSystem", r.st_in_system)?;
+            set_hash(&mut entry, "instanceHash", &r.instance_hash)?;
+            set_hash(&mut entry, "geometryHash", &r.geometry_hash)?;
+            mapped_renderers.push(entry);
+            let mut id = element_default(&types[data_type], "m_EnlightenSceneMappingRendererIDs")?;
+            id.set_field("targetObject", Value::Scalar(r.object_id.to_string()))?;
+            id.set_field("targetPrefab", Value::Scalar(r.prefab_id.to_string()))?;
+            mapped_ids.push(id);
+        }
+        let mut mapped_systems = Vec::with_capacity(rt.systems.len());
+        for s in &rt.systems {
+            let mut entry =
+                element_default(&types[data_type], "m_EnlightenSceneMapping/m_Systems")?;
+            entry.set_field("rendererIndex", Value::Scalar(s.renderer_index.to_string()))?;
+            entry.set_field("rendererSize", Value::Scalar(s.renderer_size.to_string()))?;
+            entry.set_field("atlasIndex", Value::Scalar(s.atlas_index.to_string()))?;
+            entry.set_field("atlasOffsetX", Value::Scalar(s.atlas_offset_x.to_string()))?;
+            entry.set_field("atlasOffsetY", Value::Scalar(s.atlas_offset_y.to_string()))?;
+            set_hash(&mut entry, "inputSystemHash", &s.input_hash)?;
+            set_hash(&mut entry, "radiositySystemHash", &s.radiosity_hash)?;
+            mapped_systems.push(entry);
+        }
+        let mut mapped_atlases = Vec::with_capacity(rt.atlases.len());
+        for a in &rt.atlases {
+            let mut entry =
+                element_default(&types[data_type], "m_EnlightenSceneMapping/m_SystemAtlases")?;
+            entry.set_field("atlasSize", Value::Scalar(a.atlas_size.to_string()))?;
+            entry.set_field(
+                "firstSystemId",
+                Value::Scalar(a.first_system_id.to_string()),
+            )?;
+            set_hash(&mut entry, "atlasHash", &a.atlas_hash)?;
+            mapped_atlases.push(entry);
+        }
+        let mut mapped_probesets = Vec::with_capacity(rt.probe_sets.len());
+        for ps in &rt.probe_sets {
+            let mut entry =
+                element_default(&types[data_type], "m_EnlightenSceneMapping/m_Probesets")?;
+            for (k, b) in ps.iter().enumerate() {
+                entry.set_field(&format!("bytes[{k}]"), Value::Scalar(b.to_string()))?;
+            }
+            mapped_probesets.push(entry);
+        }
+        let mapping = data
+            .get_mut_field("m_EnlightenSceneMapping")
+            .context("no m_EnlightenSceneMapping")?;
+        mapping.set_field("m_Renderers", Value::Seq(mapped_renderers))?;
+        mapping.set_field("m_Systems", Value::Seq(mapped_systems))?;
+        mapping.set_field("m_SystemAtlases", Value::Seq(mapped_atlases))?;
+        mapping.set_field("m_Probesets", Value::Seq(mapped_probesets))?;
+        set(
+            &mut data,
+            "m_EnlightenSceneMappingRendererIDs",
+            Value::Seq(mapped_ids),
+        )?;
+    }
     let mut lights = Vec::new();
     let mut outputs = Vec::new();
     for l in &baked.lights {
@@ -404,15 +554,14 @@ pub fn baked(environment: &Environment, baked: &Baked) -> Result<Vec<u8>> {
             Value::Seq(vec![pptr(externals.len() as i32, CUBEMAP_PATH_ID)]),
         )?;
     }
+    let enlighten_bytes = match &baked.realtime {
+        Some(rt) => rt.enlighten_data.as_slice(),
+        None => &empty_realtime_archive(&environment.unity_version),
+    };
     set(
         &mut data,
         "m_EnlightenData",
-        Value::Scalar(
-            empty_realtime_archive(&environment.unity_version)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        ),
+        Value::Scalar(enlighten_bytes.iter().map(|b| format!("{b:02x}")).collect()),
     )?;
     set(
         &mut data,
@@ -717,6 +866,7 @@ mod tests {
                     probe_occlusion_light_index: 0,
                 }],
                 light_probes: None,
+                realtime: None,
             },
         )
         .unwrap();
@@ -996,5 +1146,111 @@ mod tests {
         assert_eq!(refl.len(), 1);
         assert_eq!(refl[0].get("m_FileID").unwrap().as_str(), Some("5"));
         assert_eq!(refl[0].get("m_PathID").unwrap().as_str(), Some("8900000"));
+    }
+
+    #[test]
+    fn realtime_gi_mapping_and_dynamic_renderers_are_written() {
+        let rt_bundle = crate::bundle::Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![crate::bundle::BundleFile {
+                path: "01/0102.ecm".into(),
+                flags: 0,
+                data: vec![1, 2, 3, 4],
+            }],
+        }
+        .write();
+        let made = baked(
+            &Environment {
+                unity_version: "6000.0.71f1".into(),
+                scene_guid: [0xAA; 16],
+                lightmaps_mode: 0,
+                ambient_probe: [0.0; 27],
+                reflection_guid: None,
+            },
+            &Baked {
+                renderers: vec![LightmappedRenderer {
+                    file_id: 100,
+                    lightmap_index: 0,
+                    scale_offset: [0.5, 0.5, 0.0, 0.0],
+                }],
+                realtime: Some(Realtime {
+                    systems: vec![RealtimeSystem {
+                        renderer_index: 0,
+                        renderer_size: 2,
+                        atlas_index: 0,
+                        atlas_offset_x: 0,
+                        atlas_offset_y: 0,
+                        input_hash: [0x11; 16],
+                        radiosity_hash: [0x11; 16],
+                    }],
+                    atlases: vec![RealtimeAtlas {
+                        atlas_size: 64,
+                        atlas_hash: [0x22; 16],
+                        first_system_id: 0,
+                    }],
+                    renderers: vec![
+                        RealtimeRenderer {
+                            object_id: 100,
+                            prefab_id: 0,
+                            system_id: 0,
+                            st_in_system: [0.25, 0.25, 0.0, 0.0],
+                            dynamic_lightmap_index: 0,
+                            dynamic_scale_offset: [0.125, 0.125, 0.0, 0.0],
+                            instance_hash: [0x33; 16],
+                            geometry_hash: [0x44; 16],
+                        },
+                        RealtimeRenderer {
+                            object_id: 200,
+                            prefab_id: 0,
+                            system_id: 0,
+                            st_in_system: [0.25, 0.25, 0.5, 0.0],
+                            dynamic_lightmap_index: 0,
+                            dynamic_scale_offset: [0.125, 0.125, 0.25, 0.0],
+                            instance_hash: [0x55; 16],
+                            geometry_hash: [0x66; 16],
+                        },
+                    ],
+                    probe_sets: vec![[0x77; 16]],
+                    enlighten_data: rt_bundle.clone(),
+                }),
+                ..Baked::default()
+            },
+        )
+        .unwrap();
+        let file = SerializedFile::parse(&made).unwrap();
+        let ld = crate::lighting::read_lighting_data(&file, LIGHTING_DATA_PATH_ID).unwrap();
+        // Renderer 100 has both baked and dynamic; renderer 200 has only dynamic (baked = 65535).
+        assert_eq!(ld.renderers.len(), 2);
+        assert_eq!(ld.renderers[0].id.object, 100);
+        assert_eq!(ld.renderers[0].lightmap_index, 0);
+        assert_eq!(ld.renderers[0].lightmap_index_dynamic, 0);
+        assert_eq!(
+            ld.renderers[0].lightmap_st_dynamic,
+            [0.125, 0.125, 0.0, 0.0]
+        );
+        assert_eq!(ld.renderers[1].id.object, 200);
+        assert_eq!(ld.renderers[1].lightmap_index, 65535);
+        assert_eq!(ld.renderers[1].lightmap_index_dynamic, 0);
+        assert_eq!(
+            ld.renderers[1].lightmap_st_dynamic,
+            [0.125, 0.125, 0.25, 0.0]
+        );
+        let raw = file.read(LIGHTING_DATA_PATH_ID).unwrap();
+        let mapping = raw.get("m_EnlightenSceneMapping").unwrap();
+        assert_eq!(mapping.get("m_Systems").unwrap().as_seq().unwrap().len(), 1);
+        assert_eq!(
+            mapping.get("m_Renderers").unwrap().as_seq().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            mapping.get("m_Probesets").unwrap().as_seq().unwrap().len(),
+            1
+        );
+        let hex = raw.get("m_EnlightenData").unwrap().as_str().unwrap();
+        let decoded: Vec<u8> = (0..hex.len() / 2)
+            .map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap())
+            .collect();
+        let parsed = crate::bundle::Bundle::parse(&decoded).unwrap();
+        assert_eq!(parsed.file("01/0102.ecm").unwrap().data, vec![1, 2, 3, 4]);
     }
 }

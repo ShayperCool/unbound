@@ -4,7 +4,7 @@
 //! docs/REALTIME_GI.md). The transport reads the packed (`.sse`) layout when present, falling
 //! back to the reference (`.ref`) layout.
 use anyhow::{Context, Result, bail, ensure};
-use unbound_assets::bundle::Bundle;
+use unbound_assets::bundle::{Bundle, BundleFile};
 use unbound_yaml::Value;
 
 /// Header magic of the per-system files.
@@ -885,6 +885,512 @@ pub fn read_precomputed(lighting_data: &Value) -> Result<Option<Precomputed>> {
         renderers,
         renderer_st,
     }))
+}
+
+fn push_align(buf: &mut Vec<u8>, a: usize) {
+    let rem = buf.len() % a;
+    if rem != 0 {
+        buf.resize(buf.len() + (a - rem), 0);
+    }
+}
+
+fn write_file_blocks(version: i32, header_len: usize, blocks: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&FILE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.resize(8 + header_len, 0);
+    for &(kind, data) in blocks {
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Serializes a system's input samples in the `.iws.ref` format read by [`read_input_samples`].
+pub fn write_input_samples(input: &InputSamples) -> Result<Vec<u8>> {
+    ensure!(
+        !input.cluster_points.is_empty(),
+        "input samples without cluster boundaries"
+    );
+    let clusters = input.clusters();
+    let mut quad_counts = Vec::with_capacity(clusters);
+    let mut quads = Vec::new();
+    let mut boxes = Vec::with_capacity(32 * clusters);
+
+    for c in 0..clusters {
+        let start = input.cluster_points[c] as usize;
+        let end = input.cluster_points[c + 1] as usize;
+        ensure!(
+            start <= end && end <= input.positions.len() && end <= input.normals.len(),
+            "cluster {c} points out of bounds"
+        );
+        let pts = &input.positions[start..end];
+        let norms = &input.normals[start..end];
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in pts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if pts.is_empty() {
+            lo = [0.0; 3];
+            hi = [0.0; 3];
+        }
+        for &v in &lo {
+            boxes.extend_from_slice(&v.to_le_bytes());
+        }
+        boxes.extend_from_slice(&0.0f32.to_le_bytes());
+        for &v in &hi {
+            boxes.extend_from_slice(&v.to_le_bytes());
+        }
+        boxes.extend_from_slice(&0.0f32.to_le_bytes());
+
+        let count = pts.len().div_ceil(4);
+        ensure!(
+            count <= u8::MAX as usize,
+            "cluster {c} has {count} point quads (max {})",
+            u8::MAX
+        );
+        quad_counts.push(count as u8);
+        let inv: [f32; 3] = std::array::from_fn(|k| {
+            let span = hi[k] - lo[k];
+            if span > 0.0 { 255.0 / span } else { 0.0 }
+        });
+        for q_idx in 0..count {
+            let mut q = [0u8; 16];
+            let mut nsum = [0.0f32; 3];
+            for p_idx in 0..4 {
+                let idx = (q_idx * 4 + p_idx).min(pts.len() - 1);
+                let p = pts[idx];
+                for k in 0..3 {
+                    q[4 * p_idx + k] = ((p[k] - lo[k]) * inv[k]).round().clamp(0.0, 255.0) as u8;
+                }
+                for k in 0..3 {
+                    nsum[k] += norms[idx][k];
+                }
+            }
+            let len = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2]).sqrt();
+            let n = if len > 0.0 {
+                nsum.map(|v| v / len)
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            q[3] = ((n[0] + 1.0) * 127.0).round().clamp(0.0, 254.0) as u8;
+            q[7] = ((n[1] + 1.0) * 127.0).round().clamp(0.0, 254.0) as u8;
+            q[11] = ((n[2] + 1.0) * 127.0).round().clamp(0.0, 254.0) as u8;
+            q[15] = 0;
+            quads.extend_from_slice(&q);
+        }
+    }
+
+    let mut main = vec![0u8; 0x50];
+    main[0x20..0x24].copy_from_slice(&INPUT_MAGIC.to_le_bytes());
+    main[0x28..0x2c].copy_from_slice(&(clusters as u32).to_le_bytes());
+    let quads_at = main.len();
+    main.extend_from_slice(&quads);
+    push_align(&mut main, 16);
+    let boxes_at = main.len();
+    main.extend_from_slice(&boxes);
+    push_align(&mut main, 16);
+    let tree_at = main.len();
+    main.extend_from_slice(&TREE_MAGIC.to_le_bytes());
+    main.extend_from_slice(&0u32.to_le_bytes());
+    main.extend_from_slice(&(clusters as u32).to_le_bytes());
+    main.extend_from_slice(&(input.tree_children.len() as u32).to_le_bytes());
+    main.extend_from_slice(&quad_counts);
+    main.extend_from_slice(&input.tree_children);
+    main.extend_from_slice(&input.tree_weights);
+    main[0x30..0x34].copy_from_slice(&(quads_at as u32).to_le_bytes());
+    main[0x34..0x38].copy_from_slice(&(boxes_at as u32).to_le_bytes());
+    main[0x40..0x44].copy_from_slice(&(tree_at as u32).to_le_bytes());
+    Ok(write_file_blocks(
+        INPUT_VERSION,
+        16,
+        &[(INPUT_MAIN_BLOCK, &main)],
+    ))
+}
+
+/// Serializes a system's transport and bounce resampling in the `.rsc.ref` format read by
+/// [`read_transport`].
+pub fn write_transport(transport: &Transport) -> Result<Vec<u8>> {
+    ensure!(
+        transport.width <= u16::MAX as u32 && transport.height <= u16::MAX as u32,
+        "transport dimensions {}x{} exceed u16",
+        transport.width,
+        transport.height
+    );
+    let seg_count = transport.segments.len();
+    let dep_count = transport.dependencies.len();
+    ensure!(dep_count <= u16::MAX as usize, "too many dependencies");
+
+    let header_end = 0x20 + 0x20 * seg_count;
+    let mut main = vec![0u8; header_end];
+    main[0x00..0x04].copy_from_slice(&TRANSPORT_MAGIC.to_le_bytes());
+    main[0x08..0x0c].copy_from_slice(&(seg_count as u32).to_le_bytes());
+    main[0x0c..0x10].copy_from_slice(&(dep_count as u32).to_le_bytes());
+    main[0x10..0x12].copy_from_slice(&(transport.width as u16).to_le_bytes());
+    main[0x12..0x14].copy_from_slice(&(transport.height as u16).to_le_bytes());
+
+    for dep in &transport.dependencies {
+        main.extend_from_slice(dep);
+    }
+    main.resize(main.len() + 4 * align(dep_count, 4), 0);
+    let expected_blocks = ((transport.width / 2) * (transport.height / 2)) as usize;
+    if transport.block_neighbours.len() == expected_blocks {
+        main.extend_from_slice(&transport.block_neighbours);
+    } else {
+        main.resize(main.len() + expected_blocks, 0);
+    }
+    push_align(&mut main, 16);
+
+    for (s, seg) in transport.segments.iter().enumerate() {
+        let texels = seg.texels.len();
+        let blocks = seg.block_normals.len();
+        let copies = seg.copies.len();
+        let refs = seg.references.len();
+        ensure!(
+            texels <= u16::MAX as usize
+                && blocks <= texels
+                && copies <= u16::MAX as usize
+                && refs <= u16::MAX as usize,
+            "segment {s} exceeds u16 counts"
+        );
+        // Group references by dependency index (preserving order within each dependency).
+        let mut perm: Vec<usize> = (0..refs).collect();
+        perm.sort_by_key(|&k| seg.references[k].0);
+        let mut dep_counts = vec![0u16; dep_count];
+        for &k in &perm {
+            let d = seg.references[k].0 as usize;
+            ensure!(d < dep_count, "segment {s} dependency {d} out of bounds");
+            dep_counts[d] += 1;
+        }
+        let packed = seg.packed_weights && refs % 2 == 0;
+        let shift: u16 = if packed { 1 } else { 0 };
+
+        push_align(&mut main, 16);
+        let h = 0x20 + 0x20 * s;
+        let base = main.len();
+        main[h..h + 2].copy_from_slice(&(texels as u16).to_le_bytes());
+        main[h + 2..h + 4].copy_from_slice(&(blocks as u16).to_le_bytes());
+        main[h + 4..h + 6].copy_from_slice(&(copies as u16).to_le_bytes());
+        main[h + 6..h + 8].copy_from_slice(&(seg.block_copies as u16).to_le_bytes());
+        main[h + 8..h + 10].copy_from_slice(&(refs as u16).to_le_bytes());
+        main[h + 10..h + 12].copy_from_slice(&shift.to_le_bytes());
+        main[h + 12..h + 14].copy_from_slice(&(dep_count as u16).to_le_bytes());
+        main[h + 16..h + 20].copy_from_slice(&((base - h) as u32).to_le_bytes());
+
+        for &k in &perm {
+            main.extend_from_slice(&seg.reference_weights[k].to_le_bytes());
+        }
+        push_align(&mut main, 4);
+        for &k in &perm {
+            main.extend_from_slice(&seg.references[k].1.to_le_bytes());
+        }
+        for &c in &dep_counts {
+            main.extend_from_slice(&c.to_le_bytes());
+        }
+        main.resize(main.len() + 2 * dep_count, 0);
+        push_align(&mut main, 16);
+        for b in 0..blocks {
+            for &k in &perm {
+                main.push(seg.block_directions[b * refs + k]);
+            }
+        }
+        if packed {
+            for t in 0..texels {
+                for pair in perm.chunks_exact(2) {
+                    let lo = (seg.weights[t * refs + pair[0]] as f32)
+                        .sqrt()
+                        .round()
+                        .clamp(0.0, 15.0) as u8;
+                    let hi = (seg.weights[t * refs + pair[1]] as f32)
+                        .sqrt()
+                        .round()
+                        .clamp(0.0, 15.0) as u8;
+                    main.push(lo | (hi << 4));
+                }
+            }
+        } else {
+            for t in 0..texels {
+                for &k in &perm {
+                    main.push(seg.weights[t * refs + k]);
+                }
+            }
+        }
+        push_align(&mut main, 4);
+        for &(x, _) in &seg.texels {
+            main.extend_from_slice(&x.to_le_bytes());
+        }
+        for &(_, y) in &seg.texels {
+            main.extend_from_slice(&y.to_le_bytes());
+        }
+        for row in 0..4 {
+            for &((dx, dy), (sx, sy)) in &seg.copies {
+                let v = [dx, dy, sx, sy][row];
+                main.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for n in &seg.block_normals {
+            for c in n {
+                main.push(((c + 1.0) / BLOCK_NORMAL_SCALE).round().clamp(0.0, 255.0) as u8);
+            }
+            main.push(0);
+        }
+    }
+
+    ensure!(
+        !transport.bounce_samples.is_empty(),
+        "transport without bounce sample boundaries"
+    );
+    let clusters = transport.bounce_samples.len() - 1;
+    let total = transport.bounce.len();
+    let mut bounce = vec![0u8; 0x20];
+    bounce[0x00..0x04].copy_from_slice(&BOUNCE_MAGIC.to_le_bytes());
+    bounce[0x08..0x0c].copy_from_slice(&(clusters as u32).to_le_bytes());
+    bounce[0x10..0x14].copy_from_slice(&(total as u32).to_le_bytes());
+    for c in 0..clusters {
+        let count = transport.bounce_samples[c + 1] - transport.bounce_samples[c];
+        ensure!(count <= u16::MAX as u32, "bounce sample count overflow");
+        bounce.extend_from_slice(&(count as u16).to_le_bytes());
+    }
+    push_align(&mut bounce, 16);
+    for &((x, y), weight) in &transport.bounce {
+        bounce.extend_from_slice(&x.to_le_bytes());
+        bounce.extend_from_slice(&y.to_le_bytes());
+        bounce.extend_from_slice(&weight.to_le_bytes());
+    }
+
+    Ok(write_file_blocks(
+        TRANSPORT_VERSION,
+        48,
+        &[(TRANSPORT_BLOCK, &main), (BOUNCE_BLOCK, &bounce)],
+    ))
+}
+
+/// Serializes a system's cluster material samples in the `.caw` format read by
+/// [`read_cluster_materials`].
+pub fn write_cluster_materials(materials: &ClusterMaterials) -> Result<Vec<u8>> {
+    ensure!(
+        !materials.cluster_groups.is_empty(),
+        "cluster materials without cluster boundaries"
+    );
+    let instances = materials.instance_renderers.len();
+    let clusters = materials.cluster_groups.len() - 1;
+    let sample_count = materials.samples.len();
+
+    let mut main = vec![0u8; 0x28];
+    main[4..8].copy_from_slice(&(instances as u32).to_le_bytes());
+    main[8..12].copy_from_slice(&(clusters as u32).to_le_bytes());
+    main[12..16].copy_from_slice(&(sample_count as u32).to_le_bytes());
+
+    let instances_at = main.len();
+    for &renderer in &materials.instance_renderers {
+        main.extend_from_slice(&0u32.to_le_bytes());
+        main.extend_from_slice(&((renderer as u32) << 16).to_le_bytes());
+    }
+    let counts_at = main.len();
+    for c in 0..clusters {
+        let count = materials.cluster_groups[c + 1] - materials.cluster_groups[c];
+        ensure!(count <= u16::MAX as u32, "cluster group count overflow");
+        main.extend_from_slice(&(count as u16).to_le_bytes());
+    }
+    push_align(&mut main, 4);
+    let groups_at = main.len();
+    for &(instance, points) in &materials.groups {
+        main.extend_from_slice(&points.to_le_bytes());
+        main.extend_from_slice(&instance.to_le_bytes());
+    }
+    let samples_at = main.len();
+    for &((x, y), _) in &materials.samples {
+        main.extend_from_slice(&x.to_le_bytes());
+        main.extend_from_slice(&y.to_le_bytes());
+    }
+    let weights_at = main.len();
+    for &(_, w) in &materials.samples {
+        main.extend_from_slice(&w.to_le_bytes());
+    }
+
+    main[16..20].copy_from_slice(&(instances_at as u32).to_le_bytes());
+    main[20..24].copy_from_slice(&(counts_at as u32).to_le_bytes());
+    main[24..28].copy_from_slice(&(groups_at as u32).to_le_bytes());
+    main[28..32].copy_from_slice(&(samples_at as u32).to_le_bytes());
+    main[32..36].copy_from_slice(&(weights_at as u32).to_le_bytes());
+    Ok(write_file_blocks(
+        MATERIAL_VERSION,
+        16,
+        &[(MATERIAL_BLOCK, &main)],
+    ))
+}
+
+/// Serializes a system's chart mask in the `.ecm` format read by [`read_chart_mask`].
+pub fn write_chart_mask(mask: &[u32], width: u32, height: u32) -> Result<Vec<u8>> {
+    ensure!(
+        mask.len() == (width * height) as usize,
+        "chart mask of {} texels for {width}x{height}",
+        mask.len()
+    );
+    let mut out = Vec::with_capacity(8 + 4 * mask.len());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    for &v in mask {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Serializes a light probe set's transport in the `.rpc.ref` format read by [`read_probe_set`].
+pub fn write_probe_set(set: &ProbeSet) -> Result<Vec<u8>> {
+    let count = set.probes.len();
+    let dep_count = set.dependencies.len();
+    ensure!(
+        dep_count <= u8::MAX as usize,
+        "{dep_count} light probe dependencies"
+    );
+
+    let mut main = vec![0u8; 0x10 + 16 * count];
+    main[0..4].copy_from_slice(&PROBE_MAGIC.to_le_bytes());
+    main[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+    main[12..16].copy_from_slice(&(dep_count as u32).to_le_bytes());
+    for dep in &set.dependencies {
+        main.extend_from_slice(dep);
+    }
+    push_align(&mut main, 16);
+
+    for (i, probe) in set.probes.iter().enumerate() {
+        let header = 0x10 + 16 * i;
+        if probe.references.is_empty() {
+            main[header + 6..header + 8].copy_from_slice(&PROBE_EMPTY.to_le_bytes());
+            continue;
+        }
+        let refs = probe.references.len();
+        ensure!(
+            refs <= u16::MAX as usize && probe.weights.len() == refs,
+            "malformed probe {i}"
+        );
+        let mut perm: Vec<usize> = (0..refs).collect();
+        perm.sort_by_key(|&k| probe.references[k].0);
+        let mut dep_counts = vec![0u16; dep_count];
+        for &k in &perm {
+            let d = probe.references[k].0 as usize;
+            ensure!(d < dep_count, "probe {i} dependency {d} out of bounds");
+            dep_counts[d] += 1;
+        }
+
+        push_align(&mut main, 16);
+        let at = main.len();
+        main[header..header + 2].copy_from_slice(&(refs as u16).to_le_bytes());
+        main[header + 2..header + 4].copy_from_slice(&(SH_COEFFICIENTS as u16).to_le_bytes());
+        main[header + 12..header + 16].copy_from_slice(&((at - header) as u32).to_le_bytes());
+
+        let mut scales_u16 = [0u16; SH_COEFFICIENTS];
+        let mut scales_f32 = [0f32; SH_COEFFICIENTS];
+        for k in 0..SH_COEFFICIENTS {
+            let max_abs = probe
+                .weights
+                .iter()
+                .map(|w| w[k].abs())
+                .fold(0.0f32, f32::max);
+            if max_abs > 0.0 {
+                let unit =
+                    PROBE_BYTE_ZERO as f64 * PROBE_SCALE as f64 * PROBE_BAND_SCALES[k] as f64;
+                let q = ((max_abs as f64 / unit) - 1e-6)
+                    .ceil()
+                    .clamp(1.0, u16::MAX as f64) as u16;
+                scales_u16[k] = q;
+                scales_f32[k] = q as f32 * PROBE_SCALE * PROBE_BAND_SCALES[k];
+            }
+        }
+        for &idx in &perm {
+            let w = probe.weights[idx];
+            for k in 0..SH_COEFFICIENTS {
+                let b = if scales_f32[k] > 0.0 {
+                    (w[k] / scales_f32[k] + PROBE_BYTE_ZERO)
+                        .round()
+                        .clamp(0.0, 254.0) as u8
+                } else {
+                    PROBE_BYTE_ZERO as u8
+                };
+                main.push(b);
+            }
+        }
+        let padded = at + align(refs * SH_COEFFICIENTS, 16);
+        main.resize(padded, 0);
+        for &s in &scales_u16 {
+            main.extend_from_slice(&s.to_le_bytes());
+        }
+        // Align 9 u16s to 2 u16s (matches `2 * align(SH_COEFFICIENTS, 2)`).
+        main.extend_from_slice(&0u16.to_le_bytes());
+        for &idx in &perm {
+            main.extend_from_slice(&probe.references[idx].1.to_le_bytes());
+        }
+        for &c in &dep_counts {
+            main.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    let mut out = write_file_blocks(PROBE_VERSION, PROBE_HEADER, &[(PROBE_BLOCK, &main)]);
+    for k in 0..SH_COEFFICIENTS {
+        out[PROBE_ORDER_AT + k] = k as u8;
+    }
+    Ok(out)
+}
+
+impl Precomputed {
+    /// Serializes this scene's precomputed realtime GI into the UnityFS archive stored in
+    /// `LightingDataAsset.m_EnlightenData`.
+    pub fn write_bundle(&self, unity_version: &str) -> Result<Vec<u8>> {
+        let mut files = Vec::new();
+        let entry = |hash: &[u8; 16], ext: &str, data: Vec<u8>| -> BundleFile {
+            let name = hex(hash);
+            BundleFile {
+                path: format!("{}/{name}.{ext}", &name[..2]),
+                flags: 0,
+                data,
+            }
+        };
+        for system in &self.systems {
+            files.push(entry(
+                &system.hash,
+                "caw",
+                write_cluster_materials(&system.materials)?,
+            ));
+            files.push(entry(
+                &system.hash,
+                "ecm",
+                write_chart_mask(
+                    &system.chart_mask,
+                    system.transport.width,
+                    system.transport.height,
+                )?,
+            ));
+            files.push(entry(
+                &system.hash,
+                "iws.ref",
+                write_input_samples(&system.input)?,
+            ));
+            files.push(entry(
+                &system.hash,
+                "rsc.ref",
+                write_transport(&system.transport)?,
+            ));
+            if let Ok(vis) = &system.visibility {
+                files.push(entry(&system.hash, "vis", vis.write()));
+            }
+        }
+        for set in &self.probe_sets {
+            files.push(entry(&set.hash, "rpc.ref", write_probe_set(set)?));
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Bundle {
+            unity_version: unity_version.to_string(),
+            files,
+        }
+        .write())
+    }
 }
 
 crate::codec::codec_struct!(InputSamples {
