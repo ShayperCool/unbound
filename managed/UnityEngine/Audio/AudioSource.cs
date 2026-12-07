@@ -289,8 +289,8 @@ namespace UnityEngine
             { MainThreadCheck.Check("get_isPlaying");
                 if (m_PendingPlayOnAwake || m_VideoAudioClaimed) return true;
                 if (m_Paused) return false;
-                if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
-                    return m_ContainerRuntime.IsPlaying();
+                if (m_Resource is AudioRandomContainer && Compat.AudioRandomContainerMeasured)
+                    return m_ContainerRuntime != null && m_ContainerRuntime.IsPlaying();
                 if (m_Handle == 0) return false;
                 var state = State("get_isPlaying");
                 return state.Main == AudioVoiceState.Playing || state.Main == AudioVoiceState.Scheduled || state.OneShots > 0;
@@ -323,13 +323,6 @@ namespace UnityEngine
             ThrowIfDestroyed();
             if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
                 m_ContainerRuntime.Skip();
-        }
-
-        internal float GetAudioRandomContainerRuntimeMeterValue()
-        {
-            AudioSystem.CheckMainThread("GetAudioRandomContainerRuntimeMeterValue");
-            ThrowIfDestroyed();
-            return 0f;
         }
 
         public bool isVirtual { get { MainThreadCheck.Check("get_isVirtual"); return m_Handle != 0 && State("get_isVirtual").IsVirtual != 0; } }
@@ -657,7 +650,7 @@ namespace UnityEngine
                     m_ContainerRuntime = new AudioRandomContainerRuntime(this, container);
                 else
                     m_ContainerRuntime.SetContainer(container);
-                double delay = time == 0.0 ? 0.0 : time < 0.0 ? -time : time - AudioSettings.dspTime;
+                double delay = !double.IsFinite(time) || time == 0.0 ? 0.0 : time < 0.0 ? -time : time - AudioSettings.dspTime;
                 m_ContainerRuntime.Play(delay);
                 if (Trace.AudioOn) Trace.Audio($"{api} container '{container.m_Name}' on '{m_GameObject.m_Name}' delay {delay:F3}");
                 return;

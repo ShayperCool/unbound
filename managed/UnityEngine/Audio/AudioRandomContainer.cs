@@ -112,7 +112,7 @@ namespace UnityEngine.Audio
             }
         }
 
-        internal static float ClampVolumeDb(float value) => Mathf.Clamp(value, MinVolumeDb, MaxVolumeDb);
+        internal static float ClampVolumeDb(float value) => AudioRandomContainer.ClampFinite(value, MinVolumeDb, MaxVolumeDb);
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -194,12 +194,23 @@ namespace UnityEngine.Audio
 
         internal AudioRandomContainer() { }
 
+        internal static float ClampFinite(float value, float min, float max) =>
+            float.IsNaN(value) ? Math.Clamp(0f, min, max) : Math.Clamp(value, min, max);
+
+        internal static int ClampFiniteRoundToInt(float value, int min, int max)
+        {
+            if (float.IsNaN(value)) return Math.Clamp(0, min, max);
+            if (float.IsPositiveInfinity(value)) return max;
+            if (float.IsNegativeInfinity(value)) return min;
+            return Mathf.Clamp(Mathf.RoundToInt(value), min, max);
+        }
+
         internal float volume
         {
             get => m_Volume;
             set
             {
-                float clamped = Mathf.Clamp(value, MinVolumeDb, MaxVolumeDb);
+                float clamped = ClampFinite(value, MinVolumeDb, MaxVolumeDb);
                 if (m_Volume == clamped) return;
                 m_Volume = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -213,8 +224,8 @@ namespace UnityEngine.Audio
             set
             {
                 var clamped = new Vector2(
-                    Mathf.Clamp(value.x, MinVolumeDb, 0f),
-                    Mathf.Clamp(value.y, 0f, MaxVolumeRangeDb));
+                    ClampFinite(value.x, MinVolumeDb, 0f),
+                    ClampFinite(value.y, 0f, MaxVolumeRangeDb));
                 if (m_VolumeRandomizationRange == clamped) return;
                 m_VolumeRandomizationRange = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -237,7 +248,7 @@ namespace UnityEngine.Audio
             get => m_Pitch;
             set
             {
-                float clamped = Mathf.Clamp(value, MinPitchCents, MaxPitchCents);
+                float clamped = ClampFinite(value, MinPitchCents, MaxPitchCents);
                 if (m_Pitch == clamped) return;
                 m_Pitch = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -251,8 +262,8 @@ namespace UnityEngine.Audio
             set
             {
                 var clamped = new Vector2(
-                    Mathf.Clamp(value.x, MinPitchCents, 0f),
-                    Mathf.Clamp(value.y, 0f, MaxPitchCents));
+                    ClampFinite(value.x, MinPitchCents, 0f),
+                    ClampFinite(value.y, 0f, MaxPitchCents));
                 if (m_PitchRandomizationRange == clamped) return;
                 m_PitchRandomizationRange = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -343,7 +354,7 @@ namespace UnityEngine.Audio
             get => m_AutomaticTriggerTime;
             set
             {
-                float clamped = Mathf.Clamp(value, MinTriggerTime, MaxTriggerTime);
+                float clamped = ClampFinite(value, MinTriggerTime, MaxTriggerTime);
                 if (m_AutomaticTriggerTime == clamped) return;
                 m_AutomaticTriggerTime = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -356,8 +367,8 @@ namespace UnityEngine.Audio
             set
             {
                 var clamped = new Vector2(
-                    Mathf.Clamp(value.x, MinTriggerTimeRange, 0f),
-                    Mathf.Clamp(value.y, 0f, MaxTriggerTimeRange));
+                    ClampFinite(value.x, MinTriggerTimeRange, 0f),
+                    ClampFinite(value.y, 0f, MaxTriggerTimeRange));
                 if (m_AutomaticTriggerTimeRandomizationRange == clamped) return;
                 m_AutomaticTriggerTimeRandomizationRange = clamped;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
@@ -403,8 +414,8 @@ namespace UnityEngine.Audio
             get => m_LoopCountRandomizationRange;
             set
             {
-                int min = Mathf.Clamp(Mathf.RoundToInt(value.x), MinLoopCountRange, 0);
-                int max = Mathf.Clamp(Mathf.RoundToInt(value.y), 0, MaxLoopCountRange);
+                int min = ClampFiniteRoundToInt(value.x, MinLoopCountRange, 0);
+                int max = ClampFiniteRoundToInt(value.y, 0, MaxLoopCountRange);
                 var clamped = new Vector2(min, max);
                 if (m_LoopCountRandomizationRange == clamped) return;
                 m_LoopCountRandomizationRange = clamped;
@@ -475,24 +486,24 @@ namespace UnityEngine.Audio
                 Stubs.NotImplemented("UnityEngine.Audio.AudioRandomContainer (asset load)");
                 return;
             }
-            m_Volume = Mathf.Clamp(body.Float("m_Volume", 0f), MinVolumeDb, MaxVolumeDb);
-            m_Pitch = Mathf.Clamp(body.Float("m_Pitch", 0f), MinPitchCents, MaxPitchCents);
-            m_AutomaticTriggerTime = Mathf.Clamp(body.Float("m_AutomaticTriggerTime", 0f), MinTriggerTime, MaxTriggerTime);
+            m_Volume = ClampFinite(body.Float("m_Volume", 0f), MinVolumeDb, MaxVolumeDb);
+            m_Pitch = ClampFinite(body.Float("m_Pitch", 0f), MinPitchCents, MaxPitchCents);
+            m_AutomaticTriggerTime = ClampFinite(body.Float("m_AutomaticTriggerTime", 0f), MinTriggerTime, MaxTriggerTime);
             m_LoopCount = Mathf.Clamp(body.Int("m_LoopCount", 1), MinLoopCount, MaxLoopCount);
 
             var volRange = body.Vector2("m_VolumeRandomizationRange");
-            m_VolumeRandomizationRange = new Vector2(Mathf.Clamp(volRange.x, MinVolumeDb, 0f), Mathf.Clamp(volRange.y, 0f, MaxVolumeRangeDb));
+            m_VolumeRandomizationRange = new Vector2(ClampFinite(volRange.x, MinVolumeDb, 0f), ClampFinite(volRange.y, 0f, MaxVolumeRangeDb));
 
             var pitchRange = body.Vector2("m_PitchRandomizationRange");
-            m_PitchRandomizationRange = new Vector2(Mathf.Clamp(pitchRange.x, MinPitchCents, 0f), Mathf.Clamp(pitchRange.y, 0f, MaxPitchCents));
+            m_PitchRandomizationRange = new Vector2(ClampFinite(pitchRange.x, MinPitchCents, 0f), ClampFinite(pitchRange.y, 0f, MaxPitchCents));
 
             var timeRange = body.Vector2("m_AutomaticTriggerTimeRandomizationRange");
-            m_AutomaticTriggerTimeRandomizationRange = new Vector2(Mathf.Clamp(timeRange.x, MinTriggerTimeRange, 0f), Mathf.Clamp(timeRange.y, 0f, MaxTriggerTimeRange));
+            m_AutomaticTriggerTimeRandomizationRange = new Vector2(ClampFinite(timeRange.x, MinTriggerTimeRange, 0f), ClampFinite(timeRange.y, 0f, MaxTriggerTimeRange));
 
             var loopRange = body.Vector2("m_LoopCountRandomizationRange");
             m_LoopCountRandomizationRange = new Vector2(
-                Mathf.Clamp(Mathf.RoundToInt(loopRange.x), MinLoopCountRange, 0),
-                Mathf.Clamp(Mathf.RoundToInt(loopRange.y), 0, MaxLoopCountRange));
+                ClampFiniteRoundToInt(loopRange.x, MinLoopCountRange, 0),
+                ClampFiniteRoundToInt(loopRange.y, 0, MaxLoopCountRange));
 
             List<AudioContainerElement> elements = null;
             foreach (var item in body.Get("m_Elements")?.Seq() ?? Array.Empty<YNode>())
@@ -624,6 +635,8 @@ namespace Unbound.Runtime
         int m_RandomHistoryLen;
         int m_RandomHistoryCursor;
         int[] m_CandidateScratch = Array.Empty<int>();
+        int[] m_BlockedGen = Array.Empty<int>();
+        int m_BlockedEpoch;
         uint m_RngState;
 
         internal AudioRandomContainerRuntime(AudioSource source, AudioRandomContainer container)
@@ -666,10 +679,12 @@ namespace Unbound.Runtime
         internal static void SanitizeAudioSourcePitch(AudioSource source)
         {
             if (source == null) return;
-            if (source.m_Pitch < MinSanitizedSourcePitch)
+            if (!float.IsFinite(source.m_Pitch) || source.m_Pitch < MinSanitizedSourcePitch)
             {
                 Debug.LogWarning(SanitizedPitchWarning, source);
-                float sanitized = Mathf.Clamp(Mathf.Abs(source.m_Pitch), MinSanitizedSourcePitch, MaxLinearPitch);
+                float sanitized = float.IsNaN(source.m_Pitch)
+                    ? MinSanitizedSourcePitch
+                    : Mathf.Clamp(Mathf.Abs(source.m_Pitch), MinSanitizedSourcePitch, MaxLinearPitch);
                 source.SetPitchWithoutNotify(sanitized);
             }
         }
@@ -697,11 +712,11 @@ namespace Unbound.Runtime
                 return 0f;
             float t = m_Container.m_AutomaticTriggerTime;
             if (m_Container.m_AutomaticTriggerTimeRandomizationEnabled)
+            {
                 t += NextUniform(m_Container.m_AutomaticTriggerTimeRandomizationRange.x, m_Container.m_AutomaticTriggerTimeRandomizationRange.y);
-            float min = m_Container.m_AutomaticTriggerMode == AudioRandomContainerAutomaticTriggerMode.Pulse
-                ? AudioRandomContainer.MinInfinitePulseTime
-                : AudioRandomContainer.MinTriggerTime;
-            return Mathf.Clamp(t, min, AudioRandomContainer.MaxTriggerTime);
+                return AudioRandomContainer.ClampFinite(t, AudioRandomContainer.MinInfinitePulseTime, AudioRandomContainer.MaxTriggerTime);
+            }
+            return AudioRandomContainer.ClampFinite(t, AudioRandomContainer.MinTriggerTime, AudioRandomContainer.MaxTriggerTime);
         }
 
         int GetRandomClipCount()
@@ -727,16 +742,19 @@ namespace Unbound.Runtime
         float ComputePlayableVolume(AudioContainerElement element, float volumeOffsetDb)
         {
             float totalDb = m_Container.m_Volume + volumeOffsetDb + element.m_Volume;
+            if (!float.IsFinite(totalDb)) return 0f;
             float linear = MathF.Pow(10f, totalDb / 20f);
-            return Mathf.Clamp01(linear);
+            return float.IsFinite(linear) ? Mathf.Clamp01(linear) : 0f;
         }
 
         float GetLinearPitch(float pitchOffsetCents)
         {
             SanitizeAudioSourcePitch(m_Source);
-            double ratio = Math.Pow(2.0, (m_Container.m_Pitch + pitchOffsetCents) / 1200.0);
-            float linear = (float)ratio * m_Source.m_Pitch;
-            return Mathf.Clamp(linear, 0f, MaxLinearPitch);
+            double cents = (double)m_Container.m_Pitch + pitchOffsetCents;
+            if (!double.IsFinite(cents)) cents = 0.0;
+            double ratio = Math.Pow(2.0, cents / 1200.0);
+            float linear = (float)(ratio * m_Source.m_Pitch);
+            return float.IsFinite(linear) ? Mathf.Clamp(linear, 0f, MaxLinearPitch) : 1f;
         }
 
         internal void Play(double delay)
@@ -762,8 +780,13 @@ namespace Unbound.Runtime
                 ResetSelectionLogic();
                 StopActiveVoices();
             }
+            else if (m_State == PlaybackState.Paused)
+            {
+                // Resume any previously paused Manual voices so they finish and are reclaimed cleanly.
+                UnPauseActiveVoices();
+            }
 
-            m_NextTriggerTime = Math.Max(0.0, delay);
+            m_NextTriggerTime = double.IsFinite(delay) && delay > 0.0 ? delay : 0.0;
             m_ElapsedTime = 0.0;
             m_LastDspTime = AudioSettings.dspTime;
             m_HasStarted = false;
@@ -795,6 +818,11 @@ namespace Unbound.Runtime
             if (m_State != PlaybackState.Paused) return;
             m_State = m_HasStarted ? PlaybackState.Playing : PlaybackState.Starting;
             m_LastDspTime = AudioSettings.dspTime;
+            UnPauseActiveVoices();
+        }
+
+        void UnPauseActiveVoices()
+        {
             var backend = AudioBackend.Current;
             for (int i = 0; i < m_VoiceCapacity; i++)
             {
@@ -810,7 +838,7 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Audio source {m_Source.m_GameObject?.m_Name} can not call skip on AudioRandomContainer as the referenced container is null.", m_Source);
                 return;
             }
-            if (m_State == PlaybackState.Stopped) return;
+            if (m_State == PlaybackState.Stopped || m_State == PlaybackState.Paused) return;
             CleanUpFinishedVoices();
             StopActiveVoices();
             m_NextTriggerTime = m_ElapsedTime;
@@ -906,13 +934,11 @@ namespace Unbound.Runtime
             {
                 m_LastDspTime = dspTime;
                 CheckTimeAndSchedulePlayable(dspTime);
-                if (m_State == PlaybackState.Starting)
-                {
-                    m_HasStarted = true;
-                    m_State = PlaybackState.Playing;
-                }
+                m_HasStarted = true;
+                m_State = PlaybackState.Playing;
             }
-            else if (m_State == PlaybackState.Playing)
+
+            if (m_State == PlaybackState.Playing)
             {
                 double dt = Math.Max(0.0, dspTime - m_LastDspTime);
                 m_ElapsedTime += dt;
@@ -928,6 +954,11 @@ namespace Unbound.Runtime
 
         void CheckTimeAndSchedulePlayable(double dspTime)
         {
+            if (!double.IsFinite(m_NextTriggerTime))
+            {
+                Stop();
+                return;
+            }
             int scheduled = 0;
             while (scheduled < MaxTriggersPerUpdate)
             {
@@ -936,7 +967,7 @@ namespace Unbound.Runtime
                     bool autoInfinite = m_Container.m_TriggerMode == AudioRandomContainerTriggerMode.Automatic
                         && m_Container.m_LoopMode == AudioRandomContainerLoopMode.Infinite;
                     if (!autoInfinite && !m_Source.m_Loop) return;
-                    if (m_Source.m_Loop && !m_Container.TimeSettingsAreValidForInfiniteLoop())
+                    if ((m_Source.m_Loop || autoInfinite) && !m_Container.TimeSettingsAreValidForInfiniteLoop())
                     {
                         Debug.LogWarning(InfinitePulseStopWarning, m_Source);
                         Stop();
@@ -954,6 +985,11 @@ namespace Unbound.Runtime
                 }
 
                 double deltaUntilNext = m_NextTriggerTime - m_ElapsedTime;
+                if (!double.IsFinite(deltaUntilNext))
+                {
+                    Stop();
+                    return;
+                }
                 if (deltaUntilNext > ScheduleLookaheadSeconds) return;
 
                 if (!SelectNext(out var element, out float volumeOffsetDb, out float pitchOffsetCents))
@@ -1085,16 +1121,25 @@ namespace Unbound.Runtime
             }
             if (m_CandidateScratch.Length < validCount)
                 m_CandidateScratch = new int[validCount];
+            if (m_BlockedGen.Length < validCount)
+                m_BlockedGen = new int[validCount];
+
+            if (m_BlockedEpoch == int.MaxValue)
+            {
+                Array.Clear(m_BlockedGen, 0, m_BlockedGen.Length);
+                m_BlockedEpoch = 0;
+            }
+            int epoch = ++m_BlockedEpoch;
+            for (int h = 0; h < historyLen; h++)
+            {
+                int idx = history[h];
+                if ((uint)idx < (uint)validCount) m_BlockedGen[idx] = epoch;
+            }
 
             int candidateCount = 0;
             for (int i = 0; i < validCount; i++)
             {
-                bool blocked = false;
-                for (int h = 0; h < historyLen; h++)
-                {
-                    if (history[h] == i) { blocked = true; break; }
-                }
-                if (!blocked) m_CandidateScratch[candidateCount++] = i;
+                if (m_BlockedGen[i] != epoch) m_CandidateScratch[candidateCount++] = i;
             }
             int picked = candidateCount > 0
                 ? m_CandidateScratch[(int)(NextRandomU32() % (uint)candidateCount)]
