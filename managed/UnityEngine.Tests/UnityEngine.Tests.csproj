@@ -40,6 +40,9 @@
     <UnboundJobsFile Condition="$([MSBuild]::IsOSPlatform('OSX'))">libunbound_jobs.dylib</UnboundJobsFile>
     <UnboundJobsFile Condition="$([MSBuild]::IsOSPlatform('Linux'))">libunbound_jobs.so</UnboundJobsFile>
     <UnboundJobsFile Condition="'$(UnboundJobsFile)' == ''">unbound_jobs.dll</UnboundJobsFile>
+    <UnboundWorldFile Condition="$([MSBuild]::IsOSPlatform('OSX'))">libunbound_world.dylib</UnboundWorldFile>
+    <UnboundWorldFile Condition="$([MSBuild]::IsOSPlatform('Linux'))">libunbound_world.so</UnboundWorldFile>
+    <UnboundWorldFile Condition="'$(UnboundWorldFile)' == ''">unbound_world.dll</UnboundWorldFile>
   </PropertyGroup>
   <Target Name="UnboundLocateNativeLibraries" BeforeTargets="AssignTargetPaths">
     <Exec Condition="'$(UnboundNativeDir)' == ''" Command="python3 tools/build.py --cache none --print-env"
@@ -71,12 +74,18 @@
       <UnboundJobsLibrary Condition="Exists('$(UnboundJobsBuilt)')">$(UnboundJobsBuilt)</UnboundJobsLibrary>
       <UnboundJobsLibrary Condition="Exists('$(UnboundJobsPlain)') and ('$(UnboundJobsLibrary)' == '' or
           $([System.IO.File]::GetLastWriteTime('$(UnboundJobsPlain)').Ticks) &gt; $([System.IO.File]::GetLastWriteTime('$(UnboundJobsLibrary)').Ticks))">$(UnboundJobsPlain)</UnboundJobsLibrary>
+      <UnboundWorldBuilt>$(UnboundTargetOfNative)/build/release/deps/$(UnboundWorldFile)</UnboundWorldBuilt>
+      <UnboundWorldPlain>$(UnboundTargetOfNative)/release/deps/$(UnboundWorldFile)</UnboundWorldPlain>
+      <UnboundWorldLibrary Condition="Exists('$(UnboundWorldBuilt)')">$(UnboundWorldBuilt)</UnboundWorldLibrary>
+      <UnboundWorldLibrary Condition="Exists('$(UnboundWorldPlain)') and ('$(UnboundWorldLibrary)' == '' or
+          $([System.IO.File]::GetLastWriteTime('$(UnboundWorldPlain)').Ticks) &gt; $([System.IO.File]::GetLastWriteTime('$(UnboundWorldLibrary)').Ticks))">$(UnboundWorldPlain)</UnboundWorldLibrary>
     </PropertyGroup>
     <Error Condition="'$(UnboundJobsLibrary)' == ''"
            Text="UnityEngine.Tests needs the job system's $(UnboundJobsFile), found in neither $(UnboundJobsBuilt) nor $(UnboundJobsPlain): build it with `python3 tools/build.py -- build --release --locked -p unbound`." />
     <ItemGroup>
       <None Include="$(UnboundNativeLibrary)" CopyToOutputDirectory="Always" Link="$(UnboundNativeFile)" />
       <None Include="$(UnboundJobsLibrary)" CopyToOutputDirectory="Always" Link="$(UnboundJobsFile)" />
+      <None Include="$(UnboundWorldLibrary)" Condition="'$(UnboundWorldLibrary)' != ''" CopyToOutputDirectory="Always" Link="$(UnboundWorldFile)" />
     </ItemGroup>
   </Target>
   <ItemGroup>

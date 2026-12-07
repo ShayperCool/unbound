@@ -4996,6 +4996,7 @@ dependencies = [
  "unbound-jobs",
  "unbound-project",
  "unbound-scene",
+ "unbound-world",
  "unbound-yaml",
  "walkdir",
 ]

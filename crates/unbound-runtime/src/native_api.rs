@@ -130,7 +130,8 @@ use std::ffi::c_void;
 /// 111: camera command flag `CLIP_PLANES` (bit 9) carries explicit `[near, far]` clip planes for `_ProjectionParams` and `_ZBufferParams`.
 /// 112: alpha-channel texture copy (`CopyTextureAlpha` opcode 43) for Metal `Alpha8` `Graphics.ConvertTexture`.
 /// 113: `StateOverride` carries `RasterState.conservative`, and `gpu_shader_caps` exposes live geometry/tessellation/conservative-raster support.
-pub const NATIVE_API_VERSION: u32 = 113;
+/// 114: `world_api`, the native transform hierarchy SoA core (`unbound_world::ffi::WorldApi`).
+pub const NATIVE_API_VERSION: u32 = 114;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -485,6 +486,9 @@ pub struct NativeApi {
     /// Bitmask of live GPU capabilities: bit 0 geometry shaders, bit 1 tessellation shaders,
     /// bit 2 conservative rasterization, bit 31 set once a GPU backend has initialized.
     pub gpu_shader_caps: extern "C" fn() -> u32,
+    // Version 114: native SoA world core (`unbound-world`).
+    /// The native world's table (`unbound_world::ffi::WorldApi`, managed `WorldApi`).
+    pub world_api: extern "C" fn() -> *const c_void,
 }
 
 pub fn api() -> NativeApi {
@@ -568,6 +572,7 @@ pub fn api() -> NativeApi {
         gpu_frame_time_ns,
         graphics_fence_completed,
         gpu_shader_caps,
+        world_api,
     }
 }
 
@@ -1818,6 +1823,10 @@ extern "C" fn external_texture(
 
 extern "C" fn jobs_api() -> *const c_void {
     std::ptr::from_ref(unbound_jobs::ffi::api()).cast()
+}
+
+extern "C" fn world_api() -> *const c_void {
+    std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 
 extern "C" fn audio_set_callback(callback: Option<Callback>) {

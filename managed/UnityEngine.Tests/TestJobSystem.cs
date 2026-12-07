@@ -18,6 +18,15 @@ namespace UnityEngine.Tests
             var library = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, file));
             var table = (delegate* unmanaged<void*>)NativeLibrary.GetExport(library, "unbound_jobs_api");
             JobSystem.Install(table());
+
+            string worldFile = OperatingSystem.IsMacOS() ? "libunbound_world.dylib" : OperatingSystem.IsWindows() ? "unbound_world.dll" : "libunbound_world.so";
+            string worldPath = Path.Combine(AppContext.BaseDirectory, worldFile);
+            if (File.Exists(worldPath))
+            {
+                var worldLib = NativeLibrary.Load(worldPath);
+                var worldTable = (delegate* unmanaged<void*>)NativeLibrary.GetExport(worldLib, "unbound_world_api");
+                Unbound.Runtime.TransformWorldNative.Install(worldTable());
+            }
         }
     }
 }

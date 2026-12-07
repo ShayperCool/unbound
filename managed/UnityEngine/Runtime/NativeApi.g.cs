@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 113;
+        internal const uint CurrentVersion = 114;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -291,5 +291,7 @@ namespace Unbound.Runtime
         /// bit 2 conservative rasterization, bit 31 set once a GPU backend has initialized.
         /// </summary>
         internal delegate* unmanaged<uint> GpuShaderCaps;
+        /// <summary>The native world's table (`unbound_world::ffi::WorldApi`, managed `WorldApi`).</summary>
+        internal delegate* unmanaged<void*> WorldApi;
     }
 }

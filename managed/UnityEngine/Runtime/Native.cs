@@ -51,6 +51,7 @@ namespace Unbound.Runtime
             s_Api = *api;
             s_Ready = true;
             if (s_Api.JobsApi != null) Jobs.JobSystem.Install(s_Api.JobsApi());
+            if (s_Api.WorldApi != null) TransformWorldNative.Install(s_Api.WorldApi());
             // Scene and prefab instances of ScriptedImporter prefabs expand from documents this writes.
             if (s_Api.SetDocumentSource != null) s_Api.SetDocumentSource(&ImportedPrefabDocuments.Write);
         }
