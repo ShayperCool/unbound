@@ -30,13 +30,13 @@ references. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
 ## Feature parity
 
-Each feature is checked against the Unity 6000.0.71f1 Editor by 750 probe projects in
-`tests/projects/` (2,201 suite checks across Linux OpenGL Core/Vulkan and macOS Apple Silicon
-Metal). **[x]** means parity: the probe matches the Editor's reference, apart from small residuals
-the gap map lists. **[ ] 🚧** means it works in part, and some measured or listed cases are still
-open. **[ ]** means it has not started or is only a stub. The open details are in
-[docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) and the work order in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+Each feature is checked against the Unity 6000.0.71f1 Editor by 747 Editor-referenced probe
+projects in `tests/projects/` (1,454 Linux suite steps including 1,188 comparison checks, plus
+macOS Apple Silicon Metal references). **[x]** means parity: the probe matches the Editor's
+reference, apart from small residuals the gap map lists. **[ ] 🚧** means it works in part, and
+some measured or listed cases are still open. **[ ]** means it has not started or is only a stub.
+The open details are in [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) and the work order
+in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 - [ ] 🚧 **Pipeline**
   - [x] Script assembly graph and compilation (188 package assemblies match the Editor's)
@@ -79,7 +79,7 @@ open. **[ ]** means it has not started or is only a stub. The open details are i
   - [x] Projectors, replacement shaders, reflection probes, Deferred and Vertex Lit, halos, flares
   - [x] Baked lighting: lightmaps, light probes (incl. per-scene and `LightProbesQuery`), skybox
     ambient, Shadowmask mixing
-  - [x] Texture mipmap limit, `TextureMipmapLimitGroups`, and mipmap streaming
+  - [x] Texture mipmap limit, `TextureMipmapLimitGroups`, and mipmap streaming API/budgets
   - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): atlas layout, filters, denoising, ambient
     occlusion, soft and area lights, cookies, directional maps; some settings are still refused with
     a notice
@@ -95,7 +95,7 @@ open. **[ ]** means it has not started or is only a stub. The open details are i
     lighting scenarios, streaming; Linux OpenGL Core and macOS Metal)
   - [ ] 🚧 BatchRendererGroup / GPU Resident Drawer (Linux OpenGL Core/Vulkan and macOS Metal; a few
     unmeasured cases such as material filters and LOD cross-fades remain)
-  - [ ] 🚧 VFX Graph: simulation, all output kinds (quad, mesh, strip, point, line, cube, decal),
+  - [ ] 🚧 VFX Graph: simulation, quad, mesh, strip, point, line, cube and URP decal outputs,
     motion vectors, lit outputs with Light Probes and APV (Linux OpenGL Core and macOS Metal), graph
     files saved as the Editor saves them; a few unmeasured cases left
   - [ ] HDRP
@@ -128,8 +128,9 @@ open. **[ ]** means it has not started or is only a stub. The open details are i
     voxel-cache scheduling)
   - [x] Particle System jobs (`IJobParticleSystem*`, `OnParticleUpdateJobScheduled`)
   - [x] Wind zones on particles
-  - [ ] 🚧 `ParticleSystemForceField` (scene/prefab deserialization and basic Box fields done;
-    imported vector fields and other shapes/curves still open)
+  - [ ] 🚧 `ParticleSystemForceField` (shapes, rotation, scene/prefab deserialization and basic Box
+    `Texture3D` vector fields done; imported vector field assets and other vector-field shapes/curves
+    still open)
 - [ ] 🚧 **Navigation**
   - [x] NavMesh data, queries and runtime builds
   - [x] NavMeshAgent, local avoidance, NavMeshObstacle shapes/carving, and off-mesh links
@@ -175,14 +176,14 @@ open. **[ ]** means it has not started or is only a stub. The open details are i
     virtual project clone launches on Linux and macOS; no Editor reference for MPPM)
 - [ ] 🚧 **Editor API in Play mode**
   - [x] Undo, Selection, EditorSceneManager, compilation queries, `ShaderUtil`, `SerializedProperty`
-    `.Array`, `PackageManager.Client.SearchAll`, offline `EditorServices` (consent, crash metadata,
-    analytics)
+    `.Array`, offline `PackageManager.Client.SearchAll`, offline `EditorServices` (consent, crash
+    metadata, analytics)
   - [x] Editor UI API: IMGUI editors and fields, property drawers, TreeView, ReorderableList, and UI
     Toolkit `InspectorElement` / `BindingExtensions`
   - [x] ProjectSettings assets as the Editor's objects, saved as it saves them
   - [x] Test Framework (`unbound test`)
-  - [x] Project files (`.meta`, package lock, scenes, build settings, prefabs, VFX graphs) written as
-    the Editor writes them
+  - [x] Project files (`.meta`, package lock, build settings, VFX graphs, and core scene/prefab
+    saves) written as the Editor writes them
   - [x] Enter Play Mode options (no domain or scene reload), `RequestScriptReload` (with
     `SessionState` persistence), and measured built-in `ExecuteMenuItem` commands
   - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
