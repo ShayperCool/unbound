@@ -66,18 +66,14 @@ first texture, so distant blades lost their edges (the differences once taken fo
 terrains' checker, which matches).
 
 Suite gate (6000.0.71f1, Linux GPU, two identical runs of 2026-11-17): `compare_images.py --gate image-residuals.json` holds each of the eleven images to
-its recorded pixel count and largest difference: six texture-grass images differ by one level
-over part of their blades and in isolated pixels at the edges of distant blades (382 to 9525
-pixels, up to 139/255; 4215 to 10523 before the details' colours were quantized in bytes, the
-atlas laid out as the Editor's and the waving tint made linear once, Q553; the quads' and painted
-slabs' vertex colours were checked by rendering them in the Editor; `Tilted`'s atlas is
-compressed in the Editor, not in Unbound), `Textured` in 97 pixels up to 56/255 (its Grass-mode
-slabs drawn with the grass shader since Q553: 570 up to 194 before), `Waving1` and `Waving30` in
-4598 and 4611 pixels, one or two levels apart in colour over the waving details and up to 68/255
-at the faded far edge (not traced), `Refusals` in one pixel by one level (its slab meshes drawn
-in the Grass render mode take the terrain's normal at every vertex and the grass shader, as the
-Editor draws them, since Q533 and Q553; they differed in 2153 pixels up to 133/255), `Instanced` within 1/255. Any other difference
-fails.
+its recorded pixel count and largest difference. Switching terrain patch mesh vertex normals from
+linear border extrapolation to neighbor-respecting clamped Sobel (`TerrainPatches.PatchVertexNormal`)
+removed the outer-cell shading bands across every non-flat terrain: four images (`Refusals`,
+`DensityCounts`, `Tilted`, `Waving30`) are now byte-exact (0 differing pixels, withdrawn from
+`image-residuals.json`), and the remaining seven total 18 pixels across 633,600 (`Counts` 1/1,
+`DensityCoverage` 1/1, `Instanced` 1/1, `Coverage` 1/10, `Coloured` 1/31, `Textured` 5/56 at
+point-filtered checker and blade edges, `Waving1` 8/1 on one waving checker slab and one distant
+blade edge; down from 21,994 non-zero pixels across 10 images). Any other difference fails.
 
 ## Metal (macOS)
 
