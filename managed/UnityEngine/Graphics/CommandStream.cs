@@ -992,6 +992,7 @@ namespace Unbound.Runtime
             int count = data.Length * 4;
             U32(4);
             U32((uint)count);
+            if (count == 0) return;
             int bytes = count * 4;
             Reserve(bytes);
             fixed (byte* dst = &s_Buffer[s_Length])

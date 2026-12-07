@@ -359,7 +359,7 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e, renderer); }
             }
             // Graphics.DrawMesh draws that cast shadows.
-            var camDistances = Compat.RenderingMeasured ? context.LayerCullDistances : null;
+            var camDistances = Compat.RenderingMeasured ? context.LayerCullDistanceSpan : ReadOnlySpan<float>.Empty;
             bool spherical = Compat.RenderingMeasured && context.LayerCullSpherical;
             foreach (var item in s_Queued)
             {

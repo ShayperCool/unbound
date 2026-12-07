@@ -42,10 +42,10 @@ namespace Unbound.Runtime
         /// combine <see cref="Camera.layerCullDistances"/> and <see cref="Light.layerShadowCullDistances"/>
         /// by taking the smaller of any nonzero entries, while spot and point lights use only the
         /// camera's distances.</summary>
-        internal static float EffectiveLayerDistance(float[] cameraDistances, Light light, int layer)
+        internal static float EffectiveLayerDistance(ReadOnlySpan<float> cameraDistances, Light light, int layer)
         {
             if ((uint)layer >= 32u) return 0f;
-            float camD = cameraDistances != null && layer < cameraDistances.Length ? cameraDistances[layer] : 0f;
+            float camD = layer < cameraDistances.Length ? cameraDistances[layer] : 0f;
             float lightD = light != null && light.type == LightType.Directional && light.m_LayerShadowCullDistances != null
                 ? light.m_LayerShadowCullDistances[layer]
                 : 0f;
@@ -60,7 +60,7 @@ namespace Unbound.Runtime
         /// <c>d * d</c>, while planar culling tests the AABB extent against the camera forward plane
         /// at distance <c>d</c>. Uses negated greater-than so an effective <c>NaN</c> distance does
         /// not cull casters (measured: <c>nanLightDist</c> vs <c>nanCamDist</c>).</summary>
-        internal static bool WithinLayerDistance(float[] cameraDistances, bool spherical, Light light, int layer, in Bounds bounds, Vector3 camPos, Vector3 camForward)
+        internal static bool WithinLayerDistance(ReadOnlySpan<float> cameraDistances, bool spherical, Light light, int layer, in Bounds bounds, Vector3 camPos, Vector3 camForward)
         {
             float d = EffectiveLayerDistance(cameraDistances, light, layer);
             if (d == 0f) return true;

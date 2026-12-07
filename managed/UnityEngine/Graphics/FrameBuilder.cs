@@ -17,6 +17,12 @@ namespace Unbound.Runtime
     /// </summary>
     internal static partial class FrameBuilder
     {
+        [System.Runtime.CompilerServices.InlineArray(32)]
+        internal struct LayerCullDistances32
+        {
+            float m_Element0;
+        }
+
         internal sealed class CameraContext
         {
             internal Camera Camera;
@@ -40,10 +46,27 @@ namespace Unbound.Runtime
             internal float FieldOfView;
             internal Matrix4x4 CameraToWorld;
             internal int CullingMask;
-            internal float[] LayerCullDistances;
+            internal LayerCullDistances32 LayerCullDistances;
+            internal int LayerCullDistanceCount;
             internal bool LayerCullSpherical;
             internal LODGroup.CameraLodParams LodParams;
             internal Vector3 FarRay0, FarRay1, FarRay2, FarRay3;
+
+            internal ReadOnlySpan<float> LayerCullDistanceSpan =>
+                ((ReadOnlySpan<float>)LayerCullDistances).Slice(0, LayerCullDistanceCount);
+
+            /// <summary>Captures the camera's culling mask, per-layer cull distance values, and
+            /// LOD parameters into the context (copying <see cref="Camera.layerCullDistances"/> by
+            /// value so later in-place edits cannot desynchronize shadow casters).</summary>
+            internal void SnapshotCulling(Camera camera)
+            {
+                CullingMask = camera.cullingMask;
+                LayerCullSpherical = camera.layerCullSpherical;
+                var distances = camera.layerCullDistances;
+                LayerCullDistanceCount = distances != null ? Math.Min(distances.Length, 32) : 0;
+                for (int i = 0; i < LayerCullDistanceCount; i++) LayerCullDistances[i] = distances[i];
+                LodParams = LODGroup.CameraLodParams.For(camera, Position);
+            }
             /// <summary>How draws sort by distance: from the camera, along its view, or along
             /// <see cref="Axis"/> (the camera's transparency sort mode, else the project's).</summary>
             internal DistanceMetric Metric;
@@ -411,14 +434,14 @@ namespace Unbound.Runtime
         /// culling frustum (<c>Camera.cullingMatrix</c>) and lie within its layer's cull distance
         /// (<c>layerCullDistances</c>, along the view or, with <c>layerCullSpherical</c>, from the
         /// camera). Shadow casters are culled against the camera's frustum swept away from the light.</summary>
-        internal readonly struct Culler
+        internal readonly ref struct Culler
         {
             readonly Matrix4x4 m_Matrix;
             readonly Vector3 m_Position, m_Forward;
-            readonly float[] m_Distances;
+            readonly ReadOnlySpan<float> m_Distances;
             readonly bool m_Spherical;
 
-            Culler(Matrix4x4 matrix, Vector3 position, Vector3 forward, float[] distances, bool spherical)
+            Culler(Matrix4x4 matrix, Vector3 position, Vector3 forward, ReadOnlySpan<float> distances, bool spherical)
             {
                 m_Matrix = matrix;
                 m_Position = position;
@@ -434,7 +457,7 @@ namespace Unbound.Runtime
                 new Culler(camera.projectionMatrix * camera.worldToCameraMatrix, position, forward, camera.layerCullDistances, camera.layerCullSpherical);
 
             internal static Culler ForContext(CameraContext context) =>
-                new Culler(context.Projection * context.View, context.Position, context.Forward, context.LayerCullDistances, context.LayerCullSpherical);
+                new Culler(context.Projection * context.View, context.Position, context.Forward, context.LayerCullDistanceSpan, context.LayerCullSpherical);
 
             /// <summary>Renderers whose bounds are those Unity culls with (mesh, sprite and line
             /// renderers, tests/projects/animatorapi bounds.line.*, and an effect's renderer: its
@@ -459,7 +482,7 @@ namespace Unbound.Runtime
             bool WithinLayerDistance(Renderer renderer, Bounds bounds)
             {
                 int layer = renderer.m_GameObject.m_Layer;
-                float limit = m_Distances != null && layer < m_Distances.Length ? m_Distances[layer] : 0f;
+                float limit = layer < m_Distances.Length ? m_Distances[layer] : 0f;
                 if (Compat.RenderingMeasured)
                 {
                     if (limit == 0f) return true;
@@ -1006,13 +1029,10 @@ namespace Unbound.Runtime
                 FarClip = camera.farClipPlane,
                 FieldOfView = camera.fieldOfView,
                 CameraToWorld = camera.cameraToWorldMatrix,
-                CullingMask = camera.cullingMask,
-                LayerCullDistances = camera.layerCullDistances,
-                LayerCullSpherical = camera.layerCullSpherical,
-                LodParams = LODGroup.CameraLodParams.For(camera, t.position),
                 HasClipPlanes = !camera.HasCustomProjection,
                 HasExactCullingClips = !camera.HasCustomProjection && !camera.HasCustomWorldToCamera,
             };
+            context.SnapshotCulling(camera);
             ComputeFarPlaneRays(camera, context.Projection, out context.FarRay0, out context.FarRay1, out context.FarRay2, out context.FarRay3);
             context.SortLike(camera);
             return context;
@@ -1826,16 +1846,20 @@ namespace Unbound.Runtime
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
                 var context = CullCamera(camera);
+                // Refresh culling inputs after OnWillRenderObject so the regular draw list and
+                // later shadow-caster collection share the exact same mask, layer distances, and LODs
+                // while staying immune to OnPreRender mutations.
+                context.SnapshotCulling(camera);
                 s_Items.Clear();
-                int mask = camera.cullingMask;
-                var culling = Culler.ForCamera(camera, context.Position, context.Forward);
+                int mask = context.CullingMask;
+                var culling = Culler.ForContext(context);
                 s_Visible.Clear();
                 foreach (var renderer in RenderRegistry.Renderers)
                 {
                     if (!renderer || renderer.forceRenderingOff) continue;
                     var go = renderer.m_GameObject;
                     if ((mask & (1 << go.m_Layer)) == 0) continue;
-                    if (!LODGroup.Drawn(renderer, camera, context.Position)) continue;
+                    if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
                     // Culled renderers are not visible (isVisible, OnBecameVisible during the
                     // camera's culling: measured, tests/projects/messages); ShadowsOnly ones are
                     // only shadow casters. Renderers whose bounds Unbound only approximates are

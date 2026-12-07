@@ -555,21 +555,39 @@ namespace UnityEngine.Tests
 
                 var ctx90 = FrameBuilder.ContextOf(cam);
 
-                // Mutate live FOV as OnPreRender might do: caster collection using ctx90 must keep
-                // both the 90° frustum caster and the 90° LOD1 renderer.
+                // Mutate live FOV and in-place layerCullDistances as OnPreRender might do: caster
+                // collection using ctx90 must keep the 90° frustum caster (unaffected by in-place
+                // distance edits) and the 90° LOD1 renderer.
                 cam.fieldOfView = 30f;
+                cam.layerCullDistances[0] = 1f;
 
                 FrameBuilder.CollectCasters(dir, ctx90);
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
 
-                // Control: a context snapshotted at 30° FOV rejects the edge caster and picks LOD0.
+                // Control 1: a fresh snapshot with layerCullDistances[0] = 1f rejects all casters at z = 5.
+                var ctxShortDist = FrameBuilder.ContextOf(cam);
+                FrameBuilder.CollectCasters(dir, ctxShortDist);
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+
+                // Control 2: restoring layerCullDistances[0] = 0f at 30° FOV rejects the edge caster and picks LOD0.
+                cam.layerCullDistances[0] = 0f;
                 var ctx30 = FrameBuilder.ContextOf(cam);
                 FrameBuilder.CollectCasters(dir, ctx30);
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+
+                // Control 3: refreshing culling state after OnWillRenderObject removes a layer from
+                // cullingMask drops casters on that layer so draw list and shadow casters stay aligned.
+                frustumGo.layer = 8;
+                cam.cullingMask &= ~(1 << 8);
+                ctx90.SnapshotCulling(cam);
+                FrameBuilder.CollectCasters(dir, ctx90);
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
             }
             finally
             {
@@ -585,6 +603,33 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(frustumGo);
                 Object.DestroyImmediate(dirGo);
                 Object.DestroyImmediate(camGo);
+            }
+        }
+
+        [Fact]
+        public void EmptyVector4ArraySerializesAtExactBufferBoundaryWithoutThrowing()
+        {
+            var savedStream = GfxStream.Current;
+            try
+            {
+                GfxStream.Flush();
+                int propId = Shader.PropertyToID("_EmptyVec4Control");
+                var props = new Dictionary<int, object> { [propId] = Array.Empty<Vector4>() };
+                // Emit enough draws to cross power-of-two buffer boundaries, including an empty
+                // Vector4[] landing right at the end of GfxStream's backing buffer.
+                int start = GfxStream.RecordedLength;
+                for (int i = 0; i < 64; i++)
+                    GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                byte[] stream = GfxStream.CopyForTests(start);
+                var draws = ParseDraws(stream);
+                Assert.Equal(64, draws.Count);
+                Assert.Contains("_EmptyVec4Control", draws[0].Props);
+                Assert.Contains("_EmptyVec4Control", draws[63].Props);
+            }
+            finally
+            {
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
             }
         }
 
