@@ -30,18 +30,128 @@ namespace UnityEngine
         /// Unity 6000.0.71f1 Editor, tests/projects/lightprobes async-perscene.jsonl).</summary>
         internal const float DuplicateDistance = 0.05f;
         const float DuplicateDistanceSquared = DuplicateDistance * DuplicateDistance;
+        const int SpatialHashThreshold = 64;
+        const double SpatialCellSize = 0.050001;
+        const float SpatialCoordLimit = 1e14f;
+
+        static bool TrySpatialCell(Vector3 p, out (long X, long Y, long Z) cell)
+        {
+            if (float.IsFinite(p.x) && float.IsFinite(p.y) && float.IsFinite(p.z)
+                && MathF.Abs(p.x) < SpatialCoordLimit
+                && MathF.Abs(p.y) < SpatialCoordLimit
+                && MathF.Abs(p.z) < SpatialCoordLimit)
+            {
+                cell = ((long)Math.Floor((double)p.x / SpatialCellSize),
+                        (long)Math.Floor((double)p.y / SpatialCellSize),
+                        (long)Math.Floor((double)p.z / SpatialCellSize));
+                return true;
+            }
+            cell = default;
+            return false;
+        }
+
+        static void SpatialInsert(Dictionary<(long, long, long), List<int>> grid, List<int> overflow, Vector3 p, int index)
+        {
+            if (TrySpatialCell(p, out var cell))
+            {
+                if (!grid.TryGetValue(cell, out var bucket)) grid[cell] = bucket = new List<int>(4);
+                bucket.Add(index);
+            }
+            else
+            {
+                overflow.Add(index);
+            }
+        }
+
+        static int SpatialFindFirstWithin(Dictionary<(long, long, long), List<int>> grid, List<int> overflow,
+            IReadOnlyList<Vector3> existing, Vector3 p, int limit)
+        {
+            int best = int.MaxValue;
+            if (TrySpatialCell(p, out var cell))
+            {
+                for (long dx = -1; dx <= 1; dx++)
+                for (long dy = -1; dy <= 1; dy++)
+                for (long dz = -1; dz <= 1; dz++)
+                {
+                    if (!grid.TryGetValue((cell.X + dx, cell.Y + dy, cell.Z + dz), out var bucket)) continue;
+                    for (int k = 0; k < bucket.Count; k++)
+                    {
+                        int j = bucket[k];
+                        if (j >= limit || j >= best) continue;
+                        if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) best = j;
+                    }
+                }
+            }
+            for (int k = 0; k < overflow.Count; k++)
+            {
+                int j = overflow[k];
+                if (j >= limit || j >= best) continue;
+                if ((existing[j] - p).sqrMagnitude < DuplicateDistanceSquared) best = j;
+            }
+            return best == int.MaxValue ? -1 : best;
+        }
 
         /// <summary>Whether any pair of positions lies strictly closer than
         /// <see cref="DuplicateDistance"/>.</summary>
         internal static bool HasDuplicatePositions(Vector3[] positions)
         {
+            if (positions == null || positions.Length < 2) return false;
+            if (positions.Length <= SpatialHashThreshold)
+            {
+                for (int i = 0; i < positions.Length; i++)
+                {
+                    Vector3 pi = positions[i];
+                    for (int j = i + 1; j < positions.Length; j++)
+                        if ((positions[j] - pi).sqrMagnitude < DuplicateDistanceSquared) return true;
+                }
+                return false;
+            }
+            var grid = new Dictionary<(long, long, long), List<int>>(positions.Length);
+            var overflow = new List<int>();
             for (int i = 0; i < positions.Length; i++)
             {
                 Vector3 pi = positions[i];
-                for (int j = i + 1; j < positions.Length; j++)
-                    if ((positions[j] - pi).sqrMagnitude < DuplicateDistanceSquared) return true;
+                if (SpatialFindFirstWithin(grid, overflow, positions, pi, i) >= 0) return true;
+                SpatialInsert(grid, overflow, pi, i);
             }
             return false;
+        }
+
+        /// <summary>Removes positions strictly closer than <see cref="DuplicateDistance"/> to any
+        /// earlier input position (including discarded ones), preserving input order (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/lightprobes geometry.jsonl).</summary>
+        internal static Vector3[] RemoveDuplicatePositions(Vector3[] positions)
+        {
+            if (positions == null || positions.Length == 0) return Array.Empty<Vector3>();
+            var kept = new List<Vector3>(positions.Length);
+            if (positions.Length <= SpatialHashThreshold)
+            {
+                for (int i = 0; i < positions.Length; i++)
+                {
+                    Vector3 pi = positions[i];
+                    bool dup = false;
+                    for (int j = 0; j < i; j++)
+                    {
+                        if ((positions[j] - pi).sqrMagnitude < DuplicateDistanceSquared)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) kept.Add(pi);
+                }
+                return kept.ToArray();
+            }
+            var grid = new Dictionary<(long, long, long), List<int>>(positions.Length);
+            var overflow = new List<int>();
+            for (int i = 0; i < positions.Length; i++)
+            {
+                Vector3 pi = positions[i];
+                if (SpatialFindFirstWithin(grid, overflow, positions, pi, i) < 0)
+                    kept.Add(pi);
+                SpatialInsert(grid, overflow, pi, i);
+            }
+            return kept.ToArray();
         }
 
         internal static ProbeSet Combine(List<ProbeSet> sets, bool deduplicate = false)
@@ -50,6 +160,11 @@ namespace UnityEngine
             var probes = new List<SphericalHarmonicsL2>();
             var occlusion = new List<Vector4>();
             var occlusionChannels = new List<byte>();
+            int totalInput = 0;
+            for (int s = 0; s < sets.Count; s++) totalInput += sets[s].Positions.Length;
+            bool useSpatial = deduplicate && totalInput > SpatialHashThreshold;
+            var grid = useSpatial ? new Dictionary<(long, long, long), List<int>>(totalInput) : null;
+            var overflow = useSpatial ? new List<int>() : null;
             for (int s = 0; s < sets.Count; s++)
             {
                 var set = sets[s];
@@ -64,12 +179,19 @@ namespace UnityEngine
                     if (deduplicate && existingCount > 0)
                     {
                         int dup = -1;
-                        for (int j = 0; j < existingCount; j++)
+                        if (useSpatial)
                         {
-                            if ((positions[j] - pos).sqrMagnitude < DuplicateDistanceSquared)
+                            dup = SpatialFindFirstWithin(grid, overflow, positions, pos, existingCount);
+                        }
+                        else
+                        {
+                            for (int j = 0; j < existingCount; j++)
                             {
-                                dup = j;
-                                break;
+                                if ((positions[j] - pos).sqrMagnitude < DuplicateDistanceSquared)
+                                {
+                                    dup = j;
+                                    break;
+                                }
                             }
                         }
                         if (dup >= 0)
@@ -80,10 +202,12 @@ namespace UnityEngine
                             continue;
                         }
                     }
+                    int newIndex = positions.Count;
                     positions.Add(pos);
                     probes.Add(sh);
                     occlusion.Add(occ);
                     occlusionChannels.Add(ch);
+                    if (useSpatial) SpatialInsert(grid, overflow, pos, newIndex);
                 }
             }
             // A combination with any baked set reports every probe, zeros for realtime-only sets

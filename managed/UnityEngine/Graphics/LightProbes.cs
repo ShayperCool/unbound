@@ -176,6 +176,11 @@ namespace UnityEngine
             }
             if (Cells.Length == 0)
             {
+                if (Compat.LightProbesRuntimeMeasured)
+                {
+                    cell = -1;
+                    return false;
+                }
                 int nearest = Nearest(p);
                 sh = Probes[nearest];
                 occlusion = OcclusionOf(nearest);
@@ -395,7 +400,7 @@ namespace UnityEngine
                 if (best == double.MaxValue) best = Math.Max(r0, Math.Max(r1, r2));
                 return (float)best;
             }
-            if (MathF.Abs(c0) > 1e-5f)
+            if (MathF.Abs(c0) >= 1e-5f)
             {
                 float d = c1 * c1 - 4f * c0 * c2;
                 return d >= 0f ? (MathF.Sqrt(d) - c1) * (0.5f / c0) : 0f;
@@ -996,9 +1001,9 @@ namespace UnityEngine
         /// tetrahedralized together.</summary>
         static void Retetrahedralize()
         {
-            ClearPendingAsync();
             if (!Compat.LightProbesRuntimeMeasured)
             {
+                ClearPendingAsync();
                 var current = LightmapSettings.lightProbes;
                 if (current == null) return;
                 if (s_Scenes.Count == 0 || (s_Scenes.Count == 1 && s_Scenes[0].Probes == current && !current.m_PositionsDirty))
