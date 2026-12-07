@@ -296,6 +296,38 @@ namespace Unbound.Tests
             Assert.Contains("references.RefIds[].data.payloadValue", consumed);
             Assert.DoesNotContain("references.RefIds[].data.unused", consumed);
         }
+
+        class OverlaidStructScript : MonoBehaviour
+        {
+            [UnityEngine.Serialization.FormerlySerializedAs("oldOffset")] public Vector3 offset;
+            [UnityEngine.Serialization.FormerlySerializedAs("oldBox")] public Bounds box;
+        }
+
+        [Fact]
+        public void FormerlySerializedAsOverlaidStructMarksSubfieldsRead()
+        {
+            var body = UnityYaml.Parse(
+                "--- !u!114 &1\nMonoBehaviour:\n"
+                + "  offset: {x: 1, y: 2, z: 3, extra: 4}\n"
+                + "  oldOffset: {x: 9}\n"
+                + "  box:\n    m_Center: {x: 0, y: 1, z: 2}\n    m_Extent: {x: 3, y: 4, z: 5}\n"
+                + "  oldBox:\n    m_Center: {y: 8}\n"
+            ).Single().Body;
+            FieldCoverage.Track(body);
+            new YamlReader(null).ScanScriptObject(typeof(OverlaidStructScript), body);
+            var consumed = new List<string>();
+            FieldCoverage.Leaves(body, "", consumed);
+            Assert.Contains("oldOffset.x", consumed);
+            Assert.Contains("offset.y", consumed);
+            Assert.Contains("offset.z", consumed);
+            Assert.DoesNotContain("offset.extra", consumed);
+            Assert.Contains("box.m_Center.x", consumed);
+            Assert.Contains("oldBox.m_Center.y", consumed);
+            Assert.Contains("box.m_Center.z", consumed);
+            Assert.Contains("box.m_Extent.x", consumed);
+            Assert.Contains("box.m_Extent.y", consumed);
+            Assert.Contains("box.m_Extent.z", consumed);
+        }
     }
 
     [Serializable]

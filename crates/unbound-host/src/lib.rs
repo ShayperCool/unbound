@@ -84,12 +84,23 @@ pub fn managed_dir() -> Result<PathBuf> {
 pub fn prepare_thread() {
     #[cfg(unix)]
     unsafe {
+        // macOS requires `ss_size >= MINSIGSTKSZ` even when disabling the alternate stack,
+        // otherwise `sigaltstack` fails with ENOMEM and leaves Rust's stack installed.
         let disable = libc::stack_t {
             ss_sp: std::ptr::null_mut(),
             ss_flags: libc::SS_DISABLE,
-            ss_size: 0,
+            ss_size: libc::MINSIGSTKSZ,
         };
         libc::sigaltstack(&disable, std::ptr::null_mut());
+    }
+}
+
+fn ensure_thread_prepared() {
+    thread_local! {
+        static PREPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !PREPARED.with(|prepared| prepared.replace(true)) {
+        prepare_thread();
     }
 }
 
@@ -133,7 +144,7 @@ impl ManagedRuntime {
             // SAFETY: as above, before the runtime starts.
             unsafe { std::env::set_var("UNITY_BURST_DISABLE_COMPILATION", "1") };
         }
-        prepare_thread();
+        ensure_thread_prepared();
         let root = dotnet_root()?;
         let managed_dir = managed_dir()?.canonicalize()?;
         let hostfxr = Hostfxr::load_from_path(latest_hostfxr(&root)?).context("loading hostfxr")?;
@@ -193,6 +204,7 @@ impl ManagedRuntime {
 
     /// Calls a control method of the managed engine with a JSON request.
     pub fn call_raw(&self, method: &str, request: &[u8]) -> Result<Vec<u8>> {
+        ensure_thread_prepared();
         let mut response: *mut u8 = std::ptr::null_mut();
         let mut length: i32 = 0;
         let status = unsafe {

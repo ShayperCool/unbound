@@ -386,7 +386,7 @@ namespace Unbound.Runtime
                     var bottom = i < under.Items.Length ? under.Items[i] : null;
                     items[i] = top == null || top.IsNull ? bottom ?? top : bottom == null ? top : Overlay(bottom, top);
                 }
-                return new YNode { Kind = YKind.Seq, Items = items };
+                return new YNode { Kind = YKind.Seq, Items = items, CoverageOn = under.CoverageOn || over.CoverageOn };
             }
             // An object reference ({fileID, guid, type}) or a managed reference ({rid}) is replaced
             // whole, as the prefab flattening sets a modified reference.
@@ -403,7 +403,7 @@ namespace Unbound.Runtime
                 }
                 else values[at] = Overlay(values[at], over.Values[i]);
             }
-            return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray() };
+            return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray(), CoverageOn = under.CoverageOn || over.CoverageOn };
         }
 
         /// <summary>Use the reader's member table and built-in value readers without constructing
@@ -441,6 +441,10 @@ namespace Unbound.Runtime
             }
             void ScanLeafValue(YNode node, Type valueType, Shape shape, Type element, Shape elementShape, int depth)
             {
+                static void Mark(YNode parent, string key)
+                {
+                    if (parent.Get(key) is { CoverageOn: true } child) child.CoverageRead = true;
+                }
                 // Mark the exact same coverage flags as ReadValue without parsing scalars or boxing
                 // structs on large arrays during field-coverage scans.
                 switch (shape)
@@ -462,7 +466,7 @@ namespace Unbound.Runtime
                         return;
                     case Shape.UnityObject:
                     case Shape.LazyReference:
-                        if (node.Kind == YKind.Map) { node.Get("fileID"); node.Get("guid"); node.Get("type"); }
+                        if (node.Kind == YKind.Map) { Mark(node, "fileID"); Mark(node, "guid"); Mark(node, "type"); }
                         return;
                     case Shape.Bool:
                         if (node.Kind == YKind.Scalar && node.Scalar is "0" or "1" or "false" or "False" or "true" or "True")
@@ -471,33 +475,33 @@ namespace Unbound.Runtime
                         return;
                     case Shape.Vector2:
                     case Shape.Vector2Int:
-                        node.Get("x"); node.Get("y");
+                        Mark(node, "x"); Mark(node, "y");
                         return;
                     case Shape.Vector3:
                     case Shape.Vector3Int:
-                        if (node.Kind == YKind.Map) { node.Get("x"); node.Get("y"); node.Get("z"); }
+                        if (node.Kind == YKind.Map) { Mark(node, "x"); Mark(node, "y"); Mark(node, "z"); }
                         return;
                     case Shape.Vector4:
                     case Shape.Quaternion:
-                        if (node.Kind == YKind.Map) { node.Get("x"); node.Get("y"); node.Get("z"); node.Get("w"); }
+                        if (node.Kind == YKind.Map) { Mark(node, "x"); Mark(node, "y"); Mark(node, "z"); Mark(node, "w"); }
                         return;
                     case Shape.Color:
-                        if (node.Kind == YKind.Map) { node.Get("r"); node.Get("g"); node.Get("b"); node.Get("a"); }
+                        if (node.Kind == YKind.Map) { Mark(node, "r"); Mark(node, "g"); Mark(node, "b"); Mark(node, "a"); }
                         return;
                     case Shape.Color32:
-                        node.Get("rgba");
+                        Mark(node, "rgba");
                         return;
                     case Shape.Rect:
                     case Shape.RectInt:
-                        node.Get("x"); node.Get("y"); node.Get("width"); node.Get("height");
+                        Mark(node, "x"); Mark(node, "y"); Mark(node, "width"); Mark(node, "height");
                         return;
                     case Shape.Bounds:
-                        if (node.Get("m_Center") is YNode c && c.Kind == YKind.Map) { c.Get("x"); c.Get("y"); c.Get("z"); }
-                        if (node.Get("m_Extent") is YNode e && e.Kind == YKind.Map) { e.Get("x"); e.Get("y"); e.Get("z"); }
+                        if (node.Get("m_Center") is YNode c && c.Kind == YKind.Map) { Mark(c, "x"); Mark(c, "y"); Mark(c, "z"); }
+                        if (node.Get("m_Extent") is YNode e && e.Kind == YKind.Map) { Mark(e, "x"); Mark(e, "y"); Mark(e, "z"); }
                         return;
                     case Shape.BoundsInt:
-                        if (node.Get("m_Position") is YNode p) { p.Get("x"); p.Get("y"); p.Get("z"); }
-                        if (node.Get("m_Size") is YNode s) { s.Get("x"); s.Get("y"); s.Get("z"); }
+                        if (node.Get("m_Position") is YNode p) { Mark(p, "x"); Mark(p, "y"); Mark(p, "z"); }
+                        if (node.Get("m_Size") is YNode s) { Mark(s, "x"); Mark(s, "y"); Mark(s, "z"); }
                         return;
                     default:
                         ReadValue(node, valueType, shape, element, elementShape, null, depth);

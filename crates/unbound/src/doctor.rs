@@ -249,7 +249,9 @@ fn scan(text: &str, path: &str, found: &mut BTreeMap<i32, Found>) {
 fn scan_binary(documents: &[unbound_yaml::Document], path: &str, found: &mut BTreeMap<i32, Found>) {
     for doc in documents.iter().filter(|d| !d.stripped) {
         let entry = found.entry(doc.class_id).or_default();
-        entry.type_name = doc.type_name.clone();
+        if entry.type_name.is_empty() {
+            entry.type_name = doc.type_name.clone();
+        }
         entry.objects += 1;
         if !entry.files.contains(path) {
             entry.files.insert(path.into());
@@ -623,9 +625,15 @@ fn shader_substitutions(
 mod tests {
     use super::*;
 
+    fn shared_runtime() -> &'static unbound_host::ManagedRuntime {
+        static RUNTIME: std::sync::OnceLock<unbound_host::ManagedRuntime> =
+            std::sync::OnceLock::new();
+        RUNTIME.get_or_init(|| unbound_host::ManagedRuntime::start().unwrap())
+    }
+
     #[test]
     fn q67_classification_and_real_reader_consumption() {
-        let runtime = unbound_host::ManagedRuntime::start().unwrap();
+        let runtime = shared_runtime();
         let coverage: Coverage = runtime
             .call(
                 "class-coverage",
@@ -804,5 +812,57 @@ mod tests {
         assert!(sprite.documents.contains_key("Assets/a.asset"));
         assert!(sprite.documents.contains_key("Assets/b.asset"));
         assert!(a[&196].referenced.contains("m_NavMeshData"));
+    }
+
+    #[test]
+    fn worker_threads_prepare_signal_stack_before_managed_calls() {
+        let runtime = shared_runtime();
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                std::thread::spawn(move || {
+                    #[cfg(unix)]
+                    let before = unsafe {
+                        let mut stack: libc::stack_t = std::mem::zeroed();
+                        assert_eq!(libc::sigaltstack(std::ptr::null(), &mut stack), 0);
+                        stack
+                    };
+                    let result: serde_json::Value = runtime
+                        .call(
+                            "field-coverage",
+                            &json!([
+                                {
+                                    "classId": 4,
+                                    "fileId": idx + 1,
+                                    "typeName": "Transform",
+                                    "body": {"m_LocalPosition": {"x": "0", "y": "1", "z": "2"}}
+                                },
+                                {
+                                    "classId": 114,
+                                    "fileId": idx + 101,
+                                    "typeName": "MonoBehaviour",
+                                    "body": {"m_Script": {"fileID": "0"}}
+                                }
+                            ]),
+                        )
+                        .unwrap();
+                    assert!(result[0].get("error").is_none(), "{result}");
+                    assert!(result[1]["error"].is_string(), "{result}");
+                    #[cfg(unix)]
+                    unsafe {
+                        let mut after: libc::stack_t = std::mem::zeroed();
+                        assert_eq!(libc::sigaltstack(std::ptr::null(), &mut after), 0);
+                        assert!(
+                            (after.ss_flags & libc::SS_DISABLE) != 0
+                                || after.ss_sp != before.ss_sp
+                                || after.ss_size != before.ss_size,
+                            "worker thread kept Rust's initial sigaltstack"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 }

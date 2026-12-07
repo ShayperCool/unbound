@@ -835,7 +835,14 @@ namespace Unbound.Runtime
             /// compares it with asset paths): the assembly's own file when Unbound keeps its image
             /// as it is, otherwise the adapted image saved under LibraryUnbound/AdaptedAssemblies.
             /// </summary>
+            readonly object m_LoadLock = new object();
+
             Assembly LoadGameAssembly(GameAssembly game)
+            {
+                lock (m_LoadLock) return LoadGameAssemblyLocked(game);
+            }
+
+            Assembly LoadGameAssemblyLocked(GameAssembly game)
             {
                 var original = File.ReadAllBytes(game.Dll);
                 // Adapting is slow (most assemblies are read and rewritten): the outcome is cached
@@ -933,7 +940,7 @@ namespace Unbound.Runtime
             internal static void WriteAtomically(string path, byte[] data)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                var temp = path + "." + Environment.ProcessId + ".tmp";
+                var temp = path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllBytes(temp, data);
                 File.Move(temp, path, overwrite: true);
             }
