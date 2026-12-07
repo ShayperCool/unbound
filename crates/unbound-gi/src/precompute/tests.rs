@@ -146,10 +146,20 @@ fn small_parts_join_a_neighbour() {
         c.input.positions.len(),
         4 * (1.3f32 * SAMPLES_PER_CLUSTER / 4.0).round() as usize
     );
-    // Two strips of 0.3 along the far edge of two voxels join each other: 2 x 1.3 has three.
+    // Two strips of 0.3 along the far edge of two 1x1 voxels each join their edge-sharing
+    // coplanar neighbour (matching the Unity 6000.0.71f1 Editor's Room Back/Floor clusters):
+    // 2 x 1.3 has two clusters of area 1.3 each.
     let m = floor(2.0, 1.3);
     let c = cluster(&[m.instance(1.0)], 16, 16).unwrap();
-    assert_eq!(c.input.clusters(), 3);
+    assert_eq!(c.input.clusters(), 2);
+    for a in &c.areas {
+        assert!((*a - 1.3).abs() < 1e-5, "{a}");
+    }
+    // Control: two touching 0.3 strips with no coplanar large neighbour still join each other.
+    let m = floor(2.0, 0.3);
+    let c = cluster(&[m.instance(1.0)], 16, 16).unwrap();
+    assert_eq!(c.input.clusters(), 1);
+    assert!((c.areas[0] - 0.6).abs() < 1e-5);
     // A strip of 0.5 of a face is a cluster of its own.
     let m = floor(1.0, 1.5);
     assert_eq!(
@@ -1202,4 +1212,204 @@ fn a_bake_leaves_out_the_renderers_it_cannot_take() {
     // When none is left the error names every refusal.
     let error = bake(&[renderer(5, &[])], &[]).err().unwrap().to_string();
     assert!(error.contains("renderer 5: no triangles"), "{error}");
+}
+
+#[test]
+fn adaptive_pushoff_clamps_front_faces_and_pushes_through_thin_backfaces() {
+    use super::geometry::Bvh;
+    use super::transport::calculate_pushoff;
+    // A ceiling at y = 0.08 facing down (front face to a ray going +y) and a thin back-facing
+    // plate at y = 0.12 (back face to a ray going +y).
+    let quad = |y: f32, flip: bool| {
+        let a = [-1.0, y, -1.0];
+        let b = [1.0, y, -1.0];
+        let c = [1.0, y, 1.0];
+        let d = [-1.0, y, 1.0];
+        if flip {
+            (vec![[a, b, c], [a, c, d]], vec![[0.0, 1.0, 0.0]; 2])
+        } else {
+            (vec![[a, c, b], [a, d, c]], vec![[0.0, -1.0, 0.0]; 2])
+        }
+    };
+    let (empty_t, empty_n) = (Vec::new(), Vec::new());
+    let empty = Bvh::new(empty_t, empty_n);
+    // Open space keeps the desired pushoff.
+    assert!(
+        (calculate_pushoff(&empty, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25) - 0.05).abs()
+            < 1e-6
+    );
+    // A nearby front face at y = 0.06 clamps pushoff to half the clearance.
+    let (ft, fn_) = quad(0.06, false);
+    let front_bvh = Bvh::new(ft, fn_);
+    let p_front = calculate_pushoff(&front_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
+    assert!(p_front > 0.025 && p_front < 0.031, "{p_front}");
+    // A nearby back face within backface_dist (0.12 < 0.25) pushes past it.
+    let (bt, bn) = quad(0.12, true);
+    let back_bvh = Bvh::new(bt, bn);
+    let p_thin = calculate_pushoff(&back_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
+    assert!(p_thin > 0.16 && p_thin < 0.18, "{p_thin}");
+    // Control: a back face beyond backface_dist (0.30 >= 0.25) is not pushed through.
+    let (ft2, fn2) = quad(0.30, true);
+    let thick_bvh = Bvh::new(ft2, fn2);
+    let p_thick = calculate_pushoff(&thick_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
+    assert!((p_thick - 0.05).abs() < 1e-6, "{p_thick}");
+}
+
+#[test]
+fn origin_validity_and_connected_components_filter_hidden_and_split_origins() {
+    use super::geometry::Bvh;
+    use super::transport::{
+        PushedOrigin, largest_connected_origins, origin_valid, validity_sphere,
+    };
+    // A closed box [0, 2]^3 with outward normals.
+    let mut m = Mesh::default();
+    m.open_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
+    m.quad(
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0],
+        [0.0, 0.0],
+    );
+    let tris: Vec<[V3; 3]> = m
+        .triangles
+        .iter()
+        .map(|t| t.map(|i| m.positions[i as usize]))
+        .collect();
+    let facing: Vec<V3> = m
+        .triangles
+        .iter()
+        .map(|t| m.normals[t[0] as usize])
+        .collect();
+    let bvh = Bvh::new(tris, facing);
+    let dirs = validity_sphere(32);
+    // Inside the closed box: every ray hits a back face -> invalid.
+    assert!(!origin_valid(
+        &bvh,
+        &dirs,
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0],
+        0.01,
+        0.01
+    ));
+    // Outside in open air -> valid.
+    assert!(origin_valid(
+        &bvh,
+        &dirs,
+        [1.0, 2.1, 1.0],
+        [0.0, 1.0, 0.0],
+        0.01,
+        0.01
+    ));
+    // Facing into a wall closer than min_dist (0.005 < 0.02) -> invalid.
+    assert!(!origin_valid(
+        &bvh,
+        &dirs,
+        [2.005, 1.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        0.02,
+        0.01
+    ));
+
+    // A dividing wall at x = 0 separates 3 origins on +x from 1 origin on -x.
+    let wall = Bvh::new(
+        vec![
+            [[0.0, -2.0, -2.0], [0.0, 2.0, -2.0], [0.0, 2.0, 2.0]],
+            [[0.0, -2.0, -2.0], [0.0, 2.0, 2.0], [0.0, -2.0, 2.0]],
+        ],
+        vec![[1.0, 0.0, 0.0]; 2],
+    );
+    let origins = vec![
+        PushedOrigin {
+            start: [-0.2, 0.0, 0.0],
+            n: [0.0, 1.0, 0.0],
+        },
+        PushedOrigin {
+            start: [0.2, 0.0, 0.0],
+            n: [0.0, 1.0, 0.0],
+        },
+        PushedOrigin {
+            start: [0.3, 0.0, 0.1],
+            n: [0.0, 1.0, 0.0],
+        },
+        PushedOrigin {
+            start: [0.4, 0.0, -0.1],
+            n: [0.0, 1.0, 0.0],
+        },
+    ];
+    let kept = largest_connected_origins(&wall, origins);
+    assert_eq!(kept.len(), 3);
+    assert!(kept.iter().all(|o| o.start[0] > 0.0));
+}
+
+#[test]
+fn same_chart_extrapolation_fills_hidden_texels_without_crossing_charts() {
+    use super::clusters::cluster;
+    use super::scene::Scene;
+    use super::transport::{DEFAULT_SETTINGS, transport};
+    // A 4x4 floor (chart 0) with a box covering its centre, and a separate enclosed chart 1
+    // right next to it in the chart mask: chart 0's hidden texels fill from chart 0's open
+    // texels, while chart 1 (completely enclosed) stays empty instead of stealing from chart 0.
+    let ground = floor(4.0, 4.0);
+    let mut block = Mesh::default();
+    block.open_box([1.0, 0.0, 1.0], [2.0, 1.0, 2.0]);
+    let instances = [ground.instance(1.0), block.instance(1.0)];
+    let clustering = cluster(&instances, 64, 64).unwrap();
+    let scene = Scene::new(vec![&clustering], vec![[9; 16]]).unwrap();
+    let mut mask = vec![crate::data::NO_CHART; 64 * 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            mask[y * 64 + x] = 0;
+        }
+    }
+    let t = transport(&instances, &scene, 0, 64, 64, &mask, DEFAULT_SETTINGS).unwrap();
+    // Every texel of the 8x8 floor chart receives transport weights summing to ~1, including
+    // texels under the box (extrapolated from open neighbours in chart 0).
+    let mut covered = 0usize;
+    for seg in &t.segments {
+        let n = seg.references.len();
+        for (k, &(x, y)) in seg.texels.iter().enumerate() {
+            if x < 8 && y < 8 {
+                let sum: f32 = (0..n)
+                    .map(|r| {
+                        seg.reference_weights[r] as f32
+                            * seg.weights[k * n + r] as f32
+                            * seg.weight_scale()
+                    })
+                    .sum();
+                assert!(sum > 0.9, "floor texel ({x},{y}) weight sum {sum}");
+                covered += 1;
+            }
+        }
+    }
+    assert_eq!(covered, 64);
+    // Control: assign the hidden texel (3,3) to a distinct chart id (99) — it must not borrow
+    // from chart 0's neighbours.
+    let mut split_mask = mask.clone();
+    split_mask[3 * 64 + 3] = 99;
+    let t_split = transport(&instances, &scene, 0, 64, 64, &split_mask, DEFAULT_SETTINGS).unwrap();
+    let sum_33: f32 = t_split
+        .segments
+        .iter()
+        .flat_map(|seg| {
+            let n = seg.references.len();
+            seg.texels
+                .iter()
+                .enumerate()
+                .filter_map(move |(k, &(x, y))| {
+                    (x == 3 && y == 3).then(|| {
+                        (0..n)
+                            .map(|r| {
+                                seg.reference_weights[r] as f32
+                                    * seg.weights[k * n + r] as f32
+                                    * seg.weight_scale()
+                            })
+                            .sum::<f32>()
+                    })
+                })
+        })
+        .sum();
+    assert!(
+        sum_33 < 0.01,
+        "isolated hidden chart texel should not borrow across charts: {sum_33}"
+    );
 }

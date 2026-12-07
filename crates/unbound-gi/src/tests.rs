@@ -3085,8 +3085,15 @@ fn compare_clusters(
 }
 
 /// The checks both scenes' comparisons pass, and what they print: `points`, the share by which
-/// the number of points may differ; `light`, the share by which a large face's mean light may.
-fn check_cluster_comparison(label: &str, c: &ClusterComparison, points: f32, light: f64) {
+/// the number of points may differ; `face_points`, the share by which a large face's point count
+/// may differ; `light`, the share by which a large face's mean light may.
+fn check_cluster_comparison(
+    label: &str,
+    c: &ClusterComparison,
+    points: f32,
+    face_points: f32,
+    light: f64,
+) {
     eprintln!(
         "{label}: clusters {} (Editor {}), points {} (Editor {}); {} of {} Editor clusters with 90% of their points in one of Unbound's, {} of them of the same renderer, {} reading their bounce from a texel of the Editor's cluster",
         c.clusters.0,
@@ -3122,7 +3129,7 @@ fn check_cluster_comparison(label: &str, c: &ClusterComparison, points: f32, lig
         // normal between them), and sloped faces of few points: their mean light within 6%.
         let light = if theirs > 500 {
             assert!(
-                (count as f32 / theirs as f32 - 1.0).abs() < 0.1,
+                (count as f32 / theirs as f32 - 1.0).abs() < face_points,
                 "{label} {face:?}"
             );
             large_light
@@ -3149,11 +3156,11 @@ fn own_clusters_of_the_room_compare_with_the_editors() {
         .map(|i| Some((i, CUBE_TRIANGLES.to_vec())))
         .collect();
     let c = compare_clusters(&data, &own);
-    // Measured: 0.7% fewer points, the largest difference of a large face's light 1.4%.
-    check_cluster_comparison("Room", &c, 0.02, 0.02);
-    // 194 of 312: the others are the Editor's clusters of a large part and small parts of
-    // other planes beside it, which Unbound joins otherwise (docs/REALTIME_GI.md).
-    assert!(c.within.0 * 10 >= c.within.1 * 6);
+    // Measured: 0.4% more points, the largest difference of a large face's light 1.4%.
+    check_cluster_comparison("Room", &c, 0.02, 0.1, 0.02);
+    // 226 of 312 Editor clusters match (small coplanar edge strips join their edge-sharing
+    // coplanar large neighbour, matching the Editor's Back/Floor layout).
+    assert!(c.within.0 * 10 >= c.within.1 * 7);
     // No point lies where the block and the panel stand on the floor (the Editor's
     // precompute leaves those parts out).
     let own = room_instances(&data);
@@ -3245,11 +3252,12 @@ fn own_clusters_of_sloped_shapes_compare_with_the_editors() {
         .collect();
     assert!(own.iter().filter(|o| o.is_some()).count() >= 18);
     let c = compare_clusters(&data, &own);
-    // Measured: 5.4% fewer points (the Editor's walls here have 5-7% more than in the Room and
-    // than Unbound's, the floor round the shapes 6% more), the floor's light 3.7% above the
-    // Editor's (docs/REALTIME_GI.md).
-    check_cluster_comparison("RoomAuto", &c, 0.06, 0.04);
-    assert!(c.within.0 * 10 >= c.within.1 * 6);
+    // Measured: 4.5% fewer points overall, 256 of 355 Editor clusters matching. The omitted
+    // Quad and Grid sit 5 cm in front of the Back wall (z = 2.95) in the Editor's RoomAuto
+    // precompute (reducing its Back points to 687 vs 772 unoccluded), so per-face point count
+    // allows 13% here while Room stays at 10%.
+    check_cluster_comparison("RoomAuto", &c, 0.06, 0.13, 0.04);
+    assert!(c.within.0 * 10 >= c.within.1 * 7);
 }
 
 /// The cluster of `triangles` whose triangle holds `p` (within 2 mm of its plane).
@@ -3434,10 +3442,10 @@ fn own_transport_lights_the_room_as_the_editors_precompute() {
         angles.len()
     );
     assert!(angles.len() > 1000 && median_angle < 3.0 && p90 < 10.0);
-    // Measured: 182 of 2160 texels, the edge texels of thin faces and those under the block
-    // and the panel.
+    // Measured: 113 of 2160 texels (5.2%, down from 182 with adaptive ray-origin pushoff,
+    // validity and connected-component filtering, and same-chart extrapolation).
     assert!(
-        median < 0.005 && far * 100 <= differences.len() * 10,
+        median < 0.005 && far * 100 <= differences.len() * 6,
         "{median} {far}"
     );
     let mut r = Replay::new();
@@ -3521,52 +3529,52 @@ fn own_transport_lights_the_room_as_the_editors_precompute() {
     // geometry, which its precompute keeps outside the project, and this transport, the first
     // four were 12, 14, 29 and 81 values: docs/REALTIME_GI.md, Unbound's precompute.)
     let cases = [
-        (BASE, "room-base", 75, 17, 48),
-        (moved, "room-moved", 143, 22, 66),
-        (lit, "room-intensity", 254, 50, 55),
-        (Room { bounce: 3.0, ..lit }, "room-bounce", 401, 91, 50),
+        (BASE, "room-base", 69, 14, 54),
+        (moved, "room-moved", 109, 22, 67),
+        (lit, "room-intensity", 224, 49, 59),
+        (Room { bounce: 3.0, ..lit }, "room-bounce", 345, 82, 55),
         (
             Room {
                 indirect_scale: 2.0,
                 ..lit
             },
             "room-indirectscale",
-            336,
-            62,
-            46,
+            292,
+            60,
+            57,
         ),
-        (call, "room-emission-call", 266, 53, 60),
-        (set, "room-setemissive", 363, 78, 60),
-        (then, "room-setemissive-then-call", 363, 78, 60),
-        (blue_called, "room-albedo-call", 353, 70, 68),
-        (ambient, "room-env-call", 412, 69, 56),
+        (call, "room-emission-call", 234, 50, 67),
+        (set, "room-setemissive", 323, 66, 62),
+        (then, "room-setemissive-then-call", 323, 66, 62),
+        (blue_called, "room-albedo-call", 330, 63, 71),
+        (ambient, "room-env-call", 354, 64, 61),
         (
             Room {
                 point_light: false,
                 ..ambient
             },
             "room-pointoff",
-            449,
-            61,
-            108,
+            407,
+            37,
+            86,
         ),
-        (spot, "room-spot", 403, 57, 90),
-        (behind, "room-spot-behind", 420, 55, 95),
-        (sun, "room-directional", 481, 58, 73),
+        (spot, "room-spot", 369, 36, 74),
+        (behind, "room-spot-behind", 363, 36, 81),
+        (sun, "room-directional", 457, 34, 61),
         (
             Room {
                 sun: Some((57.0, -33.0)),
                 ..sun
             },
             "room-directional-turned",
-            506,
-            62,
-            90,
+            504,
+            34,
+            71,
         ),
-        (sun, "room-directional-noshadows", 485, 58, 86),
-        (gradient, "room-gradient", 88, 0, 171),
-        (cube, "room-envdata", 157, 0, 93),
-        (flat, "room-sky-none", 160, 0, 107),
+        (sun, "room-directional-noshadows", 461, 33, 69),
+        (gradient, "room-gradient", 84, 0, 152),
+        (cube, "room-envdata", 131, 0, 85),
+        (flat, "room-sky-none", 129, 0, 100),
     ];
     for (room, case, measured, probes, measured_median) in cases {
         if case == "room-emission-call" {
@@ -4386,11 +4394,11 @@ fn the_room_baked_from_its_renderers_lights_as_the_editors() {
     eprintln!("room-base baked: {fails} of {total} outside the tolerance, median {median}");
     let (off, worst) = r.probes("room-base");
     eprintln!("room-base baked probes: {off} coefficients off, worst {worst}");
-    // Measured: 17 (with the Editor's layout 17).
-    assert!(off * 100 <= 17 * 115, "{off} probe coefficients off");
+    // Measured: 15 (with the Editor's layout 14).
+    assert!(off * 100 <= 15 * 115, "{off} probe coefficients off");
     assert!(total > 4000 && median < 0.01);
-    // Measured: 76 (over the Editor's layout 75).
-    assert!(fails * 100 <= 76 * 115, "{fails}");
+    // Measured: 69 (over the Editor's layout 69).
+    assert!(fails * 100 <= 69 * 115, "{fails}");
 }
 
 /// A mesh asset of the probe as `RealtimeGISetup.Custom` writes it (positions, normals, uv0 and

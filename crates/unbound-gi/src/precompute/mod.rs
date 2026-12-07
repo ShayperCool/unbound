@@ -12,7 +12,9 @@
 /// 1: the first bake of a scene from its renderers.
 /// 2: the cluster tree by what clusters see, references cut by the change of light.
 /// 3: `Segment::packed_weights` distinguishes squared 4-bit weights from 8-bit weights.
-pub const FORMAT_VERSION: u32 = 3;
+/// 4: coplanar edge-sharing cluster merging, adaptive ray-origin pushoff, validity and
+///    connected-component filtering, and iterative same-chart texel extrapolation.
+pub const FORMAT_VERSION: u32 = 4;
 pub mod bake;
 pub mod clusters;
 pub mod geometry;

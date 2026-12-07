@@ -498,7 +498,9 @@ pub fn cluster_in(
         *part_area.entry(part_of[k]).or_default() += p.area;
     }
 
-    // Parts that touch (share a corner position), across voxels and renderers.
+    // Parts that touch (share a corner position), across voxels and renderers, with the number
+    // of shared corners so edge-sharing neighbours (>= 2 corners) are preferred over single-corner
+    // diagonal contacts.
     let mut touching: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
     for (k, piece) in pieces.iter().enumerate() {
         for v in &piece.polygon {
@@ -508,34 +510,57 @@ pub fn cluster_in(
             }
         }
     }
-    let mut neighbours: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut neighbour_shared: HashMap<u32, HashMap<u32, u32>> = HashMap::new();
     for list in touching.values() {
         for &a in list {
             for &b in list {
                 if a != b {
-                    let n = neighbours.entry(a).or_default();
-                    if !n.contains(&b) {
-                        n.push(b);
-                    }
+                    *neighbour_shared.entry(a).or_default().entry(b).or_default() += 1;
                 }
             }
         }
     }
-    for n in neighbours.values_mut() {
-        n.sort_unstable();
+    let mut neighbours: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    for (a, map) in neighbour_shared {
+        let mut list: Vec<(u32, u32)> = map.into_iter().collect();
+        list.sort_unstable_by_key(|&(id, _)| id);
+        neighbours.insert(a, list);
     }
     let normal_of = |part: u32| pieces[part as usize].normal;
-    // Every cluster must exceed this area: 0.4 of a face of the smallest voxels (the smallest
+    // Centroid per part (area-weighted) so tie-breaks prefer the physically nearest neighbour.
+    let mut part_center: HashMap<u32, V3> = HashMap::new();
+    for (k, p) in pieces.iter().enumerate() {
+        let mut c = [0.0f32; 3];
+        for v in &p.polygon {
+            c = add(c, v.p);
+        }
+        let inv = p.area / p.polygon.len().max(1) as f32;
+        let e = part_center.entry(part_of[k]).or_insert([0.0; 3]);
+        *e = add(*e, scale(c, inv));
+    }
+    for (&part, c) in &mut part_center {
+        let a = part_area[&part].max(f32::MIN_POSITIVE);
+        *c = scale(*c, 1.0 / a);
+    }
+    let dist2_parts = |a: u32, b: u32| -> f32 {
+        let d = sub(part_center[&a], part_center[&b]);
+        dot(d, d)
+    };
+    // Every cluster must reach this area: 0.4 of a face of the smallest voxels (the smallest
     // cluster of the Unity 6000.0.71f1 Editor's precompute of tests/projects/realtimegi covers
-    // 0.4 of a face; its systems are of one cluster size, several are not measured).
+    // 0.4 of a face, e.g. a 0.5x0.8 piece; the largest part that joins others covers 0.36).
     let smallest = instances
         .iter()
         .map(|i| i.cluster_size)
         .fold(f32::INFINITY, f32::min);
     let min_area = MIN_CLUSTER_SHARE * smallest * smallest;
 
-    // Small parts (no larger than that) first join touching small parts of their plane, until
-    // the group is larger; what is still small joins the touching group of the closest normal.
+    // Small parts (no larger than min_area):
+    // 1. Attach first to an edge-sharing (or closest touching) coplanar large part (same renderer
+    //    preferred), so boundary slivers (e.g. a 0.2m edge strip of a wall or floor) join their
+    //    local adjacent cluster rather than chaining along the whole face.
+    // 2. Remaining small parts join touching coplanar small parts until exceeding min_area.
+    // 3. What is still small joins the touching group of the closest normal.
     let mut order: Vec<u32> = part_area.keys().copied().collect();
     order.sort_unstable();
     let mut groups = UnionFind::new(pieces.len());
@@ -544,13 +569,48 @@ pub fn cluster_in(
         if part_area[&part] > min_area {
             continue;
         }
-        for &other in neighbours.get(&part).map(Vec::as_slice).unwrap_or(&[]) {
+        let inst = pieces[part as usize].instance;
+        let best_coplanar_large = neighbours
+            .get(&part)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&(o, _)| {
+                part_area[&o] > min_area && dot(normal_of(part), normal_of(o)) > COPLANAR
+            })
+            .max_by(|&(a, sa), &(b, sb)| {
+                let same_a = pieces[a as usize].instance == inst;
+                let same_b = pieces[b as usize].instance == inst;
+                let edge_a = sa >= 2;
+                let edge_b = sb >= 2;
+                same_a
+                    .cmp(&same_b)
+                    .then(edge_a.cmp(&edge_b))
+                    .then(dist2_parts(part, b).total_cmp(&dist2_parts(part, a)))
+                    .then(part_area[&a].total_cmp(&part_area[&b]))
+                    .then(b.cmp(&a))
+            });
+        if let Some((other, _)) = best_coplanar_large {
+            let (a, b) = (groups.find(part), groups.find(other));
+            if a != b {
+                let sum = group_area[&a] + group_area[&b];
+                groups.union(a, b);
+                group_area.insert(groups.find(a), sum);
+            }
+        }
+    }
+    for &part in &order {
+        let g = groups.find(part);
+        if group_area[&g] > min_area {
+            continue;
+        }
+        for &(other, _) in neighbours.get(&part).map(Vec::as_slice).unwrap_or(&[]) {
             let (a, b) = (groups.find(part), groups.find(other));
             if group_area[&a] > min_area {
                 break;
             }
             if a == b
-                || part_area[&other] > min_area
+                || group_area[&b] > min_area
                 || dot(normal_of(part), normal_of(other)) <= COPLANAR
             {
                 continue;
@@ -569,7 +629,7 @@ pub fn cluster_in(
             .get(&part)
             .into_iter()
             .flatten()
-            .map(|&o| (o, groups.find(o)))
+            .map(|&(o, _)| (o, groups.find(o)))
             .filter(|&(_, og)| og != g)
             .max_by(|&(a, ag), &(b, bg)| {
                 let (da, db) = (

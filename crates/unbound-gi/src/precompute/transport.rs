@@ -4,8 +4,9 @@
 //! weight, one that leaves the scene to the environment texel it leaves through. The texels are
 //! solved in segments of a block of 2x2 texels each, their weights quantized as the runtime
 //! reads them, with each reference's direction for the directionality.
-use super::clusters::{CULL_RAYS, Instance, around, hemisphere, hidden, push_off};
-use super::math::{V3, add, dot, normalized, scale};
+use super::clusters::{CULL_RAYS, Instance, around, hemisphere, push_off};
+use super::geometry::Bvh;
+use super::math::{V3, add, cross, dot, length, normalized, scale, sub};
 use super::reduction::{TEXEL_PART_WEIGHTS, reduce};
 use super::scene::Scene;
 use crate::data::{ENVIRONMENT_VALUES, Segment, Transport};
@@ -17,10 +18,17 @@ use crate::environment::{RESOLUTION, level_of};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-/// How far (texels) a texel whose footprint is hidden looks for one of its chart that is not:
-/// Unbound's choice, as far as a chart's hidden part reaches in the probe's scenes (the floor
-/// under the block, 3 texels) and more; a texel with none that near receives no light.
-const FILL_RADIUS: i64 = 8;
+/// Desired ray-origin pushoff along the surface normal, as a multiple of the system's minimum
+/// physical texel size (matches the Unity 6000.0.71f1 Editor, tests/projects/realtimegi).
+const DESIRED_PUSHOFF_FACTOR: f32 = 0.1;
+/// Distance along the normal within which a back-face hit pushes the ray origin past thin
+/// intersecting geometry, as a multiple of the system's minimum physical texel size.
+const BACKFACE_PUSHOFF_FACTOR: f32 = 0.5;
+/// Minimum share of validity-query rays that must miss or meet a front face for a ray origin to
+/// be valid (matches the default back-face tolerance of 0.9 in tests/projects/realtimegi).
+const VALIDITY_MIN_SHARE: f32 = 0.9;
+/// Number of rays used to test each sub-texel ray origin's validity.
+const VALIDITY_RAYS: usize = 32;
 /// The cube faces' axes (+X, -X, +Y, -Y, +Z, -Z): where each face's columns and rows run (from
 /// its top left) and where it looks, as a cube map stores them.
 const FACES: [(V3, V3, V3); 6] = [
@@ -77,11 +85,107 @@ pub struct Origin {
     pub texel_size: f32,
 }
 
+/// A validated ray origin with its surface position already pushed off along its normal.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PushedOrigin {
+    pub(super) start: V3,
+    pub(super) n: V3,
+}
+
 /// Sub-positions per texel side whose surface points are a texel's ray origins (Unbound's
 /// choice: 16 origins, 512 of the default 8192 rays each).
 const SUB: usize = 4;
 // A texel's sub-positions are bits of a `u16`.
 const _: () = assert!(SUB * SUB <= 16);
+
+/// Clips a 2D convex polygon to the axis-aligned rectangle `[x0, x1] x [y0, y1]` and returns its
+/// centroid if the clipped region has positive area.
+fn clip_centroid_2d(tri: [[f32; 2]; 3], x0: f32, y0: f32, x1: f32, y1: f32) -> Option<[f32; 2]> {
+    let mut poly = [[0.0f32; 2]; 8];
+    let mut len = 3usize;
+    poly[..3].copy_from_slice(&tri);
+    let mut next = [[0.0f32; 2]; 8];
+    let edges: [(usize, f32, f32); 4] = [(0, x0, 1.0), (0, x1, -1.0), (1, y0, 1.0), (1, y1, -1.0)];
+    for (axis, plane, sign) in edges {
+        let mut nlen = 0usize;
+        for i in 0..len {
+            let a = poly[i];
+            let b = poly[(i + 1) % len];
+            let da = sign * (a[axis] - plane);
+            let db = sign * (b[axis] - plane);
+            if da >= 0.0 && nlen < next.len() {
+                next[nlen] = a;
+                nlen += 1;
+            }
+            if (da >= 0.0) != (db >= 0.0) && nlen < next.len() {
+                let t = da / (da - db);
+                let mut v = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                v[axis] = plane;
+                next[nlen] = v;
+                nlen += 1;
+            }
+        }
+        len = nlen;
+        if len < 3 {
+            return None;
+        }
+        poly[..len].copy_from_slice(&next[..len]);
+    }
+    let mut area2 = 0.0f32;
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    for i in 1..len - 1 {
+        let a = poly[0];
+        let b = poly[i];
+        let c = poly[i + 1];
+        let tri2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        area2 += tri2;
+        cx += tri2 * (a[0] + b[0] + c[0]);
+        cy += tri2 * (a[1] + b[1] + c[1]);
+    }
+    if area2.abs() < 1e-10 {
+        return None;
+    }
+    Some([cx / (3.0 * area2), cy / (3.0 * area2)])
+}
+
+/// Physical texel size of a triangle in world units: the RMS of `|dp/du|` and `|dp/dv|`.
+fn triangle_pixel_size(p: [V3; 3], uv: [[f32; 2]; 3], det: f32) -> f32 {
+    let du1 = uv[1][0] - uv[0][0];
+    let dv1 = uv[1][1] - uv[0][1];
+    let du2 = uv[2][0] - uv[0][0];
+    let dv2 = uv[2][1] - uv[0][1];
+    let e1 = sub(p[1], p[0]);
+    let e2 = sub(p[2], p[0]);
+    let inv = 1.0 / det;
+    let dpdu = scale(sub(scale(e1, dv2), scale(e2, dv1)), inv);
+    let dpdv = scale(sub(scale(e2, du1), scale(e1, du2)), inv);
+    (0.5 * (dot(dpdu, dpdu) + dot(dpdv, dpdv))).sqrt()
+}
+
+/// Minimum physical texel size across the renderers of a system.
+fn system_pixel_size(instances: &[Instance]) -> f32 {
+    let mut best = f32::INFINITY;
+    for inst in instances {
+        for t in inst.triangles {
+            let uv = t.map(|v| inst.texels[v as usize]);
+            let det = (uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1])
+                - (uv[2][0] - uv[0][0]) * (uv[1][1] - uv[0][1]);
+            if det.abs() < 1e-12 || !det.is_finite() {
+                continue;
+            }
+            let p = t.map(|v| inst.positions[v as usize]);
+            if !p.iter().flatten().all(|v| v.is_finite()) {
+                continue;
+            }
+            let s = triangle_pixel_size(p, uv, det);
+            if s > 0.0 && s.is_finite() {
+                best = best.min(s);
+            }
+        }
+    }
+    if best.is_finite() { best } else { 1.0 }
+}
 
 /// A texel's surface: the point at its centre and its ray origins.
 #[derive(Clone, Debug)]
@@ -122,10 +226,7 @@ pub fn footprints(instances: &[Instance], width: u32, height: u32) -> Vec<Option
                         / det;
                     [1.0 - b1 - b2, b1, b2]
                 };
-                let world_area = super::math::length(super::math::cross(
-                    super::math::sub(p[1], p[0]),
-                    super::math::sub(p[2], p[0]),
-                ));
+                let world_area = length(cross(sub(p[1], p[0]), sub(p[2], p[0])));
                 let texel_size = (world_area / det.abs()).sqrt();
                 let point = |b: [f32; 3]| Origin {
                     instance: i,
@@ -142,6 +243,7 @@ pub fn footprints(instances: &[Instance], width: u32, height: u32) -> Vec<Option
                     continue;
                 }
                 let xs = (lo[0] - 1.0).floor().max(0.0) as u32..((hi[0] + 1.0) as u32).min(width);
+                let step = 1.0 / SUB as f32;
                 for y in (lo[1] - 1.0).floor().max(0.0) as u32..((hi[1] + 1.0) as u32).min(height) {
                     for x in xs.clone() {
                         let at = (y * width + x) as usize;
@@ -159,16 +261,30 @@ pub fn footprints(instances: &[Instance], width: u32, height: u32) -> Vec<Option
                             continue;
                         }
                         for sy in 0..SUB {
+                            let y0 = y as f32 + sy as f32 * step;
+                            let y1 = y0 + step;
+                            if y1 < lo[1] || y0 > hi[1] {
+                                continue;
+                            }
                             for sx in 0..SUB {
-                                let q = [
-                                    x as f32 + (sx as f32 + 0.5) / SUB as f32,
-                                    y as f32 + (sy as f32 + 0.5) / SUB as f32,
-                                ];
-                                let b = bary(q);
                                 let bit = 1u16 << (sy * SUB + sx);
-                                if taken[at] & bit == 0 && b.iter().all(|&v| v >= -1e-5) {
+                                if taken[at] & bit != 0 {
+                                    continue;
+                                }
+                                let x0 = x as f32 + sx as f32 * step;
+                                let x1 = x0 + step;
+                                if x1 < lo[0] || x0 > hi[0] {
+                                    continue;
+                                }
+                                let q = [x0 + 0.5 * step, y0 + 0.5 * step];
+                                let b = bary(q);
+                                if b.iter().all(|&v| v >= -1e-5) {
                                     taken[at] |= bit;
                                     out[at].push(point(b));
+                                } else if let Some(c) = clip_centroid_2d(uv, x0, y0, x1, y1) {
+                                    taken[at] |= bit;
+                                    let cb = bary(c);
+                                    out[at].push(point(cb));
                                 }
                             }
                         }
@@ -208,19 +324,152 @@ pub(super) struct Refs {
     pub(super) environment: u32,
 }
 
-fn gather(origins: &[Origin], scene: &Scene, rays: &[V3]) -> Gathered {
+/// Evenly spread unit directions over the sphere, folded into each origin's upper hemisphere
+/// during validity queries.
+pub(super) fn validity_sphere(count: usize) -> Vec<V3> {
+    let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+    (0..count)
+        .map(|i| {
+            let z = 1.0 - (2.0 * i as f64 + 1.0) / count as f64;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = golden * i as f64;
+            [(r * phi.cos()) as f32, (r * phi.sin()) as f32, z as f32]
+        })
+        .collect()
+}
+
+/// Adaptive pushoff along `n` from surface point `p`: traces along `n` starting at
+/// `0.5 * min_push` above the surface; misses keep `desired_push`, front-face hits clamp to
+/// `min(desired_push, 0.5 * hit.distance)`, and nearby back-face hits (`< backface_dist`) push
+/// through thin overlapping geometry by `desired_push + hit.distance`.
+pub(super) fn calculate_pushoff(
+    bvh: &Bvh,
+    p: V3,
+    n: V3,
+    desired_push: f32,
+    min_push: f32,
+    backface_dist: f32,
+) -> f32 {
+    let start = add(p, scale(n, 0.5 * min_push));
+    let Some(hit) = bvh.intersect(start, n, f32::INFINITY) else {
+        return desired_push;
+    };
+    if !hit.front && hit.distance < backface_dist {
+        desired_push + hit.distance
+    } else {
+        desired_push.min(0.5 * hit.distance)
+    }
+}
+
+/// Whether the pushed ray origin `start` (with surface normal `n`) lies in open space: traces a
+/// spherical set folded to the upper hemisphere, rejecting origins that hit any surface closer
+/// than `min_dist` (including a half-`min_dist` backed-up check to catch grazing walls) or whose
+/// front-face / miss share falls below [`VALIDITY_MIN_SHARE`].
+pub(super) fn origin_valid(
+    bvh: &Bvh,
+    sphere_dirs: &[V3],
+    start: V3,
+    n: V3,
+    min_dist: f32,
+    gap: f32,
+) -> bool {
+    let mut valid = 0usize;
+    let mut closed = 0usize;
+    for &raw in sphere_dirs {
+        let dir = if dot(raw, n) < 0.0 {
+            scale(raw, -1.0)
+        } else {
+            raw
+        };
+        if let Some(hit) = bvh.intersect(start, dir, f32::INFINITY) {
+            if hit.front {
+                valid += 1;
+            }
+            if hit.distance < min_dist {
+                return false;
+            }
+            // Back up slightly along the ray direction to catch surfaces grazing the origin.
+            if min_dist > 0.0 {
+                let backed = sub(start, scale(dir, 0.5 * min_dist));
+                if let Some(bh) = bvh.intersect(backed, dir, min_dist)
+                    && bh.distance < min_dist
+                {
+                    return false;
+                }
+            }
+            if hit.distance * dot(dir, n) <= gap {
+                closed += 1;
+            }
+        } else {
+            valid += 1;
+        }
+    }
+    if closed == sphere_dirs.len() {
+        return false;
+    }
+    valid as f32 / sphere_dirs.len() as f32 >= VALIDITY_MIN_SHARE
+}
+
+/// Keeps only the largest mutually-visible connected component of a texel's valid ray origins so
+/// a texel straddling a wall does not mix origins from opposite sides.
+pub(super) fn largest_connected_origins(
+    bvh: &Bvh,
+    origins: Vec<PushedOrigin>,
+) -> Vec<PushedOrigin> {
+    let n = origins.len();
+    if n <= 1 {
+        return origins;
+    }
+    let mut visited = vec![false; n];
+    let mut best: Vec<usize> = Vec::new();
+    let mut queue: Vec<usize> = Vec::with_capacity(n);
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut head = 0;
+        while head < queue.len() {
+            let a = queue[head];
+            head += 1;
+            for b in 0..n {
+                if visited[b] {
+                    continue;
+                }
+                let diff = sub(origins[b].start, origins[a].start);
+                let dist = length(diff);
+                let visible = if dist <= 1e-5 {
+                    true
+                } else {
+                    let dir = scale(diff, 1.0 / dist);
+                    bvh.intersect(origins[a].start, dir, dist).is_none()
+                };
+                if visible {
+                    visited[b] = true;
+                    queue.push(b);
+                }
+            }
+        }
+        if queue.len() > best.len() {
+            best.clear();
+            best.extend_from_slice(&queue);
+        }
+    }
+    best.sort_unstable();
+    best.into_iter().map(|i| origins[i]).collect()
+}
+
+fn gather(origins: &[PushedOrigin], scene: &Scene, rays: &[V3]) -> Gathered {
     let mut acc: std::collections::HashMap<u32, (f32, V3)> = std::collections::HashMap::new();
     let share = 1.0 / rays.len() as f32;
     for (k, &d) in rays.iter().enumerate() {
         // Each ray takes an origin of its own scrambled index: the rays of one origin spread
         // over the whole hemisphere (consecutive rays sweep its azimuths, see [`hemisphere`]).
         let origin = &origins[scramble(k as u32) as usize % origins.len()];
-        let start = add(
-            origin.p,
-            scale(origin.n, push_off(origin.p, origin.texel_size)),
-        );
         let dir = around(origin.n, d);
-        let reference = match scene.bvh.intersect(start, dir, f32::INFINITY) {
+        let reference = match scene.bvh.intersect(origin.start, dir, f32::INFINITY) {
             // A back face (inside other geometry) or a part no cluster holds: no light.
             Some(hit) => match scene.reference(&hit) {
                 Some(r) => r,
@@ -411,72 +660,122 @@ pub fn transport(
         settings.budget
     );
     let footprints = footprints(instances, width, height);
+    let system_scale = system_pixel_size(instances);
     let rays = hemisphere(settings.rays);
-    let test = hemisphere(CULL_RAYS);
-    // A texel's origins that other geometry does not hide (also in a gap its renderer's
-    // Modelling Tolerance ignores).
-    let visible: Vec<Option<Vec<Origin>>> = footprints
+    let validity_dirs = validity_sphere(VALIDITY_RAYS.max(CULL_RAYS));
+    // Push each sub-texel origin adaptively off the surface, validate it against the scene, and
+    // keep the largest mutually-visible connected component per texel.
+    let visible: Vec<Option<Vec<PushedOrigin>>> = footprints
         .par_iter()
         .map(|f| {
             f.as_ref().map(|f| {
-                f.origins
+                let valid_origins: Vec<PushedOrigin> = f
+                    .origins
                     .iter()
-                    .filter(|o| {
-                        let push = push_off(o.p, o.texel_size);
+                    .filter_map(|o| {
                         let gap = instances[o.instance].modelling_tolerance;
-                        !hidden(&scene.bvh, &test, o.p, o.n, push, gap)
+                        let floor_push = push_off(o.p, o.texel_size);
+                        let desired = (DESIRED_PUSHOFF_FACTOR * system_scale).max(floor_push);
+                        let min_push = (gap * system_scale).max(floor_push);
+                        let backface_dist = BACKFACE_PUSHOFF_FACTOR * system_scale;
+                        let push = calculate_pushoff(
+                            &scene.bvh,
+                            o.p,
+                            o.n,
+                            desired,
+                            min_push,
+                            backface_dist,
+                        );
+                        let start = add(o.p, scale(o.n, push));
+                        let min_dist = gap * system_scale;
+                        origin_valid(&scene.bvh, &validity_dirs, start, o.n, min_dist, gap)
+                            .then_some(PushedOrigin { start, n: o.n })
                     })
-                    .cloned()
-                    .collect()
+                    .collect();
+                largest_connected_origins(&scene.bvh, valid_origins)
             })
         })
         .collect();
     let mut gathered: Vec<Option<Gathered>> = visible
         .par_iter()
         .map(|o| match o {
-            Some(list) if !list.is_empty() => {
-                let mut g = gather(list, scene, &rays);
-                reduce(
-                    &mut g.refs,
-                    settings.budget,
-                    &scene.hierarchy,
-                    &TEXEL_PART_WEIGHTS,
-                );
-                Some(g)
-            }
+            Some(list) if !list.is_empty() => Some(gather(list, scene, &rays)),
             Some(_) => Some(Gathered::default()),
             None => None,
         })
         .collect();
-    // A texel all of whose footprint is hidden takes what the nearest texel of its chart with
-    // a visible one receives.
-    let empty: Vec<usize> = (0..gathered.len())
+    // Iteratively extrapolate invalid texels from their valid 4-connected neighbours within the
+    // same chart (equal weights over the 1..4 valid cardinal neighbours each wave).
+    let mut valid_mask: Vec<bool> = visible
+        .iter()
+        .map(|o| o.as_ref().is_some_and(|v| !v.is_empty()))
+        .collect();
+    let mut next_valid = valid_mask.clone();
+    let mut pending: Vec<usize> = (0..gathered.len())
         .filter(|&at| visible[at].as_ref().is_some_and(Vec::is_empty))
         .collect();
-    for at in empty {
-        let (x, y) = ((at as u32 % width) as i64, (at as u32 / width) as i64);
-        let chart = chart_mask[at];
-        let mut best: Option<(i64, usize)> = None;
-        for dy in -FILL_RADIUS..=FILL_RADIUS {
-            for dx in -FILL_RADIUS..=FILL_RADIUS {
+    let mut still_pending = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let mut filled_any = false;
+        still_pending.clear();
+        for &at in &pending {
+            let x = (at as u32 % width) as i64;
+            let y = (at as u32 / width) as i64;
+            let chart = chart_mask[at];
+            let mut nbs = [0usize; 4];
+            let mut count = 0usize;
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                 let (nx, ny) = (x + dx, y + dy);
                 if nx < 0 || ny < 0 || nx >= width as i64 || ny >= height as i64 {
                     continue;
                 }
                 let n = (ny * width as i64 + nx) as usize;
-                let d = dx * dx + dy * dy;
-                if chart_mask[n] == chart
-                    && visible[n].as_ref().is_some_and(|v| !v.is_empty())
-                    && best.is_none_or(|(bd, _)| d < bd)
-                {
-                    best = Some((d, n));
+                if valid_mask[n] && chart_mask[n] == chart {
+                    nbs[count] = n;
+                    count += 1;
                 }
             }
+            if count == 0 {
+                still_pending.push(at);
+                continue;
+            }
+            let factor = 1.0 / count as f32;
+            let mut acc: std::collections::HashMap<u32, (f32, V3)> =
+                std::collections::HashMap::new();
+            for &n in &nbs[..count] {
+                if let Some(ng) = &gathered[n] {
+                    for &(r, (w, d)) in &ng.refs {
+                        let e = acc.entry(r).or_default();
+                        e.0 += w * factor;
+                        e.1 = add(e.1, scale(d, factor));
+                    }
+                }
+            }
+            let mut refs: Vec<(u32, (f32, V3))> = acc.into_iter().collect();
+            refs.sort_unstable_by_key(|r| r.0);
+            gathered[at] = Some(Gathered { refs });
+            next_valid[at] = true;
+            filled_any = true;
         }
-        if let Some((_, n)) = best {
-            gathered[at] = gathered[n].clone();
+        if !filled_any {
+            break;
         }
+        valid_mask.copy_from_slice(&next_valid);
+        std::mem::swap(&mut pending, &mut still_pending);
     }
+    // Reduce every texel's gathered references to the system's budget.
+    gathered.par_iter_mut().for_each(|g| {
+        if let Some(g) = g
+            && !g.refs.is_empty()
+        {
+            reduce(
+                &mut g.refs,
+                settings.budget,
+                &scene.hierarchy,
+                &TEXEL_PART_WEIGHTS,
+            );
+        }
+    });
 
     // One segment per block of 2x2 texels; its first texel stands for the block.
     let mut segments = Vec::new();
