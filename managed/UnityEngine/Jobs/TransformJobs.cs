@@ -526,10 +526,11 @@ namespace Unbound.Runtime.Jobs
             public int Magic;
             public int Count;
             public int RefCount;
-            public int Flags; // bit 0: has managed listeners / rect transforms needing post-sync
-            public IntPtr OwnerHandle; // GCHandle of TransformAccessArrayData only when Flags != 0
+            public int UniqueHeaderCount;
+            public IntPtr OwnerHandle; // GCHandle of TransformAccessArrayData while cached
             public int SortedToUserOffset;
             public int AccessOffset;
+            public int UniqueHeadersOffset;
         }
 
         readonly List<UnityEngine.Transform> m_Transforms = new List<UnityEngine.Transform>();
@@ -721,7 +722,9 @@ namespace Unbound.Runtime.Jobs
 
             int sortedToUserOffset = (JobDataPairSize + sizeof(SnapshotHeader) + 15) & ~15;
             int accessOffset = (sortedToUserOffset + count * sizeof(int) + 15) & ~15;
-            int totalBytes = accessOffset + count * sizeof(UnityEngine.Jobs.TransformAccess) + 16;
+            int uniqueHeadersOffset = (accessOffset + count * sizeof(UnityEngine.Jobs.TransformAccess) + 15) & ~15;
+            int uniqueCount = m_UniqueHeaders.Count;
+            int totalBytes = uniqueHeadersOffset + uniqueCount * sizeof(nint) + 16;
 
             var memory = (byte*)NativeMemory.AlignedAlloc((nuint)totalBytes, 16);
             NativeMemory.Clear(memory, (nuint)totalBytes);
@@ -730,10 +733,11 @@ namespace Unbound.Runtime.Jobs
             header->Magic = Magic;
             header->Count = count;
             header->RefCount = 1; // owned by TransformAccessArrayData
-            header->Flags = 0;
-            header->OwnerHandle = IntPtr.Zero;
+            header->UniqueHeaderCount = uniqueCount;
+            header->OwnerHandle = GCHandle.ToIntPtr(m_Self);
             header->SortedToUserOffset = sortedToUserOffset;
             header->AccessOffset = accessOffset;
+            header->UniqueHeadersOffset = uniqueHeadersOffset;
 
             int* sortedToUser = (int*)(memory + sortedToUserOffset);
             var access = (UnityEngine.Jobs.TransformAccess*)(memory + accessOffset);
@@ -747,6 +751,9 @@ namespace Unbound.Runtime.Jobs
                 else
                     access[i] = new UnityEngine.Jobs.TransformAccess(null, -1);
             }
+            var uniqueHeaders = (nint*)(memory + uniqueHeadersOffset);
+            for (int i = 0; i < uniqueCount; i++)
+                uniqueHeaders[i] = m_UniqueHeaders[i];
 
             // ReadWrite TransformJobData at offset 0.
             *(IntPtr*)(memory + 0) = (IntPtr)header;
@@ -762,46 +769,43 @@ namespace Unbound.Runtime.Jobs
         }
 
         /// <summary>The job data a transform job reads (refcounted; released when the job is synced).</summary>
-        internal IntPtr PrepareForJob(bool readOnly)
+        internal IntPtr PrepareForJob(bool readOnly, bool hasPendingTransformDep = false)
         {
             if (m_Capacity < 0) UnityEngine.Debug.LogAssertion(NoJobCount);
             int count = m_Transforms.Count;
             if (!IsCacheValid(count))
                 RebuildSnapshot(count);
 
-            // Sync any RectTransform local positions before workers read/write.
-            for (int i = 0; i < m_UniqueRectRoots.Count; i++)
-                m_UniqueRectRoots[i].SyncRectLocalPositionsSubtree();
-
-            if (readOnly)
+            // Sync any RectTransform local positions before workers read/write, unless an unsynced
+            // transform job dependency is still in flight (its SoA writes are newer than managed state).
+            if (!hasPendingTransformDep)
             {
-                // Propagate every dirty hierarchy on the main thread before ScheduleReadOnly so
-                // multiple workers reading the same hierarchy concurrently never mutate its slab.
-                bool measured = Compat.TransformLocalPoseMatrixMeasured;
-                for (int i = 0; i < m_UniqueHeaders.Count; i++)
-                {
-                    var h = (TransformHierarchyHeader*)m_UniqueHeaders[i];
-                    if ((h->Flags & TransformHierarchyHeader.HierarchyFlagDirty) != 0)
-                        TransformWorldNative.PropagateHierarchy(h, measured);
-                }
+                for (int i = 0; i < m_UniqueRectRoots.Count; i++)
+                    m_UniqueRectRoots[i].SyncRectLocalPositionsSubtree();
             }
 
             var header = (SnapshotHeader*)(m_CachedSnapshot + JobDataPairSize);
-            if (!readOnly)
-            {
-                for (int i = 0; i < m_UniqueHeaders.Count; i++)
-                    ((TransformHierarchyHeader*)m_UniqueHeaders[i])->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
-                header->Flags = 1;
-                header->OwnerHandle = GCHandle.ToIntPtr(m_Self);
-            }
-            else
-            {
-                header->Flags = 0;
-                header->OwnerHandle = IntPtr.Zero;
-            }
-
             Interlocked.Increment(ref header->RefCount);
             return (IntPtr)(m_CachedSnapshot + (readOnly ? 16 : 0));
+        }
+
+        /// <summary>Propagates every dirty hierarchy in the snapshot once all job dependencies have
+        /// completed and before parallel read-only transform job workers start reading them.</summary>
+        internal static void PrepareReadOnlyBeforeRun(IntPtr jobData)
+        {
+            if (jobData == IntPtr.Zero) return;
+            var header = *(SnapshotHeader**)jobData;
+            if (header == null || header->Magic != Magic || header->UniqueHeaderCount <= 0) return;
+            bool measured = Compat.TransformLocalPoseMatrixMeasured;
+            var basePtr = (byte*)header - JobDataPairSize;
+            var uniqueHeaders = (nint*)(basePtr + header->UniqueHeadersOffset);
+            int count = header->UniqueHeaderCount;
+            for (int i = 0; i < count; i++)
+            {
+                var h = (TransformHierarchyHeader*)uniqueHeaders[i];
+                if (h != null && (h->Flags & TransformHierarchyHeader.HierarchyFlagDirty) != 0)
+                    TransformWorldNative.PropagateHierarchy(h, measured);
+            }
         }
 
         /// <summary>Releases a transform job's reference to its snapshot and delivers any pending
@@ -812,7 +816,8 @@ namespace Unbound.Runtime.Jobs
             var header = *(SnapshotHeader**)jobData;
             if (header == null || header->Magic != Magic) return;
 
-            if (header->Flags != 0 && header->OwnerHandle != IntPtr.Zero)
+            int isReadOnly = *(int*)((byte*)jobData + IntPtr.Size);
+            if (isReadOnly == 0 && header->OwnerHandle != IntPtr.Zero)
             {
                 var handle = GCHandle.FromIntPtr(header->OwnerHandle);
                 if (handle.IsAllocated && handle.Target is TransformAccessArrayData owner)

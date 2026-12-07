@@ -56,6 +56,7 @@ namespace Unbound.Runtime.Jobs
         }
         public bool Parallel;
         public bool Transform;
+        public bool TransformReadOnly;
         public bool Done => JobSystem.IsDone(this);
         public bool Synced;
         /// <summary>Preparing it threw: its participants do nothing.</summary>
@@ -489,6 +490,8 @@ namespace Unbound.Runtime.Jobs
         static void PrepareRanges(JobRecord record, Kind kind, ScheduleMode mode, int arrayLength, int batchSize, IntPtr transforms)
         {
             record.Transform = kind == Kind.Transform || kind == Kind.TransformReadOnly;
+            record.TransformReadOnly = kind == Kind.TransformReadOnly;
+            bool hasPendingTransformDep = record.Dependencies.Length > 0 && TransformJobsPending;
             List<(int Begin, int End)> chunks;
             int total;
             if (kind == Kind.Single)
@@ -503,7 +506,7 @@ namespace Unbound.Runtime.Jobs
             {
                 // Transforms of one hierarchy run on one thread: a range per root.
                 var array = TransformAccessArrayData.From(transforms);
-                record.AdditionalData = array.PrepareForJob(readOnly: false);
+                record.AdditionalData = array.PrepareForJob(readOnly: false, hasPendingTransformDep);
                 total = array.Count;
                 chunks = array.HierarchyRanges(mode == ScheduleMode.Run ? 1 : MaximumWorkers + 1);
                 batchSize = Math.Max(1, total);
@@ -513,7 +516,7 @@ namespace Unbound.Runtime.Jobs
                 if (kind == Kind.TransformReadOnly)
                 {
                     var array = TransformAccessArrayData.From(transforms);
-                    record.AdditionalData = array.PrepareForJob(readOnly: true);
+                    record.AdditionalData = array.PrepareForJob(readOnly: true, hasPendingTransformDep);
                     arrayLength = array.Count;
                 }
                 total = Math.Max(0, arrayLength);
@@ -669,6 +672,10 @@ namespace Unbound.Runtime.Jobs
         static void PrepareToRun(JobRecord record)
         {
             if (record.Reflection == null || Interlocked.Exchange(ref record.Prepared, 1) != 0) return;
+            // Propagate any dirty hierarchies after dependencies finish and before read-only
+            // transform job workers start reading the same hierarchy concurrently.
+            if (record.TransformReadOnly && record.AdditionalData != IntPtr.Zero)
+                TransformAccessArrayData.PrepareReadOnlyBeforeRun(record.AdditionalData);
             // Containers with safety checks and those without ([NativeDisableContainerSafetyRestriction]).
             foreach (var container in record.Reflection.Layout.Containers) PatchDeferred(record, container);
             foreach (var container in record.Reflection.Layout.Unchecked) PatchDeferred(record, container);

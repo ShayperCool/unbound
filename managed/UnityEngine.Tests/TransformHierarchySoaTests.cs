@@ -223,6 +223,58 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ChainedWriteThenReadOnlyTransformJobsPropagateAfterDependencyAndNotifyListeners()
+        {
+            const int rootsCount = 4;
+            const int perRoot = 4;
+            var all = new Transform[rootsCount * perRoot];
+            var roots = new GameObject[rootsCount];
+            try
+            {
+                int k = 0;
+                for (int r = 0; r < rootsCount; r++)
+                {
+                    roots[r] = new GameObject($"cr{r}");
+                    var rt = roots[r].transform;
+                    rt.localPosition = new Vector3(r * 10f, 0f, 0f);
+                    all[k++] = rt;
+                    for (int c = 1; c < perRoot; c++)
+                    {
+                        var cg = new GameObject($"cc{r}_{c}");
+                        if (r == 0 && c == 1) cg.AddComponent<RectTransform>();
+                        cg.transform.SetParent(rt, false);
+                        cg.transform.localPosition = new Vector3(c, 2f, 0f);
+                        all[k++] = cg.transform;
+                    }
+                }
+                for (int i = 0; i < all.Length; i++) all[i].hasChanged = false;
+
+                using var taa = new TransformAccessArray(all);
+                using var outPos = new NativeArray<Vector3>(all.Length, Allocator.TempJob);
+
+                // Chain Schedule (write) -> ScheduleReadOnly (read) via dependsOn without completing first.
+                var writeHandle = new WriteJob { Offset = 3.5f }.Schedule(taa);
+                var readHandle = new ReadJob { Positions = outPos }.ScheduleReadOnly(taa, 1, writeHandle);
+                readHandle.Complete();
+
+                for (int i = 0; i < all.Length; i++)
+                {
+                    Assert.Equal(all[i].position, outPos[i]);
+                    Assert.True(all[i].hasChanged);
+                }
+                // Root 0 moved +3.5, RectTransform child 1 moved +3.5 => world x = 3.5 + (1 + 3.5) = 8.
+                Assert.Equal(8f, outPos[1].x, 4);
+                var rect = (RectTransform)all[1];
+                Assert.Equal(4.5f, rect.anchoredPosition.x, 4);
+            }
+            finally
+            {
+                for (int r = 0; r < rootsCount; r++)
+                    if (roots[r]) Object.DestroyImmediate(roots[r]);
+            }
+        }
+
+        [Fact]
         public void BulkPhysxSoaSyncMovesDynamicAndStaticBodies()
         {
             const int n = 32;
