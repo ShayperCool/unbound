@@ -80,9 +80,9 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
   - [x] Baked lighting: lightmaps, light probes (incl. per-scene and `LightProbesQuery`), skybox
     ambient, Shadowmask mixing
   - [x] Texture mipmap limit, `TextureMipmapLimitGroups`, and mipmap streaming API/budgets
-  - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): atlas layout, filters, denoising, ambient
-    occlusion, soft and area lights, cookies, directional maps; some settings are still refused with
-    a notice
+  - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): atlas layout (incl. `Limit Lightmap Count`),
+    filters, denoising, ambient occlusion, soft and area lights, cookies, directional maps, live
+    `Lightmapping.lightingDataAsset` reload; some settings are still refused with a notice
   - [ ] 🚧 Precomputed realtime GI (Enlighten): runtime update, directionality, light probes,
     environment, automatic charts, URP and gamma support; some cases remain open (see
     [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
@@ -93,8 +93,9 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
   - [x] Shader Graph
   - [x] Adaptive Probe Volumes: bake and lighting (L1/L2 SH, sky occlusion, rendering layers,
     lighting scenarios, streaming; Linux OpenGL Core and macOS Metal)
-  - [ ] 🚧 BatchRendererGroup / GPU Resident Drawer (Linux OpenGL Core/Vulkan and macOS Metal; a few
-    unmeasured cases such as material filters and LOD cross-fades remain)
+  - [ ] 🚧 BatchRendererGroup / GPU Resident Drawer (Linux OpenGL Core/Vulkan and macOS Metal,
+    incl. `LODCrossFadeKeyword` and `BatchFilterSettings` filtering; a few unmeasured cases such as
+    material filters remain)
   - [ ] 🚧 VFX Graph: simulation, quad, mesh, strip, point, line, cube and URP decal outputs,
     motion vectors, lit outputs with Light Probes and APV (Linux OpenGL Core and macOS Metal), graph
     files saved as the Editor saves them; a few unmeasured cases left
