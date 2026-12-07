@@ -2007,6 +2007,7 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
             AnimationClip engineClip = null;
+            int progressId = -1;
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
@@ -2052,7 +2053,7 @@ public class DomainAnimatedBehaviour : MonoBehaviour
                 // an AnimatorController referencing that clip, a pure-engine control clip, and
                 // engine static caches touched by domain types. Keep no strong stack reference to
                 // the evicted clips/controllers across Reload().
-                engineClip = SeedAnimationClipAndCachesInDomain1(
+                (engineClip, progressId) = SeedAnimationClipAndCachesInDomain1(
                     asmName, scriptClipGuid, controllerGuid, engineClipGuid);
 
                 bool collected = EditStartupDomainReload.Reload();
@@ -2067,6 +2068,7 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             }
             finally
             {
+                if (progressId >= 0) Progress.Remove(progressId);
                 AssetDatabaseRuntime.EvictForDomainReload(controllerGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(scriptClipGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(engineClipGuid);
@@ -2079,7 +2081,7 @@ public class DomainAnimatedBehaviour : MonoBehaviour
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static AnimationClip SeedAnimationClipAndCachesInDomain1(string asmName, string scriptClipGuid, string controllerGuid, string engineClipGuid)
+        static (AnimationClip EngineClip, int ProgressId) SeedAnimationClipAndCachesInDomain1(string asmName, string scriptClipGuid, string controllerGuid, string engineClipGuid)
         {
             var asm = GameDomain.Find(asmName);
             Assert.NotNull(asm);
@@ -2110,9 +2112,9 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             var enumData = EnumDataUtility.GetCachedEnumData(enumType, EnumDataUtility.CachedType.IncludeObsoleteExceptErrors);
             EditorGUI.EnumOptions(enumType, false, enumData);
             PrefabContents.ComponentCopySupport(behaviourType);
-            behaviourType.GetMethod("RegisterProgress", BindingFlags.Public | BindingFlags.Static).Invoke(null, null);
+            int progressId = (int)behaviourType.GetMethod("RegisterProgress", BindingFlags.Public | BindingFlags.Static).Invoke(null, null);
 
-            return engineClip;
+            return (engineClip, progressId);
         }
 
         sealed class DomainStageCallbackHolder<T>

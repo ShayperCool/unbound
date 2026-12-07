@@ -756,6 +756,7 @@ namespace Unbound.Runtime
                     if (GameDomain.BelongsTo(cb, oldContext))
                     {
                         s_ListenerPlanScripts = null;
+                        ListenerPlan = 0;
                         break;
                     }
                 }
