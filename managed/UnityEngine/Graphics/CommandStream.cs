@@ -46,7 +46,9 @@ namespace Unbound.Runtime
             // NativeApi 104.
             DefaultRenderingLayerOp = 41,
             // NativeApi 109.
-            SignalFenceOp = 42;
+            SignalFenceOp = 42,
+            // NativeApi 112.
+            CopyTextureAlphaOp = 43;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -1296,6 +1298,17 @@ namespace Unbound.Runtime
             U8(CopyDepthOp);
             U64(source);
             U64(destination);
+        }
+
+        /// <summary>Copies the alpha channel of an RGBA8 source (slice 0, mip 0) into an Alpha8
+        /// destination slice at mip 0 for <c>Graphics.ConvertTexture</c> on Metal.</summary>
+        internal static void CopyTextureAlpha(ulong source, ulong destination, int destinationSlice)
+        {
+            if (destination == 0) ScreenWrites++;
+            U8(CopyTextureAlphaOp);
+            U64(source);
+            U64(destination);
+            I32(destinationSlice);
         }
     }
 }

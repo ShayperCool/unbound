@@ -4,7 +4,7 @@ using UnityEngine.Rendering;
 
 namespace Unbound.Runtime
 {
-    internal enum Alpha8ReadbackMode { Unmeasured, Unsupported, Red }
+    internal enum Alpha8ReadbackMode { Unmeasured, Unsupported, Red, Alpha }
 
     internal enum ZeroProceduralInstanceMode { Skip, DrawOneUnmultiplied, DrawOneMultiplied }
 
@@ -37,8 +37,10 @@ namespace Unbound.Runtime
         /// <summary>Synchronous screenshots use the active render texture and the copy observes
         /// the current GL draw state (OpenGL Core, Unity 6000.0.71f1, tests/projects/screencapture).</summary>
         internal bool ScreenCaptureUsesActiveRenderState { get; init; }
-        /// <summary>Alpha8 readback uses readable red storage on Vulkan
-        /// (6000.0.71f1 NVIDIA, tests/projects/nativegfx readbackValidation.alpha.*).</summary>
+        /// <summary>Alpha8 readback and ConvertTexture channel semantics: unsupported on OpenGL
+        /// Core, red channel on Vulkan (6000.0.71f1 NVIDIA, tests/projects/nativegfx
+        /// readbackValidation.alpha.*, tests/projects/alpha8storage), alpha channel on Metal
+        /// (6000.0.71f1 Apple M2 Pro, tests/projects/alpha8storage Reference/unity-6000.0.71f1/metal.jsonl).</summary>
         internal readonly Alpha8ReadbackMode Alpha8Readback;
         static readonly System.Collections.Generic.HashSet<GraphicsFormat> s_NamedFormats =
             new System.Collections.Generic.HashSet<GraphicsFormat>(System.Enum.GetValues<GraphicsFormat>());
@@ -412,7 +414,7 @@ namespace Unbound.Runtime
             GraphicsDeviceType.Metal, uvStartsAtTop: true, reversedZ: true, loadStore: true,
             resolveStencil: true, autoResolve: true, cbufferAlignment: 256,
             RenderingThreadingMode.SingleThreaded, GraphicsFormat.D32_SFloat_S8_UInt,
-            BatchBufferTarget.RawBuffer, GraphicsCapsTable.Metal, MetalIdentity.Read, framebufferReadback: false)
+            BatchBufferTarget.RawBuffer, GraphicsCapsTable.Metal, MetalIdentity.Read, framebufferReadback: false, alpha8Readback: Alpha8ReadbackMode.Alpha)
         {
             BgraLdr = true,
             Texture2DMemoryOverhead = (960, 960),

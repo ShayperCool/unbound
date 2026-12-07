@@ -445,6 +445,14 @@ pub enum Command {
         source: u64,
         destination: u64,
     },
+    /// Copies the alpha channel of `source` (RGBA8, slice 0, mip 0) into `destination` (`Alpha8`,
+    /// `destination_slice`, mip 0) for `Graphics.ConvertTexture` on devices where `Alpha8` targets
+    /// write the alpha channel (NativeApi 112).
+    CopyTextureAlpha {
+        source: u64,
+        destination: u64,
+        destination_slice: i32,
+    },
     /// A native plugin's rendering callback (NativeApi 41): it runs when the work before it is
     /// done, with the current target bound for the plugin, before the work after it.
     Plugin(PluginCall),
@@ -544,6 +552,8 @@ mod op {
     pub const DEFAULT_RENDERING_LAYER: u8 = 41;
     // NativeApi 109.
     pub const SIGNAL_FENCE: u8 = 42;
+    // NativeApi 112.
+    pub const COPY_TEXTURE_ALPHA: u8 = 43;
     pub const MESH_BUFFERS: u8 = 31;
 }
 
@@ -1143,6 +1153,11 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 source: r.texture("CopyDepth source")?,
                 destination: r.texture("CopyDepth destination")?,
             },
+            op::COPY_TEXTURE_ALPHA => Command::CopyTextureAlpha {
+                source: r.texture("CopyTextureAlpha source")?,
+                destination: r.texture("CopyTextureAlpha destination")?,
+                destination_slice: r.i32()?,
+            },
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
         out.push(command);
@@ -1645,6 +1660,16 @@ impl Writer {
                 self.u64(*source);
                 self.u64(*destination);
             }
+            Command::CopyTextureAlpha {
+                source,
+                destination,
+                destination_slice,
+            } => {
+                self.bytes.push(op::COPY_TEXTURE_ALPHA);
+                self.u64(*source);
+                self.u64(*destination);
+                self.u32(*destination_slice as u32);
+            }
             Command::Draw(d) => {
                 self.bytes.push(op::DRAW);
                 self.u64(d.mesh);
@@ -1881,6 +1906,11 @@ mod tests {
             Command::CopyDepth {
                 source: 0,
                 destination: 4,
+            },
+            Command::CopyTextureAlpha {
+                source: 3,
+                destination: 5,
+                destination_slice: 2,
             },
             Command::MeshBuffers(Box::new(MeshBuffers {
                 mesh: 7,
@@ -2240,7 +2270,7 @@ mod tests {
     /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 111);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 112);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();

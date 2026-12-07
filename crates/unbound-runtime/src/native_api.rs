@@ -128,7 +128,8 @@ use std::ffi::c_void;
 /// 109: GPU graphics fence command-stream signal (`SignalFence` opcode 42) and lock-free completion query (`graphics_fence_completed`).
 /// 110: macOS Cocoa tablet event buffer (`pen_events`, `pen_event_count`) at the end of `FrameInput`.
 /// 111: camera command flag `CLIP_PLANES` (bit 9) carries explicit `[near, far]` clip planes for `_ProjectionParams` and `_ZBufferParams`.
-pub const NATIVE_API_VERSION: u32 = 111;
+/// 112: alpha-channel texture copy (`CopyTextureAlpha` opcode 43) for Metal `Alpha8` `Graphics.ConvertTexture`.
+pub const NATIVE_API_VERSION: u32 = 112;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

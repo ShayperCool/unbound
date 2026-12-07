@@ -742,6 +742,11 @@ enum CopyKind {
     ToR8,
     ToRgba8,
     ToBgra8,
+    /// Alpha channel extracted from an RGBA8 temporary into `Alpha8` storage (`R8Unorm`, or
+    /// `Rgba8Unorm` when falling back without swizzle) for `Graphics.ConvertTexture` on Metal
+    /// (Unity 6000.0.71f1, tests/projects/alpha8storage `convert.rgbaToA8`).
+    AlphaToR8,
+    AlphaToRgba8,
     /// Two-channel `Rg8Unorm` <-> fallback `Rgba8UnormSrgb` (`R8G8_SRGB`) sRGB-converting copies
     /// on Vulkan (`DeviceConventions::rg8_srgb_copies_convert`, tests/projects/textureformats
     /// `vulkan-r8-srgb.jsonl` `tex.r8srgb.copy.RG16.*`).
@@ -768,7 +773,7 @@ enum CopyKind {
 const COPY_SAMPLE_CLASSES: usize = 4;
 
 impl CopyKind {
-    const COUNT: usize = 18;
+    const COUNT: usize = 20;
 
     fn index(self) -> usize {
         self as usize
@@ -942,6 +947,18 @@ fn channel_copy_kind(
         (F::Bgra8Unorm, F::Rgba8Unorm) if screen_order => Some(CopyKind::ToRgba8),
         (F::Bgra8Unorm, F::R8Unorm) if screen_order => Some(CopyKind::ToR8),
         (F::Rgba8Unorm, F::Bgra8Unorm) if screen_order => Some(CopyKind::ToBgra8),
+        _ => None,
+    }
+}
+
+fn alpha_channel_copy_kind(
+    source: wgpu::TextureFormat,
+    destination: wgpu::TextureFormat,
+) -> Option<CopyKind> {
+    use wgpu::TextureFormat as F;
+    match (source.remove_srgb_suffix(), destination) {
+        (F::Rgba8Unorm, F::R8Unorm) => Some(CopyKind::AlphaToR8),
+        (F::Rgba8Unorm, F::Rgba8Unorm) => Some(CopyKind::AlphaToRgba8),
         _ => None,
     }
 }
@@ -3736,6 +3753,10 @@ impl UnityRenderer {
             | CopyKind::ToMetalB5g6r5
             | CopyKind::ToMetalA1bgr5
             | CopyKind::ToMetalAbgr4 => CHANNEL_COPY_WGSL.into(),
+            CopyKind::AlphaToR8 => CHANNEL_COPY_WGSL
+                .replace("return texel;", "return vec4<f32>(texel.a, 0.0, 0.0, 1.0);"),
+            CopyKind::AlphaToRgba8 => CHANNEL_COPY_WGSL
+                .replace("return texel;", "return vec4<f32>(0.0, 0.0, 0.0, texel.a);"),
             CopyKind::Rg8ToRgba8Srgb => {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rg, 0.0, 1.0);")
             }
@@ -3776,13 +3797,14 @@ impl UnityRenderer {
             }
             CopyKind::UintBits => wgpu::TextureFormat::Rgba32Uint,
             CopyKind::SintBits => wgpu::TextureFormat::Rgba32Sint,
-            CopyKind::ToR8 => wgpu::TextureFormat::R8Unorm,
+            CopyKind::ToR8 | CopyKind::AlphaToR8 => wgpu::TextureFormat::R8Unorm,
             CopyKind::Rgba8SrgbToRg8
             | CopyKind::ToMetalB5g6r5
             | CopyKind::ToMetalA1bgr5
             | CopyKind::ToMetalAbgr4 => wgpu::TextureFormat::Rg8Unorm,
             CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
             CopyKind::ToRgba8
+            | CopyKind::AlphaToRgba8
             | CopyKind::SwapRedBlue
             | CopyKind::Packed565
             | CopyKind::Packed5551
@@ -4792,6 +4814,7 @@ impl UnityRenderer {
                                 [0, 0],
                                 [0, 0],
                                 false,
+                                false,
                             ) {
                                 passes.push(Op::Copy(copy));
                             }
@@ -5747,6 +5770,7 @@ impl UnityRenderer {
                             [destination_slice, destination_mip],
                             [destination_x, destination_y],
                             true,
+                            false,
                         ) {
                             let copied_depth = self
                                 .textures
@@ -5758,6 +5782,27 @@ impl UnityRenderer {
                             {
                                 passes.push(Op::DepthCopy(depth_copy));
                             }
+                        }
+                    }
+                    Command::CopyTextureAlpha {
+                        source,
+                        destination,
+                        destination_slice,
+                    } => {
+                        open = false;
+                        self.process_packed(&mut passes);
+                        self.prepare_screen_copy(source, destination, &mut passes);
+                        if let Some(copy) = self.plan_copy(
+                            source,
+                            [0, 0],
+                            [0, 0, -1, -1],
+                            destination,
+                            [destination_slice, 0],
+                            [0, 0],
+                            true,
+                            true,
+                        ) {
+                            passes.push(Op::Copy(copy));
                         }
                     }
                     Command::CopyDepth {
@@ -7150,6 +7195,7 @@ impl UnityRenderer {
         [destination_slice, destination_mip]: [i32; 2],
         [dx, dy]: [i32; 2],
         resolved_images: bool,
+        alpha_extract: bool,
     ) -> Option<Copy> {
         let texture = |this: &mut Self, handle: u64| -> Option<wgpu::Texture> {
             if handle == 0 {
@@ -7344,39 +7390,48 @@ impl UnityRenderer {
             None
         };
         let alpha_only = |handle: u64| self.textures.get(&handle).is_some_and(|t| t.alpha_only);
-        let channel_transfer = match packed_plan {
-            Some(PackedCopyPlan::Storage(kind)) => Some(ChannelTransfer::Storage(kind)),
-            Some(PackedCopyPlan::Bits {
-                source,
-                destination,
-                destination_format,
-                destination_packed,
-            }) => Some(ChannelTransfer::PackedBits {
-                source,
-                destination,
-                destination_format,
-                destination_packed,
-            }),
-            None => bytes_swap
-                .then(|| swapped_copy_kind(src.format(), dst.format()))
-                .flatten()
-                .or(rg8_srgb_kind)
-                .or_else(|| {
-                    (!alpha_only(source) && !alpha_only(destination))
-                        .then(|| channel_copy_kind(src.format(), dst.format(), screen_order))
-                        .flatten()
-                })
+        let channel_transfer = if alpha_extract {
+            alpha_channel_copy_kind(src.format(), dst.format())
                 .filter(|_| {
                     src.dimension() == wgpu::TextureDimension::D2
                         && dst.dimension() == wgpu::TextureDimension::D2
                 })
-                .map(ChannelTransfer::Storage),
+                .map(ChannelTransfer::Storage)
+        } else {
+            match packed_plan {
+                Some(PackedCopyPlan::Storage(kind)) => Some(ChannelTransfer::Storage(kind)),
+                Some(PackedCopyPlan::Bits {
+                    source,
+                    destination,
+                    destination_format,
+                    destination_packed,
+                }) => Some(ChannelTransfer::PackedBits {
+                    source,
+                    destination,
+                    destination_format,
+                    destination_packed,
+                }),
+                None => bytes_swap
+                    .then(|| swapped_copy_kind(src.format(), dst.format()))
+                    .flatten()
+                    .or(rg8_srgb_kind)
+                    .or_else(|| {
+                        (!alpha_only(source) && !alpha_only(destination))
+                            .then(|| channel_copy_kind(src.format(), dst.format(), screen_order))
+                            .flatten()
+                    })
+                    .filter(|_| {
+                        src.dimension() == wgpu::TextureDimension::D2
+                            && dst.dimension() == wgpu::TextureDimension::D2
+                    })
+                    .map(ChannelTransfer::Storage),
+            }
         };
         #[cfg(target_os = "linux")]
         let exact_bgra = self.vulkan_plugins.is_some();
         #[cfg(not(target_os = "linux"))]
         let exact_bgra = false;
-        if !raw_copy_compatible(src.format(), dst.format(), exact_bgra)
+        if (alpha_extract || !raw_copy_compatible(src.format(), dst.format(), exact_bgra))
             && channel_transfer.is_none()
         {
             self.warn_once(format!("copyfmt{source}-{destination}"), || {
@@ -9149,6 +9204,25 @@ mod tests {
         );
         assert_eq!(channel_copy_kind(F::Bgra8Unorm, F::Rgba8Unorm, false), None);
         assert_eq!(channel_copy_kind(F::Rgba8Unorm, F::Bgra8Unorm, false), None);
+    }
+
+    #[test]
+    fn alpha_channel_copies_extract_alpha_into_r8_or_fallback_rgba8() {
+        use wgpu::TextureFormat as F;
+        assert_eq!(
+            alpha_channel_copy_kind(F::Rgba8Unorm, F::R8Unorm),
+            Some(CopyKind::AlphaToR8)
+        );
+        assert_eq!(
+            alpha_channel_copy_kind(F::Rgba8UnormSrgb, F::R8Unorm),
+            Some(CopyKind::AlphaToR8)
+        );
+        assert_eq!(
+            alpha_channel_copy_kind(F::Rgba8Unorm, F::Rgba8Unorm),
+            Some(CopyKind::AlphaToRgba8)
+        );
+        assert_eq!(alpha_channel_copy_kind(F::R8Unorm, F::R8Unorm), None);
+        assert_eq!(alpha_channel_copy_kind(F::Rgba8Unorm, F::Rg8Unorm), None);
     }
 
     #[test]

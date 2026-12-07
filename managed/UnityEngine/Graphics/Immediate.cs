@@ -1263,9 +1263,16 @@ namespace UnityEngine
                         return false;
                     }
                 }
-                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.width, dst.height, format, 0));
+                bool alphaChannel = format == GraphicsFormatUtility.Texture2DAlpha8
+                    && Compat.DeviceTextureReadback
+                    && GraphicsDeviceProfile.Current.Alpha8Readback == Alpha8ReadbackMode.Alpha;
+                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(
+                    dst.width, dst.height, alphaChannel ? GraphicsFormat.R8G8B8A8_UNorm : format, 0));
                 Immediate.Blit(faceCopy != null ? faceCopy : src, temporary, null, -1, Vector2.one, Vector2.zero);
-                GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), TextureHandles.Of(dst), dstElement, 0, 0, 0);
+                if (alphaChannel)
+                    GfxStream.CopyTextureAlpha(temporary.EnsureCreated(), TextureHandles.Of(dst), dstElement);
+                else
+                    GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), TextureHandles.Of(dst), dstElement, 0, 0, 0);
                 return true;
             }
             finally
@@ -1432,9 +1439,16 @@ namespace UnityEngine
                     GfxStream.CopyTexture(src.Handle, 0, 0, new RectInt(0, 0, -1, -1), srcCopy.EnsureCreated(), 0, 0, 0, 0);
                     blitSrc = srcCopy;
                 }
-                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(dst.Width, dst.Height, format, 0));
+                bool alphaChannel = format == GraphicsFormatUtility.Texture2DAlpha8
+                    && Compat.DeviceTextureReadback
+                    && GraphicsDeviceProfile.Current.Alpha8Readback == Alpha8ReadbackMode.Alpha;
+                temporary = RenderTexture.GetTemporary(new RenderTextureDescriptor(
+                    dst.Width, dst.Height, alphaChannel ? GraphicsFormat.R8G8B8A8_UNorm : format, 0));
                 Immediate.Blit(blitSrc, temporary, null, -1, Vector2.one, Vector2.zero);
-                GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), dst.Handle, dstElement, 0, 0, 0);
+                if (alphaChannel)
+                    GfxStream.CopyTextureAlpha(temporary.EnsureCreated(), dst.Handle, dstElement);
+                else
+                    GfxStream.CopyTexture(temporary.EnsureCreated(), 0, 0, new RectInt(0, 0, -1, -1), dst.Handle, dstElement, 0, 0, 0);
                 return true;
             }
             finally

@@ -102,8 +102,10 @@ namespace Unbound.Tests
 
         [Theory]
         [InlineData("6000.0.71f1", "Vulkan", true)]
+        [InlineData("6000.0.71f1", "Metal", true)]
         [InlineData("6000.0.71f1", "OpenGLCore", false)]
         [InlineData("6000.1.0f1", "Vulkan", false)]
+        [InlineData("6000.1.0f1", "Metal", false)]
         public void AlphaReadPixelsSupportFollowsMeasuredDeviceProfile(string release, string device, bool supported)
         {
             string previousRelease = ProjectInfo.UnityVersion;

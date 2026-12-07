@@ -451,7 +451,7 @@ namespace UnityEngine
                 if (Device.Alpha8Readback == Alpha8ReadbackMode.Unsupported)
                     supported |= (long)(GraphicsFormatUsage.Sample | GraphicsFormatUsage.Linear
                         | GraphicsFormatUsage.GetPixels | GraphicsFormatUsage.SetPixels | GraphicsFormatUsage.SetPixels32);
-                else if (Device.Alpha8Readback == Alpha8ReadbackMode.Red)
+                else if (Device.Alpha8Readback is Alpha8ReadbackMode.Red or Alpha8ReadbackMode.Alpha)
                     supported |= (long)(GraphicsFormatUsage.Sample | GraphicsFormatUsage.Linear
                         | GraphicsFormatUsage.Render | GraphicsFormatUsage.Blend
                         | GraphicsFormatUsage.GetPixels | GraphicsFormatUsage.SetPixels | GraphicsFormatUsage.SetPixels32
