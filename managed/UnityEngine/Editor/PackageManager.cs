@@ -444,8 +444,9 @@ namespace UnityEditor.PackageManager
                 string resolvedPath = reg != null && (reg.source == PackageSource.BuiltIn || reg.source == PackageSource.Registry)
                     ? (reg.resolvedPath ?? "")
                     : "";
+                var keywords = e.Keywords != null && e.Keywords.Length > 0 ? (string[])e.Keywords.Clone() : Array.Empty<string>();
                 result[i] = PackageInfo.CreateCatalogEntry(e.Name, e.Version, e.Source, resolvedPath,
-                    e.DisplayName, e.Description, e.Category, e.Type, e.Keywords);
+                    e.DisplayName, e.Description, e.Category, e.Type, keywords);
             }
             return result;
         }
@@ -561,7 +562,7 @@ namespace UnityEditor.PackageManager
                     for (int i = 0; i < 512; i++) if (header[i] != 0) { allZero = false; break; }
                     if (allZero) break;
                     long size = ParseTarSize(header, 124, 12);
-                    if (size < 0) break;
+                    if (size < 0 || size > long.MaxValue - 511) break;
                     byte typeFlag = header[156];
                     string entryName = pendingLongName ?? ParseTarName(header);
                     pendingLongName = null;
@@ -620,7 +621,7 @@ namespace UnityEditor.PackageManager
         {
             string name = ReadNullTerminatedAscii(header, 0, 100);
             bool ustar = header[257] == (byte)'u' && header[258] == (byte)'s' && header[259] == (byte)'t'
-                && header[260] == (byte)'a' && header[261] == (byte)'r';
+                && header[260] == (byte)'a' && header[261] == (byte)'r' && header[262] == 0;
             string prefix = ustar ? ReadNullTerminatedAscii(header, 345, 155) : "";
             return prefix.Length > 0 ? prefix + "/" + name : name;
         }

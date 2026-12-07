@@ -253,7 +253,7 @@ namespace UnityEngine
                 var d = Unbound.Runtime.ShaderDeclarations.Of(this);
                 if (!d.Found) return true;
                 if (!d.Supported) return false;
-                return !d.SubShadersKnown || !AllSubShadersUnsupported(d);
+                return !d.SubShadersKnown || d.SubShaders.Count == 0 || !AllSubShadersUnsupported(d);
             }
         }
 
@@ -483,9 +483,10 @@ namespace UnityEngine
             }
             else if (d.SubShaders.Count == 0)
             {
-                // A shader whose SubShaders are known to be empty falls back to Hidden/InternalErrorShader
-                // (renderQueue 2000) in Unity 6000.0.71f1 without emitting an unknown-SubShader warning.
-                if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured)
+                // A shader whose SubShaders are known to be empty and unsupported falls back to
+                // Hidden/InternalErrorShader (renderQueue 2000) in Unity 6000.0.71f1 without
+                // emitting an unknown-SubShader warning.
+                if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && !d.Supported)
                     queue = 2000;
                 else if (asked)
                     Unbound.Runtime.Stubs.Ignored("Shader.renderQueue for a shader whose SubShaders the host does not know",
@@ -511,7 +512,7 @@ namespace UnityEngine
 
         internal static bool AllSubShadersUnsupported(Unbound.Runtime.ShaderDeclarations d)
         {
-            if (d.SubShaders.Count == 0) return true;
+            if (d.SubShaders.Count == 0) return false;
             for (int i = 0; i < d.SubShaders.Count; i++)
                 if (d.SubShaders[i].Runs != false) return false;
             return true;

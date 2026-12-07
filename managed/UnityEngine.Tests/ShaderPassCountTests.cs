@@ -269,7 +269,12 @@ namespace UnityEngine.Tests
             var none = Make(Sub(300, 3, runs: false), Sub(200, 2));
             Shader.globalMaximumLOD = 100;
             SeedRenderer(none, 7);
-            Assert.Equal(7, none.passCount);
+            // Measured on 6000.0 (tests/projects/shaderrenderqueue exclFirstOtherRP.*): device-excluded
+            // SubShaders are omitted, so fallback-to-first selects the first supported SubShader;
+            // unmeasured release families keep the renderer's pass list.
+            Assert.Equal(Compat.ShaderSubShaderSelectionMeasured ? 2 : 7, none.passCount);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.Equal(7, none.passCount);
             Shader.globalMaximumLOD = m_GlobalLod;
         }
 

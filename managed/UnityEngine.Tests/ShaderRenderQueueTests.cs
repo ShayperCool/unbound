@@ -64,8 +64,9 @@ namespace UnityEngine.Tests
                 + ",\"runs\":" + (runs == null ? "null" : runs.Value ? "true" : "false") + "}";
         }
 
-        static string Answer(string[] subshaders, bool known = true, bool transient = false) =>
-            "{\"found\":true,\"builtin\":false,\"subshaders_known\":" + (known ? "true" : "false") + ",\"keywords_known\":true,\"transient\":"
+        static string Answer(string[] subshaders, bool known = true, bool transient = false, bool supported = true) =>
+            "{\"found\":true,\"builtin\":false,\"supported\":" + (supported ? "true" : "false")
+            + ",\"subshaders_known\":" + (known ? "true" : "false") + ",\"keywords_known\":true,\"transient\":"
             + (transient ? "true" : "false") + ",\"reason\":\"\",\"subshaders\":[" + (known ? string.Join(",", subshaders) : "") + "],\"keywords\":[]}";
 
         /// <summary>A shader from <paramref name="body"/> (its ShaderLab inside the Shader block)
@@ -352,6 +353,7 @@ namespace UnityEngine.Tests
             const string NoReachKey = "Shader.renderQueue with no SubShader in reach";
 
             var empty = Make(Decoy);
+            m_Shaders[empty.name] = Answer(Array.Empty<string>(), supported: false);
             var allUnsupported = Make(Decoy, Sub("Transparent", runs: false), Sub("Overlay", runs: false));
             var exclFirstThenOtherRp = Make(Decoy, Sub("Transparent", runs: false), Sub("Overlay", pipeline: "OtherRP", runs: true));
             var unknownFirstThenOtherRp = Make(Decoy, Sub("Transparent", pipeline: "OtherRP", runs: null), Sub("Overlay", pipeline: "OtherRP", runs: true));
@@ -402,6 +404,7 @@ namespace UnityEngine.Tests
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {
                 var emptyUnm = Make(Decoy);
+                m_Shaders[emptyUnm.name] = Answer(Array.Empty<string>(), supported: false);
                 int before = Hits(UnknownKey);
                 Assert.Equal(2007, emptyUnm.renderQueue);
                 Assert.True(Hits(UnknownKey) > before);

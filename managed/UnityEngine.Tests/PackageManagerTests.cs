@@ -336,6 +336,11 @@ namespace UnityEngine.Tests
                     Assert.False(timeline.isDirectDependency);
                     var vLogs = CaptureLogs(() => Assert.Equal("1.8.10", timeline.versions.recommended), "PackageInfo.versions");
                     Assert.Empty(vLogs);
+
+                    // Mutating a returned PackageInfo.keywords array must not corrupt the cached catalog.
+                    timeline.keywords[0] = "mutated";
+                    var reqAgain = Client.SearchAll(offlineMode: true);
+                    Assert.Equal(new[] { "cinematics", "sequencer" }, reqAgain.Result[2].keywords);
                 }
 
                 // Under an unmeasured release family (6000.3.0f1), SearchAll keeps the prior fallback and logs once.

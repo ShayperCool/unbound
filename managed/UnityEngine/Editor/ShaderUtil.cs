@@ -649,10 +649,12 @@ namespace UnityEditor
             foreach (var shader in Resources.FindObjectsOfTypeAll<Shader>())
             {
                 if (shader == null || shader.m_Variant || string.IsNullOrEmpty(shader.name) || !seen.Add(shader.name)) continue;
+                bool supported = string.Equals(shader.name, "Hidden/InternalErrorShader", StringComparison.Ordinal)
+                    || shader.isSupported;
                 list.Add(new ShaderInfo
                 {
                     m_Name = shader.name,
-                    m_Supported = shader.isSupported,
+                    m_Supported = supported,
                     m_HasErrors = false,
                     m_HasWarnings = false,
                 });
