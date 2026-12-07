@@ -737,6 +737,8 @@ namespace UnityEngine.SceneManagement
         {
             if (!sceneManagerLoad)
             {
+                if (t_EditorOpen && Compat.LightProbesRuntimeMeasured)
+                    LightProbes.SingleLoadReplacing();
                 foreach (var other in SceneRegistry.Loaded.ToArray())
                     if (other != incoming) UnloadNow(other, keepDontSave: true);
                 return;

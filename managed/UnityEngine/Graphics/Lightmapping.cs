@@ -201,10 +201,10 @@ namespace UnityEngine
         /// <summary>Reads lighting data reply <paramref name="root"/> of the scene with handle
         /// <paramref name="scene"/>; <paramref name="lightingData"/> is the scene's m_LightingDataAsset
         /// reference the reply was read for, the identity of its probes object (none: no reuse).</summary>
-        internal static void Read(JsonElement root, LoadedFile file, int scene = 0, ObjectRef lightingData = default)
+        internal static void Read(JsonElement root, LoadedFile file, int scene = 0, ObjectRef lightingData = default, bool setMode = true)
         {
             int offset = LightmapSettings.Count;
-            if (root.TryGetProperty("lightmapsMode", out var mode)) LightmapSettings.lightmapsMode = (LightmapsMode)mode.GetInt32();
+            if (setMode && root.TryGetProperty("lightmapsMode", out var mode)) LightmapSettings.lightmapsMode = (LightmapsMode)mode.GetInt32();
             if (root.TryGetProperty("lightmaps", out var lightmaps) && lightmaps.GetArrayLength() > 0)
             {
                 var maps = new List<LightmapData>();

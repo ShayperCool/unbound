@@ -279,14 +279,18 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.ClearLightingDataAsset"));
                 capture.Entries.Clear();
 
-                // SetLightingDataAssetForScene(non-null) logs Stubs.Ignored; null logs nothing; lightingDataAsset = null succeeds.
+                // SetLightingDataAssetForScene reloads baked lighting live on Unity 6000.0 without
+                // Stubs.Ignored; unmeasured families retain the Stubs.Ignored notice on non-null.
                 Lightmapping.SetLightingDataAssetForScene(new Scene(sA.Handle), null);
                 Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
                 Assert.Empty(capture.Entries);
 
                 Lightmapping.SetLightingDataAssetForScene(new Scene(sA.Handle), ldaA);
                 Assert.Same(ldaA, Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
-                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.SetLightingDataAssetForScene"));
+                if (Unbound.Runtime.Compat.LightmappingHooksMeasured)
+                    Assert.DoesNotContain(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.SetLightingDataAssetForScene"));
+                else
+                    Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.SetLightingDataAssetForScene"));
 
                 Lightmapping.lightingDataAsset = null;
                 Assert.Null(Lightmapping.lightingDataAsset);

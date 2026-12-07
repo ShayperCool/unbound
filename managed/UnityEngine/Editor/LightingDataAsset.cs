@@ -7,6 +7,7 @@ namespace UnityEditor
     /// object per asset, named as its file (the built-in one "LightingData", measured: Unity
     /// 6000.0.71f1 Editor, tests/projects/tiersettings). Its contents are read by the renderer
     /// (RenderSettings.ReadLightingData), not through this object.</summary>
+    [ClassId(1120)]
     [UnityEngine.ExcludeFromPreset]
     public sealed partial class LightingDataAsset : UnityEngine.Object
     {

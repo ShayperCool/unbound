@@ -39,6 +39,9 @@ namespace Unbound.Runtime
         /// <summary>The file ids of the stripped documents standing for prefab instances'
         /// GameObjects in the scene's file (a component added to one names it).</summary>
         internal readonly Dictionary<Object, long> StrippedIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+        /// <summary>The loaded scene file whose objects were built into this scene, retained so
+        /// live lighting data reloads can remap file IDs to live scene objects.</summary>
+        internal LoadedFile File;
         /// <summary>Snapshot of the scene's serialized Edit-mode hierarchy and component
         /// state when opened or last saved, so <see cref="EditorSession"/> detects unmarked
         /// in-memory Edit-mode mutations before reloading from disk.</summary>
@@ -314,6 +317,7 @@ namespace Unbound.Runtime
         {
             s_Scenes.Remove(scene.Handle.Value);
             Loaded.Remove(scene);
+            scene.File = null;
             if (scene.IsPreview && scene.CullingMask != 0)
                 s_UsedPreviewMasks &= ~scene.CullingMask;
             LightProbes.SceneForgotten(scene.Handle.Value);

@@ -3,8 +3,10 @@ using Unbound.Runtime;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Rendering;
+using UnityEngine;
 using UnityEngine.Rendering;
 using Xunit;
+using Object = UnityEngine.Object;
 
 namespace Unbound.Tests
 {
@@ -67,7 +69,34 @@ namespace Unbound.Tests
             var asset = LightingDataAsset.Of(builtin);
             Assert.Equal("LightingData", asset.name);
             Assert.Same(asset, LightingDataAsset.Of(builtin));
-            Assert.Throws<NotSupportedException>(() => Lightmapping.lightingDataAsset = asset);
+            if (Compat.LightmappingHooksMeasured)
+            {
+                var prevActive = SceneRegistry.Active;
+                var prevLoaded = new System.Collections.Generic.List<SceneData>(SceneRegistry.Loaded);
+                var s = SceneRegistry.Create("TestLda", "Assets/TestLda.unity", -1);
+                s.IsLoaded = true;
+                try
+                {
+                    SceneRegistry.Loaded.Clear();
+                    SceneRegistry.Loaded.Add(s);
+                    SceneRegistry.Active = s;
+                    Lightmapping.lightingDataAsset = asset;
+                    Assert.Same(asset, Lightmapping.lightingDataAsset);
+                    Lightmapping.lightingDataAsset = null;
+                    Assert.Null(Lightmapping.lightingDataAsset);
+                }
+                finally
+                {
+                    SceneRegistry.Loaded.Clear();
+                    SceneRegistry.Loaded.AddRange(prevLoaded);
+                    SceneRegistry.Active = prevActive;
+                    SceneRegistry.Forget(s);
+                }
+            }
+            else
+            {
+                Assert.Throws<NotSupportedException>(() => Lightmapping.lightingDataAsset = asset);
+            }
         }
 
         [Fact]
@@ -88,6 +117,126 @@ namespace Unbound.Tests
             }
             finally
             {
+                AssetDatabase.Invalidate();
+            }
+        }
+
+        [Fact]
+        public void AssigningLightingDataAssetReloadsLiveSceneLightingState()
+        {
+            if (!Compat.LightmappingHooksMeasured) return;
+            var prevActive = SceneRegistry.Active;
+            var prevLoaded = new System.Collections.Generic.List<SceneData>(SceneRegistry.Loaded);
+            var prevReader = RenderSettings.s_ReadLightingDataForTests;
+            var prevAmbientMode = RenderSettings.ambientMode;
+            var prevSkybox = RenderSettings.skybox;
+            var scene = SceneRegistry.Create("ReloadScene", "Assets/ReloadScene.unity", -1);
+            scene.IsLoaded = true;
+            var file = new LoadedFile { Path = scene.Path, Guid = "11111111111111111111111111111111" };
+            var go = new GameObject("BakedCube");
+            var mr = go.AddComponent<MeshRenderer>();
+            var lightGo = new GameObject("BakedLight");
+            var light = lightGo.AddComponent<Light>();
+            scene.Roots.Add(go);
+            scene.Roots.Add(lightGo);
+            file.Objects[100] = mr;
+            file.Objects[200] = light;
+            scene.File = file;
+
+            var refA = new ObjectRef(112000000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2);
+            var refB = new ObjectRef(112000000, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2);
+            AssetDatabase.List("""
+                [
+                  {"guid":"00000000000000001000000000000000","path":"Assets","kind":"folder","importer":"DefaultImporter","labels":[]},
+                  {"guid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"Assets/A/LightingData.asset","kind":"unknown","importer":"NativeFormatImporter","labels":[]},
+                  {"guid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","path":"Assets/B/LightingData.asset","kind":"unknown","importer":"NativeFormatImporter","labels":[]}
+                ]
+                """);
+            try
+            {
+                var ldaA = LightingDataAsset.Of(refA);
+                var ldaB = LightingDataAsset.Of(refB);
+                SceneRegistry.Loaded.Clear();
+                SceneRegistry.Loaded.Add(scene);
+                SceneRegistry.Active = scene;
+                RenderSettings.ambientMode = AmbientMode.Custom;
+                RenderSettings.s_ReadLightingDataForTests = r =>
+                {
+                    if (r.Guid == refA.Guid)
+                    {
+                        return """
+                            {
+                              "ambientProbe": [0.5,0,0,0,0,0,0,0,0, 0.25,0,0,0,0,0,0,0,0, 0.125,0,0,0,0,0,0,0,0],
+                              "lightmapsMode": 1,
+                              "lightmaps": [{}],
+                              "renderers": [{"object":100,"prefab":0,"index":0,"st":[0.5,0.5,0.25,0.125],"indexDynamic":65535,"stDynamic":[1,1,0,0]}],
+                              "lights": [{"object":200,"prefab":0,"probeOcclusionLightIndex":0,"occlusionMaskChannel":-1,"lightmapBakeType":2,"mixedLightingMode":0,"isBaked":true}]
+                            }
+                            """;
+                    }
+                    if (r.Guid == refB.Guid)
+                    {
+                        return """
+                            {
+                              "ambientProbe": [0.1,0,0,0,0,0,0,0,0, 0.2,0,0,0,0,0,0,0,0, 0.8,0,0,0,0,0,0,0,0],
+                              "lightmapsMode": 0,
+                              "lightmaps": [{}, {}],
+                              "renderers": [],
+                              "lights": []
+                            }
+                            """;
+                    }
+                    return "null";
+                };
+
+                // Assign A -> populates lightmaps, renderer index/ST, light bakingOutput, ambientProbe.
+                Lightmapping.lightingDataAsset = ldaA;
+                Assert.Same(ldaA, Lightmapping.lightingDataAsset);
+                Assert.Single(LightmapSettings.lightmaps);
+                Assert.Equal(LightmapsMode.CombinedDirectional, LightmapSettings.lightmapsMode);
+                Assert.Equal(0, mr.lightmapIndex);
+                Assert.Equal(new Vector4(0.5f, 0.5f, 0.25f, 0.125f), mr.lightmapScaleOffset);
+                Assert.True(light.bakingOutput.isBaked);
+                Assert.Equal(LightmapBakeType.Baked, light.bakingOutput.lightmapBakeType);
+                Assert.Equal(0.5f, RenderSettings.ambientProbe[0, 0], 4);
+
+                // Assign null -> clears lightmaps, resets renderer/light/ambientProbe.
+                Lightmapping.lightingDataAsset = null;
+                Assert.Null(Lightmapping.lightingDataAsset);
+                Assert.Empty(LightmapSettings.lightmaps);
+                Assert.Equal(-1, mr.lightmapIndex);
+                Assert.Equal(new Vector4(1f, 1f, 0f, 0f), mr.lightmapScaleOffset);
+                Assert.False(light.bakingOutput.isBaked);
+                Assert.Equal(LightmapBakeType.Realtime, light.bakingOutput.lightmapBakeType);
+                Assert.Equal(-1, light.bakingOutput.occlusionMaskChannel);
+                Assert.Equal(0f, RenderSettings.ambientProbe[0, 0], 4);
+
+                // Assign B (another scene's LDA) -> updates lightmaps/mode/ambientProbe, leaves unmatched renderer reset.
+                Lightmapping.lightingDataAsset = ldaB;
+                Assert.Equal(2, LightmapSettings.lightmaps.Length);
+                Assert.Equal(LightmapsMode.NonDirectional, LightmapSettings.lightmapsMode);
+                Assert.Equal(-1, mr.lightmapIndex);
+                Assert.False(light.bakingOutput.isBaked);
+                Assert.Equal(0.8f, RenderSettings.ambientProbe[2, 0], 4);
+
+                // Restore A -> live state returns.
+                Lightmapping.lightingDataAsset = ldaA;
+                Assert.Equal(0, mr.lightmapIndex);
+                Assert.True(light.bakingOutput.isBaked);
+                Assert.Equal(0.5f, RenderSettings.ambientProbe[0, 0], 4);
+            }
+            finally
+            {
+                RenderSettings.s_ReadLightingDataForTests = prevReader;
+                RenderSettings.ambientMode = prevAmbientMode;
+                RenderSettings.skybox = prevSkybox;
+                LightmapSettings.Reset();
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(lightGo);
+                SceneRegistry.Loaded.Clear();
+                SceneRegistry.Loaded.AddRange(prevLoaded);
+                SceneRegistry.Active = prevActive;
+                SceneRegistry.Forget(scene);
                 AssetDatabase.Invalidate();
             }
         }

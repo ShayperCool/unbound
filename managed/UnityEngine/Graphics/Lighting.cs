@@ -465,7 +465,9 @@ namespace UnityEngine
         static readonly int s_IdxAmbientMode = StateIndex(nameof(s_AmbientMode));
         static readonly int s_IdxCustomProbe = StateIndex(nameof(s_CustomProbe));
         static readonly int s_IdxAmbientSkybox = StateIndex(nameof(s_AmbientSkybox));
+        static readonly int s_IdxBakedProbe = StateIndex(nameof(s_BakedProbe));
         static readonly int s_IdxEnvironmentProbe = StateIndex(nameof(s_EnvironmentProbe));
+        static readonly int s_IdxBakedReflection = StateIndex(nameof(s_BakedReflection));
         static readonly int s_IdxSubtractiveShadowColor = StateIndex(nameof(s_SubtractiveShadowColor));
         static readonly int s_IdxReflectionIntensity = StateIndex(nameof(s_ReflectionIntensity));
         static readonly int s_IdxReflectionBounces = StateIndex(nameof(s_ReflectionBounces));
@@ -872,7 +874,7 @@ namespace UnityEngine
             if (!reference.IsNull && reference.Guid != null && canRead)
             {
                 attempted = true;
-                if (TryReadLightingData(reference, file, scene, out ambient, out sky, out bool missing))
+                if (TryReadLightingData(reference, file, scene, out ambient, out sky, out bool missing, setMode: firstScene))
                     loaded = true;
                 else if (missing)
                     reference = default;
@@ -890,7 +892,7 @@ namespace UnityEngine
                 }
             }
             if (!loaded && !attempted && !reference.IsNull && reference.Guid != null && canRead)
-                TryReadLightingData(reference, file, scene, out ambient, out sky, out _);
+                TryReadLightingData(reference, file, scene, out ambient, out sky, out _, setMode: firstScene);
             SetBakedEnvironment(owner, ambient, sky);
             return resolvedSceneRef;
         }
@@ -898,7 +900,7 @@ namespace UnityEngine
         internal static Func<ObjectRef, string> s_ReadLightingDataForTests;
 
         static bool TryReadLightingData(ObjectRef reference, LoadedFile file, int scene,
-            out SphericalHarmonicsL2? ambient, out Cubemap sky, out bool missing)
+            out SphericalHarmonicsL2? ambient, out Cubemap sky, out bool missing, bool setMode = true)
         {
             ambient = null;
             sky = null;
@@ -925,7 +927,7 @@ namespace UnityEngine
                 }
                 ambient = sh;
                 BindBakedSkybox(file, reference, sh);
-                BakedLighting.Read(root, file, scene, reference);
+                BakedLighting.Read(root, file, scene, reference, setMode);
                 sky = DefaultReflectionOf(root);
                 return true;
             }
@@ -934,6 +936,167 @@ namespace UnityEngine
                 Debug.LogWarning($"Unbound: the scene's lighting data could not be read: {e.Message}");
                 return false;
             }
+        }
+
+        /// <summary>Reloads baked lighting data across all loaded scenes after a live
+        /// <c>Lightmapping.lightingDataAsset</c> or <c>Lightmapping.SetLightingDataAssetForScene</c>
+        /// change (matches the Unity 6000.0.71f1 Editor, tests/projects/lightingdatasetter): clears
+        /// runtime lightmaps, light probes, baked environment, renderer/terrain lightmap indices and
+        /// scale-offsets, light baking outputs, and reflection probe baked textures, then re-applies
+        /// every loaded scene's current lighting data asset sorted by Unity scene GUID.</summary>
+        internal static void ReloadAllBakedLighting()
+        {
+            LightmapSettings.Reset();
+            s_BakedProbe = null;
+            s_BakedReflection = null;
+            s_EnvironmentProbe = null;
+            foreach (var entry in s_SceneSettings.Values)
+            {
+                entry.BakedProbe = null;
+                entry.BakedReflection = null;
+                entry.BakedSkyboxDC = null;
+                if (entry.Saved != null)
+                {
+                    entry.Saved[s_IdxBakedProbe] = null;
+                    entry.Saved[s_IdxBakedReflection] = null;
+                    entry.Saved[s_IdxEnvironmentProbe] = null;
+                }
+            }
+
+            var loaded = new System.Collections.Generic.List<(SceneData Scene, (uint, uint, uint, uint) GuidKey, int Order)>();
+            int order = 0;
+            foreach (var scene in SceneRegistry.Loaded)
+            {
+                if (!scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                ResetSceneBakedObjects(scene);
+                string guid = scene.File?.Guid
+                    ?? (Native.IsReady && !string.IsNullOrEmpty(scene.Path) ? UnityEditor.AssetDatabase.AssetPathToGUID(scene.Path) : null);
+                loaded.Add((scene, ParseGuidWords(guid), order++));
+            }
+            loaded.Sort((a, b) =>
+            {
+                int c = a.GuidKey.Item1.CompareTo(b.GuidKey.Item1);
+                if (c != 0) return c;
+                c = a.GuidKey.Item2.CompareTo(b.GuidKey.Item2);
+                if (c != 0) return c;
+                c = a.GuidKey.Item3.CompareTo(b.GuidKey.Item3);
+                if (c != 0) return c;
+                c = a.GuidKey.Item4.CompareTo(b.GuidKey.Item4);
+                return c != 0 ? c : a.Order.CompareTo(b.Order);
+            });
+
+            bool canRead = Native.IsReady || s_ReadLightingDataForTests != null;
+            bool firstData = true;
+            LightProbes firstProbes = null;
+            foreach (var (scene, _, _) in loaded)
+            {
+                var reference = scene.LightingDataRef;
+                if (reference.IsNull || reference.Guid == null || !canRead) continue;
+                var file = scene.File ?? (s_SceneSettings.TryGetValue(scene, out var entryForFile) ? entryForFile.Resolver as LoadedFile : null);
+                if (!TryReadLightingData(reference, file, scene.Handle.Value, out var ambient, out var sky, out _, setMode: firstData))
+                    continue;
+                firstData = false;
+                if (firstProbes == null && LightProbes.TryGetSharedForScene(scene.Handle.Value, out var sceneProbes) && sceneProbes != null)
+                    firstProbes = sceneProbes;
+                if (s_SceneSettings.TryGetValue(scene, out var owner))
+                {
+                    SetBakedEnvironment(owner, ambient, sky);
+                    if (owner.Saved != null)
+                    {
+                        owner.Saved[s_IdxBakedProbe] = ambient;
+                        owner.Saved[s_IdxBakedReflection] = sky;
+                        owner.Saved[s_IdxEnvironmentProbe] = null;
+                    }
+                }
+                else if (scene == SceneRegistry.Active)
+                {
+                    SetBakedEnvironment((SceneSettings)null, ambient, sky);
+                }
+            }
+
+            if (SceneRegistry.Active is { IsLoaded: true } active)
+            {
+                LightmapSettings.SetLightProbes(firstProbes, ownedByRegisteredScene: false);
+                LightProbes.SetActiveReloadProbes(active.Handle.Value, firstProbes);
+            }
+        }
+
+        static (uint, uint, uint, uint) ParseGuidWords(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length != 32) return (0u, 0u, 0u, 0u);
+            uint w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            for (int k = 0; k < 32; k++)
+            {
+                char ch = text[k];
+                uint d = ch >= '0' && ch <= '9' ? (uint)(ch - '0')
+                    : ch >= 'a' && ch <= 'f' ? (uint)(ch - 'a' + 10)
+                    : ch >= 'A' && ch <= 'F' ? (uint)(ch - 'A' + 10)
+                    : 0u;
+                uint shifted = d << (4 * (k & 7));
+                switch (k >> 3)
+                {
+                    case 0: w0 |= shifted; break;
+                    case 1: w1 |= shifted; break;
+                    case 2: w2 |= shifted; break;
+                    default: w3 |= shifted; break;
+                }
+            }
+            return (w0, w1, w2, w3);
+        }
+
+        static readonly LightBakingOutput s_ClearedBakingOutput = new LightBakingOutput
+        {
+            isBaked = false,
+            lightmapBakeType = LightmapBakeType.Realtime,
+            mixedLightingMode = MixedLightingMode.Shadowmask,
+            occlusionMaskChannel = -1,
+            probeOcclusionLightIndex = -1,
+        };
+
+        static readonly Vector4 s_DefaultLightmapST = new Vector4(1f, 1f, 0f, 0f);
+
+        static void ResetSceneBakedObjects(SceneData scene)
+        {
+            foreach (var root in scene.Roots)
+                if (root != null && !root.m_Destroyed) ResetBakedHierarchy(root.transform);
+        }
+
+        static void ResetBakedHierarchy(Transform t)
+        {
+            var go = t.m_GameObject;
+            if (go != null && !go.m_Destroyed)
+            {
+                foreach (var c in go.m_Components)
+                {
+                    if (c == null || c.m_Destroyed) continue;
+                    if (c is Renderer renderer)
+                    {
+                        renderer.lightmapIndex = -1;
+                        renderer.lightmapScaleOffset = s_DefaultLightmapST;
+                        renderer.realtimeLightmapIndex = -1;
+                        renderer.realtimeLightmapScaleOffset = s_DefaultLightmapST;
+                        renderer.m_RealtimeLightmapFromData = false;
+                    }
+                    else if (c is Terrain terrain)
+                    {
+                        terrain.lightmapIndex = -1;
+                        terrain.lightmapScaleOffset = s_DefaultLightmapST;
+                        terrain.realtimeLightmapIndex = -1;
+                        terrain.realtimeLightmapScaleOffset = s_DefaultLightmapST;
+                        terrain.m_RealtimeLightmapFromData = false;
+                    }
+                    else if (c is Light light)
+                    {
+                        light.bakingOutput = s_ClearedBakingOutput;
+                    }
+                    else if (c is ReflectionProbe probe)
+                    {
+                        probe.bakedTexture = null;
+                    }
+                }
+            }
+            for (int i = 0; i < t.m_Children.Count; i++)
+                ResetBakedHierarchy(t.m_Children[i]);
         }
 
         /// <summary>Gives the scene whose RenderSettings were read with <paramref name="file"/>

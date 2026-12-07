@@ -806,6 +806,15 @@ namespace UnityEngine
         internal static bool TryGetSharedForScene(int scene, out LightProbes probes) =>
             s_Own.TryGetValue(scene, out probes);
 
+        /// <summary>Updates the active scene's shared light probes entry after a live
+        /// <c>Lightmapping.SetLightingDataAssetForScene</c> reload (matches Unity 6000.0.71f1,
+        /// tests/projects/lightingdatasetter).</summary>
+        internal static void SetActiveReloadProbes(int activeScene, LightProbes probes)
+        {
+            if (probes != null) s_Own[activeScene] = probes;
+            else s_Own.Remove(activeScene);
+        }
+
         /// <summary>A scene's baked probes as its lighting data (<paramref name="lightingData"/>,
         /// the scene's m_LightingDataAsset) gives them: the object is made here, so the one
         /// <see cref="Kept"/> may drop has never been handed out (the production entry,

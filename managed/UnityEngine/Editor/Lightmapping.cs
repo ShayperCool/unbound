@@ -40,46 +40,47 @@ namespace UnityEditor
         /// <summary>The Lighting Data asset the active scene's lighting settings name, one object
         /// per asset (named as its file; the built-in one, which scenes made in Unity 6 name,
         /// "LightingData"), or null when they name none. Matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/tiersettings, indirectspec, and graphicscore. Assigning null clears the
-        /// active scene's lighting data asset; assigning a non-null asset throws
-        /// <see cref="NotSupportedException"/>.</summary>
+        /// tests/projects/tiersettings, indirectspec, graphicscore, and lightingdatasetter. Assigning
+        /// a LightingDataAsset (or null) updates the active scene's reference and reloads baked
+        /// lighting live across all loaded scenes on Unity 6000.0; other release families retain the
+        /// prior unmeasured refusal for non-null assignments.</summary>
         public static LightingDataAsset lightingDataAsset
         {
             get => LightingDataOf(SceneRegistry.Active, "Lightmapping.lightingDataAsset");
             set
             {
-                if (value == null)
-                {
-                    var active = SceneRegistry.Active;
-                    if (active != null && active.IsLoaded)
-                        SetLightingDataAssetForScene(new Scene(active.Handle), null);
-                    return;
-                }
-                throw new NotSupportedException("Unbound: assigning Lightmapping.lightingDataAsset (replacing a scene's baked lighting) is not supported.");
+                if (value != null && !Compat.LightmappingHooksMeasured)
+                    throw new NotSupportedException("Unbound: assigning Lightmapping.lightingDataAsset (replacing a scene's baked lighting) is measured only for Unity 6000.0.");
+                var active = SceneRegistry.Active;
+                if (active != null && active.IsLoaded)
+                    SetLightingDataAssetForScene(new Scene(active.Handle), value);
             }
         }
 
         public static LightingDataAsset GetLightingDataAssetForScene(Scene scene) =>
             LightingDataOf(scene.Data, "Lightmapping.GetLightingDataAssetForScene");
 
-        /// <summary>Sets or clears <paramref name="scene"/>'s lighting data asset (matches the Unity
-        /// 6000.0.71f1 Editor, tests/projects/graphicscore lm.setNull.*, lm.setRestore.*).</summary>
+        /// <summary>Sets or clears <paramref name="scene"/>'s lighting data asset and reloads baked
+        /// lighting live across loaded scenes (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/graphicscore lm.setNull.*, lm.setRestore.*, and
+        /// tests/projects/lightingdatasetter).</summary>
         public static void SetLightingDataAssetForScene(Scene scene, LightingDataAsset lda)
         {
             if (!scene.IsValid() || scene.Data == null || !scene.Data.IsLoaded)
                 throw new ArgumentException("Scene is not valid.", nameof(scene));
-            if (lda == null)
-            {
-                scene.Data.LightingDataRef = default;
-                scene.Data.BakedOnOpen = false;
-                scene.Data.LightingDataWritten = true;
-                return;
-            }
-            scene.Data.LightingDataRef = lda.Reference;
+            scene.Data.LightingDataRef = lda != null ? lda.Reference : default;
             scene.Data.BakedOnOpen = false;
             scene.Data.LightingDataWritten = true;
-            Stubs.Ignored("UnityEditor.Lightmapping.SetLightingDataAssetForScene",
-                "assigning a non-null LightingDataAsset updates the scene's lightingDataAsset reference without reloading baked lightmaps");
+            if (Compat.LightmappingHooksMeasured)
+            {
+                RenderSettings.ReloadAllBakedLighting();
+                return;
+            }
+            if (lda != null)
+            {
+                Stubs.Ignored("UnityEditor.Lightmapping.SetLightingDataAssetForScene",
+                    "assigning a non-null LightingDataAsset updates the scene's lightingDataAsset reference without reloading baked lightmaps");
+            }
         }
 
         /// <summary>Clears every loaded scene's lighting data asset reference in memory and raises

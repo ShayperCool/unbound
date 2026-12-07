@@ -206,6 +206,16 @@ namespace Unbound.Runtime
                         file.Objects[doc.FileId] = shader != null ? shader : Shader.Find("Hidden/InternalErrorShader");
                         continue;
                     }
+                    if (doc.ClassId == 1120 && kind == Kind.Asset && !string.IsNullOrEmpty(guid))
+                    {
+                        var lda = UnityEditor.LightingDataAsset.Of(new ObjectRef(doc.FileId, guid, 2));
+                        if (lda != null)
+                        {
+                            file.Objects[doc.FileId] = lda;
+                            assets.Add((lda, doc));
+                        }
+                        continue;
+                    }
                     var header = ReadComponentHeader(body, instances);
                     var owner = header.Owner;
                     if (!owner.IsNull)
@@ -1110,6 +1120,7 @@ namespace Unbound.Runtime
         internal static LoadedFile BuildPrepared(SceneData scene, List<YDocument> documents, bool? firstOverride = null)
         {
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
+            scene.File = file;
             foreach (var doc in documents)
                 if (!doc.Stripped) SceneSettings.Apply(doc, file, scene, firstOverride);
             foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
