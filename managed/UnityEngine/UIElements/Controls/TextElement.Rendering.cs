@@ -100,7 +100,7 @@ namespace UnityEngine.UIElements
             float sdfScale = 0f;
             if (!TextGeneratorUtilities.IsBitmapRendering(meshInfo.glyphRenderMode) && atlas.format == TextureFormat.Alpha8)
                 sdfScale = material.GetFloat(TextShaderUtilities.ID_GradientScale);
-            bool isDynamicColor = sdfScale > 0f && meshInfo.applySDF && !hasMultipleColors && settings.dynamicFaceColor;
+            bool isDynamicColor = UseDynamicFaceColor(sdfScale, meshInfo.applySDF, hasMultipleColors, settings);
             var vertices = new NativeArray<Vertex>(count, Allocator.Temp);
             try
             {
@@ -113,6 +113,9 @@ namespace UnityEngine.UIElements
                 vertices.Dispose();
             }
         }
+
+        internal static bool UseDynamicFaceColor(float sdfScale, bool applySdf, bool hasMultipleColors, Unbound.UIElements.UaTextCoreSettings settings) =>
+            sdfScale > 0f && applySdf && !hasMultipleColors && settings.dynamicFaceColor;
 
         /// <summary>A TextCore vertex as a UI vertex: moved into the content rect; a negative uv2.y marks bold glyphs (extra dilation), and <paramref name="isDynamicColor"/> marks single-colour SDF vertices whose face colour lives in shader info.</summary>
         internal static Vertex ToUIRVertex(TextCoreVertex vertex, Vector2 offset, bool isDynamicColor = false) => new Vertex

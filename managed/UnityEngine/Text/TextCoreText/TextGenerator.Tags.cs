@@ -34,6 +34,7 @@ namespace UnityEngine.TextCore.Text
             {
                 m_HtmlColor = TextGeneratorUtilities.HexCharsToColor(m_HtmlTag, 0, tagLength);
                 m_ColorStack.Add(m_HtmlColor);
+                if (textInfo != null) textInfo.hasMultipleColors = true;
                 return true;
             }
             return ApplyTag((MarkupTag)name, tagLength, unit, startIndex, generationSettings, textInfo, ref isThreadSuccess);
@@ -350,6 +351,7 @@ namespace UnityEngine.TextCore.Text
                 case MarkupTag.ALPHA:
                     if (m_XmlAttribute[0].valueLength != 3) return false;
                     m_HtmlColor.a = (byte)(TextGeneratorUtilities.HexToInt(m_HtmlTag[7]) * 16 + TextGeneratorUtilities.HexToInt(m_HtmlTag[8]));
+                    if (textInfo != null) textInfo.hasMultipleColors = true;
                     return true;
                 case MarkupTag.A:
                     OpenAnchor(startIndex, generationSettings, textInfo);

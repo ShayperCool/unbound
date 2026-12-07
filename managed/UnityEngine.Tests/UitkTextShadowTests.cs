@@ -1,8 +1,12 @@
 using UnityEngine.TextCore;
+using UnityEngine.TextCore.LowLevel;
 using UnityEngine.TextCore.Text;
 using UnityEngine.UIElements;
 using Xunit;
 using TextElement = UnityEngine.UIElements.TextElement;
+using TextCoreGenerationSettings = UnityEngine.TextCore.Text.TextGenerationSettings;
+using TextCoreGenerator = UnityEngine.TextCore.Text.TextGenerator;
+using TextCoreInfo = UnityEngine.TextCore.Text.TextInfo;
 
 namespace UnityEngine.Tests
 {
@@ -231,6 +235,102 @@ namespace UnityEngine.Tests
                 {
                     TearDown(panel, font, settings);
                 }
+            }
+        }
+
+        [Fact]
+        public void RichTextHexAndAlphaTagsSetHasMultipleColorsAndKeepVertexTint()
+        {
+            var (panel, label, font, settings) = Setup();
+            var atlas = new Texture2D(64, 64, TextureFormat.Alpha8, false);
+            var material = new Material(TextShaderUtilities.ShaderRef_MobileSDF);
+            var textSettings = ScriptableObject.CreateInstance<TextSettings>();
+            try
+            {
+                font.version = "1.1.0";
+                font.faceInfo = new FaceInfo
+                {
+                    familyName = "Test",
+                    pointSize = 90f,
+                    scale = 1f,
+                    unitsPerEM = 1000,
+                    lineHeight = 100f,
+                    ascentLine = 80f,
+                    capLine = 70f,
+                    meanLine = 50f,
+                    baseline = 0f,
+                    descentLine = -20f,
+                };
+                font.atlasPopulationMode = AtlasPopulationMode.Static;
+                font.atlasWidth = 64;
+                font.atlasHeight = 64;
+                font.atlasPadding = 9;
+                font.atlasRenderMode = GlyphRenderMode.SDFAA;
+                font.atlasTextures = new[] { atlas };
+                material.SetTexture(TextShaderUtilities.ID_MainTex, atlas);
+                material.SetFloat(TextShaderUtilities.ID_GradientScale, 10f);
+                font.material = material;
+
+                var glyphA = new Glyph(1, new GlyphMetrics(20, 20, 0, 20, 24), new GlyphRect(10, 10, 20, 20), 1f, 0);
+                var glyphB = new Glyph(2, new GlyphMetrics(20, 20, 0, 20, 24), new GlyphRect(34, 10, 20, 20), 1f, 0);
+                font.glyphTable.Add(glyphA);
+                font.glyphTable.Add(glyphB);
+                font.characterTable.Add(new Character('A', font, glyphA));
+                font.characterTable.Add(new Character('B', font, glyphB));
+                font.ReadFontAssetDefinition();
+
+                label.style.textShadow = new TextShadow { offset = new Vector2(2f, 2f), blurRadius = 2f, color = Color.black };
+                panel.ApplyStyles();
+                var coreSettings = TextElement.TextCoreSettings(label);
+
+                var generator = new TextCoreGenerator();
+                var textInfo = new TextCoreInfo();
+
+                bool Generate(string text, bool richText)
+                {
+                    var genSettings = new TextCoreGenerationSettings
+                    {
+                        text = text,
+                        screenRect = new Rect(0f, 0f, 200f, 100f),
+                        fontAsset = font,
+                        textSettings = textSettings,
+                        fontSize = 30f,
+                        color = Color.white,
+                        richText = richText,
+                    };
+                    generator.GenerateText(genSettings, textInfo);
+                    return textInfo.hasMultipleColors;
+                }
+
+                Assert.False(Generate("AB", richText: true));
+                Assert.Equal(TestRelease.RunMeasured, TextElement.UseDynamicFaceColor(10f, true, textInfo.hasMultipleColors, coreSettings));
+
+                foreach (var tagged in new[]
+                {
+                    "A<color=#00ff00>B</color>",
+                    "A<#00ff00>B</color>",
+                    "A<#0f0>B</color>",
+                    "A<#0f08>B</color>",
+                    "A<#00ff0080>B</color>",
+                    "A<alpha=#80>B",
+                })
+                {
+                    Assert.True(Generate(tagged, richText: true), $"Expected hasMultipleColors for {tagged}");
+                    Assert.False(TextElement.UseDynamicFaceColor(10f, true, textInfo.hasMultipleColors, coreSettings), $"Expected vertex tint for {tagged}");
+                }
+
+                // Disabled rich text leaves tags literal and preserves single-colour dynamic face colour.
+                Assert.False(Generate("A<#00ff00>B", richText: false));
+                Assert.Equal(TestRelease.RunMeasured, TextElement.UseDynamicFaceColor(10f, true, textInfo.hasMultipleColors, coreSettings));
+                Assert.False(Generate("A<alpha=#80>B", richText: false));
+                Assert.Equal(TestRelease.RunMeasured, TextElement.UseDynamicFaceColor(10f, true, textInfo.hasMultipleColors, coreSettings));
+            }
+            finally
+            {
+                Object.DestroyImmediate(textSettings);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(atlas);
+                TearDown(panel, font, settings);
             }
         }
     }
