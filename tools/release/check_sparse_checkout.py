@@ -124,11 +124,12 @@ def _pattern_matches_candidate(pattern, candidate):
 
 
 def sparse_checkout_includes(rules, rel_path):
-    """Evaluate Git non-cone sparse-checkout rules against a repo-relative POSIX file path."""
-    path = rel_path.strip('/')
-    parts = path.split('/')
-    parents = ['/'.join(parts[:k]) for k in range(1, len(parts))]
-    included = False
+    """Evaluate Git non-cone sparse-checkout rules against a repo-relative POSIX file path.
+
+    Git (`path_matches_pattern_list`) checks from the file itself up through its ancestor
+    directories; at the deepest path level matched by any rule, the last matching rule wins.
+    """
+    parsed = []
     for raw in rules:
         rule = raw.rstrip(' ')
         if not rule or rule.startswith('#'):
@@ -141,10 +142,18 @@ def sparse_checkout_includes(rules, rel_path):
             rule = rule.rstrip('/')
         if not rule:
             continue
-        candidates = parents if dir_only else parents + [path]
-        if any(_pattern_matches_candidate(rule, candidate) for candidate in candidates):
-            included = not negated
-    return included
+        parsed.append((rule, negated, dir_only))
+
+    path = rel_path.strip('/')
+    parts = path.split('/')
+    candidates = [(path, False)] + [('/'.join(parts[:k]), True) for k in range(len(parts) - 1, 0, -1)]
+    for candidate, is_dir in candidates:
+        for rule, negated, dir_only in reversed(parsed):
+            if dir_only and not is_dir:
+                continue
+            if _pattern_matches_candidate(rule, candidate):
+                return not negated
+    return False
 
 
 def _strip_ns(tag):
@@ -153,12 +162,22 @@ def _strip_ns(tag):
 
 def release_csproj_paths(root):
     """Collect the managed project files built for `unbound` via `<ProjectReference>` from Unbound.Host."""
+    root = Path(root).resolve()
     start = (root / HOST_CSPROJ).resolve()
     if not start.is_file():
         raise FileNotFoundError(f'missing host project: {HOST_CSPROJ}')
     seen = set()
     ordered = []
     stack = [start]
+    for extra in (
+        'Directory.Build.props',
+        'Directory.Build.targets',
+        'managed/Directory.Build.props',
+        'managed/Directory.Build.targets',
+    ):
+        candidate = (root / extra).resolve()
+        if candidate.is_file():
+            stack.append(candidate)
     while stack:
         current = stack.pop()
         if current in seen:
@@ -177,19 +196,16 @@ def release_csproj_paths(root):
                 raise FileNotFoundError(
                     f'{current.relative_to(root).as_posix()} references missing project {include}')
             stack.append(ref)
-    for extra in ('managed/Directory.Build.props', 'managed/Directory.Build.targets'):
-        candidate = (root / extra).resolve()
-        if candidate.is_file() and candidate not in seen:
-            ordered.append(candidate)
     return sorted(ordered, key=lambda p: p.relative_to(root).as_posix())
 
 
 def csproj_test_includes(root, project_paths):
     """Return `(project_rel, repo_rel_pattern)` for every `tests/` item in `project_paths`."""
+    root = Path(root).resolve()
     found = []
     errors = []
     for project in project_paths:
-        project_rel = project.relative_to(root).as_posix()
+        project_rel = Path(project).resolve().relative_to(root).as_posix()
         project_dir = posixpath.dirname(project_rel)
         tree = ET.parse(project)
         for element in tree.getroot().iter():

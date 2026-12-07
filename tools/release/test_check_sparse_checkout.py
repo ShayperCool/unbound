@@ -140,14 +140,60 @@ class SparseCheckoutCheckTests(unittest.TestCase):
         )
         self.assertEqual(checker.parse_sparse_checkout(yaml_text), ['/*', '!/tests/'])
 
+    def test_release_csproj_paths_handles_symlinked_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_root = Path(tmp) / 'real'
+            link_root = Path(tmp) / 'link'
+            _make_repo(
+                real_root,
+                rules=['/*', '!/tests/', '/tests/projects/classids/Reference/'],
+                csproj_items=[
+                    '<EmbeddedResource Include="../../tests/projects/classids/Reference/unity-*.jsonl" />',
+                ],
+                disk_files=['tests/projects/classids/Reference/unity-6000.0.71f1.jsonl'],
+            )
+            _write(real_root / 'Directory.Build.props', '<Project />\n')
+            link_root.symlink_to(real_root)
+            projects = checker.release_csproj_paths(link_root)
+            rels = [p.relative_to(real_root.resolve()).as_posix() for p in projects]
+            self.assertIn('Directory.Build.props', rels)
+            self.assertIn('managed/UnityEngine/UnityEngine.csproj', rels)
+            includes, errors = checker.csproj_test_includes(link_root, projects)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                includes,
+                [('managed/UnityEngine/UnityEngine.csproj',
+                  'tests/projects/classids/Reference/unity-*.jsonl')],
+            )
+
     def test_rule_evaluation_matches_git_sparse_checkout(self):
-        rules = [
-            '/*',
-            '!/tests/',
-            '/tests/projects/classids/Reference/',
-            '!/tests/projects/classids/Reference/ignored.txt',
-            '/tests/projects/propertyids/Reference/unity-6000.0.71f1/values.jsonl',
-            '/tests/projects/scenesave/Reference/unity-6000.0.71f1/defaults.unity',
+        rule_sets = [
+            [
+                '/*',
+                '!/tests/',
+                '/tests/projects/classids/Reference/',
+                '!/tests/projects/classids/Reference/ignored.txt',
+                '/tests/projects/propertyids/Reference/unity-6000.0.71f1/values.jsonl',
+                '/tests/projects/scenesave/Reference/unity-6000.0.71f1/defaults.unity',
+            ],
+            # Deeper child exclusion overrides a later ancestor directory re-inclusion.
+            [
+                '/*',
+                '!/tests/projects/classids/Reference/unity-6000.0.71f1.jsonl',
+                '/tests/projects/classids/Reference/',
+            ],
+            [
+                '/*',
+                '!/tests/projects/classids/Reference/',
+                '/tests/',
+            ],
+            # Deeper child inclusion overrides a later ancestor directory exclusion.
+            [
+                '/*',
+                '!/tests/',
+                '/tests/projects/classids/Reference/unity-6000.0.71f1.jsonl',
+                '!/tests/',
+            ],
         ]
         paths = [
             'Cargo.toml',
@@ -162,7 +208,6 @@ class SparseCheckoutCheckTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             origin = Path(tmp) / 'origin'
-            clone = Path(tmp) / 'clone'
             origin.mkdir()
             subprocess.run(['git', 'init', '-q'], check=True, cwd=origin)
             subprocess.run(['git', 'config', 'user.email', 'test@example.com'], check=True, cwd=origin)
@@ -172,16 +217,18 @@ class SparseCheckoutCheckTests(unittest.TestCase):
             subprocess.run(['git', 'add', '.'], check=True, cwd=origin)
             subprocess.run(['git', 'commit', '-q', '-m', 'init'], check=True, cwd=origin)
 
-            subprocess.run(['git', 'clone', '-q', '--no-checkout', str(origin), str(clone)], check=True)
-            subprocess.run(['git', 'sparse-checkout', 'init', '--no-cone'], check=True, cwd=clone)
-            subprocess.run(['git', 'sparse-checkout', 'set', '--no-cone', *rules], check=True, cwd=clone)
-            subprocess.run(['git', 'checkout', '-q', 'HEAD'], check=True, cwd=clone)
+            for idx, rules in enumerate(rule_sets):
+                clone = Path(tmp) / f'clone-{idx}'
+                subprocess.run(['git', 'clone', '-q', '--no-checkout', str(origin), str(clone)], check=True)
+                subprocess.run(['git', 'sparse-checkout', 'init', '--no-cone'], check=True, cwd=clone)
+                subprocess.run(['git', 'sparse-checkout', 'set', '--no-cone', *rules], check=True, cwd=clone)
+                subprocess.run(['git', 'checkout', '-q', 'HEAD'], check=True, cwd=clone)
 
-            for rel in paths:
-                expected = (clone / rel).is_file()
-                actual = checker.sparse_checkout_includes(rules, rel)
-                self.assertEqual(actual, expected, f'mismatch for {rel}')
-            shutil.rmtree(clone)
+                for rel in paths:
+                    expected = (clone / rel).is_file()
+                    actual = checker.sparse_checkout_includes(rules, rel)
+                    self.assertEqual(actual, expected, f'rule set {idx} mismatch for {rel}')
+                shutil.rmtree(clone)
 
 
 if __name__ == '__main__':
