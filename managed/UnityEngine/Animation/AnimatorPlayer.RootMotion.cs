@@ -19,6 +19,8 @@ namespace Unbound.Runtime
         static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_StateMove =
             new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
 
+        internal static void ClearDomainCaches() => s_StateMove.Clear();
+
         /// <summary>The layer whose current and next states a layer plays (its synced source).</summary>
         LayerRun PlayedBy(LayerRun layer) =>
             layer.Def.SyncedLayerIndex >= 0 && layer.Def.SyncedLayerIndex < Layers.Length ? Layers[layer.Def.SyncedLayerIndex] : layer;

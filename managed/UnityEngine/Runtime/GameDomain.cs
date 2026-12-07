@@ -492,6 +492,7 @@ namespace Unbound.Runtime
             ScriptMessages.ExecutionOrders.Clear();
             Messaging.ClearCaches();
             Physics2DWorld.ClearCaches();
+            Unbound.Runtime.Playables.PlayableGraphData.ForgetAll();
             var old = s_Context;
             s_Context = null;
             if (old == null) return null;

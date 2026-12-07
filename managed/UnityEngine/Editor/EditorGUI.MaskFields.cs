@@ -317,6 +317,12 @@ namespace UnityEditor
 
         static readonly Dictionary<(Type, bool), GUIContent[]> s_EnumOptions = new Dictionary<(Type, bool), GUIContent[]>();
 
+        internal static void ClearDomainCaches()
+        {
+            s_EnumOptions.Clear();
+            s_EnumPropertyOptions.Clear();
+        }
+
         /// <summary>An enum's options, made once per type (and obsolete-value choice).</summary>
         internal static GUIContent[] EnumOptions(Type enumType, bool includeObsolete, EnumData enumData)
         {

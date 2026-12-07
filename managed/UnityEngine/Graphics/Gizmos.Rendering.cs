@@ -39,6 +39,20 @@ namespace UnityEngine
                 s_Scripts.Add(script);
         }
 
+        internal static void EvictDomainScripts(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_Scripts.Count == 0) return;
+            for (int i = s_Scripts.Count - 1; i >= 0; i--)
+            {
+                var script = s_Scripts[i];
+                if (script is null || GameDomain.BelongsTo(script.GetType(), oldContext))
+                {
+                    s_Scripts.RemoveAt(i);
+                    if (script is not null) s_Tracked.Remove(script);
+                }
+            }
+        }
+
         internal static void Untrack(Object obj)
         {
             if (obj is MonoBehaviour script && s_Tracked.Remove(script)) IdentityLists.Remove(s_Scripts, script);

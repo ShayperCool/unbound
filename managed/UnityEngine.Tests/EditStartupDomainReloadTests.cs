@@ -1993,6 +1993,128 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             }
         }
 
+        [Fact]
+        public void DomainReloadEvictsAnimationClipWithDomainCurveBindingAndCollectsContext()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string scriptClipGuid = "f1a50000000000000000000000009941";
+            const string controllerGuid = "f1a50000000000000000000000009942";
+            const string engineClipGuid = "f1a50000000000000000000000009943";
+
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-anim-domain-reload-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            AnimationClip engineClip = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                GameDomain.ImageFilter = null;
+
+                var asmName = "AnimClipReload_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = Path.Combine(tempDir, asmName + ".dll");
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+using UnityEditor;
+using UnityEngine;
+public enum DomainAnimatedEnum { Alpha, Beta }
+public class DomainAnimatedBehaviour : MonoBehaviour
+{
+    public float Weight;
+    void OnDidApplyAnimationProperties() { }
+    void OnAudioFilterRead(float[] data, int channels) { }
+    void OnDrawGizmos() { }
+    public static int RegisterProgress()
+    {
+        int id = Progress.Start(""DomainTask"");
+        Progress.RegisterCancelCallback(id, () => true);
+        return id;
+    }
+}
+"));
+                var scriptGuid = "44444444444444444444444444444441";
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/DomainAnimatedBehaviour.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/DomainAnimatedBehaviour.cs" },
+                };
+                gameAsm.Scripts.Add(("DomainAnimatedBehaviour", scriptGuid, "", "DomainAnimatedBehaviour"));
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                // Populate a clip with a CurveBinding resolved to a collectible domain MonoBehaviour,
+                // an AnimatorController referencing that clip, a pure-engine control clip, and
+                // engine static caches touched by domain types. Keep no strong stack reference to
+                // the evicted clips/controllers across Reload().
+                engineClip = SeedAnimationClipAndCachesInDomain1(
+                    asmName, scriptClipGuid, controllerGuid, engineClipGuid);
+
+                bool collected = EditStartupDomainReload.Reload();
+
+                Assert.True(collected);
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(scriptClipGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(controllerGuid));
+
+                // Control: a clip animating only pure-engine Transform curves stays cached.
+                Assert.NotNull(AssetDatabaseRuntime.LoadedOrNull(engineClipGuid));
+                Assert.True((bool)engineClip);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReload(controllerGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(scriptClipGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(engineClipGuid);
+                if (engineClip) Object.DestroyImmediate(engineClip);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static AnimationClip SeedAnimationClipAndCachesInDomain1(string asmName, string scriptClipGuid, string controllerGuid, string engineClipGuid)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("DomainAnimatedBehaviour", throwOnError: true);
+            var enumType = asm.GetType("DomainAnimatedEnum", throwOnError: true);
+
+            var scriptClip = new AnimationClip { name = "ScriptAnimated", IsPersistentAsset = true };
+            scriptClip.SetCurve("", behaviourType, "Weight", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var scriptClipFile = new LoadedFile { Guid = scriptClipGuid, Path = "Assets/ScriptAnimated.anim", MainObject = scriptClip };
+            scriptClipFile.Objects[7400000] = scriptClip;
+            AssetDatabaseRuntime.AddLoaded(scriptClipFile);
+
+            var controller = new UnityEditor.Animations.AnimatorController { name = "Ctrl", IsPersistentAsset = true };
+            controller.AddLayer("Base");
+            var state = controller.layers[0].stateMachine.AddState("S");
+            state.motion = scriptClip;
+            var ctrlFile = new LoadedFile { Guid = controllerGuid, Path = "Assets/Ctrl.controller", MainObject = controller };
+            ctrlFile.Objects[9100000] = controller;
+            AssetDatabaseRuntime.AddLoaded(ctrlFile);
+
+            var engineClip = new AnimationClip { name = "EngineAnimated", IsPersistentAsset = true };
+            engineClip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var engineClipFile = new LoadedFile { Guid = engineClipGuid, Path = "Assets/EngineAnimated.anim", MainObject = engineClip };
+            engineClipFile.Objects[7400000] = engineClip;
+            AssetDatabaseRuntime.AddLoaded(engineClipFile);
+
+            // Populate auxiliary static caches with domain types/delegates so reload must clear them too.
+            var enumData = EnumDataUtility.GetCachedEnumData(enumType, EnumDataUtility.CachedType.IncludeObsoleteExceptErrors);
+            EditorGUI.EnumOptions(enumType, false, enumData);
+            PrefabContents.ComponentCopySupport(behaviourType);
+            behaviourType.GetMethod("RegisterProgress", BindingFlags.Public | BindingFlags.Static).Invoke(null, null);
+
+            return engineClip;
+        }
+
         sealed class DomainStageCallbackHolder<T>
         {
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }

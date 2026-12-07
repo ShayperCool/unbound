@@ -853,6 +853,8 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<Type, MethodInfo> s_DidApply = new ConcurrentDictionary<Type, MethodInfo>();
 
+        internal static void ClearDomainCaches() => s_DidApply.Clear();
+
         /// <summary>Scripts whose fields animation changed get OnDidApplyAnimationProperties, as in
         /// Unity (uGUI graphics mark themselves dirty there).</summary>
         // A callback can write animation again reentrantly: each call copies into its own list.
@@ -951,6 +953,8 @@ namespace Unbound.Runtime
             length > 0f ? (e.m_Time - start) / length : 0.0;
 
         static readonly ConcurrentDictionary<(Type, string), MethodInfo[]> s_Methods = new ConcurrentDictionary<(Type, string), MethodInfo[]>();
+
+        internal static void ClearDomainCaches() => s_Methods.Clear();
 
         /// <summary>Calls the event's function on every script of the GameObject that has it, with the
         /// argument its parameter asks for (none, float, int, string, object reference, enum or the

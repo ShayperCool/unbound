@@ -924,6 +924,17 @@ namespace UnityEditor.UIElements.Bindings
         static readonly Action<object> s_OnPropertyUpdate = o => (o as SerializedObjectBindingBase)?.SyncObjectVersion();
         static readonly Dictionary<Type, Action<SerializedObjectBindingContext, VisualElement, SerializedProperty>> s_DefaultBindUnityObjectMethods =
             new Dictionary<Type, Action<SerializedObjectBindingContext, VisualElement, SerializedProperty>>();
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_DefaultBindUnityObjectMethods.Count == 0) return;
+            List<Type> stale = null;
+            foreach (var key in s_DefaultBindUnityObjectMethods.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    (stale ??= new List<Type>()).Add(key);
+            if (stale != null)
+                foreach (var key in stale) s_DefaultBindUnityObjectMethods.Remove(key);
+        }
         static readonly MethodInfo s_CreateUnityObjectBindingMethod =
             typeof(SerializedObjectBindingContext).GetMethod(nameof(CreateUnityObjectBinding), BindingFlags.Static | BindingFlags.NonPublic);
 

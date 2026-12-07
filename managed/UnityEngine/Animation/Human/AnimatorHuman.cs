@@ -442,6 +442,8 @@ namespace Unbound.Runtime.Humanoid
         static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, System.Reflection.MethodInfo> s_OnAnimatorIK =
             new System.Collections.Concurrent.ConcurrentDictionary<Type, System.Reflection.MethodInfo>();
 
+        internal static void ClearDomainCaches() => s_OnAnimatorIK.Clear();
+
         /// <summary>OnAnimatorIK(layerIndex) to the Animator's GameObject's scripts (SendMessage).</summary>
         void SendOnAnimatorIK(int layer)
         {

@@ -1508,6 +1508,8 @@ namespace UnityEditor
 
         static readonly Dictionary<string, Type> s_NativePPtrTypeCache = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
 
+        internal static void ClearDomainCaches() => s_NativePPtrTypeCache.Clear();
+
         internal Type ObjectReferenceFieldType
         {
             get

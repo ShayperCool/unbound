@@ -14,6 +14,22 @@ namespace UnityEditor
         const float kSpaceBetweenFlexibleAreaAndField = 5f;
 
         static readonly List<MaterialEditor> s_MaterialEditors = new List<MaterialEditor>(4);
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            for (int i = s_MaterialEditors.Count - 1; i >= 0; i--)
+            {
+                var ed = s_MaterialEditors[i];
+                if (ed == null || GameDomain.BelongsTo(ed.GetType(), oldContext))
+                {
+                    s_MaterialEditors.RemoveAt(i);
+                    continue;
+                }
+                if (ed.m_CustomShaderGUI != null && GameDomain.BelongsTo(ed.m_CustomShaderGUI.GetType(), oldContext))
+                    ed.m_CustomShaderGUI = null;
+            }
+        }
         Shader m_Shader;
         ShaderGUI m_CustomShaderGUI;
         string m_CustomEditorClassName;

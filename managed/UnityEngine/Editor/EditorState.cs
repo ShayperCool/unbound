@@ -662,6 +662,25 @@ namespace UnityEditor
         static readonly List<Action> s_Pending = new List<Action>();
         static int s_NextId = 1;
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            // Drain queued internal Task mutations (which wrap callbacks in Progress closures)
+            // before stripping any domain-owned cancel/pause callbacks from s_Tasks.
+            ApplyPending();
+            lock (s_Tasks)
+            {
+                for (int i = 0; i < s_Tasks.Count; i++)
+                {
+                    var task = s_Tasks[i];
+                    if (Unbound.Runtime.GameDomain.BelongsTo(task.CancelCallback, oldContext))
+                        task.CancelCallback = null;
+                    if (Unbound.Runtime.GameDomain.BelongsTo(task.PauseCallback, oldContext))
+                        task.PauseCallback = null;
+                }
+            }
+        }
+
         static Progress() => EditorApplication.InternalUpdate += ApplyPending;
 
         /// <summary>Changes reach the native table on the Editor's next update (measured: a report

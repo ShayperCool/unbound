@@ -11,6 +11,8 @@ namespace Unbound.Runtime
     internal static class MoveCallbacks
     {
         static readonly ConcurrentDictionary<Type, MethodInfo> s_Methods = new ConcurrentDictionary<Type, MethodInfo>();
+
+        internal static void ClearDomainCaches() => s_Methods.Clear();
         // Callbacks may add or remove components or move another Animator reentrantly: each
         // Invoke walks its own pooled snapshot of the component list.
         static readonly Stack<List<Component>> s_Snapshots = new Stack<List<Component>>();

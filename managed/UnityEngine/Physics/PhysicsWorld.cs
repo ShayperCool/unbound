@@ -464,6 +464,12 @@ namespace Unbound.Runtime
             s_AttachmentDirty = false;
         }
 
+        internal static void ClearDomainCaches()
+        {
+            s_CollisionRequestTypes.Clear();
+            s_ContactRequestCache.Clear();
+        }
+
         internal static Collider ColliderOf(ulong shape) => s_ByShape.TryGetValue(shape, out var c) ? c : null;
 
         // ------------------------------------------------------------------ poses

@@ -238,6 +238,59 @@ namespace UnityEngine
         /// <summary>The serialized m_HasGenericRootTransform (player data), else computed.</summary>
         internal bool? m_GenericRoot { get => m_State.m_GenericRoot; set => m_State.m_GenericRoot = value; }
 
+        /// <summary>Whether this clip holds any strong reference to a type or object from
+        /// <paramref name="oldContext"/> (for example a <see cref="CurveBinding.Type"/> resolved
+        /// to a game-domain <see cref="MonoBehaviour"/>, or a domain object in a PPtr curve or
+        /// animation event) so Edit-to-Play domain reload evicts and rebinds it cleanly.</summary>
+        internal bool HoldsDomainReference(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return false;
+            static bool HasBinding(List<ClipCurve> curves, System.Runtime.Loader.AssemblyLoadContext ctx)
+            {
+                if (curves == null) return false;
+                for (int i = 0; i < curves.Count; i++)
+                    if (curves[i]?.Binding?.Type is { } t && GameDomain.BelongsTo(t, ctx))
+                        return true;
+                return false;
+            }
+            static bool IsDomainObject(Object obj, System.Runtime.Loader.AssemblyLoadContext ctx) =>
+                obj is not null
+                && (GameDomain.BelongsTo(obj.GetType(), ctx)
+                    || (obj is UnityEditor.MonoScript ms && ms.HoldsDomainType(ctx)));
+            if (HasBinding(m_State.m_Curves, oldContext) || HasBinding(m_State.m_EditorCurves, oldContext))
+                return true;
+            if (m_State.m_HumanCurves != null)
+            {
+                for (int i = 0; i < m_State.m_HumanCurves.Length; i++)
+                    if (m_State.m_HumanCurves[i]?.Binding?.Type is { } t && GameDomain.BelongsTo(t, oldContext))
+                        return true;
+            }
+            if (m_State.m_ObjectCurves != null)
+            {
+                for (int i = 0; i < m_State.m_ObjectCurves.Count; i++)
+                {
+                    var curve = m_State.m_ObjectCurves[i];
+                    if (curve == null) continue;
+                    if (curve.Binding?.Type is { } t && GameDomain.BelongsTo(t, oldContext))
+                        return true;
+                    if (curve.Values != null)
+                    {
+                        for (int j = 0; j < curve.Values.Length; j++)
+                            if (IsDomainObject(curve.Values[j], oldContext))
+                                return true;
+                    }
+                }
+            }
+            if (m_State.m_Events != null)
+            {
+                for (int i = 0; i < m_State.m_Events.Count; i++)
+                    if (IsDomainObject(m_State.m_Events[i]?.m_ObjectReferenceParameter, oldContext))
+                        return true;
+            }
+            return m_State.m_StateMirrored != null && !ReferenceEquals(m_State.m_StateMirrored, this)
+                && m_State.m_StateMirrored.HoldsDomainReference(oldContext);
+        }
+
         const float EmptyClipLength = 1f;
 
         /// <summary>A new clip wakes at once (AnimationUtility.onCurveWasModified sees it before it

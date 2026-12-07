@@ -720,6 +720,52 @@ namespace Unbound.Runtime
         }
 
         static readonly Dictionary<Type, MethodInfo> s_Methods = new Dictionary<Type, MethodInfo>();
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Methods.Clear();
+            if (oldContext == null) return;
+            foreach (var pair in s_Filters)
+            {
+                if (pair.Value == null) continue;
+                foreach (var cb in pair.Value)
+                {
+                    if (GameDomain.BelongsTo(cb, oldContext))
+                    {
+                        s_Filters.TryRemove(pair.Key, out _);
+                        break;
+                    }
+                }
+            }
+            foreach (var pair in s_ListenerPlans)
+            {
+                if (pair.Value == null) continue;
+                foreach (var cb in pair.Value)
+                {
+                    if (GameDomain.BelongsTo(cb, oldContext))
+                    {
+                        s_ListenerPlans.TryRemove(pair.Key, out _);
+                        break;
+                    }
+                }
+            }
+            if (s_ListenerPlanScripts != null)
+            {
+                foreach (var cb in s_ListenerPlanScripts)
+                {
+                    if (GameDomain.BelongsTo(cb, oldContext))
+                    {
+                        s_ListenerPlanScripts = null;
+                        break;
+                    }
+                }
+            }
+            foreach (var pair in s_GroupOutputs)
+            {
+                if (GameDomain.BelongsTo(pair.Value, oldContext))
+                    s_GroupOutputs.TryRemove(pair.Key, out _);
+            }
+        }
         static readonly ConcurrentDictionary<ulong, Dictionary<int, float[]>> s_RenderBuffers = new();
         internal static Func<int, float[]> AllocateRenderBuffer = length => new float[length];
         [ThreadStatic] static float[] t_Buffer;

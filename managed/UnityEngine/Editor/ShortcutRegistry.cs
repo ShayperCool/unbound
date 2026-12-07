@@ -83,6 +83,8 @@ namespace UnityEditor.ShortcutManagement
         readonly List<IShortcutContext> m_ToolContexts = new List<IShortcutContext>();
         static readonly Dictionary<Type, bool> s_IsPriorityContextCache = new Dictionary<Type, bool>();
 
+        internal static void ClearDomainCaches() => s_IsPriorityContextCache.Clear();
+
         public static Action onTagChange;
 
         public int activeContextCount =>

@@ -75,6 +75,7 @@ namespace UnityEditor
             typeof(AssetDatabase),
             typeof(Menu),
             typeof(Editor),
+            typeof(MaterialEditor),
             typeof(Tools),
             typeof(EditorSnapSettings),
             typeof(GridSettings),
@@ -313,7 +314,8 @@ namespace UnityEditor
 
         static bool HoldsDomainReference(Object obj, AssemblyLoadContext oldContext) =>
             GameDomain.BelongsTo(obj.GetType(), oldContext)
-            || (obj is MonoScript ms && ms.HoldsDomainType(oldContext));
+            || (obj is MonoScript ms && ms.HoldsDomainType(oldContext))
+            || (obj is AnimationClip clip && clip.HoldsDomainReference(oldContext));
 
         internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {
@@ -410,6 +412,23 @@ namespace UnityEditor
             UnityEngine.UIElements.UaDataBindingSystem.ClearDomainCaches(oldContext);
             EditorIcons.ClearDomainCaches();
             UnityEditorInternal.InternalEditorUtility.ClearExpandedDomainTypes(oldContext);
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
+            Progress.ClearDomainState(oldContext);
+            PoseWriter.ClearDomainCaches();
+            AnimationEvents.ClearDomainCaches();
+            AnimatorPlayer.ClearDomainCaches();
+            Unbound.Runtime.Humanoid.AnimatorHuman.ClearDomainCaches();
+            MoveCallbacks.ClearDomainCaches();
+            HashedBindings.ClearDomainCaches();
+            AudioFilters.ClearDomainState(oldContext);
+            EditorGUI.ClearDomainCaches();
+            UnityEditor.UIElements.Bindings.SerializedObjectBindingContext.ClearDomainCaches(oldContext);
+            PrefabContents.ClearDomainCaches();
+            UnityEditor.ShortcutManagement.ContextManager.ClearDomainCaches();
+            MaterialEditor.ClearDomainState(oldContext);
+            SerializedProperty.ClearDomainCaches();
+            Gizmos.EvictDomainScripts(oldContext);
+            PhysicsWorld.ClearDomainCaches();
             ClearTypeDescriptorCaches(oldContext);
         }
 

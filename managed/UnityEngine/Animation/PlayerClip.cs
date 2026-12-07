@@ -176,6 +176,8 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<(Type, uint), string> s_Attributes = new Dictionary<(Type, uint), string>();
 
+        internal static void ClearDomainCaches() => s_Attributes.Clear();
+
         internal static uint Crc32(string text)
         {
             uint crc = 0xFFFFFFFFu;
