@@ -488,44 +488,78 @@ namespace UnityEngine.Tests
             }
         }
 
-        sealed class OnWillRenderCameraMutator : MonoBehaviour
+        sealed class CallbackCameraMutator : MonoBehaviour
         {
             internal Camera TargetCamera;
-            internal bool Active;
+            internal int Mode; // 0 = off, 1 = OnPreCull, 2 = OnWillRenderObject, 3 = OnPreRender
             internal int Calls;
 
-            void OnWillRenderObject()
+            void Mutate()
             {
-                if (!Active || TargetCamera == null) return;
+                if (TargetCamera == null) return;
                 Calls++;
                 TargetCamera.fieldOfView = 30f;
                 TargetCamera.layerCullDistances[0] = 1f;
                 TargetCamera.cullingMask &= ~(1 << 8);
             }
+
+            void OnPreCull() { if (Mode == 1) Mutate(); }
+            void OnWillRenderObject() { if (Mode == 2) Mutate(); }
+            void OnPreRender() { if (Mode == 3) Mutate(); }
         }
 
         [Fact]
-        public void CollectCastersAndDrawsUseConsistentPreCallbackSnapshotAcrossOnWillRenderObjectAndOnPreRender()
+        public void CameraRenderKeepsDrawsQueuedMeshesAndShadowCastersAlignedAcrossCallbacks()
         {
-            var camGo = new GameObject("caster cam");
-            var dirGo = new GameObject("caster sun");
-            var frustumGo = new GameObject("frustum caster");
-            var layerGo = new GameObject("layer8 caster");
-            var lodGo = new GameObject("lod caster");
-            var lodChild0 = new GameObject("lod0");
-            var lodChild1 = new GameObject("lod1");
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            var prevCollectorMode = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
+            var prevCollectorShader = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
+            var prevDepthMode = GraphicsSettings.GetShaderMode(BuiltinShaderType.DepthNormals);
+            var savedStream = GfxStream.Current;
+
+            var camGo = new GameObject("render cb cam");
+            var dirGo = new GameObject("render cb sun");
+            var frustumGo = new GameObject("render cb frustum");
+            var layerGo = new GameObject("render cb layer8");
+            var lodGo = new GameObject("render cb lod");
+            var lodChild0 = new GameObject("render cb lod0");
+            var lodChild1 = new GameObject("render cb lod1");
             Mesh mesh = null;
+            Mesh queuedMesh = null;
             Shader shader = null;
             Material mat = null;
-            var savedStream = GfxStream.Current;
+            RenderTexture rt = null;
             try
             {
-                mesh = new Mesh();
-                mesh.vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(0f, 0.5f, 0f) };
-                mesh.triangles = new[] { 0, 1, 2 };
-                mesh.RecalculateBounds();
-                shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/CasterSnap\" { SubShader { Pass {} } }");
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{\"RenderType\":\"Opaque\"},\"passes\":["
+                    + "{\"name\":\"Forward\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":false},"
+                    + "{\"name\":\"Shadow\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                    + "]}";
+
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 50f;
+
+                static Mesh MakeTriMesh()
+                {
+                    var m = new Mesh();
+                    m.vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(0f, 0.5f, 0f) };
+                    m.triangles = new[] { 0, 1, 2 };
+                    m.RecalculateBounds();
+                    return m;
+                }
+
+                mesh = MakeTriMesh();
+                queuedMesh = MakeTriMesh();
+                ulong queuedMeshHandle = queuedMesh.Sync();
+                shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/CallbackRenderSnap\" { SubShader { Pass {} } }");
                 mat = new Material(shader);
+                GraphicsSettings.SetCustomShader(BuiltinShaderType.ScreenSpaceShadows, shader);
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.ScreenSpaceShadows, BuiltinShaderMode.UseCustom);
 
                 MeshRenderer AddCaster(GameObject target, Vector3 pos)
                 {
@@ -537,16 +571,15 @@ namespace UnityEngine.Tests
                     return r;
                 }
 
-                // At (4, 0, 5), angle from +Z is ~38.7°: inside 90° FOV (half-angle 45°), outside 30° FOV (half-angle 15°).
+                // At (4, 0, 5), angle from +Z is ~38.7°: inside 90° FOV, outside 30° FOV and beyond distance 1.
                 var frustumCaster = AddCaster(frustumGo, new Vector3(4f, 0f, 5f));
 
-                // Layer 8 mesh centered at (0, 0, 5), carrying an OnWillRenderObject mutator.
+                // Layer 8 mesh centered at (0, 0, 5), carrying the OnWillRenderObject mutator.
                 layerGo.layer = 8;
                 var layerCaster = AddCaster(layerGo, new Vector3(0f, 0f, 5f));
-                var mutator = layerGo.AddComponent<OnWillRenderCameraMutator>();
+                var willMutator = layerGo.AddComponent<CallbackCameraMutator>();
 
-                // LOD group at z = 5, size = 1: at 90° FOV screen height is 1/(5*2*tan(45°)) = 0.10 (LOD1),
-                // while at 30° FOV screen height is 1/(5*2*tan(15°)) = 0.373 (LOD0).
+                // LOD group at z = 5, size = 1: at 90° FOV -> LOD1; at 30° FOV -> LOD0.
                 lodGo.transform.position = new Vector3(0f, 0f, 5f);
                 lodChild0.transform.SetParent(lodGo.transform, false);
                 lodChild1.transform.SetParent(lodGo.transform, false);
@@ -563,75 +596,101 @@ namespace UnityEngine.Tests
                 var dir = dirGo.AddComponent<Light>();
                 dir.type = LightType.Directional;
                 dir.shadows = LightShadows.Hard;
-                // Point the light slightly toward -Z so the right frustum plane faces away from
-                // the light and actively culls casters outside the camera frustum.
+                dir.shadowStrength = 1f;
                 dirGo.transform.rotation = Quaternion.Euler(45f, 180f, 0f);
 
+                rt = new RenderTexture(32, 32, 24, RenderTextureFormat.ARGB32);
+                rt.Create();
                 var cam = camGo.AddComponent<Camera>();
+                cam.targetTexture = rt;
                 cam.aspect = 1f;
-                cam.fieldOfView = 90f;
                 cam.nearClipPlane = 0.3f;
                 cam.farClipPlane = 100f;
                 camGo.transform.position = Vector3.zero;
                 camGo.transform.rotation = Quaternion.identity;
-                mutator.TargetCamera = cam;
-                mutator.Active = true;
+                var camMutator = camGo.AddComponent<CallbackCameraMutator>();
+                camMutator.TargetCamera = cam;
+                willMutator.TargetCamera = cam;
 
-                // CullCamera snapshots the camera before OnWillRenderObject, then invokes the real
-                // OnWillRenderObject callback which narrows FOV to 30°, edits layerCullDistances[0]
-                // in-place to 1f, and removes layer 8 from cullingMask.
-                var ctx90 = FrameBuilder.CullCamera(cam);
-                Assert.True(mutator.Calls > 0);
+                void ResetCamera()
+                {
+                    cam.fieldOfView = 90f;
+                    cam.cullingMask = ~0;
+                    cam.layerCullDistances[0] = 0f;
+                    camMutator.Mode = 0;
+                    camMutator.Calls = 0;
+                    willMutator.Mode = 0;
+                    willMutator.Calls = 0;
+                    Graphics.DrawMesh(queuedMesh, Matrix4x4.Translate(new Vector3(0f, -1f, 5f)), mat, 8, cam);
+                }
+
+                // Case 1: OnWillRenderObject narrows FOV 90°->30°, edits layerCullDistances[0]=1f
+                // in-place, and clears layer 8. Camera.Render() must keep the pre-cull 90° state for
+                // registered draws, queued Graphics.DrawMesh draws, LOD selection, and shadow casters.
+                ResetCamera();
+                willMutator.Mode = 2;
+                cam.Render();
+                Assert.True(willMutator.Calls > 0);
                 Assert.Equal(30f, cam.fieldOfView);
                 Assert.Equal(1f, cam.layerCullDistances[0]);
                 Assert.Equal(0, cam.cullingMask & (1 << 8));
 
-                // Both the regular draw list and shadow casters must agree on the pre-callback 90°
-                // snapshot (unaffected by OnWillRenderObject or later OnPreRender mutations).
-                FrameBuilder.CollectCameraItems(ctx90);
-                FrameBuilder.CollectCasters(dir, ctx90);
                 Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => d.Mesh == queuedMeshHandle);
                 Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
 
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => d.Mesh == queuedMeshHandle);
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
 
-                // Control 1 (next frame / OnPreCull with mutated layerCullDistances[0] = 1f & layer 8 off):
-                // both draw list and casters drop layer 8 and layer-0 renderers beyond 1f.
-                mutator.Active = false;
-                var ctxShortDist = FrameBuilder.CullCamera(cam);
-                FrameBuilder.CollectCameraItems(ctxShortDist);
-                FrameBuilder.CollectCasters(dir, ctxShortDist);
+                // Case 2: OnPreRender applies the same mutations — Camera.Render() still keeps the
+                // pre-cull 90° state across draws, queued meshes, and shadow casters.
+                ResetCamera();
+                camMutator.Mode = 3;
+                cam.Render();
+                Assert.True(camMutator.Calls > 0);
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => d.Mesh == queuedMeshHandle);
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => d.Mesh == queuedMeshHandle);
+
+                // Control (OnPreCull): applying the same mutations in OnPreCull takes effect on the
+                // current Camera.Render(), dropping layer 8 (registered + queued) and the edge caster.
+                ResetCamera();
+                camMutator.Mode = 1;
+                cam.Render();
+                Assert.True(camMutator.Calls > 0);
                 Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => d.Mesh == queuedMeshHandle);
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, layerCaster));
-
-                // Control 2 (restoring layerCullDistances[0] = 0f at 30° FOV): both draw list and
-                // shadow casters drop the edge mesh and pick LOD0 instead of LOD1.
-                cam.layerCullDistances[0] = 0f;
-                var ctx30 = FrameBuilder.CullCamera(cam);
-                FrameBuilder.CollectCameraItems(ctx30);
-                FrameBuilder.CollectCasters(dir, ctx30);
-                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
-                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
-                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
-                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
-                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
-                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => d.Mesh == queuedMeshHandle);
             }
             finally
             {
                 FrameBuilder.CollectedItemsForTests.Clear();
                 FrameBuilder.CollectedCastersForTests.Clear();
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.ScreenSpaceShadows, prevCollectorMode);
+                GraphicsSettings.SetCustomShader(BuiltinShaderType.ScreenSpaceShadows, prevCollectorShader);
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.DepthNormals, prevDepthMode);
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
                 GfxStream.Restore(savedStream);
                 GfxStream.Flush();
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                if (rt != null) Object.DestroyImmediate(rt);
                 if (mat != null) Object.DestroyImmediate(mat);
                 if (shader != null) Object.DestroyImmediate(shader);
+                if (queuedMesh != null) Object.DestroyImmediate(queuedMesh);
                 if (mesh != null) Object.DestroyImmediate(mesh);
                 Object.DestroyImmediate(lodChild1);
                 Object.DestroyImmediate(lodChild0);

@@ -2464,8 +2464,8 @@ namespace Unbound.Runtime
         /// still casts shadows as other queued draws do.</summary>
         static void CollectQueued(CameraContext camera, List<DrawItem> into)
         {
-            int mask = camera.Camera.cullingMask;
-            var culling = camera.Camera.projectionMatrix * camera.Camera.worldToCameraMatrix;
+            int mask = camera.CullingMask;
+            var culling = camera.Projection * camera.View;
             s_Queued.Clear();
             foreach (var q in Immediate.Queued)
             {
