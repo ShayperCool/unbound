@@ -25,8 +25,8 @@ Run artifacts go under `$XDG_CACHE_HOME/unbound/validation/runs/particleforcefie
 - [ParticleSystem.ExternalForcesModule (Unity 6000.0 Scripting API)](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/ParticleSystem.ExternalForcesModule.html)
   and [IsAffectedBy](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/ParticleSystem.ExternalForcesModule.IsAffectedBy.html):
   `influenceList` preserves serialized null entries at their indices (`influences/nullslot`), and
-  `IsAffectedBy` returns `false` when the force field is disabled or on an inactive GameObject
-  (`influences/dir`).
+  `IsAffectedBy` returns `false` when the force field is disabled (`influences/dir`; inactive
+  GameObject also covered in `ParticleForceFieldSerializationTests`).
 - Observed in the Unity `6000.0.71f1` reference (`yaml/outofrange_high`, `yaml/outofrange_neg`):
   deserialized `m_Parameters` clamp `m_EndRange >= 0`, `m_StartRange` to `[0, m_EndRange]`,
   `m_Length >= 0`, `m_GravityFocus` and `m_RotationRandomness` to `[0, 1]`, `m_DragCurve` scalars

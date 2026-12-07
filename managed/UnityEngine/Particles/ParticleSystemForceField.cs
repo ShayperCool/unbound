@@ -166,6 +166,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (ParticleSystemForceField)source;
+            m_Enabled = s.m_Enabled;
             shape = s.shape;
             startRange = s.startRange;
             endRange = s.endRange;

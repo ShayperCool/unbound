@@ -214,6 +214,38 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void InstantiatePreservesDisabledStateAndExcludesCloneFromFindAll()
+        {
+            var sourceGo = new GameObject("disabled_source");
+            GameObject cloneGo = null;
+            try
+            {
+                var source = sourceGo.AddComponent<ParticleSystemForceField>();
+                source.enabled = false;
+                source.shape = ParticleSystemForceFieldShape.Box;
+                source.endRange = 7f;
+                Assert.DoesNotContain(source, ParticleSystemForceField.FindAll());
+
+                cloneGo = Object.Instantiate(sourceGo);
+                var cloned = cloneGo.GetComponent<ParticleSystemForceField>();
+                Assert.False(cloned.enabled);
+                Assert.Equal(ParticleSystemForceFieldShape.Box, cloned.shape);
+                Assert.Equal(7f, cloned.endRange);
+                Assert.DoesNotContain(cloned, ParticleSystemForceField.FindAll());
+
+                cloned.enabled = true;
+                Assert.Contains(cloned, ParticleSystemForceField.FindAll());
+                Assert.False(source.enabled);
+                Assert.DoesNotContain(source, ParticleSystemForceField.FindAll());
+            }
+            finally
+            {
+                if (cloneGo != null) Object.DestroyImmediate(cloneGo);
+                Object.DestroyImmediate(sourceGo);
+            }
+        }
+
+        [Fact]
         public void ExternalForcesSerializedInfluenceListPreservesNullSlotsAndIsAffectedByRequiresActiveEnabled()
         {
             var psGo = new GameObject("ps");
