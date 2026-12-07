@@ -264,6 +264,7 @@ namespace UnityEditor
                 foreach (var child in t.m_Children) Make(child, transform);
             }
             Make(from.transform, assetParent);
+            assetParent.root.RebuildNativeHierarchy();
             var forAsset = ForAsset(x => x != null && map.TryGetValue(x, out var copy) ? copy : remap(x));
             foreach (var pair in map)
                 PrefabValues.Write(pair.Value, PrefabValues.Flatten(PrefabValues.Fields(pair.Key, forAsset, refs)), refs);

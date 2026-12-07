@@ -1,33 +1,131 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
 {
     /// <summary>
-    /// Position, rotation and scale, and the hierarchy. The local values are the state; the world
-    /// matrix and rotation are cached and recomputed lazily after this transform or a parent changed.
+    /// Position, rotation and scale, and the hierarchy. Local pose, cached world pose, matrices and
+    /// change versions live in a pinned native SoA <see cref="TransformHierarchyHeader"/> slab;
+    /// hot reads access the slab directly without crossing FFI.
     /// </summary>
-    public partial class Transform : Component, IEnumerable
+    public unsafe partial class Transform : Component, IEnumerable
     {
-        internal Vector3 m_LocalPosition;
-        internal Quaternion m_LocalRotation = Quaternion.identity;
-        internal Vector3 m_LocalScale = Vector3.one;
+        /// <summary>Pinned native SoA hierarchy header (null only after destruction or uninitialized allocation).</summary>
+        internal TransformHierarchyHeader* m_Header;
+        /// <summary>Topological slot index inside <see cref="m_Header"/>.</summary>
+        internal int m_Slot;
+
+        // Snapshot fields used only after this Transform is detached from its native hierarchy (destroyed).
+        Vector3 m_DetachedLocalPosition;
+        Quaternion m_DetachedLocalRotation = Quaternion.identity;
+        Vector3 m_DetachedLocalScale = Vector3.one;
+        int m_DetachedVersion;
+        int m_DetachedPoseVersion;
+        bool m_DetachedHasChanged = true;
+
+        internal Vector3 m_LocalPosition
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (m_Header != null && this is not RectTransform) ? m_Header->LocalPos[m_Slot] : m_DetachedLocalPosition;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (this is RectTransform)
+                {
+                    m_DetachedLocalPosition = value;
+                    if (m_Header != null) m_Header->LocalPos[m_Slot] = value;
+                }
+                else if (m_Header != null)
+                {
+                    m_Header->LocalPos[m_Slot] = value;
+                }
+                else
+                {
+                    m_DetachedLocalPosition = value;
+                }
+            }
+        }
+
+        internal Quaternion m_LocalRotation
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Header != null ? m_Header->LocalRot[m_Slot] : m_DetachedLocalRotation;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (m_Header != null) m_Header->LocalRot[m_Slot] = value;
+                else m_DetachedLocalRotation = value;
+            }
+        }
+
+        internal Vector3 m_LocalScale
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Header != null ? m_Header->LocalScale[m_Slot] : m_DetachedLocalScale;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (m_Header != null) m_Header->LocalScale[m_Slot] = value;
+                else m_DetachedLocalScale = value;
+            }
+        }
+
         internal Transform m_Parent;
         internal readonly List<Transform> m_Children = new List<Transform>();
         internal bool m_ConstrainProportionsScale;
         internal Vector3 m_LocalEulerAnglesHint;
 
-        Matrix4x4 m_LocalToWorld = Matrix4x4.identity;
-        Quaternion m_WorldRotation = Quaternion.identity;
-        bool m_WorldDirty = true;
-        bool m_HasChanged = true;
+        bool m_HasChanged
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Header != null
+                ? (m_Header->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagHasChanged) != 0
+                : m_DetachedHasChanged;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (m_Header != null)
+                {
+                    if (value) m_Header->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagHasChanged;
+                    else m_Header->NodeFlags[m_Slot] &= ~TransformHierarchyHeader.NodeFlagHasChanged;
+                }
+                else
+                {
+                    m_DetachedHasChanged = value;
+                }
+            }
+        }
+
         /// <summary>Bumped on every change of this transform or a parent: lets consumers see changes.</summary>
-        internal int m_Version;
+        internal int m_Version
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Header != null ? m_Header->Versions[m_Slot] : m_DetachedVersion;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (m_Header != null) m_Header->Versions[m_Slot] = value;
+                else m_DetachedVersion = value;
+            }
+        }
+
         /// <summary>The number of effective local or inherited pose changes. Reassigning the
         /// current pose still marks the transform changed publicly, without advancing this count.</summary>
-        internal int m_PoseVersion;
+        internal int m_PoseVersion
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Header != null ? m_Header->PoseVersions[m_Slot] : m_DetachedPoseVersion;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (m_Header != null) m_Header->PoseVersions[m_Slot] = value;
+                else m_DetachedPoseVersion = value;
+            }
+        }
+
         Transform m_PoseParent;
 
         /// <summary>While an Animator with animatePhysics writes its pose: the stamp of that write
@@ -38,6 +136,8 @@ namespace UnityEngine
 
         protected Transform()
         {
+            m_Header = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, 1);
+            m_Slot = 0;
         }
 
         internal override void OnHideFlagsChanged(HideFlags previous)
@@ -85,7 +185,7 @@ namespace UnityEngine
             }
         }
 
-        internal virtual Vector3 GetLocalPosition() => m_LocalPosition;
+        internal virtual Vector3 GetLocalPosition() => m_Header != null ? m_Header->LocalPos[m_Slot] : m_DetachedLocalPosition;
 
         internal virtual void SetLocalPosition(Vector3 value)
         {
@@ -252,6 +352,13 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("get_position");
                 SyncJobs();
+                var h = m_Header;
+                if (h != null)
+                {
+                    if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                        EnsureWorld();
+                    return m_Header->WorldPos[m_Slot];
+                }
                 var point = GetLocalPosition();
                 for (var ancestor = m_Parent; ancestor != null; ancestor = ancestor.m_Parent)
                     point = ancestor.TransformLocalPoint(point);
@@ -271,8 +378,15 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_rotation");
-                EnsureWorld();
-                return m_WorldRotation;
+                SyncJobs();
+                var h = m_Header;
+                if (h != null)
+                {
+                    if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                        EnsureWorld();
+                    return m_Header->WorldRot[m_Slot];
+                }
+                return ComputeDetachedWorldRotation();
             }
             set
             {
@@ -292,11 +406,15 @@ namespace UnityEngine
         {
             get
             {
-                EnsureWorld();
-                // The scale left after removing the world rotation from the world matrix.
-                var inverseRotation = Matrix4x4.Rotate(Quaternion.Inverse(m_WorldRotation));
-                var m = MultiplyRotationScale(inverseRotation, m_LocalToWorld);
-                return new Vector3(m.m00, m.m11, m.m22);
+                SyncJobs();
+                var h = m_Header;
+                if (h != null)
+                {
+                    if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                        EnsureWorld();
+                    return m_Header->WorldLossyScale[m_Slot];
+                }
+                return LossyScaleFromWorld(ComputeDetachedWorldRotation(), ComputeDetachedLocalToWorld());
             }
         }
 
@@ -305,8 +423,15 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_localToWorldMatrix");
-                EnsureWorld();
-                return m_LocalToWorld;
+                SyncJobs();
+                var h = m_Header;
+                if (h != null)
+                {
+                    if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                        EnsureWorld();
+                    return m_Header->LocalToWorld[m_Slot];
+                }
+                return ComputeDetachedLocalToWorld();
             }
         }
 
@@ -316,6 +441,13 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("get_worldToLocalMatrix");
                 SyncJobs();
+                var h = m_Header;
+                if (h != null)
+                {
+                    if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                        SyncRectLocalPositionsUpward();
+                    return TransformWorldNative.WorldToLocalMatrix(h, (uint)m_Slot);
+                }
                 var inverse = InverseLocalMatrix();
                 for (var ancestor = m_Parent; ancestor != null; ancestor = ancestor.m_Parent)
                     inverse = MultiplyAffine(inverse, ancestor.InverseLocalMatrix());
@@ -388,19 +520,47 @@ namespace UnityEngine
         internal void EnsureWorld()
         {
             SyncJobs();
-            if (!m_WorldDirty) return;
+            var h = m_Header;
+            if (h == null) return;
+            if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) == 0) return;
+            if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                root.SyncRectLocalPositionsSubtree();
+            TransformWorldNative.EnsureWorld(h, (uint)m_Slot, Compat.TransformLocalPoseMatrixMeasured);
+        }
+
+        internal virtual void SyncRectLocalPositionToHeader() { }
+
+        internal void SyncRectLocalPositionsSubtree()
+        {
+            SyncRectLocalPositionToHeader();
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].SyncRectLocalPositionsSubtree();
+        }
+
+        void SyncRectLocalPositionsUpward()
+        {
+            for (var t = this; t != null; t = t.m_Parent)
+                t.SyncRectLocalPositionToHeader();
+        }
+
+        Matrix4x4 ComputeDetachedLocalToWorld()
+        {
             bool measured = Compat.TransformLocalPoseMatrixMeasured;
             var matrix = Matrix4x4.TRS(GetLocalPosition(), m_LocalRotation, m_LocalScale, measured);
-            var rotation = m_LocalRotation;
             for (var ancestor = m_Parent; ancestor != null; ancestor = ancestor.m_Parent)
             {
                 var parentMatrix = Matrix4x4.TRS(ancestor.GetLocalPosition(), ancestor.m_LocalRotation, ancestor.m_LocalScale, measured);
                 matrix = MultiplyAffine(parentMatrix, matrix);
-                rotation = MultiplyHierarchyRotation(ancestor.m_LocalRotation, ReflectRotation(rotation, ancestor.m_LocalScale));
             }
-            m_LocalToWorld = matrix;
-            m_WorldRotation = rotation;
-            m_WorldDirty = false;
+            return matrix;
+        }
+
+        Quaternion ComputeDetachedWorldRotation()
+        {
+            var rot = m_LocalRotation;
+            for (var ancestor = m_Parent; ancestor != null; ancestor = ancestor.m_Parent)
+                rot = MultiplyHierarchyRotation(ancestor.m_LocalRotation, ReflectRotation(rot, ancestor.m_LocalScale));
+            return rot;
         }
 
         internal bool m_MotionDirty;
@@ -567,33 +727,144 @@ namespace UnityEngine
                 || !pose.Scale.Equals(m_PoseAfterChange.Scale);
             m_PoseParent = m_Parent;
             m_PoseAfterChange = pose;
-            if (poseChanged)
+            if (poseChanged && deferDirty && sameParent)
+                QueuePendingDirty();
+            var h = m_Header;
+            if (h != null)
             {
-                m_PoseVersion++;
-                if (deferDirty && sameParent) QueuePendingDirty();
+                bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+                if (m_Children.Count == 0)
+                {
+                    h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                    h->Versions[m_Slot]++;
+                    if (poseChanged) h->PoseVersions[m_Slot]++;
+                    h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                        & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
+                    if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
+                }
+                else if (hasRect)
+                {
+                    // RectTransform dimension listeners expect depth-first dirtying so a child's
+                    // callback sees its own descendants updated while later siblings are not yet traversed.
+                    h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                    h->Versions[m_Slot]++;
+                    if (poseChanged) h->PoseVersions[m_Slot]++;
+                    h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                        & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
+                    if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
+                    for (int i = 0; i < m_Children.Count; i++)
+                        m_Children[i].MarkParentChangedRectSubtree(poseChanged);
+                }
+                else
+                {
+                    TransformWorldNative.MarkSubtreeDirty(h, (uint)m_Slot, poseChanged);
+                    if (ObjectDispatch.HasTransformTracking)
+                        NotifyObjectDispatchSubtree();
+                    if (FrameBuilder.IsMotionSeeded)
+                        NotifyMotionSubtree();
+                }
             }
-            m_HasChanged = true;
-            m_Version++;
-            m_WorldDirty = true;
-            ObjectDispatch.TransformChanged(this);
-            FrameBuilder.MarkMotionTransformDirty(this);
-            for (int i = 0; i < m_Children.Count; i++)
-                m_Children[i].MarkParentChanged(poseChanged);
+            else
+            {
+                if (poseChanged) m_DetachedPoseVersion++;
+                m_DetachedHasChanged = true;
+                m_DetachedVersion++;
+                ObjectDispatch.TransformChanged(this);
+                FrameBuilder.MarkMotionTransformDirty(this);
+                for (int i = 0; i < m_Children.Count; i++)
+                    m_Children[i].MarkParentChangedDetached(poseChanged);
+            }
             OnLocalChanged();
         }
 
-        void MarkParentChanged(bool poseChanged)
+        internal void MarkParentChanged(bool poseChanged)
         {
-            if (poseChanged) m_PoseVersion++;
-            m_HasChanged = true;
-            m_Version++;
-            m_WorldDirty = true;
+            var h = m_Header;
+            if (h != null)
+            {
+                bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+                if (m_Children.Count == 0)
+                {
+                    h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                    h->Versions[m_Slot]++;
+                    if (poseChanged) h->PoseVersions[m_Slot]++;
+                    h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                        & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
+                    if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
+                    if (hasRect) OnParentChanged();
+                }
+                else if (hasRect)
+                {
+                    MarkParentChangedRectSubtree(poseChanged);
+                }
+                else
+                {
+                    TransformWorldNative.MarkSubtreeDirty(h, (uint)m_Slot, poseChanged);
+                    if (ObjectDispatch.HasTransformTracking)
+                        NotifyObjectDispatchSubtree();
+                    if (FrameBuilder.IsMotionSeeded)
+                        NotifyMotionSubtree();
+                }
+            }
+            else
+            {
+                MarkParentChangedDetached(poseChanged);
+            }
+        }
+
+        void MarkParentChangedRectSubtree(bool poseChanged)
+        {
+            var h = m_Header;
+            if (h != null)
+            {
+                h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                h->Versions[m_Slot]++;
+                if (poseChanged) h->PoseVersions[m_Slot]++;
+                h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                    & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+            }
+            else
+            {
+                if (poseChanged) m_DetachedPoseVersion++;
+                m_DetachedHasChanged = true;
+                m_DetachedVersion++;
+            }
+            if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
+            if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].MarkParentChangedRectSubtree(poseChanged);
+            // Dimension listeners can read world matrices on this branch's descendants.
+            OnParentChanged();
+        }
+
+        void MarkParentChangedDetached(bool poseChanged)
+        {
+            if (poseChanged) m_DetachedPoseVersion++;
+            m_DetachedHasChanged = true;
+            m_DetachedVersion++;
             ObjectDispatch.TransformChanged(this);
             FrameBuilder.MarkMotionTransformDirty(this);
             for (int i = 0; i < m_Children.Count; i++)
-                m_Children[i].MarkParentChanged(poseChanged);
+                m_Children[i].MarkParentChangedDetached(poseChanged);
             // Dimension listeners can read world matrices on this branch's descendants.
             OnParentChanged();
+        }
+
+        void NotifyObjectDispatchSubtree()
+        {
+            ObjectDispatch.TransformChanged(this);
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].NotifyObjectDispatchSubtree();
+        }
+
+        void NotifyMotionSubtree()
+        {
+            FrameBuilder.MarkMotionTransformDirty(this);
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].NotifyMotionSubtree();
         }
 
         /// <summary>RectTransforms recompute their rect when the parent's changes.</summary>
@@ -641,6 +912,13 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("TransformPoint");
             SyncJobs();
+            var h = m_Header;
+            if (h != null)
+            {
+                if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                    SyncRectLocalPositionsUpward();
+                return TransformWorldNative.TransformPoint(h, (uint)m_Slot, position);
+            }
             for (var ancestor = this; ancestor != null; ancestor = ancestor.m_Parent)
                 position = ancestor.TransformLocalPoint(position);
             return position;
@@ -917,6 +1195,7 @@ namespace UnityEngine
         /// <summary>Re-parents without the checks and messages of SetParent (loaders and clones).</summary>
         internal void SetParentRaw(Transform parent)
         {
+            SyncJobs();
             var previous = m_Parent;
             bool parentChanged = !ReferenceEquals(previous, parent);
             previous?.m_Children.Remove(this);
@@ -957,7 +1236,7 @@ namespace UnityEngine
 
         // Keep the measured accumulation order when removing a rotation from scale.
         // TransformInputs covers every component with tilted and nested controls.
-        static Matrix4x4 MultiplyRotationScale(in Matrix4x4 a, in Matrix4x4 b)
+        internal static Matrix4x4 MultiplyRotationScale(in Matrix4x4 a, in Matrix4x4 b)
         {
             return new Matrix4x4
             {
@@ -977,7 +1256,14 @@ namespace UnityEngine
             };
         }
 
-        static Matrix4x4 MultiplyAffine(in Matrix4x4 a, in Matrix4x4 b)
+        internal static Vector3 LossyScaleFromWorld(Quaternion worldRotation, in Matrix4x4 localToWorld)
+        {
+            var inverseRotation = Matrix4x4.Rotate(Quaternion.Inverse(worldRotation));
+            var m = MultiplyRotationScale(inverseRotation, localToWorld);
+            return new Vector3(m.m00, m.m11, m.m22);
+        }
+
+        internal static Matrix4x4 MultiplyAffine(in Matrix4x4 a, in Matrix4x4 b)
         {
             return new Matrix4x4
             {
@@ -997,7 +1283,7 @@ namespace UnityEngine
             };
         }
 
-        static float ReciprocalScale(float scale)
+        internal static float ReciprocalScale(float scale)
         {
             if (MathF.Abs(scale) < 1e-9f) return 0f;
             float estimate = float.ReciprocalEstimate(scale);
@@ -1019,7 +1305,7 @@ namespace UnityEngine
         /// the negated position, summed as x + (y + z) (tests/projects/cameramatrices
         /// <c>world to local/*</c>: the signs of zero at the origin follow the negated position).
         /// </summary>
-        static Matrix4x4 InverseTRS(Vector3 position, Quaternion rotation, Vector3 scale, bool scaled)
+        internal static Matrix4x4 InverseTRS(Vector3 position, Quaternion rotation, Vector3 scale, bool scaled)
         {
             var inverse = Matrix4x4.Rotate(Quaternion.Inverse(rotation));
             inverse.m10 += 0f;
@@ -1060,6 +1346,13 @@ namespace UnityEngine
 
         Vector3 InverseHierarchyPoint(Vector3 point)
         {
+            var h = m_Header;
+            if (h != null)
+            {
+                if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                    SyncRectLocalPositionsUpward();
+                return TransformWorldNative.InverseTransformPoint(h, (uint)m_Slot, point);
+            }
             if (m_Parent != null) point = m_Parent.InverseHierarchyPoint(point);
             point = RotateHierarchyPoint(Quaternion.Inverse(m_LocalRotation), point - GetLocalPosition());
             return new Vector3(point.x * ReciprocalScale(m_LocalScale.x), point.y * ReciprocalScale(m_LocalScale.y), point.z * ReciprocalScale(m_LocalScale.z));
@@ -1067,11 +1360,14 @@ namespace UnityEngine
 
         Quaternion InverseHierarchyRotation(Quaternion rotation)
         {
+            var h = m_Header;
+            if (h != null)
+                return TransformWorldNative.InverseHierarchyRotation(h, (uint)m_Slot, rotation);
             if (m_Parent != null) rotation = m_Parent.InverseHierarchyRotation(rotation);
             return ReflectRotation(MultiplyHierarchyRotation(Quaternion.Inverse(m_LocalRotation), rotation), m_LocalScale);
         }
 
-        static Quaternion MultiplyHierarchyRotation(Quaternion a, Quaternion b) => new Quaternion(
+        internal static Quaternion MultiplyHierarchyRotation(Quaternion a, Quaternion b) => new Quaternion(
             (a.w * b.x + (a.y * b.z - a.z * b.y)) + a.x * b.w,
             (a.w * b.y + (a.z * b.x - a.x * b.z)) + a.y * b.w,
             ((a.w * b.z - a.y * b.x) + a.z * b.w) + a.x * b.y,
@@ -1080,7 +1376,7 @@ namespace UnityEngine
         // A set rotation divided by its length. The Linux x86_64 Editor sums the squares as a horizontal add
         // does, (x² + y²) + (z² + w²) for x and z and (y² + z²) + (w² + x²) for y and w; every host takes
         // that order (the macOS arm64 Editor's own one is not reproduced).
-        static Quaternion NormalizeParentingRotation(Quaternion q)
+        internal static Quaternion NormalizeParentingRotation(Quaternion q)
         {
             float x = q.x * q.x, y = q.y * q.y, z = q.z * q.z, w = q.w * q.w;
             float xz = (x + y) + (z + w), yw = (y + z) + (w + x);

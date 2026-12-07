@@ -158,6 +158,12 @@ namespace UnityEngine
             return new Vector3(reference.x + m_AnchoredPosition.x, reference.y + m_AnchoredPosition.y, m_LocalPosition.z);
         }
 
+        internal override unsafe void SyncRectLocalPositionToHeader()
+        {
+            var h = m_Header;
+            if (h != null) h->LocalPos[m_Slot] = GetLocalPosition();
+        }
+
         internal override void SetLocalPosition(Vector3 value)
         {
             bool rotOrScaleChanged = !m_LocalRotation.Equals(m_PoseAfterChange.Rotation)

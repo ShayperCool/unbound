@@ -1711,6 +1711,7 @@ namespace Unbound.Runtime
             foreach (var oldGo in allBefore)
                 if (oldGo != null && !oldGo.m_Destroyed && !keptGos.Contains(oldGo))
                     Object.DestroyImmediate(oldGo, true);
+            asset.transform.root.RebuildNativeHierarchy();
 
             Object ToAsset(Object x)
             {

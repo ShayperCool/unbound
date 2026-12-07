@@ -270,6 +270,8 @@ namespace Unbound.Runtime
             if (obj is Component component) ComponentAdded(component);
         }
 
+        internal static bool HasTransformTracking => Volatile.Read(ref s_TransformTracking) != 0;
+
         internal static void TransformChanged(Transform transform)
         {
             if (Volatile.Read(ref s_TransformTracking) == 0 || transform is null) return;

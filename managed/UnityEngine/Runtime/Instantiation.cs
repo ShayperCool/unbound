@@ -750,6 +750,7 @@ namespace Unbound.Runtime
 
         static void DestroyGameObject(GameObject root)
         {
+            Transform.SyncJobs();
             if (Compat.PrefabStructuralSavesMeasured && SuppressPrefabRemovedTracking == 0 && !root.m_Destroyed
                 && PrefabLinks.Of(root) is PrefabLink link && link.Instance != null && !link.Instance.InAsset
                 && root.m_Transform?.m_Parent != null

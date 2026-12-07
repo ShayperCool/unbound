@@ -186,11 +186,12 @@ namespace Unbound.Runtime
 
         static Component ReplaceTransform(GameObject go)
         {
+            Transform.SyncJobs();
             var old = go.m_Transform;
             var rect = (RectTransform)Create(typeof(RectTransform), go);
-            rect.m_LocalPosition = old.m_LocalPosition;
-            rect.m_LocalRotation = old.m_LocalRotation;
-            rect.m_LocalScale = old.m_LocalScale;
+            var savedPos = old.m_LocalPosition;
+            var savedRot = old.m_LocalRotation;
+            var savedScale = old.m_LocalScale;
             var parent = old.m_Parent;
             int index = parent != null ? parent.m_Children.IndexOf(old) : -1;
             if (parent != null) parent.m_Children[index] = rect;
@@ -202,9 +203,13 @@ namespace Unbound.Runtime
             }
             old.m_Children.Clear();
             rect.AdoptReplacedHierarchy(old);
+            rect.m_LocalPosition = savedPos;
+            rect.m_LocalRotation = savedRot;
+            rect.m_LocalScale = savedScale;
             go.m_Components[0] = rect;
             go.m_Transform = rect;
             old.MarkDestroyed();
+            TransformWorldNative.BumpTopologyVersion();
             rect.InitializePoseSnapshot();
             rect.MarkChanged(deferDirty: false);
             return rect;
@@ -413,6 +418,7 @@ namespace Unbound.Runtime
 
         internal static void SetParent(Transform t, Transform parent, bool worldPositionStays, int siblingIndex)
         {
+            Transform.SyncJobs();
             var go = t.m_GameObject;
             Vector3 worldPosition = default, worldScale = default;
             Quaternion worldRotation = default;

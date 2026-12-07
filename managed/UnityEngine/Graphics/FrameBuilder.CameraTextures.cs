@@ -465,6 +465,8 @@ namespace Unbound.Runtime
             s_MotionPendingRenderers.Add(renderer);
         }
 
+        internal static bool IsMotionSeeded => System.Threading.Volatile.Read(ref s_MotionSeeded);
+
         internal static void MarkMotionTransformDirty(Transform transform)
         {
             if (!System.Threading.Volatile.Read(ref s_MotionSeeded) || transform == null) return;

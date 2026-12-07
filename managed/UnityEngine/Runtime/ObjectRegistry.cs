@@ -112,6 +112,7 @@ namespace Unbound.Runtime
                 obj.m_InstanceID = id;
                 s_Objects[id] = new WeakReference<Object>(obj);
             }
+            if (obj is Transform tr) tr.SyncInstanceIdToNative(id);
             ObjectDispatch.IdReassigned(obj, oldId, id);
         }
 
