@@ -1,0 +1,96 @@
+{"k":"load.seqManual.notNull","v":true}
+{"k":"load.seqManual.type","v":"UnityEngine.Audio.AudioRandomContainer"}
+{"k":"load.seqManual.name","v":"SeqManual"}
+{"k":"load.seqManual.playbackMode","v":"Sequential"}
+{"k":"load.seqManual.triggerMode","v":"Manual"}
+{"k":"load.seqManual.elements.len","v":4}
+{"k":"load.seqManual.elem0.clip","v":"ToneA"}
+{"k":"load.seqManual.elem0.volume","v":0}
+{"k":"load.seqManual.elem0.enabled","v":true}
+{"k":"load.seqManual.elem1.clip","v":"ToneB"}
+{"k":"load.seqManual.elem1.volume","v":-6}
+{"k":"load.seqManual.elem1.enabled","v":false}
+{"k":"load.seqManual.elem2.clip","v":"null"}
+{"k":"load.seqManual.elem2.volume","v":0}
+{"k":"load.seqManual.elem2.enabled","v":true}
+{"k":"load.seqManual.elem3.clip","v":"ToneC"}
+{"k":"load.seqManual.elem3.volume","v":-6.0206}
+{"k":"load.seqManual.elem3.enabled","v":true}
+{"k":"load.autoOffset.volume","v":-6.0206}
+{"k":"load.autoOffset.pitch","v":1200}
+{"k":"load.autoOffset.triggerTime","v":0.05}
+{"k":"load.autoOffset.loopCount","v":2}
+{"k":"load.autoOffset.triggerMode","v":"Automatic"}
+{"k":"load.autoOffset.autoTriggerMode","v":"Offset"}
+{"k":"load.autoOffset.loopMode","v":"Clips"}
+{"k":"load.randomAvoid.avoidRepeatingLast","v":2}
+{"k":"load.randomAvoid.volRandEnabled","v":true}
+{"k":"load.randomAvoid.volRandRange","v":"(-6.00, 0.00)"}
+{"k":"load.randomAvoid.pitchRandEnabled","v":true}
+{"k":"load.randomAvoid.pitchRandRange","v":"(-200.00, 200.00)"}
+{"k":"load.randomAvoid.playbackMode","v":"Random"}
+{"k":"load.shuffleAuto.playbackMode","v":"Shuffle"}
+{"k":"clone.notNull","v":true}
+{"k":"clone.sameType","v":true}
+{"k":"clone.elements.len","v":4}
+{"k":"clone.elem0.sameRef","v":true}
+{"k":"prefab.resource.same","v":true}
+{"k":"prefab.clip.isNull","v":true}
+{"k":"prefab.playOnAwake.isPlaying","v":true}
+{"k":"ctrl.clip.resourceEqClip","v":true}
+{"k":"ctrl.clip.negativePitch","v":-1.5}
+{"k":"ctrl.clip.logs","v":""}
+{"k":"ctrl.clip.isPlaying","v":true}
+{"k":"switch.toContainer.isPlaying","v":false}
+{"k":"switch.toContainer.clipIsNull","v":true}
+{"k":"switch.toContainer.resourceEq","v":true}
+{"k":"switch.toContainer.sanitizedPitch","v":1.5}
+{"k":"switch.toContainer.logs","v":"Warning:Unity automatically changed the pitch value of the AudioSource because the value was invalid. The pitch value must be above 0 when the AudioResource is an AudioRandomContainer. Unity changes negative numbers to their absolute value."}
+{"k":"zeroPitch.play.sanitizedPitch","v":0.0001}
+{"k":"zeroPitch.play.logs","v":"Warning:Unity automatically changed the pitch value of the AudioSource because the value was invalid. The pitch value must be above 0 when the AudioResource is an AudioRandomContainer. Unity changes negative numbers to their absolute value."}
+{"k":"container.getTime.val","v":0}
+{"k":"container.getTime.log","v":"Warning:Attempting to get `time` on an audio source that has a resource that is not a clip will always return 0."}
+{"k":"container.setTime.log","v":"Warning:Attempting to set `time` on an audio source that has a resource assigned that is not a clip is ignored!"}
+{"k":"container.getTimeSamples.val","v":0}
+{"k":"container.getTimeSamples.log","v":"Warning:Attempting to get `timeSamples` on an audio source that has a resource assigned that is not a clip is ignored!"}
+{"k":"container.setTimeSamples.log","v":"Warning:Attempting to set `timeSamples` on an audio source that has a resource assigned that is not a clip is ignored!"}
+{"k":"container.setScheduledStart.log","v":"Warning:Calling `SetScheduledStartTime` on an audio source that has a resource assigned that is not a clip is ignored!"}
+{"k":"container.setScheduledEnd.log","v":"Warning:Calling `SetScheduledEndTime` on an audio source that has a resource assigned that is not a clip is ignored!"}
+{"k":"disabled.play.isPlaying","v":false}
+{"k":"disabled.play.log","v":"Warning:Can not play a disabled audio source"}
+{"k":"empty.play.isPlaying","v":false}
+{"k":"empty.play.log","v":"Warning:Audio source TestSource can not play container EmptyContainer as it has no valid and enabled audio clips."}
+{"k":"lifecycle.afterPlay.isPlaying","v":true}
+{"k":"lifecycle.afterPause.isPlaying","v":false}
+{"k":"lifecycle.afterUnPause.isPlaying","v":true}
+{"k":"lifecycle.afterStop.isPlaying","v":false}
+{"k":"switch.toClip.isPlaying","v":false}
+{"k":"switch.toClip.resourceEqClip","v":true}
+{"k":"switch.toNull.isPlaying","v":false}
+{"k":"switch.toNull.resourceIsNull","v":true}
+{"k":"delayed.afterCall.isPlaying","v":true}
+{"k":"scheduled.afterCall.isPlaying","v":true}
+{"k":"oneshot.isPlaying","v":false}
+{"k":"oneshot.keepsResource","v":true}
+{"k":"badInfinitePulse.loopFalse.isPlaying","v":true}
+{"k":"badInfinitePulse.loopFalse.log","v":""}
+{"k":"badInfinitePulse.loopTrue.isPlaying","v":true}
+{"k":"badInfinitePulse.loopTrue.log","v":""}
+{"k":"render.seq1.audible","v":true}
+{"k":"render.seq1.isToneA","v":true}
+{"k":"render.seq2.audible","v":true}
+{"k":"render.seq2.isToneC","v":true}
+{"k":"render.seq2.rmsRatio","v":0.499945641}
+{"k":"render.seq3.wrapsToToneA","v":true}
+{"k":"render.autoOffset.clip1.is1000Hz","v":true}
+{"k":"render.autoOffset.clip1.attenuated","v":true}
+{"k":"render.autoOffset.clip2.is4000Hz","v":true}
+{"k":"render.autoOffset.finished","v":true}
+{"k":"render.autoPulse.started","v":true}
+{"k":"render.autoPulse.audible","v":true}
+{"k":"render.autoPulse.finished","v":true}
+{"k":"render.randomAvoid.noRepeatWithin2","v":true}
+{"k":"render.randomAvoid.boundsOk","v":true}
+{"k":"render.shuffle.sawAll3","v":true}
+{"k":"render.shuffle.finished","v":true}
+{"k":"complete","v":true}

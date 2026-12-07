@@ -105,6 +105,13 @@ namespace Unbound.Tests
             Assert.Equal("Read", Listed(181963792, "Preset", new[] { "m_Properties" }).Reading);
             Assert.Equal(ClassReading.Read, ClassCoverage.Classify(181963792, _ => true, "6000.0.71f1").Reading);
             Assert.Equal(ClassReading.Unsupported, ClassCoverage.Classify(181963792, _ => true, "6000.3.0f1").Reading);
+            // AudioRandomContainer & AudioContainerElement read their serialized properties on measured 6000.0 releases only.
+            Assert.Equal("Read", Listed(1307931743, "AudioRandomContainer", new[] { "m_Elements", "m_Volume" }).Reading);
+            Assert.Equal("Read", Listed(1233149941, "AudioContainerElement", new[] { "m_AudioClip", "m_Volume" }).Reading);
+            Assert.Equal(ClassReading.Read, ClassCoverage.Classify(1307931743, _ => true, "6000.0.71f1").Reading);
+            Assert.Equal(ClassReading.Read, ClassCoverage.Classify(1233149941, _ => true, "6000.0.71f1").Reading);
+            Assert.Equal(ClassReading.Unsupported, ClassCoverage.Classify(1307931743, _ => true, "6000.3.0f1").Reading);
+            Assert.Equal(ClassReading.Unsupported, ClassCoverage.Classify(1233149941, _ => true, "6000.3.0f1").Reading);
         }
 
         [Fact]
@@ -141,6 +148,8 @@ namespace Unbound.Tests
             Assert.DoesNotContain(unread, e => e.ClassId == 2083052967 || e.ClassId == 73398921);
             // A VisualEffectAsset is what a graph file imports to; a serialized one (a built bundle's) is read too.
             Assert.DoesNotContain(unread, e => e.ClassId == 2058629509);
+            // AudioRandomContainer and AudioContainerElement read their serialized YAML data on 6000.0.
+            Assert.DoesNotContain(unread, e => e.ClassId == 1307931743 || e.ClassId == 1233149941);
             Assert.DoesNotContain(unread, e => e.ClassId == 5 || e.ClassId == 100000);
         }
     }

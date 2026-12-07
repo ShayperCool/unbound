@@ -1,0 +1,60 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1307931743 &11400000
+AudioRandomContainer:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: RandomAvoid
+  m_Volume: 0.0
+  m_Pitch: 0.0
+  m_AutomaticTriggerTime: 0.0
+  m_LoopCount: 1
+  m_VolumeRandomizationRange: {x: -6.0, y: 0.0}
+  m_PitchRandomizationRange: {x: -200.0, y: 200.0}
+  m_AutomaticTriggerTimeRandomizationRange: {x: 0.0, y: 0.0}
+  m_LoopCountRandomizationRange: {x: 0.0, y: 0.0}
+  m_Elements:
+  - {fileID: 20000001}
+  - {fileID: 20000002}
+  - {fileID: 20000003}
+  m_AvoidRepeatingLast: 2
+  m_PlaybackMode: 2
+  m_TriggerMode: 0
+  m_AutomaticTriggerMode: 1
+  m_LoopMode: 2
+  m_VolumeRandomizationEnabled: 1
+  m_PitchRandomizationEnabled: 1
+  m_AutomaticTriggerTimeRandomizationEnabled: 0
+  m_LoopCountRandomizationEnabled: 0
+--- !u!1233149941 &20000001
+AudioContainerElement:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Elem0
+  m_AudioClip: {fileID: 8300000, guid: b2020202020202020202020202020201, type: 3}
+  m_Volume: 0.0
+  m_Enabled: 1
+--- !u!1233149941 &20000002
+AudioContainerElement:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Elem1
+  m_AudioClip: {fileID: 8300000, guid: b2020202020202020202020202020202, type: 3}
+  m_Volume: 0.0
+  m_Enabled: 1
+--- !u!1233149941 &20000003
+AudioContainerElement:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Elem2
+  m_AudioClip: {fileID: 8300000, guid: b2020202020202020202020202020203, type: 3}
+  m_Volume: 0.0
+  m_Enabled: 1
