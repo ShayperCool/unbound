@@ -55,5 +55,7 @@ PATCHES.append('gl-context-pin.patch')
 PATCHES.append('native-metal-packed-formats.patch')
 # Native sampled texture view channel swizzle (AlphaFromRed for 1-byte R8Unorm Alpha8 storage).
 PATCHES.append('native-texture-swizzle.patch')
+# Native Metal anisotropic nearest-mip filtering without sampler LOD bias.
+PATCHES.append('native-metal-anisotropic-nearest-mip.patch')
 
 if __name__ == '__main__': main()

@@ -1533,7 +1533,8 @@ pub struct UnityRenderer {
     grabs: GrabSlots,
     grabbed: HashSet<String>,
     /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
-    /// `GreaterEqual`; unmeasured release families and other devices keep `mirror_compare`.
+    /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
+    /// and unmeasured release families keep `mirror_compare`.
     vulkan_strict_shadow_compare: bool,
 }
 

@@ -319,9 +319,10 @@ pub fn depth_comparison_mode(state: Option<bool>, inline: bool, texture_state: b
 
 /// Shadow comparison function for a sampler key on the active graphics device.
 /// On Unity 6000.0 reversed-Z Vulkan, comparison samplers (both graphics and compute) use strict
-/// `Greater` rather than `GreaterEqual`, whereas OpenGL Core uses `LessEqual` (matches the Unity
-/// 6000.0.71f1 Editor on Linux OpenGL Core and Vulkan, tests/projects/lighting). Unmeasured
-/// release families and Metal keep `mirror_compare` (`GreaterEqual`).
+/// `Greater` rather than `GreaterEqual`, whereas OpenGL Core uses `LessEqual` and Metal reversed-Z
+/// uses `GreaterEqual` (matches the Unity 6000.0.71f1 Editor on Linux OpenGL Core, Linux Vulkan,
+/// and macOS arm64 Metal, tests/projects/lighting `shadow_compare_eq`). Unmeasured release
+/// families keep `mirror_compare` (`GreaterEqual` when reversed-Z).
 pub fn sampler_compare_function(
     compare: i32,
     reversed_z: bool,
@@ -365,9 +366,10 @@ pub fn create_sampler(
     };
     let native_nearest = aniso > 1
         && mip == wgpu::MipmapFilterMode::Nearest
-        && device.native_sampler_lod_bias_limit().is_some();
-    // Vulkan can preserve Native's bilinear nearest-mip choice with anisotropy. Keep the
-    // previous zero-bias policy on backends where that native extension is unsupported.
+        && device.native_sampler_anisotropic_nearest_mip();
+    // Vulkan, desktop OpenGL, and Metal preserve Unity's bilinear nearest-mip choice with
+    // anisotropy (matches Unity 6000.0.71f1, tests/projects/samplerbias and terraininstanced).
+    // Keep the linear-mip fallback on backends where that native opt-in is unsupported.
     let mip = if aniso > 1 && !native_nearest {
         wgpu::MipmapFilterMode::Linear
     } else {
@@ -3389,14 +3391,17 @@ mod tests {
 
     #[test]
     fn vulkan_shadow_sampler_uses_strict_greater_when_measured() {
+        // OpenGL Core (non-reversed Z): LessEqual.
         assert_eq!(
             sampler_compare_function(4, false, false),
             Some(wgpu::CompareFunction::LessEqual)
         );
+        // Unity 6000.0 Vulkan (reversed Z): strict Greater.
         assert_eq!(
             sampler_compare_function(4, true, true),
             Some(wgpu::CompareFunction::Greater)
         );
+        // Unity 6000.0 Metal (reversed Z) and unmeasured release families: GreaterEqual.
         assert_eq!(
             sampler_compare_function(4, true, false),
             Some(wgpu::CompareFunction::GreaterEqual)
@@ -3405,6 +3410,66 @@ mod tests {
         assert_eq!(
             sampler_compare_function(STORED_DEPTH, true, true),
             Some(wgpu::CompareFunction::LessEqual)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_sampler_permits_anisotropic_nearest_mip_without_lod_bias() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Some(adapter) =
+            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+                .into_iter()
+                .next()
+        else {
+            return;
+        };
+        let (device, _queue) =
+            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("metal sampler nearest-mip test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .expect("Metal device");
+
+        assert!(device.native_sampler_anisotropic_nearest_mip());
+        assert_eq!(device.native_sampler_lod_bias_limit(), None);
+
+        // Bilinear (filter=1, nearest mip) with forced anisotropy (aniso=9) succeeds cleanly.
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let key = SamplerKey {
+            filter: 1,
+            wrap_u: 0,
+            wrap_v: 0,
+            wrap_w: 0,
+            compare: 0,
+            aniso: 9,
+            base_level_only: false,
+            lod_bias_bits: 0,
+        };
+        let _sampler = create_sampler(&device, key, true, false);
+        assert!(
+            bevy::tasks::block_on(guard.pop()).is_none(),
+            "Metal should allow Nearest mipmap filter with anisotropy_clamp > 1 at zero LOD bias"
+        );
+
+        // Nonzero LOD bias on Metal must still fail validation.
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let desc = wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            anisotropy_clamp: 9,
+            ..Default::default()
+        };
+        let _biased = device.create_sampler_with_texture_comparison(&desc, 1.0, [false; 3], false);
+        assert!(
+            bevy::tasks::block_on(guard.pop()).is_some(),
+            "Metal must still reject nonzero sampler LOD bias"
         );
     }
 

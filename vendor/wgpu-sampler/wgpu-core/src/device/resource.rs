@@ -2387,6 +2387,14 @@ impl Device {
         None
     }
 
+    /// Whether the native backend supports anisotropic filtering with nearest-mip selection.
+    /// Vulkan and desktop OpenGL report it via `native_sampler_lod_bias_limit`; Metal supports
+    /// `MTLSamplerMipFilter::Nearest` with `maxAnisotropy > 1` natively without sampler LOD bias.
+    pub fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
+        self.native_sampler_lod_bias_limit().is_some()
+            || self.adapter.backend() == wgt::Backend::Metal
+    }
+
     pub fn create_sampler(
         self: &Arc<Self>,
         desc: &resource::SamplerDescriptor,
@@ -2407,12 +2415,12 @@ impl Device {
         if desc.mirror_clamp.contains(&true) && self.native_sampler_mirror_clamp() != Some(true) {
             return Err(resource::CreateSamplerError::UnsupportedMirrorClamp);
         }
-        if desc.lod_bias != 0.0 || desc.native_mip_filter {
+        if desc.lod_bias != 0.0 {
             let limit = self.native_sampler_lod_bias_limit();
-            if desc.native_mip_filter && limit.is_none() {
-                return Err(resource::CreateSamplerError::UnsupportedLodBias);
-            }
             resource::validate_sampler_lod_bias(desc.lod_bias, limit)?;
+        }
+        if desc.native_mip_filter && !self.native_sampler_anisotropic_nearest_mip() {
+            return Err(resource::CreateSamplerError::UnsupportedLodBias);
         }
 
         if desc

@@ -507,6 +507,12 @@ impl CoreDevice {
         self.context.0.device_native_sampler_lod_bias_limit(self.id)
     }
 
+    pub(crate) fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
+        self.context
+            .0
+            .device_native_sampler_anisotropic_nearest_mip(self.id)
+    }
+
     pub(crate) fn native_sampler_mirror_clamp(&self) -> Option<bool> {
         self.context.0.device_native_sampler_mirror_clamp(self.id)
     }

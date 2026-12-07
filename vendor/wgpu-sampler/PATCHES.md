@@ -341,3 +341,15 @@ swizzle rather than expanding to 4-byte `RGBA8`.
 `Texture::create_view` calls remain unchanged.
 
 Measured on Linux OpenGL Core and Vulkan against Unity 6000.0.71f1 (`tests/projects/alpha8storage`).
+
+## Native Metal anisotropic nearest-mip filtering (`native-metal-anisotropic-nearest-mip.patch`)
+
+Metal's `MTLSamplerDescriptor` natively combines `MTLSamplerMipFilter::Nearest` with
+`maxAnisotropy > 1` (already mapped in `wgpu-hal/src/metal/device.rs`), even though Metal has no
+sampler LOD bias (`native_sampler_lod_bias_limit()` remains `None`).
+
+`wgpu-core` and `wgpu` expose `Device::native_sampler_anisotropic_nearest_mip()` (true on devices
+reporting `native_sampler_lod_bias_limit()` and on Metal) and permit `native_mip_filter` when it is
+true while keeping nonzero `lod_bias` validation bound to `native_sampler_lod_bias_limit()` and
+leaving ordinary WebGPU `Device::create_sampler` validation unchanged. Measured on macOS arm64
+Metal against Unity 6000.0.71f1 (`tests/projects/terraininstanced` under forced anisotropy).

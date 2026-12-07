@@ -652,6 +652,13 @@ impl Global {
             .native_sampler_lod_bias_limit()
     }
 
+    pub fn device_native_sampler_anisotropic_nearest_mip(&self, device_id: DeviceId) -> bool {
+        self.hub
+            .devices
+            .get(device_id)
+            .native_sampler_anisotropic_nearest_mip()
+    }
+
     pub fn device_native_sampler_mirror_clamp(&self, device_id: DeviceId) -> Option<bool> {
         self.hub
             .devices

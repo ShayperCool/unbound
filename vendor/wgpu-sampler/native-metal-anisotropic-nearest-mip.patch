@@ -1,0 +1,93 @@
+diff --git a/wgpu-core/src/device/global.rs b/wgpu-core/src/device/global.rs
+index db8b676d32..5f9aa25961 100644
+--- a/wgpu-core/src/device/global.rs
++++ b/wgpu-core/src/device/global.rs
+@@ -652,6 +652,13 @@ impl Global {
+             .native_sampler_lod_bias_limit()
+     }
+ 
++    pub fn device_native_sampler_anisotropic_nearest_mip(&self, device_id: DeviceId) -> bool {
++        self.hub
++            .devices
++            .get(device_id)
++            .native_sampler_anisotropic_nearest_mip()
++    }
++
+     pub fn device_native_sampler_mirror_clamp(&self, device_id: DeviceId) -> Option<bool> {
+         self.hub
+             .devices
+diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
+index 253981df01..ab566f69ea 100644
+--- a/wgpu-core/src/device/resource.rs
++++ b/wgpu-core/src/device/resource.rs
+@@ -2387,6 +2387,14 @@ impl Device {
+         None
+     }
+ 
++    /// Whether the native backend supports anisotropic filtering with nearest-mip selection.
++    /// Vulkan and desktop OpenGL report it via `native_sampler_lod_bias_limit`; Metal supports
++    /// `MTLSamplerMipFilter::Nearest` with `maxAnisotropy > 1` natively without sampler LOD bias.
++    pub fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
++        self.native_sampler_lod_bias_limit().is_some()
++            || self.adapter.backend() == wgt::Backend::Metal
++    }
++
+     pub fn create_sampler(
+         self: &Arc<Self>,
+         desc: &resource::SamplerDescriptor,
+@@ -2407,13 +2415,13 @@ impl Device {
+         if desc.mirror_clamp.contains(&true) && self.native_sampler_mirror_clamp() != Some(true) {
+             return Err(resource::CreateSamplerError::UnsupportedMirrorClamp);
+         }
+-        if desc.lod_bias != 0.0 || desc.native_mip_filter {
++        if desc.lod_bias != 0.0 {
+             let limit = self.native_sampler_lod_bias_limit();
+-            if desc.native_mip_filter && limit.is_none() {
+-                return Err(resource::CreateSamplerError::UnsupportedLodBias);
+-            }
+             resource::validate_sampler_lod_bias(desc.lod_bias, limit)?;
+         }
++        if desc.native_mip_filter && !self.native_sampler_anisotropic_nearest_mip() {
++            return Err(resource::CreateSamplerError::UnsupportedLodBias);
++        }
+ 
+         if desc
+             .address_modes
+diff --git a/wgpu/src/api/device.rs b/wgpu/src/api/device.rs
+index 3f33d0814c..6a9bedffdb 100644
+--- a/wgpu/src/api/device.rs
++++ b/wgpu/src/api/device.rs
+@@ -537,6 +537,16 @@ impl Device {
+         None
+     }
+ 
++    /// Whether the native backend permits anisotropic filtering with nearest-mip selection
++    /// (`MipmapFilterMode::Nearest` with `anisotropy_clamp > 1`).
++    pub fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
++        #[cfg(wgpu_core)]
++        if let Some(device) = self.inner.as_core_opt() {
++            return device.native_sampler_anisotropic_nearest_mip();
++        }
++        false
++    }
++
+     /// Whether the Vulkan device enabled mirror-clamp-to-edge. `None` on other backends.
+     pub fn native_sampler_mirror_clamp(&self) -> Option<bool> {
+         #[cfg(wgpu_core)]
+diff --git a/wgpu/src/backend/wgpu_core.rs b/wgpu/src/backend/wgpu_core.rs
+index cfc1d9ebcc..25ea482ffa 100644
+--- a/wgpu/src/backend/wgpu_core.rs
++++ b/wgpu/src/backend/wgpu_core.rs
+@@ -507,6 +507,12 @@ impl CoreDevice {
+         self.context.0.device_native_sampler_lod_bias_limit(self.id)
+     }
+ 
++    pub(crate) fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
++        self.context
++            .0
++            .device_native_sampler_anisotropic_nearest_mip(self.id)
++    }
++
+     pub(crate) fn native_sampler_mirror_clamp(&self) -> Option<bool> {
+         self.context.0.device_native_sampler_mirror_clamp(self.id)
+     }

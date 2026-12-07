@@ -537,6 +537,16 @@ impl Device {
         None
     }
 
+    /// Whether the native backend permits anisotropic filtering with nearest-mip selection
+    /// (`MipmapFilterMode::Nearest` with `anisotropy_clamp > 1`).
+    pub fn native_sampler_anisotropic_nearest_mip(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return device.native_sampler_anisotropic_nearest_mip();
+        }
+        false
+    }
+
     /// Whether the Vulkan device enabled mirror-clamp-to-edge. `None` on other backends.
     pub fn native_sampler_mirror_clamp(&self) -> Option<bool> {
         #[cfg(wgpu_core)]
