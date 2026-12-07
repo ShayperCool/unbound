@@ -1540,9 +1540,9 @@ namespace UnityEngine.Tests
             }
         }
 
-        /// <summary>New prefabs whose instances are not measured are refused or not written: an
-        /// instance under another instance's object, an instance whose file lists removed
-        /// GameObjects, a GameObject added among an instance's own children.</summary>
+        /// <summary>New prefabs whose instances are not measured on unmeasured release families are
+        /// refused; on 6000.0 nested instances and removed GameObjects are written while a GameObject
+        /// added among an instance's own children is refused.</summary>
         [Fact]
         public void NewPrefabsWithUnmeasuredInstancesAreRefused()
         {
@@ -1552,13 +1552,17 @@ namespace UnityEngine.Tests
             first.transform.SetParent(outer.transform, false);
             var second = Instance();
             second.transform.SetParent(first.transform.Find("Part"), false);
-            Assert.StartsWith("Unbound does not make new prefabs holding an instance under another instance's object yet",
-                Assert.Throws<NotSupportedException>(() => PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer)).Message);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.StartsWith("Unbound does not make new prefabs holding an instance under another instance's object yet",
+                    Assert.Throws<NotSupportedException>(() => PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer)).Message);
+            Assert.NotNull(PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer));
             second.transform.SetParent(outer.transform, false);
-            PrefabLinks.Of(second).Instance.RemovedGameObjects = 1;
-            Assert.StartsWith("Unbound does not make new prefabs of instances with removed GameObjects yet",
-                Assert.Throws<NotSupportedException>(() => PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer)).Message);
-            PrefabLinks.Of(second).Instance.RemovedGameObjects = 0;
+            PrefabLinks.Of(second).Instance.RemovedGameObjectRefs.Add(new ObjectRef(3, m_File.Guid, 3));
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.StartsWith("Unbound does not make new prefabs of instances with removed GameObjects yet",
+                    Assert.Throws<NotSupportedException>(() => PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer)).Message);
+            Assert.NotNull(PrefabAssets.NewPrefabText("Assets/Outer.prefab", outer));
+            PrefabLinks.Of(second).Instance.RemovedGameObjectRefs.Clear();
             var early = new GameObject("Early");
             early.transform.SetParent(first.transform, false);
             early.transform.SetSiblingIndex(0);
@@ -1574,8 +1578,7 @@ namespace UnityEngine.Tests
 
         /// <summary>Unity's argument checks (part of an instance, a folder at the path, a null path,
         /// connecting under StreamingAssets or a persistent object), and new prefabs that are not
-        /// measured failing loudly before anything is written: a variant of an instance holding another
-        /// instance, connecting an instance or onto a prefab that exists.</summary>
+        /// measured on unmeasured release families failing loudly before anything is written.</summary>
         [Fact]
         public void UnmeasuredNewPrefabsAreRefused()
         {
@@ -1589,11 +1592,12 @@ namespace UnityEngine.Tests
         {
             var plain = new GameObject("Plain");
             m_Made.Add(plain);
-            // A variant of an instance holding another instance is not measured.
+            // A variant of an instance holding another instance is refused on unmeasured release families.
             var holding = Instance();
             Instance().transform.SetParent(holding.transform, false);
-            Assert.StartsWith("Unbound does not make new prefab variants of instances holding other prefab instances yet",
-                Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAsset(holding, "Assets/Variant.prefab")).Message);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.StartsWith("Unbound does not make new prefab variants of instances holding other prefab instances yet",
+                    Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAsset(holding, "Assets/Variant.prefab")).Message);
             // Unity's own argument checks, before the path's (its PrefabUtility C#).
             var part = Instance().transform.Find("Part").gameObject;
             Assert.Equal("Can't save part of a Prefab instance as a Prefab",
@@ -1634,8 +1638,11 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(m_Asset, "Assets/Copy.prefab", InteractionMode.AutomatedAction)).Message);
             var fresh = new GameObject("Fresh");
             m_Made.Add(fresh);
-            Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(fresh, AssetPath, InteractionMode.AutomatedAction));
-            Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(Instance(), "Assets/Connected.prefab", InteractionMode.AutomatedAction));
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(fresh, AssetPath, InteractionMode.AutomatedAction));
+                Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(Instance(), "Assets/Connected.prefab", InteractionMode.AutomatedAction));
+            }
 #pragma warning disable CS0618
             // CreatePrefab takes SaveAsPrefabAsset's checks.
             Assert.Equal("Given path is not valid: 'Assets/Bad.asset'",
@@ -2601,9 +2608,9 @@ namespace UnityEngine.Tests
             Assert.Equal(beforeOther, TextOf(otherFile));
         }
 
-        /// <summary>R2 findings #1 and #2 regressions: CanReloadFromDisk refuses open PrefabContents
-        /// sessions (so saving a held base prefab keeps s_StaleSince set and PrefabContents.Save
-        /// refuses loudly) and refuses unmeasured release families (6000.3.0f1).</summary>
+        /// <summary>CanReloadFromDisk allows open PrefabContents sessions on measured 6000.0 (reloading
+        /// the asset and merging open contents so subsequent saves succeed), while refusing both open
+        /// sessions and disk reload on unmeasured release families (6000.3.0f1).</summary>
         [Fact]
         public void CanReloadFromDiskGatesOpenPrefabContentsAndUnmeasuredFamily()
         {
@@ -2617,28 +2624,40 @@ namespace UnityEngine.Tests
             using (TestRelease.Pin(TestRelease.Unmeasured))
                 Assert.False(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
 
-            // Open LoadPrefabContents session must block disk reload so s_StaleSince stays set
-            // and PrefabContents.Save refuses loudly instead of overwriting with stale contents.
-            var contentsRoot = PrefabContents.Load(depFile, depFile.Path);
+            // Under unmeasured release, open LoadPrefabContents blocks disk reload so s_StaleSince stays
+            // set and PrefabContents.Save refuses loudly.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var contentsRoot = PrefabContents.Load(depFile, depFile.Path);
+                try
+                {
+                    var contents = PrefabContents.Of(contentsRoot);
+                    Assert.False(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+
+                    m_Asset.GetComponent<PrefabTestHolder>().count = 91;
+                    Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+                    Assert.NotNull(PrefabAssets.Refusal(depFile));
+
+                    contentsRoot.GetComponent<PrefabTestHolder>().count = 55;
+                    var warnings = CaptureWarnings(() => Assert.False(PrefabContents.Save(contents)));
+                    Assert.Contains(warnings, w => w.Contains("is not saved"));
+                    Assert.Equal(beforeDep, TextOf(depFile));
+                }
+                finally
+                {
+                    PrefabContents.Unload(contentsRoot);
+                }
+            }
+            // On measured 6000.0, open LoadPrefabContents stays reloadable and saves cleanly after base save.
+            var openRoot = PrefabContents.Load(depFile, depFile.Path);
             try
             {
-                var contents = PrefabContents.Of(contentsRoot);
-                Assert.False(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
-
-                m_Asset.GetComponent<PrefabTestHolder>().count = 91;
-                Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
-                Assert.NotNull(PrefabAssets.Refusal(depFile));
-
-                contentsRoot.GetComponent<PrefabTestHolder>().count = 55;
-                var warnings = CaptureWarnings(() => Assert.False(PrefabContents.Save(contents)));
-                Assert.Contains(warnings, w => w.Contains("is not saved"));
-                Assert.Equal(beforeDep, TextOf(depFile));
+                Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
             }
             finally
             {
-                PrefabContents.Unload(contentsRoot);
+                PrefabContents.Unload(openRoot);
             }
-            Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
         }
 
         /// <summary>R2 #3, R3 #4, R4 #1 &amp; #2 regressions: PrefabInstances.Merge reparents existing
@@ -3030,6 +3049,186 @@ namespace UnityEngine.Tests
             CanvasSystem.MarkLayoutDirty(canvas);
             Assert.Equal(0, spy.Count);
             Assert.False(EditorUtility.IsDirty(canvasRt));
+        }
+
+        /// <summary>Structural prefab saves on 6000.0 (tests/projects/prefabstructuralsaves):
+        /// variants with nested instances (ordered stripped docs), non-recursive in-session removed
+        /// GameObjects + revert, missing-prefab ArgumentException vs in-session deleted Regular
+        /// fallback, and cyclic nesting refusal.</summary>
+        [Fact]
+        public void VariantWithNestedInstanceRemovedGameObjectsMissingAndCyclicChecks()
+        {
+            // 1. Variant holding an added nested prefab instance: 2 PrefabInstances, stripped stand-ins
+            // immediately following their own PrefabInstance, and m_AddedGameObjects entry.
+            var outer = Instance();
+            var inner = Instance();
+            inner.transform.SetParent(outer.transform, false);
+            var nestedDocs = UnityYamlText.Parse(PrefabAssets.NewPrefabText("Assets/VarWithNested.prefab", outer));
+            var pis = nestedDocs.FindAll(d => d.ClassName == "PrefabInstance");
+            Assert.Equal(2, pis.Count);
+            long currentPi = 0;
+            foreach (var d in nestedDocs)
+            {
+                if (d.ClassName == "PrefabInstance") currentPi = d.FileId;
+                else if (d.Header.EndsWith(" stripped", StringComparison.Ordinal))
+                    Assert.Equal(currentPi, SceneFiles.ParseFileId(d.Body.Get("m_PrefabInstance")));
+            }
+            var outerPi = pis.Find(p => p.Body.Get("m_Modification").Get("m_AddedGameObjects").Items.Count == 1);
+            Assert.NotNull(outerPi);
+
+            // 2. Removed GameObject in-session (with grandchild): non-recursive m_RemovedGameObjects,
+            // HasPrefabInstanceAnyOverrides flips false -> true, and RevertPrefabInstance restores it.
+            using (ObjectRegistry.AsAssets())
+                AssetObject("Grand", m_AssetPart.transform, 210);
+            Assert.True(PrefabAssets.Save(m_File));
+            var remInst = Instance();
+            Assert.False(PrefabUtility.HasPrefabInstanceAnyOverrides(remInst, false));
+            Object.DestroyImmediate(remInst.transform.Find("Part").gameObject);
+            Assert.True(PrefabUtility.HasPrefabInstanceAnyOverrides(remInst, false));
+            var remDocs = UnityYamlText.Parse(PrefabAssets.NewPrefabText("Assets/VarRemoved.prefab", remInst));
+            var remPi = Assert.Single(remDocs, d => d.ClassName == "PrefabInstance");
+            var remList = remPi.Body.Get("m_Modification").Get("m_RemovedGameObjects").Items;
+            var remEntry = Assert.Single(remList);
+            Assert.Equal("{fileID: 200, guid: " + m_Guid + ", type: 3}", remEntry.Raw);
+            PrefabUtility.RevertPrefabInstance(remInst, InteractionMode.AutomatedAction);
+            Assert.NotNull(remInst.transform.Find("Part/Grand"));
+            Assert.Empty(PrefabLinks.Of(remInst).Instance.RemovedGameObjectRefs);
+
+            // 3. Missing-prefab loaded without scene backup throws ArgumentException; in-session deleted
+            // live instance writes as a Regular prefab (0 PrefabInstance documents).
+            var missingBackup = Instance();
+            PrefabLinks.Of(missingBackup).Instance.SourceMissing = true;
+            const string ExpectedMissing = "Can't save Prefab instance with missing asset and scene backup as a Prefab. You may unpack the instance and save the unpacked GameObjects as a Prefab.";
+            Assert.Equal(ExpectedMissing,
+                Assert.Throws<ArgumentException>(() => PrefabUtility.SaveAsPrefabAsset(missingBackup, "Assets/NoBackup1.prefab")).Message);
+            Assert.Equal(ExpectedMissing,
+                Assert.Throws<ArgumentException>(() => PrefabUtility.SaveAsPrefabAssetAndConnect(missingBackup, "Assets/NoBackup2.prefab", InteractionMode.AutomatedAction)).Message);
+            Assert.False(File.Exists(Path.Combine(m_Project, "Assets/NoBackup1.prefab")));
+            Assert.False(File.Exists(Path.Combine(m_Project, "Assets/NoBackup2.prefab")));
+
+            var deletedLive = Instance();
+            PrefabLinks.Of(deletedLive).Instance.SourceGuid = Guid.NewGuid().ToString("N");
+            var flatDocs = UnityYamlText.Parse(PrefabAssets.NewPrefabText("Assets/FromDeleted.prefab", deletedLive));
+            Assert.DoesNotContain(flatDocs, d => d.ClassName == "PrefabInstance");
+            Assert.Contains(flatDocs, d => d.ClassName == "GameObject" && d.Body.Get("m_Name").Text == "FromDeleted");
+
+            // 4. Cyclic nesting: saving a plain hierarchy holding an instance of AssetPath over AssetPath throws.
+            var cyclicWrap = new GameObject("CyclicWrap");
+            m_Made.Add(cyclicWrap);
+            Instance().transform.SetParent(cyclicWrap.transform, false);
+            Assert.Equal("Cyclic nesting detected",
+                Assert.Throws<ArgumentException>(() => PrefabUtility.SaveAsPrefabAsset(cyclicWrap, AssetPath)).Message);
+        }
+
+        /// <summary>SaveAsPrefabAssetAndConnect over an existing prefab preserves matched child fileIDs
+        /// (keeping other scene instances' overrides on matched children), retains external scene
+        /// references as overrides on the connected root, and emits UserAction vs AutomatedAction
+        /// ObjectChangeEvents (tests/projects/prefabstructuralsaves).</summary>
+        [Fact]
+        public void SaveAsPrefabAssetAndConnectOverExistingPreservesOverridesAndEvents()
+        {
+            var other = Instance();
+            other.name = "OtherInst";
+            other.transform.Find("Part").GetComponent<BoxCollider>().size = new Vector3(9f, 9f, 9f);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(other.transform.Find("Part").GetComponent<BoxCollider>());
+
+            var outside = new GameObject("Outside");
+            m_Made.Add(outside);
+            var replace = new GameObject("ReplaceRoot");
+            m_Made.Add(replace);
+            var repHolder = replace.AddComponent<PrefabTestHolder>();
+            repHolder.count = 200;
+            repHolder.link = outside.transform;
+            var repPart = new GameObject("Part");
+            repPart.transform.SetParent(replace.transform, false);
+            repPart.AddComponent<BoxCollider>().size = new Vector3(4f, 5f, 6f);
+            var repExtra = new GameObject("ExtraChild");
+            repExtra.transform.SetParent(replace.transform, false);
+
+            var events = new List<ObjectChangeKind>();
+            void OnChanges(ref ObjectChangeEventStream stream)
+            {
+                for (int i = 0; i < stream.length; i++) events.Add(stream.GetEventType(i));
+            }
+            var updated = new List<GameObject>();
+            void OnUpdated(GameObject go) => updated.Add(go);
+
+            ObjectChangeEvents.Publish();
+            ObjectChangeEvents.changesPublished += OnChanges;
+            PrefabUtility.prefabInstanceUpdated += OnUpdated;
+            try
+            {
+                var saved = PrefabUtility.SaveAsPrefabAssetAndConnect(replace, AssetPath, InteractionMode.UserAction, out bool ok);
+                ObjectChangeEvents.Publish();
+                Assert.True(ok);
+                Assert.Same(m_Asset, saved);
+                Assert.True(PrefabUtility.IsOutermostPrefabInstanceRoot(replace));
+                Assert.Same(outside.transform, replace.GetComponent<PrefabTestHolder>().link);
+                Assert.True(m_Asset.GetComponent<PrefabTestHolder>().link == null);
+                Assert.Equal(200, other.GetComponent<PrefabTestHolder>().count);
+                Assert.Equal(new Vector3(9f, 9f, 9f), other.transform.Find("Part").GetComponent<BoxCollider>().size);
+                Assert.NotNull(other.transform.Find("ExtraChild"));
+                Assert.Contains(other, updated);
+                Assert.Contains(replace, updated);
+                Assert.Equal(new[] { ObjectChangeKind.ChangeGameObjectStructureHierarchy, ObjectChangeKind.UpdatePrefabInstances, ObjectChangeKind.CreateAssetObject }, events);
+
+                // AutomatedAction control: emits UpdatePrefabInstances only.
+                events.Clear();
+                var ownInst = Instance();
+                ownInst.GetComponent<PrefabTestHolder>().count = 250;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(ownInst.GetComponent<PrefabTestHolder>());
+                PrefabUtility.SaveAsPrefabAssetAndConnect(ownInst, AssetPath, InteractionMode.AutomatedAction, out bool okAuto);
+                ObjectChangeEvents.Publish();
+                Assert.True(okAuto);
+                Assert.Equal(250, m_Asset.GetComponent<PrefabTestHolder>().count);
+                Assert.Equal(new[] { ObjectChangeKind.UpdatePrefabInstances }, events);
+            }
+            finally
+            {
+                ObjectChangeEvents.changesPublished -= OnChanges;
+                PrefabUtility.prefabInstanceUpdated -= OnUpdated;
+            }
+        }
+
+        /// <summary>Saving a base prefab while a dependent's LoadPrefabContents is open merges both
+        /// field edits and newly added components into the open preview-scene contents, preserves
+        /// overrides, and allows saving the contents cleanly afterwards (tests/projects/prefabstructuralsaves).</summary>
+        [Fact]
+        public void OpenLoadPrefabContentsReceivesAddedBaseComponentsAndSavesCleanly()
+        {
+            var (depFile, depRoot) = Dependent(NewDependentFile("OpenMergeDep"), m_File, m_Asset, null, 7400);
+            Loaded(depFile);
+            var contentsRoot = PrefabContents.Load(depFile, depFile.Path);
+            try
+            {
+                contentsRoot.GetComponent<PrefabTestHolder>().label = "keptOverride";
+                PrefabUtility.RecordPrefabInstancePropertyModifications(contentsRoot.GetComponent<PrefabTestHolder>());
+
+                m_Asset.GetComponent<PrefabTestHolder>().count = 77;
+                m_Asset.AddComponent<SphereCollider>().radius = 5f;
+                var updated = new List<GameObject>();
+                void OnUpdated(GameObject go) => updated.Add(go);
+                PrefabUtility.prefabInstanceUpdated += OnUpdated;
+                try
+                {
+                    Assert.NotNull(PrefabUtility.SavePrefabAsset(m_Asset));
+                }
+                finally
+                {
+                    PrefabUtility.prefabInstanceUpdated -= OnUpdated;
+                }
+
+                Assert.Contains(contentsRoot, updated);
+                Assert.Equal(77, contentsRoot.GetComponent<PrefabTestHolder>().count);
+                Assert.Equal("keptOverride", contentsRoot.GetComponent<PrefabTestHolder>().label);
+                Assert.NotNull(contentsRoot.GetComponent<SphereCollider>());
+                Assert.Equal(5f, contentsRoot.GetComponent<SphereCollider>().radius);
+                Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+            }
+            finally
+            {
+                PrefabContents.Unload(contentsRoot);
+            }
         }
     }
 }

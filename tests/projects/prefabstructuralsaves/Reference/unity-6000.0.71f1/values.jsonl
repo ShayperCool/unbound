@@ -1,0 +1,22 @@
+{"k":"nested.varAdded.asset","v":"ok=True|type=Variant|srcStillBaseA=Assets/Probe/BaseA.prefab|yaml=pi=2|go=0|stripped=2|orderOk=True|addedEntries=1"}
+{"k":"nested.varAdded.roundtrip","v":"count=10|hasInner=True|innerCount=20|innerPos=(3,4,5)"}
+{"k":"nested.plainWrap","v":"ok=True|type=Regular|yaml=pi=2|go=1|stripped=2|orderOk=True|addedEntries=1|innerCount=20|innerPos=(3,4,5)"}
+{"k":"nested.varOfOuter","v":"ok=True|type=Variant|yaml=pi=1|go=0|stripped=0|orderOk=True|addedEntries=0|innerCount=55"}
+{"k":"removed.inSession","v":"ok=True|type=Variant|ovBefore=False|ovAfter=True|removedCount=1|hasParent=True|hasGrand=False|instChildren=0"}
+{"k":"removed.fromDisk","v":"ok=True|type=Variant|removedCount=1|hasParent=True|afterBaseSaveHasParent=False|afterBaseSaveHasSibling=True"}
+{"k":"missing.inSessionDeleted","v":"statusBefore=MissingAsset|saveOk=True|saveType=Regular|saveCount=33|statusAfterSave=MissingAsset|connOk=True|connType=Regular|connStatus=Connected|connSrc=Assets/Probe/FromDeletedConn.prefab|updated=TempMiss"}
+{"k":"missing.loadedNoBackup","v":"status=MissingAsset|saveExc=ArgumentException: Can't save Prefab instance with missing asset and scene backup as a Prefab. You may unpack the instance and save the unpacked GameObjects as a Prefab.|connExc=ArgumentException: Can't save Prefab instance with missing asset and scene backup as a Prefab. You may unpack the instance and save the unpacked GameObjects as a Prefab.|wrote1=False|wrote2=False"}
+{"k":"overwrite.connectPlainOverExisting","v":"ok=True|sameAsset=True|plainSrc=Assets/Probe/ExistTarget.prefab|plainName=ReplaceRoot|plainPos=(2,3,4)|plainTargetKept=True|assetTargetNull=True|otherCount=200|otherKeepSize=(9,9,9)|otherHasExtra=True|varCount=200|varLabel=varLabel|updated=OtherInst,ReplaceRoot|events=ChangeGameObjectStructureHierarchy,UpdatePrefabInstances,CreateAssetObject"}
+{"k":"overwrite.connectInstNewUser","v":"ok=True|type=Variant|src=Assets/Probe/ConnVarUser.prefab|name=InstConnUser|pos=(7,8,9)|addedComps=0|updated=InstConnUser|events=ChangeGameObjectStructureHierarchy,UpdatePrefabInstances,CreateAssetObject"}
+{"k":"overwrite.connectInstNewAuto","v":"ok=True|type=Variant|src=Assets/Probe/ConnVarAuto.prefab|updated=InstConnAuto|events=UpdatePrefabInstances"}
+{"k":"overwrite.instOverOwnRegular","v":"ok=True|sameAsset=True|type=Regular|baseCount=88|peerCount=88|peerSphere=True|instAddedComps=0"}
+{"k":"overwrite.instOverOwnVariant","v":"ok=True|sameAsset=True|type=Variant|count=12|instSrc=Assets/Probe/VarOwn.prefab|events=UpdatePrefabInstances"}
+{"k":"overwrite.instOverOther","v":"saveOk=True|saveType=Variant|saveCount=95|srcAfterSave=Assets/Probe/BaseA.prefab|connOk=True|connType=Variant|connCount=95|srcAfterConn=Assets/Probe/OtherExist2.prefab"}
+{"k":"overwrite.plainOverVariant","v":"ok=True|type=Regular|sceneInstCount=777|plainSrc=Assets/Probe/VarToReplace.prefab|events=UpdatePrefabInstances"}
+{"k":"overwrite.contentsRegular","v":"sameOk=True|sameCount=444|isInstSame=True|newOk=True|newSrc=Assets/Probe/ContentsConnNew.prefab|otherOk=True|otherCount=444"}
+{"k":"overwrite.contentsVariant","v":"copyOk=True|copyType=Variant|copyCount=22|connOk=True|connType=Variant|connSrc=Assets/Probe/VarContentsConn.prefab"}
+{"k":"overwrite.persistentAsset","v":"ok=True|type=Regular|count=444"}
+{"k":"overwrite.cyclic","v":"exc=ArgumentException: Cyclic nesting detected|ctrlOk=True|ctrlType=Regular"}
+{"k":"openContents.afterBaseSave","v":"ok=True|updated=Base3,Var3|outer3Asset=20/b3_saved/sphere=True|var3Asset=20/b3_saved/sphere=True|outer3ContentsRoot=101|outer3ContentsNested=20/outer3_override/sphere=True|var3Contents=20/var3_override/sphere=True"}
+{"k":"openContents.resave","v":"outer3Ok=True|outer3Root=101|outer3Nested=20/outer3_override/sphere=True|var3Ok=True|var3=20/var3_override/sphere=True"}
+{"k":"complete","v":true}

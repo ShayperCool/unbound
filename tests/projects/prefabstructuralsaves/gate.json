@@ -1,0 +1,21 @@
+{
+  "commands": [
+    "python3 tests/projects/prefabstructuralsaves/run.py gate"
+  ],
+  "summary": "prefabstructuralsaves: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/PrefabAssets.cs",
+    "managed/UnityEngine/Editor/PrefabInstances.cs",
+    "managed/UnityEngine/Editor/PrefabUtility.cs",
+    "managed/UnityEngine/Editor/PrefabWrites.cs",
+    "managed/UnityEngine/Editor/SceneFiles.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Instantiation.cs",
+    "managed/UnityEngine/Runtime/PrefabLinks.cs",
+    "managed/UnityEngine/Runtime/SceneRegistry.cs",
+    "tests/projects/fileutildelete/Assets/Scenes/",
+    "tests/projects/fileutildelete/ProjectSettings/",
+    "tests/projects/scenesave/Packages/"
+  ]
+}
