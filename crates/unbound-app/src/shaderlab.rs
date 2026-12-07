@@ -3428,10 +3428,12 @@ mod tests {
             SubShader { \
             Pass { Name \"Terrain\" HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } \
             Pass { Name \"MeshFallback\" HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } } }";
-        let lab = ShaderLab::parse(geom).unwrap();
-        assert!(!lab.subshaders[0].unsupported);
-        assert!(!lab.subshaders[0].uses_unsupported_stage());
-        assert_eq!(names(&lab), vec!["Terrain", "Mesh"]);
+        for renderer in ["glcore", "vulkan"] {
+            let lab = ShaderLab::parse_file_for(geom, Path::new(""), renderer).unwrap();
+            assert!(!lab.subshaders[0].unsupported);
+            assert!(!lab.subshaders[0].uses_unsupported_stage());
+            assert_eq!(names(&lab), vec!["Terrain", "Mesh"]);
+        }
         let lab_metal = ShaderLab::parse_file_for(geom, Path::new(""), "metal").unwrap();
         assert!(!lab_metal.subshaders[0].unsupported);
         assert!(lab_metal.subshaders[0].uses_unsupported_stage());
