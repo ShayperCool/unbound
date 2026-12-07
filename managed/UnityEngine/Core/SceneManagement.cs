@@ -52,7 +52,9 @@ namespace UnityEngine.SceneManagement
         public bool isLoaded => IsLoadedData(Data);
 
         internal static bool IsLoadedData(SceneData data) =>
-            data != null && data.IsLoaded && data.LoadingState != LoadingState.Loading && !SceneRegistry.IsTeardownClosing(data);
+            data != null && data.IsLoaded && data.LoadingState != LoadingState.Loading
+            && !(Compat.LightProbesRuntimeMeasured && data.LoadingState == LoadingState.Unloading)
+            && !SceneRegistry.IsTeardownClosing(data);
         /// <summary>The GUID of the scene's asset (what URP's probe volume system finds a scene's
         /// baking set by); 32 zeros for a scene without one (made at runtime, DontDestroyOnLoad,
         /// invalid). Matches the Unity 6000.0.71f1 Editor, tests/projects/sceneguid.</summary>
@@ -204,7 +206,7 @@ namespace UnityEngine.SceneManagement
         {
             var data = scene.Data;
             if (data == null) throw new ArgumentException("SceneManager.SetActiveScene failed; invalid scene");
-            if (!data.IsLoaded)
+            if (!data.IsLoaded || (Compat.LightProbesRuntimeMeasured && data.LoadingState == Scene.LoadingState.Unloading))
                 throw new ArgumentException("SceneManager.SetActiveScene failed; scene is not loaded and therefore cannot be set active");
             var previous = GetActiveScene();
             SceneRegistry.Active = data;
@@ -464,6 +466,10 @@ namespace UnityEngine.SceneManagement
         /// integrated yet: pending, held at 0.9 for allowSceneActivation, or being loaded; in
         /// request order.</summary>
         static readonly List<SceneData> s_Requested = new List<SceneData>();
+        /// <summary>Standalone scenes currently firing unload callbacks (needsRetetrahedralization
+        /// and sceneUnloaded) before Forget removes them: kept in Listed at their prior slot under
+        /// Unity 6000.0 (measured: tests/projects/lightprobes Reference lifecycle.jsonl rows 12-13).</summary>
+        static readonly List<(SceneData Scene, int Index)> s_UnloadingListed = new List<(SceneData, int)>();
 
         /// <summary>
         /// The scenes SceneManager lists (sceneCount, GetSceneAt, loadedSceneCount), in order. This
@@ -483,7 +489,7 @@ namespace UnityEngine.SceneManagement
         internal static IReadOnlyList<SceneData> Listed()
         {
             var teardown = SceneRegistry.Teardown;
-            if (teardown == null && s_Requested.Count == 0) return SceneRegistry.Loaded;
+            if (teardown == null && s_Requested.Count == 0 && s_UnloadingListed.Count == 0) return SceneRegistry.Loaded;
             var list = new List<SceneData>();
             void Add(SceneData scene)
             {
@@ -492,6 +498,12 @@ namespace UnityEngine.SceneManagement
             if (teardown == null)
             {
                 foreach (var scene in SceneRegistry.Loaded) Add(scene);
+                for (int i = s_UnloadingListed.Count - 1; i >= 0; i--)
+                {
+                    var (scene, index) = s_UnloadingListed[i];
+                    if (scene != null && !list.Contains(scene) && SceneRegistry.PublicScene(scene.Handle) != null)
+                        list.Insert(Math.Clamp(index, 0, list.Count), scene);
+                }
                 foreach (var scene in s_Requested) Add(scene);
                 return list;
             }
@@ -639,6 +651,7 @@ namespace UnityEngine.SceneManagement
         {
             s_Operations.Clear();
             s_Requested.Clear();
+            s_UnloadingListed.Clear();
         }
 
         internal static void PreparePending() => s_Operations.Prepare(Time.frameCount);
@@ -1018,14 +1031,22 @@ namespace UnityEngine.SceneManagement
         {
             int count = 0;
             for (int i = 0; i < SceneRegistry.Loaded.Count; i++)
-                if (SceneRegistry.Loaded[i].IsLoaded) count++;
+            {
+                var s = SceneRegistry.Loaded[i];
+                if (s.IsLoaded && !(Compat.LightProbesRuntimeMeasured && s.LoadingState == Scene.LoadingState.Unloading))
+                    count++;
+            }
             return count;
         }
 
-        static SceneData FirstLoadedScene()
+        static SceneData FirstLoadedScene(SceneData excluding = null)
         {
             for (int i = 0; i < SceneRegistry.Loaded.Count; i++)
-                if (SceneRegistry.Loaded[i].IsLoaded) return SceneRegistry.Loaded[i];
+            {
+                var s = SceneRegistry.Loaded[i];
+                if (s != excluding && s.IsLoaded && !(Compat.LightProbesRuntimeMeasured && s.LoadingState == Scene.LoadingState.Unloading))
+                    return s;
+            }
             return null;
         }
 
@@ -1044,7 +1065,12 @@ namespace UnityEngine.SceneManagement
         internal static AsyncOperation Unload(SceneData data, bool asynchronously = false)
         {
             Unbound.Runtime.Trace.Scenes($"unload scene '{data?.Name}'");
-            if (data == null || !data.IsLoaded)
+            if (data == null)
+                throw new ArgumentException("Scene to unload is invalid");
+            if (asynchronously && Compat.LightProbesRuntimeMeasured
+                && (data.LoadingState == Scene.LoadingState.Unloading || data.LoadingState == Scene.LoadingState.Loading))
+                return null;
+            if (!data.IsLoaded)
                 throw new ArgumentException("Scene to unload is invalid");
             if (LoadedSceneCount() <= 1)
             {
@@ -1053,10 +1079,30 @@ namespace UnityEngine.SceneManagement
             }
             if (asynchronously && Compat.DestroyPhasesMeasured)
             {
+                if (Compat.LightProbesRuntimeMeasured)
+                {
+                    if (SceneRegistry.Active == data)
+                    {
+                        var nextActive = FirstLoadedScene(excluding: data);
+                        if (nextActive == null)
+                        {
+                            Debug.LogWarning("Unloading the last loaded scene is not supported.");
+                            return null;
+                        }
+                        SceneRegistry.Active = nextActive;
+                        SceneManager.Internal_ActiveSceneChanged(new Scene(data.Handle), new Scene(nextActive.Handle));
+                    }
+                    // Mark Unloading immediately so isLoaded is false and loadedSceneCount
+                    // decrements as soon as UnloadSceneAsync returns, while the scene remains valid
+                    // and listed until teardown finishes (matches Unity 6000.0.71f1,
+                    // tests/projects/lightprobes Reference lifecycle.jsonl row 11).
+                    data.LoadingState = Scene.LoadingState.Unloading;
+                }
                 var operation = new AsyncOperation();
                 s_Operations.Enqueue(operation, data, () => {
                     if (!data.IsLoaded) return;
-                    if (LoadedSceneCount() > 1) FinishUnload(data);
+                    int minRemaining = Compat.LightProbesRuntimeMeasured ? 1 : 2;
+                    if (LoadedSceneCount() >= minRemaining) FinishUnload(data);
                     else Debug.LogWarning("Unloading the last loaded scene is not supported.");
                 }, SceneOperationQueue.Kind.Unload, async: true, frame: Time.frameCount);
                 return operation;
@@ -1067,7 +1113,7 @@ namespace UnityEngine.SceneManagement
 
         static void FinishUnload(SceneData data)
         {
-            UnloadNow(data);
+            UnloadNow(data, keepListedDuringCallbacks: Compat.LightProbesRuntimeMeasured);
             if (SceneRegistry.Active == data || SceneRegistry.Active == null || !SceneRegistry.Active.IsLoaded)
                 SceneRegistry.Active = FirstLoadedScene();
         }
@@ -1082,7 +1128,7 @@ namespace UnityEngine.SceneManagement
         /// <param name="objectsDestroyed">Called once the scene's objects are destroyed, before its
         /// probes leave the loaded set and its sceneUnloaded: a SceneManager Single load's light
         /// probe reset (UnloadForSingleLoad).</param>
-        static void UnloadNow(SceneData data, bool keepDontSave = false, bool activeThroughUnloaded = false, Action objectsDestroyed = null)
+        static void UnloadNow(SceneData data, bool keepDontSave = false, bool activeThroughUnloaded = false, Action objectsDestroyed = null, bool keepListedDuringCallbacks = false)
         {
             data.LoadingState = Scene.LoadingState.Unloading;
             foreach (var root in data.Roots.ToArray())
@@ -1102,7 +1148,10 @@ namespace UnityEngine.SceneManagement
             Unbound.Runtime.SceneNavMesh.SceneUnloaded(data.Handle.Value);
             data.IsLoaded = false;
             data.LoadingState = Scene.LoadingState.NotLoaded;
+            int loadedIndex = SceneRegistry.Loaded.IndexOf(data);
             SceneRegistry.Loaded.Remove(data);
+            bool keepListed = keepListedDuringCallbacks && !activeThroughUnloaded && loadedIndex >= 0;
+            if (keepListed) s_UnloadingListed.Add((data, loadedIndex));
             bool keepActive = activeThroughUnloaded && SceneRegistry.Active == data;
             if (SceneRegistry.Active == data && !keepActive) SceneRegistry.Active = null;
             // Its probes leave the loaded set, raising needsRetetrahedralization before sceneUnloaded
@@ -1124,6 +1173,9 @@ namespace UnityEngine.SceneManagement
             }
             finally
             {
+                if (keepListed)
+                    for (int i = s_UnloadingListed.Count - 1; i >= 0; i--)
+                        if (s_UnloadingListed[i].Scene == data) { s_UnloadingListed.RemoveAt(i); break; }
                 // The kept active scene is cleared once its handlers have run (also when one
                 // threw), unless a handler made another scene active.
                 if (keepActive && SceneRegistry.Active == data) SceneRegistry.Active = null;
