@@ -38,7 +38,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 79;
+pub const FORMAT_VERSION: u32 = 80;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -1767,7 +1767,9 @@ const COARSE_FWIDTH: &str = "fwidth(x) (abs(ddx_coarse(x)) + abs(ddy_coarse(x)))
 /// (`GraphicsDevice::subpass_inputs`): Unbound reads each as its input attachment's texture,
 /// `_UnityFBInput<idx>` at the fragment's pixel, as the Core RP library declares them where
 /// there are no subpass inputs. The render pass binds input `idx` of a subpass there
-/// (`RenderPasses` on the managed side).
+/// (`RenderPasses` on the managed side). The `_X_` macros from `TextureXR.hlsl` and URP's
+/// `Core.hlsl` delegate to the same 2D definitions so Metal's fallback does not declare a
+/// `Texture2DMSArray` and `LOAD_FRAMEBUFFER_INPUT_X_MS` passes its coordinate argument through.
 const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
     "FRAMEBUFFER_INPUT_FLOAT(idx) TEXTURE2D_FLOAT(_UnityFBInput##idx); float4 _UnityFBInput##idx##_TexelSize",
     "FRAMEBUFFER_INPUT_HALF(idx) TEXTURE2D_HALF(_UnityFBInput##idx); float4 _UnityFBInput##idx##_TexelSize",
@@ -1779,6 +1781,17 @@ const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
     "FRAMEBUFFER_INPUT_INT_MS(idx) Texture2DMS<int4> _UnityFBInput##idx; float4 _UnityFBInput##idx##_TexelSize",
     "FRAMEBUFFER_INPUT_UINT_MS(idx) Texture2DMS<uint4> _UnityFBInput##idx; float4 _UnityFBInput##idx##_TexelSize",
     "LOAD_FRAMEBUFFER_INPUT_MS(idx, sampleIdx, v2fvertexname) _UnityFBInput##idx.Load(uint2(v2fvertexname.xy), sampleIdx)",
+    "FRAMEBUFFER_INPUT_X_FLOAT(idx) FRAMEBUFFER_INPUT_FLOAT(idx)",
+    "FRAMEBUFFER_INPUT_X_HALF(idx) FRAMEBUFFER_INPUT_HALF(idx)",
+    "FRAMEBUFFER_INPUT_X_INT(idx) FRAMEBUFFER_INPUT_INT(idx)",
+    "FRAMEBUFFER_INPUT_X_UINT(idx) FRAMEBUFFER_INPUT_UINT(idx)",
+    "LOAD_FRAMEBUFFER_INPUT_X(idx, v2fvertexname) LOAD_FRAMEBUFFER_INPUT(idx, v2fvertexname)",
+    "LOAD_FRAMEBUFFER_X_INPUT(idx, v2fvertexname) LOAD_FRAMEBUFFER_INPUT(idx, v2fvertexname)",
+    "FRAMEBUFFER_INPUT_X_FLOAT_MS(idx) FRAMEBUFFER_INPUT_FLOAT_MS(idx)",
+    "FRAMEBUFFER_INPUT_X_HALF_MS(idx) FRAMEBUFFER_INPUT_HALF_MS(idx)",
+    "FRAMEBUFFER_INPUT_X_INT_MS(idx) FRAMEBUFFER_INPUT_INT_MS(idx)",
+    "FRAMEBUFFER_INPUT_X_UINT_MS(idx) FRAMEBUFFER_INPUT_UINT_MS(idx)",
+    "LOAD_FRAMEBUFFER_INPUT_X_MS(idx, sampleIdx, v2fvertexname) LOAD_FRAMEBUFFER_INPUT_MS(idx, sampleIdx, v2fvertexname)",
 ];
 
 /// Expanded HLSL rewritten where FXC is more lenient than glslang: overloads that differ only in
@@ -5225,6 +5238,105 @@ half4 frag(v2f i) : SV_Target { return UNITY_READ_FRAMEBUFFER_INPUT(0, i.pos) * 
             "{:?}",
             c.textures
         );
+    }
+
+    /// `FRAMEBUFFER_INPUT_X_*_MS` and `LOAD_FRAMEBUFFER_INPUT_X_MS` (CoreCopy pass 1) compile on
+    /// Metal (with and without `UNITY_NEEDS_RENDERPASS_FBFETCH_FALLBACK`) and Vulkan, binding a
+    /// 2D multisampled `_UnityFBInput0` instead of `Texture2DMSArray` or leaking an undeclared
+    /// `v2fname` identifier; macro-defined indices like `GBUFFER0` still expand before pasting.
+    #[test]
+    fn framebuffer_input_x_msaa_and_macro_index_compile() {
+        let source_ms = r#"
+#pragma vertex Vert
+#pragma fragment CopyFragMS
+#pragma target 4.5
+#pragma require msaatex
+#define TEXTURE2D_FLOAT(name) Texture2D<float4> name
+#define TEXTURE2D_HALF(name) Texture2D<half4> name
+#if defined(SHADER_API_METAL) && defined(UNITY_NEEDS_RENDERPASS_FBFETCH_FALLBACK)
+#define FRAMEBUFFER_INPUT_X_FLOAT_MS(idx) Texture2DMSArray<float4> _UnityFBInput##idx;
+#define LOAD_FRAMEBUFFER_INPUT_X_MS(idx, sampleIdx, v2fname) _UnityFBInput##idx.Load(uint3(uint2(v2fname.xy), 0), sampleIdx)
+#else
+#define FRAMEBUFFER_INPUT_X_FLOAT_MS(idx) FRAMEBUFFER_INPUT_FLOAT_MS(idx)
+#define LOAD_FRAMEBUFFER_INPUT_X_MS(idx, sampleIdx, v2fvertexname) LOAD_FRAMEBUFFER_INPUT_MS(idx, sampleIdx, v2fname)
+#endif
+FRAMEBUFFER_INPUT_X_FLOAT_MS(0);
+struct Varyings { float4 positionCS : SV_POSITION; };
+Varyings Vert(uint vertexID : SV_VertexID) {
+    Varyings o;
+    o.positionCS = float4(float(vertexID & 1), float(vertexID >> 1), 0, 1);
+    return o;
+}
+float4 CopyFragMS(Varyings input, uint sampleID : SV_SampleIndex) : SV_Target0 {
+    return LOAD_FRAMEBUFFER_INPUT_X_MS(0, sampleID, input.positionCS.xy);
+}
+"#;
+        for (device, fallback) in [
+            (unbound_graphics::GraphicsDevice::Metal, true),
+            (unbound_graphics::GraphicsDevice::Metal, false),
+            (unbound_graphics::GraphicsDevice::Vulkan, false),
+        ] {
+            let mut defines: Vec<String> = DESKTOP_DEFINES.iter().map(|d| d.to_string()).collect();
+            if fallback {
+                defines.push("UNITY_NEEDS_RENDERPASS_FBFETCH_FALLBACK".into());
+            }
+            let mut compiler = ShaderCompiler::new(Settings {
+                unity_version: 6000071,
+                platform_defines: defines,
+                device,
+                ..Default::default()
+            })
+            .unwrap();
+            let compiled = compiler
+                .compile(&program(source_ms, false), &[], false)
+                .unwrap_or_else(|e| panic!("device={device:?} fallback={fallback}: {e:#}"));
+            let idx = compiled
+                .textures
+                .iter()
+                .position(|n| n == "_UnityFBInput0")
+                .expect("binds _UnityFBInput0");
+            assert!(compiled.texture_slots[idx].multisampled);
+            assert_eq!(compiled.texture_dims[idx], TextureDim::D2);
+            assert!(compiled.fragment.contains("texture_multisampled_2d<f32>"));
+        }
+
+        // Macro-defined slot index (like URP's `#define GBUFFER0 0`) expands before `##` pasting.
+        let source_gbuffer = r#"
+#pragma vertex Vert
+#pragma fragment Frag
+#define TEXTURE2D_HALF(name) Texture2D<half4> name
+#define GBUFFER0 0
+#undef FRAMEBUFFER_INPUT_X_HALF
+#define FRAMEBUFFER_INPUT_X_HALF(idx) Texture2DArray<half4> _UnityFBInput##idx;
+#define LOAD_FRAMEBUFFER_X_INPUT(idx, v2fname) _UnityFBInput##idx.Load(uint4(v2fname.xy, 0, 0))
+FRAMEBUFFER_INPUT_X_HALF(GBUFFER0);
+struct Varyings { float4 positionCS : SV_POSITION; };
+Varyings Vert(uint vertexID : SV_VertexID) {
+    Varyings o;
+    o.positionCS = float4(0, 0, 0, 1);
+    return o;
+}
+half4 Frag(Varyings input) : SV_Target0 {
+    return LOAD_FRAMEBUFFER_X_INPUT(GBUFFER0, input.positionCS.xy);
+}
+"#;
+        let mut compiler = ShaderCompiler::new(Settings {
+            unity_version: 6000071,
+            platform_defines: DESKTOP_DEFINES.iter().map(|d| d.to_string()).collect(),
+            device: unbound_graphics::GraphicsDevice::Metal,
+            ..Default::default()
+        })
+        .unwrap();
+        let compiled = compiler
+            .compile(&program(source_gbuffer, false), &[], false)
+            .unwrap();
+        let idx = compiled
+            .textures
+            .iter()
+            .position(|n| n == "_UnityFBInput0")
+            .expect("expands GBUFFER0 to _UnityFBInput0");
+        assert!(!compiled.texture_slots[idx].multisampled);
+        assert_eq!(compiled.texture_dims[idx], TextureDim::D2);
     }
 
     /// On Metal with Unity's includes every program names its color targets `CoLoR`
