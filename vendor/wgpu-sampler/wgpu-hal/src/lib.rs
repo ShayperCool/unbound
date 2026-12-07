@@ -2245,6 +2245,7 @@ pub struct TextureViewDescriptor<'a> {
     pub dimension: wgt::TextureViewDimension,
     pub usage: wgt::TextureUses,
     pub range: wgt::ImageSubresourceRange,
+    pub swizzle: TextureViewSwizzle,
 }
 
 #[derive(Clone, Debug)]
@@ -3100,4 +3101,13 @@ pub enum MetalPackedFormat {
     A1bgr5Unorm = 2,
     /// `MTLPixelFormatABGR4Unorm` (4-4-4-4 RGBA).
     Abgr4Unorm = 3,
+}
+
+/// Native channel swizzle for a sampled texture view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureViewSwizzle {
+    #[default]
+    Identity = 0,
+    /// Maps single-channel `R8Unorm` storage to `(0, 0, 0, R)` when sampled.
+    AlphaFromRed = 1,
 }

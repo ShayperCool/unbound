@@ -53,5 +53,7 @@ PATCHES.append('native-layout-gap-rebind.patch')
 PATCHES.append('gl-context-pin.patch')
 # Native 16-bit packed normalized Metal render targets (B5G6R5, A1BGR5, ABGR4).
 PATCHES.append('native-metal-packed-formats.patch')
+# Native sampled texture view channel swizzle (AlphaFromRed for 1-byte R8Unorm Alpha8 storage).
+PATCHES.append('native-texture-swizzle.patch')
 
 if __name__ == '__main__': main()

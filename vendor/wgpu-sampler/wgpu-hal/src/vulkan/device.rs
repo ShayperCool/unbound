@@ -1338,6 +1338,14 @@ impl crate::Device for super::Device {
             .view_type(conv::map_view_dimension(desc.dimension))
             .format(raw_format)
             .subresource_range(subresource_range);
+        if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
+            vk_info = vk_info.components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::ZERO,
+                g: vk::ComponentSwizzle::ZERO,
+                b: vk::ComponentSwizzle::ZERO,
+                a: vk::ComponentSwizzle::R,
+            });
+        }
         let layers =
             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
 

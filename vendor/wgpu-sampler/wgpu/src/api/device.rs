@@ -556,6 +556,15 @@ impl Device {
         false
     }
 
+    /// Whether the backend supports native sampled texture view swizzles (`TextureViewSwizzle`).
+    pub fn supports_texture_view_swizzle(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return device.supports_texture_view_swizzle();
+        }
+        false
+    }
+
     /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
     /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
     #[cfg(wgpu_core)]

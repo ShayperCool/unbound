@@ -1387,6 +1387,28 @@ impl Device {
         false
     }
 
+    pub fn supports_texture_view_swizzle(&self) -> bool {
+        let raw = self.raw().as_any();
+        #[cfg(vulkan)]
+        if raw.downcast_ref::<hal::vulkan::Device>().is_some() {
+            return true;
+        }
+        #[cfg(metal)]
+        if raw.downcast_ref::<hal::metal::Device>().is_some() {
+            return true;
+        }
+        #[cfg(gles)]
+        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
+            return device.supports_texture_view_swizzle();
+        }
+        #[cfg(dx12)]
+        if raw.downcast_ref::<hal::dx12::Device>().is_some() {
+            return true;
+        }
+        let _ = raw;
+        false
+    }
+
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
@@ -1746,6 +1768,7 @@ impl Device {
                                     base_array_layer: array_layer,
                                     array_layer_count: Some(1),
                                 },
+                                swizzle: hal::TextureViewSwizzle::Identity,
                             };
                             clear_views.push(ManuallyDrop::new(
                                 unsafe {
@@ -1854,6 +1877,15 @@ impl Device {
         self: &Arc<Self>,
         texture: &Arc<Texture>,
         desc: &resource::TextureViewDescriptor,
+    ) -> Result<Arc<TextureView>, resource::CreateTextureViewError> {
+        self.create_texture_view_swizzled(texture, desc, hal::TextureViewSwizzle::Identity)
+    }
+
+    pub fn create_texture_view_swizzled(
+        self: &Arc<Self>,
+        texture: &Arc<Texture>,
+        desc: &resource::TextureViewDescriptor,
+        swizzle: hal::TextureViewSwizzle,
     ) -> Result<Arc<TextureView>, resource::CreateTextureViewError> {
         self.check_is_valid()?;
 
@@ -2165,12 +2197,33 @@ impl Device {
             array_layer_count: Some(resolved_array_layer_count),
         };
 
+        if swizzle != hal::TextureViewSwizzle::Identity {
+            let unsupported = !self.supports_texture_view_swizzle()
+                || resolved_format != TextureFormat::R8Unorm
+                || !resolved_usage.contains(wgt::TextureUsages::TEXTURE_BINDING)
+                || resolved_usage.intersects(
+                    wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING,
+                );
+            if unsupported {
+                return Err(resource::CreateTextureViewError::UnsupportedSwizzle(
+                    swizzle,
+                    resolved_format,
+                    resolved_usage,
+                ));
+            }
+        }
+
         let hal_desc = hal::TextureViewDescriptor {
             label: desc.label.to_hal(self.instance_flags),
             format,
             dimension: resolved_dimension,
-            usage,
+            usage: if swizzle != hal::TextureViewSwizzle::Identity {
+                wgt::TextureUses::RESOURCE
+            } else {
+                usage
+            },
             range: resolved_range,
+            swizzle,
         };
 
         let raw = unsafe { self.raw().create_texture_view(texture_raw, &hal_desc) }

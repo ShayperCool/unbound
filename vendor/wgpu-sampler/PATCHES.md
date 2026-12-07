@@ -318,3 +318,26 @@ and all non-Metal backends remain unchanged.
 
 Measured on macOS arm64 Metal against Unity 6000.0.71f1 (`tests/projects/samplerstates` `Packed.*`
 and `tests/projects/textureformats` Metal profiles).
+
+## Native sampled texture view channel swizzle (`native-texture-swizzle.patch`)
+
+Unity `TextureFormat.Alpha8` textures store one 8-bit channel per texel on the GPU (`GL_R8`,
+`VK_FORMAT_R8_UNORM`, `MTLPixelFormatR8Unorm`) and sample as `(0, 0, 0, a)` via hardware view
+swizzle rather than expanding to 4-byte `RGBA8`.
+
+`wgpu-hal` adds `TextureViewSwizzle` (`Identity`, `AlphaFromRed`) to `hal::TextureViewDescriptor`:
+- Vulkan sets `VkImageViewCreateInfo.components = { ZERO, ZERO, ZERO, R }`.
+- OpenGL 4.3+ (`gles` with `glTextureView`) creates a distinct `glTextureView` and sets
+  `GL_TEXTURE_SWIZZLE_R/G/B/A` to `(ZERO, ZERO, ZERO, RED)` (rejecting non-identity swizzles when
+  `glTextureView` is unavailable).
+- Metal enables `MTLTextureUsage::PixelFormatView` on sampled non-attachment/non-storage `R8Unorm`
+  textures and creates the view with `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`
+  using `{ Zero, Zero, Zero, Red }`.
+- DX12 applies `(0, 0, 0, R)` to `D3D12_SHADER_RESOURCE_VIEW_DESC.Shader4ComponentMapping`.
+
+`wgpu-core` and `wgpu` expose opt-in `Device::supports_texture_view_swizzle` and
+`Texture::create_view_swizzled`, validating that non-identity swizzles only target sampled-only
+`R8Unorm` views (without `RENDER_ATTACHMENT` or `STORAGE_BINDING`) on supported backends. Ordinary
+`Texture::create_view` calls remain unchanged.
+
+Measured on Linux OpenGL Core and Vulkan against Unity 6000.0.71f1 (`tests/projects/alpha8storage`).

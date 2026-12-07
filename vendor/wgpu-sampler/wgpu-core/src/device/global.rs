@@ -328,6 +328,13 @@ impl Global {
             .supports_metal_packed_formats()
     }
 
+    pub fn device_supports_texture_view_swizzle(&self, device_id: DeviceId) -> bool {
+        self.hub
+            .devices
+            .get(device_id)
+            .supports_texture_view_swizzle()
+    }
+
     pub fn device_create_texture(
         &self,
         device_id: DeviceId,
@@ -479,6 +486,16 @@ impl Global {
         desc: &resource::TextureViewDescriptor,
         id_in: Option<id::TextureViewId>,
     ) -> (id::TextureViewId, Option<resource::CreateTextureViewError>) {
+        self.texture_create_view_swizzled(texture_id, desc, hal::TextureViewSwizzle::Identity, id_in)
+    }
+
+    pub fn texture_create_view_swizzled(
+        &self,
+        texture_id: id::TextureId,
+        desc: &resource::TextureViewDescriptor,
+        swizzle: hal::TextureViewSwizzle,
+        id_in: Option<id::TextureViewId>,
+    ) -> (id::TextureViewId, Option<resource::CreateTextureViewError>) {
         profiling::scope!("Texture::create_view");
 
         let hub = &self.hub;
@@ -489,7 +506,7 @@ impl Global {
             let texture = hub.textures.get(texture_id);
             let device = &texture.device;
 
-            let view = match device.create_texture_view(&texture, desc) {
+            let view = match device.create_texture_view_swizzled(&texture, desc, swizzle) {
                 Ok(view) => view,
                 Err(e) => break 'error e,
             };

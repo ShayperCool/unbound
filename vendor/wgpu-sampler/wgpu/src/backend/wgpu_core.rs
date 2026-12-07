@@ -515,6 +515,10 @@ impl CoreDevice {
         self.context.0.device_supports_metal_packed_formats(self.id)
     }
 
+    pub(crate) fn supports_texture_view_swizzle(&self) -> bool {
+        self.context.0.device_supports_texture_view_swizzle(self.id)
+    }
+
     pub(crate) fn create_texture_metal_packed(
         &self,
         desc: &crate::TextureDescriptor<'_>,
@@ -2479,6 +2483,45 @@ impl dispatch::BufferInterface for CoreBuffer {
 impl Drop for CoreBuffer {
     fn drop(&mut self) {
         self.context.0.buffer_drop(self.id)
+    }
+}
+
+impl CoreTexture {
+    pub(crate) fn create_view_swizzled(
+        &self,
+        desc: &crate::TextureViewDescriptor<'_>,
+        swizzle: wgc::TextureViewSwizzle,
+    ) -> dispatch::DispatchTextureView {
+        let descriptor = wgc::resource::TextureViewDescriptor {
+            label: desc.label.map(Borrowed),
+            format: desc.format,
+            dimension: desc.dimension,
+            usage: desc.usage,
+            range: wgt::ImageSubresourceRange {
+                aspect: desc.aspect,
+                base_mip_level: desc.base_mip_level,
+                mip_level_count: desc.mip_level_count,
+                base_array_layer: desc.base_array_layer,
+                array_layer_count: desc.array_layer_count,
+            },
+        };
+        let (id, error) = self
+            .context
+            .0
+            .texture_create_view_swizzled(self.id, &descriptor, swizzle, None);
+        if let Some(cause) = error {
+            self.context.handle_error(
+                &self.error_sink,
+                cause,
+                desc.label,
+                "Texture::create_view_swizzled",
+            );
+        }
+        CoreTextureView {
+            context: self.context.clone(),
+            id,
+        }
+        .into()
     }
 }
 

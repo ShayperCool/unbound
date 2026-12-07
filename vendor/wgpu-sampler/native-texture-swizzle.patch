@@ -1,0 +1,545 @@
+diff --git a/wgpu-core/src/device/global.rs b/wgpu-core/src/device/global.rs
+index 8d853c1a44..db8b676d32 100644
+--- a/wgpu-core/src/device/global.rs
++++ b/wgpu-core/src/device/global.rs
+@@ -328,6 +328,13 @@ impl Global {
+             .supports_metal_packed_formats()
+     }
+ 
++    pub fn device_supports_texture_view_swizzle(&self, device_id: DeviceId) -> bool {
++        self.hub
++            .devices
++            .get(device_id)
++            .supports_texture_view_swizzle()
++    }
++
+     pub fn device_create_texture(
+         &self,
+         device_id: DeviceId,
+@@ -478,6 +485,16 @@ impl Global {
+         texture_id: id::TextureId,
+         desc: &resource::TextureViewDescriptor,
+         id_in: Option<id::TextureViewId>,
++    ) -> (id::TextureViewId, Option<resource::CreateTextureViewError>) {
++        self.texture_create_view_swizzled(texture_id, desc, hal::TextureViewSwizzle::Identity, id_in)
++    }
++
++    pub fn texture_create_view_swizzled(
++        &self,
++        texture_id: id::TextureId,
++        desc: &resource::TextureViewDescriptor,
++        swizzle: hal::TextureViewSwizzle,
++        id_in: Option<id::TextureViewId>,
+     ) -> (id::TextureViewId, Option<resource::CreateTextureViewError>) {
+         profiling::scope!("Texture::create_view");
+ 
+@@ -489,7 +506,7 @@ impl Global {
+             let texture = hub.textures.get(texture_id);
+             let device = &texture.device;
+ 
+-            let view = match device.create_texture_view(&texture, desc) {
++            let view = match device.create_texture_view_swizzled(&texture, desc, swizzle) {
+                 Ok(view) => view,
+                 Err(e) => break 'error e,
+             };
+diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
+index f88433dc76..88f5eb132d 100644
+--- a/wgpu-core/src/device/resource.rs
++++ b/wgpu-core/src/device/resource.rs
+@@ -1387,6 +1387,28 @@ impl Device {
+         false
+     }
+ 
++    pub fn supports_texture_view_swizzle(&self) -> bool {
++        let raw = self.raw().as_any();
++        #[cfg(vulkan)]
++        if raw.downcast_ref::<hal::vulkan::Device>().is_some() {
++            return true;
++        }
++        #[cfg(metal)]
++        if raw.downcast_ref::<hal::metal::Device>().is_some() {
++            return true;
++        }
++        #[cfg(gles)]
++        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
++            return device.supports_texture_view_swizzle();
++        }
++        #[cfg(dx12)]
++        if raw.downcast_ref::<hal::dx12::Device>().is_some() {
++            return true;
++        }
++        let _ = raw;
++        false
++    }
++
+     fn create_texture_inner(
+         self: &Arc<Self>,
+         desc: &resource::TextureDescriptor,
+@@ -1746,6 +1768,7 @@ impl Device {
+                                     base_array_layer: array_layer,
+                                     array_layer_count: Some(1),
+                                 },
++                                swizzle: hal::TextureViewSwizzle::Identity,
+                             };
+                             clear_views.push(ManuallyDrop::new(
+                                 unsafe {
+@@ -1854,6 +1877,15 @@ impl Device {
+         self: &Arc<Self>,
+         texture: &Arc<Texture>,
+         desc: &resource::TextureViewDescriptor,
++    ) -> Result<Arc<TextureView>, resource::CreateTextureViewError> {
++        self.create_texture_view_swizzled(texture, desc, hal::TextureViewSwizzle::Identity)
++    }
++
++    pub fn create_texture_view_swizzled(
++        self: &Arc<Self>,
++        texture: &Arc<Texture>,
++        desc: &resource::TextureViewDescriptor,
++        swizzle: hal::TextureViewSwizzle,
+     ) -> Result<Arc<TextureView>, resource::CreateTextureViewError> {
+         self.check_is_valid()?;
+ 
+@@ -2165,12 +2197,33 @@ impl Device {
+             array_layer_count: Some(resolved_array_layer_count),
+         };
+ 
++        if swizzle != hal::TextureViewSwizzle::Identity {
++            let unsupported = !self.supports_texture_view_swizzle()
++                || resolved_format != TextureFormat::R8Unorm
++                || !resolved_usage.contains(wgt::TextureUsages::TEXTURE_BINDING)
++                || resolved_usage.intersects(
++                    wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING,
++                );
++            if unsupported {
++                return Err(resource::CreateTextureViewError::UnsupportedSwizzle(
++                    swizzle,
++                    resolved_format,
++                    resolved_usage,
++                ));
++            }
++        }
++
+         let hal_desc = hal::TextureViewDescriptor {
+             label: desc.label.to_hal(self.instance_flags),
+             format,
+             dimension: resolved_dimension,
+-            usage,
++            usage: if swizzle != hal::TextureViewSwizzle::Identity {
++                wgt::TextureUses::RESOURCE
++            } else {
++                usage
++            },
+             range: resolved_range,
++            swizzle,
+         };
+ 
+         let raw = unsafe { self.raw().create_texture_view(texture_raw, &hal_desc) }
+diff --git a/wgpu-core/src/lib.rs b/wgpu-core/src/lib.rs
+index ba6bcb6d09..e33c418cb1 100644
+--- a/wgpu-core/src/lib.rs
++++ b/wgpu-core/src/lib.rs
+@@ -108,6 +108,7 @@ pub use validation::{map_storage_format_from_naga, map_storage_format_to_naga};
+ 
+ pub use hal::{api, MAX_BIND_GROUPS, MAX_COLOR_ATTACHMENTS, MAX_VERTEX_BUFFERS};
+ pub use hal::MetalPackedFormat;
++pub use hal::TextureViewSwizzle;
+ pub use naga;
+ 
+ use alloc::{
+diff --git a/wgpu-core/src/present.rs b/wgpu-core/src/present.rs
+index c7e051b116..18280dd495 100644
+--- a/wgpu-core/src/present.rs
++++ b/wgpu-core/src/present.rs
+@@ -216,6 +216,7 @@ impl Surface {
+                     dimension: wgt::TextureViewDimension::D2,
+                     usage: wgt::TextureUses::COLOR_TARGET,
+                     range: wgt::ImageSubresourceRange::default(),
++                    swizzle: hal::TextureViewSwizzle::Identity,
+                 };
+                 let clear_view = unsafe {
+                     device
+diff --git a/wgpu-core/src/resource.rs b/wgpu-core/src/resource.rs
+index aad4a2e3f9..f806a56882 100644
+--- a/wgpu-core/src/resource.rs
++++ b/wgpu-core/src/resource.rs
+@@ -2094,6 +2094,12 @@ pub enum CreateTextureViewError {
+         texture: wgt::TextureUsages,
+         view: wgt::TextureUsages,
+     },
++    #[error("Native texture view swizzle {0:?} is not supported for format {1:?} and usage {2:?} on this device")]
++    UnsupportedSwizzle(
++        hal::TextureViewSwizzle,
++        wgt::TextureFormat,
++        wgt::TextureUsages,
++    ),
+     #[error(transparent)]
+     InvalidResource(#[from] InvalidResourceError),
+     #[error(transparent)]
+@@ -2132,6 +2138,7 @@ impl WebGpuError for CreateTextureViewError {
+             | Self::TextureViewFormatNotStorage(_)
+             | Self::InvalidTextureViewUsage { .. }
+             | Self::InvalidTransientTextureViewUsage { .. }
++            | Self::UnsupportedSwizzle(..)
+             | Self::MissingFeatures(_) => ErrorType::Validation,
+         }
+     }
+diff --git a/wgpu-hal/src/dx12/view.rs b/wgpu-hal/src/dx12/view.rs
+index ba715833f2..a043df83e2 100644
+--- a/wgpu-hal/src/dx12/view.rs
++++ b/wgpu-hal/src/dx12/view.rs
+@@ -13,6 +13,7 @@ pub(super) struct ViewDescriptor {
+     mip_level_base: u32,
+     mip_level_count: u32,
+     plane_slice_override: Option<u32>,
++    swizzle: crate::TextureViewSwizzle,
+ }
+ 
+ impl crate::TextureViewDescriptor<'_> {
+@@ -30,6 +31,7 @@ impl crate::TextureViewDescriptor<'_> {
+             array_layer_base: self.range.base_array_layer,
+             array_layer_count: self.range.array_layer_count.unwrap_or(!0),
+             plane_slice_override: texture.plane_slice_override(),
++            swizzle: self.swizzle,
+         }
+     }
+ }
+@@ -65,10 +67,20 @@ const STENCIL_COMPONENT_MAPPING: Direct3D12::D3D12_SHADER_COMPONENT_MAPPING =
+         Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+     );
+ 
++const ALPHA_FROM_RED_COMPONENT_MAPPING: Direct3D12::D3D12_SHADER_COMPONENT_MAPPING =
++    super::conv::make_shader_component_mapping(
++        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
++        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
++        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
++        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
++    );
++
+ impl ViewDescriptor {
+     pub(crate) unsafe fn to_srv(&self) -> Option<Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC> {
+         let swizzle = if self.aspects == crate::FormatAspects::STENCIL {
+             STENCIL_COMPONENT_MAPPING.0 as u32
++        } else if self.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
++            ALPHA_FROM_RED_COMPONENT_MAPPING.0 as u32
+         } else {
+             Direct3D12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+         };
+diff --git a/wgpu-hal/src/gles/device.rs b/wgpu-hal/src/gles/device.rs
+index 8783f23da3..dd002336a3 100644
+--- a/wgpu-hal/src/gles/device.rs
++++ b/wgpu-hal/src/gles/device.rs
+@@ -133,6 +133,11 @@ impl super::Device {
+         self.shared.max_lod_bias
+     }
+ 
++    /// Unbound: whether the context supports native sampled texture view swizzles (`glTextureView`).
++    pub fn supports_texture_view_swizzle(&self) -> bool {
++        self.shared.texture_view.is_some()
++    }
++
+     /// # Safety
+     ///
+     /// - `name` must be created respecting `desc`
+@@ -1209,7 +1214,8 @@ impl crate::Device for super::Device {
+             } else {
+                 desc.format
+             };
+-            let distinct = format != texture.format || view_target != *target || !whole;
++            let swizzled = desc.swizzle != crate::TextureViewSwizzle::Identity;
++            let distinct = format != texture.format || view_target != *target || !whole || swizzled;
+             // A 3D texture has no views of another dimension (its slices are attached by layer).
+             if distinct && (*target != glow::TEXTURE_3D || view_target == glow::TEXTURE_3D) {
+                 let gl = &self.shared.context.lock();
+@@ -1226,6 +1232,16 @@ impl crate::Device for super::Device {
+                         array_layers.len() as u32,
+                     )
+                 };
++                if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
++                    unsafe {
++                        gl.bind_texture(view_target, Some(view));
++                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_R, glow::ZERO as i32);
++                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_G, glow::ZERO as i32);
++                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_B, glow::ZERO as i32);
++                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
++                        gl.bind_texture(view_target, None);
++                    }
++                }
+                 #[cfg(native)]
+                 if let Some(label) = desc.label {
+                     if self
+@@ -1249,6 +1265,9 @@ impl crate::Device for super::Device {
+                 });
+             }
+         }
++        if desc.swizzle != crate::TextureViewSwizzle::Identity {
++            return Err(crate::DeviceError::Unexpected);
++        }
+         Ok(super::TextureView {
+             //TODO: use `conv::map_view_dimension(desc.dimension)`?
+             inner: texture.inner.clone(),
+diff --git a/wgpu-hal/src/lib.rs b/wgpu-hal/src/lib.rs
+index 4e9cef778f..4ef5db57f2 100644
+--- a/wgpu-hal/src/lib.rs
++++ b/wgpu-hal/src/lib.rs
+@@ -2245,6 +2245,7 @@ pub struct TextureViewDescriptor<'a> {
+     pub dimension: wgt::TextureViewDimension,
+     pub usage: wgt::TextureUses,
+     pub range: wgt::ImageSubresourceRange,
++    pub swizzle: TextureViewSwizzle,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -3101,3 +3102,12 @@ pub enum MetalPackedFormat {
+     /// `MTLPixelFormatABGR4Unorm` (4-4-4-4 RGBA).
+     Abgr4Unorm = 3,
+ }
++
++/// Native channel swizzle for a sampled texture view.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub enum TextureViewSwizzle {
++    #[default]
++    Identity = 0,
++    /// Maps single-channel `R8Unorm` storage to `(0, 0, 0, R)` when sampled.
++    AlphaFromRed = 1,
++}
+diff --git a/wgpu-hal/src/metal/conv.rs b/wgpu-hal/src/metal/conv.rs
+index 0b76164277..11891e47e1 100644
+--- a/wgpu-hal/src/metal/conv.rs
++++ b/wgpu-hal/src/metal/conv.rs
+@@ -33,10 +33,16 @@ pub fn map_texture_usage(format: wgt::TextureFormat, usage: wgt::TextureUses) ->
+         usage.intersects(Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE),
+     );
+     // needed for combined depth/stencil formats since we might
+-    // create a stencil-only view from them
++    // create a stencil-only view from them, and for sampled R8Unorm textures
++    // that create AlphaFromRed swizzled views (Metal requires PixelFormatView for swizzled views).
+     mtl_usage.set(
+         MTLTextureUsage::PixelFormatView,
+-        format.is_combined_depth_stencil_format(),
++        format.is_combined_depth_stencil_format()
++            || (format == wgt::TextureFormat::R8Unorm
++                && usage.contains(Tu::RESOURCE)
++                && !usage.intersects(
++                    Tu::COLOR_TARGET | Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE,
++                )),
+     );
+ 
+     mtl_usage.set(
+diff --git a/wgpu-hal/src/metal/device.rs b/wgpu-hal/src/metal/device.rs
+index 0fbc1814b7..9b2e4e05b6 100644
+--- a/wgpu-hal/src/metal/device.rs
++++ b/wgpu-hal/src/metal/device.rs
+@@ -19,7 +19,8 @@ use objc2_metal::{
+     MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
+     MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+     MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStencilDescriptor, MTLStorageMode,
+-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTriangleFillMode, MTLVertexDescriptor,
++    MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
++    MTLTriangleFillMode, MTLVertexDescriptor,
+     MTLVertexStepFunction,
+ };
+ use parking_lot::{Condvar, Mutex, RwLock};
+@@ -1224,7 +1225,8 @@ impl crate::Device for super::Device {
+             desc.range
+                 .is_full_resource(desc.format, texture.mip_levels, texture.array_layers);
+ 
+-        let raw = if format_equal && type_equal && range_full_resource {
++        let swizzled = desc.swizzle != crate::TextureViewSwizzle::Identity;
++        let raw = if format_equal && type_equal && range_full_resource && !swizzled {
+             // Some images are marked as framebuffer-only, and we can't create aliases of them.
+             // Also helps working around Metal bugs with aliased array textures.
+             texture.raw.to_owned()
+@@ -1247,16 +1249,37 @@ impl crate::Device for super::Device {
+                     location: desc.range.base_array_layer as _,
+                     length: array_layer_count as _,
+                 };
+-                let raw = unsafe {
+-                    texture
+-                        .raw
+-                        .newTextureViewWithPixelFormat_textureType_levels_slices(
+-                            raw_format,
+-                            raw_type,
+-                            level_range,
+-                            slice_range,
+-                        )
+-                        .unwrap()
++                let raw = if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
++                    let swizzle = MTLTextureSwizzleChannels {
++                        red: MTLTextureSwizzle::Zero,
++                        green: MTLTextureSwizzle::Zero,
++                        blue: MTLTextureSwizzle::Zero,
++                        alpha: MTLTextureSwizzle::Red,
++                    };
++                    unsafe {
++                        texture
++                            .raw
++                            .newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
++                                raw_format,
++                                raw_type,
++                                level_range,
++                                slice_range,
++                                swizzle,
++                            )
++                            .unwrap()
++                    }
++                } else {
++                    unsafe {
++                        texture
++                            .raw
++                            .newTextureViewWithPixelFormat_textureType_levels_slices(
++                                raw_format,
++                                raw_type,
++                                level_range,
++                                slice_range,
++                            )
++                            .unwrap()
++                    }
+                 };
+                 if let Some(label) = desc.label {
+                     raw.setLabel(Some(&NSString::from_str(label)));
+diff --git a/wgpu-hal/src/vulkan/device.rs b/wgpu-hal/src/vulkan/device.rs
+index 30d9e7cdea..2147ff69b6 100644
+--- a/wgpu-hal/src/vulkan/device.rs
++++ b/wgpu-hal/src/vulkan/device.rs
+@@ -1338,6 +1338,14 @@ impl crate::Device for super::Device {
+             .view_type(conv::map_view_dimension(desc.dimension))
+             .format(raw_format)
+             .subresource_range(subresource_range);
++        if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
++            vk_info = vk_info.components(vk::ComponentMapping {
++                r: vk::ComponentSwizzle::ZERO,
++                g: vk::ComponentSwizzle::ZERO,
++                b: vk::ComponentSwizzle::ZERO,
++                a: vk::ComponentSwizzle::R,
++            });
++        }
+         let layers =
+             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
+ 
+diff --git a/wgpu/src/api/device.rs b/wgpu/src/api/device.rs
+index 023ac10d15..3f33d0814c 100644
+--- a/wgpu/src/api/device.rs
++++ b/wgpu/src/api/device.rs
+@@ -556,6 +556,15 @@ impl Device {
+         false
+     }
+ 
++    /// Whether the backend supports native sampled texture view swizzles (`TextureViewSwizzle`).
++    pub fn supports_texture_view_swizzle(&self) -> bool {
++        #[cfg(wgpu_core)]
++        if let Some(device) = self.inner.as_core_opt() {
++            return device.supports_texture_view_swizzle();
++        }
++        false
++    }
++
+     /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
+     /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
+     #[cfg(wgpu_core)]
+diff --git a/wgpu/src/api/texture.rs b/wgpu/src/api/texture.rs
+index 08a4e01d42..4d8055ead7 100644
+--- a/wgpu/src/api/texture.rs
++++ b/wgpu/src/api/texture.rs
+@@ -113,6 +113,27 @@ impl Texture {
+         }
+     }
+ 
++    /// Creates a view of this texture with a native sampled channel swizzle.
++    /// Returns `None` on non-Core backends.
++    #[cfg(wgpu_core)]
++    #[must_use]
++    pub fn create_view_swizzled(
++        &self,
++        desc: &TextureViewDescriptor<'_>,
++        swizzle: crate::TextureViewSwizzle,
++    ) -> Option<TextureView> {
++        if swizzle == crate::TextureViewSwizzle::Identity {
++            return Some(self.create_view(desc));
++        }
++        if let Some(texture) = self.inner.as_core_opt() {
++            return Some(TextureView {
++                inner: texture.create_view_swizzled(desc, swizzle),
++                texture: self.clone(),
++            });
++        }
++        None
++    }
++
+     /// Destroy the associated native resources as soon as possible.
+     pub fn destroy(&self) {
+         self.inner.destroy();
+diff --git a/wgpu/src/backend/wgpu_core.rs b/wgpu/src/backend/wgpu_core.rs
+index 74cb8f8a8a..cfc1d9ebcc 100644
+--- a/wgpu/src/backend/wgpu_core.rs
++++ b/wgpu/src/backend/wgpu_core.rs
+@@ -515,6 +515,10 @@ impl CoreDevice {
+         self.context.0.device_supports_metal_packed_formats(self.id)
+     }
+ 
++    pub(crate) fn supports_texture_view_swizzle(&self) -> bool {
++        self.context.0.device_supports_texture_view_swizzle(self.id)
++    }
++
+     pub(crate) fn create_texture_metal_packed(
+         &self,
+         desc: &crate::TextureDescriptor<'_>,
+@@ -2482,6 +2486,45 @@ impl Drop for CoreBuffer {
+     }
+ }
+ 
++impl CoreTexture {
++    pub(crate) fn create_view_swizzled(
++        &self,
++        desc: &crate::TextureViewDescriptor<'_>,
++        swizzle: wgc::TextureViewSwizzle,
++    ) -> dispatch::DispatchTextureView {
++        let descriptor = wgc::resource::TextureViewDescriptor {
++            label: desc.label.map(Borrowed),
++            format: desc.format,
++            dimension: desc.dimension,
++            usage: desc.usage,
++            range: wgt::ImageSubresourceRange {
++                aspect: desc.aspect,
++                base_mip_level: desc.base_mip_level,
++                mip_level_count: desc.mip_level_count,
++                base_array_layer: desc.base_array_layer,
++                array_layer_count: desc.array_layer_count,
++            },
++        };
++        let (id, error) = self
++            .context
++            .0
++            .texture_create_view_swizzled(self.id, &descriptor, swizzle, None);
++        if let Some(cause) = error {
++            self.context.handle_error(
++                &self.error_sink,
++                cause,
++                desc.label,
++                "Texture::create_view_swizzled",
++            );
++        }
++        CoreTextureView {
++            context: self.context.clone(),
++            id,
++        }
++        .into()
++    }
++}
++
+ impl dispatch::TextureInterface for CoreTexture {
+     fn create_view(
+         &self,
+diff --git a/wgpu/src/lib.rs b/wgpu/src/lib.rs
+index b94f13f4cc..e6c48bc786 100644
+--- a/wgpu/src/lib.rs
++++ b/wgpu/src/lib.rs
+@@ -320,6 +320,9 @@ pub use ::wgc::naga;
+ /// Native 16-bit packed normalized Metal pixel format opt-in.
+ #[cfg(wgpu_core)]
+ pub use ::wgc::MetalPackedFormat;
++/// Native sampled texture view channel swizzle opt-in.
++#[cfg(wgpu_core)]
++pub use ::wgc::TextureViewSwizzle;
+ /// Re-export of our `naga` dependency.
+ ///
+ #[cfg(all(not(wgpu_core), naga))]

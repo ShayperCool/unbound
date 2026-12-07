@@ -113,6 +113,27 @@ impl Texture {
         }
     }
 
+    /// Creates a view of this texture with a native sampled channel swizzle.
+    /// Returns `None` on non-Core backends.
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub fn create_view_swizzled(
+        &self,
+        desc: &TextureViewDescriptor<'_>,
+        swizzle: crate::TextureViewSwizzle,
+    ) -> Option<TextureView> {
+        if swizzle == crate::TextureViewSwizzle::Identity {
+            return Some(self.create_view(desc));
+        }
+        if let Some(texture) = self.inner.as_core_opt() {
+            return Some(TextureView {
+                inner: texture.create_view_swizzled(desc, swizzle),
+                texture: self.clone(),
+            });
+        }
+        None
+    }
+
     /// Destroy the associated native resources as soon as possible.
     pub fn destroy(&self) {
         self.inner.destroy();

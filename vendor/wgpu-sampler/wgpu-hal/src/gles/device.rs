@@ -133,6 +133,11 @@ impl super::Device {
         self.shared.max_lod_bias
     }
 
+    /// Unbound: whether the context supports native sampled texture view swizzles (`glTextureView`).
+    pub fn supports_texture_view_swizzle(&self) -> bool {
+        self.shared.texture_view.is_some()
+    }
+
     /// # Safety
     ///
     /// - `name` must be created respecting `desc`
@@ -1209,7 +1214,8 @@ impl crate::Device for super::Device {
             } else {
                 desc.format
             };
-            let distinct = format != texture.format || view_target != *target || !whole;
+            let swizzled = desc.swizzle != crate::TextureViewSwizzle::Identity;
+            let distinct = format != texture.format || view_target != *target || !whole || swizzled;
             // A 3D texture has no views of another dimension (its slices are attached by layer).
             if distinct && (*target != glow::TEXTURE_3D || view_target == glow::TEXTURE_3D) {
                 let gl = &self.shared.context.lock();
@@ -1226,6 +1232,16 @@ impl crate::Device for super::Device {
                         array_layers.len() as u32,
                     )
                 };
+                if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
+                    unsafe {
+                        gl.bind_texture(view_target, Some(view));
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_R, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_G, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_B, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
+                        gl.bind_texture(view_target, None);
+                    }
+                }
                 #[cfg(native)]
                 if let Some(label) = desc.label {
                     if self
@@ -1248,6 +1264,9 @@ impl crate::Device for super::Device {
                     owned: true,
                 });
             }
+        }
+        if desc.swizzle != crate::TextureViewSwizzle::Identity {
+            return Err(crate::DeviceError::Unexpected);
         }
         Ok(super::TextureView {
             //TODO: use `conv::map_view_dimension(desc.dimension)`?

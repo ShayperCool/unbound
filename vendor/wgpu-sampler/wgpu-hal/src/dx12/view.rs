@@ -13,6 +13,7 @@ pub(super) struct ViewDescriptor {
     mip_level_base: u32,
     mip_level_count: u32,
     plane_slice_override: Option<u32>,
+    swizzle: crate::TextureViewSwizzle,
 }
 
 impl crate::TextureViewDescriptor<'_> {
@@ -30,6 +31,7 @@ impl crate::TextureViewDescriptor<'_> {
             array_layer_base: self.range.base_array_layer,
             array_layer_count: self.range.array_layer_count.unwrap_or(!0),
             plane_slice_override: texture.plane_slice_override(),
+            swizzle: self.swizzle,
         }
     }
 }
@@ -65,10 +67,20 @@ const STENCIL_COMPONENT_MAPPING: Direct3D12::D3D12_SHADER_COMPONENT_MAPPING =
         Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
     );
 
+const ALPHA_FROM_RED_COMPONENT_MAPPING: Direct3D12::D3D12_SHADER_COMPONENT_MAPPING =
+    super::conv::make_shader_component_mapping(
+        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        Direct3D12::D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+    );
+
 impl ViewDescriptor {
     pub(crate) unsafe fn to_srv(&self) -> Option<Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC> {
         let swizzle = if self.aspects == crate::FormatAspects::STENCIL {
             STENCIL_COMPONENT_MAPPING.0 as u32
+        } else if self.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
+            ALPHA_FROM_RED_COMPONENT_MAPPING.0 as u32
         } else {
             Direct3D12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
         };

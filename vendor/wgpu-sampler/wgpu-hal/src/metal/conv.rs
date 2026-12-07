@@ -33,10 +33,16 @@ pub fn map_texture_usage(format: wgt::TextureFormat, usage: wgt::TextureUses) ->
         usage.intersects(Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE),
     );
     // needed for combined depth/stencil formats since we might
-    // create a stencil-only view from them
+    // create a stencil-only view from them, and for sampled R8Unorm textures
+    // that create AlphaFromRed swizzled views (Metal requires PixelFormatView for swizzled views).
     mtl_usage.set(
         MTLTextureUsage::PixelFormatView,
-        format.is_combined_depth_stencil_format(),
+        format.is_combined_depth_stencil_format()
+            || (format == wgt::TextureFormat::R8Unorm
+                && usage.contains(Tu::RESOURCE)
+                && !usage.intersects(
+                    Tu::COLOR_TARGET | Tu::STORAGE_WRITE_ONLY | Tu::STORAGE_READ_WRITE,
+                )),
     );
 
     mtl_usage.set(

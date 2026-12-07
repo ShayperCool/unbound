@@ -19,7 +19,8 @@ use objc2_metal::{
     MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
     MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStencilDescriptor, MTLStorageMode,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTriangleFillMode, MTLVertexDescriptor,
+    MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
+    MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -1224,7 +1225,8 @@ impl crate::Device for super::Device {
             desc.range
                 .is_full_resource(desc.format, texture.mip_levels, texture.array_layers);
 
-        let raw = if format_equal && type_equal && range_full_resource {
+        let swizzled = desc.swizzle != crate::TextureViewSwizzle::Identity;
+        let raw = if format_equal && type_equal && range_full_resource && !swizzled {
             // Some images are marked as framebuffer-only, and we can't create aliases of them.
             // Also helps working around Metal bugs with aliased array textures.
             texture.raw.to_owned()
@@ -1247,16 +1249,37 @@ impl crate::Device for super::Device {
                     location: desc.range.base_array_layer as _,
                     length: array_layer_count as _,
                 };
-                let raw = unsafe {
-                    texture
-                        .raw
-                        .newTextureViewWithPixelFormat_textureType_levels_slices(
-                            raw_format,
-                            raw_type,
-                            level_range,
-                            slice_range,
-                        )
-                        .unwrap()
+                let raw = if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
+                    let swizzle = MTLTextureSwizzleChannels {
+                        red: MTLTextureSwizzle::Zero,
+                        green: MTLTextureSwizzle::Zero,
+                        blue: MTLTextureSwizzle::Zero,
+                        alpha: MTLTextureSwizzle::Red,
+                    };
+                    unsafe {
+                        texture
+                            .raw
+                            .newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                                raw_format,
+                                raw_type,
+                                level_range,
+                                slice_range,
+                                swizzle,
+                            )
+                            .unwrap()
+                    }
+                } else {
+                    unsafe {
+                        texture
+                            .raw
+                            .newTextureViewWithPixelFormat_textureType_levels_slices(
+                                raw_format,
+                                raw_type,
+                                level_range,
+                                slice_range,
+                            )
+                            .unwrap()
+                    }
                 };
                 if let Some(label) = desc.label {
                     raw.setLabel(Some(&NSString::from_str(label)));

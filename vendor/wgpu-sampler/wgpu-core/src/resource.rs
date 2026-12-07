@@ -2094,6 +2094,12 @@ pub enum CreateTextureViewError {
         texture: wgt::TextureUsages,
         view: wgt::TextureUsages,
     },
+    #[error("Native texture view swizzle {0:?} is not supported for format {1:?} and usage {2:?} on this device")]
+    UnsupportedSwizzle(
+        hal::TextureViewSwizzle,
+        wgt::TextureFormat,
+        wgt::TextureUsages,
+    ),
     #[error(transparent)]
     InvalidResource(#[from] InvalidResourceError),
     #[error(transparent)]
@@ -2132,6 +2138,7 @@ impl WebGpuError for CreateTextureViewError {
             | Self::TextureViewFormatNotStorage(_)
             | Self::InvalidTextureViewUsage { .. }
             | Self::InvalidTransientTextureViewUsage { .. }
+            | Self::UnsupportedSwizzle(..)
             | Self::MissingFeatures(_) => ErrorType::Validation,
         }
     }
