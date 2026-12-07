@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/terraininstanced/run.py gate"
+  ],
+  "summary": "terraininstanced: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Terrain/TerrainRenderer.cs",
+    "managed/UnityEngine/Terrain/TerrainPatches.cs",
+    "managed/UnityEngine/Terrain/TerrainNormalmap.cs",
+    "managed/UnityEngine/Terrain/TerrainData.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
+  ]
+}

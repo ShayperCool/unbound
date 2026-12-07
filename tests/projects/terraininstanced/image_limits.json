@@ -1,0 +1,50 @@
+{
+  "instanced_perpixel.png": {
+    "mean": 0.01,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Matches the Unity 6000.0.71f1 Linux OpenGL Core Editor to 1/255 on the steep normal-mapped cliff (vs mean 7.99 / worst 183 non-instanced control)."
+  },
+  "instanced_vertex.png": {
+    "mean": 0.01,
+    "worst": 3,
+    "over8": 0,
+    "reason": "Matches the Unity 6000.0.71f1 Linux OpenGL Core Editor to 2/255 with instanced vertex normals from _TerrainNormalmapTexture.Load."
+  },
+  "noninstanced.png": {
+    "mean": 0.12,
+    "worst": 130,
+    "over8": 140,
+    "reason": "Non-instanced mesh-patch control; matches across the cliff face except a narrow specular/normal seam on the steep right ridge (mean 0.09, 127 px > 8)."
+  },
+  "instanced_toggle_back.png": {
+    "mean": 0.01,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Runtime drawInstanced false -> true toggle restores instanced rendering to 1/255."
+  },
+  "instanced_basemap.png": {
+    "mean": 0.01,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Instanced BaseMapShader path matches the Unity 6000.0.71f1 Linux OpenGL Core Editor to 1/255."
+  },
+  "instanced_setheights.png": {
+    "mean": 0.01,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Dynamic SetHeights while instanced refreshes _TerrainHeightmapTexture and _TerrainNormalmapTexture to 1/255."
+  },
+  "instanced_holes.png": {
+    "mean": 0.02,
+    "worst": 115,
+    "over8": 4,
+    "reason": "Instanced _ALPHATEST_ON terrain hole clipping matches to 1/255 except 2 sub-pixel clip-boundary pixels on the hole silhouette."
+  },
+  "instanced_addpass.png": {
+    "mean": 0.02,
+    "worst": 6,
+    "over8": 0,
+    "reason": "5-layer instanced AddPassShader path matches the Unity 6000.0.71f1 Linux OpenGL Core Editor within 5/255 (mean 0.00, 0 px > 8)."
+  }
+}
