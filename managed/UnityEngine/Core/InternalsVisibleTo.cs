@@ -291,6 +291,7 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("UnityEngine.InputForUIVisualizer")]
 [assembly: InternalsVisibleTo("Unity.UIElements.Tests")]
 // Mono loads a type implementing an interface whose base interface it cannot see; .NET refuses it.
-// 2D IK's IKManager2D and Solver2D implement 2D Common's IPreviewable, which extends the engine's
-// internal IAnimationPreviewable (2D Animation's runtime sees it already: it is compiled unsafe).
+// 2D IK's IKManager2D and Solver2D and 2D Animation's SpriteSkin, SpriteLibrary and SpriteResolver
+// implement 2D Common's IPreviewable, which extends the engine's internal IAnimationPreviewable.
 [assembly: InternalsVisibleTo("Unity.2D.IK.Runtime")]
+[assembly: InternalsVisibleTo("Unity.2D.Animation.Runtime")]
