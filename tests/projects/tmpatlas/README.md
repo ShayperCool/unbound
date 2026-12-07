@@ -3,9 +3,12 @@
 Which project files a Play mode session writes when a script changes texture assets and when
 TextMeshPro's dynamic font assets fill, and the order of the callbacks as Play mode ends and the
 Editor quits. Recorded with the Unity 6000.0.71f1 macOS Editor in batch mode (two identical
-captures of each profile): none of this depends on the OS or the graphics device. The profiles are
-the project as committed (Gamma colour space, `Reference/unity-6000.0.71f1/Gamma.jsonl`) and with
-the Linear colour space (`Linear.jsonl`, the driver sets it in the run's copy).
+captures of each profile): none of this depends on the OS or the graphics device. The profiles are the project as committed (Gamma colour space,
+`Reference/unity-6000.0.71f1/Gamma.jsonl`), with the Linear colour space (`Linear.jsonl`, the
+driver sets it in the run's copy), and `LegacyPackages` (`LegacyPackages.jsonl`, Gamma colour space
+with legacy `serializedVersion: 2` `Texture2D` assets and `TMP_FontAsset` files in `Assets/Legacy/`,
+an embedded package `Packages/com.probe.embedded/`, and a local `file:` package `Packages/com.probe.local/`
+at `LocalPkg/`).
 
 Each run's copy of the project gets TextMeshPro's Essential Resources (its shaders and settings)
 from the ugui package of the Unity installation, as the Editor's importer window adds them;
@@ -41,6 +44,12 @@ the Editor's exit then raises `EditorApplication.quitting` and saves the dirty a
 TextMeshPro's quit handler clears every dynamic font asset that clears its data and has a used
 atlas, which reinitializes the atlas as a 1x1 Alpha8 texture (linear in Gamma, sRGB in Linear), so `Dynamic SDF` and
 `Filled SDF` are written with empty tables and that atlas, and `Kept SDF` is left as it is.
+In `LegacyPackages`, embedded and local `file:` packages are open for edit and saved by
+`AssetDatabase.SaveAssets` and at Editor exit like `Assets/`; saving a file holding a legacy
+`serializedVersion: 2` `Texture2D` upgrades it to `serializedVersion: 3` (dropping
+`m_ForcedFallbackFormat`, `m_DownscaleFallback` and `m_IgnoreMasterTextureLimit`, inserting absent
+version-3 fields in canonical order, shrinking cleared dynamic font atlases to 1x1, and upgrading
+the schema even when only the sibling `MonoBehaviour` in the same asset file is dirty).
 `EditorApplication.Exit` raises no `wantsToQuit`.
 
 Residuals (`residuals.json`): a texture reinitialized in a float format holds the bytes 0xCD in

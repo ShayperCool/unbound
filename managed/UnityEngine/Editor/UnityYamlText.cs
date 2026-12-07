@@ -79,6 +79,15 @@ namespace Unbound.Runtime
             Values.Add(value);
         }
 
+        internal bool Remove(string key)
+        {
+            int index = Keys.IndexOf(key);
+            if (index < 0) return false;
+            Keys.RemoveAt(index);
+            Values.RemoveAt(index);
+            return true;
+        }
+
         /// <summary>Replaces <paramref name="key"/>'s value, or inserts the key where
         /// <paramref name="order"/> (the order the Editor writes this map's keys in) puts it: after
         /// the last key present that comes before it, else before the first that comes after it,

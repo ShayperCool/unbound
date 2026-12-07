@@ -524,6 +524,7 @@ namespace UnityEngine
 
         byte[] EncodeMipChain()
         {
+            if (m_Width <= 0 || m_Height <= 0) return Array.Empty<byte>();
             if (m_Store != null) return (byte[])m_Store.Clone();
             var data = new byte[RawChainSize()];
             int at = 0;

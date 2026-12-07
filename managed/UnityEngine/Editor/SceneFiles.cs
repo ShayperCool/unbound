@@ -1494,6 +1494,28 @@ namespace Unbound.Runtime
                 WriteSpriteAtlas(doc.Body, atlas);
                 return true;
             }
+            // A legacy Texture2D document (serializedVersion: 2, authored before 6000.0): when the
+            // file is saved in 6000.0 the Editor upgrades it to serializedVersion: 3 (dropping
+            // m_ForcedFallbackFormat, m_DownscaleFallback and m_IgnoreMasterTextureLimit, inserting
+            // any absent v3 fields in canonical order, and writing edited fields when the texture
+            // itself is dirty; matches the Unity 6000.0.71f1 Editor, tests/projects/tmpatlas
+            // LegacyPackages).
+            if (o is Texture2D texture && Compat.ReadAssetSavesMeasured && IsLegacyTexture2D(doc.Body))
+            {
+                if (!EditorUtility.IsDirty(texture))
+                {
+                    UpgradeLegacyTexture2DSchema(doc.Body, texture, written: null);
+                    return true;
+                }
+                if (!UnityYamlWriter.WritesNew(texture)) return false;
+                var texText = UnityYamlWriter.Write(new[] { texture }, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [texture] = doc.FileId });
+                var texWritten = UnityYamlText.Parse(texText)[0].Body;
+                UpgradeLegacyTexture2DSchema(doc.Body, texture, texWritten);
+                var texKept = YText.Map();
+                foreach (var key in s_Texture2DKeys) texKept.Set(key, texWritten.Get(key));
+                SceneFiles.Overlay(doc.Body, texKept, ref unlocated);
+                return true;
+            }
             // An edited native asset read from its file. Not edited, or a document in another
             // serialization than the release's (an older version, keys it does not hold) is kept as
             // read; so are unreadable, compressed and block-compressed ones (unmeasured).
@@ -1516,6 +1538,64 @@ namespace Unbound.Runtime
             }
             return false;
         }
+
+        /// <summary>Whether <paramref name="file"/> is a legacy <see cref="Texture2D"/> document
+        /// (<c>serializedVersion: 2</c>) whose editable keys match the schema upgraded to version 3
+        /// when saved in 6000.0 (tests/projects/tmpatlas LegacyPackages).</summary>
+        static bool IsLegacyTexture2D(YText file)
+        {
+            if (file.Get("serializedVersion")?.Raw != "2") return false;
+            if (file.Get("m_TextureSettings") is not { Kind: YKind.Map } settings || settings.Get("serializedVersion")?.Raw != "2") return false;
+            foreach (var key in s_Texture2DKeys)
+                if (file.Get(key) == null) return false;
+            return true;
+        }
+
+        /// <summary>Upgrades a legacy <see cref="Texture2D"/> document from
+        /// <c>serializedVersion: 2</c> to <c>3</c>: drops the retired v2 keys, updates the version
+        /// and inserts any missing v3 keys in Unity's canonical order while keeping existing
+        /// unmodeled fields (such as <c>m_AlphaIsTransparency</c> and <c>m_ImageContentsHash</c>)
+        /// as read.</summary>
+        static void UpgradeLegacyTexture2DSchema(YText body, Texture2D texture, YText written)
+        {
+            body.Remove("m_ForcedFallbackFormat");
+            body.Remove("m_DownscaleFallback");
+            body.Remove("m_IgnoreMasterTextureLimit");
+            body.Set("serializedVersion", YText.Scalar("3"));
+            if (written != null)
+            {
+                for (int i = 0; i < written.Keys.Count; i++)
+                {
+                    var key = written.Keys[i];
+                    if (body.Get(key) == null) body.SetInOrder(key, written.Values[i], written.Keys);
+                }
+                return;
+            }
+            texture.EnsureImportedMipmapLimitGroup();
+            EnsureScalar(body, "m_IsAlphaChannelOptional", "0");
+            EnsureScalar(body, "m_MipsStripped", "0");
+            EnsureScalar(body, "m_IsPreProcessed", "0");
+            EnsureScalar(body, "m_IgnoreMipmapLimit", texture.ignoreMipmapLimit ? "1" : "0");
+            EnsureScalar(body, "m_MipmapLimitGroupName", UnityYamlWriter.Scalar(texture.m_MipmapLimitGroupName ?? ""));
+            EnsureScalar(body, "m_VTOnly", "0");
+            EnsureScalar(body, "m_PlatformBlob", "");
+        }
+
+        static void EnsureScalar(YText body, string key, string raw)
+        {
+            if (body.Get(key) == null) body.SetInOrder(key, YText.Scalar(raw), s_Texture2DKeyOrder);
+        }
+
+        static readonly string[] s_Texture2DKeyOrder =
+        {
+            "m_ObjectHideFlags", "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset", "m_Name",
+            "m_ImageContentsHash", "m_IsAlphaChannelOptional", "serializedVersion",
+            "m_Width", "m_Height", "m_CompleteImageSize", "m_MipsStripped", "m_TextureFormat", "m_MipCount",
+            "m_IsReadable", "m_IsPreProcessed", "m_IgnoreMipmapLimit", "m_MipmapLimitGroupName",
+            "m_StreamingMipmaps", "m_StreamingMipmapsPriority", "m_VTOnly", "m_AlphaIsTransparency",
+            "m_ImageCount", "m_TextureDimension", "m_TextureSettings", "m_LightmapFormat", "m_ColorSpace",
+            "m_PlatformBlob", "image data", "_typelessdata", "m_StreamData",
+        };
 
         /// <summary>Whether a file's document is in the serialization the writer writes: the same
         /// serialized version, of the document and of each written map that has one, and every

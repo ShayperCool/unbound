@@ -150,7 +150,65 @@ public static class TmpAtlasProbe
             Put("font." + name.Split(' ')[0] + ".loaded", "width=" + asset.atlasTexture.width + " clear=" + Clears(asset)
                 + " glyphs=" + asset.glyphTable.Count + " atlas=" + EditorUtility.IsDirty(asset.atlasTexture));
         }
+        if (Directory.Exists("Assets/Legacy"))
+            RecordLegacyAndPackages();
         Put("complete", "1");
         EditorApplication.ExitPlaymode();
+    }
+
+    static void RecordLegacyAndPackages()
+    {
+        foreach (var path in new[]
+        {
+            "Assets/Legacy/FontV2_Clear.asset",
+            "Packages/com.probe.embedded/EmbFontV2_Clear.asset",
+            "Packages/com.probe.local/LocalFontV2_Clear.asset",
+        })
+        {
+            var key = Path.GetFileNameWithoutExtension(path);
+            Put("legacy." + key + ".openForEdit", AssetDatabase.IsOpenForEdit(path));
+            var f = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(path);
+            Put("legacy." + key + ".loaded", "width=" + f.atlasTexture.width + " clear=" + Clears(f) + " glyphs=" + f.glyphTable.Count);
+        }
+
+        var tReinit = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Legacy/TexV2_Reinit.asset");
+        tReinit.Reinitialize(1, 1, TextureFormat.Alpha8, false);
+
+        var tApply = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Legacy/TexV2_Apply.asset");
+        tApply.SetPixel(0, 0, Color.red);
+        tApply.Apply();
+
+        var tDirty = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Legacy/TexV2_SetDirty.asset");
+        EditorUtility.SetDirty(tDirty);
+
+        var t2019 = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Legacy/TexV2_2019_Reinit.asset");
+        t2019.Reinitialize(1, 1, TextureFormat.Alpha8, false);
+
+        var tZero = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Legacy/TexV2_Zero_SetDirty.asset");
+        EditorUtility.SetDirty(tZero);
+
+        var fMono = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>("Assets/Legacy/FontV2_MonoOnlyDirty.asset");
+        EditorUtility.SetDirty(fMono);
+
+        var embMat = AssetDatabase.LoadAssetAtPath<Material>("Packages/com.probe.embedded/EmbMat.mat");
+        embMat.color = Color.green;
+
+        var locMat = AssetDatabase.LoadAssetAtPath<Material>("Packages/com.probe.local/LocalMat.mat");
+        locMat.color = Color.blue;
+
+        var locTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Packages/com.probe.local/LocalTexV2.asset");
+        locTex.Reinitialize(1, 1, TextureFormat.Alpha8, false);
+
+        Put("legacy.beforeSave", "reinit=" + EditorUtility.IsDirty(tReinit) + " apply=" + EditorUtility.IsDirty(tApply)
+            + " setDirty=" + EditorUtility.IsDirty(tDirty) + " t2019=" + EditorUtility.IsDirty(t2019)
+            + " zero=" + EditorUtility.IsDirty(tZero) + " mono=" + EditorUtility.IsDirty(fMono)
+            + " embMat=" + EditorUtility.IsDirty(embMat) + " locMat=" + EditorUtility.IsDirty(locMat)
+            + " locTex=" + EditorUtility.IsDirty(locTex));
+        AssetDatabase.SaveAssets();
+        Put("legacy.afterSave", "reinit=" + EditorUtility.IsDirty(tReinit) + " apply=" + EditorUtility.IsDirty(tApply)
+            + " setDirty=" + EditorUtility.IsDirty(tDirty) + " t2019=" + EditorUtility.IsDirty(t2019)
+            + " zero=" + EditorUtility.IsDirty(tZero) + " mono=" + EditorUtility.IsDirty(fMono)
+            + " embMat=" + EditorUtility.IsDirty(embMat) + " locMat=" + EditorUtility.IsDirty(locMat)
+            + " locTex=" + EditorUtility.IsDirty(locTex));
     }
 }

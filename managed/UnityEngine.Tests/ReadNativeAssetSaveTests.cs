@@ -357,6 +357,102 @@ namespace UnityEngine.Tests
             Assert.Null(Rewrite(mesh.Replace("    serializedVersion: 3\n    m_VertexCount", "    serializedVersion: 2\n    m_VertexCount"), o => o));
         }
 
+        /// <summary>Legacy Texture2D documents (serializedVersion: 2, authored before 6000.0) are
+        /// upgraded to serializedVersion: 3 when saved on 6000.0 (dropping m_ForcedFallbackFormat,
+        /// m_DownscaleFallback and m_IgnoreMasterTextureLimit, inserting absent v3 fields in
+        /// canonical order, and writing edited pixel data or keeping pixels intact when only
+        /// another document in the file is dirty; tests/projects/tmpatlas LegacyPackages).
+        /// Unreadable/compressed edited textures and unmeasured release families stay kept as read.</summary>
+        [Fact]
+        public void LegacyTexture2DVersion2UpgradesToVersion3OnMeasuredSave()
+        {
+            const string tex2022 =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!28 &2800000\nTexture2D:\n"
+                + "  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n"
+                + "  m_Name: LegacyAtlas\n  m_ImageContentsHash:\n    serializedVersion: 2\n    Hash: 00000000000000000000000000000000\n"
+                + "  m_ForcedFallbackFormat: 4\n  m_DownscaleFallback: 0\n  m_IsAlphaChannelOptional: 0\n  serializedVersion: 2\n"
+                + "  m_Width: 4\n  m_Height: 4\n  m_CompleteImageSize: 16\n  m_MipsStripped: 0\n  m_TextureFormat: 1\n  m_MipCount: 1\n"
+                + "  m_IsReadable: 1\n  m_IsPreProcessed: 0\n  m_IgnoreMipmapLimit: 1\n  m_MipmapLimitGroupName: \n"
+                + "  m_StreamingMipmaps: 0\n  m_StreamingMipmapsPriority: 0\n  m_VTOnly: 0\n  m_AlphaIsTransparency: 0\n"
+                + "  m_ImageCount: 1\n  m_TextureDimension: 2\n  m_TextureSettings:\n    serializedVersion: 2\n"
+                + "    m_FilterMode: 1\n    m_Aniso: 1\n    m_MipBias: 0\n    m_WrapU: 0\n    m_WrapV: 0\n    m_WrapW: 0\n"
+                + "  m_LightmapFormat: 0\n  m_ColorSpace: 0\n  m_PlatformBlob: \n  image data: 16\n  _typelessdata: 000102030405060708090a0b0c0d0e0f\n"
+                + "  m_StreamData:\n    serializedVersion: 2\n    offset: 0\n    size: 0\n    path: \n";
+
+            const string tex2019 =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!28 &2800000\nTexture2D:\n"
+                + "  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n"
+                + "  m_Name: Legacy2019\n  m_ImageContentsHash:\n    serializedVersion: 2\n    Hash: 00000000000000000000000000000000\n"
+                + "  m_ForcedFallbackFormat: 4\n  m_DownscaleFallback: 0\n  serializedVersion: 2\n"
+                + "  m_Width: 2\n  m_Height: 2\n  m_CompleteImageSize: 4\n  m_TextureFormat: 1\n  m_MipCount: 1\n"
+                + "  m_IsReadable: 1\n  m_IgnoreMasterTextureLimit: 1\n  m_StreamingMipmaps: 0\n  m_StreamingMipmapsPriority: 0\n"
+                + "  m_AlphaIsTransparency: 1\n  m_ImageCount: 1\n  m_TextureDimension: 2\n  m_TextureSettings:\n    serializedVersion: 2\n"
+                + "    m_FilterMode: 1\n    m_Aniso: 1\n    m_MipBias: 0\n    m_WrapU: 0\n    m_WrapV: 0\n    m_WrapW: 0\n"
+                + "  m_LightmapFormat: 0\n  m_ColorSpace: 0\n  image data: 4\n  _typelessdata: 01020304\n"
+                + "  m_StreamData:\n    serializedVersion: 2\n    offset: 0\n    size: 0\n    path: \n";
+
+            using var release = TestRelease.Pin(TestRelease.Measured);
+
+            // Reinitializing a Unity 2022 v2 texture shrinks its image data and upgrades to v3.
+            var shrunk = Rewrite(tex2022, o => { ((Texture2D)o).Reinitialize(1, 1, TextureFormat.Alpha8, false); return o; });
+            Assert.NotNull(shrunk);
+            Assert.Contains("\n  serializedVersion: 3\n", shrunk);
+            Assert.DoesNotContain("m_ForcedFallbackFormat", shrunk);
+            Assert.DoesNotContain("m_DownscaleFallback", shrunk);
+            Assert.Contains("\n  m_Width: 1\n  m_Height: 1\n  m_CompleteImageSize: 1\n", shrunk);
+            Assert.Contains("\n  m_IgnoreMipmapLimit: 1\n", shrunk);
+            Assert.Contains("\n  image data: 1\n  _typelessdata: cd\n", shrunk);
+
+            // A Unity 2019/2021 v2 texture migrates m_IgnoreMasterTextureLimit, preserves m_AlphaIsTransparency,
+            // and inserts absent v3 fields in Unity's canonical order.
+            var upgraded2019 = Rewrite(tex2019, o => { ((Texture2D)o).Reinitialize(1, 1, TextureFormat.Alpha8, false); return o; });
+            Assert.NotNull(upgraded2019);
+            Assert.Contains("\n  m_IsAlphaChannelOptional: 0\n  serializedVersion: 3\n", upgraded2019);
+            Assert.Contains("\n  m_IsReadable: 1\n  m_IsPreProcessed: 0\n  m_IgnoreMipmapLimit: 1\n  m_MipmapLimitGroupName: \n", upgraded2019);
+            Assert.Contains("\n  m_StreamingMipmapsPriority: 0\n  m_VTOnly: 0\n  m_AlphaIsTransparency: 1\n", upgraded2019);
+            Assert.Contains("\n  m_ColorSpace: 0\n  m_PlatformBlob: \n  image data: 1\n  _typelessdata: cd\n", upgraded2019);
+            Assert.DoesNotContain("m_ForcedFallbackFormat", upgraded2019);
+            Assert.DoesNotContain("m_DownscaleFallback", upgraded2019);
+            Assert.DoesNotContain("m_IgnoreMasterTextureLimit", upgraded2019);
+
+            // A zero-sized v2 texture (e.g. an already-cleared dynamic font atlas) upgrades cleanly without throwing.
+            var zeroV2 = tex2019
+                .Replace("  m_Width: 2\n  m_Height: 2\n  m_CompleteImageSize: 4\n", "  m_Width: 0\n  m_Height: 0\n  m_CompleteImageSize: 0\n")
+                .Replace("  image data: 4\n  _typelessdata: 01020304\n", "  image data: 0\n  _typelessdata: \n");
+            var upgradedZero = Rewrite(zeroV2);
+            Assert.NotNull(upgradedZero);
+            Assert.Contains("\n  serializedVersion: 3\n", upgradedZero);
+            Assert.Contains("\n  m_Width: 0\n  m_Height: 0\n  m_CompleteImageSize: 0\n", upgradedZero);
+            Assert.Contains("\n  image data: 0\n  _typelessdata: \n", upgradedZero);
+
+            // A non-dirty v2 texture in a multi-document file being saved upgrades its schema while keeping pixels intact.
+            var docs = UnityYamlText.Parse(tex2019);
+            var cleanTex = new Texture2D(1, 1);
+            try
+            {
+                Read(cleanTex, tex2019);
+                EditorUtility.ClearDirty(cleanTex);
+                int unlocated = 0;
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [cleanTex] = docs[0].FileId };
+                Assert.True(NativeDocuments.Write(docs[0], cleanTex, ids, new AssetDatabaseRuntime.Locations(), ref unlocated));
+                var schemaOnly = UnityYamlText.Write(docs);
+                Assert.Contains("\n  serializedVersion: 3\n", schemaOnly);
+                Assert.DoesNotContain("m_ForcedFallbackFormat", schemaOnly);
+                Assert.Contains("\n  m_IgnoreMipmapLimit: 1\n", schemaOnly);
+                Assert.Contains("\n  image data: 4\n  _typelessdata: 01020304\n", schemaOnly);
+            }
+            finally { Object.DestroyImmediate(cleanTex); }
+
+            // Dirty unreadable v2 texture is still kept as read (cannot write edited pixels).
+            Assert.Null(Rewrite(tex2022.Replace("  m_IsReadable: 1\n", "  m_IsReadable: 0\n")));
+
+            // Unmeasured release family keeps legacy v2 Texture2D as read.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Assert.Null(Rewrite(tex2022, o => { ((Texture2D)o).Reinitialize(1, 1, TextureFormat.Alpha8, false); return o; }));
+            }
+        }
+
         /// <summary>A mesh read from its file holds its file's layout; bone weights set later add the
         /// skin channels to it, so they are listed.</summary>
         [Fact]
