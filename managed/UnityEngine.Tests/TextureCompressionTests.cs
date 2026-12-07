@@ -563,6 +563,16 @@ namespace UnityEngine.Tests
                     Graphics.CopyTexture(src, dst);
                     Assert.Equal(src.GetRawTextureData(), dst.GetRawTextureData());
 
+                    // Non-readable mipmapped Alpha8 whole copy preserves all retained mips in one pass.
+                    var expectedBytes = src.GetRawTextureData();
+                    src.Apply(false, true);
+                    Assert.False(src.isReadable);
+                    dst.SetPixelData(new byte[16], 0);
+                    dst.SetPixelData(new byte[4], 1);
+                    dst.SetPixelData(new byte[1], 2);
+                    Graphics.CopyTexture(src, dst);
+                    Assert.Equal(expectedBytes, dst.GetRawTextureData());
+
                     // Region CopyTexture between Alpha8 (1 Bpp) and RGBA32 (4 Bpp) logs a size-mismatch
                     // error under 6000.0 and leaves destination CPU pixels untouched.
                     var rgba = new Texture2D(4, 4, TextureFormat.RGBA32, false, false) { hideFlags = HideFlags.HideAndDontSave };

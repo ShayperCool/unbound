@@ -111,6 +111,38 @@ namespace UnityEngine
             DropIfNotReadable();
         }
 
+        /// <summary>Copies retained CPU storage across <c>0..mips</c> in one decode/drop pass so
+        /// non-readable mipmapped textures avoid repeated full-chain decode/encode per level.</summary>
+        internal void CopyRetainedAllLevels(Texture2D destination, int mips)
+        {
+            if (mips <= 0 || !EnsureRetainedPixels() || !destination.EnsureRetainedPixels()) return;
+            bool copied = false;
+            for (int mip = 0; mip < mips; mip++)
+            {
+                if (RawMipSize(mip) != destination.RawMipSize(mip))
+                {
+                    if (mip == 0)
+                    {
+                        int w = Math.Min(m_Width, destination.m_Width), h = Math.Min(m_Height, destination.m_Height);
+                        var pixels = new Color[w * h];
+                        for (int row = 0; row < h; row++)
+                            for (int column = 0; column < w; column++)
+                                pixels[row * w + column] = Read(0, row * m_Width + column);
+                        for (int row = 0; row < h; row++)
+                            for (int column = 0; column < w; column++)
+                                destination.Write(0, row * destination.m_Width + column, pixels[row * w + column]);
+                        copied = true;
+                    }
+                    continue;
+                }
+                destination.DecodeLevel(EncodeLevel(mip), mip);
+                copied = true;
+            }
+            if (copied) destination.m_UnreadableRaw = null;
+            destination.DropIfNotReadable();
+            DropIfNotReadable();
+        }
+
         bool EnsureRetainedPixels()
         {
             DecodeRaw();

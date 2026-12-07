@@ -19,6 +19,7 @@
     "managed/UnityEngine/Graphics/TextureArrays.cs",
     "managed/UnityEngine/Platform/SystemInfo.cs",
     "managed/UnityEngine/Profiling/MemorySizes.cs",
+    "managed/UnityEngine/UI/CanvasRenderer.Clipping.cs",
     "managed/UnityEngine/UI/CanvasSystem.cs",
     "vendor/wgpu-sampler/",
     "tests/projects/nativegfx/",

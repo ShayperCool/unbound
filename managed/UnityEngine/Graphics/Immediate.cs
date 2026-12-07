@@ -923,6 +923,15 @@ namespace UnityEngine
             if (src.dimension != TextureDimension.Tex3D && dst.dimension != TextureDimension.Tex3D)
             {
                 int mips = Math.Min(src.mipmapCount, dst.mipmapCount);
+                if (src is Texture2D s2 && dst is Texture2D d2)
+                {
+                    s2.CopyRetainedAllLevels(d2, mips);
+                    ulong source = TextureHandles.Of(src), destination = TextureHandles.Of(dst);
+                    var whole = new RectInt(-1, -1, -1, -1);
+                    for (int mip = 0; mip < mips; mip++)
+                        GfxStream.CopyTexture(source, 0, mip, whole, destination, 0, mip, 0, 0);
+                    return;
+                }
                 int layers = Math.Min(Immediate.GpuLayers(src), Immediate.GpuLayers(dst));
                 for (int layer = 0; layer < layers; layer++)
                     for (int mip = 0; mip < mips; mip++)

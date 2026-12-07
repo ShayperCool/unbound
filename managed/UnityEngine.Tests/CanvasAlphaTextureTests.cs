@@ -115,6 +115,37 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void MultiMaterialAndPopDrawsKeepIndependentTextureSampleAdd()
+        {
+            int sampleAddId = Shader.PropertyToID("_TextureSampleAdd");
+            var alphaTex = Own(new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave });
+            var rgbaTex = Own(new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave });
+            var alphaMat = Own(new Material(m_Shader) { mainTexture = alphaTex, hideFlags = HideFlags.HideAndDontSave });
+            var rgbaMat = Own(new Material(m_Shader) { mainTexture = rgbaTex, hideFlags = HideFlags.HideAndDontSave });
+            var popMat = Own(new Material(m_Shader) { mainTexture = null, hideFlags = HideFlags.HideAndDontSave });
+
+            // Multi-material CanvasRenderer: slot 0 Alpha8, slot 1 RGBA32.
+            var multi = Renderer("multi", null);
+            multi.materialCount = 2;
+            multi.SetMaterial(alphaMat, 0);
+            multi.SetMaterial(rgbaMat, 1);
+
+            // Masked CanvasRenderer: main draw Alpha8, pop draw non-Alpha8.
+            var masked = Renderer("masked", null);
+            masked.materialCount = 1;
+            masked.SetMaterial(alphaMat, 0);
+            masked.popMaterialCount = 1;
+            masked.SetPopMaterial(popMat, 0);
+
+            var draws = Draws();
+            Assert.Equal(4, draws.Count);
+            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[0].Properties[sampleAddId]);
+            Assert.False(draws[1].Properties.ContainsKey(sampleAddId));
+            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[2].Properties[sampleAddId]);
+            Assert.False(draws[3].Properties.ContainsKey(sampleAddId));
+        }
+
+        [Fact]
         public void ANullAlphaTexturePassesNone()
         {
             var alpha = MakeTexture("alpha");

@@ -522,7 +522,7 @@ namespace Unbound.Runtime
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture ?? material.mainTexture),
+                        Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture ?? material.mainTexture, i),
                         MainTexture = texture,
                         Queue = material.renderQueue,
                         SortingLayer = layer,
@@ -558,7 +558,7 @@ namespace Unbound.Runtime
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture ?? material.mainTexture),
+                        Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture ?? material.mainTexture, cr.m_MaterialCount + i),
                         MainTexture = texture,
                         Queue = material.renderQueue,
                         SortingLayer = layer,
@@ -578,9 +578,9 @@ namespace Unbound.Runtime
         static readonly int s_TextureSampleAddProperty = Shader.PropertyToID("_TextureSampleAdd");
         static readonly object s_AlphaSampleAdd = new Vector4(1f, 1f, 1f, 0f);
 
-        static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture)
+        static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture, int drawSlot)
         {
-            var properties = cr.CanvasProperties(alwaysGamma);
+            var properties = cr.CanvasProperties(alwaysGamma, drawSlot);
             if (alphaTexture != null) properties[s_AlphaTexProperty] = alphaTexture;
             else properties.Remove(s_AlphaTexProperty);
             if (mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8)
