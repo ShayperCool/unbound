@@ -1,0 +1,37 @@
+{"k":"scene","v":"LightProbes"}
+{"k":"default lightProbeUsage","v":"Off"}
+{"k":"default reflectionProbeUsage","v":"Off"}
+{"k":"default probeAnchor","v":"null"}
+{"k":"lightprobes present","v":"True"}
+{"k":"lightprobes count","v":"45"}
+{"k":"probe dc left","v":"4.395,0.426,0.213"}
+{"k":"probe dc center","v":"0.734,1.734,0.748"}
+{"k":"probe dc right","v":"0.213,0.556,4.400"}
+{"k":"kw PROBE_VOLUMES_L1","v":"False"}
+{"k":"kw PROBE_VOLUMES_L2","v":"False"}
+{"k":"kw EVALUATE_SH_VERTEX","v":"False"}
+{"k":"kw EVALUATE_SH_MIXED","v":"False"}
+{"k":"shot/lp-quad-move/f005/nonzero","v":"True"}
+{"k":"shot/lp-quad-off/f005/nonzero","v":"True"}
+{"k":"shot/lp-quad-anchor/f005/nonzero","v":"True"}
+{"k":"shot/lp-quad-custom/f005/nonzero","v":"False"}
+{"k":"shot/lp-quad-lppv/f005/nonzero","v":"True"}
+{"k":"shot/lp-quad-outside/f005/nonzero","v":"True"}
+{"k":"shot/lp-mesh-move/f005/nonzero","v":"True"}
+{"k":"shot/lp-mesh-off/f005/nonzero","v":"True"}
+{"k":"shot/lp-quad-deferred/f005/nonzero","v":"True"}
+{"k":"shot/lp-strip/f005/nonzero","v":"True"}
+{"k":"shot/lp-graph-blend/f005/nonzero","v":"True"}
+{"k":"shot/lp-graph-off/f005/nonzero","v":"True"}
+{"k":"shot/lp-alpha/f005/nonzero","v":"True"}
+{"k":"outsideHullStrategy f005","v":"kLightProbeUseAmbientProbe"}
+{"k":"probe dc outside ambient","v":"0.005,0.005,0.005"}
+{"k":"shot/lp-quad-move/f010/nonzero","v":"True"}
+{"k":"shot/lp-quad-outside/f010/nonzero","v":"True"}
+{"k":"outsideHullStrategy f010","v":"kLightProbeSearchTetrahedralHull"}
+{"k":"probe dc outside hull","v":"4.275,0.121,0.091"}
+{"k":"shot/lp-quad-move/f015/nonzero","v":"True"}
+{"k":"shot/lp-mesh-move/f015/nonzero","v":"True"}
+{"k":"shot/lp-quad-move/f020/nonzero","v":"True"}
+{"k":"shot/lp-quad-off/f020/nonzero","v":"True"}
+{"k": "complete", "v": true}

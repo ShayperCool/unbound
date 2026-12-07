@@ -1,0 +1,25 @@
+{"k":"scene","v":"ProbeVolumes"}
+{"k":"default lightProbeUsage","v":"Off"}
+{"k":"default reflectionProbeUsage","v":"Off"}
+{"k":"default probeAnchor","v":"null"}
+{"k":"kw PROBE_VOLUMES_L1","v":"True"}
+{"k":"kw PROBE_VOLUMES_L2","v":"False"}
+{"k":"kw EVALUATE_SH_VERTEX","v":"False"}
+{"k":"kw EVALUATE_SH_MIXED","v":"False"}
+{"k":"apv initialized","v":"True"}
+{"k":"apv data loaded","v":"True"}
+{"k":"apv sh bands","v":"SphericalHarmonicsL1"}
+{"k":"shot/apv-quad-forward/f005/nonzero","v":"True"}
+{"k":"shot/apv-quad-fplus/f005/nonzero","v":"True"}
+{"k":"shot/apv-quad-deferred/f005/nonzero","v":"True"}
+{"k":"shot/apv-quad-zero-ctrl/f005/nonzero","v":"True"}
+{"k":"shot/apv-quad-options/f005/nonzero","v":"True"}
+{"k":"shot/apv-quad-lp-off/f005/nonzero","v":"True"}
+{"k":"shot/apv-mesh-forward/f005/nonzero","v":"True"}
+{"k":"shot/apv-mesh-deferred/f005/nonzero","v":"True"}
+{"k":"shot/apv-strip-forward/f005/nonzero","v":"True"}
+{"k":"shot/apv-graph-forward/f005/nonzero","v":"True"}
+{"k":"shot/apv-alpha-forward/f005/nonzero","v":"True"}
+{"k":"shot/apv-layers/f005/nonzero","v":"True"}
+{"k":"shot/apv-layers/f010/nonzero","v":"True"}
+{"k": "complete", "v": true}

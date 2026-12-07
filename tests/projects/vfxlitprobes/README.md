@@ -50,7 +50,10 @@ private copy at `Assets/VfxLitProbesCapture/` and patches `Assets/Settings/Probe
 | `apv-l2-vertex` | `ProbeVolumes.unity` | Adaptive Probe Volumes (`1`) | L2 | PerVertex | 24 values + 13 PNGs |
 
 Each profile's canonical reference under `Reference/unity-6000.0.71f1/<profile>/` was published from
-two independent byte-identical Linux OpenGL Core Editor captures.
+two independent byte-identical Linux OpenGL Core Editor captures. Canonical macOS arm64 Metal
+references under `Reference/unity-6000.0.71f1/metal/<profile>/` were published from two independent
+byte-identical macOS arm64 Metal Editor captures per profile; Unbound on Metal matches all 108/108
+values and all 58/58 images pixel-for-pixel (`0.00/0/0`; see `image_limits-metal.json`).
 
 ### Light Probes (`lightprobes`)
 

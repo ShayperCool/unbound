@@ -1,0 +1,194 @@
+{
+ "apv-alpha-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-graph-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-layers-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-layers-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-mesh-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-mesh-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-fplus-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-lp-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-options-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-quad-zero-ctrl-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "apv-strip-forward-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-alpha-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-graph-blend-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-graph-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-mesh-move-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-mesh-move-f015.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-mesh-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-anchor-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-custom-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-deferred-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-lppv-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-move-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-move-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-move-f015.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-move-f020.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-off-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-off-f020.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-outside-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-quad-outside-f010.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "lp-strip-f005.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ }
+}
