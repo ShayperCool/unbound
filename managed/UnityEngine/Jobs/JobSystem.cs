@@ -814,12 +814,9 @@ namespace Unbound.Runtime.Jobs
             record.Ranges = null;
             if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
             record.BufferRangePatchData = IntPtr.Zero;
-            // Only a transform job's additional data is the job's own; other jobs borrow theirs.
+            // Only a transform job's additional data is refcounted; other jobs borrow theirs.
             if (record.AdditionalData != IntPtr.Zero && record.Transform)
-            {
                 TransformAccessArrayData.ReleaseJobData(record.AdditionalData);
-                NativeMemory.Free((void*)record.AdditionalData);
-            }
             record.AdditionalData = IntPtr.Zero;
         }
 

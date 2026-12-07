@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Unity.Burst;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -122,139 +123,244 @@ namespace UnityEngine.Jobs
         }
     }
 
-    /// <summary>A transform as a transform job sees it: the job's snapshot of the array and an index.</summary>
-    public partial struct TransformAccess
+    /// <summary>A transform handle bound directly to a pinned native SoA <see cref="TransformHierarchyHeader"/>
+    /// slab and slot index for zero-allocation, lock-free job execution.</summary>
+    public unsafe partial struct TransformAccess
     {
         IntPtr hierarchy;
         int index;
         bool isReadOnly;
 
-        internal TransformAccess(IntPtr snapshot, int index)
+        internal TransformAccess(TransformHierarchyHeader* header, int slot)
         {
-            hierarchy = snapshot;
-            this.index = index;
+            hierarchy = (IntPtr)header;
+            index = slot;
             isReadOnly = false;
         }
 
-        Transform Target => ((Transform[])GCHandle.FromIntPtr(hierarchy).Target)[index];
+        internal TransformHierarchyHeader* Header
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (TransformHierarchyHeader*)hierarchy;
+        }
+
+        internal int Slot
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => index;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool IsFinite(Vector3 v) =>
+            !(float.IsNaN(v.x) || float.IsNaN(v.y) || float.IsNaN(v.z) ||
+              float.IsInfinity(v.x) || float.IsInfinity(v.y) || float.IsInfinity(v.z));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void MarkJobWritten(TransformHierarchyHeader* h, int slot)
+        {
+            if ((h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagHasChildren) == 0)
+            {
+                h->NodeFlags[slot] |= TransformHierarchyHeader.NodeFlagWorldDirty
+                    | TransformHierarchyHeader.NodeFlagHasChanged
+                    | TransformHierarchyHeader.NodeFlagJobWritten;
+                h->Versions[slot]++;
+                h->PoseVersions[slot]++;
+                h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty | TransformHierarchyHeader.HierarchyFlagJobWritten)
+                    & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+            }
+            else
+            {
+                TransformWorldNative.MarkSubtreeDirty(h, (uint)slot, true);
+                h->NodeFlags[slot] |= TransformHierarchyHeader.NodeFlagJobWritten;
+                h->Flags |= TransformHierarchyHeader.HierarchyFlagJobWritten;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void EnsureClean(TransformHierarchyHeader* h, int slot)
+        {
+            if ((h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                TransformWorldNative.EnsureWorld(h, (uint)slot, Compat.TransformLocalPoseMatrixMeasured);
+        }
 
         public Vector3 position
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.position;
+                var h = Header;
+                EnsureClean(h, index);
+                return h->WorldPos[index];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 CheckHierarchyValid();
                 CheckWriteAccess();
-                using (MainThreadCheck.Engine()) Target.position = value;
+                if (!IsFinite(value)) return;
+                var h = Header;
+                int p = h->ParentIdx[index];
+                h->LocalPos[index] = p < 0 ? value : TransformWorldNative.InverseTransformPoint(h, (uint)p, value);
+                MarkJobWritten(h, index);
             }
         }
 
         public Quaternion rotation
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.rotation;
+                var h = Header;
+                EnsureClean(h, index);
+                return h->WorldRot[index];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 CheckHierarchyValid();
                 CheckWriteAccess();
-                using (MainThreadCheck.Engine()) Target.rotation = value;
+                var h = Header;
+                int p = h->ParentIdx[index];
+                var localRot = p < 0 ? value : TransformWorldNative.InverseHierarchyRotation(h, (uint)p, value);
+                h->LocalRot[index] = Transform.NormalizeParentingRotation(localRot);
+                MarkJobWritten(h, index);
             }
         }
 
         public Vector3 localPosition
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.localPosition;
+                return Header->LocalPos[index];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 CheckHierarchyValid();
                 CheckWriteAccess();
-                using (MainThreadCheck.Engine()) Target.localPosition = value;
+                if (!IsFinite(value)) return;
+                var h = Header;
+                h->LocalPos[index] = value;
+                MarkJobWritten(h, index);
             }
         }
 
         public Quaternion localRotation
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.localRotation;
+                return Header->LocalRot[index];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 CheckHierarchyValid();
                 CheckWriteAccess();
-                using (MainThreadCheck.Engine()) Target.localRotation = value;
+                var h = Header;
+                h->LocalRot[index] = Transform.NormalizeParentingRotation(value);
+                MarkJobWritten(h, index);
             }
         }
 
         public Vector3 localScale
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.localScale;
+                return Header->LocalScale[index];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
                 CheckHierarchyValid();
                 CheckWriteAccess();
-                using (MainThreadCheck.Engine()) Target.localScale = value;
+                if (!IsFinite(value)) return;
+                var h = Header;
+                h->LocalScale[index] = value;
+                MarkJobWritten(h, index);
             }
         }
 
         public Matrix4x4 localToWorldMatrix
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.localToWorldMatrix;
+                var h = Header;
+                EnsureClean(h, index);
+                return h->LocalToWorld[index];
             }
         }
 
         public Matrix4x4 worldToLocalMatrix
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
                 CheckHierarchyValid();
-                using (MainThreadCheck.Engine()) return Target.worldToLocalMatrix;
+                return TransformWorldNative.WorldToLocalMatrix(Header, (uint)index);
             }
         }
 
-        public bool isValid => hierarchy != IntPtr.Zero && (object)Target != null && !Target.m_Destroyed;
+        public bool isValid
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                var h = Header;
+                return h != null && (uint)index < h->Count
+                    && (h->NodeFlags[index] & TransformHierarchyHeader.NodeFlagAlive) != 0;
+            }
+        }
 
         public void SetPositionAndRotation(Vector3 position, Quaternion rotation)
         {
             CheckHierarchyValid();
-            using (MainThreadCheck.Engine()) Target.SetPositionAndRotation(position, rotation);
+            CheckWriteAccess();
+            var h = Header;
+            int p = h->ParentIdx[index];
+            var localRot = p < 0 ? rotation : TransformWorldNative.InverseHierarchyRotation(h, (uint)p, rotation);
+            h->LocalRot[index] = Transform.NormalizeParentingRotation(localRot);
+            if (IsFinite(position))
+                h->LocalPos[index] = p < 0 ? position : TransformWorldNative.InverseTransformPoint(h, (uint)p, position);
+            MarkJobWritten(h, index);
         }
 
         public void SetLocalPositionAndRotation(Vector3 localPosition, Quaternion localRotation)
         {
             CheckHierarchyValid();
-            using (MainThreadCheck.Engine()) Target.SetLocalPositionAndRotation(localPosition, localRotation);
+            CheckWriteAccess();
+            var h = Header;
+            h->LocalRot[index] = Compat.TransformLocalPoseMatrixMeasured
+                ? Transform.NormalizeParentingRotation(localRotation)
+                : QuaternionMath.Normalize(localRotation);
+            h->LocalPos[index] = localPosition;
+            MarkJobWritten(h, index);
         }
 
         public void GetPositionAndRotation(out Vector3 position, out Quaternion rotation)
         {
             CheckHierarchyValid();
-            using (MainThreadCheck.Engine()) Target.GetPositionAndRotation(out position, out rotation);
+            var h = Header;
+            EnsureClean(h, index);
+            position = h->WorldPos[index];
+            rotation = h->WorldRot[index];
         }
 
         public void GetLocalPositionAndRotation(out Vector3 localPosition, out Quaternion localRotation)
         {
             CheckHierarchyValid();
-            using (MainThreadCheck.Engine()) Target.GetLocalPositionAndRotation(out localPosition, out localRotation);
+            var h = Header;
+            localPosition = h->LocalPos[index];
+            localRotation = h->LocalRot[index];
         }
 
         [global::System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
@@ -399,15 +505,61 @@ namespace UnityEngine.Jobs
 namespace Unbound.Runtime.Jobs
 {
     /// <summary>
-    /// The native side of a TransformAccessArray: its transforms, and the snapshot a transform job
-    /// runs over (transforms sorted by hierarchy, so each hierarchy's transforms are written by one
-    /// thread).
+    /// The native-backed storage of a <see cref="UnityEngine.Jobs.TransformAccessArray"/>: caches
+    /// a refcounted unmanaged snapshot sorted by pinned <see cref="TransformHierarchyHeader"/>
+    /// pointer so repeated job schedules perform zero managed allocations and zero GCHandle
+    /// dereferences.
     /// </summary>
     internal sealed unsafe class TransformAccessArrayData
     {
+        // Unmanaged snapshot layout:
+        //   [0..16)   TransformJobData for ReadWrite: { IntPtr SnapshotHeader, int IsReadOnly = 0 }
+        //   [16..32)  TransformJobData for ReadOnly:  { IntPtr SnapshotHeader, int IsReadOnly = 1 }
+        //   [32..64)  SnapshotHeader: { int Magic, int Count, int RefCount, int Flags, IntPtr OwnerGCHandle }
+        //   [64..)    int sortedToUser[Count], aligned to 16, then TransformAccess sortedAccess[Count]
+        const int Magic = 0x7a5f0b5;
+        const int JobDataPairSize = 32;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SnapshotHeader
+        {
+            public int Magic;
+            public int Count;
+            public int RefCount;
+            public int Flags; // bit 0: has managed listeners / rect transforms needing post-sync
+            public IntPtr OwnerHandle; // GCHandle of TransformAccessArrayData only when Flags != 0
+            public int SortedToUserOffset;
+            public int AccessOffset;
+        }
+
         readonly List<UnityEngine.Transform> m_Transforms = new List<UnityEngine.Transform>();
         int m_Capacity;
         GCHandle m_Self;
+
+        // Persistent reusable scratch & cached snapshot (0 managed allocs on steady-state schedule).
+        byte* m_CachedSnapshot;
+        int m_CachedCount;
+        bool m_Dirty = true;
+        int[] m_Keys = Array.Empty<int>();
+        int[] m_Order = Array.Empty<int>();
+        readonly Dictionary<nint, int> m_HeaderToGroup = new Dictionary<nint, int>();
+        readonly List<nint> m_UniqueHeaders = new List<nint>();
+        readonly List<UnityEngine.Transform> m_UniqueRectRoots = new List<UnityEngine.Transform>();
+        readonly List<(int Begin, int End)> m_LastGroups = new List<(int, int)>();
+        readonly List<(int Begin, int End)> m_LastChunks = new List<(int, int)>();
+        readonly Comparison<int> m_OrderComparison;
+        long m_CachedTopologyVersion = -1;
+
+        TransformAccessArrayData()
+        {
+            m_OrderComparison = CompareOrder;
+        }
+
+        int CompareOrder(int a, int b)
+        {
+            int ka = m_Keys[a], kb = m_Keys[b];
+            return ka != kb ? ka.CompareTo(kb) : a.CompareTo(b);
+        }
 
         internal static IntPtr Create(int capacity, int desiredJobCount)
         {
@@ -426,7 +578,26 @@ namespace Unbound.Runtime.Jobs
         internal static void Destroy(IntPtr array)
         {
             if (array == IntPtr.Zero) return;
-            From(array).m_Self.Free();
+            var data = From(array);
+            data.ReleaseCachedSnapshot();
+            data.m_Self.Free();
+        }
+
+        void ReleaseCachedSnapshot()
+        {
+            var snap = m_CachedSnapshot;
+            if (snap == null) return;
+            m_CachedSnapshot = null;
+            m_CachedCount = 0;
+            m_CachedTopologyVersion = -1;
+            m_Dirty = true;
+            var header = (SnapshotHeader*)(snap + JobDataPairSize);
+            header->OwnerHandle = IntPtr.Zero;
+            if (Interlocked.Decrement(ref header->RefCount) == 0)
+            {
+                header->Magic = 0;
+                NativeMemory.AlignedFree(snap);
+            }
         }
 
         internal int Count => m_Transforms.Count;
@@ -458,12 +629,14 @@ namespace Unbound.Runtime.Jobs
             Reserve(transforms.Length);
             m_Transforms.Clear();
             m_Transforms.AddRange(transforms);
+            m_Dirty = true;
         }
 
         internal void Add(UnityEngine.Transform transform)
         {
             Reserve(m_Transforms.Count + 1);
             m_Transforms.Add(transform);
+            m_Dirty = true;
         }
 
         internal void RemoveAtSwapBack(int index)
@@ -472,6 +645,7 @@ namespace Unbound.Runtime.Jobs
             int last = m_Transforms.Count - 1;
             m_Transforms[index] = m_Transforms[last];
             m_Transforms.RemoveAt(last);
+            m_Dirty = true;
         }
 
         internal UnityEngine.Transform Get(int index)
@@ -485,89 +659,212 @@ namespace Unbound.Runtime.Jobs
         {
             if ((uint)index >= (uint)m_Transforms.Count) throw new IndexOutOfRangeException($"Index {index} is out of range of '{m_Transforms.Count}' Length.");
             m_Transforms[index] = transform;
+            m_Dirty = true;
         }
 
-        // A snapshot: [TransformJobData: snapshot pointer, read-only flag][header: magic, count,
-        // transforms GCHandle][sorted-to-user indices][TransformAccess per sorted index].
-        const int Magic = 0x7a5f0b5;
-        const int JobDataSize = 16;
-        const int HeaderSize = 16;
-
-        int[] m_LastOrder = Array.Empty<int>();
-        List<(int Begin, int End)> m_LastGroups = new List<(int, int)>();
-
-        /// <summary>The job data a transform job reads (freed with the job, and its snapshot with it).</summary>
-        internal IntPtr PrepareForJob(bool readOnly)
+        bool IsCacheValid(int count)
         {
-            // A negative capacity: the Editor asserts once after the setter (tests/projects/
-            // transformaccess negative*, a step that schedules one job) and runs the job over the
-            // transforms all the same. That the job's scheduling asserts, and read-only jobs too,
-            // is inferred, not measured.
-            if (m_Capacity < 0) UnityEngine.Debug.LogAssertion(NoJobCount);
-            int count = m_Transforms.Count;
-            var snapshot = m_Transforms.ToArray();
-            // Sorted by hierarchy root, user order within a hierarchy.
-            var roots = new Dictionary<UnityEngine.Transform, int>();
-            var keys = new int[count];
+            return !m_Dirty
+                && m_CachedSnapshot != null
+                && m_CachedCount == count
+                && m_CachedTopologyVersion == TransformWorldNative.TopologyVersion;
+        }
+
+        void RebuildSnapshot(int count)
+        {
+            ReleaseCachedSnapshot();
+
+            if (m_Keys.Length < count)
+            {
+                int size = Math.Max(count, 16);
+                m_Keys = new int[size];
+                m_Order = new int[size];
+            }
+            m_HeaderToGroup.Clear();
+            m_UniqueHeaders.Clear();
+            m_UniqueRectRoots.Clear();
+
             for (int i = 0; i < count; i++)
             {
-                var t = snapshot[i];
-                if (t == null)
+                var t = m_Transforms[i];
+                if ((object)t == null || t.m_Destroyed || t.m_Header == null)
                 {
-                    keys[i] = int.MaxValue;
+                    m_Keys[i] = int.MaxValue;
                     continue;
                 }
-                var root = t;
-                while (root.m_Parent != null) root = root.m_Parent;
-                if (!roots.TryGetValue(root, out int key)) roots[root] = key = roots.Count;
-                keys[i] = key;
+                var h = t.m_Header;
+                nint ptr = (nint)h;
+                if (!m_HeaderToGroup.TryGetValue(ptr, out int key))
+                {
+                    key = m_UniqueHeaders.Count;
+                    m_HeaderToGroup[ptr] = key;
+                    m_UniqueHeaders.Add(ptr);
+                    if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                        m_UniqueRectRoots.Add(t.root);
+                }
+                m_Keys[i] = key;
             }
-            var order = new int[count];
-            for (int i = 0; i < count; i++) order[i] = i;
-            Array.Sort(order, (a, b) => keys[a] != keys[b] ? keys[a].CompareTo(keys[b]) : a.CompareTo(b));
-            m_LastGroups = new List<(int, int)>();
+
+            for (int i = 0; i < count; i++) m_Order[i] = i;
+            if (count > 1)
+                m_Order.AsSpan(0, count).Sort(m_OrderComparison);
+
+            m_LastGroups.Clear();
             for (int i = 0; i < count;)
             {
                 int j = i;
-                while (j < count && keys[order[j]] == keys[order[i]]) j++;
+                int g = m_Keys[m_Order[i]];
+                while (j < count && m_Keys[m_Order[j]] == g) j++;
                 m_LastGroups.Add((i, j));
                 i = j;
             }
-            m_LastOrder = order;
 
-            int accessOffset = JobDataSize + HeaderSize + ((count * 4 + 15) & ~15);
-            var memory = (byte*)NativeMemory.AllocZeroed((nuint)(accessOffset + count * sizeof(UnityEngine.Jobs.TransformAccess) + 16));
-            var header = (int*)(memory + JobDataSize);
-            var handle = GCHandle.Alloc(snapshot);
-            header[0] = Magic;
-            header[1] = count;
-            *(IntPtr*)(header + 2) = GCHandle.ToIntPtr(handle);
-            int* sortedToUser = (int*)(memory + JobDataSize + HeaderSize);
+            int sortedToUserOffset = (JobDataPairSize + sizeof(SnapshotHeader) + 15) & ~15;
+            int accessOffset = (sortedToUserOffset + count * sizeof(int) + 15) & ~15;
+            int totalBytes = accessOffset + count * sizeof(UnityEngine.Jobs.TransformAccess) + 16;
+
+            var memory = (byte*)NativeMemory.AlignedAlloc((nuint)totalBytes, 16);
+            NativeMemory.Clear(memory, (nuint)totalBytes);
+
+            var header = (SnapshotHeader*)(memory + JobDataPairSize);
+            header->Magic = Magic;
+            header->Count = count;
+            header->RefCount = 1; // owned by TransformAccessArrayData
+            header->Flags = 0;
+            header->OwnerHandle = IntPtr.Zero;
+            header->SortedToUserOffset = sortedToUserOffset;
+            header->AccessOffset = accessOffset;
+
+            int* sortedToUser = (int*)(memory + sortedToUserOffset);
             var access = (UnityEngine.Jobs.TransformAccess*)(memory + accessOffset);
             for (int i = 0; i < count; i++)
             {
-                sortedToUser[i] = order[i];
-                access[i] = new UnityEngine.Jobs.TransformAccess(snapshot[order[i]] == null ? IntPtr.Zero : GCHandle.ToIntPtr(handle), order[i]);
+                int userIdx = m_Order[i];
+                sortedToUser[i] = userIdx;
+                var t = m_Transforms[userIdx];
+                if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
+                    access[i] = new UnityEngine.Jobs.TransformAccess(t.m_Header, t.m_Slot);
+                else
+                    access[i] = new UnityEngine.Jobs.TransformAccess(null, -1);
             }
-            *(IntPtr*)memory = (IntPtr)header;
-            *(int*)(memory + IntPtr.Size) = readOnly ? 1 : 0;
-            return (IntPtr)memory;
+
+            // ReadWrite TransformJobData at offset 0.
+            *(IntPtr*)(memory + 0) = (IntPtr)header;
+            *(int*)(memory + IntPtr.Size) = 0;
+            // ReadOnly TransformJobData at offset 16.
+            *(IntPtr*)(memory + 16) = (IntPtr)header;
+            *(int*)(memory + 16 + IntPtr.Size) = 1;
+
+            m_CachedSnapshot = memory;
+            m_CachedCount = count;
+            m_CachedTopologyVersion = TransformWorldNative.TopologyVersion;
+            m_Dirty = false;
         }
 
-        /// <summary>Frees the snapshot of a transform job's data (when the job is synced).</summary>
+        /// <summary>The job data a transform job reads (refcounted; released when the job is synced).</summary>
+        internal IntPtr PrepareForJob(bool readOnly)
+        {
+            if (m_Capacity < 0) UnityEngine.Debug.LogAssertion(NoJobCount);
+            int count = m_Transforms.Count;
+            if (!IsCacheValid(count))
+                RebuildSnapshot(count);
+
+            // Sync any RectTransform local positions before workers read/write.
+            for (int i = 0; i < m_UniqueRectRoots.Count; i++)
+                m_UniqueRectRoots[i].SyncRectLocalPositionsSubtree();
+
+            if (readOnly)
+            {
+                // Propagate every dirty hierarchy on the main thread before ScheduleReadOnly so
+                // multiple workers reading the same hierarchy concurrently never mutate its slab.
+                bool measured = Compat.TransformLocalPoseMatrixMeasured;
+                for (int i = 0; i < m_UniqueHeaders.Count; i++)
+                {
+                    var h = (TransformHierarchyHeader*)m_UniqueHeaders[i];
+                    if ((h->Flags & TransformHierarchyHeader.HierarchyFlagDirty) != 0)
+                        TransformWorldNative.PropagateHierarchy(h, measured);
+                }
+            }
+
+            var header = (SnapshotHeader*)(m_CachedSnapshot + JobDataPairSize);
+            if (!readOnly)
+            {
+                for (int i = 0; i < m_UniqueHeaders.Count; i++)
+                    ((TransformHierarchyHeader*)m_UniqueHeaders[i])->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
+                header->Flags = 1;
+                header->OwnerHandle = GCHandle.ToIntPtr(m_Self);
+            }
+            else
+            {
+                header->Flags = 0;
+                header->OwnerHandle = IntPtr.Zero;
+            }
+
+            Interlocked.Increment(ref header->RefCount);
+            return (IntPtr)(m_CachedSnapshot + (readOnly ? 16 : 0));
+        }
+
+        /// <summary>Releases a transform job's reference to its snapshot and delivers any pending
+        /// managed listeners on the main thread when the job is synced.</summary>
         internal static void ReleaseJobData(IntPtr jobData)
         {
-            var header = *(int**)jobData;
-            if (header == null || header[0] != Magic) return;
-            GCHandle.FromIntPtr(*(IntPtr*)(header + 2)).Free();
-            header[0] = 0;
+            if (jobData == IntPtr.Zero) return;
+            var header = *(SnapshotHeader**)jobData;
+            if (header == null || header->Magic != Magic) return;
+
+            if (header->Flags != 0 && header->OwnerHandle != IntPtr.Zero)
+            {
+                var handle = GCHandle.FromIntPtr(header->OwnerHandle);
+                if (handle.IsAllocated && handle.Target is TransformAccessArrayData owner)
+                    owner.NotifyPostJobListeners();
+            }
+
+            if (Interlocked.Decrement(ref header->RefCount) == 0)
+            {
+                header->Magic = 0;
+                NativeMemory.AlignedFree((byte*)header - JobDataPairSize);
+            }
+        }
+
+        void NotifyPostJobListeners()
+        {
+            bool dispatch = ObjectDispatch.HasTransformTracking;
+            bool motion = FrameBuilder.IsMotionSeeded;
+            for (int i = 0; i < m_Transforms.Count; i++)
+            {
+                var t = m_Transforms[i];
+                if ((object)t == null || t.m_Destroyed || t.m_Header == null) continue;
+                var h = t.m_Header;
+                if ((h->Flags & TransformHierarchyHeader.HierarchyFlagJobWritten) == 0) continue;
+                int slot = t.m_Slot;
+                if ((h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagJobWritten) == 0) continue;
+                h->NodeFlags[slot] &= ~TransformHierarchyHeader.NodeFlagJobWritten;
+                if (!t.m_PendingDirty) t.QueuePendingDirty();
+                if (t is UnityEngine.RectTransform rt)
+                {
+                    var lp = h->LocalPos[slot];
+                    var reference = rt.AnchorReference();
+                    rt.m_AnchoredPosition = new UnityEngine.Vector2(lp.x - reference.x, lp.y - reference.y);
+                    rt.m_LocalPosition = lp;
+                    rt.OnLocalChanged();
+                }
+                if (dispatch) ObjectDispatch.TransformChanged(t);
+                if (motion) FrameBuilder.MarkMotionTransformDirty(t);
+            }
+            for (int i = 0; i < m_Transforms.Count; i++)
+            {
+                var t = m_Transforms[i];
+                if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
+                    t.m_Header->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
+            }
         }
 
         /// <summary>Ranges of sorted indices, whole hierarchies each, at most <paramref name="maxChunks"/>.</summary>
         internal List<(int Begin, int End)> HierarchyRanges(int maxChunks)
         {
             var groups = m_LastGroups;
-            var chunks = new List<(int, int)>();
+            var chunks = m_LastChunks;
+            chunks.Clear();
             if (groups.Count == 0)
             {
                 chunks.Add((0, 0));
@@ -584,17 +881,16 @@ namespace Unbound.Runtime.Jobs
 
         internal static IntPtr SnapshotSortedToUser(IntPtr snapshot)
         {
-            var header = (int*)snapshot;
-            if (header[0] != Magic) throw new InvalidOperationException("Not a transform job's TransformAccessArray");
-            return (IntPtr)((byte*)header + HeaderSize);
+            var header = (SnapshotHeader*)snapshot;
+            if (header->Magic != Magic) throw new InvalidOperationException("Not a transform job's TransformAccessArray");
+            return (IntPtr)((byte*)header - JobDataPairSize + header->SortedToUserOffset);
         }
 
         internal static IntPtr SnapshotAccess(IntPtr snapshot)
         {
-            var header = (int*)snapshot;
-            if (header[0] != Magic) throw new InvalidOperationException("Not a transform job's TransformAccessArray");
-            int count = header[1];
-            return (IntPtr)((byte*)header - JobDataSize + JobDataSize + HeaderSize + ((count * 4 + 15) & ~15));
+            var header = (SnapshotHeader*)snapshot;
+            if (header->Magic != Magic) throw new InvalidOperationException("Not a transform job's TransformAccessArray");
+            return (IntPtr)((byte*)header - JobDataPairSize + header->AccessOffset);
         }
     }
 }
