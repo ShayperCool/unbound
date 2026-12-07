@@ -924,7 +924,7 @@ namespace UnityEditor
                 else
                 {
                     var ownInst = PrefabLinks.Of(instanceRoot)?.Instance;
-                    bool isOwnPrefab = contents == null && ownInst != null && !IsPartOfPrefabAsset(instanceRoot)
+                    bool isOwnPrefab = ownInst != null && !IsPartOfPrefabAsset(instanceRoot)
                         && string.Equals(ownInst.SourceGuid, file.Guid, StringComparison.OrdinalIgnoreCase);
                     CheckCyclicNestingForSave(instanceRoot, file, isOwnPrefab ? ownInst : null);
                     success = PrefabContents.Replace(instanceRoot, file, matchHierarchy: true, ownInstance: isOwnPrefab ? ownInst : null);

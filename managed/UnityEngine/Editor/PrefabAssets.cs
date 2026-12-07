@@ -211,7 +211,10 @@ namespace Unbound.Runtime
                     var mGuid = m.Target.Guid ?? data.SourceGuid;
                     if (!m.Target.IsNull && string.Equals(mGuid, assetGuid, StringComparison.OrdinalIgnoreCase)
                         && remappedIds.TryGetValue(m.Target.FileId, out var newId))
+                    {
                         data.Stored[i] = (new ObjectRef(newId, m.Target.Guid, m.Target.Type), m.Path, m.Value, m.Reference);
+                        data.Edited = true;
+                    }
                 }
                 if (data.ReferenceObjects.Count > 0)
                 {
@@ -223,6 +226,24 @@ namespace Unbound.Runtime
                     }
                     data.ReferenceObjects.Clear();
                     foreach (var kv in updated) data.ReferenceObjects[kv.Key] = kv.Value;
+                }
+                for (int i = 0; i < data.RemovedGameObjectRefs.Count; i++)
+                {
+                    var r = data.RemovedGameObjectRefs[i];
+                    var rGuid = r.Guid ?? data.SourceGuid;
+                    if (!r.IsNull && string.Equals(rGuid, assetGuid, StringComparison.OrdinalIgnoreCase)
+                        && remappedIds.TryGetValue(r.FileId, out var newId))
+                        data.RemovedGameObjectRefs[i] = new ObjectRef(newId, r.Guid, r.Type);
+                }
+                if (data.ConflictDroppedSources != null && data.ConflictDroppedSources.Count > 0)
+                {
+                    var remappedDropped = new HashSet<(GameObject Owner, long SourceFileId)>();
+                    foreach (var entry in data.ConflictDroppedSources)
+                    {
+                        long fid = remappedIds.TryGetValue(entry.SourceFileId, out var newId) ? newId : entry.SourceFileId;
+                        remappedDropped.Add((entry.Owner, fid));
+                    }
+                    data.ConflictDroppedSources = remappedDropped;
                 }
             }
         }

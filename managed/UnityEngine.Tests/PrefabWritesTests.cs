@@ -3310,11 +3310,17 @@ namespace UnityEngine.Tests
             }
 
             // 3. Regular -> Variant with pre-existing live scene instance: old fileID evicted, new fileID
-            // reported by TryGetLocation, and pre-existing scene instance survives merge with new values.
+            // reported by TryGetLocation, and pre-existing scene instance survives merge with remapped
+            // Stored targets (Edited=true), RemovedGameObjectRefs, and ConflictDroppedSources.
             var regTargetFile = MakeSinglePrefab("RegTarget", 30, out var regTarget);
             Assert.True(AssetDatabaseRuntime.TryGetLocation(regTarget, out _, out long oldRegRootId));
             var regPeer = (GameObject)PrefabUtility.InstantiatePrefab(regTarget);
             m_Made.Add(regPeer);
+            var regPeerData = PrefabLinks.Of(regPeer).Instance;
+            regPeerData.Stored.Add((new ObjectRef(oldRegRootId, regTargetFile.Guid, 3), "m_Name", "PeerKeep", default));
+            regPeerData.RemovedGameObjectRefs.Add(new ObjectRef(oldRegRootId, regTargetFile.Guid, 3));
+            regPeerData.ConflictDroppedSources = new HashSet<(GameObject, long)> { (regPeer, oldRegRootId) };
+            regPeerData.Edited = false;
             var instAForReg = (GameObject)PrefabUtility.InstantiatePrefab(baseA);
             m_Made.Add(instAForReg);
             instAForReg.GetComponent<PrefabTestHolder>().count = 44;
@@ -3326,6 +3332,10 @@ namespace UnityEngine.Tests
             Assert.Null(AssetDatabaseRuntime.Load(regTargetFile.Guid, oldRegRootId, typeof(GameObject)));
             Assert.False(regPeer.m_Destroyed);
             Assert.Equal(44, regPeer.GetComponent<PrefabTestHolder>().count);
+            Assert.True(regPeerData.Edited);
+            Assert.Contains(regPeerData.Stored, m => m.Target.FileId == newRegRootId && m.Path == "m_Name");
+            Assert.Contains(regPeerData.RemovedGameObjectRefs, r => r.FileId == newRegRootId);
+            Assert.Contains((regPeer, newRegRootId), regPeerData.ConflictDroppedSources);
 
             // 4. LoadPrefabContents cyclic nesting refusal, second save after SaveAsPrefabAssetAndConnect
             // without self-cycle, and persistent child asset refusal on existing prefab.
@@ -3355,6 +3365,18 @@ namespace UnityEngine.Tests
                 Assert.True(okConn2);
                 Assert.Equal(333, m_Asset.GetComponent<PrefabTestHolder>().count);
                 Assert.DoesNotContain(m_Guid, FileText(), StringComparison.OrdinalIgnoreCase);
+
+                // SaveAsPrefabAssetAndConnect of LoadPrefabContents to ANOTHER existing prefab, followed by
+                // SaveAsPrefabAsset to that same other prefab, must not throw "Cyclic nesting detected".
+                var otherForConnFile = MakeSinglePrefab("OtherForConn", 50, out var otherForConn);
+                cRoot.GetComponent<PrefabTestHolder>().count = 444;
+                PrefabUtility.SaveAsPrefabAssetAndConnect(cRoot, otherForConnFile.Path, InteractionMode.AutomatedAction, out bool okConnOther);
+                Assert.True(okConnOther);
+                cRoot.GetComponent<PrefabTestHolder>().count = 555;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(cRoot.GetComponent<PrefabTestHolder>());
+                PrefabUtility.SaveAsPrefabAsset(cRoot, otherForConnFile.Path, out bool okSaveOther);
+                Assert.True(okSaveOther);
+                Assert.Equal(555, otherForConn.GetComponent<PrefabTestHolder>().count);
             }
             finally
             {
