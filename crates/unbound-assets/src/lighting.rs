@@ -123,6 +123,25 @@ fn seq<'v>(v: &'v Value, key: &str) -> &'v [Value] {
     v.get(key).and_then(Value::as_seq).unwrap_or_default()
 }
 
+/// Unity's class ID for `LightingDataAsset`.
+pub const LIGHTING_DATA_ASSET_CLASS_ID: i32 = 1120;
+
+/// A LightingDataAsset of a serialized file, or `None` when the file has no `LightingDataAsset`
+/// object with `path_id` (e.g. a scene holding a stale sub-asset `fileID` after a re-bake).
+/// Malformed or unsupported `LightingDataAsset` data still returns an error.
+pub fn try_read_lighting_data(
+    file: &crate::serialized::SerializedFile,
+    path_id: i64,
+) -> Result<Option<LightingData>> {
+    let Some(info) = file.objects.iter().find(|o| o.path_id == path_id) else {
+        return Ok(None);
+    };
+    if info.class_id != LIGHTING_DATA_ASSET_CLASS_ID {
+        return Ok(None);
+    }
+    read_lighting_data(file, path_id).map(Some)
+}
+
 /// A LightingDataAsset of a serialized file, its references resolved by the file's externals.
 pub fn read_lighting_data(
     file: &crate::serialized::SerializedFile,
@@ -356,13 +375,13 @@ pub struct BuiltinLightingImporter {
 }
 
 impl Importer for BuiltinLightingImporter {
-    type Output = LightingData;
+    type Output = Option<LightingData>;
     const KIND: &'static str = "builtin-lighting";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
 
-    fn import(&self, _source: &Path, bytes: &[u8], _meta: &Value) -> Result<LightingData> {
+    fn import(&self, _source: &Path, bytes: &[u8], _meta: &Value) -> Result<Option<LightingData>> {
         let file = crate::serialized::SerializedFile::parse(bytes)?;
-        read_lighting_data(&file, self.path_id)
+        try_read_lighting_data(&file, self.path_id)
     }
 
     fn options_key(&self) -> String {
@@ -389,7 +408,8 @@ mod tests {
         };
         let data = BuiltinLightingImporter { path_id: 20201 }
             .import(&file, &bytes, &Value::Null)
-            .unwrap();
+            .unwrap()
+            .expect("built-in lighting data object 20201 exists");
         assert_eq!(data.name, "LightingData");
         assert_eq!(data.ambient_probe.len(), 27);
         assert!((data.ambient_probe[0] - 0.180283785).abs() < 1e-7);
@@ -420,7 +440,8 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         let data = BuiltinLightingImporter { path_id: 112000000 }
             .import(&file, &bytes, &Value::Null)
-            .unwrap();
+            .unwrap()
+            .expect("baked lighting data object 112000000 exists");
         let lightmap = ObjectPtr {
             guid: Some("96a7994b4d6074e308ed29be6a522349".into()),
             path_id: 2800000,
@@ -478,7 +499,8 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         let data = BuiltinLightingImporter { path_id: 112000000 }
             .import(&file, &bytes, &Value::Null)
-            .unwrap();
+            .unwrap()
+            .expect("realtimegi lighting data object 112000000 exists");
         let probes = data.probes.unwrap();
         assert_eq!((probes.positions.len(), probes.coefficients.len()), (9, 0));
         assert!(!probes.tetrahedra.is_empty());
@@ -515,7 +537,8 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         let data = BuiltinLightingImporter { path_id: 112000000 }
             .import(&file, &bytes, &Value::Null)
-            .unwrap();
+            .unwrap()
+            .expect("lightprobes lighting data object 112000000 exists");
         let probes = data.probes.unwrap();
         assert_eq!(probes.occlusion.len(), probes.positions.len());
         // The sun (probe occlusion light 1) is baked into channel 0, the lamp (0) into 1.
@@ -527,5 +550,30 @@ mod tests {
                 mask_channel: [0, 1, -1, -1],
             }
         );
+    }
+
+    #[test]
+    fn missing_or_wrong_class_path_id_returns_none_while_corrupt_data_still_fails() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/baked/Assets/Scenes/Baked/LightingData.asset");
+        let bytes = std::fs::read(&file).unwrap();
+        // Stale sub-asset fileID (e.g. a multi-scene bake overwritten by a single-scene bake):
+        // the file only holds 112000000 and 25800002, so 112000002 resolves to None.
+        let missing = BuiltinLightingImporter { path_id: 112000002 }
+            .import(&file, &bytes, &Value::Null)
+            .unwrap();
+        assert!(missing.is_none());
+        // Object 25800002 exists in the file but is a LightProbes (class 258), not a LightingDataAsset (1120).
+        let wrong_class = BuiltinLightingImporter { path_id: 25800002 }
+            .import(&file, &bytes, &Value::Null)
+            .unwrap();
+        assert!(wrong_class.is_none());
+        // Truncated/corrupt serialized bytes still fail loudly.
+        let corrupt = BuiltinLightingImporter { path_id: 112000000 }.import(
+            &file,
+            &bytes[..64],
+            &Value::Null,
+        );
+        assert!(corrupt.is_err());
     }
 }

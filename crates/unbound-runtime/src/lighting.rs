@@ -14,26 +14,34 @@ use unbound_assets::{
     texture::unity_format,
 };
 use unbound_project::assetdb::AssetDb;
-use unbound_yaml::{Guid, Value};
+use unbound_yaml::Guid;
 
 /// Unity's built-in resources (`unity_builtin_extra`, `unity default resources`).
 const BUILTIN_EXTRA: &str = "0000000000000000f000000000000000";
 
-/// The file a `{guid}` names: an asset of the project, or the install's built-in resources (also
-/// the routing of the `editor-resource` op's built-in objects, `editor_resources::builtin_object`).
-pub(crate) fn serialized_file(db: &AssetDb, unity_data: &Path, guid: &str) -> Result<PathBuf> {
+/// The file a `{guid}` names: an asset of the project (or `None` if no asset in the project has
+/// that valid GUID), or the install's built-in resources (also the routing of the `editor-resource`
+/// op's built-in objects, `editor_resources::builtin_object`).
+pub(crate) fn try_serialized_file(
+    db: &AssetDb,
+    unity_data: &Path,
+    guid: &str,
+) -> Result<Option<PathBuf>> {
     Ok(if guid.eq_ignore_ascii_case(BUILTIN_EXTRA) {
-        unity_data.join("Resources/unity_builtin_extra")
+        Some(unity_data.join("Resources/unity_builtin_extra"))
     } else if guid.eq_ignore_ascii_case(crate::editor_resources::EDITOR_GUID) {
-        unity_data.join("Resources/unity editor resources")
+        Some(unity_data.join("Resources/unity editor resources"))
     } else if guid.eq_ignore_ascii_case(crate::editor_resources::DEFAULT_GUID) {
-        unity_data.join("Resources/unity default resources")
+        Some(unity_data.join("Resources/unity default resources"))
     } else {
-        db.by_guid(Guid::parse(guid).context("bad guid")?)
-            .with_context(|| format!("no asset with guid {guid}"))?
-            .file
-            .clone()
+        let parsed = Guid::parse(guid).context("bad guid")?;
+        db.by_guid(parsed).map(|entry| entry.file.clone())
     })
+}
+
+/// The file a `{guid}` names, failing when no asset in the project has that GUID.
+pub(crate) fn serialized_file(db: &AssetDb, unity_data: &Path, guid: &str) -> Result<PathBuf> {
+    try_serialized_file(db, unity_data, guid)?.with_context(|| format!("no asset with guid {guid}"))
 }
 
 /// Whether `{guid}` names one of the install's built-in resource files. They do not change while
@@ -56,9 +64,11 @@ fn meta_of(file: &Path) -> PathBuf {
     PathBuf::from(format!("{}.meta", file.display()))
 }
 
-/// The lighting data `{fileID, guid}` names: `{ name, lightmapsMode, ambientProbe: [27],
-/// defaultReflection, reflectionProbes: [{ object, prefab, cubemap }], lightmaps: [{ color, dir,
-/// shadowMask }], renderers: [{ object, prefab,
+/// The lighting data `{fileID, guid}` names, or `null` when the asset GUID is missing from the
+/// project or the serialized file contains no `LightingDataAsset` with `fileID` (matching Unity
+/// 6000.0.71f1's unresolved `PPtr<LightingDataAsset>` handling): `{ name, lightmapsMode,
+/// ambientProbe: [27], defaultReflection, reflectionProbes: [{ object, prefab, cubemap }],
+/// lightmaps: [{ color, dir, shadowMask }], renderers: [{ object, prefab,
 /// index, st: [4], indexDynamic, stDynamic: [4] }], lights: [{ object, prefab,
 /// probeOcclusionLightIndex, occlusionMaskChannel, lightmapBakeType, mixedLightingMode, isBaked }],
 /// probes: { positions: [3n], coefficients: [27n], tetrahedra: [{ indices, neighbors, matrix }],
@@ -66,7 +76,9 @@ fn meta_of(file: &Path) -> PathBuf {
 /// Floats are numbers, a non-finite one the string `"NaN"`, `"Infinity"` or `"-Infinity"` (JSON
 /// has no literal for them; bakes hold them, see [`float`]).
 pub fn lighting_data(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) -> Result<Json> {
-    let file = serialized_file(db, unity_data, guid)?;
+    let Some(file) = try_serialized_file(db, unity_data, guid)? else {
+        return Ok(Json::Null);
+    };
     if !is_builtin_file(guid) {
         return read_lighting_data(&file, guid, file_id);
     }
@@ -97,6 +109,9 @@ fn read_lighting_data(file: &Path, guid: &str, file_id: i64) -> Result<Json> {
     if let Err(e) = cache.save() {
         tracing::debug!("saving the built-in cache index: {e:#}");
     }
+    let Some(data) = data.as_ref() else {
+        return Ok(Json::Null);
+    };
     let reference = |p: &Option<ObjectPtr>| match p {
         Some(p) => json!({ "guid": p.guid.as_deref().unwrap_or(guid), "fileId": p.path_id }),
         None => Json::Null,
@@ -309,5 +324,39 @@ mod tests {
         // A finite value reads back as the same single.
         let value = float(0.543_080_03);
         assert_eq!(value.as_f64().unwrap() as f32, 0.543_080_03);
+    }
+
+    #[test]
+    fn missing_guid_or_missing_object_returns_null_while_bad_guid_fails() {
+        let assets =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/baked/Assets");
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let unity_data = Path::new("/nonexistent");
+        // Valid GUID that does not exist in the project resolves to Json::Null.
+        let missing_guid = lighting_data(
+            &db,
+            unity_data,
+            "76b58b6562eeb1c4bbc486f87e53d147",
+            112000001,
+        )
+        .unwrap();
+        assert_eq!(missing_guid, Json::Null);
+
+        // Existing LightingData.asset whose object table holds 112000000 (not 112000002):
+        // resolves to Json::Null without error; 112000000 itself still loads.
+        let entry = db
+            .by_path("Assets/Scenes/Baked/LightingData.asset")
+            .expect("baked project has LightingData.asset");
+        let guid = entry.guid.to_string();
+        let missing_obj = lighting_data(&db, unity_data, &guid, 112000002).unwrap();
+        assert_eq!(missing_obj, Json::Null);
+        let valid = lighting_data(&db, unity_data, &guid, 112000000).unwrap();
+        assert!(valid.is_object(), "{valid}");
+
+        // Malformed GUID string still fails loudly.
+        assert!(lighting_data(&db, unity_data, "not-a-guid", 112000000).is_err());
     }
 }

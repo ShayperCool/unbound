@@ -141,12 +141,16 @@ fn with_scene<T>(handle: u64, f: impl FnOnce(&mut Scene) -> Result<T>) -> Result
     f(scene)
 }
 
-/// Loads the precomputed realtime GI of lighting data `{guid, fileId}`: `null` without any, else
-/// `{ handle, atlases: [size], systems: [{ atlas, offset: [x, y], width, height, renderers:
-/// [{ object, prefab, st: [4] }] }], probes: { count, error }, directionality: { error, copies } }`
-/// (`directionality.error`: why the scene has none; `copies`: whether a system copies texels).
+/// Loads the precomputed realtime GI of lighting data `{guid, fileId}`: `null` without any (or
+/// when the asset GUID is missing from the project or the file holds no `LightingDataAsset` with
+/// `fileId`), else `{ handle, atlases: [size], systems: [{ atlas, offset: [x, y], width, height,
+/// renderers: [{ object, prefab, st: [4] }] }], probes: { count, error }, directionality: { error,
+/// copies } }` (`directionality.error`: why the scene has none; `copies`: whether a system copies
+/// texels).
 pub fn load(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) -> Result<Json> {
-    let file = crate::lighting::serialized_file(db, unity_data, guid)?;
+    let Some(file) = crate::lighting::try_serialized_file(db, unity_data, guid)? else {
+        return Ok(Json::Null);
+    };
     let read = if crate::lighting::is_builtin_file(guid) {
         // The built-in files do not change while the engine runs: the built-in lighting data
         // scenes without a bake use is read once, not at every scene load.
@@ -188,13 +192,19 @@ static BUILTIN_PRECOMPUTED: Mutex<
 > = Mutex::new(None);
 
 /// The precomputed realtime GI of lighting data `file_id` in `file`, with its light probes'
-/// probe sets; `None` without any.
+/// probe sets; `None` without any or when `file` holds no `LightingDataAsset` with `file_id`.
 fn read_precomputed(
     file: &Path,
     file_id: i64,
 ) -> Result<Option<(unbound_gi::data::Precomputed, ProbeRanges)>> {
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let serialized = SerializedFile::parse(&bytes)?;
+    let Some(info) = serialized.objects.iter().find(|o| o.path_id == file_id) else {
+        return Ok(None);
+    };
+    if info.class_id != unbound_assets::lighting::LIGHTING_DATA_ASSET_CLASS_ID {
+        return Ok(None);
+    }
     let object = serialized
         .read(file_id)
         .with_context(|| format!("reading lighting data {file_id} of {}", file.display()))?;
@@ -2178,5 +2188,42 @@ mod tests {
             serde_json::from_str(&json("[0,0,0,1,0,0,0,0,1]", "[0,0,1,0,0]")).unwrap();
         let e = bake_request(r).unwrap_err().to_string();
         assert!(e.contains("UV"), "{e}");
+    }
+
+    #[test]
+    fn missing_guid_or_missing_lighting_data_object_loads_as_null() {
+        let assets =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/realtimegi/Assets");
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let unity_data = Path::new("/nonexistent");
+        // Missing asset GUID returns Json::Null without error.
+        let missing_guid = load(
+            &db,
+            unity_data,
+            "76b58b6562eeb1c4bbc486f87e53d147",
+            112000001,
+        )
+        .unwrap();
+        assert_eq!(missing_guid, Json::Null);
+
+        // Existing LightingData.asset with a stale/missing object fileID (or a non-LightingDataAsset
+        // object like LightProbes 25800002) returns Json::Null without error.
+        let entry = db
+            .by_path("Assets/Scenes/Room/LightingData.asset")
+            .expect("realtimegi project has Room/LightingData.asset");
+        let guid = entry.guid.to_string();
+        assert_eq!(load(&db, unity_data, &guid, 112000002).unwrap(), Json::Null);
+        assert_eq!(load(&db, unity_data, &guid, 25800002).unwrap(), Json::Null);
+
+        // Control: valid LightingDataAsset 112000000 still loads its precomputed realtime GI.
+        let valid = load(&db, unity_data, &guid, 112000000).unwrap();
+        let handle = valid
+            .get("handle")
+            .and_then(Json::as_u64)
+            .expect("loaded handle");
+        release(handle);
     }
 }

@@ -856,46 +856,79 @@ namespace UnityEngine
         /// (<see cref="BakedLighting"/>) of the objects of <paramref name="file"/>. The probe and
         /// the reflection are the ones in effect when the scene's RenderSettings are (the active
         /// scene's: a scene loaded beside it keeps its own until it is the active one, as in the
-        /// Unity 6000.0.71f1 Editor, tests/projects/realtimegi *-plus-*).</summary>
-        internal static void ReadLightingData(ObjectRef reference, LoadedFile file = null, bool firstScene = true, int scene = 0)
+        /// Unity 6000.0.71f1 Editor, tests/projects/realtimegi *-plus-*). Returns the effective
+        /// lighting data reference (<c>default</c> when the reference could not be resolved to an
+        /// asset object, or <see cref="s_BuiltinLightingData"/> when an earlier-release default
+        /// scene upgraded to it).</summary>
+        internal static ObjectRef ReadLightingData(ObjectRef reference, LoadedFile file = null, bool firstScene = true, int scene = 0)
         {
             var owner = SettingsOf(file);
             SphericalHarmonicsL2? ambient = null;
             Cubemap sky = null;
             if (firstScene) LightmapSettings.Reset();
             BindBakedSkybox(file, reference, null);
+            bool loaded = false;
+            bool canRead = Native.IsReady || s_ReadLightingDataForTests != null;
+            if (!reference.IsNull && reference.Guid != null && canRead)
+            {
+                if (TryReadLightingData(reference, file, scene, out ambient, out sky, out bool missing))
+                    loaded = true;
+                else if (missing)
+                    reference = default;
+            }
             if (reference.IsNull && owner != null)
             {
                 if (!Compat.SceneWithoutLightingDataMeasured)
                     Unbound.Runtime.Stubs.Ignored("A scene without lighting data",
                         "has a zero ambient probe and a black default reflection, as measured in the Unity 6000.0.71f1 Editor; this project's release is not measured (releases before Unity 6 bake both by default, and Unity 6 gives an earlier release's default scene its built-in lighting data)");
-                else if (EarlierDefaultEnvironment(owner.Body, file)) reference = s_BuiltinLightingData;
+                else if (EarlierDefaultEnvironment(owner.Body, file))
+                    reference = s_BuiltinLightingData;
             }
-            if (!reference.IsNull && reference.Guid != null && Native.IsReady)
-            {
-                try
-                {
-                    var json = Native.Call("lighting-data", System.Text.Json.JsonSerializer.Serialize(new { guid = reference.Guid, fileId = reference.FileId }));
-                    var root = System.Text.Json.JsonDocument.Parse(json).RootElement;
-                    var sh = new SphericalHarmonicsL2();
-                    int k = 0;
-                    foreach (var v in root.GetProperty("ambientProbe").EnumerateArray())
-                    {
-                        if (k >= 27) break;
-                        sh[k / 9, k % 9] = LightingDataReply.Single(v);
-                        k++;
-                    }
-                    ambient = sh;
-                    BindBakedSkybox(file, reference, sh);
-                    BakedLighting.Read(root, file, scene, reference);
-                    sky = DefaultReflectionOf(root);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogWarning($"Unbound: the scene's lighting data could not be read: {e.Message}");
-                }
-            }
+            if (!loaded && !reference.IsNull && reference.Guid != null && canRead)
+                TryReadLightingData(reference, file, scene, out ambient, out sky, out _);
             SetBakedEnvironment(owner, ambient, sky);
+            return reference;
+        }
+
+        internal static Func<ObjectRef, string> s_ReadLightingDataForTests;
+
+        static bool TryReadLightingData(ObjectRef reference, LoadedFile file, int scene,
+            out SphericalHarmonicsL2? ambient, out Cubemap sky, out bool missing)
+        {
+            ambient = null;
+            sky = null;
+            missing = false;
+            try
+            {
+                var json = s_ReadLightingDataForTests != null
+                    ? s_ReadLightingDataForTests(reference)
+                    : Native.Call("lighting-data", System.Text.Json.JsonSerializer.Serialize(new { guid = reference.Guid, fileId = reference.FileId }));
+                using var document = System.Text.Json.JsonDocument.Parse(json);
+                var root = document.RootElement;
+                if (root.ValueKind == System.Text.Json.JsonValueKind.Null)
+                {
+                    missing = true;
+                    return false;
+                }
+                var sh = new SphericalHarmonicsL2();
+                int k = 0;
+                foreach (var v in root.GetProperty("ambientProbe").EnumerateArray())
+                {
+                    if (k >= 27) break;
+                    sh[k / 9, k % 9] = LightingDataReply.Single(v);
+                    k++;
+                }
+                ambient = sh;
+                BindBakedSkybox(file, reference, sh);
+                BakedLighting.Read(root, file, scene, reference);
+                sky = DefaultReflectionOf(root);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: the scene's lighting data could not be read: {e.Message}");
+                return false;
+            }
         }
 
         /// <summary>Gives the scene whose RenderSettings were read with <paramref name="file"/>

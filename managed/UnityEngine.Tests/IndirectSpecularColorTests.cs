@@ -458,6 +458,66 @@ namespace Unbound.Tests
             }
         }
 
+        [Fact]
+        public void UnresolvedLightingDataResolvesSilentlyAndUpgradesLegacyDefaultScenes()
+        {
+            using var state = new State();
+            using var release = UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured);
+            var colorSpace = QualitySettings.s_ColorSpace;
+            var made = new List<GameObject>();
+            var logs = new List<string>();
+            var previous = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new Capture(logs);
+            var staleRef = new ObjectRef(112000002, "9dfd416195111dc46b09456ce5d2d7d8", 2);
+            var builtinJson = "{\"name\":\"LightingData\",\"lightmapsMode\":0,\"ambientProbe\":[0.18,0,0,0,0,0,0,0,0,0.22,0,0,0,0,0,0,0,0,0.31,0,0,0,0,0,0,0,0],\"defaultReflection\":null,\"reflectionProbes\":[],\"lightmaps\":[],\"renderers\":[],\"lights\":[],\"probes\":null}";
+            var called = new List<ObjectRef>();
+            try
+            {
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                RenderSettings.s_ReadLightingDataForTests = r =>
+                {
+                    called.Add(r);
+                    if (r.FileId == 20201 && r.Guid == "0000000000000000f000000000000000") return builtinJson;
+                    if (r.FileId == 112000009) throw new InvalidOperationException("corrupt lighting data");
+                    return "null";
+                };
+
+                // Unity 6 scene with missing/stale LightingDataAsset: resolves to default silently.
+                var current = state.Scene(Version10, default, null);
+                var resolvedCurrent = RenderSettings.ReadLightingData(staleRef, state.ResolverOf(current), firstScene: false);
+                Assert.True(resolvedCurrent.IsNull);
+                Assert.Empty(logs);
+                Assert.Null(RenderSettings.BakedEnvironment(state.ResolverOf(current)).Probe);
+
+                // Earlier-release default scene with missing/stale LightingDataAsset: falls through
+                // to EarlierDefaultEnvironment and upgrades to the built-in LightingDataAsset.
+                called.Clear();
+                var legacy = state.Scene(EarlierDefault, default, null);
+                FileWithSun(new Vector3(50f, -30f, 0f), 0f, made, file: state.ResolverOf(legacy));
+                var resolvedLegacy = RenderSettings.ReadLightingData(staleRef, state.ResolverOf(legacy), firstScene: false);
+                Assert.Equal(20201, resolvedLegacy.FileId);
+                Assert.Equal("0000000000000000f000000000000000", resolvedLegacy.Guid);
+                Assert.Equal(2, called.Count);
+                Assert.Empty(logs);
+                var probe = RenderSettings.BakedEnvironment(state.ResolverOf(legacy)).Probe;
+                Assert.True(probe.HasValue);
+                Assert.Equal(0.18f, probe.Value[0, 0], 4);
+
+                // Control: a genuine read error still logs a warning and does not upgrade.
+                var broken = new ObjectRef(112000009, "9dfd416195111dc46b09456ce5d2d7d8", 2);
+                var resolvedBroken = RenderSettings.ReadLightingData(broken, state.ResolverOf(legacy), firstScene: false);
+                Assert.Equal(broken, resolvedBroken);
+                Assert.Contains(logs, l => l.Contains("corrupt lighting data"));
+            }
+            finally
+            {
+                RenderSettings.s_ReadLightingDataForTests = null;
+                Debug.unityLogger.logHandler = previous;
+                QualitySettings.s_ColorSpace = colorSpace;
+                foreach (var go in made) UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
         sealed class Capture : ILogHandler
         {
             readonly List<string> m_Logs;
