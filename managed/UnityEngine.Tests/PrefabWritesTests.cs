@@ -3230,5 +3230,157 @@ namespace UnityEngine.Tests
                 PrefabContents.Unload(contentsRoot);
             }
         }
+
+        /// <summary>Regression controls for overwriting prefabs across Regular/Variant transitions:
+        /// no ghost PrefabInstance documents, no stale stripped docs cloned from a prior base,
+        /// evicted old file IDs with surviving scene instances on Regular -> Variant, own-variant
+        /// removed GameObjects, LoadPrefabContents cycle/post-connect saves, persistent child refusal,
+        /// and unmeasured release isolation.</summary>
+        [Fact]
+        public void OverwriteTransitionsStrippedIdsFileIdSyncAndContentsSafetyControls()
+        {
+            // Helper to create a second standalone single-GO Regular prefab BaseB.
+            LoadedFile MakeSinglePrefab(string name, int count, out GameObject root)
+            {
+                var guid = Guid.NewGuid().ToString("N");
+                var f = new LoadedFile { Path = $"Assets/{name}.prefab", Guid = guid };
+                using (ObjectRegistry.AsAssets())
+                {
+                    var go = new GameObject(name, bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var t = (Transform)ComponentFactory.Create(typeof(Transform), go, deserializing: true);
+                    t.IsPersistentAsset = true;
+                    go.m_Transform = t;
+                    go.m_Components.Add(t);
+                    var h = (PrefabTestHolder)ComponentFactory.Create(typeof(PrefabTestHolder), go, deserializing: true);
+                    h.IsPersistentAsset = true;
+                    h.count = count;
+                    go.m_Components.Add(h);
+                    f.Objects[500] = go;
+                    f.Objects[501] = t;
+                    f.Objects[502] = h;
+                    f.MainObject = go;
+                    f.Roots.Add(go);
+                    m_Made.Add(go);
+                    root = go;
+                }
+                AssetDatabaseRuntime.AddLoaded(f);
+                m_Dependents.Add(f);
+                Assert.True(PrefabAssets.Save(f));
+                return f;
+            }
+
+            var baseAFile = MakeSinglePrefab("SingleBaseA", 10, out var baseA);
+            var baseBFile = MakeSinglePrefab("SingleBaseB", 20, out var baseB);
+
+            // 1. Variant -> Regular on a single-GO Variant (no unmatched children): 0 ghost PrefabInstances.
+            var (varSingleFile, _) = Dependent(NewDependentFile("VarSingle"), baseAFile, baseA, null, 8100);
+            Loaded(varSingleFile);
+            var plainRep = new GameObject("PlainRep");
+            m_Made.Add(plainRep);
+            plainRep.AddComponent<PrefabTestHolder>().count = 99;
+            PrefabUtility.SaveAsPrefabAsset(plainRep, varSingleFile.Path, out bool okPlainOverSingle);
+            Assert.True(okPlainOverSingle);
+            var plainDocs = UnityYamlText.Parse(TextOf(varSingleFile));
+            Assert.DoesNotContain(plainDocs, d => d.ClassName == "PrefabInstance");
+            Assert.DoesNotContain(plainDocs, d => d.Header.EndsWith(" stripped", StringComparison.Ordinal));
+
+            // 2. VariantA (with stripped root doc from added SphereCollider) -> VariantB (with added BoxCollider):
+            // 0 ghost BaseA PrefabInstances, and emitted stripped doc references ONLY BaseB.
+            var (varStripFile, varStripRoot) = Dependent(NewDependentFile("VarStrip"), baseAFile, baseA, null, 8200);
+            Loaded(varStripFile);
+            varStripRoot.AddComponent<SphereCollider>().radius = 2f;
+            Assert.True(PrefabAssets.Save(varStripFile));
+            Assert.Contains(UnityYamlText.Parse(TextOf(varStripFile)), d => d.Header.EndsWith(" stripped", StringComparison.Ordinal));
+
+            var instB = (GameObject)PrefabUtility.InstantiatePrefab(baseB);
+            m_Made.Add(instB);
+            instB.AddComponent<BoxCollider>().size = new Vector3(2f, 2f, 2f);
+            PrefabUtility.SaveAsPrefabAsset(instB, varStripFile.Path, out bool okVarAToB);
+            Assert.True(okVarAToB);
+            var varBDocs = UnityYamlText.Parse(TextOf(varStripFile));
+            var singlePi = Assert.Single(varBDocs, d => d.ClassName == "PrefabInstance");
+            Assert.Contains(baseBFile.Guid, singlePi.Body.Get("m_SourcePrefab").Raw, StringComparison.OrdinalIgnoreCase);
+            var strippedDocs = varBDocs.FindAll(d => d.Header.EndsWith(" stripped", StringComparison.Ordinal));
+            Assert.NotEmpty(strippedDocs);
+            foreach (var sd in strippedDocs)
+            {
+                Assert.Equal(singlePi.FileId, SceneFiles.ParseFileId(sd.Body.Get("m_PrefabInstance")));
+                Assert.Contains(baseBFile.Guid, sd.Body.Get("m_CorrespondingSourceObject").Raw, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(baseAFile.Guid, sd.Body.Get("m_CorrespondingSourceObject").Raw, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 3. Regular -> Variant with pre-existing live scene instance: old fileID evicted, new fileID
+            // reported by TryGetLocation, and pre-existing scene instance survives merge with new values.
+            var regTargetFile = MakeSinglePrefab("RegTarget", 30, out var regTarget);
+            Assert.True(AssetDatabaseRuntime.TryGetLocation(regTarget, out _, out long oldRegRootId));
+            var regPeer = (GameObject)PrefabUtility.InstantiatePrefab(regTarget);
+            m_Made.Add(regPeer);
+            var instAForReg = (GameObject)PrefabUtility.InstantiatePrefab(baseA);
+            m_Made.Add(instAForReg);
+            instAForReg.GetComponent<PrefabTestHolder>().count = 44;
+            PrefabUtility.RecordPrefabInstancePropertyModifications(instAForReg.GetComponent<PrefabTestHolder>());
+            PrefabUtility.SaveAsPrefabAsset(instAForReg, regTargetFile.Path, out bool okRegToVar);
+            Assert.True(okRegToVar);
+            Assert.True(AssetDatabaseRuntime.TryGetLocation(regTarget, out _, out long newRegRootId));
+            Assert.NotEqual(oldRegRootId, newRegRootId);
+            Assert.Null(AssetDatabaseRuntime.Load(regTargetFile.Guid, oldRegRootId, typeof(GameObject)));
+            Assert.False(regPeer.m_Destroyed);
+            Assert.Equal(44, regPeer.GetComponent<PrefabTestHolder>().count);
+
+            // 4. LoadPrefabContents cyclic nesting refusal, second save after SaveAsPrefabAssetAndConnect
+            // without self-cycle, and persistent child asset refusal on existing prefab.
+            Assert.Throws<NotSupportedException>(() => PrefabUtility.SaveAsPrefabAsset(m_AssetPart, AssetPath));
+            var cRoot = PrefabContents.Load(m_File, AssetPath);
+            try
+            {
+                var nestedSelf = Instance();
+                nestedSelf.transform.SetParent(cRoot.transform, false);
+                Assert.Equal("Cyclic nesting detected",
+                    Assert.Throws<ArgumentException>(() => PrefabUtility.SaveAsPrefabAsset(cRoot, AssetPath)).Message);
+                Object.DestroyImmediate(nestedSelf);
+
+                cRoot.GetComponent<PrefabTestHolder>().count = 111;
+                PrefabUtility.SaveAsPrefabAssetAndConnect(cRoot, AssetPath, InteractionMode.AutomatedAction, out bool okConn1);
+                Assert.True(okConn1);
+                cRoot.GetComponent<PrefabTestHolder>().count = 222;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(cRoot.GetComponent<PrefabTestHolder>());
+                PrefabUtility.SaveAsPrefabAsset(cRoot, AssetPath, out bool okSave2);
+                Assert.True(okSave2);
+                Assert.Equal(222, m_Asset.GetComponent<PrefabTestHolder>().count);
+                Assert.DoesNotContain(m_Guid, FileText(), StringComparison.OrdinalIgnoreCase);
+
+                cRoot.GetComponent<PrefabTestHolder>().count = 333;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(cRoot.GetComponent<PrefabTestHolder>());
+                PrefabUtility.SaveAsPrefabAssetAndConnect(cRoot, AssetPath, InteractionMode.AutomatedAction, out bool okConn2);
+                Assert.True(okConn2);
+                Assert.Equal(333, m_Asset.GetComponent<PrefabTestHolder>().count);
+                Assert.DoesNotContain(m_Guid, FileText(), StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                PrefabContents.Unload(cRoot);
+            }
+
+            // 5. Saving an instance over its own Variant prefab after DestroyImmediate(Part) writes m_RemovedGameObjects.
+            var (varOwnFile, varOwnAsset) = Dependent(NewDependentFile("VarOwnRem"), m_File, m_Asset, null, 8300);
+            Loaded(varOwnFile);
+            var varOwnInst = (GameObject)PrefabUtility.InstantiatePrefab(varOwnAsset);
+            m_Made.Add(varOwnInst);
+            Object.DestroyImmediate(varOwnInst.transform.Find("Part").gameObject);
+            PrefabUtility.SaveAsPrefabAssetAndConnect(varOwnInst, varOwnFile.Path, InteractionMode.AutomatedAction, out bool okVarOwnRem);
+            Assert.True(okVarOwnRem);
+            var varOwnDocs = UnityYamlText.Parse(TextOf(varOwnFile));
+            var varOwnPi = Assert.Single(varOwnDocs, d => d.ClassName == "PrefabInstance");
+            var varOwnRemItem = Assert.Single(varOwnPi.Body.Get("m_Modification").Get("m_RemovedGameObjects").Items);
+            Assert.Equal("{fileID: 200, guid: " + m_Guid + ", type: 3}", varOwnRemItem.Raw);
+
+            // 6. Unmeasured release control: DestroyImmediate on instance child does not populate RemovedGameObjectRefs.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var unmInst = Instance();
+                Object.DestroyImmediate(unmInst.transform.Find("Part").gameObject);
+                Assert.Empty(PrefabLinks.Of(unmInst).Instance.RemovedGameObjectRefs);
+            }
+        }
     }
 }

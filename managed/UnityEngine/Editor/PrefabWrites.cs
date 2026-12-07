@@ -896,7 +896,17 @@ namespace UnityEditor
             }
             else if (contents != null && contents.File == file)
             {
-                success = PrefabContents.Save(contents);
+                if (Compat.PrefabStructuralSavesMeasured)
+                {
+                    var ownInst = PrefabLinks.Of(instanceRoot)?.Instance;
+                    bool connectedToOwn = ownInst != null
+                        && string.Equals(ownInst.SourceGuid, file.Guid, StringComparison.OrdinalIgnoreCase);
+                    CheckCyclicNestingForSave(instanceRoot, file, connectedToOwn ? ownInst : null);
+                    success = connectedToOwn
+                        ? PrefabContents.Replace(instanceRoot, file, matchHierarchy: true, ownInstance: ownInst)
+                        : PrefabContents.Save(contents);
+                }
+                else success = PrefabContents.Save(contents);
             }
             else if (contents == null && !IsPartOfAnyPrefab(instanceRoot))
             {
@@ -905,6 +915,8 @@ namespace UnityEditor
             }
             else if (Compat.PrefabStructuralSavesMeasured)
             {
+                if (IsPartOfPrefabAsset(instanceRoot) && instanceRoot.transform.parent != null)
+                    throw new NotSupportedException($"Unbound saves root prefab assets only (not {instanceRoot.name} to {path})");
                 if (ReferenceEquals(instanceRoot, file.MainObject))
                 {
                     success = new PrefabAssets.Change(file, PrefabAssets.FileValues(file)).Commit();
@@ -976,7 +988,7 @@ namespace UnityEditor
             }
 
             var ownInst = PrefabLinks.Of(instanceRoot)?.Instance;
-            bool isOwnPrefab = contents == null && ownInst != null
+            bool isOwnPrefab = ownInst != null
                 && string.Equals(ownInst.SourceGuid, file.Guid, StringComparison.OrdinalIgnoreCase);
             CheckCyclicNestingForSave(instanceRoot, file, isOwnPrefab ? ownInst : null);
 
@@ -993,8 +1005,8 @@ namespace UnityEditor
                 if (!updated.Contains(instanceRoot)) updated.Add(instanceRoot);
             }
 
-            if (contents != null && contents.File == file)
-                success = PrefabContents.Save(contents, ConnectInCommit);
+            if (contents != null && contents.File == file && !isOwnPrefab)
+                success = PrefabContents.Save(contents, ConnectInCommit, skipMergeRoot: instanceRoot);
             else
                 success = PrefabContents.Replace(instanceRoot, file, matchHierarchy: true,
                     ownInstance: isOwnPrefab ? ownInst : null, beforeUpdated: ConnectInCommit,

@@ -104,6 +104,14 @@ namespace Unbound.Runtime
             /// <summary>Instances whose live objects are written as plain objects (an in-session
             /// deleted prefab's live scene objects saved as a new regular prefab).</summary>
             internal HashSet<PrefabInstanceData> FlattenInstances;
+            /// <summary>True when a prefab's contents are being replaced wholesale, so unclaimed
+            /// prior PrefabInstance documents in the existing file are not kept.</summary>
+            internal bool ReplaceAll;
+            /// <summary>Prior PrefabInstance file IDs explicitly removed/unlinked in this save.</summary>
+            internal HashSet<long> GoneInstances;
+            /// <summary>Populated by <see cref="Write"/> with the stripped document file IDs actually
+            /// emitted for instance objects in this write pass.</summary>
+            internal Dictionary<Object, long> WrittenStrippedIds;
 
             internal static WriteTarget Of(SceneData scene) => new WriteTarget
             {
@@ -446,6 +454,11 @@ namespace Unbound.Runtime
                 foreach (var pair in m_Ids)
                     if (pair.Key != null) m_Target.FileIds[pair.Key] = pair.Value;
                 foreach (var pair in m_NewInstances) pair.Key.FileId = pair.Value;
+                var writtenStripped = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+                foreach (var o in m_Stands)
+                    if (o != null && m_Ids.TryGetValue(o, out var sid) && m_Out.TryGetValue(sid, out var doc) && doc.Stripped())
+                        writtenStripped[o] = sid;
+                m_Target.WrittenStrippedIds = writtenStripped;
                 var docs = m_Target.Prefab ? PrefabOrder(m_Out.Values) : new List<YTextDocument>(m_Out.Values);
                 return UnityYamlText.Write(docs);
             }
@@ -645,13 +658,28 @@ namespace Unbound.Runtime
                 return id;
             }
 
+            /// <summary>Whether stripped document <paramref name="d"/> matches <paramref name="link"/>
+            /// (same PrefabInstance, source file ID, and source GUID, or a synthetic empty stripped
+            /// placeholder without m_PrefabInstance).</summary>
+            bool StrippedMatches(YTextDocument d, PrefabLink link, bool allowEmptyBody)
+            {
+                if (!d.Stripped()) return false;
+                var piNode = d.Body.Get("m_PrefabInstance");
+                if (piNode == null) return allowEmptyBody;
+                long piId = InstanceFileId(link.Instance);
+                if (piId == 0 || ParseFileId(piNode) != piId) return false;
+                var srcNode = d.Body.Get("m_CorrespondingSourceObject");
+                if (ParseFileId(srcNode) != link.SourceFileId) return false;
+                var docGuid = srcNode?.Get("guid")?.Text ?? link.Instance.SourceGuid;
+                var linkGuid = link.SourceGuid ?? link.Instance.SourceGuid;
+                return string.Equals(docGuid, linkGuid, StringComparison.OrdinalIgnoreCase);
+            }
+
             /// <summary>The file's stripped document of the instance's object (0: none).</summary>
             long FileStripped(PrefabLink link)
             {
                 foreach (var d in m_Source.Values)
-                    if (d.Stripped()
-                        && ParseFileId(d.Body.Get("m_PrefabInstance")) == InstanceFileId(link.Instance)
-                        && ParseFileId(d.Body.Get("m_CorrespondingSourceObject")) == link.SourceFileId)
+                    if (StrippedMatches(d, link, allowEmptyBody: false))
                         return d.FileId;
                 return 0;
             }
@@ -742,10 +770,11 @@ namespace Unbound.Runtime
                         var child = t.GetChild(i);
                         if (!Saved(child.gameObject)) continue;
                         var childLink = Link(child.gameObject);
-                        if (childLink == null || childLink.Instance != link.Instance)
+                        bool nestedOther = Compat.PrefabStructuralSavesMeasured && childLink != null && childLink.Instance != link.Instance;
+                        if (childLink == null || nestedOther)
                         {
                             if (Link(t) is PrefabLink transformLink) Stand(t, transformLink);
-                            if (childLink != null && Link(child) is PrefabLink childTransformLink) Stand(child, childTransformLink);
+                            if (nestedOther && Link(child) is PrefabLink childTransformLink) Stand(child, childTransformLink);
                         }
                     }
                 }
@@ -758,7 +787,7 @@ namespace Unbound.Runtime
             {
                 long id = 0;
                 if (m_Ids.TryGetValue(o, out var existing) && existing > 0
-                    && m_Source.TryGetValue(existing, out var existingDoc) && existingDoc.Stripped())
+                    && m_Source.TryGetValue(existing, out var existingDoc) && StrippedMatches(existingDoc, link, allowEmptyBody: true))
                     id = existing;
                 if (id == 0) id = FileStripped(link);
                 if (id == 0 && !m_Target.StrippedIds.TryGetValue(o, out id)) id = InstanceObjectId(link);
@@ -853,7 +882,8 @@ namespace Unbound.Runtime
                     // Editor, tests/projects/scenesave prefab-nested Outer.prefab, RichVariant.prefab;
                     // tests/projects/prefabstructuralsaves).
                     var childLink = Link(child.gameObject);
-                    if (link != null && (childLink == null || childLink.Instance != link.Instance) && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner)
+                    bool nestedOther = Compat.PrefabStructuralSavesMeasured && childLink != null && childLink.Instance != link?.Instance;
+                    if (link != null && (childLink == null || nestedOther) && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner)
                     {
                         bool last = true;
                         for (int j = i + 1; j < t.childCount; j++)
@@ -1072,12 +1102,12 @@ namespace Unbound.Runtime
             {
                 long id = m_Ids[o];
                 if (m_Out.ContainsKey(id)) return;
-                if (m_Source.TryGetValue(id, out var file) && file.Stripped())
+                var link = Link(o);
+                if (m_Source.TryGetValue(id, out var file) && StrippedMatches(file, link, allowEmptyBody: true))
                 {
                     m_Out[id] = Clone(file);
                     return;
                 }
-                var link = Link(o);
                 int classId = o is GameObject ? EngineTypes.GameObjectId : o is MonoBehaviour ? MonoBehaviourId : EngineTypes.EngineClassIdOf(o.GetType());
                 var body = YText.Map();
                 body.Add("m_CorrespondingSourceObject", FlowValue($"{{fileID: {link.SourceFileId}, guid: {link.SourceGuid}, type: 3}}"));
@@ -1170,21 +1200,23 @@ namespace Unbound.Runtime
                 foreach (var o in PrefabInstances.ObjectsOf(data, state.Root))
                     if (o is GameObject go && PrefabLinks.Source(go) is GameObject sgo) presentSources.Add(sgo);
                 var list = YText.Seq();
-                var listed = new HashSet<long>();
+                var listed = new HashSet<(string Guid, long FileId)>();
                 foreach (var item in modification.Get("m_RemovedGameObjects")?.Items ?? new List<YText>())
                 {
                     long id = ParseFileId(item);
-                    var loaded = AssetDatabaseRuntime.Load(item.Get("guid")?.Text ?? data.SourceGuid, id, typeof(GameObject)) as GameObject;
+                    var guid = (item.Get("guid")?.Text ?? data.SourceGuid ?? "").ToLowerInvariant();
+                    var loaded = AssetDatabaseRuntime.Load(guid, id, typeof(GameObject)) as GameObject;
                     if (loaded != null && presentSources.Contains(loaded)) continue;
-                    if (listed.Add(id)) list.Items.Add(item.Clone());
+                    if (listed.Add((guid, id))) list.Items.Add(item.Clone());
                 }
                 foreach (var rRef in data.RemovedGameObjectRefs)
                 {
                     if (rRef.IsNull) continue;
-                    var loaded = AssetDatabaseRuntime.Load(rRef.Guid ?? data.SourceGuid, rRef.FileId, typeof(GameObject)) as GameObject;
+                    var guid = (rRef.Guid ?? data.SourceGuid ?? "").ToLowerInvariant();
+                    var loaded = AssetDatabaseRuntime.Load(guid, rRef.FileId, typeof(GameObject)) as GameObject;
                     if (loaded != null && presentSources.Contains(loaded)) continue;
-                    if (listed.Add(rRef.FileId))
-                        list.Items.Add(FlowValue($"{{fileID: {rRef.FileId}, guid: {rRef.Guid ?? data.SourceGuid}, type: 3}}"));
+                    if (listed.Add((guid, rRef.FileId)))
+                        list.Items.Add(FlowValue($"{{fileID: {rRef.FileId}, guid: {guid}, type: 3}}"));
                 }
                 list.Flow = list.Items.Count == 0;
                 modification.Set("m_RemovedGameObjects", list);
@@ -1412,10 +1444,16 @@ namespace Unbound.Runtime
             /// <summary>The file's documents Unbound made no object of: kept while their GameObject is.</summary>
             void KeepUnclaimed()
             {
-                // Instances whose objects Unbound made none of (a missing prefab) stay as read.
-                foreach (var d in m_Source.Values)
-                    if (d.ClassId == EngineTypes.PrefabInstanceId && !m_Out.ContainsKey(d.FileId) && !InstanceGone(d.FileId))
-                        m_Out[d.FileId] = Clone(d);
+                // Instances whose objects Unbound made none of (a missing prefab) stay as read,
+                // unless the prefab's contents are being replaced wholesale or the instance was explicitly unlinked.
+                if (!m_Target.ReplaceAll)
+                {
+                    foreach (var d in m_Source.Values)
+                        if (d.ClassId == EngineTypes.PrefabInstanceId && !m_Out.ContainsKey(d.FileId)
+                            && (m_Target.GoneInstances == null || !m_Target.GoneInstances.Contains(d.FileId))
+                            && !InstanceGone(d.FileId))
+                            m_Out[d.FileId] = Clone(d);
+                }
                 foreach (var d in m_Source.Values)
                 {
                     if (m_Out.ContainsKey(d.FileId)) continue;

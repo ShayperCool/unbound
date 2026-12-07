@@ -57,7 +57,7 @@ namespace Unbound.Runtime
 
         /// <summary>Writes the prefab's hierarchy to its file; false, with the reason logged, when
         /// it cannot be written.</summary>
-        internal static bool Save(LoadedFile file)
+        internal static bool Save(LoadedFile file, HashSet<long> goneInstances = null)
         {
             if (ProjectInfo.ReadOnly)
             {
@@ -87,6 +87,8 @@ namespace Unbound.Runtime
             {
                 Path = file.Path, FileIds = ids, StrippedIds = s_Stripped.GetValue(file, _ => new Dictionary<Object, long>(ReferenceEqualityComparer.Instance)),
                 Roots = new List<GameObject> { root },
+                ReplaceAll = s_Replacing.Contains(file),
+                GoneInstances = goneInstances,
             };
             string text;
             try { text = SceneFiles.Write(target); }
@@ -119,8 +121,11 @@ namespace Unbound.Runtime
                 }
             foreach (var pair in ids)
                 if (pair.Key is not null && !pair.Key.m_Destroyed && !known.Contains(pair.Key)) file.Objects[pair.Value] = pair.Key;
-            SyncNewInstanceFileIds(file, root, target.StrippedIds);
+            var remappedIds = new Dictionary<long, long>();
+            SyncNewInstanceFileIds(file, root, target.WrittenStrippedIds, removed, remappedIds);
             AssetDatabaseRuntime.RefreshObjects(file, removed);
+            if (remappedIds.Count > 0 && !string.IsNullOrEmpty(file.Guid))
+                RemapLiveInstanceSourceIds(file.Guid, remappedIds);
             if (Native.IsReady)
             {
                 try { Native.Call("prefab-written", System.Text.Json.JsonSerializer.Serialize(new { guid = file.Guid })); }
@@ -142,9 +147,12 @@ namespace Unbound.Runtime
         /// <summary>When a saved prefab holds PrefabInstances whose objects were linked with newly
         /// assigned instance file IDs (e.g. overwriting a regular prefab with a variant or adding a
         /// nested instance), ensures <paramref name="file"/>'s Objects map matches the flattened file
-        /// IDs the engine produces on reload: stripped stand-in ID if any, else
-        /// <c>(instanceFileId ^ sourceFileId) &amp; long.MaxValue</c>.</summary>
-        static void SyncNewInstanceFileIds(LoadedFile file, GameObject root, Dictionary<Object, long> strippedIds)
+        /// IDs the engine produces on reload: emitted stripped stand-in ID if any, else
+        /// <c>(instanceFileId ^ sourceFileId) &amp; long.MaxValue</c>. Records every evicted file ID
+        /// in <paramref name="removed"/> and surviving object remappings in
+        /// <paramref name="remappedIds"/>.</summary>
+        static void SyncNewInstanceFileIds(LoadedFile file, GameObject root, Dictionary<Object, long> writtenStrippedIds,
+            List<long> removed, Dictionary<long, long> remappedIds)
         {
             var allObjects = HierarchyObjects(root);
             var existingByObj = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
@@ -156,11 +164,16 @@ namespace Unbound.Runtime
                 if (o == null || o.m_Destroyed) continue;
                 var link = PrefabLinks.Of(o);
                 if (link?.Instance == null || link.Instance.FileId == 0 || link.SourceFileId == 0) continue;
-                long expected = strippedIds != null && strippedIds.TryGetValue(o, out var sid)
+                long expected = writtenStrippedIds != null && writtenStrippedIds.TryGetValue(o, out var sid)
                     ? sid
                     : (link.Instance.FileId ^ link.SourceFileId) & long.MaxValue;
                 if (existingByObj.TryGetValue(o, out var current) && current == expected) continue;
-                if (existingByObj.TryGetValue(o, out current)) file.Objects.Remove(current);
+                if (existingByObj.TryGetValue(o, out current))
+                {
+                    file.Objects.Remove(current);
+                    removed.Add(current);
+                    remappedIds[current] = expected;
+                }
                 file.Objects[expected] = o;
                 existingByObj[o] = expected;
                 changed = true;
@@ -170,7 +183,47 @@ namespace Unbound.Runtime
                 var liveSet = new HashSet<Object>(allObjects, ReferenceEqualityComparer.Instance);
                 foreach (var pair in new List<KeyValuePair<long, Object>>(file.Objects))
                     if (pair.Value is GameObject or Component && !liveSet.Contains(pair.Value))
+                    {
                         file.Objects.Remove(pair.Key);
+                        removed.Add(pair.Key);
+                    }
+            }
+        }
+
+        /// <summary>Updates <see cref="PrefabLink.SourceFileId"/>, stored modification targets, and
+        /// reference-object keys on live instances of <paramref name="assetGuid"/> when surviving
+        /// objects in that prefab changed file IDs (e.g. a Regular prefab overwritten as a Variant).</summary>
+        static void RemapLiveInstanceSourceIds(string assetGuid, Dictionary<long, long> remappedIds)
+        {
+            foreach (var (data, root) in PrefabInstances.InstancesOf(assetGuid))
+            {
+                foreach (var o in PrefabInstances.ObjectsOf(data, root))
+                {
+                    var link = PrefabLinks.Of(o);
+                    if (link != null && link.Instance == data
+                        && string.Equals(link.SourceGuid ?? data.SourceGuid, assetGuid, StringComparison.OrdinalIgnoreCase)
+                        && remappedIds.TryGetValue(link.SourceFileId, out var newId))
+                        link.SourceFileId = newId;
+                }
+                for (int i = 0; i < data.Stored.Count; i++)
+                {
+                    var m = data.Stored[i];
+                    var mGuid = m.Target.Guid ?? data.SourceGuid;
+                    if (!m.Target.IsNull && string.Equals(mGuid, assetGuid, StringComparison.OrdinalIgnoreCase)
+                        && remappedIds.TryGetValue(m.Target.FileId, out var newId))
+                        data.Stored[i] = (new ObjectRef(newId, m.Target.Guid, m.Target.Type), m.Path, m.Value, m.Reference);
+                }
+                if (data.ReferenceObjects.Count > 0)
+                {
+                    var updated = new Dictionary<(long, string), Object>();
+                    foreach (var kv in data.ReferenceObjects)
+                    {
+                        long targetId = remappedIds.TryGetValue(kv.Key.TargetFileId, out var newId) ? newId : kv.Key.TargetFileId;
+                        updated[(targetId, kv.Key.Path)] = kv.Value;
+                    }
+                    data.ReferenceObjects.Clear();
+                    foreach (var kv in updated) data.ReferenceObjects[kv.Key] = kv.Value;
+                }
             }
         }
 
@@ -242,6 +295,7 @@ namespace Unbound.Runtime
         internal static bool CommitReplaced(Change change, Action<List<GameObject>> beforeUpdated = null)
         {
             s_StaleSince.Remove(change.File);
+            s_Stripped.Remove(change.File);
             s_Replacing.Add(change.File);
             try { return change.Commit(() => s_Replacing.Remove(change.File), beforeUpdated); }
             finally { s_Replacing.Remove(change.File); }
@@ -1031,9 +1085,9 @@ namespace Unbound.Runtime
 
             /// <summary>Writes the asset, then merges and tells the instances; false when the asset
             /// could not be written (the instances are left as they are).</summary>
-            internal bool Commit(Action saved = null, Action<List<GameObject>> beforeUpdated = null)
+            internal bool Commit(Action saved = null, Action<List<GameObject>> beforeUpdated = null, HashSet<long> goneInstances = null)
             {
-                if (!Save(File)) return false;
+                if (!Save(File, goneInstances)) return false;
                 saved?.Invoke();
                 MergeInstances(beforeUpdated);
                 return true;
@@ -1223,7 +1277,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Writes the contents to their prefab.</summary>
-        internal static bool Save(PrefabContents contents, Action<List<GameObject>> beforeUpdated = null)
+        internal static bool Save(PrefabContents contents, Action<List<GameObject>> beforeUpdated = null, GameObject skipMergeRoot = null)
         {
             // Refused before the asset takes the contents.
             if (PrefabAssets.Refused(contents.File)) return false;
@@ -1233,10 +1287,20 @@ namespace Unbound.Runtime
             if (Compat.PrefabStructuralSavesMeasured)
                 MatchLinkedObjects(contents.Root, assetRoot, contents.ToAsset);
             var change = new PrefabAssets.Change(contents.File);
+            if (skipMergeRoot != null) change.SkipRoot(skipMergeRoot);
             Sync(contents.Root, assetRoot, contents.ToAsset, change.Refs);
+            HashSet<long> goneInstances = null;
             if (Compat.PrefabStructuralSavesMeasured)
-                SyncAssetLinks(contents.Root, assetRoot, contents.ToAsset, preserveExistingFileIds: true);
-            return change.Commit(beforeUpdated: beforeUpdated);
+                goneInstances = SyncAssetLinks(contents.Root, assetRoot, contents.ToAsset, preserveExistingFileIds: true);
+            return change.Commit(beforeUpdated: beforeUpdated, goneInstances: goneInstances);
+        }
+
+        static bool CompatibleObject(Object source, Object candidate)
+        {
+            if (source == null || candidate == null || source.GetType() != candidate.GetType()) return false;
+            if (source is GameObject sg && candidate is GameObject cg)
+                return sg.m_Transform != null && cg.m_Transform != null && sg.m_Transform.GetType() == cg.m_Transform.GetType();
+            return true;
         }
 
         /// <summary>Matches unmapped objects in <paramref name="sourceRoot"/> that carry a
@@ -1276,13 +1340,13 @@ namespace Unbound.Runtime
                     var guid = l.SourceGuid.ToLowerInvariant();
                     Object match = null;
                     if (l.Instance.FileId != 0 && assetByKey.TryGetValue((l.Instance.FileId, guid, l.SourceFileId), out var exact)
-                        && exact.GetType() == o.GetType() && !used.Contains(exact))
+                        && CompatibleObject(o, exact) && !used.Contains(exact))
                         match = exact;
                     else if (assetBySource.TryGetValue((guid, l.SourceFileId), out var candidates))
                     {
                         foreach (var cand in candidates)
                         {
-                            if (cand.GetType() != o.GetType() || used.Contains(cand)) continue;
+                            if (!CompatibleObject(o, cand) || used.Contains(cand)) continue;
                             if (o is Component oc && cand is Component cc && oc.m_GameObject != null
                                 && map.TryGetValue(oc.m_GameObject, out var mappedGo) && !ReferenceEquals(mappedGo, cc.m_GameObject))
                                 continue;
@@ -1304,41 +1368,21 @@ namespace Unbound.Runtime
             Match(sourceRoot.transform);
         }
 
-        /// <summary>Synchronizes <see cref="PrefabLinks"/> from <paramref name="sourceRoot"/> onto
-        /// <paramref name="assetRoot"/> via <paramref name="map"/>, creating asset-owned
-        /// <see cref="PrefabInstanceData"/> instances (<c>InAsset = true</c>) and unlinking objects
-        /// that are plain in <paramref name="sourceRoot"/>.</summary>
-        static void SyncAssetLinks(GameObject sourceRoot, GameObject assetRoot, Dictionary<Object, Object> map, bool preserveExistingFileIds)
+        /// <summary>Clones <see cref="PrefabLink"/> instances from source objects in <paramref name="map"/>
+        /// onto their mapped asset objects as asset-owned (<c>InAsset = true</c>) instances, skipping
+        /// <paramref name="skipInstance"/> and in-session deleted-prefab instances.</summary>
+        static void CloneLinksToAsset(Dictionary<Object, Object> map, PrefabInstanceData skipInstance, HashSet<long> preserveFileIds)
         {
-            var existingFileIds = new HashSet<long>();
-            if (preserveExistingFileIds)
-            {
-                void CollectIds(Transform t)
-                {
-                    if (PrefabLinks.Of(t.m_GameObject)?.Instance is PrefabInstanceData d && d.FileId != 0) existingFileIds.Add(d.FileId);
-                    foreach (var child in t.m_Children) CollectIds(child);
-                }
-                CollectIds(assetRoot.transform);
-            }
-            void UnlinkAll(Transform t)
-            {
-                var go = t.m_GameObject;
-                PrefabLinks.Unlink(go);
-                foreach (var c in go.m_Components) if (c != null) PrefabLinks.Unlink(c);
-                foreach (var child in t.m_Children) UnlinkAll(child);
-            }
-            UnlinkAll(assetRoot.transform);
-
             var instMap = new Dictionary<PrefabInstanceData, PrefabInstanceData>(ReferenceEqualityComparer.Instance);
             foreach (var pair in map)
             {
                 if (pair.Key == null || pair.Value == null || pair.Value.m_Destroyed) continue;
                 var link = PrefabLinks.Of(pair.Key);
-                if (link?.Instance == null) continue;
+                if (link?.Instance == null || link.Instance == skipInstance) continue;
                 if (!link.Instance.SourceMissing && PrefabUtility.IsPrefabAssetMissing(pair.Key)) continue;
                 if (!instMap.TryGetValue(link.Instance, out var assetInst))
                 {
-                    bool keepId = preserveExistingFileIds && link.Instance.FileId != 0 && existingFileIds.Contains(link.Instance.FileId);
+                    bool keepId = preserveFileIds != null && link.Instance.FileId != 0 && preserveFileIds.Contains(link.Instance.FileId);
                     assetInst = CloneInstanceData(link.Instance, inAsset: true, keepFileId: keepId, map);
                     assetInst.Edited = true;
                     instMap[link.Instance] = assetInst;
@@ -1352,10 +1396,44 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Synchronizes <see cref="PrefabLinks"/> from <paramref name="sourceRoot"/> onto
+        /// <paramref name="assetRoot"/> via <paramref name="map"/>, returning any prior asset
+        /// <see cref="PrefabInstanceData.FileId"/>s that are no longer present after syncing.</summary>
+        static HashSet<long> SyncAssetLinks(GameObject sourceRoot, GameObject assetRoot, Dictionary<Object, Object> map, bool preserveExistingFileIds)
+        {
+            var priorIds = new HashSet<long>();
+            void CollectIds(Transform t)
+            {
+                if (PrefabLinks.Of(t.m_GameObject)?.Instance is PrefabInstanceData d && d.FileId != 0) priorIds.Add(d.FileId);
+                foreach (var child in t.m_Children) CollectIds(child);
+            }
+            CollectIds(assetRoot.transform);
+
+            void UnlinkAll(Transform t)
+            {
+                var go = t.m_GameObject;
+                PrefabLinks.Unlink(go);
+                foreach (var c in go.m_Components) if (c != null) PrefabLinks.Unlink(c);
+                foreach (var child in t.m_Children) UnlinkAll(child);
+            }
+            UnlinkAll(assetRoot.transform);
+
+            CloneLinksToAsset(map, skipInstance: null, preserveFileIds: preserveExistingFileIds ? priorIds : null);
+
+            if (priorIds.Count == 0) return null;
+            void RemoveLiveIds(Transform t)
+            {
+                if (PrefabLinks.Of(t.m_GameObject)?.Instance is PrefabInstanceData d && d.FileId != 0) priorIds.Remove(d.FileId);
+                foreach (var child in t.m_Children) RemoveLiveIds(child);
+            }
+            RemoveLiveIds(assetRoot.transform);
+            return priorIds.Count > 0 ? priorIds : null;
+        }
+
         /// <summary>Matches objects of <paramref name="source"/> to <paramref name="asset"/> by
-        /// hierarchy (root to root, children by name in order, components by type in order) so
-        /// overwriting an existing prefab preserves file IDs of matching objects and overrides on
-        /// existing scene instances (matches the Unity 6000.0.71f1 Editor,
+        /// hierarchy (root to root, children by name and transform type in order, components by type
+        /// in order) in linear time so overwriting an existing prefab preserves file IDs of matching
+        /// objects and overrides on existing scene instances (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/prefabstructuralsaves).</summary>
         static void MatchByHierarchy(GameObject source, GameObject asset, Dictionary<Object, Object> map)
         {
@@ -1363,32 +1441,77 @@ namespace Unbound.Runtime
             if (source.m_Transform != null && asset.m_Transform != null
                 && source.m_Transform.GetType() == asset.m_Transform.GetType())
                 map[source.m_Transform] = asset.m_Transform;
-            var usedComps = new HashSet<Component>(ReferenceEqualityComparer.Instance);
-            foreach (var c in source.m_Components)
+
+            if (source.m_Components.Count > 1 && asset.m_Components.Count > 1)
             {
-                if (c == null || c.m_Destroyed || c is Transform) continue;
+                var compsByType = new Dictionary<Type, Queue<Component>>();
                 foreach (var ac in asset.m_Components)
-                    if (ac != null && !ac.m_Destroyed && ac.GetType() == c.GetType() && usedComps.Add(ac))
-                    {
-                        map[c] = ac;
-                        break;
-                    }
+                {
+                    if (ac == null || ac.m_Destroyed || ac is Transform) continue;
+                    var t = ac.GetType();
+                    if (!compsByType.TryGetValue(t, out var q)) compsByType[t] = q = new Queue<Component>();
+                    q.Enqueue(ac);
+                }
+                foreach (var c in source.m_Components)
+                {
+                    if (c == null || c.m_Destroyed || c is Transform) continue;
+                    if (compsByType.TryGetValue(c.GetType(), out var q) && q.Count > 0)
+                        map[c] = q.Dequeue();
+                }
             }
-            var usedChildren = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
-            foreach (var child in source.transform.m_Children)
+
+            if (source.transform.m_Children.Count > 0 && asset.transform.m_Children.Count > 0)
             {
-                var childGo = child.m_GameObject;
-                if (childGo == null || childGo.m_Destroyed) continue;
+                var childrenByKey = new Dictionary<(string Name, Type TransformType), Queue<Transform>>();
                 foreach (var ac in asset.transform.m_Children)
-                    if (ac.m_GameObject != null && !ac.m_GameObject.m_Destroyed
-                        && ac.m_GameObject.m_Name == childGo.m_Name
-                        && ac.GetType() == child.GetType()
-                        && usedChildren.Add(ac))
-                    {
-                        MatchByHierarchy(childGo, ac.m_GameObject, map);
-                        break;
-                    }
+                {
+                    if (ac.m_GameObject == null || ac.m_GameObject.m_Destroyed) continue;
+                    var key = (ac.m_GameObject.m_Name, ac.GetType());
+                    if (!childrenByKey.TryGetValue(key, out var q)) childrenByKey[key] = q = new Queue<Transform>();
+                    q.Enqueue(ac);
+                }
+                foreach (var child in source.transform.m_Children)
+                {
+                    var childGo = child.m_GameObject;
+                    if (childGo == null || childGo.m_Destroyed) continue;
+                    var key = (childGo.m_Name, child.GetType());
+                    if (childrenByKey.TryGetValue(key, out var q) && q.Count > 0)
+                        MatchByHierarchy(childGo, q.Dequeue().m_GameObject, map);
+                }
             }
+        }
+
+        /// <summary>When saving an instance back over its own Variant or nested-holding prefab,
+        /// records asset children about to be destroyed by <see cref="Sync"/> into their owning
+        /// <c>InAsset</c> <see cref="PrefabInstanceData.RemovedGameObjectRefs"/> (non-recursively,
+        /// only when the child's parent in the same instance survives).</summary>
+        static void RecordRemovedInAssetVariant(GameObject assetRoot, Dictionary<Object, Object> map)
+        {
+            var kept = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+            foreach (var v in map.Values) if (v != null && !v.m_Destroyed) kept.Add(v);
+            void Walk(Transform t)
+            {
+                var go = t.m_GameObject;
+                if (go == null || go.m_Destroyed) return;
+                if (!kept.Contains(go))
+                {
+                    if (PrefabLinks.Of(go) is PrefabLink link && link.Instance != null && link.Instance.InAsset
+                        && link.SourceFileId != 0 && t.m_Parent != null && kept.Contains(t.m_Parent.m_GameObject)
+                        && PrefabLinks.Of(t.m_Parent.m_GameObject)?.Instance == link.Instance)
+                    {
+                        var guid = link.SourceGuid ?? link.Instance.SourceGuid;
+                        var rRef = new ObjectRef(link.SourceFileId, guid, 3);
+                        bool exists = false;
+                        foreach (var existing in link.Instance.RemovedGameObjectRefs)
+                            if (existing.FileId == rRef.FileId && string.Equals(existing.Guid, rRef.Guid, StringComparison.OrdinalIgnoreCase))
+                            { exists = true; break; }
+                        if (!exists) link.Instance.RemovedGameObjectRefs.Add(rRef);
+                    }
+                    return;
+                }
+                foreach (var child in t.m_Children) Walk(child);
+            }
+            Walk(assetRoot.transform);
         }
 
         /// <summary>A hierarchy written over an existing prefab (plain hierarchy, other prefab
@@ -1454,31 +1577,14 @@ namespace Unbound.Runtime
                 PrefabUtility.RecordHierarchyInstances(root);
             var change = new PrefabAssets.Change(file);
             if (skipMergeRoot != null) change.SkipRoot(skipMergeRoot);
+            if (ownInstance != null && Compat.PrefabStructuralSavesMeasured)
+                RecordRemovedInAssetVariant(assetRoot, map);
             Sync(root, assetRoot, map, change.Refs);
             if (ownInstance != null)
             {
                 // Keep file's own variant/nested links on matched objects; clone any newly added
                 // nested PrefabInstances inside root as InAsset = true links on their new asset objects.
-                var instMap = new Dictionary<PrefabInstanceData, PrefabInstanceData>(ReferenceEqualityComparer.Instance);
-                foreach (var pair in map)
-                {
-                    if (pair.Key == null || pair.Value == null || pair.Value.m_Destroyed) continue;
-                    var link = PrefabLinks.Of(pair.Key);
-                    if (link?.Instance == null || link.Instance == ownInstance) continue;
-                    if (!link.Instance.SourceMissing && PrefabUtility.IsPrefabAssetMissing(pair.Key)) continue;
-                    if (!instMap.TryGetValue(link.Instance, out var assetInst))
-                    {
-                        assetInst = CloneInstanceData(link.Instance, inAsset: true, keepFileId: false, map);
-                        assetInst.Edited = true;
-                        instMap[link.Instance] = assetInst;
-                    }
-                    PrefabLinks.Set(pair.Value, new PrefabLink
-                    {
-                        SourceGuid = link.SourceGuid,
-                        SourceFileId = link.SourceFileId,
-                        Instance = assetInst,
-                    });
-                }
+                CloneLinksToAsset(map, skipInstance: ownInstance, preserveFileIds: null);
                 return change.Commit(beforeUpdated: beforeUpdated);
             }
             if (Compat.PrefabStructuralSavesMeasured)
