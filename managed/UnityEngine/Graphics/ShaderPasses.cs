@@ -368,6 +368,22 @@ namespace UnityEngine
                 }
                 return i;
             }
+            if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured)
+            {
+                // Device-excluded SubShaders (Runs == false) are omitted from the runtime SubShader
+                // list in Unity 6000.0; when no SubShader matches pipeline/LOD, Unity falls back to
+                // the first device-supported SubShader, or to Hidden/InternalErrorShader (queue 2000)
+                // when no SubShader runs on this device (tests/projects/shadersubselection).
+                for (int i = 0; i < d.SubShaders.Count; i++)
+                {
+                    var sub = d.SubShaders[i];
+                    if (sub.Runs == false) continue;
+                    if (sub.Runs == true) return i;
+                    SelectionUnknown(api, keeps, "with no SubShader in reach", "a first SubShader the device may not run is not measured");
+                    return -1;
+                }
+                return -1;
+            }
             var first = d.SubShaders[0];
             if (first.Runs != true)
             {

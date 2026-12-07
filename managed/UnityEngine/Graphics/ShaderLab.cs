@@ -103,12 +103,14 @@ namespace Unbound.Runtime
 
         internal static int Queue(string source)
         {
+            if (string.IsNullOrEmpty(source)) return 2000;
             // The kinds of the open blocks (the word before each `{`), and the queue of each
             // open Category's tags (null: none).
             var blocks = new List<string>();
             var categories = new List<string>();
             string word = null;
-            bool key = false, equals = false;
+            bool key = false, equals = false, unbalanced = false;
+            int? foundQueue = null;
             for (var m = s_QueueScan.Match(source); m.Success; m = m.NextMatch())
             {
                 var token = m.Value;
@@ -119,8 +121,8 @@ namespace Unbound.Runtime
                     if (tags && key && equals)
                     {
                         var value = token.Substring(1, token.Length - 2);
-                        if (owner == "SubShader") return QueueTag(value);
-                        categories[^1] = value;
+                        if (owner == "SubShader") foundQueue ??= QueueTag(value);
+                        else categories[^1] = value;
                     }
                     key = tags && !equals && token.Equals("\"Queue\"", StringComparison.OrdinalIgnoreCase);
                     equals = false;
@@ -145,17 +147,19 @@ namespace Unbound.Runtime
                 else if (token == "}")
                 {
                     word = null;
-                    if (blocks.Count == 0) continue;
+                    if (blocks.Count == 0) { unbalanced = true; continue; }
                     var closed = blocks[^1];
                     blocks.RemoveAt(blocks.Count - 1);
                     // A SubShader without a Queue of its own takes its Category's.
-                    if (closed == "SubShader" && categories.Count > 0 && categories[^1] is string inherited) return QueueTag(inherited);
+                    if (closed == "SubShader" && categories.Count > 0 && categories[^1] is string inherited)
+                        foundQueue ??= QueueTag(inherited);
                     if (closed == "Category") categories.RemoveAt(categories.Count - 1);
                 }
                 else if (token[0] != '/')
                     word = token;
             }
-            return 2000;
+            if (unbalanced || blocks.Count != 0) return 2000;
+            return foundQueue ?? 2000;
         }
 
         static readonly Regex s_Attribute = new Regex("\\[\\s*([^\\]]*?)\\s*\\]");

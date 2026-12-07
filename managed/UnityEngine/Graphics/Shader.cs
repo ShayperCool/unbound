@@ -249,8 +249,11 @@ namespace UnityEngine
             get
             {
                 if (!Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured) return true;
+                if (string.Equals(m_Name, "Hidden/InternalErrorShader", StringComparison.Ordinal)) return false;
                 var d = Unbound.Runtime.ShaderDeclarations.Of(this);
-                return !d.Found || d.Supported;
+                if (!d.Found) return true;
+                if (!d.Supported) return false;
+                return !d.SubShadersKnown || !AllSubShadersUnsupported(d);
             }
         }
 
@@ -472,9 +475,19 @@ namespace UnityEngine
             bool asked = Unbound.Runtime.ShaderDeclarations.s_CallForTests != null || Unbound.Runtime.Native.IsReady;
             var d = Unbound.Runtime.ShaderDeclarations.Of(this);
             int? queue = null;
-            if (!d.SubShadersKnown || d.SubShaders.Count == 0)
+            if (!d.SubShadersKnown)
             {
                 if (asked)
+                    Unbound.Runtime.Stubs.Ignored("Shader.renderQueue for a shader whose SubShaders the host does not know",
+                        "keeps the source's first Queue text (a built-in shader: the renderer's SubShader, else a guess from its name)");
+            }
+            else if (d.SubShaders.Count == 0)
+            {
+                // A shader whose SubShaders are known to be empty falls back to Hidden/InternalErrorShader
+                // (renderQueue 2000) in Unity 6000.0.71f1 without emitting an unknown-SubShader warning.
+                if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured)
+                    queue = 2000;
+                else if (asked)
                     Unbound.Runtime.Stubs.Ignored("Shader.renderQueue for a shader whose SubShaders the host does not know",
                         "keeps the source's first Queue text (a built-in shader: the renderer's SubShader, else a guess from its name)");
             }
@@ -482,12 +495,26 @@ namespace UnityEngine
             {
                 queue = Unbound.Runtime.ShaderDeclarations.Tag(sub.Tags, "Queue") is string tag ? Unbound.Runtime.ShaderLab.QueueTag(tag) : 2000;
             }
+            else if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && AllSubShadersUnsupported(d))
+            {
+                // Every declared SubShader is unsupported on this device (Runs == false): Unity 6000.0.71f1
+                // falls back to Hidden/InternalErrorShader (renderQueue 2000).
+                queue = 2000;
+            }
             m_SelectedQueue = queue;
             m_SelectedQueueKept = asked && !d.Transient;
             m_SelectedQueueName = name;
             m_SelectedQueuePipeline = pipeline;
             m_SelectedQueueEpoch = s_LodEpoch;
             return queue;
+        }
+
+        internal static bool AllSubShadersUnsupported(Unbound.Runtime.ShaderDeclarations d)
+        {
+            if (d.SubShaders.Count == 0) return true;
+            for (int i = 0; i < d.SubShaders.Count; i++)
+                if (d.SubShaders[i].Runs != false) return false;
+            return true;
         }
 
         /// <summary>Its SubShaders, then those of its Fallback chain (canonical
@@ -1274,8 +1301,10 @@ namespace Unbound.Runtime
             if (IsBuiltin(name)) return ByName(name);
             string source = Source(name);
             if (Native.IsReady && string.IsNullOrEmpty(source)) return null;
-            shader = UnityEngine.Shader.Create(name, DefaultQueue(name));
+            shader = UnityEngine.Shader.Create(name, !string.IsNullOrEmpty(source) ? ShaderLab.Queue(source) : DefaultQueue(name));
             shader.m_QueueFromSource = true;
+            if (name.StartsWith("Hidden/Unbound/", StringComparison.Ordinal))
+                shader.m_Variant = true;
             shader.hideFlags = UnityEngine.HideFlags.NotEditable;
             ApplySource(shader, source);
             s_InternalShaders[name] = shader;

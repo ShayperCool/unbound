@@ -338,5 +338,80 @@ namespace UnityEngine.Tests
             material.renderQueue = -1;
             Assert.Equal(2450, material.renderQueue);
         }
+
+        /// <summary>A shader with no supported SubShaders (known empty list or every SubShader
+        /// marked unsupported on the device) falls back to Hidden/InternalErrorShader (queue 2000,
+        /// isSupported == false) without spurious Stubs.Ignored hits on Unity 6000.0; when an
+        /// earlier SubShader is device-excluded (runs: false) and a later supported SubShader
+        /// misses pipeline/LOD, selection falls back to the first supported SubShader. Unmeasured
+        /// release families retain the prior fallback and warnings.</summary>
+        [Fact]
+        public void UnsupportedAndEmptySubShaderSelectionMatchesUnity6000WithoutSpuriousStubHits()
+        {
+            const string UnknownKey = "Shader.renderQueue for a shader whose SubShaders the host does not know";
+            const string NoReachKey = "Shader.renderQueue with no SubShader in reach";
+
+            var empty = Make(Decoy);
+            var allUnsupported = Make(Decoy, Sub("Transparent", runs: false), Sub("Overlay", runs: false));
+            var exclFirstThenOtherRp = Make(Decoy, Sub("Transparent", runs: false), Sub("Overlay", pipeline: "OtherRP", runs: true));
+            var unknownFirstThenOtherRp = Make(Decoy, Sub("Transparent", pipeline: "OtherRP", runs: null), Sub("Overlay", pipeline: "OtherRP", runs: true));
+
+            if (Compat.ShaderSubShaderSelectionMeasured)
+            {
+                int unknownBefore = Hits(UnknownKey);
+                int noReachBefore = Hits(NoReachKey);
+
+                Assert.Equal(2000, empty.renderQueue);
+                Assert.False(empty.isSupported);
+
+                Assert.Equal(2000, allUnsupported.renderQueue);
+                Assert.False(allUnsupported.isSupported);
+
+                Assert.Equal(4000, exclFirstThenOtherRp.renderQueue);
+                Assert.True(exclFirstThenOtherRp.isSupported);
+
+                Assert.Equal(unknownBefore, Hits(UnknownKey));
+                Assert.Equal(noReachBefore, Hits(NoReachKey));
+
+                // When an earlier SubShader has runs == null (genuinely unknown device support),
+                // no-reach selection still reports unknown instead of silently guessing.
+                Assert.Equal(2007, unknownFirstThenOtherRp.renderQueue);
+                Assert.True(Hits(NoReachKey) > noReachBefore);
+
+                // Hidden/InternalErrorShader reports isSupported == false and queue 2000.
+                var errorShader = Shader.Create("Hidden/InternalErrorShader", 2000);
+                m_Shaders[errorShader.name] = Answer(new[] { Sub(null) });
+                Assert.Equal(2000, errorShader.renderQueue);
+                Assert.False(errorShader.isSupported);
+            }
+
+            // Invalid/unbalanced and empty ShaderLab source fall back to Geometry (2000).
+            Assert.Equal(2000, ShaderLab.Queue(""));
+            Assert.Equal(2000, ShaderLab.Queue("Shader \"Empty\" { Fallback Off }"));
+            Assert.Equal(2000, ShaderLab.Queue("Shader \"Broken\" { SubShader { Tags { \"Queue\"=\"Overlay\" } Pass { BROKEN"));
+            Assert.Equal(2000, ShaderLab.Queue("SubShader { Tags { \"Queue\"=\"Overlay\" } } }"));
+
+            // Synthetic engine variants under Hidden/Unbound/ never emit unknown-SubShader hits.
+            int syntheticBefore = Hits(UnknownKey);
+            var synthetic = BuiltinShaders.Internal("Hidden/Unbound/Masked/TestRenderQueue");
+            Assert.NotNull(synthetic);
+            Assert.Equal(2000, synthetic.renderQueue);
+            Assert.Equal(syntheticBefore, Hits(UnknownKey));
+
+            // Unmeasured release families keep the prior unmeasured fallback and warnings.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var emptyUnm = Make(Decoy);
+                int before = Hits(UnknownKey);
+                Assert.Equal(2007, emptyUnm.renderQueue);
+                Assert.True(Hits(UnknownKey) > before);
+                Assert.True(emptyUnm.isSupported);
+
+                var exclUnm = Make(Decoy, Sub("Transparent", runs: false), Sub("Overlay", pipeline: "OtherRP", runs: true));
+                int noReachBefore = Hits(NoReachKey);
+                Assert.Equal(2007, exclUnm.renderQueue);
+                Assert.True(Hits(NoReachKey) > noReachBefore);
+            }
+        }
     }
 }
