@@ -1,0 +1,122 @@
+{
+ "grid-forward-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-forward-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-forward-plus-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-forward-plus-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-options-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel and two sphere pixels one level apart on Apple Silicon, Metal; every other pixel exact"
+ },
+ "grid-options-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel and two sphere pixels one level apart on Apple Silicon, Metal; every other pixel exact"
+ },
+ "particles-forward-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "particles-forward-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "particles-forward-plus-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "particles-forward-plus-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "room-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "two procedural skybox pixels one level apart on Apple Silicon, Metal; every room pixel exact"
+ },
+ "room-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "two procedural skybox pixels one level apart on Apple Silicon, Metal; every room pixel exact"
+ },
+ "shaders-forward-20.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "shaders-forward-4.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "shaders-forward-plus-20.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "shaders-forward-plus-4.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "shaders-options-20.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "shaders-options-4.png": {
+  "mean": 0,
+  "worst": 0,
+  "over8": 0,
+  "reason": "exact on Apple Silicon, Metal"
+ },
+ "simple-particles-forward-20.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "simple-particles-forward-4.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ }
+}

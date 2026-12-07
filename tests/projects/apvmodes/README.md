@@ -113,9 +113,19 @@ captures per profile): Unbound on OpenGL Core matches every value row across all
 and draws every image within at most 1/255 channel rounding (mean 0.00, 0 pixels over 8; see
 `image_limits.json`).
 
+Measured in the Unity 6000.0.71f1 Editor on macOS arm64 (Metal, Apple Silicon; two byte-identical
+captures per profile under `Reference/unity-6000.0.71f1/metal/<profile>/`): Unbound on Metal
+matches every value row across all five profiles (`l1-pixel` 25/25, `l2-pixel` 25/25, `l2-vertex`
+17/17, `l1-mixed` 17/17, `l2-streaming` 19/19) and draws all 50 images within at most 1/255
+channel rounding (`mean <= 0.0007`, `worst <= 1`, `0` pixels over 8; `layers-*` exact `0/0/0` on
+`l1-pixel`, `l2-pixel`, `l2-vertex`, and `l2-streaming`; see `image_limits-metal.json`). On
+`l2-streaming`, `ApvModesProbe` keeps a single camera active during disk-streaming settle frames
+so Core RP 17.0.4's single double-buffered `CellStreamingScratchBuffer` (`maxSHChunkCount == 1`)
+is not wrapped across all seven cameras in one frame on Metal.
+
 Unmeasured here: disk-streamed L2 scenario blending (Core RP 17.0.4 scratch-offset bug above),
 probe occlusion (`USE_APV_PROBE_OCCLUSION`), GPU pool eviction/defragmentation under a smaller
-memory budget than the scene, Shader Graph and VFX Graph lit APV outputs, Vulkan and Metal devices,
+memory budget than the scene, Shader Graph and VFX Graph lit APV outputs, Vulkan devices,
 and non-6000.0 release families.
 
 ## Usage

@@ -44,6 +44,7 @@ public sealed class ApvModesProbe : MonoBehaviour
     bool m_Done;
     bool m_SupportScenarios;
     bool m_SupportBlending;
+    bool m_SupportStreaming;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
@@ -187,6 +188,7 @@ public sealed class ApvModesProbe : MonoBehaviour
             var asset = UniversalRenderPipeline.asset;
             m_SupportScenarios = asset != null && asset.supportProbeVolumeScenarios;
             m_SupportBlending = asset != null && asset.supportProbeVolumeScenarioBlending;
+            m_SupportStreaming = asset != null && asset.supportProbeVolumeGPUStreaming && asset.supportProbeVolumeDiskStreaming;
             if (asset != null && asset.supportProbeVolumeGPUStreaming)
                 ProbeReferenceVolume.instance.loadMaxCellsPerFrame = true;
 
@@ -261,6 +263,13 @@ public sealed class ApvModesProbe : MonoBehaviour
 
             m_ForwardPlusCam = Stage("forward-plus", eye, at, 55f, k_SkyOnVolumeLayer, k_GridLayer);
             m_ForwardPlusCam.GetUniversalAdditionalCameraData().SetRenderer(k_ForwardPlusRenderer);
+
+            // Under GPU+disk streaming with maxSHChunkCount == 1, Core RP 17.0.4 allocates one
+            // double-buffered CellStreamingScratchBuffer. Keeping one camera active during
+            // streaming frames prevents 7 cameras in one frame from wrapping the 2-slot buffer
+            // before Metal finishes earlier UploadData dispatches.
+            if (m_SupportStreaming)
+                SetSecondaryCamerasEnabled(false);
         }
         catch (Exception e)
         {
@@ -316,16 +325,34 @@ public sealed class ApvModesProbe : MonoBehaviour
         EditorApplication.Exit(0);
     }
 
+    void SetSecondaryCamerasEnabled(bool enabled)
+    {
+        foreach (var (_, camera) in m_Stages)
+        {
+            if (camera != m_GridSkyOnCam)
+                camera.enabled = enabled;
+        }
+    }
+
     void Update()
     {
         if (m_Done) return;
         m_Frame++;
 
-        if (m_Frame == 14)
+        int initialFrame = m_SupportStreaming ? 26 : 14;
+        int dynamicFrame = initialFrame + 4;
+        int coolFrame = m_SupportStreaming ? dynamicFrame + 24 : 32;
+
+        if (m_SupportStreaming && (m_Frame == initialFrame - 4 || m_Frame == coolFrame - 4))
+            SetSecondaryCamerasEnabled(true);
+
+        if (m_Frame == initialFrame)
         {
             RecordState("initial");
             foreach (var (key, camera) in m_Stages)
                 CaptureCamera(key, camera);
+            if (m_SupportStreaming)
+                SetSecondaryCamerasEnabled(false);
 
             // Change ambient probe dynamically for sky occlusion runtime modulation control.
             RenderSettings.ambientProbe = MakeDirectionalAmbient(
@@ -337,7 +364,7 @@ public sealed class ApvModesProbe : MonoBehaviour
             return;
         }
 
-        if (m_Frame == 18)
+        if (m_Frame == dynamicFrame)
         {
             CaptureCamera("grid-sky-dynamic", m_GridSkyOnCam);
             if (!m_SupportScenarios)
@@ -349,7 +376,7 @@ public sealed class ApvModesProbe : MonoBehaviour
             return;
         }
 
-        if (m_SupportScenarios && m_Frame == 32)
+        if (m_SupportScenarios && m_Frame == coolFrame)
         {
             Rec("cool lighting scenario", ProbeReferenceVolume.instance.lightingScenario ?? "<null>");
             Rec("cool blending factor", ProbeReferenceVolume.instance.scenarioBlendingFactor.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
@@ -364,7 +391,7 @@ public sealed class ApvModesProbe : MonoBehaviour
             return;
         }
 
-        if (m_SupportScenarios && m_SupportBlending && m_Frame == 46)
+        if (m_SupportScenarios && m_SupportBlending && m_Frame == coolFrame + 14)
         {
             Rec("blend05 lighting scenario", ProbeReferenceVolume.instance.lightingScenario ?? "<null>");
             Rec("blend05 other scenario", ProbeReferenceVolume.instance.otherScenario ?? "<null>");
@@ -374,7 +401,7 @@ public sealed class ApvModesProbe : MonoBehaviour
             return;
         }
 
-        if (m_SupportScenarios && m_SupportBlending && m_Frame == 54)
+        if (m_SupportScenarios && m_SupportBlending && m_Frame == coolFrame + 22)
         {
             Rec("blend08 lighting scenario", ProbeReferenceVolume.instance.lightingScenario ?? "<null>");
             Rec("blend08 other scenario", ProbeReferenceVolume.instance.otherScenario ?? "<null>");

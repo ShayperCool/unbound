@@ -63,6 +63,12 @@ reference its cell files), every image of the first layout differed by 30 to 44 
 average: the images measure the probe volume lighting. `shaders options` differs from
 `shaders forward` by 9 levels on average, in the Editor and in Unbound alike.
 
+Measured in the Unity 6000.0.71f1 Editor on macOS arm64 (Metal, Apple Silicon; two byte-identical
+captures under `Reference/unity-6000.0.71f1/metal/`): Unbound on Metal matches 4/4 rows and draws
+all 20 images within at most 1/255 channel rounding (`shaders-*` 6/6 exact 0/0/0; the remaining 14
+images have 1–3 pixels out of 9,216 one level apart, `mean <= 0.0003`, `worst <= 1`, `over8 = 0`;
+see `image_limits-metal.json`).
+
 `bake.py bake` lets the Editor run 30 updates after `Lightmapping.Bake()` returns before it saves
 and quits: the baking set gets the references to its cell files after Bake returns, and an Editor
 that quits at once leaves them out of the saved set (nothing loads the cells then; measured). The

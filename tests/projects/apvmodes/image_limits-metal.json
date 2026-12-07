@@ -1,0 +1,74 @@
+{
+ "forward-plus.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-sky-dynamic.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one to two pixels one level apart on procedural skybox or dynamic ambient rounding (measured on Apple Silicon, Metal)"
+ },
+ "grid-sky-off.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "grid-sky-on.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "layers-match.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "exact on l1-pixel, l2-pixel, l2-vertex, and l2-streaming; one pixel one level apart in l1-mixed (measured on Apple Silicon, Metal)"
+ },
+ "layers-swapped.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "exact on l1-pixel, l2-pixel, l2-vertex, and l2-streaming; one pixel one level apart in l1-mixed (measured on Apple Silicon, Metal)"
+ },
+ "layers-unmapped.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "exact on l1-pixel, l2-pixel, l2-vertex, and l2-streaming; one pixel one level apart in l1-mixed (measured on Apple Silicon, Metal)"
+ },
+ "scenario-blend-05.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one to two pixels one level apart in procedural skybox and scenario blend compute output (measured on Apple Silicon, Metal)"
+ },
+ "scenario-blend-08.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "up to 1/255 rounding in procedural skybox and scenario blend compute output (measured on Apple Silicon, Metal)"
+ },
+ "scenario-cool-fp.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "scenario-cool.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "one procedural skybox pixel one level apart on Apple Silicon, Metal; every APV-lit pixel exact"
+ },
+ "sh-eval.png": {
+  "mean": 0.001,
+  "worst": 1,
+  "over8": 0,
+  "reason": "two pixels one level apart on procedural skybox and normal-mapped SH evaluation (measured on Apple Silicon, Metal)"
+ }
+}

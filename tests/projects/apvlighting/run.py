@@ -69,6 +69,7 @@ def record(label):
 
 
 def main():
+    value_probe.METAL = value_probe.MACOS_ARM64
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('mode', choices=('record', 'publish', 'gate'))
     parser.add_argument('labels', nargs='*')
