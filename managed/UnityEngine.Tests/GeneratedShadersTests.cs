@@ -157,5 +157,171 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(shader); }
         }
+
+        [Fact]
+        public void VfxGeneratedComputeAndShaderNormalizeRandomizedFunctionHashes()
+        {
+            static string VfxCompute(string setAttrHex, string curveHex, string customHlslHex, string customBlockHex) =>
+                $"#pragma kernel CSMain\n" +
+                $"void CustomFn_{customHlslHex}_VFX(inout float v)\n" +
+                $"{{\n" +
+                $"    v += 1.0;\n" +
+                $"}}\n" +
+                $"float CustomFn_{customHlslHex}_VFX_Wrapper(float v)\n" +
+                $"{{\n" +
+                $"    CustomFn_{customHlslHex}_VFX(v);\n" +
+                $"    return v;\n" +
+                $"}}\n" +
+                $"void SetAttribute_{setAttrHex}(inout float lifetime, float _Lifetime) /*channels:XYZ */\n" +
+                $"{{\n" +
+                $"    lifetime = _Lifetime;\n" +
+                $"}}\n" +
+                $"void AttributeFromCurve_{curveHex}(inout float size, float age) /*SampleMode:OverLife */\n" +
+                $"{{\n" +
+                $"    size = age;\n" +
+                $"}}\n" +
+                $"void CustomHLSL_{customBlockHex}(inout float size)\n" +
+                $"{{\n" +
+                $"    CustomFn_{customHlslHex}_VFX(size);\n" +
+                $"}}\n" +
+                $"[numthreads(64,1,1)]\n" +
+                $"void CSMain(uint3 id : SV_DispatchThreadID)\n" +
+                $"{{\n" +
+                $"    float lifetime = 0, size = 0;\n" +
+                $"    SetAttribute_{setAttrHex}(lifetime, 1.0);\n" +
+                $"    AttributeFromCurve_{curveHex}(size, 0.5);\n" +
+                $"    CustomHLSL_{customBlockHex}(size);\n" +
+                $"    size = CustomFn_{customHlslHex}_VFX_Wrapper(size);\n" +
+                $"}}\n";
+
+            // Simulate two consecutive processes whose string.GetHashCode() produces different hex suffixes.
+            var run1 = GeneratedShaders.Write("Assets/VFX/Burst.vfx", VfxCompute("8C5256", "B72C4452", "1122AABB", "4455CCDD"), ".compute");
+            var run2 = GeneratedShaders.Write("Assets/VFX/Burst.vfx", VfxCompute("86B79A11", "D7E784B8", "9988EEFF", "77660011"), ".compute");
+            Assert.Equal(run1, run2);
+            var computeFiles = Directory.GetFiles(Path.Combine(m_Project, "LibraryUnbound", "GeneratedShaders"), "*.compute");
+            Assert.Single(computeFiles);
+            var text = File.ReadAllText(run1);
+            Assert.DoesNotContain("8C5256", text);
+            Assert.DoesNotContain("86B79A11", text);
+            Assert.DoesNotContain("1122AABB", text);
+            Assert.DoesNotContain("9988EEFF", text);
+
+            // Multi-pass VFX ShaderLab outputs also produce identical DrawnName and single file.
+            static string VfxShader(string curveHex) =>
+                "Shader \"Hidden/VFX/Burst/System/Output Quad\" {\n" +
+                "SubShader {\n" +
+                "  Pass {\n" +
+                "    HLSLPROGRAM\n" +
+                $"    void AttributeFromCurve_{curveHex}(inout float size, float age) /*SampleMode:OverLife */\n" +
+                "    {\n" +
+                "        size = age;\n" +
+                "    }\n" +
+                "    void vert() {\n" +
+                "        float s = 0;\n" +
+                $"        AttributeFromCurve_{curveHex}(s, 0.5);\n" +
+                "    }\n" +
+                "    ENDHLSL\n" +
+                "  }\n" +
+                "  Pass {\n" +
+                "    HLSLPROGRAM\n" +
+                $"    void AttributeFromCurve_{curveHex}(inout float size, float age) /*SampleMode:OverLife */\n" +
+                "    {\n" +
+                "        size = age;\n" +
+                "    }\n" +
+                "    void vert() {\n" +
+                "        float s = 0;\n" +
+                $"        AttributeFromCurve_{curveHex}(s, 0.5);\n" +
+                "    }\n" +
+                "    ENDHLSL\n" +
+                "  }\n" +
+                "}\n}\n";
+
+            var s1 = ShaderUtil.CreateShaderAsset(new AssetImportContext("Assets/VFX/Burst.vfx"), VfxShader("B72C4452"), false);
+            var s2 = ShaderUtil.CreateShaderAsset(new AssetImportContext("Assets/VFX/Burst.vfx"), VfxShader("D7E784B8"), false);
+            try
+            {
+                Assert.Equal(s1.DrawnName, s2.DrawnName);
+                Assert.Single(Directory.GetFiles(Path.Combine(m_Project, "LibraryUnbound", "GeneratedShaders"), "*.shader"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(s1);
+                Object.DestroyImmediate(s2);
+            }
+
+            // Nested CustomHLSL helpers calling other CustomHLSL helpers must also be deterministic.
+            static string NestedCustomHlsl(string innerHex, string outerHex) =>
+                $"#pragma kernel CSMain\n" +
+                $"void InnerFn_{innerHex}_VFX(inout float v)\n{{\n    v *= 2.0;\n}}\n" +
+                $"void OuterFn_{outerHex}_VFX(inout float v)\n{{\n    InnerFn_{innerHex}_VFX(v);\n}}\n" +
+                $"[numthreads(64,1,1)]\n" +
+                $"void CSMain(uint3 id : SV_DispatchThreadID)\n{{\n    float x = 1.0;\n    OuterFn_{outerHex}_VFX(x);\n}}\n";
+            var nested1 = GeneratedShaders.Write("Assets/VFX/Nested.vfx", NestedCustomHlsl("1A2B3C4D", "5E6F7081"), ".compute");
+            var nested2 = GeneratedShaders.Write("Assets/VFX/Nested.vfx", NestedCustomHlsl("DEADBEEF", "CAFEBABE"), ".compute");
+            Assert.Equal(nested1, nested2);
+            var nestedText = File.ReadAllText(nested1);
+            Assert.DoesNotContain("1A2B3C4D", nestedText);
+            Assert.DoesNotContain("5E6F7081", nestedText);
+            Assert.DoesNotContain("DEADBEEF", nestedText);
+            Assert.DoesNotContain("CAFEBABE", nestedText);
+
+            // Non-VFX shaders keep their original function identifiers untouched.
+            const string nonVfx = "void MyHelper_ABCDEF12(inout float x)\n{\n    x += 1;\n}\n";
+            var nonVfxFile = GeneratedShaders.Write("Assets/Shaders/User.compute", nonVfx, ".compute");
+            Assert.Contains("MyHelper_ABCDEF12", File.ReadAllText(nonVfxFile));
+        }
+
+        [Fact]
+        public void GeneratedShaderLabDeduplicatesConsecutiveZTestAndZWriteOutsideCodeBlocks()
+        {
+            const string singleStates =
+                "Shader \"Shader Graphs/SpriteTest\" {\n" +
+                "SubShader {\n" +
+                "  Pass {\n" +
+                "    Cull Off\n" +
+                "    ZTest LEqual\n" +
+                "    ZWrite Off\n" +
+                "    HLSLPROGRAM\n" +
+                "    // ZTest LEqual\n" +
+                "    // ZTest LEqual\n" +
+                "    ENDHLSL\n" +
+                "  }\n" +
+                "}\n}\n";
+
+            const string repeatedStates =
+                "Shader \"Shader Graphs/SpriteTest\" {\n" +
+                "SubShader {\n" +
+                "  Pass {\n" +
+                "    Cull Off\n" +
+                "    ZTest LEqual\n" +
+                "    ZTest LEqual\n" +
+                "    ZTest LEqual\n" +
+                "    ZWrite Off\n" +
+                "    ZWrite Off\n" +
+                "    HLSLPROGRAM\n" +
+                "    // ZTest LEqual\n" +
+                "    // ZTest LEqual\n" +
+                "    ENDHLSL\n" +
+                "  }\n" +
+                "}\n}\n";
+
+            var ctx = new AssetImportContext("Assets/Shaders/SpriteTest.shadergraph");
+            var a = ShaderUtil.CreateShaderAsset(ctx, singleStates, false);
+            var b = ShaderUtil.CreateShaderAsset(ctx, repeatedStates, false);
+            try
+            {
+                Assert.Equal(a.DrawnName, b.DrawnName);
+                var files = Directory.GetFiles(Path.Combine(m_Project, "LibraryUnbound", "GeneratedShaders"), "*.shader");
+                Assert.Single(files);
+                var text = File.ReadAllText(files[0]);
+                // Comments inside HLSLPROGRAM are preserved verbatim.
+                Assert.Contains("    // ZTest LEqual\n    // ZTest LEqual\n", text);
+            }
+            finally
+            {
+                Object.DestroyImmediate(a);
+                Object.DestroyImmediate(b);
+            }
+        }
     }
 }

@@ -1049,9 +1049,18 @@ namespace Unbound.Runtime
         static readonly Regex s_Include = new Regex(@"^([ \t]*#[ \t]*include(?:_with_pragmas)?[ \t]+"")([^""]+)("")", RegexOptions.Multiline);
 
         /// <summary>The format of the files written: part of every file's name, so a change of
-        /// what they hold never reads an older file (2: ShaderLab files declare their key).</summary>
-        const string FormatVersion = "2";
+        /// what they hold never reads an older file (2: ShaderLab files declare their key;
+        /// 3: deterministic VFX helper function hashes and deduplicated consecutive ShaderLab
+        /// ZTest/ZWrite render-state lines).</summary>
+        const string FormatVersion = "3";
 
+        static readonly Regex s_VfxCustomHlslFunc = new Regex(
+            @"^[ \t]*(?<ret>[A-Za-z_][A-Za-z0-9_]*)[ \t]+(?<full>(?<prefix>[A-Za-z_][A-Za-z0-9_]*)_(?<hex>[0-9A-F]{1,8})_(?<suffix>[A-Za-z_][A-Za-z0-9_]*))[ \t]*\((?<params>[^()\r\n]*)\)(?<comment>[ \t]*/\*[\s\S]*?\*/)?[ \t]*(?:\r?\n[ \t]*)?\{",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
+        static readonly Regex s_VfxBlockFunc = new Regex(
+            @"^[ \t]*void[ \t]+(?<full>(?<prefix>[A-Za-z_][A-Za-z0-9_]*)_(?<hex>[0-9A-F]{1,8}))[ \t]*\((?<params>[^()\r\n]*)\)(?<comment>[ \t]*/\*[\s\S]*?\*/)?[ \t]*(?:\r?\n[ \t]*)?\{",
+            RegexOptions.Multiline | RegexOptions.Compiled);
 
         internal static string Write(string assetPath, string source, string extension) => Write(assetPath, source, extension, out _);
 
@@ -1064,6 +1073,10 @@ namespace Unbound.Runtime
         internal static string Write(string assetPath, string source, string extension, out string key)
         {
             var text = AnchorIncludes(assetPath, source);
+            if (IsVfxAsset(assetPath))
+                text = NormalizeVfxFunctionHashes(text);
+            if (extension == ".shader")
+                text = DeduplicateShaderLabRenderStates(text);
             string hash;
             using (var sha = SHA1.Create())
                 hash = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(FormatVersion + "\n" + assetPath + "\n" + text))).ToLowerInvariant();
@@ -1078,6 +1091,389 @@ namespace Unbound.Runtime
             var file = Path.Combine(dir, hash + extension);
             if (!File.Exists(file)) File.WriteAllText(file, text);
             return file;
+        }
+
+        static bool IsVfxAsset(string assetPath) =>
+            !string.IsNullOrEmpty(assetPath) && assetPath.EndsWith(".vfx", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Replaces per-process randomized hash suffixes in Visual Effect Graph generated helper
+        /// functions (<c>VFXCodeGenerator.GetFunctionName</c> block helpers and inline
+        /// <c>CustomHLSL</c> functions/wrappers, whose suffixes incorporate
+        /// <see cref="string.GetHashCode()"/> under CoreCLR) with deterministic SHA-256 content
+        /// hashes of each function's signature and body, so consecutive runs produce identical
+        /// generated shader files and shader-cache keys.
+        /// </summary>
+        internal static string NormalizeVfxFunctionHashes(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return source;
+
+            // Pass 1: inline CustomHLSL helpers (<name>_<hex>_<suffix>) and their _Wrapper
+            // functions. Running this first ensures any VFX block calling an inline CustomHLSL
+            // helper already sees the deterministic callee name before its own body is hashed.
+            var hlslMap = BuildCustomHlslRenameMap(source);
+            if (hlslMap.Count > 0)
+                source = ReplaceIdentifiers(source, hlslMap);
+
+            // Pass 2: VFX block helper functions (void <BlockType>_<hex>(...) /*...*/ { ... }).
+            var blockMap = BuildBlockRenameMap(source);
+            if (blockMap.Count > 0)
+                source = ReplaceIdentifiers(source, blockMap);
+
+            return source;
+        }
+
+        static Dictionary<string, string> BuildCustomHlslRenameMap(string source)
+        {
+            var matches = s_VfxCustomHlslFunc.Matches(source);
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (matches.Count == 0) return map;
+
+            var primaries = new List<(string Full, string Ret, string Prefix, string Suffix, string Params, string Comment, string Body)>();
+            var seenPrimary = new HashSet<string>(StringComparer.Ordinal);
+            var wrappers = new List<(string Full, string Ret, string Prefix, string Suffix, string Params, string Comment, string Body)>();
+            var seenWrapper = new HashSet<string>(StringComparer.Ordinal);
+
+            for (int i = 0; i < matches.Count; i++)
+            {
+                var m = matches[i];
+                var full = m.Groups["full"].Value;
+                if (m.Groups["ret"].Value == "void" && s_VfxBlockFunc.IsMatch(source.Substring(m.Index, m.Length)))
+                    continue;
+                int openBrace = m.Index + m.Length - 1;
+                int closeBrace = FindMatchingBrace(source, openBrace);
+                if (closeBrace < 0) continue;
+                var entry = (
+                    Full: full,
+                    Ret: m.Groups["ret"].Value,
+                    Prefix: m.Groups["prefix"].Value,
+                    Suffix: m.Groups["suffix"].Value,
+                    Params: m.Groups["params"].Value,
+                    Comment: m.Groups["comment"].Value,
+                    Body: source.Substring(openBrace, closeBrace - openBrace + 1).Replace("\r\n", "\n"));
+                if (full.EndsWith("_Wrapper", StringComparison.Ordinal))
+                {
+                    if (seenWrapper.Add(full)) wrappers.Add(entry);
+                }
+                else if (seenPrimary.Add(full))
+                {
+                    primaries.Add(entry);
+                }
+            }
+
+            if (primaries.Count == 0 && wrappers.Count == 0) return map;
+
+            // Strip randomized hex suffixes from all matched helper names before hashing bodies,
+            // so helpers calling other helpers produce hashes independent of per-process seeds.
+            var stripped = new Dictionary<string, string>(primaries.Count + wrappers.Count, StringComparer.Ordinal);
+            for (int i = 0; i < primaries.Count; i++)
+                stripped[primaries[i].Full] = primaries[i].Prefix + "_#_" + primaries[i].Suffix;
+            for (int i = 0; i < wrappers.Count; i++)
+            {
+                var w = wrappers[i];
+                var baseName = w.Full.Substring(0, w.Full.Length - "_Wrapper".Length);
+                stripped[w.Full] = stripped.TryGetValue(baseName, out var sb) ? sb + "_Wrapper" : w.Prefix + "_#_" + w.Suffix;
+            }
+
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            bool anyNestedCall = false;
+            for (int i = 0; i < primaries.Count; i++)
+            {
+                var p = primaries[i];
+                var canonicalBody = ReplaceIdentifiers(p.Body, stripped);
+                if (!ReferenceEquals(canonicalBody, p.Body)) anyNestedCall = true;
+                var stable = StableHex8("hlsl\0" + p.Ret + "\0" + p.Prefix + "\0" + p.Suffix + "\0" + p.Params + "\0" + p.Comment + "\0" + canonicalBody);
+                map[p.Full] = UniqueTarget(p.Prefix + "_" + stable + "_" + p.Suffix, used);
+            }
+
+            if (anyNestedCall)
+            {
+                var refined = new Dictionary<string, string>(primaries.Count, StringComparer.Ordinal);
+                used.Clear();
+                for (int i = 0; i < primaries.Count; i++)
+                {
+                    var p = primaries[i];
+                    var canonicalBody = ReplaceIdentifiers(p.Body, map);
+                    var stable = StableHex8("hlsl\0" + p.Ret + "\0" + p.Prefix + "\0" + p.Suffix + "\0" + p.Params + "\0" + p.Comment + "\0" + canonicalBody);
+                    refined[p.Full] = UniqueTarget(p.Prefix + "_" + stable + "_" + p.Suffix, used);
+                }
+                map = refined;
+            }
+
+            for (int i = 0; i < wrappers.Count; i++)
+            {
+                var w = wrappers[i];
+                var baseName = w.Full.Substring(0, w.Full.Length - "_Wrapper".Length);
+                if (map.TryGetValue(baseName, out var mappedBase))
+                {
+                    map[w.Full] = UniqueTarget(mappedBase + "_Wrapper", used);
+                    continue;
+                }
+                var canonicalBody = ReplaceIdentifiers(ReplaceIdentifiers(w.Body, map), stripped);
+                var stable = StableHex8("hlsl\0" + w.Ret + "\0" + w.Prefix + "\0" + w.Suffix + "\0" + w.Params + "\0" + w.Comment + "\0" + canonicalBody);
+                map[w.Full] = UniqueTarget(w.Prefix + "_" + stable + "_" + w.Suffix, used);
+            }
+            return map;
+        }
+
+        static Dictionary<string, string> BuildBlockRenameMap(string source)
+        {
+            var matches = s_VfxBlockFunc.Matches(source);
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (matches.Count == 0) return map;
+
+            var blocks = new List<(string Full, string Prefix, string Params, string Comment, string Body)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                var m = matches[i];
+                var full = m.Groups["full"].Value;
+                if (!seen.Add(full)) continue;
+                int openBrace = m.Index + m.Length - 1;
+                int closeBrace = FindMatchingBrace(source, openBrace);
+                if (closeBrace < 0) continue;
+                blocks.Add((
+                    Full: full,
+                    Prefix: m.Groups["prefix"].Value,
+                    Params: m.Groups["params"].Value,
+                    Comment: m.Groups["comment"].Value,
+                    Body: source.Substring(openBrace, closeBrace - openBrace + 1).Replace("\r\n", "\n")));
+            }
+            if (blocks.Count == 0) return map;
+
+            var stripped = new Dictionary<string, string>(blocks.Count, StringComparer.Ordinal);
+            for (int i = 0; i < blocks.Count; i++)
+                stripped[blocks[i].Full] = blocks[i].Prefix + "_#";
+
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            bool anyNestedCall = false;
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var b = blocks[i];
+                var canonicalBody = ReplaceIdentifiers(b.Body, stripped);
+                if (!ReferenceEquals(canonicalBody, b.Body)) anyNestedCall = true;
+                var stable = StableHex8("block\0" + b.Prefix + "\0" + b.Params + "\0" + b.Comment + "\0" + canonicalBody);
+                map[b.Full] = UniqueTarget(b.Prefix + "_" + stable, used);
+            }
+
+            if (anyNestedCall)
+            {
+                var refined = new Dictionary<string, string>(blocks.Count, StringComparer.Ordinal);
+                used.Clear();
+                for (int i = 0; i < blocks.Count; i++)
+                {
+                    var b = blocks[i];
+                    var canonicalBody = ReplaceIdentifiers(b.Body, map);
+                    var stable = StableHex8("block\0" + b.Prefix + "\0" + b.Params + "\0" + b.Comment + "\0" + canonicalBody);
+                    refined[b.Full] = UniqueTarget(b.Prefix + "_" + stable, used);
+                }
+                map = refined;
+            }
+            return map;
+        }
+
+        static string UniqueTarget(string baseTarget, HashSet<string> used)
+        {
+            var candidate = baseTarget;
+            int n = 1;
+            while (!used.Add(candidate))
+            {
+                candidate = baseTarget + "_" + n;
+                n++;
+            }
+            return candidate;
+        }
+
+        static string StableHex8(string content)
+        {
+            Span<byte> digest = stackalloc byte[32];
+            SHA256.HashData(Encoding.UTF8.GetBytes(content), digest);
+            return Convert.ToHexString(digest.Slice(0, 4));
+        }
+
+        static int FindMatchingBrace(string s, int openBrace)
+        {
+            if (openBrace < 0 || openBrace >= s.Length || s[openBrace] != '{') return -1;
+            int depth = 1;
+            int i = openBrace + 1;
+            int len = s.Length;
+            while (i < len)
+            {
+                char c = s[i];
+                if (c == '/' && i + 1 < len)
+                {
+                    char next = s[i + 1];
+                    if (next == '/')
+                    {
+                        i += 2;
+                        while (i < len && s[i] != '\n') i++;
+                        continue;
+                    }
+                    if (next == '*')
+                    {
+                        i += 2;
+                        while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) i++;
+                        i = Math.Min(i + 2, len);
+                        continue;
+                    }
+                }
+                else if (c == '"')
+                {
+                    i++;
+                    while (i < len)
+                    {
+                        if (s[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                        if (s[i] == '"') { i++; break; }
+                        i++;
+                    }
+                    continue;
+                }
+                else if (c == '{')
+                {
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+                i++;
+            }
+            return -1;
+        }
+
+        static bool IsIdentStart(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        static bool IsIdentPart(char c) => IsIdentStart(c) || (c >= '0' && c <= '9');
+
+        /// <summary>Replaces whole HLSL identifier tokens present in <paramref name="map"/> while
+        /// leaving comments and string literals untouched.</summary>
+        static string ReplaceIdentifiers(string source, Dictionary<string, string> map)
+        {
+            var lookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
+            var sb = new StringBuilder(source.Length);
+            int i = 0;
+            int len = source.Length;
+            int copyStart = 0;
+            ReadOnlySpan<char> span = source.AsSpan();
+            while (i < len)
+            {
+                char c = source[i];
+                if (c == '/' && i + 1 < len)
+                {
+                    char next = source[i + 1];
+                    if (next == '/')
+                    {
+                        i += 2;
+                        while (i < len && source[i] != '\n') i++;
+                        continue;
+                    }
+                    if (next == '*')
+                    {
+                        i += 2;
+                        while (i + 1 < len && !(source[i] == '*' && source[i + 1] == '/')) i++;
+                        i = Math.Min(i + 2, len);
+                        continue;
+                    }
+                }
+                else if (c == '"')
+                {
+                    i++;
+                    while (i < len)
+                    {
+                        if (source[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                        if (source[i] == '"') { i++; break; }
+                        i++;
+                    }
+                    continue;
+                }
+                else if (IsIdentStart(c))
+                {
+                    int start = i;
+                    i++;
+                    while (i < len && IsIdentPart(source[i])) i++;
+                    if (lookup.TryGetValue(span.Slice(start, i - start), out var replacement))
+                    {
+                        if (start > copyStart) sb.Append(source, copyStart, start - copyStart);
+                        sb.Append(replacement);
+                        copyStart = i;
+                    }
+                    continue;
+                }
+                i++;
+            }
+            if (copyStart == 0) return source;
+            if (copyStart < len) sb.Append(source, copyStart, len - copyStart);
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Collapses consecutive identical <c>ZTest</c> / <c>ZWrite</c> render-state lines in
+        /// ShaderLab pass headers (outside <c>HLSLPROGRAM</c>/<c>CGPROGRAM</c> blocks). URP 2D's
+        /// <c>SpriteSubTargetUtility.GetDefaultRenderState</c> appends to the shared static
+        /// <c>CoreRenderStates.Default</c> collection on every import, otherwise making generated
+        /// sprite shaders depend on import count and order.
+        /// </summary>
+        internal static string DeduplicateShaderLabRenderStates(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return source;
+            StringBuilder sb = null;
+            bool inCodeBlock = false;
+            string lastStateLine = null;
+            int pos = 0;
+            int len = source.Length;
+            while (pos < len)
+            {
+                int lineStart = pos;
+                int nl = source.IndexOf('\n', pos);
+                int lineEnd = nl >= 0 ? nl + 1 : len;
+                int contentEnd = nl >= 0 ? (nl > pos && source[nl - 1] == '\r' ? nl - 1 : nl) : len;
+                pos = lineEnd;
+
+                var trimmed = source.AsSpan(lineStart, contentEnd - lineStart).Trim();
+                if (!inCodeBlock)
+                {
+                    if (StartsWithKeyword(trimmed, "HLSLPROGRAM")
+                        || StartsWithKeyword(trimmed, "CGPROGRAM")
+                        || StartsWithKeyword(trimmed, "HLSLINCLUDE")
+                        || StartsWithKeyword(trimmed, "CGINCLUDE"))
+                    {
+                        inCodeBlock = true;
+                        lastStateLine = null;
+                    }
+                    else if (trimmed.StartsWith("ZTest ".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith("ZWrite ".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (lastStateLine != null && trimmed.Equals(lastStateLine.AsSpan(), StringComparison.Ordinal))
+                        {
+                            if (sb == null)
+                            {
+                                sb = new StringBuilder(source.Length);
+                                sb.Append(source, 0, lineStart);
+                            }
+                            continue;
+                        }
+                        lastStateLine = trimmed.ToString();
+                    }
+                    else
+                    {
+                        lastStateLine = null;
+                    }
+                }
+                else if (StartsWithKeyword(trimmed, "ENDHLSL") || StartsWithKeyword(trimmed, "ENDCG"))
+                {
+                    inCodeBlock = false;
+                    lastStateLine = null;
+                }
+
+                sb?.Append(source, lineStart, lineEnd - lineStart);
+            }
+            return sb != null ? sb.ToString() : source;
+        }
+
+        static bool StartsWithKeyword(ReadOnlySpan<char> trimmed, string keyword)
+        {
+            if (!trimmed.StartsWith(keyword.AsSpan(), StringComparison.Ordinal)) return false;
+            return trimmed.Length == keyword.Length || !IsIdentPart(trimmed[keyword.Length]);
         }
 
         /// <summary>Includes the asset names relative to its own folder, made project paths
