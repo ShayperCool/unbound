@@ -352,22 +352,7 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
             continue;
         }
         // The variant a material without keywords draws, per pass.
-        let mut failures = Vec::new();
-        let mut summary = Vec::new();
-        for (i, pass) in resolved.passes.iter().enumerate() {
-            match compiler.compile(&pass.program, &[], false) {
-                Ok(program) => summary.push(format!(
-                    "{} uniforms, {} textures",
-                    program.uniforms.len(),
-                    program.textures.len() + program.main_texture as usize
-                )),
-                Err(e) => {
-                    // glslang's messages follow on their own lines.
-                    let reason = format!("{e:#}").replace('\n', "\n            ");
-                    failures.push(format!("pass {i}: {reason}"));
-                }
-            }
-        }
+        let (summary, failures) = compile_resolved_passes(&mut compiler, &resolved);
         if failures.is_empty() {
             good += 1;
             println!("compiled  {name} ({})", summary.join("; "));
@@ -382,6 +367,35 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
         start.elapsed()
     );
     Ok(())
+}
+
+/// Compiles each forward pass of `resolved` for `unbound shaders`, skipping `GrabPass` entries
+/// (which copy the framebuffer rather than running a shader program).
+fn compile_resolved_passes(
+    compiler: &mut unbound_shaders::ShaderCompiler,
+    resolved: &unbound_app::materials::ResolvedMaterial,
+) -> (Vec<String>, Vec<String>) {
+    let mut summary = Vec::new();
+    let mut failures = Vec::new();
+    for (i, pass) in resolved.passes.iter().enumerate() {
+        if let Some(grab) = &pass.grab {
+            summary.push(format!("grab {grab}"));
+            continue;
+        }
+        match compiler.compile(&pass.program, &[], false) {
+            Ok(program) => summary.push(format!(
+                "{} uniforms, {} textures",
+                program.uniforms.len(),
+                program.textures.len() + program.main_texture as usize
+            )),
+            Err(e) => {
+                // glslang's messages follow on their own lines.
+                let reason = format!("{e:#}").replace('\n', "\n            ");
+                failures.push(format!("pass {i}: {reason}"));
+            }
+        }
+    }
+    (summary, failures)
 }
 
 pub fn info(args: &ProjectArgs) -> Result<()> {
@@ -2000,6 +2014,60 @@ mod stub_generation_tests {
         }
         let _ = std::fs::remove_file(path_a);
         let _ = std::fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn shaders_command_skips_grab_pass_without_vertex_program() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_grab_pass_cmd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shader_path = dir.join("GrabTest.shader");
+        std::fs::write(
+            &shader_path,
+            r#"Shader "Tests/GrabPassZero" {
+    SubShader {
+        GrabPass {
+            Name "BASE"
+            Tags { "LightMode" = "Always" }
+        }
+        Pass {
+            Name "BASE"
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _GrabTexture;
+            SamplerState sampler_GrabTexture;
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag(float4 p : SV_POSITION) : SV_Target {
+                return _GrabTexture.Sample(sampler_GrabTexture, float2(0.5, 0.5));
+            }
+            ENDHLSL
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let index = unbound_app::shaderlab::ShaderIndex::scan_for(
+            std::slice::from_ref(&dir),
+            Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+        );
+        let mut resolver = unbound_app::materials::Resolver::new(index);
+        let material = unbound_runtime::render_protocol::owned::Material {
+            shader: "Tests/GrabPassZero".into(),
+            ..Default::default()
+        };
+        let resolved = resolver.resolve(&material);
+        assert_eq!(resolved.passes.len(), 2);
+        assert_eq!(resolved.passes[0].grab.as_deref(), Some("_GrabTexture"));
+        let mut compiler =
+            unbound_shaders::ShaderCompiler::new(unbound_shaders::Settings::default()).unwrap();
+        let (summary, failures) = super::compile_resolved_passes(&mut compiler, &resolved);
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0], "grab _GrabTexture");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
