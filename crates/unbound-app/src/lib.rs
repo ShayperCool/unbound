@@ -267,7 +267,12 @@ impl WindowState {
     }
 
     fn physical_cursor_position(&self) -> Option<Vec2> {
-        self.cursor_position
+        self.cursor_position.filter(|pos| {
+            pos.x >= 0.0
+                && pos.y >= 0.0
+                && pos.x < self.physical_width as f32
+                && pos.y < self.physical_height as f32
+        })
     }
 
     fn set_physical_cursor_position(&mut self, pos: Option<(f64, f64)>) {
@@ -510,6 +515,7 @@ pub fn run(
         pending_scroll: Vec2::ZERO,
         pending_mouse_motion: Vec::new(),
         pending_events: Vec::new(),
+        display_dirty: true,
         published_monitor: None,
         exiting: false,
         error: None,
@@ -548,6 +554,7 @@ struct App {
     pending_scroll: Vec2,
     pending_mouse_motion: Vec<Vec2>,
     pending_events: Vec<PendingWindowEvent>,
+    display_dirty: bool,
     published_monitor: Option<PublishedMonitor>,
     exiting: bool,
     error: Option<anyhow::Error>,
@@ -555,7 +562,7 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.exiting || self.window.is_some() {
             return;
         }
         // Unity's screen sizes are pixels (`Screen.width`, `Screen.SetResolution`), so is the
@@ -629,9 +636,13 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.driver.quit_requested = true;
             }
+            WindowEvent::Moved(_) => {
+                self.display_dirty = true;
+            }
             WindowEvent::Resized(size) => {
                 self.window_state.physical_width = size.width;
                 self.window_state.physical_height = size.height;
+                self.display_dirty = true;
                 if let Some(presenter) = self.presenter.as_mut() {
                     presenter.resize(size.width, size.height);
                 }
@@ -640,10 +651,12 @@ impl ApplicationHandler for App {
                 if scale_factor.is_finite() && scale_factor > 0.0 {
                     self.window_state.base_scale_factor = scale_factor;
                 }
+                self.display_dirty = true;
             }
             WindowEvent::Focused(focused) => {
                 self.window_state.focused = focused;
                 if !focused {
+                    self.pending_modifiers = None;
                     for (key_code, logical_key) in self.pressed_keys.drain() {
                         self.pending_events.push(PendingWindowEvent::KeyboardInput {
                             key_code: Some(key_code),
@@ -867,7 +880,10 @@ impl App {
             .frames
             .is_some_and(|limit| self.driver.frames >= limit);
         if let (Some(presenter), Some(window)) = (self.presenter.as_mut(), self.window.as_ref()) {
-            if frozen && self.settings.screenshot_requested {
+            if frozen
+                && (self.settings.screenshot_requested
+                    || self.settings.pending.load(Ordering::SeqCst) > 0)
+            {
                 presenter.poll_captures();
             } else {
                 presenter.present(window, minimized);
@@ -896,15 +912,17 @@ impl App {
         let just_pressed_escape = std::mem::take(&mut self.just_pressed_escape);
         let just_pressed_left_mouse = std::mem::take(&mut self.just_pressed_left_mouse);
         let scroll_events = std::mem::replace(&mut self.pending_scroll, Vec2::ZERO);
-        let raw_motion_events = std::mem::take(&mut self.pending_mouse_motion);
-        let window_events = std::mem::take(&mut self.pending_events);
 
         if self.driver.stopped {
+            self.pending_mouse_motion.clear();
+            self.pending_events.clear();
             return true;
         }
         if let Some(limit) = self.settings.frames
             && self.driver.frames >= limit
         {
+            self.pending_mouse_motion.clear();
+            self.pending_events.clear();
             // Frozen on the last frame: request the screenshot once and wait for completion.
             if self.settings.screenshot.is_some() && !self.settings.screenshot_requested {
                 self.settings.screenshot_requested = true;
@@ -916,8 +934,12 @@ impl App {
             return false;
         }
         let Some(window) = self.window.clone() else {
+            self.pending_mouse_motion.clear();
+            self.pending_events.clear();
             return false;
         };
+        let mut raw_motion_events = std::mem::take(&mut self.pending_mouse_motion);
+        let mut window_events = std::mem::take(&mut self.pending_events);
 
         let now = Instant::now();
         let dt = self
@@ -988,7 +1010,7 @@ impl App {
         // outside the window, where `cursor_position` is `None`) and locked-cursor displacement
         // around window center are preserved.
         let mut last_cursor_moved: Option<Vec2> = None;
-        for event in window_events {
+        for event in window_events.drain(..) {
             match event {
                 PendingWindowEvent::CursorMoved(pos) => {
                     last_cursor_moved = Some(pos);
@@ -1153,6 +1175,7 @@ impl App {
                 }
             }
         }
+        self.pending_events = window_events;
 
         // On measured macOS families (6000.0), query AppKit directly every frame so the pointer
         // tracks in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit
@@ -1229,11 +1252,12 @@ impl App {
         let saw_native_motion = motion_seq != self.driver.locked_warp_motion_seq;
         self.driver.locked_warp_motion_seq = motion_seq;
         let mut raw_motion = accumulate_locked_raw_motion(
-            raw_motion_events,
+            raw_motion_events.drain(..),
             saw_native_motion,
             cursor_locked,
             &mut self.driver.pending_locked_warp_jump,
         );
+        self.pending_mouse_motion = raw_motion_events;
         let linux_x11_locked_active = linux_x11_measured && cursor_locked;
         if linux_x11_locked_active {
             let size = (
@@ -1570,6 +1594,11 @@ impl App {
         let Some(window) = &self.window else {
             return;
         };
+        let host_changed = host_display::changed();
+        if !self.display_dirty && !host_changed {
+            return;
+        }
+        self.display_dirty = false;
         let found = window
             .current_monitor()
             .or_else(|| event_loop.primary_monitor());
@@ -1581,9 +1610,8 @@ impl App {
             refresh_rate_millihertz: found
                 .as_ref()
                 .and_then(MonitorHandle::refresh_rate_millihertz),
-            handle: found.clone(),
+            handle: found,
         };
-        let host_changed = host_display::changed();
         if self.published_monitor.as_ref() == Some(&key) && !host_changed {
             return;
         }
@@ -1596,7 +1624,11 @@ impl App {
                 wgpu::rwh::RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view),
                 _ => None,
             });
-        let Some(monitor) = found else {
+        let Some(monitor) = self
+            .published_monitor
+            .as_ref()
+            .and_then(|published| published.handle.as_ref())
+        else {
             // Before the window system reports its monitors, the window itself tells its screen
             // (macOS), so the display known at startup is not dropped.
             if view.is_some()
@@ -2660,6 +2692,47 @@ mod warp_cursor_tests {
         assert!(!cursor_visible(&mk(true, 1), true));
         #[cfg(not(target_os = "linux"))]
         assert!(cursor_visible(&mk(true, 1), true));
+    }
+
+    #[test]
+    fn physical_cursor_position_rejects_out_of_bounds_and_post_resize_coordinates() {
+        let mut window = test_window();
+        assert_eq!(window.physical_cursor_position(), None);
+
+        // Origin and interior coordinates are in bounds.
+        window.set_physical_cursor_position(Some((0.0, 0.0)));
+        assert_eq!(window.physical_cursor_position(), Some(Vec2::new(0.0, 0.0)));
+        window.set_physical_cursor_position(Some((639.0, 359.0)));
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(639.0, 359.0))
+        );
+
+        // Upper boundary and outside-window / negative coordinates return None.
+        for outside in [
+            (640.0, 0.0),
+            (0.0, 360.0),
+            (-1.0, 100.0),
+            (100.0, -0.5),
+            (1550.0, 400.0),
+        ] {
+            window.set_physical_cursor_position(Some(outside));
+            assert_eq!(
+                window.physical_cursor_position(),
+                None,
+                "expected {outside:?} outside 640x360 to return None"
+            );
+        }
+
+        // Shrinking the window invalidates a previously in-bounds stored cursor position.
+        window.set_physical_cursor_position(Some((500.0, 300.0)));
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(500.0, 300.0))
+        );
+        window.physical_width = 320;
+        window.physical_height = 240;
+        assert_eq!(window.physical_cursor_position(), None);
     }
 
     #[test]

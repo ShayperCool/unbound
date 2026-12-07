@@ -147,6 +147,30 @@ pub fn install_renderer(
     captures
 }
 
+/// Reusable GPU resources for one in-flight window capture (`--remote`, `--screenshot`,
+/// `--snapshot`). Owned exclusively by one capture from submission until the capture worker
+/// unmaps the staging buffer and returns it to `Presenter::capture_pool`.
+struct CaptureResources {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    row_bytes: u32,
+    texture: wgpu::Texture,
+    texture_view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    params: wgpu::Buffer,
+}
+
+struct CaptureJob {
+    result: Result<(), wgpu::BufferAsyncError>,
+    resources: CaptureResources,
+    target: CaptureTarget,
+    pool: Arc<Mutex<Vec<CaptureResources>>>,
+}
+
+/// Maximum number of idle [`CaptureResources`] retained for reuse across frames.
+const MAX_POOLED_CAPTURES: usize = 2;
+
 /// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
 /// captures.
 pub struct Presenter {
@@ -161,6 +185,9 @@ pub struct Presenter {
     /// On Wayland, windows must present at least once before they are shown.
     needs_initial_present: bool,
     captures: WindowCaptures,
+    capture_scratch: Vec<WindowCapture>,
+    capture_pool: Arc<Mutex<Vec<CaptureResources>>>,
+    capture_worker: Option<std::sync::mpsc::Sender<CaptureJob>>,
     pipelines: Pipelines,
     sampler: wgpu::Sampler,
     /// Per output kind (non-sRGB, sRGB): the present mode parameters.
@@ -217,10 +244,78 @@ impl Presenter {
             surface_dirty: false,
             needs_initial_present: true,
             captures,
+            capture_scratch: Vec::new(),
+            capture_pool: Arc::new(Mutex::new(Vec::new())),
+            capture_worker: None,
             pipelines,
             sampler,
             params: [None, None],
         })
+    }
+
+    fn acquire_capture_resources(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> CaptureResources {
+        if let Ok(mut pool) = self.capture_pool.lock() {
+            pool.retain(|res| res.width == width && res.height == height && res.format == format);
+            if let Some(res) = pool.pop() {
+                return res;
+            }
+        }
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound window capture"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unbound window capture"),
+            size: u64::from(row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params = present_params(&self.device);
+        CaptureResources {
+            width,
+            height,
+            format,
+            row_bytes,
+            texture,
+            texture_view,
+            buffer,
+            params,
+        }
+    }
+
+    fn capture_worker(&mut self) -> std::sync::mpsc::Sender<CaptureJob> {
+        self.capture_worker
+            .get_or_insert_with(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<CaptureJob>();
+                std::thread::Builder::new()
+                    .name("unbound-capture".into())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            process_capture_job(job);
+                        }
+                    })
+                    .expect("failed to spawn unbound-capture worker thread");
+                tx
+            })
+            .clone()
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -363,16 +458,23 @@ impl Presenter {
     /// off the main thread. One asked for before any frame was complete is the window's image
     /// then: black.
     fn capture_window(&mut self) {
-        let pending = std::mem::take(&mut *self.captures.pending.lock().unwrap());
-        if pending.is_empty() {
-            return;
+        let mut pending = std::mem::take(&mut self.capture_scratch);
+        pending.clear();
+        {
+            let mut guard = self.captures.pending.lock().unwrap();
+            if !guard.is_empty() {
+                std::mem::swap(&mut pending, &mut *guard);
+            }
         }
-        let size = (self.config.width, self.config.height);
-        let format = self.view_format;
-        for capture in pending {
-            let frame = capture.frame.clone();
-            capture_frame(self, frame.as_ref(), size, format, capture);
+        if !pending.is_empty() {
+            let size = (self.config.width, self.config.height);
+            let format = self.view_format;
+            for capture in pending.drain(..) {
+                let frame = capture.frame.clone();
+                capture_frame(self, frame.as_ref(), size, format, capture);
+            }
         }
+        self.capture_scratch = pending;
     }
 }
 
@@ -485,7 +587,7 @@ fn draw_present(
 }
 
 /// Draws one capture of `frame` as the window shows it on an output of `size` and `format`
-/// (black without a frame).
+/// (black without a frame), reusing pooled GPU resources and a dedicated capture worker thread.
 fn capture_frame(
     presenter: &mut Presenter,
     frame: Option<&Presented>,
@@ -493,54 +595,36 @@ fn capture_frame(
     format: wgpu::TextureFormat,
     capture: WindowCapture,
 ) {
-    let device = presenter.device.clone();
     let (width, height) = (size.0.max(1), size.1.max(1));
+    let resources = presenter.acquire_capture_resources(width, height, format);
     let extent = wgpu::Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
     };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("unbound window capture"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("unbound window capture"),
-        size: u64::from(row_bytes) * u64::from(height),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    // Parameters of its own: the window's present this render keeps its own.
     let blit = frame.map(|frame| {
-        let params = present_params(&device);
         presenter.queue.write_buffer(
-            &params,
+            &resources.params,
             0,
             bytemuck::cast_slice(&present_mode(frame, format.is_srgb())),
         );
-        let pipeline = presenter.pipelines.blit(&device, format);
+        let pipeline = presenter.pipelines.blit(&presenter.device, format);
         (
             pipeline,
-            present_bind_group(presenter, frame, &params),
+            present_bind_group(presenter, frame, &resources.params),
             frame,
         )
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("unbound window capture"),
-    });
+    let mut encoder = presenter
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("unbound window capture"),
+        });
     {
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("unbound window capture"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view: &resources.texture_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -564,54 +648,99 @@ fn capture_frame(
         }
     }
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        resources.texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
+            buffer: &resources.buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(row_bytes),
+                bytes_per_row: Some(resources.row_bytes),
                 rows_per_image: Some(height),
             },
         },
         extent,
     );
     presenter.queue.submit([encoder.finish()]);
-    let mapped = buffer.clone();
+    let buffer = resources.buffer.clone();
+    let worker = presenter.capture_worker();
+    let pool = presenter.capture_pool.clone();
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            // Encoding a PNG or pushing a remote frame is no work for the thread that polls the device.
-            std::thread::spawn(move || {
-                let image = result.map_err(anyhow::Error::from).and_then(|()| {
-                    let data = mapped
-                        .slice(..)
-                        .get_mapped_range()
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    rgba_rows(&data, width, height, row_bytes, format)
-                });
-                match capture.target {
-                    CaptureTarget::Png { path, written } => {
-                        let res = image.and_then(|img| write_png(&img, &path));
-                        match res {
-                            Ok(()) => {
-                                tracing::info!("screenshot written to {}", path.display())
-                            }
-                            Err(e) => {
-                                tracing::error!("writing the screenshot {}: {e:#}", path.display())
-                            }
-                        }
-                        written();
-                    }
-                    CaptureTarget::Rgba { done } => match image {
-                        Ok(img) => done(Some((width, height, img.into_raw()))),
-                        Err(e) => {
-                            tracing::warn!("remote: the window's image cannot be streamed: {e:#}");
-                            done(None);
-                        }
-                    },
-                }
-            });
+            // Encoding a PNG or pushing a remote frame runs on the dedicated capture worker thread
+            // rather than the thread polling the GPU device.
+            if let Err(send_err) = worker.send(CaptureJob {
+                result,
+                resources,
+                target: capture.target,
+                pool,
+            }) {
+                complete_capture(
+                    send_err.0.target,
+                    0,
+                    0,
+                    Err(anyhow::anyhow!("capture worker exited")),
+                );
+            }
         });
+}
+
+fn process_capture_job(job: CaptureJob) {
+    let CaptureJob {
+        result,
+        resources,
+        target,
+        pool,
+    } = job;
+    let (width, height, row_bytes, format) = (
+        resources.width,
+        resources.height,
+        resources.row_bytes,
+        resources.format,
+    );
+    let image = match result {
+        Ok(()) => {
+            let decoded = {
+                let slice = resources.buffer.slice(..);
+                match slice.get_mapped_range() {
+                    Ok(data) => rgba_rows(&data, width, height, row_bytes, format),
+                    Err(e) => Err(anyhow::anyhow!("{e}")),
+                }
+            };
+            resources.buffer.unmap();
+            if let Ok(mut pool) = pool.lock()
+                && pool.len() < MAX_POOLED_CAPTURES
+            {
+                pool.push(resources);
+            }
+            decoded
+        }
+        Err(e) => Err(anyhow::Error::from(e)),
+    };
+    complete_capture(target, width, height, image);
+}
+
+fn complete_capture(
+    target: CaptureTarget,
+    width: u32,
+    height: u32,
+    image: anyhow::Result<image::RgbaImage>,
+) {
+    match target {
+        CaptureTarget::Png { path, written } => {
+            match image.and_then(|img| write_png(&img, &path)) {
+                Ok(()) => tracing::info!("screenshot written to {}", path.display()),
+                Err(e) => tracing::error!("writing the screenshot {}: {e:#}", path.display()),
+            }
+            written();
+        }
+        CaptureTarget::Rgba { done } => match image {
+            Ok(img) => done(Some((width, height, img.into_raw()))),
+            Err(e) => {
+                tracing::warn!("remote: the window's image cannot be streamed: {e:#}");
+                done(None);
+            }
+        },
+    }
 }
 
 /// A window image read back (rows `row_bytes` apart, RGBA or BGRA, 8 bits) as an RGBA image.
