@@ -60,6 +60,86 @@ namespace UnityEngine
         static int s_GroupStamp;
         int m_GroupStamp;
 
+        /// <summary>Snapshot of the neighbouring tiles' data, height versions and vertical offset
+        /// used when patch meshes were last built, so border normals rebuild when a neighbour
+        /// connects, swaps TerrainData, moves vertically or changes heights.</summary>
+        struct NeighborNormalStamp : IEquatable<NeighborNormalStamp>
+        {
+            Terrain m_Left, m_Right, m_Top, m_Bottom;
+            TerrainData m_LeftData, m_RightData, m_TopData, m_BottomData;
+            int m_LeftVer, m_RightVer, m_TopVer, m_BottomVer;
+            float m_SelfY, m_LeftY, m_RightY, m_TopY, m_BottomY;
+            // Diagonal corners reached via left/right -> bottom/top when sampling border vertices.
+            Terrain m_LB, m_LT, m_RB, m_RT;
+            TerrainData m_LBData, m_LTData, m_RBData, m_RTData;
+            int m_LBVer, m_LTVer, m_RBVer, m_RTVer;
+            float m_LBY, m_LTY, m_RBY, m_RTY;
+
+            internal static NeighborNormalStamp Capture(Terrain terrain, float originY)
+            {
+                var l = terrain.leftNeighbor;
+                var r = terrain.rightNeighbor;
+                var t = terrain.topNeighbor;
+                var b = terrain.bottomNeighbor;
+                var lb = l != null ? l.bottomNeighbor : null;
+                var lt = l != null ? l.topNeighbor : null;
+                var rb = r != null ? r.bottomNeighbor : null;
+                var rt = r != null ? r.topNeighbor : null;
+                var lData = l != null ? l.terrainData : null;
+                var rData = r != null ? r.terrainData : null;
+                var tData = t != null ? t.terrainData : null;
+                var bData = b != null ? b.terrainData : null;
+                var lbData = lb != null ? lb.terrainData : null;
+                var ltData = lt != null ? lt.terrainData : null;
+                var rbData = rb != null ? rb.terrainData : null;
+                var rtData = rt != null ? rt.terrainData : null;
+                bool hasAny = l != null || r != null || t != null || b != null;
+                return new NeighborNormalStamp
+                {
+                    m_Left = l, m_Right = r, m_Top = t, m_Bottom = b,
+                    m_LeftData = lData, m_RightData = rData, m_TopData = tData, m_BottomData = bData,
+                    m_LeftVer = lData != null ? lData.m_HeightsVersion : 0,
+                    m_RightVer = rData != null ? rData.m_HeightsVersion : 0,
+                    m_TopVer = tData != null ? tData.m_HeightsVersion : 0,
+                    m_BottomVer = bData != null ? bData.m_HeightsVersion : 0,
+                    m_SelfY = hasAny ? originY : 0f,
+                    m_LeftY = l != null ? l.GetPosition().y : 0f,
+                    m_RightY = r != null ? r.GetPosition().y : 0f,
+                    m_TopY = t != null ? t.GetPosition().y : 0f,
+                    m_BottomY = b != null ? b.GetPosition().y : 0f,
+                    m_LB = lb, m_LT = lt, m_RB = rb, m_RT = rt,
+                    m_LBData = lbData, m_LTData = ltData, m_RBData = rbData, m_RTData = rtData,
+                    m_LBVer = lbData != null ? lbData.m_HeightsVersion : 0,
+                    m_LTVer = ltData != null ? ltData.m_HeightsVersion : 0,
+                    m_RBVer = rbData != null ? rbData.m_HeightsVersion : 0,
+                    m_RTVer = rtData != null ? rtData.m_HeightsVersion : 0,
+                    m_LBY = lb != null ? lb.GetPosition().y : 0f,
+                    m_LTY = lt != null ? lt.GetPosition().y : 0f,
+                    m_RBY = rb != null ? rb.GetPosition().y : 0f,
+                    m_RTY = rt != null ? rt.GetPosition().y : 0f,
+                };
+            }
+
+            public bool Equals(NeighborNormalStamp other) =>
+                ReferenceEquals(m_Left, other.m_Left) && ReferenceEquals(m_Right, other.m_Right)
+                && ReferenceEquals(m_Top, other.m_Top) && ReferenceEquals(m_Bottom, other.m_Bottom)
+                && ReferenceEquals(m_LeftData, other.m_LeftData) && ReferenceEquals(m_RightData, other.m_RightData)
+                && ReferenceEquals(m_TopData, other.m_TopData) && ReferenceEquals(m_BottomData, other.m_BottomData)
+                && m_LeftVer == other.m_LeftVer && m_RightVer == other.m_RightVer
+                && m_TopVer == other.m_TopVer && m_BottomVer == other.m_BottomVer
+                && m_SelfY == other.m_SelfY && m_LeftY == other.m_LeftY && m_RightY == other.m_RightY
+                && m_TopY == other.m_TopY && m_BottomY == other.m_BottomY
+                && ReferenceEquals(m_LB, other.m_LB) && ReferenceEquals(m_LT, other.m_LT)
+                && ReferenceEquals(m_RB, other.m_RB) && ReferenceEquals(m_RT, other.m_RT)
+                && ReferenceEquals(m_LBData, other.m_LBData) && ReferenceEquals(m_LTData, other.m_LTData)
+                && ReferenceEquals(m_RBData, other.m_RBData) && ReferenceEquals(m_RTData, other.m_RTData)
+                && m_LBVer == other.m_LBVer && m_LTVer == other.m_LTVer
+                && m_RBVer == other.m_RBVer && m_RTVer == other.m_RTVer
+                && m_LBY == other.m_LBY && m_LTY == other.m_LTY && m_RBY == other.m_RBY && m_RTY == other.m_RTY;
+        }
+
+        NeighborNormalStamp m_NeighborNormalStamp;
+
         void CollectPatches(Terrain terrain, TerrainData data, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
             var tree = PatchesOf(data);
@@ -69,9 +149,16 @@ namespace UnityEngine
             if (!LodCurrent(camera.Camera, camera.Position, frustum, height, Settings(terrain)))
                 UpdateGroupLod(terrain, camera, frustum, height);
             var origin = terrain.GetPosition();
+            var neighborStamp = NeighborNormalStamp.Capture(terrain, origin.y);
+            if (!m_NeighborNormalStamp.Equals(neighborStamp))
+            {
+                m_NeighborNormalStamp = neighborStamp;
+                foreach (var cached in tree.Meshes.Values) DestroyImmediate(cached);
+                tree.Meshes.Clear();
+            }
             var patches = new PatchDraw
             {
-                Tree = tree, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
+                Tree = tree, Terrain = terrain, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
                 BaseDistance = SqrBaseMapDistance(camera.Orthographic, m_BaseMaterial != null, terrain.basemapDistance),
             };
             CollectNode(ref patches, tree.Levels, 0, 0, camera, into);
@@ -90,6 +177,7 @@ namespace UnityEngine
         struct PatchDraw
         {
             internal PatchTree Tree;
+            internal Terrain Terrain;
             internal TerrainData Data;
             internal Vector3 Origin;
             internal Matrix4x4 Model;
@@ -107,7 +195,7 @@ namespace UnityEngine
                 var bounds = tree.Bounds[level][index];
                 bounds.center += patches.Origin;
                 bool near = DrawsSplats(bounds, camera.Position, patches.BaseDistance);
-                var mesh = PatchMesh(tree, patches.Data, level, x, z, EdgeMask(tree, level, x, z));
+                var mesh = PatchMesh(tree, patches.Terrain, patches.Data, level, x, z, EdgeMask(tree, level, x, z));
                 FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
                     firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1);
             }
@@ -376,11 +464,88 @@ namespace UnityEngine
             return m_Patches = tree;
         }
 
+        /// <summary>Weight sum across one axis of the 3x3 Sobel gradient kernel (2 × (1 + 2 + 1)).</summary>
+        const float SobelNormalUpWeight = 8f;
+
+        /// <summary>World-space height at grid coordinates, stepping across connected terrain
+        /// neighbours when out of bounds and clamping at unconnected borders.</summary>
+        static float WorldHeightRespectingNeighbors(Terrain terrain, TerrainData data, int x, int z)
+        {
+            if (x < 0 && terrain != null)
+            {
+                var left = terrain.leftNeighbor;
+                var leftData = left != null ? left.terrainData : null;
+                if (leftData != null)
+                {
+                    terrain = left;
+                    data = leftData;
+                    x += data.heightmapResolution - 1;
+                }
+            }
+            if (x >= data.heightmapResolution && terrain != null)
+            {
+                var right = terrain.rightNeighbor;
+                var rightData = right != null ? right.terrainData : null;
+                if (rightData != null)
+                {
+                    x -= data.heightmapResolution - 1;
+                    terrain = right;
+                    data = rightData;
+                }
+            }
+            if (z < 0 && terrain != null)
+            {
+                var bottom = terrain.bottomNeighbor;
+                var bottomData = bottom != null ? bottom.terrainData : null;
+                if (bottomData != null)
+                {
+                    terrain = bottom;
+                    data = bottomData;
+                    z += data.heightmapResolution - 1;
+                }
+            }
+            if (z >= data.heightmapResolution && terrain != null)
+            {
+                var top = terrain.topNeighbor;
+                var topData = top != null ? top.terrainData : null;
+                if (topData != null)
+                {
+                    z -= data.heightmapResolution - 1;
+                    terrain = top;
+                    data = topData;
+                }
+            }
+            float originY = terrain != null ? terrain.GetPosition().y : 0f;
+            return data.RawHeight(x, z) * (data.size.y / TerrainData.MaxHeight) + originY;
+        }
+
+        /// <summary>Terrain patch vertex normal: 3x3 Sobel gradient over world heights respecting
+        /// connected neighbours and clamping at unconnected borders (matches Unity 6000.0.71f1
+        /// Editor, tests/projects/grass, tests/projects/terrain, tests/projects/terrainlod).</summary>
+        internal static Vector3 PatchVertexNormal(Terrain terrain, TerrainData data, int sx, int sz)
+        {
+            var scale = data.heightmapScale;
+            float h00 = WorldHeightRespectingNeighbors(terrain, data, sx - 1, sz - 1);
+            float h01 = WorldHeightRespectingNeighbors(terrain, data, sx - 1, sz);
+            float h02 = WorldHeightRespectingNeighbors(terrain, data, sx - 1, sz + 1);
+            float h10 = WorldHeightRespectingNeighbors(terrain, data, sx, sz - 1);
+            float h12 = WorldHeightRespectingNeighbors(terrain, data, sx, sz + 1);
+            float h20 = WorldHeightRespectingNeighbors(terrain, data, sx + 1, sz - 1);
+            float h21 = WorldHeightRespectingNeighbors(terrain, data, sx + 1, sz);
+            float h22 = WorldHeightRespectingNeighbors(terrain, data, sx + 1, sz + 1);
+            float dx = -2f * h01 - h00 - h02 + h20 + 2f * h21 + h22;
+            float dz = -2f * h10 - h00 - h20 + h02 + 2f * h12 + h22;
+            float nx = scale.x != 0f ? -(dx / scale.x) : 0f;
+            float nz = scale.z != 0f ? -(dz / scale.z) : 0f;
+            float len = (float)Math.Sqrt(nx * nx + SobelNormalUpWeight * SobelNormalUpWeight + nz * nz);
+            return new Vector3(nx / len, SobelNormalUpWeight / len, nz / len);
+        }
+
         /// <summary>A node's mesh for an edge mask: its 17 × 17 vertices (positions, the heightmap's
         /// normals, the heightmap's normalized coordinates in every uv channel) and the mask's
         /// indices; made once per node and mask, so cameras that see a node differently do not
         /// rebuild it.</summary>
-        static Mesh PatchMesh(PatchTree tree, TerrainData data, int level, int x, int z, int mask)
+        static Mesh PatchMesh(PatchTree tree, Terrain terrain, TerrainData data, int level, int x, int z, int mask)
         {
             long key = (((long)level << 40) | ((long)z << 20) | (uint)x) * 16 + mask;
             if (tree.Meshes.TryGetValue(key, out var mesh)) return mesh;
@@ -395,7 +560,7 @@ namespace UnityEngine
                 {
                     int sx = x * span + i * step, sz = z * span + j * step, v = j * PatchVertices + i;
                     vertices[v] = new Vector3(sx * scale.x, data.Sample(sx, sz) * scale.y, sz * scale.z);
-                    normals[v] = data.GridNormal(sx, sz);
+                    normals[v] = PatchVertexNormal(terrain, data, sx, sz);
                     uvs[v] = new Vector2(sx * inverse, sz * inverse);
                 }
             mesh = new Mesh { name = "Terrain patch", hideFlags = HideFlags.HideAndDontSave };
@@ -451,6 +616,7 @@ namespace UnityEngine
             m_Patches = null;
             m_LodCamera = null;
             m_LodFrame = -1;
+            m_NeighborNormalStamp = default;
         }
     }
 }

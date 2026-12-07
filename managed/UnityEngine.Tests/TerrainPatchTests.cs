@@ -445,5 +445,180 @@ namespace UnityEngine.Tests
             }
             finally { ShaderPassInfo.ResetForTests(); }
         }
+
+        /// <summary>Terrain patch vertex normals match GetInterpolatedNormal in the interior but
+        /// clamp out-of-bounds samples at unconnected borders rather than extrapolating linearly
+        /// (matches Unity 6000.0.71f1 Editor, tests/projects/grass, tests/projects/terrain).</summary>
+        [Fact]
+        public void PatchVertexNormalsClampAtUnconnectedBordersAndMatchInterior()
+        {
+            var data = new TerrainData { heightmapResolution = 33 };
+            m_Objects.Add(data);
+            data.size = new Vector3(32f, 10f, 32f);
+            var heights = new float[33, 33];
+            for (int z = 0; z < 33; z++)
+                for (int x = 0; x < 33; x++)
+                    heights[z, x] = 0.05f + 0.6f * x / 32f + 0.2f * z / 32f;
+            data.SetHeights(0, 0, heights);
+            var go = new GameObject("sloped-border");
+            m_Objects.Add(go);
+            go.SetActive(false);
+            var terrain = go.AddComponent<Terrain>();
+            terrain.allowAutoConnect = false;
+            terrain.terrainData = data;
+            go.SetActive(true);
+
+            // Interior vertex matches GetInterpolatedNormal (3x3 Sobel agrees with quad-diagonal sum).
+            var interior = TerrainRenderer.PatchVertexNormal(terrain, data, 16, 16);
+            var interpolated = data.GetInterpolatedNormal(0.5f, 0.5f);
+            Assert.True((interior - interpolated).magnitude < 1e-5f, $"interior {interior} vs {interpolated}");
+
+            // Unconnected border clamps out-of-bounds samples (half perpendicular slope vs linear extrapolation).
+            var zZero = TerrainRenderer.PatchVertexNormal(terrain, data, 16, 0);
+            var zZeroExtrap = data.GetInterpolatedNormal(0.5f, 0f);
+            Assert.True(Math.Abs(zZero.z) < Math.Abs(zZeroExtrap.z) * 0.6f, $"z=0 clamped {zZero} should be gentler than extrapolated {zZeroExtrap}");
+            Assert.True(Math.Abs(zZero.x - interior.x) < 0.02f);
+
+            var xZero = TerrainRenderer.PatchVertexNormal(terrain, data, 0, 16);
+            var xZeroExtrap = data.GetInterpolatedNormal(0f, 0.5f);
+            Assert.True(Math.Abs(xZero.x) < Math.Abs(xZeroExtrap.x) * 0.6f, $"x=0 clamped {xZero} should be gentler than extrapolated {xZeroExtrap}");
+
+            // Flat terrain and degenerate zero-width terrain stay unit/finite without NaN.
+            var flat = new TerrainData { heightmapResolution = 33 };
+            m_Objects.Add(flat);
+            flat.size = new Vector3(32f, 10f, 32f);
+            Assert.Equal(Vector3.up, TerrainRenderer.PatchVertexNormal(null, flat, 0, 0));
+            flat.size = new Vector3(0f, 10f, 0f);
+            var degenerate = TerrainRenderer.PatchVertexNormal(null, flat, 0, 0);
+            Assert.False(float.IsNaN(degenerate.x) || float.IsNaN(degenerate.y) || float.IsNaN(degenerate.z));
+            Assert.Equal(Vector3.up, degenerate);
+        }
+
+        /// <summary>Connected terrain tiles sample across left/right/top/bottom and diagonal
+        /// neighbours (including vertical position offsets), giving continuous seam normals;
+        /// disconnecting or clearing a neighbour falls back cleanly to border clamping.</summary>
+        [Fact]
+        public void PatchVertexNormalsBridgeConnectedNeighborsAndDiagonalCorners()
+        {
+            Terrain MakeTile(string name, Vector3 pos, Func<float, float, float> heightAt)
+            {
+                var data = new TerrainData { heightmapResolution = 33 };
+                m_Objects.Add(data);
+                data.size = new Vector3(32f, 10f, 32f);
+                var heights = new float[33, 33];
+                for (int z = 0; z < 33; z++)
+                    for (int x = 0; x < 33; x++)
+                        heights[z, x] = heightAt(pos.x + x, pos.z + z);
+                data.SetHeights(0, 0, heights);
+                var go = new GameObject(name);
+                m_Objects.Add(go);
+                go.transform.position = pos;
+                go.SetActive(false);
+                var t = go.AddComponent<Terrain>();
+                t.allowAutoConnect = false;
+                t.terrainData = data;
+                go.SetActive(true);
+                return t;
+            }
+
+            // Continuous ramp across a 2x2 grid of 32x32 tiles.
+            float Ramp(float wx, float wz) => 0.1f + 0.4f * (wx / 64f) + 0.3f * (wz / 64f);
+            var sw = MakeTile("sw", new Vector3(0f, 0f, 0f), Ramp);
+            var se = MakeTile("se", new Vector3(32f, 0f, 0f), Ramp);
+            var nw = MakeTile("nw", new Vector3(0f, 0f, 32f), Ramp);
+            var ne = MakeTile("ne", new Vector3(32f, 0f, 32f), Ramp);
+
+            // Control before connecting: border vertices clamp and diverge from the continuous interior normal.
+            var interior = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 16, 16);
+            var seamUnconnected = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 16);
+            Assert.True((seamUnconnected - interior).magnitude > 0.02f);
+
+            // Connect the 2x2 grid: seam and 4-way corner normals match the continuous interior normal.
+            sw.SetNeighbors(null, nw, se, null);
+            se.SetNeighbors(sw, ne, null, null);
+            nw.SetNeighbors(null, null, ne, sw);
+            ne.SetNeighbors(nw, null, null, se);
+
+            var swEast = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 16);
+            var seWest = TerrainRenderer.PatchVertexNormal(se, se.terrainData, 0, 16);
+            Assert.True((swEast - seWest).magnitude < 1e-5f, $"seam mismatch {swEast} vs {seWest}");
+            Assert.True((swEast - interior).magnitude < 1e-4f, $"connected seam {swEast} vs interior {interior}");
+
+            var swNorth = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 16, 32);
+            var nwSouth = TerrainRenderer.PatchVertexNormal(nw, nw.terrainData, 16, 0);
+            Assert.True((swNorth - nwSouth).magnitude < 1e-5f, $"north seam mismatch {swNorth} vs {nwSouth}");
+
+            // Diagonal corner control: perturbing NE(1,1) changes SW(32,32) through left/right -> top.
+            var cornerBefore = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 32);
+            ne.terrainData.SetHeights(1, 1, new float[,] { { 0.95f } });
+            var cornerAfter = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 32);
+            Assert.True((cornerAfter - cornerBefore).magnitude > 0.02f, $"diagonal neighbour edit did not affect corner: {cornerBefore} vs {cornerAfter}");
+
+            // Vertical offset on a neighbour changes the seam normal.
+            se.transform.position = new Vector3(32f, 2f, 0f);
+            var seamOffset = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 16);
+            Assert.True((seamOffset - swEast).magnitude > 0.05f, $"vertical offset did not affect seam: {swEast} vs {seamOffset}");
+
+            // Destroying a neighbour's TerrainData falls back cleanly to clamping without throwing.
+            Object.DestroyImmediate(se.terrainData);
+            var seamDestroyed = TerrainRenderer.PatchVertexNormal(sw, sw.terrainData, 32, 16);
+            Assert.True((seamDestroyed - seamUnconnected).magnitude < 1e-5f);
+        }
+
+        /// <summary>Cached terrain patch meshes reuse their built Mesh when unchanged, and rebuild
+        /// when a connected neighbour changes heights, swaps TerrainData, moves vertically or
+        /// disconnects.</summary>
+        [Fact]
+        public void PatchMeshCacheRebuildsWhenNeighborNormalsChange()
+        {
+            var (west, westData) = Bumpy(33, 0.25f, 0f);
+            var (east, eastData) = Bumpy(33, 0.25f, 256f);
+            var shader = Shader.Create("Unbound Tests/Terrain Patch Cache", 2000);
+            var material = new Material(shader);
+            m_Objects.Add(material);
+            west.materialTemplate = material;
+            west.SetNeighbors(null, null, east, null);
+            east.SetNeighbors(west, null, null, null);
+            var camera = Looking(new Vector3(128f, 60f, -60f), new Vector3(128f, 0f, 128f));
+            var draws = new List<FrameBuilder.DrawItem>();
+
+            Mesh CollectOnce()
+            {
+                draws.Clear();
+                west.Renderer.CollectDraws(camera, draws);
+                Assert.NotEmpty(draws);
+                var tree = west.Renderer.PatchesOf(westData);
+                Assert.NotEmpty(tree.Meshes);
+                return tree.Meshes.Values.First();
+            }
+
+            var initial = CollectOnce();
+            // Steady state reuses the cached patch mesh with no rebuild.
+            Assert.Same(initial, CollectOnce());
+
+            // Modifying the neighbour's heights invalidates the cached patch mesh.
+            eastData.SetHeights(1, 16, new float[,] { { 0.95f } });
+            var afterHeight = CollectOnce();
+            Assert.NotSame(initial, afterHeight);
+
+            // Swapping the neighbour's TerrainData invalidates the cached patch mesh.
+            var replacementData = new TerrainData { heightmapResolution = 33 };
+            m_Objects.Add(replacementData);
+            replacementData.size = eastData.size;
+            east.terrainData = replacementData;
+            var afterSwap = CollectOnce();
+            Assert.NotSame(afterHeight, afterSwap);
+
+            // Moving the neighbour vertically invalidates the cached patch mesh.
+            east.transform.position = new Vector3(256f, 5f, 0f);
+            var afterMoveY = CollectOnce();
+            Assert.NotSame(afterSwap, afterMoveY);
+
+            // Disconnecting the neighbour invalidates the cached patch mesh.
+            west.SetNeighbors(null, null, null, null);
+            var afterDisconnect = CollectOnce();
+            Assert.NotSame(afterMoveY, afterDisconnect);
+            Assert.Same(afterDisconnect, CollectOnce());
+        }
     }
 }

@@ -790,6 +790,62 @@ namespace UnityEngine.Tests
             }
         }
 
+        /// <summary>Detail shader constants follow color space (linear conversion of wavingGrassTint
+        /// only in Linear projects), advance waving phase once per frame by deltaTime × strength ×
+        /// 0.05 (standing still at deltaTime 0), encode camera-relative distance² / 1/distance², and
+        /// reuse boxed property dictionaries across frames.</summary>
+        [Fact]
+        public void DetailValuesFollowColorSpaceWavePhaseAndDistance()
+        {
+            var data = Data(DetailScatterMode.InstanceCountMode);
+            data.wavingGrassStrength = 0.8f;
+            data.wavingGrassSpeed = 0.7f;
+            data.wavingGrassAmount = 0.6f;
+            data.wavingGrassTint = new Color(0.9f, 0.5f, 0.3f, 1f);
+            var go = Own(new GameObject("waving-values"));
+            go.SetActive(false);
+            var terrain = go.AddComponent<Terrain>();
+            terrain.terrainData = data;
+            go.SetActive(true);
+            var renderer = terrain.Renderer;
+
+            // Zero deltaTime (e.g. timeScale == 0) leaves phase unchanged.
+            Assert.Equal(0f, renderer.AdvanceWavePhase(1, 0f, data.wavingGrassStrength));
+            // Same frame does not advance twice; next frame advances by dt * strength * 0.05.
+            float step = (1f / 30f) * 0.8f * 0.05f;
+            Assert.Equal(step, renderer.AdvanceWavePhase(2, 1f / 30f, data.wavingGrassStrength), 6);
+            Assert.Equal(step, renderer.AdvanceWavePhase(2, 1f / 30f, data.wavingGrassStrength), 6);
+            Assert.Equal(step * 2f, renderer.AdvanceWavePhase(3, 1f / 30f, data.wavingGrassStrength), 6);
+
+            var camera = new Unbound.Runtime.FrameBuilder.CameraContext { Position = new Vector3(16f, 8f, -6f) };
+            var origin = new Vector3(-100f, 0f, 0f);
+            float distSq = 30f * 30f;
+            int waveId = Shader.PropertyToID("_WaveAndDistance");
+            int camId = Shader.PropertyToID("_CameraPosition");
+            int tintId = Shader.PropertyToID("_WavingTint");
+
+            var previousSpace = QualitySettings.activeColorSpace;
+            try
+            {
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                var linearValues = renderer.DetailValues(10, data, origin, camera, step, distSq);
+                Assert.Equal(new Vector4(step, 0.7f * 0.4f, 0.6f * 6f, distSq), (Vector4)linearValues[waveId]);
+                Assert.Equal(new Vector4(116f, 8f, -6f, 1f / distSq), (Vector4)linearValues[camId]);
+                Assert.Equal((Vector4)data.wavingGrassTint.linear, (Vector4)linearValues[tintId]);
+
+                // Gamma-space control: _WavingTint stays unconverted and materially differs from Linear.
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                var gammaValues = renderer.DetailValues(11, data, origin, camera, step, distSq);
+                Assert.Same(linearValues, gammaValues);
+                Assert.Equal((Vector4)data.wavingGrassTint, (Vector4)gammaValues[tintId]);
+                Assert.True(Math.Abs(((Vector4)gammaValues[tintId]).y - data.wavingGrassTint.linear.g) > 0.2f);
+            }
+            finally
+            {
+                QualitySettings.s_ColorSpace = previousSpace;
+            }
+        }
+
         sealed class Errors : ILogHandler
         {
             readonly LogType m_Type;

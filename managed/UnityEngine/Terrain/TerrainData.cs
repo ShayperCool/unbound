@@ -400,9 +400,6 @@ namespace UnityEngine
             return sum.normalized;
         }
 
-        /// <summary>A grid point's normal (the terrain mesh's vertex normal).</summary>
-        internal Vector3 GridNormal(int x, int y) => VertexNormal(x, y);
-
         public Vector3 GetInterpolatedNormal(float x, float y)
         {
             float fx = Mathf.Clamp01(x) * (m_Resolution - 1), fy = Mathf.Clamp01(y) * (m_Resolution - 1);
