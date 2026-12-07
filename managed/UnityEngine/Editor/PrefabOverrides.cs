@@ -192,30 +192,71 @@ namespace Unbound.Runtime
             using var quiet = PrefabRecordTiming.QuietScope.Begin();
             PrefabRecords.Drop(target);
             var body = Fields(target, null, refs);
-            foreach (var (path, value) in values) SetPath(body, path, value.Clone());
+            var entries = values as IList<(string Path, YText Value)> ?? new List<(string Path, YText Value)>(values);
+            var lastByPath = new Dictionary<string, int>(entries.Count, StringComparer.Ordinal);
+            for (int i = 0; i < entries.Count; i++) lastByPath[entries[i].Path] = i;
+            var sizes = new List<(int Depth, int Order, string Path, YText Value)>();
+            var others = new List<(string Path, YText Value)>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var (path, value) = entries[i];
+                if (lastByPath[path] != i) continue;
+                if (IsArraySizePath(path)) sizes.Add((ArrayPathDepth(path), i, path, value));
+                else others.Add((path, value));
+            }
+            sizes.Sort((a, b) => a.Depth != b.Depth ? a.Depth.CompareTo(b.Depth) : a.Order.CompareTo(b.Order));
+            foreach (var (_, _, path, value) in sizes) SetPath(body, path, value.Clone());
+            foreach (var (path, value) in others) SetPath(body, path, value.Clone());
             Read(target, body, refs);
+        }
+
+        static bool IsArraySizePath(string path) =>
+            path == "Array.size" || path.EndsWith(".Array.size", StringComparison.Ordinal);
+
+        static int ArrayPathDepth(string path)
+        {
+            int depth = 0;
+            var parts = path.Split('.');
+            for (int i = 0; i + 1 < parts.Length; i++)
+            {
+                if (parts[i] == "Array"
+                    && parts[i + 1].StartsWith("data[", StringComparison.Ordinal)
+                    && parts[i + 1].EndsWith("]", StringComparison.Ordinal))
+                {
+                    depth++;
+                    i++;
+                }
+            }
+            return depth;
         }
 
         internal static void SetPath(YText body, string path, YText value)
         {
             var parts = path.Split('.');
             var node = body;
+            bool insideArrayElement = false;
             for (int i = 0; i < parts.Length; i++)
             {
                 var part = parts[i];
                 bool last = i == parts.Length - 1;
-                if (part == "Array" && node.Kind == YKind.Seq && i + 1 < parts.Length)
+                if (part == "Array" && i + 1 < parts.Length)
                 {
                     var element = parts[i + 1];
                     if (element == "size")
                     {
-                        if (int.TryParse(value.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size) && size >= 0) Resize(node, size);
+                        if (node.Kind == YKind.Seq
+                            && int.TryParse(value.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size)
+                            && size >= 0)
+                            Resize(node, size);
                         return;
                     }
+                    if (node.Kind != YKind.Seq) return;
                     if (!element.StartsWith("data[", StringComparison.Ordinal) || !element.EndsWith("]", StringComparison.Ordinal)
                         || !int.TryParse(element.AsSpan(5, element.Length - 6), NumberStyles.Integer, CultureInfo.InvariantCulture, out var index) || index < 0)
                         return;
-                    if (index >= node.Items.Count) Resize(node, index + 1);
+                    // Out-of-bounds Array.data[i] modifications are ignored and never grow the array
+                    // (Unity 6000.0.71f1, tests/projects/prefabarrayoverride).
+                    if (index >= node.Items.Count) return;
                     if (i + 1 == parts.Length - 1)
                     {
                         node.Items[index] = value;
@@ -223,6 +264,7 @@ namespace Unbound.Runtime
                     }
                     if (node.Items[index].Kind != YKind.Map) node.Items[index] = YText.Map();
                     node = node.Items[index];
+                    insideArrayElement = true;
                     i++;
                     continue;
                 }
@@ -233,7 +275,20 @@ namespace Unbound.Runtime
                     node.Set(rawKey ?? part, value);
                     return;
                 }
-                if (child == null) return;
+                if (child == null)
+                {
+                    if (!insideArrayElement) return;
+                    if (i + 1 < parts.Length && parts[i + 1] == "Array")
+                    {
+                        if (i + 2 < parts.Length && parts[i + 2] == "size") child = YText.Seq();
+                        else return;
+                    }
+                    else
+                    {
+                        child = YText.Map();
+                    }
+                    node.Set(part, child);
+                }
                 node = child;
             }
         }
@@ -242,7 +297,7 @@ namespace Unbound.Runtime
         {
             if (seq.Items.Count > size) seq.Items.RemoveRange(size, seq.Items.Count - size);
             while (seq.Items.Count < size)
-                seq.Items.Add(seq.Items.Count > 0 ? seq.Items[^1].Clone() : YText.Scalar("0"));
+                seq.Items.Add(new YText { Kind = YKind.Null });
             seq.Flow = seq.Items.Count == 0;
         }
 

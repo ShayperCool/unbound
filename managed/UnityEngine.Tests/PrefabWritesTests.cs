@@ -231,6 +231,23 @@ namespace UnityEngine.Tests
                 ("layers.Array.data[1]", YText.Scalar("456875869")),
             }, refs);
             Assert.Equal(new[] { -77406459, 456875869 }, holder.layers);
+
+            // Stale out-of-bounds Array.data[i] is ignored; data[i] before Array.size lands in the
+            // resized array, and unoverridden newly grown slots default to 0.
+            PrefabValues.Write(holder, new[]
+            {
+                ("layers.Array.size", YText.Scalar("2")),
+                ("layers.Array.data[2]", YText.Scalar("999")),
+                ("layers.Array.data[5]", YText.Scalar("888")),
+            }, refs);
+            Assert.Equal(new[] { -77406459, 456875869 }, holder.layers);
+
+            PrefabValues.Write(holder, new[]
+            {
+                ("layers.Array.data[2]", YText.Scalar("30")),
+                ("layers.Array.size", YText.Scalar("4")),
+            }, refs);
+            Assert.Equal(new[] { -77406459, 456875869, 30, 0 }, holder.layers);
         }
 
         [Fact]

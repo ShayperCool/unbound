@@ -948,3 +948,109 @@ GameObject:
         ]
     );
 }
+
+#[test]
+fn prefab_array_overrides_ignore_oob_dedup_sizes_and_order_nested_sizes() {
+    let base_guid = Guid::parse("0000000000000000000000000000cafe").unwrap();
+    let prefab = "%YAML 1.1
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: ShapeLight
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_ShapePath:
+  - {x: 1, y: 2, z: 3}
+  - {x: 4, y: 5, z: 6}
+  - {x: 7, y: 8, z: 9}
+  dup:
+  - {x: 10, y: 20, z: 30}
+  - {x: 40, y: 50, z: 60}
+  groups:
+  - title: g0
+    points:
+    - {x: 1, y: 2, z: 3}
+";
+    let scene = "%YAML 1.1
+--- !u!1001 &50
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: m_ShapePath.Array.size
+      value: 3
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: m_ShapePath.Array.data[0].x
+      value: 11
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: m_ShapePath.Array.data[3].x
+      value: 99
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: dup.Array.size
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: dup.Array.size
+      value: 3
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: dup.Array.data[2].x
+      value: 70
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: groups.Array.data[1].points.Array.data[1].x
+      value: 99
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: groups.Array.data[1].points.Array.size
+      value: 2
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: groups.Array.size
+      value: 2
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000cafe, type: 3}
+      propertyPath: groups.Array.data[2].points.Array.size
+      value: 5
+      objectReference: {fileID: 0}
+    m_RemovedComponents: []
+    m_AddedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000cafe, type: 3}
+";
+    let fixture = Fixture([(base_guid, parse_documents(prefab).unwrap())].into());
+    let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let mb = docs.iter().find(|d| d.file_id == (50 ^ 102)).unwrap();
+
+    // Stale data[3].x after size=3 does not grow m_ShapePath past 3.
+    let shape_path = mb.body.get("m_ShapePath").unwrap().as_seq().unwrap();
+    assert_eq!(shape_path.len(), 3);
+    assert_eq!(shape_path[0].get("x").unwrap().as_i64(), Some(11));
+
+    // Duplicate Array.size (1 then 3) keeps last without intermediate truncation of element 1,
+    // and newly grown element 2 only gets its overridden field (no copy of element 1).
+    let dup = mb.body.get("dup").unwrap().as_seq().unwrap();
+    assert_eq!(dup.len(), 3);
+    assert_eq!(dup[1].get("x").unwrap().as_i64(), Some(40));
+    assert_eq!(dup[2].get("x").unwrap().as_i64(), Some(70));
+    assert!(dup[2].get("y").is_none());
+
+    // Out-of-order nested Array.size applies outer before inner, while OOB outer index 2 is ignored.
+    let groups = mb.body.get("groups").unwrap().as_seq().unwrap();
+    assert_eq!(groups.len(), 2);
+    let inner_pts = groups[1].get("points").unwrap().as_seq().unwrap();
+    assert_eq!(inner_pts.len(), 2);
+    assert!(matches!(inner_pts[0], Value::Null));
+    assert_eq!(inner_pts[1].get("x").unwrap().as_i64(), Some(99));
+}

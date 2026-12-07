@@ -543,19 +543,43 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
         .map(|(i, d)| (d.file_id, i))
         .collect();
 
-    // Property modifications: sizes first so that elements land in resized arrays.
-    let mods: Vec<&Value> = modification
+    // Property modifications: deduplicate by (target, propertyPath) keeping the last entry, then
+    // apply Array.size modifications outermost-first before element/property values, matching
+    // Unity 6000.0.71f1 (`tests/projects/prefabarrayoverride`).
+    let mods = modification
         .get("m_Modifications")
         .and_then(Value::as_seq)
-        .map(|s| s.iter().collect())
         .unwrap_or_default();
-    let (sizes, others): (Vec<&Value>, Vec<&Value>) = mods.into_iter().partition(|m| {
-        m.get("propertyPath")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.ends_with("Array.size"))
-    });
-    for m in sizes.into_iter().chain(others) {
+    let mut last_by_key: HashMap<(i64, &str), usize> = HashMap::with_capacity(mods.len());
+    let mut resolved: Vec<(i64, &str, &Value)> = Vec::with_capacity(mods.len());
+    for m in mods {
         let target = map_id(file_id(m.get("target")));
+        let Some(property) = m.get("propertyPath").and_then(Value::as_str) else {
+            continue;
+        };
+        let pos = resolved.len();
+        last_by_key.insert((target, property), pos);
+        resolved.push((target, property, m));
+    }
+    let mut sizes: Vec<(usize, i64, &Value)> = Vec::new();
+    let mut others: Vec<(i64, &Value)> = Vec::new();
+    for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
+        if last_by_key.get(&(target, property)) != Some(&pos) {
+            continue;
+        }
+        if path::is_array_size(property) {
+            sizes.push((path::array_depth(property), target, m));
+        } else {
+            others.push((target, m));
+        }
+    }
+    sizes.sort_by_key(|&(depth, _, _)| depth);
+    for (_, target, m) in sizes {
+        if let Some(&i) = index.get(&target) {
+            apply_modification(&mut objects[i].body, m);
+        }
+    }
+    for (target, m) in others {
         if let Some(&i) = index.get(&target) {
             apply_modification(&mut objects[i].body, m);
         }

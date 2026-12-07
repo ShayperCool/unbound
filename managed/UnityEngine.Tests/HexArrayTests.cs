@@ -97,7 +97,8 @@ namespace UnityEngine.Tests
             var enumList = BuiltinReaders.HexArrayWithOps(enumNode, typeof(Small), v => (Small)(byte)v.AsInt());
             Assert.Equal(new object[] { Small.Y, Small.Y }, enumList);
 
-            // Out-of-bounds index op pads intermediate slots with default(T) and writes the target.
+            // Out-of-bounds index ops are ignored and never grow the array (Unity 6000.0.71f1,
+            // tests/projects/prefabarrayoverride).
             var oobNode = Map(
                 ("__unbound_hex", Scalar("0a000000")),
                 ("ops", Seq(
@@ -105,7 +106,21 @@ namespace UnityEngine.Tests
                 ))
             );
             var oobList = BuiltinReaders.HexArrayWithOps(oobNode, typeof(int), v => v.AsInt());
-            Assert.Equal(new object[] { 10, 0, 0, 99 }, oobList);
+            Assert.Equal(new object[] { 10 }, oobList);
+
+            // Growing fills unoverridden slots with default(T) rather than copying the last element,
+            // and negative size ops are ignored.
+            var growAndNegNode = Map(
+                ("__unbound_hex", Scalar("0a00000014000000")),
+                ("ops", Seq(
+                    Map(("size", Scalar("-2"))),
+                    Map(("size", Scalar("4"))),
+                    Map(("index", Scalar("2")), ("value", Scalar("30"))),
+                    Map(("index", Scalar("5")), ("value", Scalar("99")))
+                ))
+            );
+            var growList = BuiltinReaders.HexArrayWithOps(growAndNegNode, typeof(int), v => v.AsInt());
+            Assert.Equal(new object[] { 10, 20, 30, 0 }, growList);
         }
 
         [Fact]

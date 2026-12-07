@@ -983,25 +983,23 @@ namespace Unbound.Runtime
                 {
                     if (op.Get("size") is YNode sizeNode)
                     {
-                        int size = Math.Max(0, sizeNode.AsInt());
+                        int size = sizeNode.AsInt(-1);
+                        if (size < 0) continue;
                         if (size < list.Count) list.RemoveRange(size, list.Count - size);
                         else
                         {
-                            // Copy the last element on growth, matching unbound_scene::path::set for
-                            // YAML sequences (hand-trimmed overrides omitting an intermediate slot
-                            // after Array.size growth are unmeasured; the Editor writes them out).
-                            object filler = list.Count > 0 ? list[list.Count - 1] : defaultValue;
-                            while (list.Count < size) list.Add(filler);
+                            // Newly grown elements are default/zero-initialized (Unity 6000.0.71f1,
+                            // tests/projects/prefabarrayoverride).
+                            while (list.Count < size) list.Add(defaultValue);
                         }
                     }
                     else if (op.Get("index") is YNode indexNode)
                     {
                         int index = indexNode.AsInt(-1);
-                        if (index >= 0)
-                        {
-                            while (list.Count <= index) list.Add(defaultValue);
+                        // Out-of-bounds element overrides are ignored and never grow the array
+                        // (Unity 6000.0.71f1, tests/projects/prefabarrayoverride).
+                        if (index >= 0 && index < list.Count)
                             list[index] = readElement(op.Get("value") ?? YNode.Null);
-                        }
                     }
                 }
             }

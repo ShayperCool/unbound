@@ -10,9 +10,9 @@ enum Step {
     ManagedReference(i64),
 }
 
-fn parse(path: &str) -> Vec<Step> {
+fn parse(path: &str) -> Option<Vec<Step>> {
     let mut steps = Vec::new();
-    let mut parts = path.split('.').peekable();
+    let mut parts = path.split('.');
     while let Some(part) = parts.next() {
         if part == "Array" {
             match parts.next() {
@@ -21,29 +21,47 @@ fn parse(path: &str) -> Vec<Step> {
                     let index = data
                         .strip_prefix("data[")
                         .and_then(|s| s.strip_suffix(']'))
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
+                        .and_then(|s| s.parse().ok())?;
                     steps.push(Step::Index(index));
                 }
-                None => {}
+                None => return None,
             }
-        } else if let Some(rid) = part
-            .strip_prefix("managedReferences[")
-            .and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| s.parse().ok())
-        {
+        } else if let Some(rest) = part.strip_prefix("managedReferences[") {
+            let rid = rest.strip_suffix(']')?.parse().ok()?;
             steps.push(Step::ManagedReference(rid));
         } else {
             steps.push(Step::Key(part.to_string()));
         }
     }
-    steps
+    Some(steps)
+}
+
+/// Whether a property path names an array's size (`*.Array.size` or `Array.size`).
+pub fn is_array_size(path: &str) -> bool {
+    path == "Array.size" || path.ends_with(".Array.size")
+}
+
+/// Number of array element hops (`Array.data[i]`) enclosing a path: outer `Array.size`
+/// modifications have smaller depth and are applied before inner ones.
+pub fn array_depth(path: &str) -> usize {
+    let mut depth = 0;
+    let mut parts = path.split('.');
+    while let Some(part) = parts.next() {
+        if part == "Array"
+            && let Some(next) = parts.next()
+            && next.starts_with("data[")
+            && next.ends_with(']')
+        {
+            depth += 1;
+        }
+    }
+    depth
 }
 
 /// The node a path names, if it exists.
 pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut node = root;
-    for step in parse(path) {
+    for step in parse(path)? {
         node = match step {
             Step::Key(key) => node.get(&key)?,
             Step::Index(i) => node.as_seq()?.get(i)?,
@@ -133,16 +151,30 @@ fn ensure_seq(node: &mut Value) -> &mut Vec<Value> {
     }
 }
 
-/// Sets the node a path names, creating missing mappings and sequence slots on the way.
-/// `Array.size` resizes the sequence: new slots copy the last element, as the Editor fills them.
+/// Sets the node a path names, creating missing mappings on the way.
+/// `Array.size` resizes the sequence, default-initializing newly grown slots (`Value::Null`) and
+/// ignoring negative or non-integer sizes; out-of-bounds `Array.data[i]` paths are ignored without
+/// growing the array, matching Unity 6000.0.71f1 (`tests/projects/prefabarrayoverride`).
 pub fn set(root: &mut Value, path: &str, value: Value) {
-    let steps = parse(path);
+    let Some(steps) = parse(path) else {
+        return;
+    };
+    let size_value = if matches!(steps.last(), Some(Step::Size)) {
+        match value.as_i64().filter(|&n| n >= 0) {
+            Some(n) => Some(n as usize),
+            None => return,
+        }
+    } else {
+        None
+    };
     let mut node = root;
     for (i, step) in steps.iter().enumerate() {
         let last = i + 1 == steps.len();
         match step {
             Step::Size => {
-                let size = value.as_i64().unwrap_or(0).max(0) as usize;
+                let Some(size) = size_value else {
+                    return;
+                };
                 if let Some(ops) = hex_ops_mut(node) {
                     let mut op = Map::default();
                     op.0.push(("size".into(), Value::Scalar(size.to_string())));
@@ -150,13 +182,15 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
                     return;
                 }
                 let seq = ensure_seq(node);
-                let filler = seq.last().cloned().unwrap_or(Value::Null);
-                seq.resize(size, filler);
+                seq.resize(size, Value::Null);
                 return;
             }
             Step::Key(key) => {
                 let map = ensure_map(node);
                 if map.get(key).is_none() {
+                    if matches!(steps.get(i + 1), Some(Step::Index(_))) {
+                        return;
+                    }
                     map.0.push((key.clone(), Value::Null));
                 }
                 node = map.get_mut(key).unwrap();
@@ -169,9 +203,11 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
                     ops.push(Value::Map(op));
                     return;
                 }
-                let seq = ensure_seq(node);
-                if seq.len() <= *index {
-                    seq.resize(index + 1, Value::Null);
+                let Value::Seq(seq) = node else {
+                    return;
+                };
+                if *index >= seq.len() {
+                    return;
                 }
                 node = &mut seq[*index];
             }
@@ -267,6 +303,59 @@ mod tests {
         assert_eq!(
             v.get("empty").unwrap().as_seq().unwrap()[0].as_i64(),
             Some(42)
+        );
+    }
+
+    #[test]
+    fn array_bounds_default_growth_and_size_validation() {
+        let mut v = yaml("pts:\n- {x: 1, y: 2, z: 3}\n- {x: 4, y: 5, z: 6}\nempty: []\nblank: \n");
+
+        // Out-of-bounds Array.data[i] without Array.size does not grow arrays or create missing keys.
+        set(&mut v, "pts.Array.data[2].x", Value::Scalar("99".into()));
+        set(&mut v, "empty.Array.data[0].x", Value::Scalar("42".into()));
+        set(&mut v, "blank.Array.data[0]", Value::Scalar("7".into()));
+        set(&mut v, "missing.Array.data[0].x", Value::Scalar("5".into()));
+        assert_eq!(v.get("pts").unwrap().as_seq().unwrap().len(), 2);
+        assert_eq!(v.get("empty").unwrap().as_seq().unwrap().len(), 0);
+        assert!(matches!(v.get("blank"), Some(Value::Null)));
+        assert!(v.get("missing").is_none());
+
+        // Malformed Array.data[...] does not overwrite element 0.
+        set(&mut v, "pts.Array.data[bad].x", Value::Scalar("777".into()));
+        assert_eq!(
+            v.path("pts").unwrap().as_seq().unwrap()[0]
+                .get("x")
+                .unwrap()
+                .as_i64(),
+            Some(1)
+        );
+
+        // Negative or non-integer Array.size leaves existing length unchanged.
+        set(&mut v, "pts.Array.size", Value::Scalar("-1".into()));
+        set(&mut v, "pts.Array.size", Value::Scalar("nan".into()));
+        assert_eq!(v.get("pts").unwrap().as_seq().unwrap().len(), 2);
+
+        // Growing fills newly added slots with Value::Null rather than duplicating the last element.
+        set(&mut v, "pts.Array.size", Value::Scalar("4".into()));
+        let pts = v.get("pts").unwrap().as_seq().unwrap();
+        assert_eq!(pts.len(), 4);
+        assert!(matches!(pts[2], Value::Null));
+        assert!(matches!(pts[3], Value::Null));
+
+        // Shrinking + stale OOB write preserves the shrunk length.
+        set(&mut v, "pts.Array.size", Value::Scalar("2".into()));
+        set(&mut v, "pts.Array.data[2].x", Value::Scalar("123".into()));
+        assert_eq!(v.get("pts").unwrap().as_seq().unwrap().len(), 2);
+
+        // Helper checks.
+        assert!(is_array_size("pts.Array.size"));
+        assert!(is_array_size("Array.size"));
+        assert!(!is_array_size("myArray.size"));
+        assert_eq!(array_depth("pts.Array.size"), 0);
+        assert_eq!(array_depth("groups.Array.data[1].points.Array.size"), 1);
+        assert_eq!(
+            array_depth("a.Array.data[0].b.Array.data[2].c.Array.size"),
+            2
         );
     }
 }
