@@ -67,6 +67,9 @@ namespace Unbound.Runtime
             /// <summary>The culling's layer mask: a camera culling's range on a layer it leaves out
             /// is not drawn.</summary>
             internal uint LayerMask;
+            /// <summary>The culling's scene culling mask: ranges whose <c>sceneCullingMask</c>
+            /// has no overlap with it are skipped.</summary>
+            internal ulong SceneCullingMask;
             internal NativeArray<BatchCullingOutputDrawCommands> Commands = new NativeArray<BatchCullingOutputDrawCommands>(1, Allocator.Persistent);
             internal NativeArray<IntPtr> Custom = new NativeArray<IntPtr>(1, Allocator.Persistent);
 
@@ -113,6 +116,9 @@ namespace Unbound.Runtime
             /// <summary>Whether <see cref="BatchDrawCommandFlags.LODCrossFadeKeyword"/> was set
             /// on this draw command.</summary>
             internal bool LodCrossFadeKeyword;
+            /// <summary>Whether <see cref="BatchDrawCommandFlags.HasMotion"/> was set on this draw
+            /// command.</summary>
+            internal bool HasMotion;
         }
 
         const string LodFadeCrossFadeKeyword = "LOD_FADE_CROSSFADE";
@@ -188,10 +194,12 @@ namespace Unbound.Runtime
                 nearPlane = camera != null ? camera.nearClipPlane : 0f,
                 cullingMatrix = parameters.cullingMatrix,
             };
+            ulong sceneMask = Compat.RenderingMeasured && camera != null && camera.overrideSceneCullingMask != 0UL
+                ? camera.overrideSceneCullingMask : GameViewSceneCullingMask;
             var context = new BatchCullingContext(s_Planes.GetSubArray(0, planes), s_Splits.GetSubArray(0, 1), parameters.lodParameters, Matrix4x4.identity,
                 BatchCullingViewType.Camera, parameters.isOrthographic ? BatchCullingProjectionType.Orthographic : BatchCullingProjectionType.Perspective,
                 BatchCullingFlags.None, new BatchPackedCullingViewID(camera != null ? camera.GetInstanceID() : 0, 0).handle, parameters.cullingMask,
-                GameViewSceneCullingMask, 0, 0, 0, IntPtr.Zero);
+                sceneMask, 0, 0, 0, IntPtr.Zero);
             Invoke(data, context, -1);
         }
 
@@ -261,11 +269,13 @@ namespace Unbound.Runtime
                         s_Planes[planes - 1] = new Plane(-forward, Vector3.Dot(forward, view.position) + distance);
                     }
                 }
+                ulong sceneMask = Compat.RenderingMeasured && data.Camera != null && data.Camera.overrideSceneCullingMask != 0UL
+                    ? data.Camera.overrideSceneCullingMask : GameViewSceneCullingMask;
                 var context = new BatchCullingContext(s_Planes.GetSubArray(0, planes), s_Splits.GetSubArray(0, splits), parameters.lodParameters,
                     light.transform.localToWorldMatrix, BatchCullingViewType.Light, info.projectionType,
                     ExcludesLightmappedCasters(light) ? BatchCullingFlags.CullLightmappedShadowCasters : BatchCullingFlags.None,
                     new BatchPackedCullingViewID(light.GetInstanceID(), light.type == LightType.Directional ? 0 : LocalLightViewSlice).handle, parameters.cullingMask & (uint)light.cullingMask,
-                    GameViewSceneCullingMask, (byte)info.splitExclusionMask, receiverOffset, receivers, IntPtr.Zero);
+                    sceneMask, (byte)info.splitExclusionMask, receiverOffset, receivers, IntPtr.Zero);
                 Invoke(data, context, index);
             }
         }
@@ -301,6 +311,7 @@ namespace Unbound.Runtime
                 output.View = context.viewType;
                 output.Light = light;
                 output.LayerMask = context.cullingLayerMask;
+                output.SceneCullingMask = context.sceneCullingMask;
                 data.Batches.Add(output);
                 try
                 {
@@ -495,26 +506,31 @@ namespace Unbound.Runtime
         /// draws: those of the light's culling outputs whose ranges cast shadows (On, TwoSided,
         /// ShadowsOnly) and whose splitVisibilityMask has the split's bit, through the list's
         /// filters as a camera list's.</summary>
-        internal static void CollectShadows(CullingData data, FilteringSettings filtering, int light, int split, List<string> lightModes, List<FrameBuilder.DrawItem> into, ref long sequence)
+        internal static void CollectShadows(CullingData data, FilteringSettings filtering, int light, int split, List<string> lightModes, List<FrameBuilder.DrawItem> into, ref long sequence,
+            ShadowObjectsFilter objectsFilter = ShadowObjectsFilter.AllObjects)
         {
             if (light < 0) return;
             var bit = SplitBit(split);
             if (bit == 0) WarnOnce(UnsupportedSplit);
-            Collect(null, data, filtering, -1, light, lightModes, into, ref sequence, bit);
+            Collect(null, data, filtering, -1, light, lightModes, into, ref sequence, bit, objectsFilter);
         }
 
         /// <summary>The splitVisibilityMask bit of a shadow split: "the least significant bit
         /// corresponds to the first culling split" (the Scripting API's
         /// BatchDrawCommand.splitVisibilityMask; a camera culling's draws ignore the mask, measured:
-        /// tests/projects/brg split_masks). A split past the sixth is unmeasured: it takes no bit and the mask is not applied.</summary>
-        static ushort SplitBit(int split) => split >= 0 && split < MaxSplits ? (ushort)(1 << split) : (ushort)0;
+        /// tests/projects/brg split_masks). Covers all 16 bits of <c>ushort</c> on Unity 6000.0.</summary>
+        static ushort SplitBit(int split)
+        {
+            int limit = Compat.RenderingMeasured ? 16 : MaxSplits;
+            return split >= 0 && split < limit ? (ushort)(1 << split) : (ushort)0;
+        }
 
-        /// <summary>The culling splits a mask covers: a directional light's cascades or a point
-        /// light's six cube faces.</summary>
+        /// <summary>The culling splits a mask covers on unmeasured releases: a directional light's
+        /// cascades or a point light's six cube faces.</summary>
         const int MaxSplits = 6;
 
         static void Collect(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, int shadowLight, List<string> lightModes,
-            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit = 0)
+            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit = 0, ShadowObjectsFilter objectsFilter = ShadowObjectsFilter.AllObjects)
         {
             s_ListLightModes = lightModes;
             s_ListQueues = filtering.renderQueueRange;
@@ -543,9 +559,19 @@ namespace Unbound.Runtime
                     // masks leave out still cast shadows).
                     if (!shadows && (output.LayerMask & (1u << filter.layer)) == 0) continue;
                     if (shadows ? filter.shadowCastingMode == ShadowCastingMode.Off : filter.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                    if (Compat.RenderingMeasured)
+                    {
+                        if ((filtering.batchLayerMask & (1u << (filter.batchLayer & 31))) == 0) continue;
+                        if ((filter.sceneCullingMask & output.SceneCullingMask) == 0UL) continue;
+                        if (shadows)
+                        {
+                            if (objectsFilter == ShadowObjectsFilter.DynamicOnly && filter.staticShadowCaster) continue;
+                            if (objectsFilter == ShadowObjectsFilter.StaticOnly && !filter.staticShadowCaster) continue;
+                        }
+                    }
                     if ((filtering.layerMask & (1 << filter.layer)) == 0) continue;
                     if ((filtering.renderingLayerMask & filter.renderingLayerMask) == 0) continue;
-                    if (filtering.excludeMotionVectorObjects && filter.motionMode == MotionVectorGenerationMode.Object) continue;
+                    if (!Compat.RenderingMeasured && filtering.excludeMotionVectorObjects && filter.motionMode == MotionVectorGenerationMode.Object) continue;
                     switch (range.drawCommandsType)
                     {
                         case BatchDrawCommandType.Direct:
@@ -921,7 +947,18 @@ namespace Unbound.Runtime
                 Bounds = group.m_GlobalBounds ?? default,
                 CullBounds = group.m_GlobalBounds ?? default,
                 Layer = filter.layer,
-                Dots = new DrawRef { Output = output, Command = command, Header = header, Kind = kind, Instance = -1, LodCrossFadeKeyword = lodCrossFade },
+                RendererPriority = filter.rendererPriority,
+                MotionVectorMode = filter.motionMode,
+                Dots = new DrawRef
+                {
+                    Output = output,
+                    Command = command,
+                    Header = header,
+                    Kind = kind,
+                    Instance = -1,
+                    LodCrossFadeKeyword = lodCrossFade,
+                    HasMotion = (commandFlags & BatchDrawCommandFlags.HasMotion) != 0,
+                },
             };
         }
 

@@ -1201,7 +1201,7 @@ namespace Unbound.Runtime
             // The list's LightModes pick the passes a command's material draws (none with an
             // override material or shader, which draws instead).
             var commandPasses = drawing.overrideMaterial == null && drawing.overrideShader == null ? s_PassTagScratch : null;
-            if (shadows.HasValue) BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, commandPasses, s_Items, ref s_Sequence);
+            if (shadows.HasValue) BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, commandPasses, s_Items, ref s_Sequence, shadows.Value);
             else if (defaultSortingLayer) BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, commandPasses, s_Items, ref s_Sequence);
             foreach (var source in Sources)
             {
@@ -1336,17 +1336,27 @@ namespace Unbound.Runtime
 
         /// <summary>Whether a renderer list leaves a collected draw out: outside its queues or
         /// LightModes, excluded by <see cref="FilteringSettings.excludeMotionVectorObjects"/>
-        /// (mode != Camera with an enabled MotionVectors pass, measured on Unity 6000.0.71f1,
-        /// tests/projects/renderparams), or with every matching pass disabled by the material (an
-        /// override draws the eligible object even so, and so does an object that moved its motion
-        /// vector pass).</summary>
+        /// (for ordinary renderers, mode != Camera with an enabled MotionVectors pass, measured on
+        /// Unity 6000.0.71f1, tests/projects/renderparams; for BatchRendererGroup commands on
+        /// Unity 6000.0, a SubShader MotionVectors pass with either HasMotion or the pass enabled on
+        /// the material, tests/projects/brgcrossfade), or with every matching pass disabled by the
+        /// material (an override draws the eligible object even so, and so does an object that moved
+        /// its motion vector pass).</summary>
         internal static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion = false)
         {
-            if (excludeMotion && item.Dots == null)
+            if (excludeMotion)
             {
-                var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
-                if (mode != MotionVectorGenerationMode.Camera && HasEnabledMotionVectorsPass(item.Material))
-                    return true;
+                if (item.Dots is BatchCulling.DrawRef dots && Compat.RenderingMeasured)
+                {
+                    if (HasMotionVectorsPass(item.Material) && (dots.HasMotion || !item.Material.PassDisabled("MotionVectors")))
+                        return true;
+                }
+                else
+                {
+                    var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
+                    if (mode != MotionVectorGenerationMode.Camera && HasEnabledMotionVectorsPass(item.Material))
+                        return true;
+                }
             }
             if (OutsideList(item.Material, item.Queue, range, s_PassTagScratch)) return true;
             var info = ShaderPassInfo.Of(item.Material.shader);
@@ -1363,6 +1373,14 @@ namespace Unbound.Runtime
         {
             if (material == null) return true;
             if (material.PassDisabled("MotionVectors")) return false;
+            return HasMotionVectorsPass(material);
+        }
+
+        /// <summary>Whether <paramref name="material"/>'s active SubShader declares a drawable
+        /// MotionVectors pass.</summary>
+        static bool HasMotionVectorsPass(Material material)
+        {
+            if (material == null) return true;
             var info = ShaderPassInfo.Of(material.shader);
             if (info == null) return true;
             for (int p = 0; p < info.Passes.Count; p++)

@@ -2240,7 +2240,18 @@ namespace Unbound.Runtime
             var data = settings.cullingResults.Data;
             if (data == null || data.Camera == null) return;
             var drawing = new DrawingSettings(s_ShadowCaster, new SortingSettings(data.Camera) { criteria = SortingCriteria.CommonOpaque });
-            var filtering = new FilteringSettings(RenderQueueRange.all) { renderingLayerMask = uint.MaxValue };
+            uint renderingMask = uint.MaxValue;
+            if (Compat.RenderingMeasured && settings.useRenderingLayerMaskTest
+                && settings.lightIndex >= 0 && settings.lightIndex < data.Lights.Length
+                && data.Lights[settings.lightIndex].light is { } light)
+            {
+                renderingMask = (uint)light.renderingLayerMask;
+            }
+            var filtering = new FilteringSettings(RenderQueueRange.all)
+            {
+                renderingLayerMask = renderingMask,
+                batchLayerMask = Compat.RenderingMeasured ? settings.batchLayerMask : uint.MaxValue,
+            };
             FrameBuilder.DrawRendererList(data, drawing, filtering, new List<ShaderTagId> { s_ShadowCaster }, shadows: settings.objectsFilter, shadowLight: settings.lightIndex, shadowSplit: split, shadowCulling: settings.splitData);
         }
 

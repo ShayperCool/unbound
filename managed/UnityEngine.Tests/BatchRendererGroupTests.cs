@@ -1433,5 +1433,183 @@ namespace UnityEngine.Tests
                 GraphicsDeviceProfile.Select(previousDevice.Type.ToString());
             }
         }
+
+        /// <summary>BatchFilterSettings filters for batchLayer, sceneCullingMask, rendererPriority,
+        /// staticShadowCaster vs ShadowObjectsFilter, and splitVisibilityMask bits 0..15
+        /// (Unity 6000.0, tests/projects/brgcrossfade).</summary>
+        [Fact]
+        public void FilterSettingsBatchLayerSceneMaskPriorityAndStaticShadows()
+        {
+            var group = Group((g, c, o, u) =>
+            {
+                var d = (BatchCullingOutputDrawCommands*)o.drawCommands.GetUnsafePtr();
+                d->drawCommands = (BatchDrawCommand*)UnsafeUtility.Malloc(sizeof(BatchDrawCommand) * 4, 8, Allocator.TempJob);
+                d->drawRanges = (BatchDrawRange*)UnsafeUtility.Malloc(sizeof(BatchDrawRange) * 4, 8, Allocator.TempJob);
+                d->visibleInstances = (int*)UnsafeUtility.Malloc(sizeof(int) * 4, 8, Allocator.TempJob);
+                d->drawCommandCount = 4;
+                d->drawRangeCount = 4;
+                d->visibleInstanceCount = 4;
+                for (int i = 0; i < 4; i++)
+                {
+                    d->visibleInstances[i] = i;
+                    d->drawCommands[i] = new BatchDrawCommand
+                    {
+                        visibleOffset = (uint)i, visibleCount = 1,
+                        batchID = new BatchID { value = 1 }, meshID = new BatchMeshID { value = 1 }, materialID = new BatchMaterialID { value = 1 },
+                        splitVisibilityMask = (ushort)(1 << (i == 3 ? 12 : i)),
+                    };
+                    var fs = new BatchFilterSettings
+                    {
+                        renderingLayerMask = uint.MaxValue,
+                        batchLayer = (byte)i,
+                        rendererPriority = (i - 2) * 5,
+                        shadowCastingMode = ShadowCastingMode.On,
+                        staticShadowCaster = (i & 1) == 0,
+                    };
+                    if (i == 2) fs.sceneCullingMask = 1UL << 10;
+                    d->drawRanges[i] = new BatchDrawRange
+                    {
+                        drawCommandsType = BatchDrawCommandType.Direct, drawCommandsBegin = (uint)i, drawCommandsCount = 1,
+                        filterSettings = fs,
+                    };
+                }
+                return default;
+            });
+            group.RegisterMesh(m_Mesh);
+            group.RegisterMaterial(m_Material);
+            AddBatch(group);
+
+            var data = Cull();
+            // Default camera mask (1UL << 63): range 2 (sceneCullingMask = 1UL << 10) is filtered out on 6000.0.
+            var allItems = Collect(data, s_All);
+            if (Compat.RenderingMeasured)
+            {
+                Assert.Equal(3, allItems.Count);
+                Assert.Equal(new[] { -10, -5, 5 }, allItems.Select(x => x.RendererPriority).ToArray());
+
+                // batchLayerMask selects only batchLayer 1 and 3.
+                var blFilter = new FilteringSettings(RenderQueueRange.all) { renderingLayerMask = uint.MaxValue, batchLayerMask = (1u << 1) | (1u << 3) };
+                var blItems = Collect(data, blFilter);
+                Assert.Equal(2, blItems.Count);
+                Assert.Equal(new[] { -5, 5 }, blItems.Select(x => x.RendererPriority).ToArray());
+
+                // overrideSceneCullingMask = 1UL << 10 selects only range 2.
+                m_Camera.overrideSceneCullingMask = 1UL << 10;
+                try
+                {
+                    var smItems = Collect(Cull(), s_All);
+                    var only = Assert.Single(smItems);
+                    Assert.Equal(0, only.RendererPriority);
+                }
+                finally
+                {
+                    m_Camera.overrideSceneCullingMask = 0UL;
+                }
+            }
+            else
+            {
+                Assert.Equal(4, allItems.Count);
+            }
+
+            // Shadow filtering: staticShadowCaster vs ShadowObjectsFilter and split bit 12.
+            var lightGo = new GameObject("shadow filter light");
+            m_Objects.Add(lightGo);
+            var light = lightGo.AddComponent<Light>();
+            light.type = LightType.Directional;
+            light.shadows = LightShadows.Hard;
+            var sData = Cull();
+            int lightIdx = Array.FindIndex(sData.Lights.ToArray(), l => l.light == light);
+            Assert.True(lightIdx >= 0);
+            var splits = new NativeArray<ShadowSplitData>(1, Allocator.Temp);
+            var infos = new NativeArray<LightShadowCasterCullingInfo>(sData.Lights.Length, Allocator.Temp);
+            infos[lightIdx] = new LightShadowCasterCullingInfo { splitRange = new RangeInt(0, 1), projectionType = BatchCullingProjectionType.Orthographic };
+            try
+            {
+                BatchCulling.CullShadows(sData, new ShadowCastersCullingInfos { splitBuffer = splits, perLightInfos = infos });
+            }
+            finally
+            {
+                splits.Dispose();
+                infos.Dispose();
+            }
+            var shadowItems = new List<FrameBuilder.DrawItem>();
+            long seq = 0;
+            // Split 0 matches range 0 (static = true) only.
+            BatchCulling.CollectShadows(sData, s_All, lightIdx, 0, null, shadowItems, ref seq, ShadowObjectsFilter.StaticOnly);
+            Assert.Single(shadowItems);
+            shadowItems.Clear();
+            BatchCulling.CollectShadows(sData, s_All, lightIdx, 0, null, shadowItems, ref seq, ShadowObjectsFilter.DynamicOnly);
+            if (Compat.RenderingMeasured) Assert.Empty(shadowItems);
+            else Assert.Single(shadowItems);
+            // Split 12 matches range 3 (static = false, bit 12) on 6000.0.
+            shadowItems.Clear();
+            BatchCulling.CollectShadows(sData, s_All, lightIdx, 12, null, shadowItems, ref seq, ShadowObjectsFilter.DynamicOnly);
+            if (Compat.RenderingMeasured) Assert.Single(shadowItems);
+        }
+
+        [Fact]
+        public void ExcludeMotionVectorObjectsFollowsSubShaderPassAndHasMotion()
+        {
+            var prevCall = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.ResetForTests();
+            ShaderPassInfo.s_CallForTests = name => name switch
+            {
+                "Test/BrgWithMotionVectors" => "{\"shader\":\"Test/BrgWithMotionVectors\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"Fwd\",\"tags\":{\"LightMode\":\"UniversalForward\"}},{\"name\":\"MV\",\"tags\":{\"LightMode\":\"MotionVectors\"}}]}",
+                "Test/BrgNoMotionVectors" => "{\"shader\":\"Test/BrgNoMotionVectors\",\"found\":true,\"tags\":{},\"passes\":[{\"name\":\"Fwd\",\"tags\":{\"LightMode\":\"UniversalForward\"}}]}",
+                _ => "{\"shader\":\"\",\"found\":false,\"tags\":{},\"passes\":[]}",
+            };
+            var mvShader = Shader.Create("Test/BrgWithMotionVectors", 2000);
+            var noMvShader = Shader.Create("Test/BrgNoMotionVectors", 2000);
+            var mvMat = new Material(mvShader);
+            var noMvMat = new Material(noMvShader);
+            try
+            {
+                FrameBuilder.s_PassTagScratch.Clear();
+                FrameBuilder.s_PassTagScratch.Add("UniversalForward");
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(m_Camera));
+                FrameBuilder.DrawItem MakeItem(Material mat, MotionVectorGenerationMode mode, bool hasMotion) => new FrameBuilder.DrawItem
+                {
+                    Material = mat,
+                    Queue = mat.renderQueue,
+                    MotionVectorMode = mode,
+                    Dots = new BatchCulling.DrawRef { HasMotion = hasMotion },
+                };
+
+                if (Compat.RenderingMeasured)
+                {
+                    // SubShader has MotionVectors pass and material keeps it enabled: all BRG draws excluded regardless of motionMode/HasMotion.
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Object, true), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Object, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Camera, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.ForceNoMotion, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+
+                    // Disabling the MotionVectors pass on the material lets non-HasMotion commands draw while HasMotion stays excluded.
+                    mvMat.SetShaderPassEnabled("MotionVectors", false);
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Camera, true), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.False(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Object, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.False(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.ForceNoMotion, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    mvMat.SetShaderPassEnabled("MotionVectors", true);
+
+                    // SubShader without a MotionVectors pass is never excluded even with HasMotion.
+                    Assert.False(FrameBuilder.LeftOut(MakeItem(noMvMat, MotionVectorGenerationMode.Object, true), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                }
+                else
+                {
+                    // Unmeasured release families keep the legacy motionMode != Camera rule.
+                    Assert.False(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Camera, true), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                    Assert.True(FrameBuilder.LeftOut(MakeItem(mvMat, MotionVectorGenerationMode.Object, false), RenderQueueRange.all, drawing, false, excludeMotion: true));
+                }
+            }
+            finally
+            {
+                FrameBuilder.s_PassTagScratch.Clear();
+                UnityEngine.Object.DestroyImmediate(mvMat);
+                UnityEngine.Object.DestroyImmediate(noMvMat);
+                UnityEngine.Object.DestroyImmediate(mvShader);
+                UnityEngine.Object.DestroyImmediate(noMvShader);
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevCall;
+            }
+        }
     }
 }

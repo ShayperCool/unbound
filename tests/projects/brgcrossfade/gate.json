@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/brgcrossfade/run.py check",
+    "python3 tests/projects/brgcrossfade/run.py check --device vulkan"
+  ],
+  "summary": "brgcrossfade \\([^)]+\\): \\d+/\\d+ records match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/Srp/BatchRendererGroup.cs",
+    "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.CameraTextures.cs",
+    "tests/projects/shadergraph/"
+  ]
+}

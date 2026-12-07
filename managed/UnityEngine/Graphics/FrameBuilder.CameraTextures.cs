@@ -247,6 +247,14 @@ namespace Unbound.Runtime
             if (renderer == null)
             {
                 if (!Compat.RenderingMeasured || item.Lighting == null) return false;
+                if (item.Dots is BatchCulling.DrawRef dots)
+                {
+                    if (item.MotionVectorMode == MotionVectorGenerationMode.Camera || !dots.HasMotion) return false;
+                    previous = Matrix4x4.identity;
+                    forceNoMotion = item.MotionVectorMode == MotionVectorGenerationMode.ForceNoMotion;
+                    moving = true;
+                    return true;
+                }
                 if (item.Setup is { MeshInstanceCount: > 0 }) return false;
                 var qMode = item.MotionVectorMode;
                 if (qMode == MotionVectorGenerationMode.Camera) return false;
