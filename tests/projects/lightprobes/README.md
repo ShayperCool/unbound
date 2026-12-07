@@ -469,7 +469,49 @@ pixels of `probe.png` exact; exact `SphericalHarmonicsL2.AddDirectionalLight`, `
 2x2 cubemap projection, outer-cell 3x4 polynomial matrix evaluation with dominant-axis barycentric
 projection, and mean-cell search-start optimization in `ProbeTetrahedralization.Build`; the 42
 remaining combined-mesh keys are unspecified combined-mesh cell indices and float32 barycentric
-accumulation rounding), 141/298 in `geometry.jsonl`, and 28/31 in `lifecycle.jsonl`.
+accumulation rounding), 31/31 rows in `lifecycle.jsonl`, 48/48 keys in `unload-geometry.jsonl`, and
+146/298 keys in `geometry.jsonl`.
+
+### Async scene unload, Editor tetrahedralization, and zero-cell queries (`unload-geometry.jsonl`)
+
+`UnloadGeometry/LightProbesUnloadGeometry.cs` (`run.py unload-geometry`,
+`run.py unload-geometry-publish`, `run.py unload-geometry-unbound`, compared with
+`compare_async_perscene.py`) records 48 deterministic controls from two byte-identical Unity
+6000.0.71f1 GPU Editor captures (macOS arm64 Metal):
+
+* `UnloadSceneAsync` lifecycle timing (also closing the final three rows of `lifecycle.jsonl`,
+  28/31 -> 31/31): calling `SceneManager.UnloadSceneAsync` immediately marks the scene `Unloading`
+  (`isLoaded == false`, `loadedSceneCount` decremented), synchronously switches the active scene if
+  the unloading scene was active (raising `activeSceneChanged` and updating
+  `LightmapSettings.lightProbes` immediately), returns `null` without throwing when unloading an
+  already-unloading scene or the last loaded scene, keeps standalone unloading scenes listed at
+  their original `sceneCount`/`GetSceneAt` slot during `needsRetetrahedralization` and
+  `sceneUnloaded`, and forgets the scene before `AsyncOperation.completed` (gated on
+  `Compat.LightProbesRuntimeMeasured`).
+* `UnloadSceneAsync` + `TetrahedralizeAsync` interaction: in both call orders (`unload_then_async`
+  and `async_then_unload`), neither operation cancels the other; `TetrahedralizeAsync` preserves
+  its call-time staged snapshot and completes in `EarlyUpdate.ExecuteMainThreadJobs` even if
+  `UnloadSceneAsync` finishes first. Synchronous `LightProbes.Tetrahedralize()` likewise does not
+  cancel an already-queued `TetrahedralizeAsync()` job.
+* `UnityEditor.Lightmapping.Tetrahedralize` (also closing all five position/cell-count differences
+  in `geometry.jsonl`, 141/298 -> 146/298; `Geometry/ProbeGeometry.cs` now calls it directly in
+  both Editor and engine): removes input positions strictly closer than 0.05 m to any earlier input
+  position (including previously discarded ones, so the chain `0, 0.04, 0.08` retains only `0`,
+  while `0.05` is kept), uses an O(N) spatial hash above 64 points matching brute-force results,
+  and returns empty index arrays for coplanar, collinear, or `< 4`-point inputs. All ten mesh
+  layouts in `geometry.jsonl` now produce identical unordered tetrahedron sets; the 152 remaining
+  differences in `geometry.jsonl` are unspecified cell/vertex index permutations (10 index arrays,
+  122 combined-boundary seed walks, 13 face and 6 bounds cell indices) and 1-ULP float32
+  barycentric vertex-order rounding on `face 4` / `renderer 4` and `bounds axis 1 sample 3`
+  (`4.76837158e-7`).
+* Zero-cell probe sets (coplanar and `< 4` probes): `GetInterpolatedProbe`,
+  `CalculateInterpolatedLightAndOcclusionProbes`, and `LightProbesQuery` all return
+  `RenderSettings.ambientProbe`, occlusion `(1, 1, 1, 1)`, and `tetrahedronIndex = -1` under
+  `Compat.LightProbesRuntimeMeasured`; non-6000.0 release families retain the nearest-probe
+  fallback.
+
+`tools/agents/suite.py --only lightprobes` gates `probe.jsonl` (with `residuals.json`),
+`lifecycle.jsonl` (31/31), `async-perscene.jsonl` (76/76), and `unload-geometry.jsonl` (48/48).
 
 ## Recorded residuals (suite gate)
 
