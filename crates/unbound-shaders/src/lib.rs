@@ -27,6 +27,7 @@ mod samplers;
 mod scopes;
 mod surface;
 pub mod targets;
+mod truncating_overloads;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -1295,12 +1296,30 @@ impl ShaderCompiler {
             .as_text();
         // The rewrite with the first scope of `inout` parameters, then, for a program glslang
         // still rejects, with the second ([`inout_parameters::Scope`]): a program that compiles
-        // with the first compiles as it did before the second existed.
+        // with the first compiles as it did before the second existed. When glslang reports a
+        // missing overload for a user-defined function, retry with truncating wrapper overloads
+        // ([`truncating_overloads`]) before failing.
+        let compile_with_truncation = |src: &str, err: &shaderc::Error| {
+            let missing = truncating_overloads::missing_overload_names(&err.to_string());
+            if missing.is_empty() {
+                return None;
+            }
+            let widened = truncating_overloads::add_truncating_overloads(src, &missing);
+            if widened == src {
+                return None;
+            }
+            self.compiler
+                .compile_into_spirv(&widened, kind, &name, entry, Some(&o))
+                .ok()
+        };
         let compile_fixed = || {
             let fixed = fxc_compatible(&expanded, inout_parameters::Scope::Bools);
             self.compiler
                 .compile_into_spirv(&fixed, kind, &name, entry, Some(&o))
                 .or_else(|e| {
+                    if let Some(artifact) = compile_with_truncation(&fixed, &e) {
+                        return Ok(artifact);
+                    }
                     let all = fxc_compatible(&expanded, inout_parameters::Scope::All);
                     if all == fixed {
                         dump_failed(&fixed, &name, kind);
@@ -1308,13 +1327,16 @@ impl ShaderCompiler {
                     }
                     self.compiler
                         .compile_into_spirv(&all, kind, &name, entry, Some(&o))
-                        .map_err(|retried| {
+                        .or_else(|retried| {
+                            if let Some(artifact) = compile_with_truncation(&all, &retried) {
+                                return Ok(artifact);
+                            }
                             dump_failed(&fixed, &name, kind);
                             dump_failed(&all, &format!("{name}.inout"), kind);
-                            anyhow!(
+                            Err(anyhow!(
                                 "{}: {e}; with every scalar and vector `inout` parameter split: {retried}",
                                 stage_name(kind)
-                            )
+                            ))
                         })
                 })
         };
@@ -5337,6 +5359,50 @@ half4 Frag(Varyings input) : SV_Target0 {
             .expect("expands GBUFFER0 to _UnityFBInput0");
         assert!(!compiled.texture_slots[idx].multisampled);
         assert_eq!(compiled.texture_dims[idx], TextureDim::D2);
+    }
+
+    /// HLSL implicitly truncates wider vectors passed to narrower scalar/vector function
+    /// parameters (e.g. `float2` passed to `float2 UnpackUV(float uv)` in TextMeshPro Bitmap).
+    #[test]
+    fn implicit_vector_truncation_overload_compiles_end_to_end() {
+        let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+struct appdata_t {
+    float4 vertex : POSITION;
+    float2 texcoord1 : TEXCOORD1;
+};
+struct v2f {
+    float4 vertex : SV_POSITION;
+    float2 texcoord1 : TEXCOORD1;
+};
+Texture2D _FaceTex;
+SamplerState sampler_FaceTex;
+float4 _FaceTex_ST;
+float2 UnpackUV(float uv)
+{
+    float2 output;
+    output.x = floor(uv / 4096.0);
+    output.y = uv - 4096.0 * output.x;
+    return output * 0.001953125;
+}
+v2f vert(appdata_t v)
+{
+    v2f o;
+    o.vertex = v.vertex;
+    o.texcoord1 = UnpackUV(v.texcoord1) * _FaceTex_ST.xy + _FaceTex_ST.zw;
+    return o;
+}
+float4 frag(v2f i) : SV_Target
+{
+    return _FaceTex.Sample(sampler_FaceTex, i.texcoord1);
+}
+"#;
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled = compiler
+            .compile(&program(source, false), &[], false)
+            .unwrap();
+        assert!(compiled.textures.iter().any(|t| t == "_FaceTex"));
     }
 
     /// On Metal with Unity's includes every program names its color targets `CoLoR`
