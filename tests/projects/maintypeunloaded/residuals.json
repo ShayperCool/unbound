@@ -1,0 +1,6 @@
+{
+  "Unity 6000.0.71f1 falls back to loading MonoBehaviour assets whose m_Script is missing or empty during GetMainAssetTypeAtPath (loadedByPath=True, returning null with 0 logs); Unbound answers null from the YAML header without loading the asset or any sub-assets (loadedByPath=False, returning null with 0 logs)": [
+    "type.Assets/YamlAssets/EmptyScript.asset",
+    "type.Assets/YamlAssets/MissingScript.asset"
+  ]
+}

@@ -1,0 +1,9 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_ObjectHideFlags: 0
+  m_Name: ClipAsset
+  serializedVersion: 7
+  m_Legacy: 0
+  m_Compressed: 0

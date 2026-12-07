@@ -1,0 +1,25 @@
+{
+  "commands": [
+    "python3 tests/projects/maintypeunloaded/run.py gate"
+  ],
+  "summary": "maintypeunloaded: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-assets/src/meta.rs",
+    "crates/unbound-assets/src/texture/ihv.rs",
+    "crates/unbound-assets/src/serialized.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
+    "managed/UnityEngine/Editor/AssetImporterLookup.cs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "tests/projects/assetqueries/ProjectSettings/",
+    "tests/projects/defaultasset/Assets/Native/",
+    "tests/projects/defaultasset/Assets/Native.meta",
+    "tests/projects/defaultasset/Assets/Scripts/ProbeData.cs",
+    "tests/projects/defaultasset/Assets/Scripts/ProbeData.cs.meta",
+    "tests/projects/avoidance/Assets/Scenes.meta",
+    "tests/projects/avoidance/Assets/Scenes/NavMesh.asset",
+    "tests/projects/avoidance/Assets/Scenes/NavMesh.asset.meta"
+  ]
+}

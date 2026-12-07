@@ -1,0 +1,14 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &101
+Mesh:
+  m_ObjectHideFlags: 0
+  m_Name: MeshSub
+  serializedVersion: 11
+--- !u!74 &202
+AnimationClip:
+  m_ObjectHideFlags: 0
+  m_Name: ClipSub
+  serializedVersion: 7
+  m_Legacy: 0
+  m_Compressed: 0
