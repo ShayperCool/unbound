@@ -124,17 +124,54 @@ class Section:
         return '\n'.join(out)
 
 
+# Native libraries whose license notice lives inside a source or README file (either in
+# `native/<dir>` or in the fetched source directory printed by `native/<dir>/source.py`):
+# directory name -> (relative path, first-line marker, last-line marker).
+NATIVE_IN_FILE_NOTICES = {
+    'amd_bc4': ('encode.cpp', 'Copyright (c) 2007-2024', 'THE SOFTWARE.'),
+    'libxmp_lite': ('README', 'Extended Module Player Lite', 'THE SOFTWARE.'),
+    'stb_dxt': ('stb_dxt.h', 'stb_dxt.h - v1.04', 'ported to C by stb'),
+}
+# Additional license files inside skipped subdirectories (such as `docs/`) of fetched native sources.
+EXTRA_NATIVE_LICENSES = {
+    'freetype': ('freetype2/docs/FTL.TXT',),
+}
+
+
+def fetched_native_dir(directory):
+    source_script = directory / 'source.py'
+    if not source_script.is_file():
+        return None
+    out = subprocess.run([sys.executable, '-B', source_script], check=True,
+                         capture_output=True, text=True, cwd=ROOT).stdout.strip()
+    return Path(out)
+
+
 def native_section():
     section = Section('Vendored native libraries',
                       'Compiled from `native/`: PhysX and NvCloth into the `unbound_physx` library '
                       'in `managed/`, the others into `bin/unbound`.')
     for directory in sorted((ROOT / 'native').iterdir()):
-        if not directory.is_dir():
+        if not directory.is_dir() or directory.name == '__pycache__' or directory.name.startswith('.'):
             continue
         files = license_files(directory, 2)
+        fetched = None
         if not files:
+            fetched = fetched_native_dir(directory)
+            if fetched is not None:
+                files = license_files(fetched, 2)
+                for extra in EXTRA_NATIVE_LICENSES.get(directory.name, ()):
+                    extra_path = fetched / extra
+                    if extra_path.is_file() and extra_path not in files:
+                        files.append(extra_path)
+        texts = [read_text(f) for f in files]
+        if not texts and directory.name in NATIVE_IN_FILE_NOTICES:
+            rel_path, first, last = NATIVE_IN_FILE_NOTICES[directory.name]
+            base = fetched if fetched is not None and (fetched / rel_path).is_file() else directory
+            texts = [quoted_notice(f'native/{directory.name}', base / rel_path, first, last)]
+        if not texts:
             sys.exit(f'notices: native/{directory.name} has no license file')
-        section.add(directory.name, None, [read_text(f) for f in files])
+        section.add(directory.name, None, texts)
     return section
 
 
