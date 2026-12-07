@@ -571,16 +571,15 @@ whether the lighting data is on disk and named at each), the scene's lighting da
 flag, files and file content and its renderers' realtime lightmap indices; then it enters Play
 mode, where `Assets/Scripts/EditBakeProbe.cs` records what is drawn. The Editor runs it with
 `-executeMethod EditBake.Record` (Linux, batch mode on the GPU; two byte-identical captures),
-Unbound with `unbound test` in Edit mode, where it starts itself
+Unbound with `unbound test --graphics` in Edit mode, where it starts itself
 (`REALTIME_GI_EDIT_BAKE_AUTO`). Both bakes answer true: `bakeStarted` (isRunning false), then
 `lightingDataUpdated` 22 and 14 times (isRunning true; compared by runs, the count not being
 specified), then `bakeCompleted` (isRunning false); the first writes
 `RoomScriptBake/LightingData.asset`, its `.meta` and the folder's `.meta`, which the scene names
 from then on; the scene is dirty, its file unchanged; every renderer has realtime lightmap index
-0 at once and in Play mode. The records of the lighting data asset (`files`, `lightingData`,
-`eventData`, `play.lightingData`) and of the Editor's log (on this machine an assertion about
-its denoiser library) are reported, not gated: Unbound writes no lighting data asset (said
-once).
+0 at once and in Play mode. All `LightingData.asset` records (`files`, `lightingData`,
+`eventData`, `play.lightingData`) are gated (31/32 match, 0 differ); only the Editor's denoiser
+assertion log (`edit.first.log`) is reported.
 
 ```bash
 python3 tests/projects/realtimegi/script_bake.py native --label sb1   # and sb2
@@ -603,7 +602,7 @@ Unbound bakes with its own precompute as the Editor opens it, and compares with 
 renderer's own lightmap is): no state or gated value failing (the opened scene's renderers draw
 realtime GI, the scene loaded at runtime's do not, every renderer covers the Editor's texels of
 its own UV space, the light probes' count), the renderers' lightmaps gated on a share of 4% of
-each case's values outside the comparator's tolerance (81 of the 5070 values of `roombake-base`
-and 122 of `roombake-moved` from Unbound's precompute), the light probes reported
+each case's values outside the comparator's tolerance (57 of the 5070 values of `roombake-base`
+and 91 of `roombake-moved` from Unbound's precompute), the light probes reported
 (docs/REALTIME_GI.md). Run output goes to
 `$XDG_CACHE_HOME/unbound/validation/runs/realtimegi/<label>/`.

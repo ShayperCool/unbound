@@ -780,14 +780,21 @@ that fits the mask (the slab by its points, 0.08 against 0.43 m; the box by poin
 `RoomEdge` (tests/projects/realtimegi `--edge`: `roomedge-base`, `roomedge-moved`) tests
 automatic-chart edge cases: mirrored scales directly on a turned box and an asymmetric wedge
 (`MirrorX`, `MirrorWedge`), a mirrored turned parent with an odd-mirrored child (`MirrorChild`)
-and a double-mirrored child (`MirrorDouble`), `Max Angle` 90 and 120 degrees (`Roof90`,
-`Roof120`, `Box90`, `Box120`: at 120 degrees faces 110 degrees apart join into one chart where 89
-and 90 keep them apart; at 90 degrees perpendicular box faces join into two charts where 89 keeps
-six), `Scale In Lightmap 0` (both Preserve UVs off and on: `ScaleZeroAuto`, `ScaleZeroPreserved`),
-and a mesh without normals (`NoNormals`). The Editor's precompute excludes `ScaleZeroAuto`,
-`ScaleZeroPreserved` and `NoNormals` from realtime systems (`realtimeLightmapIndex == -1`), and
-Unbound's automatic charts cover the precomputed chart masks of all eight mirrored and wide-angle
-renderers (0 failing values, frames mean `0.01`).
+and a double-mirrored child (`MirrorDouble`), `Max Angle` 90, 120, 200, 270 and 360 degrees
+(`Roof90`, `Roof120`, `Roof200`, `Roof270`, `Roof360`, `Box90`, `Box120`, `Box200`, `Box270`,
+`Box360`: at 120 and 200 degrees faces 110 degrees apart join into one chart where 89, 90, 270
+and 360 keep them apart, because the angle cosine `cos(2 * (angle / 360) * pi)` wraps without
+clamping at 180; `RoofNaN` with `Max Angle` `NaN` keeps Preserved UVs), zero / singular scales
+(`ScaleZeroX` at `(0, 0.6, 0.6)` and `ChildZeroParent` under a `(0, 1, 1)` parent transform
+positions with zeroed normals and merge all degenerate charts into one 1-block chart alongside
+their non-zero faces; `ScaleZeroXY` at `(0, 0, 0.6)` and `ScaleAllZero` at `(0, 0, 0)` collapse
+every triangle to zero area and are excluded), projected parts whose normals cancel out
+(`CancelledBox`, `DoubleSidedQuad`, kept on their unflipped best-fit plane), `Scale In Lightmap 0`
+(both Preserve UVs off and on: `ScaleZeroAuto`, `ScaleZeroPreserved`), and a mesh without normals
+(`NoNormals`). The Editor's precompute excludes `ScaleZeroAuto`, `ScaleZeroPreserved`, `NoNormals`,
+`ScaleZeroXY` and `ScaleAllZero` from realtime systems (`realtimeLightmapIndex == -1`), and
+Unbound's automatic charts cover the precomputed chart masks of all nineteen included edge-case
+renderers (0 failing values, frames mean `0.16`).
 
 What Unbound cannot make as the Editor does is refused. Each refusal is a warning that names
 the renderer, and its system is then not drawn:
@@ -797,14 +804,10 @@ the renderer, and its system is then not drawn:
 - Renderers that share their mesh, chart settings and instance matrix to thousandths with one
   whose matrix is another and lays the charts out otherwise (an unturned twin of a turned
   renderer, say): which matrix the shared geometry was made of is not known.
-- A projected part whose normals cancel out (a closed part kept projected): on which side of
-  its plane is not made.
-- A zero or non-finite scale anywhere up the hierarchy (in a scratch Editor bake, a cube with
-  `localScale = (0, 0.6, 0.6)` was placed in a system with a 1-block degenerate chart alongside
-  its two non-zero faces; singular transforms remain unmeasured), a `Max Angle` over 180 degrees
-  (or `NaN`), a `Scale In Lightmap` of 0 if a renderer appears in a system, and a mesh without
-  normals if present in a system. A renderer that shares a geometry with one of these is refused
-  with it.
+- A non-finite scale anywhere up the hierarchy, a non-finite `Max Angle` (when automatic charts
+  are active, i.e. `+Infinity`), a `Scale In Lightmap` of 0 if a renderer appears in a system,
+  and a mesh without normals if present in a system. A renderer that shares a geometry with one
+  of these is refused with it.
 
 Not measured, and implemented as written above: scale under turned parents that skews it (the
 instance matrix carries the skew), meshes that mix triangles wound with and against their
@@ -892,18 +895,12 @@ is how the Editor's products are made in the measured release, as follows.
   put 118 of the Room's 243 probe coefficients off in `room-base`; with this one 17.
 - Compared with the Editor's clusters: `Room` 336 clusters (312) and 10124 points (10192),
   `RoomAuto` 378 (355) and 10836 points of its renderers but the grid, quad and plane (11456).
-  On each large face plane the number of points within a tenth of the Editor's and the mean
-  direct light of an unshadowed point light over them (what a cluster's direct input is the
-  mean of) within 1.4% (`Room`) and 3.7% (`RoomAuto`, the floor among the shapes) of the
-  Editor's. 194 of the Editor's 312 clusters (`RoomAuto`: 225 of 355) have 90% of their points
-  in one of Unbound's, every one of them of the same renderer, and 184 (207) of those read
-  their bounce from a texel of the Editor's cluster's points (the texel of most points differs
-  between two sets of points). The others join small parts of other planes to a large part
-  beside them (the edge faces of the room's slabs) where Unbound joins small parts of one plane
-  first; grouping small parts over pairs of neighbouring voxels along each axis and then over
-  blocks of 2x2x2 voxels, each with what touches it and faces its half-space, and the rest
-  with a touching cluster of its voxel, matched fewer of the Editor's clusters (172 of 312) and
-  was ruled out. Open, recorded in the tests: the Editor's walls in `RoomAuto` have 5 to 7%
+  Small parts first attach to an edge-sharing coplanar large part (same renderer preferred) before
+  chaining small parts, bringing matched Editor clusters to 226 of 312 on `Room` (218 reading
+  bounce from a texel of the Editor's cluster) and 256 of 355 on `RoomAuto` (up from 194 and 225).
+  On each large face plane the number of points is within a tenth of the Editor's and the mean
+  direct light of an unshadowed point light over them within 1.4% (`Room`) and 3.7% (`RoomAuto`).
+  Open, recorded in the tests: the Editor's walls in `RoomAuto` have 5 to 7%
   more points than in `Room` (where they match Unbound's), the floor among the shapes 6% more
   than Unbound's, and where the Editor leaves out a surface that other geometry covers, it cuts
   it exactly along the covering geometry's outline (the floor under the block), where Unbound
@@ -916,9 +913,11 @@ is how the Editor's products are made in the measured release, as follows.
 
 - **Transport** (`transport.rs`): a texel's light is gathered over its footprint: a grid of
   4x4 positions over the texel within its renderer's triangles gives the ray origins (a texel
-  none of whose positions lies on them, a sliver, its centre), without those the clusters'
-  rule hides (inside other geometry, or in a gap within the renderer's Modelling Tolerance); a
-  texel whose whole footprint is hidden takes what the nearest texel of its chart receives. The
+  none of whose positions lies on them, a sliver, its clipped centroid), pushed off adaptively
+  along the surface normal (scaled by pixel size and clamped against nearby back faces), filtered
+  by a 32-direction hemisphere validity check (requiring at least 90% valid directions and keeping
+  the largest connected origin component). A texel whose whole footprint is hidden takes
+  extrapolated transport iteratively from its 4-connected same-chart neighbours before reduction. The
   Lightmap Parameters' Irradiance Quality (8192) rays, cosine distributed over the hemisphere so
   that each counts the same, each leave an origin of a scrambled order (so that each origin's
   rays cover the hemisphere): one that meets a cluster's front adds its share to that cluster,
@@ -947,28 +946,12 @@ is how the Editor's products are made in the measured release, as follows.
 - Compared with the Editor's: the Room's texels are the Editor's; an outward texel's light is
   the environment's, 0.554 through the cube face it faces and 0.111 through each beside it as
   the Editor's; in the Room the environment's share of a texel is the Editor's to 0.0004 (the
-  median) and the direction its light arrives from to 0.06 degrees (90% within 7), but for 182
-  of the 2160 texels more than 0.05 apart: texels under the block and the panel, and edge
-  texels of thin faces beside a perpendicular one (the end face of the ceiling's slab next to
-  the wall's top takes 0.9 of its light from the environment in the Editor, 0.52 in Unbound;
-  an unresolved hypothesis is that the Editor's ray origins of such texels lie elsewhere than
-  on the texel's own footprint). Lit through the probe's Room cases, the solver over Unbound's
-  clusters and transport puts 75, 143, 254 and 401 of the 5070 values of `room-base`,
-  `-moved`, `-intensity` and `-bounce` outside the comparator's tolerance (median relative
-  error 0.5 to 0.7%; 88 to 506 in the later cases; the median relative error of the
-  environment-only cases from `room-gradient` on is 0.9 to 1.7%: without a budget of references
-  their texels are 0.6 to 0.7% below the Editor's at the median whatever the tree, a residual of
-  the transport, cause open, which the earlier budget over a tree of positions happened to
-  offset). The transport alone is closer: in an earlier
-  local experiment (before the present cluster tree and budget) with the Editor's own cluster
-  geometry (which its precompute keeps outside the project) and Unbound's transport the same
-  cases put 12, 14, 29 and 81 values outside it, so the clusters are most of the difference;
-  what is left of the transport's is the texels next to the emissive panel and behind it and
-  the edge texels above. Ruled out on the way: all of a texel's rays from its centre (more of
-  the values outside the tolerance), each origin taking every 16th ray (its rays all within one
-  wedge of azimuths), a budget that joins the lightest groups first (five times the values
-  outside it of no budget at all), and the order of joins above over a tree of positions alone
-  (205 values of `room-base`). With directional lightmaps (`RoomDirectional`) the
+  median) and the direction its light arrives from to 0.06 degrees (90% within 7), with 113
+  of the 2160 texels more than 0.05 apart (down from 182). Lit through the probe's Room cases,
+  the solver over Unbound's clusters and transport puts 69, 109, 224 and 345 of the 5070 values
+  of `room-base`, `-moved`, `-intensity` and `-bounce` outside the comparator's tolerance (down
+  from 75, 143, 254 and 401; `room-pointoff` probes 37 vs 61, `room-spot` 36 vs 57,
+  `room-directional` 34 vs 58). With directional lightmaps (`RoomDirectional`) the
   directionality is 4.8/255 from the Editor's on average (0.2/255 from the Editor's transport),
   the half Lambert term 2.4/255 above it. In a scene of several systems (`scene.rs`) every
   system's rays (and the hidden-origin tests, the visibility's and the light probes') meet
@@ -1072,8 +1055,8 @@ Tag, and the light probes of its LightProbeGroups (their positions, tetrahedrali
 baked lighting, as the Editor's bake gives a scene without baked global illumination). The
 bake is cached under `LibraryUnbound/RealtimeGI/` ([A scene's bake](#unbounds-precompute));
 nothing is written to the project's files (the Editor writes `LightingData.asset` beside the
-scene). With it the probe's `roombake-base` puts 66 of its 5070 lightmap values outside the
-comparator's tolerance and `roombake-moved` 119 (gated on 4% of them; each renderer compared in
+scene). With it the probe's `roombake-base` puts 57 of its 5070 lightmap values outside the
+comparator's tolerance (1.12%) and `roombake-moved` 91 (1.79%; gated on 4% of them; each renderer compared in
 its own UV space, since where the renderers lie in the atlas is each precompute's choice), and
 everything else (which renderers draw realtime GI, their UVs, the light probes' count, the
 lightmaps mode, the runtime-loaded scene without it) as the Editor's. Said once, not made:
@@ -1108,17 +1091,21 @@ the folder's `.meta`), which the scene names (`Lightmapping.lightingDataAsset`),
 is dirty but not saved (its file unchanged); its renderers have their realtime lightmap index
 at once, and Play mode draws the bake's realtime GI. Unbound does the same with its own
 precompute (`RealtimeGI.BakeInEditMode`, cached as a bake on open is), sending
-`lightingDataUpdated` once, and keeps the bake for the scene for the session (also when Play
-mode loads it again); it writes no lighting data asset (the Editor's binary format with its
-precomputed data is not made: said once, and `lightingDataAsset` stays null); the baked
+`lightingDataUpdated` once, and writes `LightingData.asset` (with `m_EnlightenData` UnityFS
+bundle containing `.caw`, `.ecm`, `.iws.ref`, `.rsc.ref`, `.vis`, and `.rpc.ref` entries,
+`m_EnlightenSceneMapping`, dynamic renderer indices/scale-offsets, and realtime light probe
+sets) beside the scene before `bakeCompleted`, naming it on `Lightmapping.lightingDataAsset` and
+reloading it directly from disk when entering Play mode without re-baking; the baked
 lightmaps and baked probes of a scene with baked global illumination are made and written
 with their lighting data where measured (Q677, `tests/projects/bakedatlas`,
 `tests/projects/bakedbuffers`; the cases not measured are said once and not written: see
 COMPATIBILITY_GAPS), the environment lighting from a sky is made, and baked reflection probes
 are not made (said once). Renderers a
-script added to the scene after it loaded are not baked (named). The records of the asset and
-the Editor's log are reported, not gated. (`unbound test` runs without a graphics device unless
-`--graphics` is given; without one realtime GI is baked but never drawn.) Not measured: several open scenes (Unbound bakes them
+script added to the scene after it loaded are not baked (named). All `LightingData.asset`
+records (`files`, `lightingData`, `eventData`, `play.lightingData`) are gated in
+`script_bake.py check` (31/32 match, 0 differ; only the Editor's denoiser assertion log
+`edit.first.log` is reported). (`unbound test` runs without a graphics device unless
+`--graphics` is given; `script_bake.py` passes `--graphics`.) Not measured: several open scenes (Unbound bakes them
 one by one as they would load), a scene with Editor lighting data baked again (Unbound bakes
 its realtime GI anew; in Edit mode the scene keeps the rest of that data, its baked lightmaps
 and environment, until it loads again, when the script's bake replaces it all), and
@@ -1205,8 +1192,8 @@ measure):
 - Automatic charts: which of the ways of taking the choices the precompute's rounding decides
   that the system's chart mask and clusters cannot tell apart the Editor took (the first is
   drawn, with a warning), more than 256 such ways, renderers sharing a geometry whose layouts
-  differ by the matrix it is made of, a zero or non-finite scale up the hierarchy, and a
-  `Max Angle` over 180 degrees ([Automatic charts](#automatic-charts)).
+  differ by the matrix it is made of, and a non-finite scale up the hierarchy or non-finite
+  `Max Angle` ([Automatic charts](#automatic-charts)).
 - Packing: what giving a region up changes for later charts, the count of the region open to
   the rows above every chart, the order of equal regions made by different placements, and the
   block-search limit ([Realtime lightmap UVs](#realtime-lightmap-uvs)).

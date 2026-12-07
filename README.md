@@ -84,8 +84,8 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     filters, denoising, ambient occlusion, soft and area lights, cookies, directional maps, live
     `Lightmapping.lightingDataAsset` reload; some settings are still refused with a notice
   - [ ] 🚧 Precomputed realtime GI (Enlighten): runtime update, directionality, light probes,
-    environment, automatic charts, URP and gamma support; some cases remain open (see
-    [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
+    environment, automatic charts, from-scratch precompute with `LightingData.asset` writing, URP
+    and gamma support; some cases remain open (see [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
 - [ ] 🚧 **Rendering: scriptable pipelines**
   - [x] SRP core: contexts, culling, renderer lists, render passes
   - [x] URP 17 forward and Forward+, shadows, post-processing, camera stacking
