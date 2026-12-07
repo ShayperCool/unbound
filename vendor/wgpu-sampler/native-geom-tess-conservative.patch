@@ -1,0 +1,1591 @@
+diff --git a/wgpu-core/src/device/global.rs b/wgpu-core/src/device/global.rs
+index 5f9aa25961..c2b7b85e38 100644
+--- a/wgpu-core/src/device/global.rs
++++ b/wgpu-core/src/device/global.rs
+@@ -335,6 +335,20 @@ impl Global {
+             .supports_texture_view_swizzle()
+     }
+ 
++    pub fn device_supports_native_geometry_shaders(&self, device_id: DeviceId) -> bool {
++        self.hub
++            .devices
++            .get(device_id)
++            .supports_native_geometry_shaders()
++    }
++
++    pub fn device_supports_native_tessellation_shaders(&self, device_id: DeviceId) -> bool {
++        self.hub
++            .devices
++            .get(device_id)
++            .supports_native_tessellation_shaders()
++    }
++
+     pub fn device_create_texture(
+         &self,
+         device_id: DeviceId,
+@@ -1433,11 +1447,39 @@ impl Global {
+ 
+         let device = self.hub.devices.get(device_id);
+ 
+-        self.device_create_general_render_pipeline_with_packed(
++        self.device_create_general_render_pipeline_with_options(
+             desc.clone().into(),
+             device,
+             fid,
+             packed_targets,
++            None,
++        )
++    }
++
++    pub fn device_create_render_pipeline_native_stages(
++        &self,
++        device_id: DeviceId,
++        desc: &pipeline::RenderPipelineDescriptor,
++        native_stages: &hal::NativeGraphicsStages,
++        id_in: Option<id::RenderPipelineId>,
++    ) -> (
++        id::RenderPipelineId,
++        Option<pipeline::CreateRenderPipelineError>,
++    ) {
++        profiling::scope!("Device::create_render_pipeline_native_stages");
++
++        let hub = &self.hub;
++
++        let fid = hub.render_pipelines.prepare(id_in);
++
++        let device = self.hub.devices.get(device_id);
++
++        self.device_create_general_render_pipeline_with_options(
++            desc.clone().into(),
++            device,
++            fid,
++            &[],
++            Some(native_stages),
+         )
+     }
+ 
+@@ -1455,20 +1497,22 @@ impl Global {
+         let fid = hub.render_pipelines.prepare(id_in);
+ 
+         let device = self.hub.devices.get(device_id);
+-        self.device_create_general_render_pipeline_with_packed(
++        self.device_create_general_render_pipeline_with_options(
+             desc.clone().into(),
+             device,
+             fid,
+             &[],
++            None,
+         )
+     }
+ 
+-    fn device_create_general_render_pipeline_with_packed(
++    fn device_create_general_render_pipeline_with_options(
+         &self,
+         desc: pipeline::GeneralRenderPipelineDescriptor,
+         device: Arc<crate::device::resource::Device>,
+         fid: crate::registry::FutureId<Arc<pipeline::RenderPipeline>>,
+         packed_targets: &[hal::MetalPackedFormat],
++        native_stages: Option<&hal::NativeGraphicsStages>,
+     ) -> (
+         id::RenderPipelineId,
+         Option<pipeline::CreateRenderPipelineError>,
+@@ -1633,8 +1677,11 @@ impl Global {
+                 cache,
+             };
+ 
+-            let (pipeline, error) =
+-                device.create_render_pipeline_metal_packed(desc, packed_targets);
++            let (pipeline, error) = if let Some(native) = native_stages {
++                device.create_render_pipeline_native_stages(desc, native)
++            } else {
++                device.create_render_pipeline_metal_packed(desc, packed_targets)
++            };
+ 
+             let id = fid.assign(pipeline);
+             api_log!("Device::create_render_pipeline -> {id:?}");
+diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
+index ab566f69ea..f9abf34972 100644
+--- a/wgpu-core/src/device/resource.rs
++++ b/wgpu-core/src/device/resource.rs
+@@ -1409,6 +1409,34 @@ impl Device {
+         false
+     }
+ 
++    pub fn supports_native_geometry_shaders(&self) -> bool {
++        let raw = self.raw().as_any();
++        #[cfg(vulkan)]
++        if let Some(device) = raw.downcast_ref::<hal::vulkan::Device>() {
++            return device.supports_geometry_shaders();
++        }
++        #[cfg(gles)]
++        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
++            return device.supports_geometry_shaders();
++        }
++        let _ = raw;
++        false
++    }
++
++    pub fn supports_native_tessellation_shaders(&self) -> bool {
++        let raw = self.raw().as_any();
++        #[cfg(vulkan)]
++        if let Some(device) = raw.downcast_ref::<hal::vulkan::Device>() {
++            return device.supports_tessellation_shaders();
++        }
++        #[cfg(gles)]
++        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
++            return device.supports_tessellation_shaders();
++        }
++        let _ = raw;
++        false
++    }
++
+     fn create_texture_inner(
+         self: &Arc<Self>,
+         desc: &resource::TextureDescriptor,
+@@ -4375,14 +4403,40 @@ impl Device {
+         Arc<pipeline::RenderPipeline>,
+         Option<pipeline::CreateRenderPipelineError>,
+     ) {
+-        let (render_pipeline, error) =
+-            match self.create_render_pipeline_inner_with_packed(desc.clone(), packed_targets) {
+-                Ok(pipeline) => (pipeline, None),
+-                Err(e) => (
+-                    pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
+-                    Some(e),
+-                ),
+-            };
++        self.create_render_pipeline_with_options(desc, packed_targets, None)
++    }
++
++    pub fn create_render_pipeline_native_stages(
++        self: &Arc<Self>,
++        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
++        native_stages: &hal::NativeGraphicsStages,
++    ) -> (
++        Arc<pipeline::RenderPipeline>,
++        Option<pipeline::CreateRenderPipelineError>,
++    ) {
++        self.create_render_pipeline_with_options(desc, &[], Some(native_stages))
++    }
++
++    fn create_render_pipeline_with_options(
++        self: &Arc<Self>,
++        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
++        packed_targets: &[hal::MetalPackedFormat],
++        native_stages: Option<&hal::NativeGraphicsStages>,
++    ) -> (
++        Arc<pipeline::RenderPipeline>,
++        Option<pipeline::CreateRenderPipelineError>,
++    ) {
++        let (render_pipeline, error) = match self.create_render_pipeline_inner_with_options(
++            desc.clone(),
++            packed_targets,
++            native_stages,
++        ) {
++            Ok(pipeline) => (pipeline, None),
++            Err(e) => (
++                pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
++                Some(e),
++            ),
++        };
+         #[cfg(feature = "trace")]
+         if let Some(ref mut trace) = *self.trace.lock() {
+             use crate::device::trace::IntoTrace;
+@@ -4398,13 +4452,14 @@ impl Device {
+         self: &Arc<Self>,
+         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
+-        self.create_render_pipeline_inner_with_packed(desc, &[])
++        self.create_render_pipeline_inner_with_options(desc, &[], None)
+     }
+ 
+-    fn create_render_pipeline_inner_with_packed(
++    fn create_render_pipeline_inner_with_options(
+         self: &Arc<Self>,
+         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+         packed_targets: &[hal::MetalPackedFormat],
++        native_stages: Option<&hal::NativeGraphicsStages>,
+     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
+         use wgt::TextureFormatFeatureFlags as Tfff;
+ 
+@@ -4854,20 +4909,22 @@ impl Device {
+                         )
+                         .map_err(stage_err)?;
+ 
+-                    if let Some(interface) = vertex_shader_module.interface.interface() {
+-                        immediate_slots_required |= interface
+-                            .immediate_slots_required(stage.to_naga(), &_vertex_entry_point_name);
+-                        io = interface
+-                            .check_stage(
+-                                &mut binding_layout_source,
+-                                &mut shader_binding_sizes,
+-                                &_vertex_entry_point_name,
+-                                stage,
+-                                io,
+-                                Some(desc.primitive.topology),
+-                            )
+-                            .map_err(stage_err)?;
+-                        validated_stages |= stage_bit;
++                    if native_stages.is_none() {
++                        if let Some(interface) = vertex_shader_module.interface.interface() {
++                            immediate_slots_required |= interface
++                                .immediate_slots_required(stage.to_naga(), &_vertex_entry_point_name);
++                            io = interface
++                                .check_stage(
++                                    &mut binding_layout_source,
++                                    &mut shader_binding_sizes,
++                                    &_vertex_entry_point_name,
++                                    stage,
++                                    io,
++                                    Some(desc.primitive.topology),
++                                )
++                                .map_err(stage_err)?;
++                            validated_stages |= stage_bit;
++                        }
+                     }
+                     Some(hal::ProgrammableStage {
+                         module: vertex_shader_module.raw(),
+@@ -4998,20 +5055,22 @@ impl Device {
+                     )
+                     .map_err(stage_err)?;
+ 
+-                if let Some(interface) = shader_module.interface.interface() {
+-                    immediate_slots_required |= interface
+-                        .immediate_slots_required(stage.to_naga(), &fragment_entry_point_name);
+-                    io = interface
+-                        .check_stage(
+-                            &mut binding_layout_source,
+-                            &mut shader_binding_sizes,
+-                            &fragment_entry_point_name,
+-                            stage,
+-                            io,
+-                            Some(desc.primitive.topology),
+-                        )
+-                        .map_err(stage_err)?;
+-                    validated_stages |= stage_bit;
++                if native_stages.is_none() {
++                    if let Some(interface) = shader_module.interface.interface() {
++                        immediate_slots_required |= interface
++                            .immediate_slots_required(stage.to_naga(), &fragment_entry_point_name);
++                        io = interface
++                            .check_stage(
++                                &mut binding_layout_source,
++                                &mut shader_binding_sizes,
++                                &fragment_entry_point_name,
++                                stage,
++                                io,
++                                Some(desc.primitive.topology),
++                            )
++                            .map_err(stage_err)?;
++                        validated_stages |= stage_bit;
++                    }
+                 }
+ 
+                 Some(hal::ProgrammableStage {
+@@ -5184,7 +5243,42 @@ impl Device {
+             let has_packed = packed_targets
+                 .iter()
+                 .any(|&p| p != hal::MetalPackedFormat::None);
+-            let create_result = if has_packed {
++            let create_result = if let Some(native) = native_stages {
++                let raw_any = self.raw().as_any();
++                #[cfg(vulkan)]
++                let vk_res = raw_any
++                    .downcast_ref::<hal::vulkan::Device>()
++                    .map(|vulkan| unsafe {
++                        vulkan.create_native_stages_render_pipeline(&pipeline_desc, native)
++                    });
++                #[cfg(not(vulkan))]
++                let vk_res: Option<Result<_, _>> = None;
++
++                if let Some(res) = vk_res {
++                    res
++                } else {
++                    #[cfg(gles)]
++                    let gl_res = raw_any
++                        .downcast_ref::<hal::gles::Device>()
++                        .map(|gles| unsafe {
++                            gles.create_native_stages_render_pipeline(&pipeline_desc, native)
++                        });
++                    #[cfg(not(gles))]
++                    let gl_res: Option<Result<_, _>> = None;
++
++                    if let Some(res) = gl_res {
++                        res
++                    } else {
++                        let _ = (raw_any, native);
++                        return Err(pipeline::CreateRenderPipelineError::Internal {
++                            stage: wgt::ShaderStages::VERTEX,
++                            error:
++                                "native multi-stage render pipeline requires Vulkan or OpenGL Core"
++                                    .into(),
++                        });
++                    }
++                }
++            } else if has_packed {
+                 #[cfg(metal)]
+                 {
+                     let Some(metal) = self.raw().as_any().downcast_ref::<hal::metal::Device>()
+diff --git a/wgpu-core/src/lib.rs b/wgpu-core/src/lib.rs
+index e33c418cb1..ad1d185d9f 100644
+--- a/wgpu-core/src/lib.rs
++++ b/wgpu-core/src/lib.rs
+@@ -107,8 +107,7 @@ pub mod validation;
+ pub use validation::{map_storage_format_from_naga, map_storage_format_to_naga};
+ 
+ pub use hal::{api, MAX_BIND_GROUPS, MAX_COLOR_ATTACHMENTS, MAX_VERTEX_BUFFERS};
+-pub use hal::MetalPackedFormat;
+-pub use hal::TextureViewSwizzle;
++pub use hal::{MetalPackedFormat, NativeGraphicsStages, NativeSpirvStage, TextureViewSwizzle};
+ pub use naga;
+ 
+ use alloc::{
+diff --git a/wgpu-hal/src/gles/adapter.rs b/wgpu-hal/src/gles/adapter.rs
+index 9337cc6ff1..087d99407a 100644
+--- a/wgpu-hal/src/gles/adapter.rs
++++ b/wgpu-hal/src/gles/adapter.rs
+@@ -675,6 +675,23 @@ impl super::Adapter {
+         if es_ver.is_none() {
+             features |= wgt::Features::POLYGON_MODE_LINE | wgt::Features::POLYGON_MODE_POINT;
+         }
++        // Unbound: conservative rasterization on desktop OpenGL (`GL_NV_conservative_raster` or
++        // `GL_INTEL_conservative_rasterization`).
++        let conservative_raster_enum = if full_ver.is_some() {
++            if extensions.contains("GL_NV_conservative_raster") {
++                Some(0x9346u32)
++            } else if extensions.contains("GL_INTEL_conservative_rasterization") {
++                Some(0x83FEu32)
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        features.set(
++            wgt::Features::CONSERVATIVE_RASTERIZATION,
++            conservative_raster_enum.is_some(),
++        );
+ 
+         // We *might* be able to emulate bgra8unorm-storage but currently don't attempt to.
+ 
+@@ -738,6 +755,49 @@ impl super::Adapter {
+         .map(|f| unsafe { core::mem::transmute::<extern "system" fn(), super::TextureViewFn>(f) });
+         #[cfg(any(windows, webgl))]
+         let texture_view: Option<super::TextureViewFn> = None;
++        // Unbound: `GL_ARB_gl_spirv` (`glShaderBinary`, `glSpecializeShader`) and tessellation
++        // patch count (`glPatchParameteri`) for desktop OpenGL geometry/tessellation pipelines.
++        #[cfg(not(any(windows, webgl)))]
++        let (shader_binary, specialize_shader, patch_parameter_i) = {
++            let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
++                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
++            let shader_binary = has_spirv
++                .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
++                .flatten()
++                .map(|f| unsafe {
++                    core::mem::transmute::<extern "system" fn(), super::ShaderBinaryFn>(f)
++                });
++            let specialize_shader = has_spirv
++                .then(|| {
++                    context
++                        .egl_instance()?
++                        .get_proc_address("glSpecializeShader")
++                        .or_else(|| {
++                            context
++                                .egl_instance()?
++                                .get_proc_address("glSpecializeShaderARB")
++                        })
++                })
++                .flatten()
++                .map(|f| unsafe {
++                    core::mem::transmute::<extern "system" fn(), super::SpecializeShaderFn>(f)
++                });
++            let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
++                || extensions.contains("GL_ARB_tessellation_shader");
++            let patch_parameter_i = has_tess
++                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
++                .flatten()
++                .map(|f| unsafe {
++                    core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
++                });
++            (shader_binary, specialize_shader, patch_parameter_i)
++        };
++        #[cfg(any(windows, webgl))]
++        let (shader_binary, specialize_shader, patch_parameter_i): (
++            Option<super::ShaderBinaryFn>,
++            Option<super::SpecializeShaderFn>,
++            Option<super::PatchParameterIFn>,
++        ) = (None, None, None);
+         downlevel_flags.set(wgt::DownlevelFlags::VIEW_FORMATS, texture_view.is_some());
+         // Unbound: desktop OpenGL's image formats (4.2 or `GL_ARB_shader_image_load_store`): more
+         // than OpenGL ES 3.1's.
+@@ -1053,6 +1113,10 @@ impl super::Adapter {
+                     snorm8_renderable,
+                     max_lod_bias,
+                     sampler_mirror_clamp,
++                    conservative_raster_enum,
++                    shader_binary,
++                    specialize_shader,
++                    patch_parameter_i,
+                 }),
+             },
+             info: Self::make_info(vendor, renderer, version),
+diff --git a/wgpu-hal/src/gles/command.rs b/wgpu-hal/src/gles/command.rs
+index 427551cec8..bd80f9540b 100644
+--- a/wgpu-hal/src/gles/command.rs
++++ b/wgpu-hal/src/gles/command.rs
+@@ -40,6 +40,7 @@ pub(super) struct State {
+     current_immediates_data: [u32; super::MAX_IMMEDIATES],
+     end_of_pass_timestamp: Option<glow::Query>,
+     clip_distance_count: u32,
++    patch_vertices: u32,
+ }
+ 
+ impl Default for State {
+@@ -69,6 +70,7 @@ impl Default for State {
+             current_immediates_data: [0; super::MAX_IMMEDIATES],
+             end_of_pass_timestamp: Default::default(),
+             clip_distance_count: Default::default(),
++            patch_vertices: 0,
+         }
+     }
+ }
+@@ -512,6 +514,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         self.state.render_size = desc.extent;
+         self.state.resolve_attachments.clear();
+         self.state.invalidate_attachments.clear();
++        self.state.primitive.conservative = false;
+         if let Some(label) = desc.label {
+             let range = self.cmd_buffer.add_marker(label);
+             self.cmd_buffer.commands.push(C::PushDebugGroup(range));
+@@ -870,7 +873,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     }
+ 
+     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
+-        self.state.topology = conv::map_primitive_topology(pipeline.primitive.topology);
++        if pipeline.patch_control_points > 0 {
++            // GL_PATCHES (0x000E) with glPatchParameteri(GL_PATCH_VERTICES, n).
++            self.state.topology = 0x000E;
++            if self.state.patch_vertices != pipeline.patch_control_points {
++                self.state.patch_vertices = pipeline.patch_control_points;
++                self.cmd_buffer
++                    .commands
++                    .push(C::SetPatchVertices(pipeline.patch_control_points));
++            }
++        } else {
++            self.state.topology = conv::map_primitive_topology(pipeline.primitive.topology);
++        }
+ 
+         if self
+             .private_caps
+diff --git a/wgpu-hal/src/gles/conv.rs b/wgpu-hal/src/gles/conv.rs
+index ad2dac3bba..df947f62b4 100644
+--- a/wgpu-hal/src/gles/conv.rs
++++ b/wgpu-hal/src/gles/conv.rs
+@@ -313,6 +313,7 @@ pub(super) fn map_primitive_state(state: &wgt::PrimitiveState) -> super::Primiti
+             wgt::PolygonMode::Line => glow::LINE,
+             wgt::PolygonMode::Point => glow::POINT,
+         },
++        conservative: state.conservative,
+     }
+ }
+ 
+diff --git a/wgpu-hal/src/gles/device.rs b/wgpu-hal/src/gles/device.rs
+index dd002336a3..61a87109d1 100644
+--- a/wgpu-hal/src/gles/device.rs
++++ b/wgpu-hal/src/gles/device.rs
+@@ -644,6 +644,297 @@ impl super::Device {
+             first_instance_location,
+             immediates_descs: uniforms,
+             clip_distance_count,
++            cached: true,
++        }))
++    }
++
++    /// Unbound: whether this desktop OpenGL context supports native SPIR-V geometry shaders
++    /// (`GL_ARB_gl_spirv`).
++    pub fn supports_geometry_shaders(&self) -> bool {
++        !self.shared.es
++            && self.shared.shader_binary.is_some()
++            && self.shared.specialize_shader.is_some()
++    }
++
++    /// Unbound: whether this desktop OpenGL context supports native SPIR-V tessellation shaders
++    /// (`GL_ARB_gl_spirv` + `glPatchParameteri`).
++    pub fn supports_tessellation_shaders(&self) -> bool {
++        self.supports_geometry_shaders() && self.shared.patch_parameter_i.is_some()
++    }
++
++    /// Unbound: creates an OpenGL Core render pipeline from pre-compiled OpenGL 4.5 SPIR-V stages
++    /// (VS + optional HS/DS/GS + optional FS) using `GL_ARB_gl_spirv`.
++    pub unsafe fn create_native_stages_render_pipeline(
++        &self,
++        desc: &crate::RenderPipelineDescriptor<
++            dyn crate::DynPipelineLayout,
++            dyn crate::DynShaderModule,
++            dyn crate::DynPipelineCache,
++        >,
++        native: &crate::NativeGraphicsStages,
++    ) -> Result<alloc::boxed::Box<dyn crate::DynRenderPipeline>, crate::PipelineError> {
++        const GL_SHADER_BINARY_FORMAT_SPIR_V: u32 = 0x9551;
++        const GL_GEOMETRY_SHADER: u32 = 0x8DD9;
++        const GL_TESS_EVALUATION_SHADER: u32 = 0x8E87;
++        const GL_TESS_CONTROL_SHADER: u32 = 0x8E88;
++
++        let layout = desc
++            .layout
++            .as_any()
++            .downcast_ref::<super::PipelineLayout>()
++            .expect("pipeline layout is not an OpenGL pipeline layout");
++
++        let (Some(shader_binary), Some(specialize_shader)) =
++            (self.shared.shader_binary, self.shared.specialize_shader)
++        else {
++            return Err(crate::PipelineError::Linkage(
++                wgt::ShaderStages::VERTEX,
++                "OpenGL context does not support GL_ARB_gl_spirv".into(),
++            ));
++        };
++        if native.patch_control_points > 0 && self.shared.patch_parameter_i.is_none() {
++            return Err(crate::PipelineError::Linkage(
++                wgt::ShaderStages::VERTEX,
++                "OpenGL context does not support tessellation shaders".into(),
++            ));
++        }
++
++        let (_, vertex_buffers) = match &desc.vertex_processor {
++            crate::VertexProcessor::Standard {
++                vertex_buffers,
++                ref vertex_stage,
++            } => (vertex_stage, vertex_buffers),
++            crate::VertexProcessor::Mesh { .. } => unreachable!(),
++        };
++
++        let gl = &self.shared.context.lock();
++        let program = unsafe { gl.create_program() }.unwrap();
++        #[cfg(native)]
++        if let Some(label) = desc.label {
++            if self
++                .shared
++                .private_caps
++                .contains(PrivateCapabilities::DEBUG_FNS)
++            {
++                let name = program.0.get();
++                unsafe { gl.object_label(glow::PROGRAM, name, Some(label)) };
++            }
++        }
++
++        let compile_spirv_stage = |target: u32,
++                                   stage: &crate::NativeSpirvStage,
++                                   err_stage: wgt::ShaderStages|
++         -> Result<glow::Shader, crate::PipelineError> {
++            let mut words = stage.words.clone();
++            for &(word_idx, group, binding) in &stage.gl_binding_remaps {
++                let slot = layout
++                    .group_infos
++                    .get(group as usize)
++                    .and_then(|g| g.as_ref())
++                    .and_then(|g| g.binding_to_slot.get(binding as usize))
++                    .copied()
++                    .filter(|&s| s != !0)
++                    .ok_or_else(|| {
++                        crate::PipelineError::Linkage(
++                            err_stage,
++                            alloc::format!(
++                                "missing OpenGL binding slot for group {group} binding {binding}"
++                            ),
++                        )
++                    })?;
++                if word_idx < words.len() {
++                    words[word_idx] = u32::from(slot);
++                }
++            }
++            let raw = unsafe { gl.create_shader(target) }.map_err(|e| {
++                crate::PipelineError::Linkage(err_stage, alloc::format!("glCreateShader: {e}"))
++            })?;
++            let id = raw.0.get();
++            let byte_len = (words.len() * 4) as i32;
++            unsafe {
++                shader_binary(
++                    1,
++                    &id,
++                    GL_SHADER_BINARY_FORMAT_SPIR_V,
++                    words.as_ptr().cast(),
++                    byte_len,
++                );
++            }
++            let entry_c = alloc::ffi::CString::new(stage.entry_point.as_str()).map_err(|e| {
++                unsafe { gl.delete_shader(raw) };
++                crate::PipelineError::Linkage(err_stage, alloc::format!("entry point: {e}"))
++            })?;
++            unsafe {
++                specialize_shader(
++                    id,
++                    entry_c.as_ptr(),
++                    0,
++                    ptr::null(),
++                    ptr::null(),
++                );
++            }
++            let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
++            let msg = unsafe { gl.get_shader_info_log(raw) };
++            if !compiled_ok {
++                unsafe { gl.delete_shader(raw) };
++                return Err(crate::PipelineError::Linkage(err_stage, msg));
++            }
++            Ok(raw)
++        };
++
++        let mut shaders: ArrayVec<glow::Shader, 5> = ArrayVec::new();
++        let stage_specs: [(u32, Option<&crate::NativeSpirvStage>, wgt::ShaderStages); 5] = [
++            (
++                glow::VERTEX_SHADER,
++                Some(&native.vertex),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                GL_TESS_CONTROL_SHADER,
++                native.hull.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                GL_TESS_EVALUATION_SHADER,
++                native.domain.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                GL_GEOMETRY_SHADER,
++                native.geometry.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                glow::FRAGMENT_SHADER,
++                native.fragment.as_ref(),
++                wgt::ShaderStages::FRAGMENT,
++            ),
++        ];
++        for (target, maybe_stage, err_stage) in stage_specs {
++            let Some(stage) = maybe_stage else {
++                continue;
++            };
++            match compile_spirv_stage(target, stage, err_stage) {
++                Ok(s) => shaders.push(s),
++                Err(e) => {
++                    for s in shaders {
++                        unsafe { gl.delete_shader(s) };
++                    }
++                    unsafe { gl.delete_program(program) };
++                    return Err(e);
++                }
++            }
++        }
++        for &s in &shaders {
++            unsafe { gl.attach_shader(program, s) };
++        }
++        unsafe { gl.link_program(program) };
++        for s in shaders {
++            unsafe { gl.delete_shader(s) };
++        }
++        let linked_ok = unsafe { gl.get_program_link_status(program) };
++        let msg = unsafe { gl.get_program_info_log(program) };
++        if !linked_ok {
++            unsafe { gl.delete_program(program) };
++            return Err(crate::PipelineError::Linkage(
++                wgt::ShaderStages::VERTEX_FRAGMENT,
++                msg,
++            ));
++        }
++
++        let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
++        for &(tg, tb, sg, sb) in &native.gl_sampler_pairs {
++            if let (Some(ts), Some(ss)) = (
++                layout
++                    .group_infos
++                    .get(tg as usize)
++                    .and_then(|g| g.as_ref())
++                    .and_then(|g| g.binding_to_slot.get(tb as usize))
++                    .copied()
++                    .filter(|&s| s != !0),
++                layout
++                    .group_infos
++                    .get(sg as usize)
++                    .and_then(|g| g.as_ref())
++                    .and_then(|g| g.binding_to_slot.get(sb as usize))
++                    .copied()
++                    .filter(|&s| s != !0),
++            ) {
++                if (ts as usize) < sampler_map.len() {
++                    sampler_map[ts as usize] = Some(ss);
++                }
++            }
++        }
++
++        let inner = Arc::new(super::PipelineInner {
++            program,
++            sampler_map,
++            first_instance_location: None,
++            immediates_descs: ArrayVec::new(),
++            clip_distance_count: 0,
++            cached: false,
++        });
++
++        let (vertex_buffers, vertex_attributes) = {
++            let mut buffers = Vec::new();
++            let mut attributes = Vec::new();
++            for (index, vb_layout) in vertex_buffers.iter().enumerate() {
++                let vb_desc = if let Some(vb_layout) = vb_layout {
++                    for vat in vb_layout.attributes.iter() {
++                        let format_desc = conv::describe_vertex_format(vat.format);
++                        attributes.push(super::AttributeDesc {
++                            location: vat.shader_location,
++                            offset: vat.offset as u32,
++                            buffer_index: index as u32,
++                            format_desc,
++                        });
++                    }
++                    Some(super::VertexBufferDesc {
++                        step: vb_layout.step_mode,
++                        stride: vb_layout.array_stride as u32,
++                    })
++                } else {
++                    None
++                };
++                buffers.push(vb_desc);
++            }
++            (buffers.into_boxed_slice(), attributes.into_boxed_slice())
++        };
++
++        let color_targets = {
++            let mut targets = Vec::new();
++            for ct in desc.color_targets.iter().filter_map(|at| at.as_ref()) {
++                targets.push(super::ColorTargetDesc {
++                    mask: ct.write_mask,
++                    blend: ct.blend.as_ref().map(conv::map_blend),
++                });
++            }
++            targets.into_boxed_slice()
++        };
++
++        self.counters.render_pipelines.add(1);
++
++        Ok(alloc::boxed::Box::new(super::RenderPipeline {
++            inner,
++            primitive: desc.primitive,
++            vertex_buffers,
++            vertex_attributes,
++            color_targets,
++            depth: desc.depth_stencil.as_ref().map(|ds| super::DepthState {
++                function: conv::map_compare_func(ds.depth_compare.unwrap_or_default()),
++                mask: ds.depth_write_enabled.unwrap_or_default(),
++            }),
++            depth_bias: desc
++                .depth_stencil
++                .as_ref()
++                .map(|ds| ds.bias)
++                .unwrap_or_default(),
++            stencil: desc
++                .depth_stencil
++                .as_ref()
++                .map(|ds| conv::map_stencil(&ds.stencil)),
++            alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
++            patch_control_points: native.patch_control_points,
+         }))
+     }
+ }
+@@ -1725,15 +2016,14 @@ impl crate::Device for super::Device {
+                 .as_ref()
+                 .map(|ds| conv::map_stencil(&ds.stencil)),
+             alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
++            patch_control_points: 0,
+         })
+     }
+ 
+     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
+         // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache`
+-        // This is safe to assume as long as:
+-        // - `RenderPipeline` can't be cloned
+-        // - The only place that we can get a new reference is during `program_cache.lock()`
+-        if Arc::strong_count(&pipeline.inner) == 2 {
++        // (or 1 strong reference for uncached native SPIR-V pipelines).
++        if pipeline.inner.cached && Arc::strong_count(&pipeline.inner) == 2 {
+             let gl = &self.shared.context.lock();
+             let mut program_cache = self.shared.program_cache.lock();
+             program_cache.retain(|_, v| match *v {
+@@ -1741,6 +2031,9 @@ impl crate::Device for super::Device {
+                 Err(_) => false,
+             });
+             unsafe { gl.delete_program(pipeline.inner.program) };
++        } else if !pipeline.inner.cached && Arc::strong_count(&pipeline.inner) == 1 {
++            let gl = &self.shared.context.lock();
++            unsafe { gl.delete_program(pipeline.inner.program) };
+         }
+ 
+         self.counters.render_pipelines.sub(1);
+diff --git a/wgpu-hal/src/gles/mod.rs b/wgpu-hal/src/gles/mod.rs
+index 6a2e82fc16..078fbd10ed 100644
+--- a/wgpu-hal/src/gles/mod.rs
++++ b/wgpu-hal/src/gles/mod.rs
+@@ -319,11 +319,28 @@ struct AdapterShared {
+     max_lod_bias: Option<f32>,
+     /// Native mirror-once wrapping, checked once for this context.
+     sampler_mirror_clamp: bool,
++    /// Unbound: desktop OpenGL conservative rasterization enable enum (`GL_CONSERVATIVE_RASTERIZATION_NV`
++    /// or `GL_CONSERVATIVE_RASTERIZATION_INTEL`), when exposed by the context.
++    conservative_raster_enum: Option<u32>,
++    /// Unbound: `glShaderBinary` (desktop OpenGL 4.1 / `GL_ARB_gl_spirv`).
++    shader_binary: Option<ShaderBinaryFn>,
++    /// Unbound: `glSpecializeShader` (desktop OpenGL 4.6 / `GL_ARB_gl_spirv`).
++    specialize_shader: Option<SpecializeShaderFn>,
++    /// Unbound: `glPatchParameteri` (desktop OpenGL 4.0 / `GL_ARB_tessellation_shader`).
++    patch_parameter_i: Option<PatchParameterIFn>,
+ }
+ 
+ /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
+ /// minlayer, numlayers)`.
+ type TextureViewFn = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
++/// Unbound: `glShaderBinary(count, shaders, binaryFormat, binary, length)`.
++type ShaderBinaryFn =
++    unsafe extern "system" fn(i32, *const u32, u32, *const core::ffi::c_void, i32);
++/// Unbound: `glSpecializeShader(shader, pEntryPoint, numSpecializationConstants, pConstantIndex, pConstantValue)`.
++type SpecializeShaderFn =
++    unsafe extern "system" fn(u32, *const core::ffi::c_char, u32, *const u32, *const u32);
++/// Unbound: `glPatchParameteri(pname, value)`.
++type PatchParameterIFn = unsafe extern "system" fn(u32, i32);
+ 
+ impl fmt::Debug for AdapterShared {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+@@ -344,6 +361,10 @@ impl fmt::Debug for AdapterShared {
+             snorm8_renderable: _,
+             max_lod_bias: _,
+             sampler_mirror_clamp: _,
++            conservative_raster_enum: _,
++            shader_binary: _,
++            specialize_shader: _,
++            patch_parameter_i: _,
+             max_msaa_samples,
+         } = self;
+         f.debug_struct("AdapterShared")
+@@ -783,6 +804,9 @@ struct PipelineInner {
+     first_instance_location: Option<glow::UniformLocation>,
+     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
+     clip_distance_count: u32,
++    /// Unbound: true for programs kept in `AdapterShared::program_cache`, false for native SPIR-V
++    /// multi-stage programs owned directly by the pipeline.
++    cached: bool,
+ }
+ 
+ #[cfg(send_sync)]
+@@ -843,6 +867,8 @@ pub struct RenderPipeline {
+     depth_bias: wgt::DepthBiasState,
+     stencil: Option<StencilState>,
+     alpha_to_coverage_enabled: bool,
++    /// Unbound: input patch vertex count when tessellation stages are active (0 otherwise).
++    patch_control_points: u32,
+ }
+ 
+ impl crate::DynRenderPipeline for RenderPipeline {}
+@@ -933,6 +959,7 @@ struct PrimitiveState {
+     cull_face: u32,
+     unclipped_depth: bool,
+     polygon_mode: u32,
++    conservative: bool,
+ }
+ 
+ type InvalidatedAttachments = ArrayVec<u32, { crate::MAX_COLOR_ATTACHMENTS + 2 }>;
+@@ -1022,6 +1049,7 @@ enum Command {
+         copy: crate::BufferTextureCopy,
+     },
+     SetIndexBuffer(glow::Buffer),
++    SetPatchVertices(u32),
+     BeginQuery(glow::Query, BindTarget),
+     EndQuery(BindTarget),
+     TimestampQuery(glow::Query),
+diff --git a/wgpu-hal/src/gles/queue.rs b/wgpu-hal/src/gles/queue.rs
+index 0aedcd5f24..51a63fc3ba 100644
+--- a/wgpu-hal/src/gles/queue.rs
++++ b/wgpu-hal/src/gles/queue.rs
+@@ -1182,6 +1182,9 @@ impl super::Queue {
+                 unsafe { gl.disable(glow::DEPTH_TEST) };
+                 unsafe { gl.disable(glow::STENCIL_TEST) };
+                 unsafe { gl.disable(glow::SCISSOR_TEST) };
++                if let Some(cr_enum) = self.shared.conservative_raster_enum {
++                    unsafe { gl.disable(cr_enum) };
++                }
+             }
+             C::BindAttachment {
+                 attachment,
+@@ -1521,6 +1524,19 @@ impl super::Queue {
+                 if self.features.contains(wgt::Features::POLYGON_MODE_LINE) {
+                     unsafe { gl.polygon_mode(glow::FRONT_AND_BACK, state.polygon_mode) };
+                 }
++                if let Some(cr_enum) = self.shared.conservative_raster_enum {
++                    if state.conservative {
++                        unsafe { gl.enable(cr_enum) };
++                    } else {
++                        unsafe { gl.disable(cr_enum) };
++                    }
++                }
++            }
++            C::SetPatchVertices(count) => {
++                if let Some(patch_parameter_i) = self.shared.patch_parameter_i {
++                    // GL_PATCH_VERTICES = 0x8E72
++                    unsafe { patch_parameter_i(0x8E72, count as i32) };
++                }
+             }
+             C::SetBlendConstant(c) => {
+                 unsafe { gl.blend_color(c[0], c[1], c[2], c[3]) };
+diff --git a/wgpu-hal/src/lib.rs b/wgpu-hal/src/lib.rs
+index 4ef5db57f2..6b0ac58e1e 100644
+--- a/wgpu-hal/src/lib.rs
++++ b/wgpu-hal/src/lib.rs
+@@ -3111,3 +3111,31 @@ pub enum TextureViewSwizzle {
+     /// Maps single-channel `R8Unorm` storage to `(0, 0, 0, R)` when sampled.
+     AlphaFromRed = 1,
+ }
++
++/// A single SPIR-V shader stage passed directly to a desktop native backend (Vulkan or desktop
++/// OpenGL with `GL_ARB_gl_spirv`).
++#[derive(Clone, Debug)]
++pub struct NativeSpirvStage {
++    pub words: Vec<u32>,
++    pub entry_point: String,
++    /// OpenGL-only (`GL_ARB_gl_spirv`): `(word_index, group, binding)` of every `OpDecorate <id>
++    /// Binding <n>` word in `words` to remap onto the OpenGL pipeline layout's flat resource slot.
++    pub gl_binding_remaps: Vec<(usize, u32, u32)>,
++}
++
++/// Multi-stage native graphics shader stages (VS + optional HS/DS/GS + optional FS) for
++/// `Device::create_render_pipeline_native_stages`.
++#[derive(Clone, Debug)]
++pub struct NativeGraphicsStages {
++    pub vertex: NativeSpirvStage,
++    pub hull: Option<NativeSpirvStage>,
++    pub domain: Option<NativeSpirvStage>,
++    pub geometry: Option<NativeSpirvStage>,
++    pub fragment: Option<NativeSpirvStage>,
++    /// Input patch control point count when tessellation stages (`hull` + `domain`) are active;
++    /// 0 for non-tessellated pipelines.
++    pub patch_control_points: u32,
++    /// OpenGL-only: `(tex_group, tex_binding, samp_group, samp_binding)` pairs to populate
++    /// `sampler_map[tex_slot] = Some(samp_slot)`.
++    pub gl_sampler_pairs: Vec<(u32, u32, u32, u32)>,
++}
+diff --git a/wgpu-hal/src/vulkan/adapter.rs b/wgpu-hal/src/vulkan/adapter.rs
+index f3e19462f8..73b83dc051 100644
+--- a/wgpu-hal/src/vulkan/adapter.rs
++++ b/wgpu-hal/src/vulkan/adapter.rs
+@@ -361,7 +361,11 @@ impl PhysicalDeviceFeatures {
+                 .shader_int64(requested_features.contains(wgt::Features::SHADER_INT64))
+                 .shader_int16(requested_features.contains(wgt::Features::SHADER_I16))
+                 //.shader_resource_residency(requested_features.contains(wgt::Features::SHADER_RESOURCE_RESIDENCY))
+-                .geometry_shader(requested_features.contains(wgt::Features::PRIMITIVE_INDEX))
++                .geometry_shader(
++                    requested_features.contains(wgt::Features::PRIMITIVE_INDEX)
++                        || phd_features.core.geometry_shader != 0,
++                )
++                .tessellation_shader(phd_features.core.tessellation_shader != 0)
+                 .depth_clamp(requested_features.contains(wgt::Features::DEPTH_CLIP_CONTROL))
+                 .dual_src_blend(requested_features.contains(wgt::Features::DUAL_SOURCE_BLENDING)),
+             descriptor_indexing: if requested_features.intersects(INDEXING_FEATURES) {
+@@ -2465,6 +2469,8 @@ impl super::Instance {
+                 .unwrap_or(0),
+             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
+             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
++            geometry_shader: phd_features.core.geometry_shader != 0,
++            tessellation_shader: phd_features.core.tessellation_shader != 0,
+         };
+         let capabilities = crate::Capabilities {
+             limits: phd_capabilities.to_wgpu_limits(),
+diff --git a/wgpu-hal/src/vulkan/device.rs b/wgpu-hal/src/vulkan/device.rs
+index 2147ff69b6..5b46fd600f 100644
+--- a/wgpu-hal/src/vulkan/device.rs
++++ b/wgpu-hal/src/vulkan/device.rs
+@@ -951,6 +951,369 @@ impl super::Device {
+         })
+     }
+ 
++    /// Unbound: whether this Vulkan device has `geometryShader` enabled.
++    pub fn supports_geometry_shaders(&self) -> bool {
++        self.shared.private_caps.geometry_shader
++    }
++
++    /// Unbound: whether this Vulkan device has `tessellationShader` enabled.
++    pub fn supports_tessellation_shaders(&self) -> bool {
++        self.shared.private_caps.tessellation_shader
++    }
++
++    /// Unbound: creates a Vulkan render pipeline from pre-compiled Vulkan SPIR-V stages
++    /// (VS + optional HS/DS/GS + optional FS) with optional tessellation `patch_control_points`.
++    pub unsafe fn create_native_stages_render_pipeline(
++        &self,
++        desc: &crate::RenderPipelineDescriptor<
++            dyn crate::DynPipelineLayout,
++            dyn crate::DynShaderModule,
++            dyn crate::DynPipelineCache,
++        >,
++        native: &crate::NativeGraphicsStages,
++    ) -> Result<alloc::boxed::Box<dyn crate::DynRenderPipeline>, crate::PipelineError> {
++        let layout = desc
++            .layout
++            .as_any()
++            .downcast_ref::<super::PipelineLayout>()
++            .expect("pipeline layout is not a Vulkan pipeline layout");
++        let dynamic_states = [
++            vk::DynamicState::VIEWPORT,
++            vk::DynamicState::SCISSOR,
++            vk::DynamicState::BLEND_CONSTANTS,
++            vk::DynamicState::STENCIL_REFERENCE,
++        ];
++        let mut compatible_rp_key = super::RenderPassKey {
++            sample_count: desc.multisample.count,
++            multiview_mask: desc.multiview_mask,
++            ..Default::default()
++        };
++
++        let mut vertex_buffers = Vec::new();
++        let mut vertex_attributes = Vec::new();
++        if let crate::VertexProcessor::Standard {
++            vertex_buffers: desc_vertex_buffers,
++            vertex_stage: _,
++        } = &desc.vertex_processor
++        {
++            vertex_buffers = Vec::with_capacity(desc_vertex_buffers.len());
++            for (i, vb) in desc_vertex_buffers.iter().enumerate() {
++                let Some(vb) = vb else {
++                    continue;
++                };
++                vertex_buffers.push(vk::VertexInputBindingDescription {
++                    binding: i as u32,
++                    stride: vb.array_stride as u32,
++                    input_rate: match vb.step_mode {
++                        wgt::VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
++                        wgt::VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
++                    },
++                });
++                for at in vb.attributes {
++                    vertex_attributes.push(vk::VertexInputAttributeDescription {
++                        location: at.shader_location,
++                        binding: i as u32,
++                        format: conv::map_vertex_format(at.format),
++                        offset: at.offset as u32,
++                    });
++                }
++            }
++        }
++
++        let vk_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
++            .vertex_binding_descriptions(&vertex_buffers)
++            .vertex_attribute_descriptions(&vertex_attributes);
++
++        let vk_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
++            .topology(if native.patch_control_points > 0 {
++                vk::PrimitiveTopology::PATCH_LIST
++            } else {
++                conv::map_topology(desc.primitive.topology)
++            })
++            .primitive_restart_enable(
++                native.patch_control_points == 0 && desc.primitive.strip_index_format.is_some(),
++            );
++
++        // Remap logical (group, binding) decorations in SPIR-V to Vulkan's packed descriptor
++        // bindings from `desc.layout.binding_map`.
++        let remap_spirv = |words: &[u32]| -> Vec<u32> {
++            let mut out = words.to_vec();
++            if out.len() < 5 {
++                return out;
++            }
++            let mut sets: hashbrown::HashMap<u32, u32> = hashbrown::HashMap::new();
++            let mut bindings: Vec<(u32, usize, u32)> = Vec::new();
++            let mut i = 5usize;
++            while i < out.len() {
++                let count = (out[i] >> 16) as usize;
++                if count == 0 || i + count > out.len() {
++                    break;
++                }
++                let op = out[i] & 0xffff;
++                // OpDecorate = 71; DescriptorSet = 34; Binding = 33
++                if op == 71 && count >= 4 {
++                    match out[i + 2] {
++                        34 => {
++                            sets.insert(out[i + 1], out[i + 3]);
++                        }
++                        33 => {
++                            bindings.push((out[i + 1], i + 3, out[i + 3]));
++                        }
++                        _ => {}
++                    }
++                }
++                i += count;
++            }
++            for (id, word_idx, binding) in bindings {
++                if let Some(&group) = sets.get(&id) {
++                    let rb = naga::ResourceBinding { group, binding };
++                    if let Some(target) = layout.binding_map.get(&rb) {
++                        out[word_idx] = target.binding;
++                    }
++                }
++            }
++            out
++        };
++
++        let stage_specs: [(vk::ShaderStageFlags, Option<&crate::NativeSpirvStage>, wgt::ShaderStages); 5] = [
++            (
++                vk::ShaderStageFlags::VERTEX,
++                Some(&native.vertex),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                vk::ShaderStageFlags::TESSELLATION_CONTROL,
++                native.hull.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                vk::ShaderStageFlags::TESSELLATION_EVALUATION,
++                native.domain.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                vk::ShaderStageFlags::GEOMETRY,
++                native.geometry.as_ref(),
++                wgt::ShaderStages::VERTEX,
++            ),
++            (
++                vk::ShaderStageFlags::FRAGMENT,
++                native.fragment.as_ref(),
++                wgt::ShaderStages::FRAGMENT,
++            ),
++        ];
++
++        let mut temp_modules: ArrayVec<vk::ShaderModule, 5> = ArrayVec::new();
++        let mut entry_names: ArrayVec<CString, 5> = ArrayVec::new();
++        let mut stage_flags_vec: ArrayVec<vk::ShaderStageFlags, 5> = ArrayVec::new();
++
++        let destroy_temps = |mods: &[vk::ShaderModule]| {
++            for &m in mods {
++                unsafe { self.shared.raw.destroy_shader_module(m, None) };
++            }
++        };
++
++        for (vk_stage, maybe_stage, err_stage) in stage_specs {
++            let Some(stage) = maybe_stage else {
++                continue;
++            };
++            let remapped = remap_spirv(&stage.words);
++            let raw_mod = match self.create_shader_module_impl(&remapped, &desc.label) {
++                Ok(m) => m,
++                Err(e) => {
++                    destroy_temps(&temp_modules);
++                    return Err(crate::PipelineError::Linkage(
++                        err_stage,
++                        alloc::format!("{e:?}"),
++                    ));
++                }
++            };
++            let name_c = match CString::new(stage.entry_point.as_str()) {
++                Ok(c) => c,
++                Err(e) => {
++                    unsafe { self.shared.raw.destroy_shader_module(raw_mod, None) };
++                    destroy_temps(&temp_modules);
++                    return Err(crate::PipelineError::Linkage(
++                        err_stage,
++                        alloc::format!("entry point: {e}"),
++                    ));
++                }
++            };
++            temp_modules.push(raw_mod);
++            entry_names.push(name_c);
++            stage_flags_vec.push(vk_stage);
++        }
++
++        let mut stages: ArrayVec<vk::PipelineShaderStageCreateInfo, 5> = ArrayVec::new();
++        for idx in 0..temp_modules.len() {
++            stages.push(
++                vk::PipelineShaderStageCreateInfo::default()
++                    .stage(stage_flags_vec[idx])
++                    .module(temp_modules[idx])
++                    .name(&entry_names[idx]),
++            );
++        }
++
++        let mut vk_rasterization = vk::PipelineRasterizationStateCreateInfo::default()
++            .polygon_mode(conv::map_polygon_mode(desc.primitive.polygon_mode))
++            .front_face(conv::map_front_face(desc.primitive.front_face))
++            .line_width(1.0)
++            .depth_clamp_enable(desc.primitive.unclipped_depth);
++        if let Some(face) = desc.primitive.cull_mode {
++            vk_rasterization = vk_rasterization.cull_mode(conv::map_cull_face(face));
++        }
++        let mut vk_rasterization_conservative_state =
++            vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
++                .conservative_rasterization_mode(
++                    vk::ConservativeRasterizationModeEXT::OVERESTIMATE,
++                );
++        if desc.primitive.conservative {
++            vk_rasterization = vk_rasterization.push_next(&mut vk_rasterization_conservative_state);
++        }
++
++        let mut vk_depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
++        if let Some(ref ds) = desc.depth_stencil {
++            let vk_format = self.shared.private_caps.map_texture_format(ds.format);
++            let vk_layout = if ds.is_read_only(desc.primitive.cull_mode) {
++                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
++            } else {
++                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
++            };
++            compatible_rp_key.depth_stencil = Some(super::DepthStencilAttachmentKey {
++                base: super::AttachmentKey::compatible(vk_format, vk_layout),
++                stencil_ops: crate::AttachmentOps::all(),
++            });
++
++            if ds.is_depth_enabled() {
++                vk_depth_stencil = vk_depth_stencil
++                    .depth_test_enable(true)
++                    .depth_write_enable(ds.depth_write_enabled.unwrap_or_default())
++                    .depth_compare_op(conv::map_comparison(ds.depth_compare.unwrap_or_default()));
++            }
++            if ds.stencil.is_enabled() {
++                let s = &ds.stencil;
++                let front = conv::map_stencil_face(&s.front, s.read_mask, s.write_mask);
++                let back = conv::map_stencil_face(&s.back, s.read_mask, s.write_mask);
++                vk_depth_stencil = vk_depth_stencil
++                    .stencil_test_enable(true)
++                    .front(front)
++                    .back(back);
++            }
++            if ds.bias.is_enabled() {
++                vk_rasterization = vk_rasterization
++                    .depth_bias_enable(true)
++                    .depth_bias_constant_factor(ds.bias.constant as f32)
++                    .depth_bias_clamp(ds.bias.clamp)
++                    .depth_bias_slope_factor(ds.bias.slope_scale);
++            }
++        }
++
++        let vk_viewport = vk::PipelineViewportStateCreateInfo::default()
++            .flags(vk::PipelineViewportStateCreateFlags::empty())
++            .scissor_count(1)
++            .viewport_count(1);
++
++        let vk_sample_mask = [
++            desc.multisample.mask as u32,
++            (desc.multisample.mask >> 32) as u32,
++        ];
++        let vk_multisample = vk::PipelineMultisampleStateCreateInfo::default()
++            .rasterization_samples(vk::SampleCountFlags::from_raw(desc.multisample.count))
++            .alpha_to_coverage_enable(desc.multisample.alpha_to_coverage_enabled)
++            .sample_mask(&vk_sample_mask);
++
++        let mut vk_attachments = Vec::with_capacity(desc.color_targets.len());
++        for cat in desc.color_targets {
++            let (key, attachment) = if let Some(cat) = cat.as_ref() {
++                let mut vk_attachment = vk::PipelineColorBlendAttachmentState::default()
++                    .color_write_mask(vk::ColorComponentFlags::from_raw(cat.write_mask.bits()));
++                if let Some(ref blend) = cat.blend {
++                    let (color_op, color_src, color_dst) = conv::map_blend_component(&blend.color);
++                    let (alpha_op, alpha_src, alpha_dst) = conv::map_blend_component(&blend.alpha);
++                    vk_attachment = vk_attachment
++                        .blend_enable(true)
++                        .color_blend_op(color_op)
++                        .src_color_blend_factor(color_src)
++                        .dst_color_blend_factor(color_dst)
++                        .alpha_blend_op(alpha_op)
++                        .src_alpha_blend_factor(alpha_src)
++                        .dst_alpha_blend_factor(alpha_dst);
++                }
++                let vk_format = self.shared.private_caps.map_texture_format(cat.format);
++                (
++                    Some(super::ColorAttachmentKey {
++                        base: super::AttachmentKey::compatible(
++                            vk_format,
++                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                        ),
++                        resolve: None,
++                    }),
++                    vk_attachment,
++                )
++            } else {
++                (None, vk::PipelineColorBlendAttachmentState::default())
++            };
++            compatible_rp_key.colors.push(key);
++            vk_attachments.push(attachment);
++        }
++
++        let vk_color_blend =
++            vk::PipelineColorBlendStateCreateInfo::default().attachments(&vk_attachments);
++        let vk_dynamic_state =
++            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
++
++        let raw_pass = match self.shared.make_render_pass(compatible_rp_key) {
++            Ok(rp) => rp,
++            Err(e) => {
++                destroy_temps(&temp_modules);
++                return Err(e.into());
++            }
++        };
++
++        let vk_tessellation = vk::PipelineTessellationStateCreateInfo::default()
++            .patch_control_points(native.patch_control_points.max(1));
++
++        let mut create_info = vk::GraphicsPipelineCreateInfo::default()
++            .layout(layout.raw)
++            .stages(&stages)
++            .vertex_input_state(&vk_vertex_input)
++            .input_assembly_state(&vk_input_assembly)
++            .rasterization_state(&vk_rasterization)
++            .viewport_state(&vk_viewport)
++            .multisample_state(&vk_multisample)
++            .depth_stencil_state(&vk_depth_stencil)
++            .color_blend_state(&vk_color_blend)
++            .dynamic_state(&vk_dynamic_state)
++            .render_pass(raw_pass);
++        if native.patch_control_points > 0 {
++            create_info = create_info.tessellation_state(&vk_tessellation);
++        }
++
++        let pipeline_cache = desc
++            .cache
++            .and_then(|it| it.as_any().downcast_ref::<super::PipelineCache>())
++            .map(|it| it.raw)
++            .unwrap_or(vk::PipelineCache::null());
++
++        let result = unsafe {
++            self.shared
++                .raw
++                .create_graphics_pipelines(pipeline_cache, &[create_info], None)
++                .map_err(|(_, e)| super::map_pipeline_err(e))
++        };
++        destroy_temps(&temp_modules);
++        let mut raw_vec = result?;
++        let raw = raw_vec.pop().unwrap();
++        if let Some(label) = desc.label {
++            unsafe { self.shared.set_object_name(raw, label) };
++        }
++        self.counters.render_pipelines.add(1);
++        Ok(alloc::boxed::Box::new(super::RenderPipeline {
++            raw,
++            is_multiview: desc.multiview_mask.is_some(),
++        }))
++    }
++
+     /// Predict whether a proposed allocation will result in an OOM condition.
+     ///
+     /// If so, returns `Err(crate::DeviceError::OutOfMemory)`. If not, returns
+@@ -1523,11 +1886,24 @@ impl crate::Device for super::Device {
+             match entry.ty {
+                 wgt::BindingType::ExternalTexture => unimplemented!(),
+                 _ => {
++                    let mut stage_flags = conv::map_shader_stage(entry.visibility);
++                    if entry
++                        .visibility
++                        .intersects(wgt::ShaderStages::VERTEX_FRAGMENT)
++                    {
++                        if self.shared.private_caps.geometry_shader {
++                            stage_flags |= vk::ShaderStageFlags::GEOMETRY;
++                        }
++                        if self.shared.private_caps.tessellation_shader {
++                            stage_flags |= vk::ShaderStageFlags::TESSELLATION_CONTROL
++                                | vk::ShaderStageFlags::TESSELLATION_EVALUATION;
++                        }
++                    }
+                     vk_bindings.push(vk::DescriptorSetLayoutBinding {
+                         binding: next_binding,
+                         descriptor_type: conv::map_binding_type(entry.ty),
+                         descriptor_count: count,
+-                        stage_flags: conv::map_shader_stage(entry.visibility),
++                        stage_flags,
+                         p_immutable_samplers: ptr::null(),
+                         _marker: Default::default(),
+                     });
+diff --git a/wgpu-hal/src/vulkan/mod.rs b/wgpu-hal/src/vulkan/mod.rs
+index 96aa3fc6da..68329baf47 100644
+--- a/wgpu-hal/src/vulkan/mod.rs
++++ b/wgpu-hal/src/vulkan/mod.rs
+@@ -428,6 +428,10 @@ struct PrivateCapabilities {
+     /// The data size parameter is just this * the group count, so we store this to not
+     /// require an unnecessary parameter.
+     ray_tracing_pipeline_group_data_size: u32,
++
++    /// Unbound: native Vulkan geometry and tessellation shader support on this physical device.
++    geometry_shader: bool,
++    tessellation_shader: bool,
+ }
+ 
+ bitflags::bitflags!(
+diff --git a/wgpu/src/api/device.rs b/wgpu/src/api/device.rs
+index 6a9bedffdb..b3da51f457 100644
+--- a/wgpu/src/api/device.rs
++++ b/wgpu/src/api/device.rs
+@@ -575,6 +575,26 @@ impl Device {
+         false
+     }
+ 
++    /// Whether the native backend supports geometry shaders (Vulkan `geometryShader` or desktop
++    /// OpenGL with `GL_ARB_gl_spirv`).
++    pub fn supports_native_geometry_shaders(&self) -> bool {
++        #[cfg(wgpu_core)]
++        if let Some(device) = self.inner.as_core_opt() {
++            return device.supports_native_geometry_shaders();
++        }
++        false
++    }
++
++    /// Whether the native backend supports tessellation shaders (Vulkan `tessellationShader` or
++    /// desktop OpenGL with `GL_ARB_gl_spirv` and `glPatchParameteri`).
++    pub fn supports_native_tessellation_shaders(&self) -> bool {
++        #[cfg(wgpu_core)]
++        if let Some(device) = self.inner.as_core_opt() {
++            return device.supports_native_tessellation_shaders();
++        }
++        false
++    }
++
+     /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
+     /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
+     #[cfg(wgpu_core)]
+@@ -623,6 +643,23 @@ impl Device {
+         None
+     }
+ 
++    /// Creates a desktop native render pipeline (Vulkan or OpenGL Core) from pre-compiled SPIR-V
++    /// stages (VS + optional HS/DS/GS + optional FS) with optional tessellation control points.
++    #[cfg(wgpu_core)]
++    #[must_use]
++    pub fn create_render_pipeline_native_stages(
++        &self,
++        desc: &RenderPipelineDescriptor<'_>,
++        native_stages: &crate::NativeGraphicsStages,
++    ) -> Option<RenderPipeline> {
++        if let Some(device) = self.inner.as_core_opt() {
++            return Some(RenderPipeline {
++                inner: device.create_render_pipeline_native_stages(desc, native_stages),
++            });
++        }
++        None
++    }
++
+     /// Creates a native Vulkan sampler with a bias applied after derivative LOD calculation.
+     ///
+     /// Also permits anisotropy with nearest-mip filtering on Vulkan. Ordinary creation
+diff --git a/wgpu/src/backend/wgpu_core.rs b/wgpu/src/backend/wgpu_core.rs
+index 25ea482ffa..161c84569d 100644
+--- a/wgpu/src/backend/wgpu_core.rs
++++ b/wgpu/src/backend/wgpu_core.rs
+@@ -525,6 +525,18 @@ impl CoreDevice {
+         self.context.0.device_supports_texture_view_swizzle(self.id)
+     }
+ 
++    pub(crate) fn supports_native_geometry_shaders(&self) -> bool {
++        self.context
++            .0
++            .device_supports_native_geometry_shaders(self.id)
++    }
++
++    pub(crate) fn supports_native_tessellation_shaders(&self) -> bool {
++        self.context
++            .0
++            .device_supports_native_tessellation_shaders(self.id)
++    }
++
+     pub(crate) fn create_texture_metal_packed(
+         &self,
+         desc: &crate::TextureDescriptor<'_>,
+@@ -650,6 +662,84 @@ impl CoreDevice {
+         .into()
+     }
+ 
++    pub(crate) fn create_render_pipeline_native_stages(
++        &self,
++        desc: &crate::RenderPipelineDescriptor<'_>,
++        native_stages: &wgc::NativeGraphicsStages,
++    ) -> dispatch::DispatchRenderPipeline {
++        use wgc::pipeline as pipe;
++
++        let vertex_buffers: ArrayVec<_, { wgc::MAX_VERTEX_BUFFERS }> = desc
++            .vertex
++            .buffers
++            .iter()
++            .map(|vbuf| {
++                vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
++                    array_stride: vbuf.array_stride,
++                    step_mode: vbuf.step_mode,
++                    attributes: Borrowed(vbuf.attributes),
++                })
++            })
++            .collect();
++
++        let descriptor = pipe::RenderPipelineDescriptor {
++            label: desc.label.map(Borrowed),
++            layout: desc.layout.map(|layout| layout.inner.as_core().id),
++            vertex: pipe::VertexState {
++                stage: pipe::ProgrammableStageDescriptor {
++                    module: desc.vertex.module.inner.as_core().id,
++                    entry_point: desc.vertex.entry_point.map(Borrowed),
++                    constants: Default::default(),
++                    zero_initialize_workgroup_memory: desc
++                        .vertex
++                        .compilation_options
++                        .zero_initialize_workgroup_memory,
++                },
++                buffers: Borrowed(&vertex_buffers),
++            },
++            primitive: desc.primitive,
++            depth_stencil: desc.depth_stencil.clone(),
++            multisample: desc.multisample,
++            fragment: desc.fragment.as_ref().map(|frag| pipe::FragmentState {
++                stage: pipe::ProgrammableStageDescriptor {
++                    module: frag.module.inner.as_core().id,
++                    entry_point: frag.entry_point.map(Borrowed),
++                    constants: Default::default(),
++                    zero_initialize_workgroup_memory: frag
++                        .compilation_options
++                        .zero_initialize_workgroup_memory,
++                },
++                targets: Borrowed(frag.targets),
++            }),
++            multiview_mask: desc.multiview_mask,
++            cache: desc.cache.map(|cache| cache.inner.as_core().id),
++        };
++
++        let (id, error) = self
++            .context
++            .0
++            .device_create_render_pipeline_native_stages(
++                self.id,
++                &descriptor,
++                native_stages,
++                None,
++            );
++        if let Some(cause) = error {
++            self.context.handle_error(
++                &self.error_sink,
++                cause,
++                desc.label,
++                "Device::create_render_pipeline_native_stages",
++            );
++        }
++        CoreRenderPipeline {
++            context: self.context.clone(),
++            id,
++            error_sink: Arc::clone(&self.error_sink),
++        }
++        .into()
++    }
++
+     pub(crate) fn create_sampler_with_native_options(
+         &self,
+         desc: &crate::SamplerDescriptor<'_>,
+diff --git a/wgpu/src/lib.rs b/wgpu/src/lib.rs
+index e6c48bc786..1a4a81c4a6 100644
+--- a/wgpu/src/lib.rs
++++ b/wgpu/src/lib.rs
+@@ -319,10 +319,7 @@ pub use wgt::{CopyExternalImageSourceInfo, ExternalImageSource};
+ pub use ::wgc::naga;
+ /// Native 16-bit packed normalized Metal pixel format opt-in.
+ #[cfg(wgpu_core)]
+-pub use ::wgc::MetalPackedFormat;
+-/// Native sampled texture view channel swizzle opt-in.
+-#[cfg(wgpu_core)]
+-pub use ::wgc::TextureViewSwizzle;
++pub use ::wgc::{MetalPackedFormat, NativeGraphicsStages, NativeSpirvStage, TextureViewSwizzle};
+ /// Re-export of our `naga` dependency.
+ ///
+ #[cfg(all(not(wgpu_core), naga))]

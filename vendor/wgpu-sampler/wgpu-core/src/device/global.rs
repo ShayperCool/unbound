@@ -335,6 +335,20 @@ impl Global {
             .supports_texture_view_swizzle()
     }
 
+    pub fn device_supports_native_geometry_shaders(&self, device_id: DeviceId) -> bool {
+        self.hub
+            .devices
+            .get(device_id)
+            .supports_native_geometry_shaders()
+    }
+
+    pub fn device_supports_native_tessellation_shaders(&self, device_id: DeviceId) -> bool {
+        self.hub
+            .devices
+            .get(device_id)
+            .supports_native_tessellation_shaders()
+    }
+
     pub fn device_create_texture(
         &self,
         device_id: DeviceId,
@@ -1433,11 +1447,39 @@ impl Global {
 
         let device = self.hub.devices.get(device_id);
 
-        self.device_create_general_render_pipeline_with_packed(
+        self.device_create_general_render_pipeline_with_options(
             desc.clone().into(),
             device,
             fid,
             packed_targets,
+            None,
+        )
+    }
+
+    pub fn device_create_render_pipeline_native_stages(
+        &self,
+        device_id: DeviceId,
+        desc: &pipeline::RenderPipelineDescriptor,
+        native_stages: &hal::NativeGraphicsStages,
+        id_in: Option<id::RenderPipelineId>,
+    ) -> (
+        id::RenderPipelineId,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        profiling::scope!("Device::create_render_pipeline_native_stages");
+
+        let hub = &self.hub;
+
+        let fid = hub.render_pipelines.prepare(id_in);
+
+        let device = self.hub.devices.get(device_id);
+
+        self.device_create_general_render_pipeline_with_options(
+            desc.clone().into(),
+            device,
+            fid,
+            &[],
+            Some(native_stages),
         )
     }
 
@@ -1455,20 +1497,22 @@ impl Global {
         let fid = hub.render_pipelines.prepare(id_in);
 
         let device = self.hub.devices.get(device_id);
-        self.device_create_general_render_pipeline_with_packed(
+        self.device_create_general_render_pipeline_with_options(
             desc.clone().into(),
             device,
             fid,
             &[],
+            None,
         )
     }
 
-    fn device_create_general_render_pipeline_with_packed(
+    fn device_create_general_render_pipeline_with_options(
         &self,
         desc: pipeline::GeneralRenderPipelineDescriptor,
         device: Arc<crate::device::resource::Device>,
         fid: crate::registry::FutureId<Arc<pipeline::RenderPipeline>>,
         packed_targets: &[hal::MetalPackedFormat],
+        native_stages: Option<&hal::NativeGraphicsStages>,
     ) -> (
         id::RenderPipelineId,
         Option<pipeline::CreateRenderPipelineError>,
@@ -1633,8 +1677,11 @@ impl Global {
                 cache,
             };
 
-            let (pipeline, error) =
-                device.create_render_pipeline_metal_packed(desc, packed_targets);
+            let (pipeline, error) = if let Some(native) = native_stages {
+                device.create_render_pipeline_native_stages(desc, native)
+            } else {
+                device.create_render_pipeline_metal_packed(desc, packed_targets)
+            };
 
             let id = fid.assign(pipeline);
             api_log!("Device::create_render_pipeline -> {id:?}");

@@ -40,6 +40,7 @@ pub(super) struct State {
     current_immediates_data: [u32; super::MAX_IMMEDIATES],
     end_of_pass_timestamp: Option<glow::Query>,
     clip_distance_count: u32,
+    patch_vertices: u32,
 }
 
 impl Default for State {
@@ -69,6 +70,7 @@ impl Default for State {
             current_immediates_data: [0; super::MAX_IMMEDIATES],
             end_of_pass_timestamp: Default::default(),
             clip_distance_count: Default::default(),
+            patch_vertices: 0,
         }
     }
 }
@@ -512,6 +514,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.render_size = desc.extent;
         self.state.resolve_attachments.clear();
         self.state.invalidate_attachments.clear();
+        self.state.primitive.conservative = false;
         if let Some(label) = desc.label {
             let range = self.cmd_buffer.add_marker(label);
             self.cmd_buffer.commands.push(C::PushDebugGroup(range));
@@ -870,7 +873,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
-        self.state.topology = conv::map_primitive_topology(pipeline.primitive.topology);
+        if pipeline.patch_control_points > 0 {
+            // GL_PATCHES (0x000E) with glPatchParameteri(GL_PATCH_VERTICES, n).
+            self.state.topology = 0x000E;
+            if self.state.patch_vertices != pipeline.patch_control_points {
+                self.state.patch_vertices = pipeline.patch_control_points;
+                self.cmd_buffer
+                    .commands
+                    .push(C::SetPatchVertices(pipeline.patch_control_points));
+            }
+        } else {
+            self.state.topology = conv::map_primitive_topology(pipeline.primitive.topology);
+        }
 
         if self
             .private_caps

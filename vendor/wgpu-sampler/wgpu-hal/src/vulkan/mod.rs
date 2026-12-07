@@ -428,6 +428,10 @@ struct PrivateCapabilities {
     /// The data size parameter is just this * the group count, so we store this to not
     /// require an unnecessary parameter.
     ray_tracing_pipeline_group_data_size: u32,
+
+    /// Unbound: native Vulkan geometry and tessellation shader support on this physical device.
+    geometry_shader: bool,
+    tessellation_shader: bool,
 }
 
 bitflags::bitflags!(

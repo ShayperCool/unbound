@@ -1182,6 +1182,9 @@ impl super::Queue {
                 unsafe { gl.disable(glow::DEPTH_TEST) };
                 unsafe { gl.disable(glow::STENCIL_TEST) };
                 unsafe { gl.disable(glow::SCISSOR_TEST) };
+                if let Some(cr_enum) = self.shared.conservative_raster_enum {
+                    unsafe { gl.disable(cr_enum) };
+                }
             }
             C::BindAttachment {
                 attachment,
@@ -1520,6 +1523,19 @@ impl super::Queue {
                 // POLYGON_MODE_LINE also implies POLYGON_MODE_POINT
                 if self.features.contains(wgt::Features::POLYGON_MODE_LINE) {
                     unsafe { gl.polygon_mode(glow::FRONT_AND_BACK, state.polygon_mode) };
+                }
+                if let Some(cr_enum) = self.shared.conservative_raster_enum {
+                    if state.conservative {
+                        unsafe { gl.enable(cr_enum) };
+                    } else {
+                        unsafe { gl.disable(cr_enum) };
+                    }
+                }
+            }
+            C::SetPatchVertices(count) => {
+                if let Some(patch_parameter_i) = self.shared.patch_parameter_i {
+                    // GL_PATCH_VERTICES = 0x8E72
+                    unsafe { patch_parameter_i(0x8E72, count as i32) };
                 }
             }
             C::SetBlendConstant(c) => {

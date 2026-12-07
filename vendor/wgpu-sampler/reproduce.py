@@ -57,5 +57,7 @@ PATCHES.append('native-metal-packed-formats.patch')
 PATCHES.append('native-texture-swizzle.patch')
 # Native Metal anisotropic nearest-mip filtering without sampler LOD bias.
 PATCHES.append('native-metal-anisotropic-nearest-mip.patch')
+# Native SPIR-V geometry/tessellation pipelines and desktop OpenGL conservative rasterization.
+PATCHES.append('native-geom-tess-conservative.patch')
 
 if __name__ == '__main__': main()

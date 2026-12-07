@@ -951,6 +951,369 @@ impl super::Device {
         })
     }
 
+    /// Unbound: whether this Vulkan device has `geometryShader` enabled.
+    pub fn supports_geometry_shaders(&self) -> bool {
+        self.shared.private_caps.geometry_shader
+    }
+
+    /// Unbound: whether this Vulkan device has `tessellationShader` enabled.
+    pub fn supports_tessellation_shaders(&self) -> bool {
+        self.shared.private_caps.tessellation_shader
+    }
+
+    /// Unbound: creates a Vulkan render pipeline from pre-compiled Vulkan SPIR-V stages
+    /// (VS + optional HS/DS/GS + optional FS) with optional tessellation `patch_control_points`.
+    pub unsafe fn create_native_stages_render_pipeline(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            dyn crate::DynPipelineLayout,
+            dyn crate::DynShaderModule,
+            dyn crate::DynPipelineCache,
+        >,
+        native: &crate::NativeGraphicsStages,
+    ) -> Result<alloc::boxed::Box<dyn crate::DynRenderPipeline>, crate::PipelineError> {
+        let layout = desc
+            .layout
+            .as_any()
+            .downcast_ref::<super::PipelineLayout>()
+            .expect("pipeline layout is not a Vulkan pipeline layout");
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+        ];
+        let mut compatible_rp_key = super::RenderPassKey {
+            sample_count: desc.multisample.count,
+            multiview_mask: desc.multiview_mask,
+            ..Default::default()
+        };
+
+        let mut vertex_buffers = Vec::new();
+        let mut vertex_attributes = Vec::new();
+        if let crate::VertexProcessor::Standard {
+            vertex_buffers: desc_vertex_buffers,
+            vertex_stage: _,
+        } = &desc.vertex_processor
+        {
+            vertex_buffers = Vec::with_capacity(desc_vertex_buffers.len());
+            for (i, vb) in desc_vertex_buffers.iter().enumerate() {
+                let Some(vb) = vb else {
+                    continue;
+                };
+                vertex_buffers.push(vk::VertexInputBindingDescription {
+                    binding: i as u32,
+                    stride: vb.array_stride as u32,
+                    input_rate: match vb.step_mode {
+                        wgt::VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
+                        wgt::VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
+                    },
+                });
+                for at in vb.attributes {
+                    vertex_attributes.push(vk::VertexInputAttributeDescription {
+                        location: at.shader_location,
+                        binding: i as u32,
+                        format: conv::map_vertex_format(at.format),
+                        offset: at.offset as u32,
+                    });
+                }
+            }
+        }
+
+        let vk_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vertex_buffers)
+            .vertex_attribute_descriptions(&vertex_attributes);
+
+        let vk_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(if native.patch_control_points > 0 {
+                vk::PrimitiveTopology::PATCH_LIST
+            } else {
+                conv::map_topology(desc.primitive.topology)
+            })
+            .primitive_restart_enable(
+                native.patch_control_points == 0 && desc.primitive.strip_index_format.is_some(),
+            );
+
+        // Remap logical (group, binding) decorations in SPIR-V to Vulkan's packed descriptor
+        // bindings from `desc.layout.binding_map`.
+        let remap_spirv = |words: &[u32]| -> Vec<u32> {
+            let mut out = words.to_vec();
+            if out.len() < 5 {
+                return out;
+            }
+            let mut sets: hashbrown::HashMap<u32, u32> = hashbrown::HashMap::new();
+            let mut bindings: Vec<(u32, usize, u32)> = Vec::new();
+            let mut i = 5usize;
+            while i < out.len() {
+                let count = (out[i] >> 16) as usize;
+                if count == 0 || i + count > out.len() {
+                    break;
+                }
+                let op = out[i] & 0xffff;
+                // OpDecorate = 71; DescriptorSet = 34; Binding = 33
+                if op == 71 && count >= 4 {
+                    match out[i + 2] {
+                        34 => {
+                            sets.insert(out[i + 1], out[i + 3]);
+                        }
+                        33 => {
+                            bindings.push((out[i + 1], i + 3, out[i + 3]));
+                        }
+                        _ => {}
+                    }
+                }
+                i += count;
+            }
+            for (id, word_idx, binding) in bindings {
+                if let Some(&group) = sets.get(&id) {
+                    let rb = naga::ResourceBinding { group, binding };
+                    if let Some(target) = layout.binding_map.get(&rb) {
+                        out[word_idx] = target.binding;
+                    }
+                }
+            }
+            out
+        };
+
+        let stage_specs: [(vk::ShaderStageFlags, Option<&crate::NativeSpirvStage>, wgt::ShaderStages); 5] = [
+            (
+                vk::ShaderStageFlags::VERTEX,
+                Some(&native.vertex),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                vk::ShaderStageFlags::TESSELLATION_CONTROL,
+                native.hull.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+                native.domain.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                vk::ShaderStageFlags::GEOMETRY,
+                native.geometry.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                vk::ShaderStageFlags::FRAGMENT,
+                native.fragment.as_ref(),
+                wgt::ShaderStages::FRAGMENT,
+            ),
+        ];
+
+        let mut temp_modules: ArrayVec<vk::ShaderModule, 5> = ArrayVec::new();
+        let mut entry_names: ArrayVec<CString, 5> = ArrayVec::new();
+        let mut stage_flags_vec: ArrayVec<vk::ShaderStageFlags, 5> = ArrayVec::new();
+
+        let destroy_temps = |mods: &[vk::ShaderModule]| {
+            for &m in mods {
+                unsafe { self.shared.raw.destroy_shader_module(m, None) };
+            }
+        };
+
+        for (vk_stage, maybe_stage, err_stage) in stage_specs {
+            let Some(stage) = maybe_stage else {
+                continue;
+            };
+            let remapped = remap_spirv(&stage.words);
+            let raw_mod = match self.create_shader_module_impl(&remapped, &desc.label) {
+                Ok(m) => m,
+                Err(e) => {
+                    destroy_temps(&temp_modules);
+                    return Err(crate::PipelineError::Linkage(
+                        err_stage,
+                        alloc::format!("{e:?}"),
+                    ));
+                }
+            };
+            let name_c = match CString::new(stage.entry_point.as_str()) {
+                Ok(c) => c,
+                Err(e) => {
+                    unsafe { self.shared.raw.destroy_shader_module(raw_mod, None) };
+                    destroy_temps(&temp_modules);
+                    return Err(crate::PipelineError::Linkage(
+                        err_stage,
+                        alloc::format!("entry point: {e}"),
+                    ));
+                }
+            };
+            temp_modules.push(raw_mod);
+            entry_names.push(name_c);
+            stage_flags_vec.push(vk_stage);
+        }
+
+        let mut stages: ArrayVec<vk::PipelineShaderStageCreateInfo, 5> = ArrayVec::new();
+        for idx in 0..temp_modules.len() {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(stage_flags_vec[idx])
+                    .module(temp_modules[idx])
+                    .name(&entry_names[idx]),
+            );
+        }
+
+        let mut vk_rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(conv::map_polygon_mode(desc.primitive.polygon_mode))
+            .front_face(conv::map_front_face(desc.primitive.front_face))
+            .line_width(1.0)
+            .depth_clamp_enable(desc.primitive.unclipped_depth);
+        if let Some(face) = desc.primitive.cull_mode {
+            vk_rasterization = vk_rasterization.cull_mode(conv::map_cull_face(face));
+        }
+        let mut vk_rasterization_conservative_state =
+            vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+                .conservative_rasterization_mode(
+                    vk::ConservativeRasterizationModeEXT::OVERESTIMATE,
+                );
+        if desc.primitive.conservative {
+            vk_rasterization = vk_rasterization.push_next(&mut vk_rasterization_conservative_state);
+        }
+
+        let mut vk_depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+        if let Some(ref ds) = desc.depth_stencil {
+            let vk_format = self.shared.private_caps.map_texture_format(ds.format);
+            let vk_layout = if ds.is_read_only(desc.primitive.cull_mode) {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
+            compatible_rp_key.depth_stencil = Some(super::DepthStencilAttachmentKey {
+                base: super::AttachmentKey::compatible(vk_format, vk_layout),
+                stencil_ops: crate::AttachmentOps::all(),
+            });
+
+            if ds.is_depth_enabled() {
+                vk_depth_stencil = vk_depth_stencil
+                    .depth_test_enable(true)
+                    .depth_write_enable(ds.depth_write_enabled.unwrap_or_default())
+                    .depth_compare_op(conv::map_comparison(ds.depth_compare.unwrap_or_default()));
+            }
+            if ds.stencil.is_enabled() {
+                let s = &ds.stencil;
+                let front = conv::map_stencil_face(&s.front, s.read_mask, s.write_mask);
+                let back = conv::map_stencil_face(&s.back, s.read_mask, s.write_mask);
+                vk_depth_stencil = vk_depth_stencil
+                    .stencil_test_enable(true)
+                    .front(front)
+                    .back(back);
+            }
+            if ds.bias.is_enabled() {
+                vk_rasterization = vk_rasterization
+                    .depth_bias_enable(true)
+                    .depth_bias_constant_factor(ds.bias.constant as f32)
+                    .depth_bias_clamp(ds.bias.clamp)
+                    .depth_bias_slope_factor(ds.bias.slope_scale);
+            }
+        }
+
+        let vk_viewport = vk::PipelineViewportStateCreateInfo::default()
+            .flags(vk::PipelineViewportStateCreateFlags::empty())
+            .scissor_count(1)
+            .viewport_count(1);
+
+        let vk_sample_mask = [
+            desc.multisample.mask as u32,
+            (desc.multisample.mask >> 32) as u32,
+        ];
+        let vk_multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::from_raw(desc.multisample.count))
+            .alpha_to_coverage_enable(desc.multisample.alpha_to_coverage_enabled)
+            .sample_mask(&vk_sample_mask);
+
+        let mut vk_attachments = Vec::with_capacity(desc.color_targets.len());
+        for cat in desc.color_targets {
+            let (key, attachment) = if let Some(cat) = cat.as_ref() {
+                let mut vk_attachment = vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(cat.write_mask.bits()));
+                if let Some(ref blend) = cat.blend {
+                    let (color_op, color_src, color_dst) = conv::map_blend_component(&blend.color);
+                    let (alpha_op, alpha_src, alpha_dst) = conv::map_blend_component(&blend.alpha);
+                    vk_attachment = vk_attachment
+                        .blend_enable(true)
+                        .color_blend_op(color_op)
+                        .src_color_blend_factor(color_src)
+                        .dst_color_blend_factor(color_dst)
+                        .alpha_blend_op(alpha_op)
+                        .src_alpha_blend_factor(alpha_src)
+                        .dst_alpha_blend_factor(alpha_dst);
+                }
+                let vk_format = self.shared.private_caps.map_texture_format(cat.format);
+                (
+                    Some(super::ColorAttachmentKey {
+                        base: super::AttachmentKey::compatible(
+                            vk_format,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        ),
+                        resolve: None,
+                    }),
+                    vk_attachment,
+                )
+            } else {
+                (None, vk::PipelineColorBlendAttachmentState::default())
+            };
+            compatible_rp_key.colors.push(key);
+            vk_attachments.push(attachment);
+        }
+
+        let vk_color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&vk_attachments);
+        let vk_dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let raw_pass = match self.shared.make_render_pass(compatible_rp_key) {
+            Ok(rp) => rp,
+            Err(e) => {
+                destroy_temps(&temp_modules);
+                return Err(e.into());
+            }
+        };
+
+        let vk_tessellation = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(native.patch_control_points.max(1));
+
+        let mut create_info = vk::GraphicsPipelineCreateInfo::default()
+            .layout(layout.raw)
+            .stages(&stages)
+            .vertex_input_state(&vk_vertex_input)
+            .input_assembly_state(&vk_input_assembly)
+            .rasterization_state(&vk_rasterization)
+            .viewport_state(&vk_viewport)
+            .multisample_state(&vk_multisample)
+            .depth_stencil_state(&vk_depth_stencil)
+            .color_blend_state(&vk_color_blend)
+            .dynamic_state(&vk_dynamic_state)
+            .render_pass(raw_pass);
+        if native.patch_control_points > 0 {
+            create_info = create_info.tessellation_state(&vk_tessellation);
+        }
+
+        let pipeline_cache = desc
+            .cache
+            .and_then(|it| it.as_any().downcast_ref::<super::PipelineCache>())
+            .map(|it| it.raw)
+            .unwrap_or(vk::PipelineCache::null());
+
+        let result = unsafe {
+            self.shared
+                .raw
+                .create_graphics_pipelines(pipeline_cache, &[create_info], None)
+                .map_err(|(_, e)| super::map_pipeline_err(e))
+        };
+        destroy_temps(&temp_modules);
+        let mut raw_vec = result?;
+        let raw = raw_vec.pop().unwrap();
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(raw, label) };
+        }
+        self.counters.render_pipelines.add(1);
+        Ok(alloc::boxed::Box::new(super::RenderPipeline {
+            raw,
+            is_multiview: desc.multiview_mask.is_some(),
+        }))
+    }
+
     /// Predict whether a proposed allocation will result in an OOM condition.
     ///
     /// If so, returns `Err(crate::DeviceError::OutOfMemory)`. If not, returns
@@ -1523,11 +1886,24 @@ impl crate::Device for super::Device {
             match entry.ty {
                 wgt::BindingType::ExternalTexture => unimplemented!(),
                 _ => {
+                    let mut stage_flags = conv::map_shader_stage(entry.visibility);
+                    if entry
+                        .visibility
+                        .intersects(wgt::ShaderStages::VERTEX_FRAGMENT)
+                    {
+                        if self.shared.private_caps.geometry_shader {
+                            stage_flags |= vk::ShaderStageFlags::GEOMETRY;
+                        }
+                        if self.shared.private_caps.tessellation_shader {
+                            stage_flags |= vk::ShaderStageFlags::TESSELLATION_CONTROL
+                                | vk::ShaderStageFlags::TESSELLATION_EVALUATION;
+                        }
+                    }
                     vk_bindings.push(vk::DescriptorSetLayoutBinding {
                         binding: next_binding,
                         descriptor_type: conv::map_binding_type(entry.ty),
                         descriptor_count: count,
-                        stage_flags: conv::map_shader_stage(entry.visibility),
+                        stage_flags,
                         p_immutable_samplers: ptr::null(),
                         _marker: Default::default(),
                     });

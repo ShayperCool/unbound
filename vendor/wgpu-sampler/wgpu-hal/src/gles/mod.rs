@@ -319,11 +319,28 @@ struct AdapterShared {
     max_lod_bias: Option<f32>,
     /// Native mirror-once wrapping, checked once for this context.
     sampler_mirror_clamp: bool,
+    /// Unbound: desktop OpenGL conservative rasterization enable enum (`GL_CONSERVATIVE_RASTERIZATION_NV`
+    /// or `GL_CONSERVATIVE_RASTERIZATION_INTEL`), when exposed by the context.
+    conservative_raster_enum: Option<u32>,
+    /// Unbound: `glShaderBinary` (desktop OpenGL 4.1 / `GL_ARB_gl_spirv`).
+    shader_binary: Option<ShaderBinaryFn>,
+    /// Unbound: `glSpecializeShader` (desktop OpenGL 4.6 / `GL_ARB_gl_spirv`).
+    specialize_shader: Option<SpecializeShaderFn>,
+    /// Unbound: `glPatchParameteri` (desktop OpenGL 4.0 / `GL_ARB_tessellation_shader`).
+    patch_parameter_i: Option<PatchParameterIFn>,
 }
 
 /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
 /// minlayer, numlayers)`.
 type TextureViewFn = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
+/// Unbound: `glShaderBinary(count, shaders, binaryFormat, binary, length)`.
+type ShaderBinaryFn =
+    unsafe extern "system" fn(i32, *const u32, u32, *const core::ffi::c_void, i32);
+/// Unbound: `glSpecializeShader(shader, pEntryPoint, numSpecializationConstants, pConstantIndex, pConstantValue)`.
+type SpecializeShaderFn =
+    unsafe extern "system" fn(u32, *const core::ffi::c_char, u32, *const u32, *const u32);
+/// Unbound: `glPatchParameteri(pname, value)`.
+type PatchParameterIFn = unsafe extern "system" fn(u32, i32);
 
 impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -344,6 +361,10 @@ impl fmt::Debug for AdapterShared {
             snorm8_renderable: _,
             max_lod_bias: _,
             sampler_mirror_clamp: _,
+            conservative_raster_enum: _,
+            shader_binary: _,
+            specialize_shader: _,
+            patch_parameter_i: _,
             max_msaa_samples,
         } = self;
         f.debug_struct("AdapterShared")
@@ -783,6 +804,9 @@ struct PipelineInner {
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
     clip_distance_count: u32,
+    /// Unbound: true for programs kept in `AdapterShared::program_cache`, false for native SPIR-V
+    /// multi-stage programs owned directly by the pipeline.
+    cached: bool,
 }
 
 #[cfg(send_sync)]
@@ -843,6 +867,8 @@ pub struct RenderPipeline {
     depth_bias: wgt::DepthBiasState,
     stencil: Option<StencilState>,
     alpha_to_coverage_enabled: bool,
+    /// Unbound: input patch vertex count when tessellation stages are active (0 otherwise).
+    patch_control_points: u32,
 }
 
 impl crate::DynRenderPipeline for RenderPipeline {}
@@ -933,6 +959,7 @@ struct PrimitiveState {
     cull_face: u32,
     unclipped_depth: bool,
     polygon_mode: u32,
+    conservative: bool,
 }
 
 type InvalidatedAttachments = ArrayVec<u32, { crate::MAX_COLOR_ATTACHMENTS + 2 }>;
@@ -1022,6 +1049,7 @@ enum Command {
         copy: crate::BufferTextureCopy,
     },
     SetIndexBuffer(glow::Buffer),
+    SetPatchVertices(u32),
     BeginQuery(glow::Query, BindTarget),
     EndQuery(BindTarget),
     TimestampQuery(glow::Query),

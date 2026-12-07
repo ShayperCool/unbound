@@ -3111,3 +3111,31 @@ pub enum TextureViewSwizzle {
     /// Maps single-channel `R8Unorm` storage to `(0, 0, 0, R)` when sampled.
     AlphaFromRed = 1,
 }
+
+/// A single SPIR-V shader stage passed directly to a desktop native backend (Vulkan or desktop
+/// OpenGL with `GL_ARB_gl_spirv`).
+#[derive(Clone, Debug)]
+pub struct NativeSpirvStage {
+    pub words: Vec<u32>,
+    pub entry_point: String,
+    /// OpenGL-only (`GL_ARB_gl_spirv`): `(word_index, group, binding)` of every `OpDecorate <id>
+    /// Binding <n>` word in `words` to remap onto the OpenGL pipeline layout's flat resource slot.
+    pub gl_binding_remaps: Vec<(usize, u32, u32)>,
+}
+
+/// Multi-stage native graphics shader stages (VS + optional HS/DS/GS + optional FS) for
+/// `Device::create_render_pipeline_native_stages`.
+#[derive(Clone, Debug)]
+pub struct NativeGraphicsStages {
+    pub vertex: NativeSpirvStage,
+    pub hull: Option<NativeSpirvStage>,
+    pub domain: Option<NativeSpirvStage>,
+    pub geometry: Option<NativeSpirvStage>,
+    pub fragment: Option<NativeSpirvStage>,
+    /// Input patch control point count when tessellation stages (`hull` + `domain`) are active;
+    /// 0 for non-tessellated pipelines.
+    pub patch_control_points: u32,
+    /// OpenGL-only: `(tex_group, tex_binding, samp_group, samp_binding)` pairs to populate
+    /// `sampler_map[tex_slot] = Some(samp_slot)`.
+    pub gl_sampler_pairs: Vec<(u32, u32, u32, u32)>,
+}

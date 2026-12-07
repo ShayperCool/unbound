@@ -107,8 +107,7 @@ pub mod validation;
 pub use validation::{map_storage_format_from_naga, map_storage_format_to_naga};
 
 pub use hal::{api, MAX_BIND_GROUPS, MAX_COLOR_ATTACHMENTS, MAX_VERTEX_BUFFERS};
-pub use hal::MetalPackedFormat;
-pub use hal::TextureViewSwizzle;
+pub use hal::{MetalPackedFormat, NativeGraphicsStages, NativeSpirvStage, TextureViewSwizzle};
 pub use naga;
 
 use alloc::{

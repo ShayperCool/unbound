@@ -575,6 +575,26 @@ impl Device {
         false
     }
 
+    /// Whether the native backend supports geometry shaders (Vulkan `geometryShader` or desktop
+    /// OpenGL with `GL_ARB_gl_spirv`).
+    pub fn supports_native_geometry_shaders(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return device.supports_native_geometry_shaders();
+        }
+        false
+    }
+
+    /// Whether the native backend supports tessellation shaders (Vulkan `tessellationShader` or
+    /// desktop OpenGL with `GL_ARB_gl_spirv` and `glPatchParameteri`).
+    pub fn supports_native_tessellation_shaders(&self) -> bool {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            return device.supports_native_tessellation_shaders();
+        }
+        false
+    }
+
     /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
     /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
     #[cfg(wgpu_core)]
@@ -618,6 +638,23 @@ impl Device {
         if let Some(device) = self.inner.as_core_opt() {
             return Some(RenderPipeline {
                 inner: device.create_render_pipeline_metal_packed(desc, packed_targets),
+            });
+        }
+        None
+    }
+
+    /// Creates a desktop native render pipeline (Vulkan or OpenGL Core) from pre-compiled SPIR-V
+    /// stages (VS + optional HS/DS/GS + optional FS) with optional tessellation control points.
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub fn create_render_pipeline_native_stages(
+        &self,
+        desc: &RenderPipelineDescriptor<'_>,
+        native_stages: &crate::NativeGraphicsStages,
+    ) -> Option<RenderPipeline> {
+        if let Some(device) = self.inner.as_core_opt() {
+            return Some(RenderPipeline {
+                inner: device.create_render_pipeline_native_stages(desc, native_stages),
             });
         }
         None

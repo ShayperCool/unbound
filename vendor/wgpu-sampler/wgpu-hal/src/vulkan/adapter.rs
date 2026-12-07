@@ -361,7 +361,11 @@ impl PhysicalDeviceFeatures {
                 .shader_int64(requested_features.contains(wgt::Features::SHADER_INT64))
                 .shader_int16(requested_features.contains(wgt::Features::SHADER_I16))
                 //.shader_resource_residency(requested_features.contains(wgt::Features::SHADER_RESOURCE_RESIDENCY))
-                .geometry_shader(requested_features.contains(wgt::Features::PRIMITIVE_INDEX))
+                .geometry_shader(
+                    requested_features.contains(wgt::Features::PRIMITIVE_INDEX)
+                        || phd_features.core.geometry_shader != 0,
+                )
+                .tessellation_shader(phd_features.core.tessellation_shader != 0)
                 .depth_clamp(requested_features.contains(wgt::Features::DEPTH_CLIP_CONTROL))
                 .dual_src_blend(requested_features.contains(wgt::Features::DUAL_SOURCE_BLENDING)),
             descriptor_indexing: if requested_features.intersects(INDEXING_FEATURES) {
@@ -2465,6 +2469,8 @@ impl super::Instance {
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            geometry_shader: phd_features.core.geometry_shader != 0,
+            tessellation_shader: phd_features.core.tessellation_shader != 0,
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),

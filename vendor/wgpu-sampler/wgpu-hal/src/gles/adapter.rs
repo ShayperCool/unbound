@@ -675,6 +675,23 @@ impl super::Adapter {
         if es_ver.is_none() {
             features |= wgt::Features::POLYGON_MODE_LINE | wgt::Features::POLYGON_MODE_POINT;
         }
+        // Unbound: conservative rasterization on desktop OpenGL (`GL_NV_conservative_raster` or
+        // `GL_INTEL_conservative_rasterization`).
+        let conservative_raster_enum = if full_ver.is_some() {
+            if extensions.contains("GL_NV_conservative_raster") {
+                Some(0x9346u32)
+            } else if extensions.contains("GL_INTEL_conservative_rasterization") {
+                Some(0x83FEu32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        features.set(
+            wgt::Features::CONSERVATIVE_RASTERIZATION,
+            conservative_raster_enum.is_some(),
+        );
 
         // We *might* be able to emulate bgra8unorm-storage but currently don't attempt to.
 
@@ -738,6 +755,49 @@ impl super::Adapter {
         .map(|f| unsafe { core::mem::transmute::<extern "system" fn(), super::TextureViewFn>(f) });
         #[cfg(any(windows, webgl))]
         let texture_view: Option<super::TextureViewFn> = None;
+        // Unbound: `GL_ARB_gl_spirv` (`glShaderBinary`, `glSpecializeShader`) and tessellation
+        // patch count (`glPatchParameteri`) for desktop OpenGL geometry/tessellation pipelines.
+        #[cfg(not(any(windows, webgl)))]
+        let (shader_binary, specialize_shader, patch_parameter_i) = {
+            let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
+                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
+            let shader_binary = has_spirv
+                .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
+                .flatten()
+                .map(|f| unsafe {
+                    core::mem::transmute::<extern "system" fn(), super::ShaderBinaryFn>(f)
+                });
+            let specialize_shader = has_spirv
+                .then(|| {
+                    context
+                        .egl_instance()?
+                        .get_proc_address("glSpecializeShader")
+                        .or_else(|| {
+                            context
+                                .egl_instance()?
+                                .get_proc_address("glSpecializeShaderARB")
+                        })
+                })
+                .flatten()
+                .map(|f| unsafe {
+                    core::mem::transmute::<extern "system" fn(), super::SpecializeShaderFn>(f)
+                });
+            let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
+                || extensions.contains("GL_ARB_tessellation_shader");
+            let patch_parameter_i = has_tess
+                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
+                .flatten()
+                .map(|f| unsafe {
+                    core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
+                });
+            (shader_binary, specialize_shader, patch_parameter_i)
+        };
+        #[cfg(any(windows, webgl))]
+        let (shader_binary, specialize_shader, patch_parameter_i): (
+            Option<super::ShaderBinaryFn>,
+            Option<super::SpecializeShaderFn>,
+            Option<super::PatchParameterIFn>,
+        ) = (None, None, None);
         downlevel_flags.set(wgt::DownlevelFlags::VIEW_FORMATS, texture_view.is_some());
         // Unbound: desktop OpenGL's image formats (4.2 or `GL_ARB_shader_image_load_store`): more
         // than OpenGL ES 3.1's.
@@ -1053,6 +1113,10 @@ impl super::Adapter {
                     snorm8_renderable,
                     max_lod_bias,
                     sampler_mirror_clamp,
+                    conservative_raster_enum,
+                    shader_binary,
+                    specialize_shader,
+                    patch_parameter_i,
                 }),
             },
             info: Self::make_info(vendor, renderer, version),

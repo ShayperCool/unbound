@@ -319,10 +319,7 @@ pub use wgt::{CopyExternalImageSourceInfo, ExternalImageSource};
 pub use ::wgc::naga;
 /// Native 16-bit packed normalized Metal pixel format opt-in.
 #[cfg(wgpu_core)]
-pub use ::wgc::MetalPackedFormat;
-/// Native sampled texture view channel swizzle opt-in.
-#[cfg(wgpu_core)]
-pub use ::wgc::TextureViewSwizzle;
+pub use ::wgc::{MetalPackedFormat, NativeGraphicsStages, NativeSpirvStage, TextureViewSwizzle};
 /// Re-export of our `naga` dependency.
 ///
 #[cfg(all(not(wgpu_core), naga))]

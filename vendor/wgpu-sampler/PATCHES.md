@@ -11,7 +11,9 @@ The SHA-256 values below identify the published `.crate` archives and are checke
 | wgpu-hal | `b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58` |
 
 `reproduce.py` finishes with `native-vulkan-depth-pass.patch`, then `gl-present-wait.patch`,
-`native-layout-gap-rebind.patch` and `gl-context-pin.patch`, after applying
+`native-layout-gap-rebind.patch`, `gl-context-pin.patch`, `native-metal-packed-formats.patch`,
+`native-texture-swizzle.patch`, `native-metal-anisotropic-nearest-mip.patch`, and
+`native-geom-tess-conservative.patch`, after applying
 `native-lod-bias.patch`, `gl-device.patch`,
 `native-mirror-clamp.patch`, `native-depth-state.patch`,
 `native-external-texture.patch`, `native-gl-mirror-clamp.patch`,
@@ -353,3 +355,40 @@ reporting `native_sampler_lod_bias_limit()` and on Metal) and permit `native_mip
 true while keeping nonzero `lod_bias` validation bound to `native_sampler_lod_bias_limit()` and
 leaving ordinary WebGPU `Device::create_sampler` validation unchanged. Measured on macOS arm64
 Metal against Unity 6000.0.71f1 (`tests/projects/terraininstanced` under forced anisotropy).
+
+## Native geometry/tessellation pipelines and OpenGL conservative rasterization (`native-geom-tess-conservative.patch`)
+
+WebGPU has no geometry or tessellation shader stages and wgpu's OpenGL backend does not expose
+`Features::CONSERVATIVE_RASTERIZATION`.
+
+- `wgpu-hal` adds `NativeSpirvStage` and `NativeGraphicsStages` (VS + optional HS/DS/GS + optional
+  FS, `patch_control_points`, and OpenGL combined texture/sampler slot pairs).
+- `wgpu-hal::gles`:
+  - `Adapter::expose` queries `GL_NV_conservative_raster` / `GL_INTEL_conservative_rasterization`
+    to expose `Features::CONSERVATIVE_RASTERIZATION`, and resolves `glShaderBinary`,
+    `glSpecializeShader` (`GL_ARB_gl_spirv`), and `glPatchParameteri` on desktop OpenGL 4.5 core.
+  - `CommandEncoder` / `Queue` track `GL_CONSERVATIVE_RASTERIZATION_NV` /
+    `GL_CONSERVATIVE_RASTERIZATION_INTEL` per pipeline (`Command::SetPrimitive`) and emit
+    `Command::SetPatchVertices` (`glPatchParameteri(GL_PATCH_VERTICES, n)`) + `GL_PATCHES` draw
+    mode for tessellation pipelines.
+  - `Device::supports_geometry_shaders`, `supports_tessellation_shaders`, and
+    `create_native_stages_render_pipeline` load pre-compiled OpenGL 4.5 SPIR-V stages with flat
+    OpenGL binding slot remapping and clean program teardown (`PipelineInner::cached = false`).
+- `wgpu-hal::vulkan`:
+  - `Adapter` requests `geometry_shader` and `tessellation_shader` core physical-device features
+    when supported and records them in `PrivateCapabilities`.
+  - `Device::create_bind_group_layout` includes `GEOMETRY | TESSELLATION_CONTROL |
+    TESSELLATION_EVALUATION` stage visibility on graphics descriptor bindings when enabled.
+  - `Device::supports_geometry_shaders`, `supports_tessellation_shaders`, and
+    `create_native_stages_render_pipeline` create Vulkan graphics pipelines directly from
+    pre-compiled Vulkan SPIR-V stages with `layout.binding_map` descriptor remapping,
+    `VkPipelineTessellationStateCreateInfo` / `VK_PRIMITIVE_TOPOLOGY_PATCH_LIST`, and
+    `VK_EXT_conservative_rasterization`.
+- `wgpu-core` and `wgpu` expose `Device::supports_native_geometry_shaders`,
+  `Device::supports_native_tessellation_shaders`, and
+  `Device::create_render_pipeline_native_stages` (returning `None` on backends that do not
+  implement it, such as Metal). Ordinary WebGPU pipelines and non-desktop backends are unchanged.
+
+Verified on Linux NVIDIA OpenGL Core and Vulkan (`tests/projects/geomtess`,
+`crates/unbound-app/src/render/gl_backend_tests.rs`, and
+`crates/unbound-app/src/render/layout_gpu_tests.rs`).

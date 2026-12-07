@@ -313,6 +313,7 @@ pub(super) fn map_primitive_state(state: &wgt::PrimitiveState) -> super::Primiti
             wgt::PolygonMode::Line => glow::LINE,
             wgt::PolygonMode::Point => glow::POINT,
         },
+        conservative: state.conservative,
     }
 }
 

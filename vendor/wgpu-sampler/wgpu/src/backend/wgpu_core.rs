@@ -525,6 +525,18 @@ impl CoreDevice {
         self.context.0.device_supports_texture_view_swizzle(self.id)
     }
 
+    pub(crate) fn supports_native_geometry_shaders(&self) -> bool {
+        self.context
+            .0
+            .device_supports_native_geometry_shaders(self.id)
+    }
+
+    pub(crate) fn supports_native_tessellation_shaders(&self) -> bool {
+        self.context
+            .0
+            .device_supports_native_tessellation_shaders(self.id)
+    }
+
     pub(crate) fn create_texture_metal_packed(
         &self,
         desc: &crate::TextureDescriptor<'_>,
@@ -640,6 +652,84 @@ impl CoreDevice {
                 cause,
                 desc.label,
                 "Device::create_render_pipeline_metal_packed",
+            );
+        }
+        CoreRenderPipeline {
+            context: self.context.clone(),
+            id,
+            error_sink: Arc::clone(&self.error_sink),
+        }
+        .into()
+    }
+
+    pub(crate) fn create_render_pipeline_native_stages(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<'_>,
+        native_stages: &wgc::NativeGraphicsStages,
+    ) -> dispatch::DispatchRenderPipeline {
+        use wgc::pipeline as pipe;
+
+        let vertex_buffers: ArrayVec<_, { wgc::MAX_VERTEX_BUFFERS }> = desc
+            .vertex
+            .buffers
+            .iter()
+            .map(|vbuf| {
+                vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
+                    array_stride: vbuf.array_stride,
+                    step_mode: vbuf.step_mode,
+                    attributes: Borrowed(vbuf.attributes),
+                })
+            })
+            .collect();
+
+        let descriptor = pipe::RenderPipelineDescriptor {
+            label: desc.label.map(Borrowed),
+            layout: desc.layout.map(|layout| layout.inner.as_core().id),
+            vertex: pipe::VertexState {
+                stage: pipe::ProgrammableStageDescriptor {
+                    module: desc.vertex.module.inner.as_core().id,
+                    entry_point: desc.vertex.entry_point.map(Borrowed),
+                    constants: Default::default(),
+                    zero_initialize_workgroup_memory: desc
+                        .vertex
+                        .compilation_options
+                        .zero_initialize_workgroup_memory,
+                },
+                buffers: Borrowed(&vertex_buffers),
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment: desc.fragment.as_ref().map(|frag| pipe::FragmentState {
+                stage: pipe::ProgrammableStageDescriptor {
+                    module: frag.module.inner.as_core().id,
+                    entry_point: frag.entry_point.map(Borrowed),
+                    constants: Default::default(),
+                    zero_initialize_workgroup_memory: frag
+                        .compilation_options
+                        .zero_initialize_workgroup_memory,
+                },
+                targets: Borrowed(frag.targets),
+            }),
+            multiview_mask: desc.multiview_mask,
+            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+        };
+
+        let (id, error) = self
+            .context
+            .0
+            .device_create_render_pipeline_native_stages(
+                self.id,
+                &descriptor,
+                native_stages,
+                None,
+            );
+        if let Some(cause) = error {
+            self.context.handle_error(
+                &self.error_sink,
+                cause,
+                desc.label,
+                "Device::create_render_pipeline_native_stages",
             );
         }
         CoreRenderPipeline {

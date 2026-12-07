@@ -644,6 +644,297 @@ impl super::Device {
             first_instance_location,
             immediates_descs: uniforms,
             clip_distance_count,
+            cached: true,
+        }))
+    }
+
+    /// Unbound: whether this desktop OpenGL context supports native SPIR-V geometry shaders
+    /// (`GL_ARB_gl_spirv`).
+    pub fn supports_geometry_shaders(&self) -> bool {
+        !self.shared.es
+            && self.shared.shader_binary.is_some()
+            && self.shared.specialize_shader.is_some()
+    }
+
+    /// Unbound: whether this desktop OpenGL context supports native SPIR-V tessellation shaders
+    /// (`GL_ARB_gl_spirv` + `glPatchParameteri`).
+    pub fn supports_tessellation_shaders(&self) -> bool {
+        self.supports_geometry_shaders() && self.shared.patch_parameter_i.is_some()
+    }
+
+    /// Unbound: creates an OpenGL Core render pipeline from pre-compiled OpenGL 4.5 SPIR-V stages
+    /// (VS + optional HS/DS/GS + optional FS) using `GL_ARB_gl_spirv`.
+    pub unsafe fn create_native_stages_render_pipeline(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            dyn crate::DynPipelineLayout,
+            dyn crate::DynShaderModule,
+            dyn crate::DynPipelineCache,
+        >,
+        native: &crate::NativeGraphicsStages,
+    ) -> Result<alloc::boxed::Box<dyn crate::DynRenderPipeline>, crate::PipelineError> {
+        const GL_SHADER_BINARY_FORMAT_SPIR_V: u32 = 0x9551;
+        const GL_GEOMETRY_SHADER: u32 = 0x8DD9;
+        const GL_TESS_EVALUATION_SHADER: u32 = 0x8E87;
+        const GL_TESS_CONTROL_SHADER: u32 = 0x8E88;
+
+        let layout = desc
+            .layout
+            .as_any()
+            .downcast_ref::<super::PipelineLayout>()
+            .expect("pipeline layout is not an OpenGL pipeline layout");
+
+        let (Some(shader_binary), Some(specialize_shader)) =
+            (self.shared.shader_binary, self.shared.specialize_shader)
+        else {
+            return Err(crate::PipelineError::Linkage(
+                wgt::ShaderStages::VERTEX,
+                "OpenGL context does not support GL_ARB_gl_spirv".into(),
+            ));
+        };
+        if native.patch_control_points > 0 && self.shared.patch_parameter_i.is_none() {
+            return Err(crate::PipelineError::Linkage(
+                wgt::ShaderStages::VERTEX,
+                "OpenGL context does not support tessellation shaders".into(),
+            ));
+        }
+
+        let (_, vertex_buffers) = match &desc.vertex_processor {
+            crate::VertexProcessor::Standard {
+                vertex_buffers,
+                ref vertex_stage,
+            } => (vertex_stage, vertex_buffers),
+            crate::VertexProcessor::Mesh { .. } => unreachable!(),
+        };
+
+        let gl = &self.shared.context.lock();
+        let program = unsafe { gl.create_program() }.unwrap();
+        #[cfg(native)]
+        if let Some(label) = desc.label {
+            if self
+                .shared
+                .private_caps
+                .contains(PrivateCapabilities::DEBUG_FNS)
+            {
+                let name = program.0.get();
+                unsafe { gl.object_label(glow::PROGRAM, name, Some(label)) };
+            }
+        }
+
+        let compile_spirv_stage = |target: u32,
+                                   stage: &crate::NativeSpirvStage,
+                                   err_stage: wgt::ShaderStages|
+         -> Result<glow::Shader, crate::PipelineError> {
+            let mut words = stage.words.clone();
+            for &(word_idx, group, binding) in &stage.gl_binding_remaps {
+                let slot = layout
+                    .group_infos
+                    .get(group as usize)
+                    .and_then(|g| g.as_ref())
+                    .and_then(|g| g.binding_to_slot.get(binding as usize))
+                    .copied()
+                    .filter(|&s| s != !0)
+                    .ok_or_else(|| {
+                        crate::PipelineError::Linkage(
+                            err_stage,
+                            alloc::format!(
+                                "missing OpenGL binding slot for group {group} binding {binding}"
+                            ),
+                        )
+                    })?;
+                if word_idx < words.len() {
+                    words[word_idx] = u32::from(slot);
+                }
+            }
+            let raw = unsafe { gl.create_shader(target) }.map_err(|e| {
+                crate::PipelineError::Linkage(err_stage, alloc::format!("glCreateShader: {e}"))
+            })?;
+            let id = raw.0.get();
+            let byte_len = (words.len() * 4) as i32;
+            unsafe {
+                shader_binary(
+                    1,
+                    &id,
+                    GL_SHADER_BINARY_FORMAT_SPIR_V,
+                    words.as_ptr().cast(),
+                    byte_len,
+                );
+            }
+            let entry_c = alloc::ffi::CString::new(stage.entry_point.as_str()).map_err(|e| {
+                unsafe { gl.delete_shader(raw) };
+                crate::PipelineError::Linkage(err_stage, alloc::format!("entry point: {e}"))
+            })?;
+            unsafe {
+                specialize_shader(
+                    id,
+                    entry_c.as_ptr(),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                );
+            }
+            let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
+            let msg = unsafe { gl.get_shader_info_log(raw) };
+            if !compiled_ok {
+                unsafe { gl.delete_shader(raw) };
+                return Err(crate::PipelineError::Linkage(err_stage, msg));
+            }
+            Ok(raw)
+        };
+
+        let mut shaders: ArrayVec<glow::Shader, 5> = ArrayVec::new();
+        let stage_specs: [(u32, Option<&crate::NativeSpirvStage>, wgt::ShaderStages); 5] = [
+            (
+                glow::VERTEX_SHADER,
+                Some(&native.vertex),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                GL_TESS_CONTROL_SHADER,
+                native.hull.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                GL_TESS_EVALUATION_SHADER,
+                native.domain.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                GL_GEOMETRY_SHADER,
+                native.geometry.as_ref(),
+                wgt::ShaderStages::VERTEX,
+            ),
+            (
+                glow::FRAGMENT_SHADER,
+                native.fragment.as_ref(),
+                wgt::ShaderStages::FRAGMENT,
+            ),
+        ];
+        for (target, maybe_stage, err_stage) in stage_specs {
+            let Some(stage) = maybe_stage else {
+                continue;
+            };
+            match compile_spirv_stage(target, stage, err_stage) {
+                Ok(s) => shaders.push(s),
+                Err(e) => {
+                    for s in shaders {
+                        unsafe { gl.delete_shader(s) };
+                    }
+                    unsafe { gl.delete_program(program) };
+                    return Err(e);
+                }
+            }
+        }
+        for &s in &shaders {
+            unsafe { gl.attach_shader(program, s) };
+        }
+        unsafe { gl.link_program(program) };
+        for s in shaders {
+            unsafe { gl.delete_shader(s) };
+        }
+        let linked_ok = unsafe { gl.get_program_link_status(program) };
+        let msg = unsafe { gl.get_program_info_log(program) };
+        if !linked_ok {
+            unsafe { gl.delete_program(program) };
+            return Err(crate::PipelineError::Linkage(
+                wgt::ShaderStages::VERTEX_FRAGMENT,
+                msg,
+            ));
+        }
+
+        let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
+        for &(tg, tb, sg, sb) in &native.gl_sampler_pairs {
+            if let (Some(ts), Some(ss)) = (
+                layout
+                    .group_infos
+                    .get(tg as usize)
+                    .and_then(|g| g.as_ref())
+                    .and_then(|g| g.binding_to_slot.get(tb as usize))
+                    .copied()
+                    .filter(|&s| s != !0),
+                layout
+                    .group_infos
+                    .get(sg as usize)
+                    .and_then(|g| g.as_ref())
+                    .and_then(|g| g.binding_to_slot.get(sb as usize))
+                    .copied()
+                    .filter(|&s| s != !0),
+            ) {
+                if (ts as usize) < sampler_map.len() {
+                    sampler_map[ts as usize] = Some(ss);
+                }
+            }
+        }
+
+        let inner = Arc::new(super::PipelineInner {
+            program,
+            sampler_map,
+            first_instance_location: None,
+            immediates_descs: ArrayVec::new(),
+            clip_distance_count: 0,
+            cached: false,
+        });
+
+        let (vertex_buffers, vertex_attributes) = {
+            let mut buffers = Vec::new();
+            let mut attributes = Vec::new();
+            for (index, vb_layout) in vertex_buffers.iter().enumerate() {
+                let vb_desc = if let Some(vb_layout) = vb_layout {
+                    for vat in vb_layout.attributes.iter() {
+                        let format_desc = conv::describe_vertex_format(vat.format);
+                        attributes.push(super::AttributeDesc {
+                            location: vat.shader_location,
+                            offset: vat.offset as u32,
+                            buffer_index: index as u32,
+                            format_desc,
+                        });
+                    }
+                    Some(super::VertexBufferDesc {
+                        step: vb_layout.step_mode,
+                        stride: vb_layout.array_stride as u32,
+                    })
+                } else {
+                    None
+                };
+                buffers.push(vb_desc);
+            }
+            (buffers.into_boxed_slice(), attributes.into_boxed_slice())
+        };
+
+        let color_targets = {
+            let mut targets = Vec::new();
+            for ct in desc.color_targets.iter().filter_map(|at| at.as_ref()) {
+                targets.push(super::ColorTargetDesc {
+                    mask: ct.write_mask,
+                    blend: ct.blend.as_ref().map(conv::map_blend),
+                });
+            }
+            targets.into_boxed_slice()
+        };
+
+        self.counters.render_pipelines.add(1);
+
+        Ok(alloc::boxed::Box::new(super::RenderPipeline {
+            inner,
+            primitive: desc.primitive,
+            vertex_buffers,
+            vertex_attributes,
+            color_targets,
+            depth: desc.depth_stencil.as_ref().map(|ds| super::DepthState {
+                function: conv::map_compare_func(ds.depth_compare.unwrap_or_default()),
+                mask: ds.depth_write_enabled.unwrap_or_default(),
+            }),
+            depth_bias: desc
+                .depth_stencil
+                .as_ref()
+                .map(|ds| ds.bias)
+                .unwrap_or_default(),
+            stencil: desc
+                .depth_stencil
+                .as_ref()
+                .map(|ds| conv::map_stencil(&ds.stencil)),
+            alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
+            patch_control_points: native.patch_control_points,
         }))
     }
 }
@@ -1725,21 +2016,23 @@ impl crate::Device for super::Device {
                 .as_ref()
                 .map(|ds| conv::map_stencil(&ds.stencil)),
             alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
+            patch_control_points: 0,
         })
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
         // If the pipeline only has 2 strong references remaining, they're `pipeline` and `program_cache`
-        // This is safe to assume as long as:
-        // - `RenderPipeline` can't be cloned
-        // - The only place that we can get a new reference is during `program_cache.lock()`
-        if Arc::strong_count(&pipeline.inner) == 2 {
+        // (or 1 strong reference for uncached native SPIR-V pipelines).
+        if pipeline.inner.cached && Arc::strong_count(&pipeline.inner) == 2 {
             let gl = &self.shared.context.lock();
             let mut program_cache = self.shared.program_cache.lock();
             program_cache.retain(|_, v| match *v {
                 Ok(ref p) => p.program != pipeline.inner.program,
                 Err(_) => false,
             });
+            unsafe { gl.delete_program(pipeline.inner.program) };
+        } else if !pipeline.inner.cached && Arc::strong_count(&pipeline.inner) == 1 {
+            let gl = &self.shared.context.lock();
             unsafe { gl.delete_program(pipeline.inner.program) };
         }
 

@@ -1409,6 +1409,34 @@ impl Device {
         false
     }
 
+    pub fn supports_native_geometry_shaders(&self) -> bool {
+        let raw = self.raw().as_any();
+        #[cfg(vulkan)]
+        if let Some(device) = raw.downcast_ref::<hal::vulkan::Device>() {
+            return device.supports_geometry_shaders();
+        }
+        #[cfg(gles)]
+        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
+            return device.supports_geometry_shaders();
+        }
+        let _ = raw;
+        false
+    }
+
+    pub fn supports_native_tessellation_shaders(&self) -> bool {
+        let raw = self.raw().as_any();
+        #[cfg(vulkan)]
+        if let Some(device) = raw.downcast_ref::<hal::vulkan::Device>() {
+            return device.supports_tessellation_shaders();
+        }
+        #[cfg(gles)]
+        if let Some(device) = raw.downcast_ref::<hal::gles::Device>() {
+            return device.supports_tessellation_shaders();
+        }
+        let _ = raw;
+        false
+    }
+
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
@@ -4375,14 +4403,40 @@ impl Device {
         Arc<pipeline::RenderPipeline>,
         Option<pipeline::CreateRenderPipelineError>,
     ) {
-        let (render_pipeline, error) =
-            match self.create_render_pipeline_inner_with_packed(desc.clone(), packed_targets) {
-                Ok(pipeline) => (pipeline, None),
-                Err(e) => (
-                    pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
-                    Some(e),
-                ),
-            };
+        self.create_render_pipeline_with_options(desc, packed_targets, None)
+    }
+
+    pub fn create_render_pipeline_native_stages(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        native_stages: &hal::NativeGraphicsStages,
+    ) -> (
+        Arc<pipeline::RenderPipeline>,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        self.create_render_pipeline_with_options(desc, &[], Some(native_stages))
+    }
+
+    fn create_render_pipeline_with_options(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        packed_targets: &[hal::MetalPackedFormat],
+        native_stages: Option<&hal::NativeGraphicsStages>,
+    ) -> (
+        Arc<pipeline::RenderPipeline>,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        let (render_pipeline, error) = match self.create_render_pipeline_inner_with_options(
+            desc.clone(),
+            packed_targets,
+            native_stages,
+        ) {
+            Ok(pipeline) => (pipeline, None),
+            Err(e) => (
+                pipeline::RenderPipeline::invalid(self.clone(), desc.label.to_string()),
+                Some(e),
+            ),
+        };
         #[cfg(feature = "trace")]
         if let Some(ref mut trace) = *self.trace.lock() {
             use crate::device::trace::IntoTrace;
@@ -4398,13 +4452,14 @@ impl Device {
         self: &Arc<Self>,
         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
-        self.create_render_pipeline_inner_with_packed(desc, &[])
+        self.create_render_pipeline_inner_with_options(desc, &[], None)
     }
 
-    fn create_render_pipeline_inner_with_packed(
+    fn create_render_pipeline_inner_with_options(
         self: &Arc<Self>,
         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
         packed_targets: &[hal::MetalPackedFormat],
+        native_stages: Option<&hal::NativeGraphicsStages>,
     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreateRenderPipelineError> {
         use wgt::TextureFormatFeatureFlags as Tfff;
 
@@ -4854,20 +4909,22 @@ impl Device {
                         )
                         .map_err(stage_err)?;
 
-                    if let Some(interface) = vertex_shader_module.interface.interface() {
-                        immediate_slots_required |= interface
-                            .immediate_slots_required(stage.to_naga(), &_vertex_entry_point_name);
-                        io = interface
-                            .check_stage(
-                                &mut binding_layout_source,
-                                &mut shader_binding_sizes,
-                                &_vertex_entry_point_name,
-                                stage,
-                                io,
-                                Some(desc.primitive.topology),
-                            )
-                            .map_err(stage_err)?;
-                        validated_stages |= stage_bit;
+                    if native_stages.is_none() {
+                        if let Some(interface) = vertex_shader_module.interface.interface() {
+                            immediate_slots_required |= interface
+                                .immediate_slots_required(stage.to_naga(), &_vertex_entry_point_name);
+                            io = interface
+                                .check_stage(
+                                    &mut binding_layout_source,
+                                    &mut shader_binding_sizes,
+                                    &_vertex_entry_point_name,
+                                    stage,
+                                    io,
+                                    Some(desc.primitive.topology),
+                                )
+                                .map_err(stage_err)?;
+                            validated_stages |= stage_bit;
+                        }
                     }
                     Some(hal::ProgrammableStage {
                         module: vertex_shader_module.raw(),
@@ -4998,20 +5055,22 @@ impl Device {
                     )
                     .map_err(stage_err)?;
 
-                if let Some(interface) = shader_module.interface.interface() {
-                    immediate_slots_required |= interface
-                        .immediate_slots_required(stage.to_naga(), &fragment_entry_point_name);
-                    io = interface
-                        .check_stage(
-                            &mut binding_layout_source,
-                            &mut shader_binding_sizes,
-                            &fragment_entry_point_name,
-                            stage,
-                            io,
-                            Some(desc.primitive.topology),
-                        )
-                        .map_err(stage_err)?;
-                    validated_stages |= stage_bit;
+                if native_stages.is_none() {
+                    if let Some(interface) = shader_module.interface.interface() {
+                        immediate_slots_required |= interface
+                            .immediate_slots_required(stage.to_naga(), &fragment_entry_point_name);
+                        io = interface
+                            .check_stage(
+                                &mut binding_layout_source,
+                                &mut shader_binding_sizes,
+                                &fragment_entry_point_name,
+                                stage,
+                                io,
+                                Some(desc.primitive.topology),
+                            )
+                            .map_err(stage_err)?;
+                        validated_stages |= stage_bit;
+                    }
                 }
 
                 Some(hal::ProgrammableStage {
@@ -5184,7 +5243,42 @@ impl Device {
             let has_packed = packed_targets
                 .iter()
                 .any(|&p| p != hal::MetalPackedFormat::None);
-            let create_result = if has_packed {
+            let create_result = if let Some(native) = native_stages {
+                let raw_any = self.raw().as_any();
+                #[cfg(vulkan)]
+                let vk_res = raw_any
+                    .downcast_ref::<hal::vulkan::Device>()
+                    .map(|vulkan| unsafe {
+                        vulkan.create_native_stages_render_pipeline(&pipeline_desc, native)
+                    });
+                #[cfg(not(vulkan))]
+                let vk_res: Option<Result<_, _>> = None;
+
+                if let Some(res) = vk_res {
+                    res
+                } else {
+                    #[cfg(gles)]
+                    let gl_res = raw_any
+                        .downcast_ref::<hal::gles::Device>()
+                        .map(|gles| unsafe {
+                            gles.create_native_stages_render_pipeline(&pipeline_desc, native)
+                        });
+                    #[cfg(not(gles))]
+                    let gl_res: Option<Result<_, _>> = None;
+
+                    if let Some(res) = gl_res {
+                        res
+                    } else {
+                        let _ = (raw_any, native);
+                        return Err(pipeline::CreateRenderPipelineError::Internal {
+                            stage: wgt::ShaderStages::VERTEX,
+                            error:
+                                "native multi-stage render pipeline requires Vulkan or OpenGL Core"
+                                    .into(),
+                        });
+                    }
+                }
+            } else if has_packed {
                 #[cfg(metal)]
                 {
                     let Some(metal) = self.raw().as_any().downcast_ref::<hal::metal::Device>()
