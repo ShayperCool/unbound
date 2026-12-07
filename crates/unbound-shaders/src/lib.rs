@@ -24,6 +24,7 @@ mod inout_parameters;
 mod matrix_casts;
 mod matrix_swizzles;
 mod opaque_members;
+mod precache;
 mod samplers;
 mod scopes;
 mod surface;
@@ -40,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 83;
+pub const FORMAT_VERSION: u32 = 84;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -454,7 +455,7 @@ pub enum TextureDim {
 }
 
 /// A program's `#pragma`s that matter here.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Pragmas {
     pub vertex: Option<String>,
     pub hull: Option<String>,
@@ -831,6 +832,19 @@ pub struct ShaderCompiler {
     /// Compiled variants by program, keywords, linear space, and UAV storage texture formats.
     memory: HashMap<(Program, Vec<String>, bool, Vec<(u32, String)>), Arc<Compiled>>,
     pragmas: HashMap<(Program, bool), Pragmas>,
+    compute_pragmas: HashMap<compute::ComputeProgram, compute::ComputePragmas>,
+    compute_memory: HashMap<
+        (
+            compute::ComputeProgram,
+            String,
+            Vec<String>,
+            Vec<(String, String)>,
+        ),
+        Arc<compute::CompiledKernel>,
+    >,
+    file_hashes: precache::FileHashCache,
+    /// Number of HLSL preprocessing runs performed by this compiler instance.
+    preprocess_runs: std::sync::atomic::AtomicUsize,
     /// The shader files and requirement names warned of ([`ShaderCompiler::pragmas`]): each
     /// once per file, however many of its passes and variants read them.
     warned: HashSet<(PathBuf, String)>,
@@ -863,9 +877,19 @@ impl ShaderCompiler {
             compiler: shaderc::Compiler::new().context("starting glslang (shaderc)")?,
             memory: HashMap::new(),
             pragmas: HashMap::new(),
+            compute_pragmas: HashMap::new(),
+            compute_memory: HashMap::new(),
+            file_hashes: precache::FileHashCache::default(),
+            preprocess_runs: std::sync::atomic::AtomicUsize::new(0),
             warned: HashSet::new(),
             claimed: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preprocess_runs(&self) -> usize {
+        self.preprocess_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The directory of this compiler's cache entries, claimed for the process on first use
@@ -888,8 +912,32 @@ impl ShaderCompiler {
         if let Some(p) = self.pragmas.get(&key) {
             return Ok(p.clone());
         }
-        let discovered = self.discover(program, linear)?;
-        self.finish_pragmas(key, program, linear, &discovered)
+        let pre_path = self.cache_dir().map(|dir| {
+            let pre_key = precache::pragmas_key(&self.settings, program, linear);
+            dir.join(format!("p-{pre_key}.json"))
+        });
+        if let Some(path) = &pre_path
+            && let Some(cached) = precache::read_json::<precache::CachedPragmas>(path)
+            && self.file_hashes.deps_valid(&cached.deps)
+        {
+            self.warn_left_out(&program.file, &cached.pragmas.requirements.unknown);
+            self.pragmas.insert(key, cached.pragmas.clone());
+            return Ok(cached.pragmas);
+        }
+        let mut deps = precache::DepRecorder::default();
+        let discovered = self.discover_tracked(program, linear, Some(&mut deps))?;
+        let pragmas =
+            self.finish_pragmas_tracked(key, program, linear, &discovered, Some(&mut deps))?;
+        if let Some(path) = &pre_path {
+            precache::write_json(
+                path,
+                &precache::CachedPragmas {
+                    deps: deps.into_deps(),
+                    pragmas: pragmas.clone(),
+                },
+            );
+        }
+        Ok(pragmas)
     }
 
     fn finish_pragmas(
@@ -899,10 +947,21 @@ impl ShaderCompiler {
         linear: bool,
         discovered: &[preprocess::Pragma],
     ) -> Result<Pragmas> {
+        self.finish_pragmas_tracked(key, program, linear, discovered, None)
+    }
+
+    fn finish_pragmas_tracked(
+        &mut self,
+        key: (Program, bool),
+        program: &Program,
+        linear: bool,
+        discovered: &[preprocess::Pragma],
+        mut deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<Pragmas> {
         let mut pragmas = Pragmas::read(discovered);
         if let Some(words) = pragmas.surface.take() {
             let pass = surface::Surface::parse(&words)?.program(program, None);
-            pragmas = Pragmas::read(&self.discover(&pass, linear)?);
+            pragmas = Pragmas::read(&self.discover_tracked(&pass, linear, deps.as_deref_mut())?);
             pragmas.surface = Some(words);
         }
         self.warn_left_out(&program.file, &pragmas.requirements.unknown);
@@ -935,14 +994,39 @@ impl ShaderCompiler {
     /// `SHADER_TARGET` before the pragma (URP's FSR include under `#pragma target 4.5`) does
     /// not stop the reading; compiling the variant still fails on an active one.
     fn discover(&self, program: &Program, linear: bool) -> Result<Vec<preprocess::Pragma>> {
-        self.discover_output(program, linear).map(|out| out.pragmas)
+        self.discover_tracked(program, linear, None)
+    }
+
+    fn discover_tracked(
+        &self,
+        program: &Program,
+        linear: bool,
+        deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<Vec<preprocess::Pragma>> {
+        self.discover_output_tracked(program, linear, deps)
+            .map(|out| out.pragmas)
     }
 
     fn discover_output(&self, program: &Program, linear: bool) -> Result<preprocess::Output> {
-        let read = |requirements: &targets::Requirements| {
+        self.discover_output_tracked(program, linear, None)
+    }
+
+    fn discover_output_tracked(
+        &self,
+        program: &Program,
+        linear: bool,
+        mut deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<preprocess::Output> {
+        let mut read = |requirements: &targets::Requirements| {
             let variant = requirements.variant(&[], self.settings.device);
             let defines = self.defines(program, &[], &variant, linear, "SHADER_STAGE_VERTEX");
-            self.preprocess_with(program, &defines, true)
+            self.preprocess_with_options_tracked(
+                program,
+                &defines,
+                true,
+                false,
+                deps.as_deref_mut(),
+            )
         };
         let unread = targets::Requirements::default();
         let out = read(&unread)?;
@@ -1024,6 +1108,77 @@ impl ShaderCompiler {
                 "the variant requires `{feature}`: the Unity Editor draws such a variant with the error shader"
             );
         }
+        let cache_dir = self.cache_dir();
+        let empty_pre_path = cache_dir.as_ref().map(|dir| {
+            let pre_key = precache::graphics_key(
+                &self.settings,
+                program,
+                &selected,
+                linear,
+                &[],
+                &pragmas,
+                &variant,
+            );
+            dir.join(format!("g-{pre_key}.json"))
+        });
+        let uav_pre_path = if uav_formats.is_empty() {
+            None
+        } else {
+            cache_dir.as_ref().map(|dir| {
+                let pre_key = precache::graphics_key(
+                    &self.settings,
+                    program,
+                    &selected,
+                    linear,
+                    &uav_formats,
+                    &pragmas,
+                    &variant,
+                );
+                dir.join(format!("g-{pre_key}.json"))
+            })
+        };
+        if let Some(dir) = &cache_dir {
+            let hit = empty_pre_path
+                .as_deref()
+                .and_then(precache::read_json::<precache::CachedGraphicsIndex>)
+                .filter(|idx| {
+                    (uav_formats.is_empty() || !idx.has_rw_texture)
+                        && self.file_hashes.deps_valid(&idx.deps)
+                })
+                .or_else(|| {
+                    uav_pre_path
+                        .as_deref()
+                        .and_then(precache::read_json::<precache::CachedGraphicsIndex>)
+                        .filter(|idx| self.file_hashes.deps_valid(&idx.deps))
+                });
+            if let Some(index) = hit
+                && let Some(compiled) = precache::read_json::<Compiled>(
+                    &dir.join(format!("{}.json", index.compiled_hash)),
+                )
+            {
+                if compiled.framebuffer_fetch != 0
+                    && self
+                        .warned
+                        .insert((program.file.clone(), FRAMEBUFFER_FETCH_AVAILABLE.into()))
+                {
+                    tracing::warn!(
+                        "{}: the program reads its color targets (framebuffer fetch): Unbound copies \
+                         them before each of its draws, so triangles of one draw that overlap read the \
+                         color from before the draw (Metal's read what the earlier ones wrote)",
+                        program.file.display()
+                    );
+                }
+                let compiled = Arc::new(compiled);
+                if !index.has_rw_texture && !uav_formats.is_empty() {
+                    let ek = (key.0.clone(), selected.clone(), linear, Vec::new());
+                    self.memory.insert(ek, compiled.clone());
+                }
+                self.memory.insert(key, compiled.clone());
+                return Ok(compiled);
+            }
+        }
+
+        let mut deps = precache::DepRecorder::default();
         let generated;
         let program = match &pragmas.surface {
             Some(words) => {
@@ -1032,7 +1187,9 @@ impl ShaderCompiler {
                 let probe = surface.program(program, None);
                 let defines =
                     self.defines(&probe, &selected, &variant, linear, "SHADER_STAGE_FRAGMENT");
-                let text = self.preprocess(&probe, &defines)?.text;
+                let text = self
+                    .preprocess_tracked(&probe, &defines, Some(&mut deps))?
+                    .text;
                 let analysis = surface
                     .analyse(&text)
                     .with_context(|| format!("surface shader {}", program.file.display()))?;
@@ -1051,18 +1208,33 @@ impl ShaderCompiler {
             "SHADER_STAGE_FRAGMENT",
         );
         let opengl_tex_macros = has_extra_stages && self.settings.opengl_shading_language;
-        let vertex = self.preprocess_stage(program, &vertex_defines, opengl_tex_macros)?;
+        let vertex = self.preprocess_stage_tracked(
+            program,
+            &vertex_defines,
+            opengl_tex_macros,
+            Some(&mut deps),
+        )?;
         let hull_pp = match hull_entry.as_deref() {
             Some(_) => {
                 let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
-                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+                Some(self.preprocess_stage_tracked(
+                    program,
+                    &d,
+                    opengl_tex_macros,
+                    Some(&mut deps),
+                )?)
             }
             None => None,
         };
         let domain_pp = match domain_entry.as_deref() {
             Some(_) => {
                 let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_DOMAIN");
-                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+                Some(self.preprocess_stage_tracked(
+                    program,
+                    &d,
+                    opengl_tex_macros,
+                    Some(&mut deps),
+                )?)
             }
             None => None,
         };
@@ -1075,11 +1247,21 @@ impl ShaderCompiler {
                     linear,
                     "SHADER_STAGE_GEOMETRY",
                 );
-                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+                Some(self.preprocess_stage_tracked(
+                    program,
+                    &d,
+                    opengl_tex_macros,
+                    Some(&mut deps),
+                )?)
             }
             None => None,
         };
-        let fragment = self.preprocess_stage(program, &fragment_defines, opengl_tex_macros)?;
+        let fragment = self.preprocess_stage_tracked(
+            program,
+            &fragment_defines,
+            opengl_tex_macros,
+            Some(&mut deps),
+        )?;
         let mut instanced_set = vertex.instanced_properties.clone();
         for pp in [&hull_pp, &domain_pp, &geometry_pp].into_iter().flatten() {
             instanced_set.extend(pp.instanced_properties.iter().cloned());
@@ -1203,11 +1385,26 @@ impl ShaderCompiler {
             }
             h.finalize().to_hex().to_string()
         };
-        let cached = self.cache_dir().map(|d| d.join(format!("{hash}.json")));
+        let index_path = if has_rw_texture && !uav_formats.is_empty() {
+            uav_pre_path.as_deref()
+        } else {
+            empty_pre_path.as_deref()
+        };
+        let cached = cache_dir.as_ref().map(|d| d.join(format!("{hash}.json")));
         if let Some(path) = &cached
             && let Ok(text) = std::fs::read_to_string(path)
             && let Ok(compiled) = serde_json::from_str::<Compiled>(&text)
         {
+            if let Some(pre) = index_path {
+                precache::write_json(
+                    pre,
+                    &precache::CachedGraphicsIndex {
+                        deps: deps.into_deps(),
+                        compiled_hash: hash,
+                        has_rw_texture,
+                    },
+                );
+            }
             let compiled = Arc::new(compiled);
             if let Some(ek) = effective_key {
                 self.memory.insert(ek, compiled.clone());
@@ -1327,6 +1524,16 @@ impl ShaderCompiler {
             let temp = path.with_extension(format!("{}.tmp", std::process::id()));
             if std::fs::write(&temp, serde_json::to_vec(&compiled)?).is_ok() {
                 let _ = std::fs::rename(&temp, path);
+                if let Some(pre) = index_path {
+                    precache::write_json(
+                        pre,
+                        &precache::CachedGraphicsIndex {
+                            deps: deps.into_deps(),
+                            compiled_hash: hash,
+                            has_rw_texture,
+                        },
+                    );
+                }
             }
         }
         let compiled = Arc::new(compiled);
@@ -1403,40 +1610,47 @@ impl ShaderCompiler {
         program: &Program,
         defines: &[(String, String)],
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options(program, defines, false, false)
+        self.preprocess_tracked(program, defines, None)
     }
 
-    fn preprocess_stage(
+    pub(crate) fn preprocess_tracked(
+        &self,
+        program: &Program,
+        defines: &[(String, String)],
+        deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<preprocess::Output> {
+        self.preprocess_with_options_tracked(program, defines, false, false, deps)
+    }
+
+    fn preprocess_stage_tracked(
         &self,
         program: &Program,
         defines: &[(String, String)],
         opengl_tex_macros: bool,
+        deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options(program, defines, false, opengl_tex_macros)
+        self.preprocess_with_options_tracked(program, defines, false, opengl_tex_macros, deps)
     }
 
-    /// [`Self::preprocess`], skipping active `#error` lines when `defer_errors`.
-    fn preprocess_with(
-        &self,
-        program: &Program,
-        defines: &[(String, String)],
-        defer_errors: bool,
-    ) -> Result<preprocess::Output> {
-        self.preprocess_with_options(program, defines, defer_errors, false)
-    }
-
-    fn preprocess_with_options(
+    fn preprocess_with_options_tracked(
         &self,
         program: &Program,
         defines: &[(String, String)],
         defer_errors: bool,
         opengl_tex_macros: bool,
+        deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
+        self.preprocess_runs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let includes = &self.settings.includes;
         let root = program.file.parent();
         let replay = defines.iter().any(|(k, _)| k == MESH_INSTANCE_REPLAY);
+        let tracked = std::cell::RefCell::new(deps);
         let resolve = |dir: Option<&Path>, name: &str| {
-            let (path, text) = resolve_include(includes, root, dir, name)?;
+            let (path, text) = {
+                let mut guard = tracked.borrow_mut();
+                resolve_include_tracked(includes, root, dir, name, guard.as_deref_mut())?
+            };
             // The instancing library, built-in or the render pipelines', is read without
             // instancing (its instanced properties are plain per-draw uniforms), then the
             // replay's instance ID macros follow.
@@ -2743,11 +2957,12 @@ fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
 
 /// Unity's include lookup: `Assets/...` and `Packages/<name>/...` from the project, then the
 /// including file's directory, the `.shader` file's, then the release's CGIncludes.
-fn resolve_include(
+fn resolve_include_tracked(
     includes: &Includes,
     root: Option<&Path>,
     dir: Option<&Path>,
     name: &str,
+    mut deps: Option<&mut precache::DepRecorder>,
 ) -> Option<(PathBuf, String)> {
     let name = name.replace('\\', "/");
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -2769,9 +2984,22 @@ fn resolve_include(
     if let Some(cg) = &includes.cg_includes {
         candidates.push(cg.join(&name));
     }
-    candidates
-        .into_iter()
-        .find_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)))
+    for p in candidates {
+        match std::fs::read_to_string(&p) {
+            Ok(t) => {
+                if let Some(recorder) = deps.as_deref_mut() {
+                    recorder.record_resolved(p.clone(), t.as_bytes());
+                }
+                return Some((p, t));
+            }
+            Err(_) => {
+                if let Some(recorder) = deps.as_deref_mut() {
+                    recorder.record_absent(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -6816,5 +7044,261 @@ float4 frag(float4 p : SV_Position) : SV_Target {
         assert_eq!(comp_diags.len(), 1);
         assert!(!comp_diags[0].is_warning);
         assert_eq!(comp_diags[0].line, 2);
+    }
+
+    #[test]
+    fn pre_preprocess_cache_hit_skips_preprocessing_and_invalidates_soundly() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precache-gfx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shaders_dir = dir.join("project/Assets/Shaders");
+        let cg_dir = dir.join("cg_includes");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        std::fs::create_dir_all(&cg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let leaf_path = shaders_dir.join("Leaf.hlsl");
+        let mid_path = shaders_dir.join("Mid.hlsl");
+        let cg_fallback = cg_dir.join("Fallback.hlsl");
+        std::fs::write(&leaf_path, "float4 _LeafA;\n#define LEAF_VAL _LeafA\n").unwrap();
+        std::fs::write(&mid_path, "#include \"Leaf.hlsl\"\n").unwrap();
+        std::fs::write(&cg_fallback, "float4 _FromCg;\n#define EXTRA_VAL _FromCg\n").unwrap();
+
+        let make_settings = |platform_defines: Vec<String>| Settings {
+            includes: Includes {
+                project: dir.join("project"),
+                packages: Vec::new(),
+                cg_includes: Some(cg_dir.clone()),
+            },
+            unity_version: 6000071,
+            cache_dir: Some(cache_dir.clone()),
+            platform_defines,
+            ..Settings::default()
+        };
+
+        let base_source = r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ ALT_ON
+#include "Mid.hlsl"
+#include "Fallback.hlsl"
+#ifdef ALT_ON
+float4 _AltTint;
+#endif
+#ifdef EXTRA_DEF
+float4 _ExtraDefTint;
+#endif
+float4 vert(float4 p : POSITION) : SV_Position { return p; }
+float4 frag() : SV_Target {
+    float4 c = LEAF_VAL + EXTRA_VAL;
+#ifdef ALT_ON
+    c += _AltTint;
+#endif
+#ifdef EXTRA_DEF
+    c += _ExtraDefTint;
+#endif
+    return c;
+}
+"#;
+        let prog = Program {
+            file: shaders_dir.join("Test.shader"),
+            source: base_source.into(),
+            cg: false,
+            light_mode: None,
+        };
+
+        // 1. Cold compile populates both post-preprocess and pre-preprocess caches.
+        let mut c1 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled1 = c1.compile(&prog, &[], true).unwrap();
+        assert!(c1.preprocess_runs() > 0, "cold compile must preprocess");
+        assert!(compiled1.uniforms.iter().any(|u| u.name == "_LeafA"));
+        assert!(compiled1.uniforms.iter().any(|u| u.name == "_FromCg"));
+
+        // 2. Warm compile on a fresh ShaderCompiler must hit pre-preprocess cache with 0 preprocess runs.
+        let mut c2 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled2 = c2.compile(&prog, &[], true).unwrap();
+        assert_eq!(
+            c2.preprocess_runs(),
+            0,
+            "warm pre-preprocess hit must skip HLSL preprocessing"
+        );
+        assert_eq!(*compiled1, *compiled2);
+
+        // 2b. Non-RWTexture shaders reuse the pre-preprocess index across different UAV formats.
+        let mut c2_uav = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled2_uav = c2_uav
+            .compile_with_uav_formats(&prog, &[], true, &[(0, "Rgba16Float".into())])
+            .unwrap();
+        assert_eq!(
+            c2_uav.preprocess_runs(),
+            0,
+            "non-RWTexture shader should hit pre-preprocess cache across UAV formats"
+        );
+        assert_eq!(*compiled1, *compiled2_uav);
+
+        // 3. Modifying a transitive #include (Leaf.hlsl) must invalidate cleanly.
+        std::fs::write(&leaf_path, "float4 _LeafB;\n#define LEAF_VAL _LeafB\n").unwrap();
+        let mut c3 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled3 = c3.compile(&prog, &[], true).unwrap();
+        assert!(
+            c3.preprocess_runs() > 0,
+            "transitive include edit must miss pre-preprocess cache"
+        );
+        assert!(compiled3.uniforms.iter().any(|u| u.name == "_LeafB"));
+        assert!(!compiled3.uniforms.iter().any(|u| u.name == "_LeafA"));
+
+        // Warm hit after transitive edit succeeds with 0 preprocess runs.
+        let mut c3_warm = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled3_warm = c3_warm.compile(&prog, &[], true).unwrap();
+        assert_eq!(c3_warm.preprocess_runs(), 0);
+        assert_eq!(*compiled3, *compiled3_warm);
+
+        // 4. Adding a higher-priority shadowing #include file must invalidate cleanly.
+        let shadow_path = shaders_dir.join("Fallback.hlsl");
+        std::fs::write(
+            &shadow_path,
+            "float4 _FromShadow;\n#define EXTRA_VAL _FromShadow\n",
+        )
+        .unwrap();
+        let mut c4 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled4 = c4.compile(&prog, &[], true).unwrap();
+        assert!(
+            c4.preprocess_runs() > 0,
+            "higher-priority shadowing include must miss pre-preprocess cache"
+        );
+        assert!(compiled4.uniforms.iter().any(|u| u.name == "_FromShadow"));
+        assert!(!compiled4.uniforms.iter().any(|u| u.name == "_FromCg"));
+
+        // 5. Changing a keyword or platform define must miss cleanly.
+        let mut c5 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let compiled_kw = c5.compile(&prog, &["ALT_ON".into()], true).unwrap();
+        assert!(c5.preprocess_runs() > 0);
+        assert!(compiled_kw.uniforms.iter().any(|u| u.name == "_AltTint"));
+
+        let mut c6 = ShaderCompiler::new(make_settings(vec!["EXTRA_DEF".into()])).unwrap();
+        let compiled_def = c6.compile(&prog, &[], true).unwrap();
+        assert!(c6.preprocess_runs() > 0);
+        assert!(
+            compiled_def
+                .uniforms
+                .iter()
+                .any(|u| u.name == "_ExtraDefTint")
+        );
+
+        // 6. Changing the main source must miss cleanly.
+        let mut edited_prog = prog.clone();
+        edited_prog.source = format!("{base_source}\n// main-source-edited\n");
+        let mut c7 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let _ = c7.compile(&edited_prog, &[], true).unwrap();
+        assert!(c7.preprocess_runs() > 0);
+
+        // 7. FORMAT_VERSION / COMPILER isolation: a different format version or compiler uses a
+        // separate keyed directory and cache key prefix.
+        assert_ne!(
+            unbound_source_identity::keyed_dir(&cache_dir, FORMAT_VERSION, COMPILER),
+            unbound_source_identity::keyed_dir(&cache_dir, FORMAT_VERSION + 1, COMPILER)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_preprocess_compute_cache_hit_skips_preprocessing_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precache-comp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shaders_dir = dir.join("project/Assets/Shaders");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let leaf_path = shaders_dir.join("CompLeaf.hlsl");
+        let mid_path = shaders_dir.join("CompMid.hlsl");
+        std::fs::write(&leaf_path, "float _ScaleA;\n#define COMP_SCALE _ScaleA\n").unwrap();
+        std::fs::write(&mid_path, "#include \"CompLeaf.hlsl\"\n").unwrap();
+
+        let make_settings = || Settings {
+            includes: Includes {
+                project: dir.join("project"),
+                packages: Vec::new(),
+                cg_includes: None,
+            },
+            unity_version: 6000071,
+            cache_dir: Some(cache_dir.clone()),
+            ..Settings::default()
+        };
+
+        let prog = compute::ComputeProgram {
+            file: shaders_dir.join("Test.compute"),
+            source: r#"
+#pragma kernel CSMain
+#pragma multi_compile _ DOUBLE_ON
+#include "CompMid.hlsl"
+RWStructuredBuffer<float> _Out;
+[numthreads(8, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    float v = COMP_SCALE;
+#ifdef DOUBLE_ON
+    v *= 2.0;
+#endif
+    _Out[id.x] = v;
+}
+"#
+            .into(),
+        };
+
+        // 1. Cold compute compile populates pre-preprocess caches.
+        let mut c1 = ShaderCompiler::new(make_settings()).unwrap();
+        let k1 = c1.compile_kernel(&prog, "CSMain", &[], &[]).unwrap();
+        assert!(c1.preprocess_runs() > 0);
+        assert!(
+            k1.blocks
+                .iter()
+                .flat_map(|b| &b.uniforms)
+                .any(|u| u.name == "_ScaleA")
+        );
+
+        // 2. Warm compute compile on fresh compiler hits pre-preprocess cache with 0 preprocess runs.
+        let mut c2 = ShaderCompiler::new(make_settings()).unwrap();
+        let k2 = c2.compile_kernel(&prog, "CSMain", &[], &[]).unwrap();
+        assert_eq!(
+            c2.preprocess_runs(),
+            0,
+            "warm compute pre-preprocess hit must skip HLSL preprocessing"
+        );
+        assert_eq!(*k1, *k2);
+
+        // 3. Modifying transitive include invalidates cleanly.
+        std::fs::write(&leaf_path, "float _ScaleB;\n#define COMP_SCALE _ScaleB\n").unwrap();
+        let mut c3 = ShaderCompiler::new(make_settings()).unwrap();
+        let k3 = c3.compile_kernel(&prog, "CSMain", &[], &[]).unwrap();
+        assert!(c3.preprocess_runs() > 0);
+        assert!(
+            k3.blocks
+                .iter()
+                .flat_map(|b| &b.uniforms)
+                .any(|u| u.name == "_ScaleB")
+        );
+
+        // 4. Keyword change misses cleanly.
+        let mut c4 = ShaderCompiler::new(make_settings()).unwrap();
+        let k4 = c4
+            .compile_kernel(&prog, "CSMain", &["DOUBLE_ON".into()], &[])
+            .unwrap();
+        assert!(c4.preprocess_runs() > 0);
+        assert_eq!(k4.keywords, vec!["DOUBLE_ON"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

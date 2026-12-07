@@ -34,14 +34,14 @@ impl ComputeProgram {
 }
 
 /// A kernel a `#pragma kernel` declares, with the defines it adds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kernel {
     pub name: String,
     pub defines: Vec<(String, String)>,
 }
 
 /// What a compute file declares: its kernels in order and its keyword sets.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ComputePragmas {
     pub kernels: Vec<Kernel>,
     pub keyword_sets: Vec<(Vec<String>, bool)>,
@@ -165,10 +165,39 @@ impl ComputePragmas {
 impl ShaderCompiler {
     /// The kernels and keyword sets of a compute file.
     pub fn compute_pragmas(&mut self, program: &ComputeProgram) -> Result<ComputePragmas> {
+        if let Some(p) = self.compute_pragmas.get(program) {
+            return Ok(p.clone());
+        }
+        let pre_path = self.cache_dir().map(|dir| {
+            let pre_key = crate::precache::compute_pragmas_key(&self.settings, program);
+            dir.join(format!("cp-{pre_key}.json"))
+        });
+        if let Some(path) = &pre_path
+            && let Some(cached) =
+                crate::precache::read_json::<crate::precache::CachedComputePragmas>(path)
+            && self.file_hashes.deps_valid(&cached.deps)
+        {
+            self.compute_pragmas
+                .insert(program.clone(), cached.pragmas.clone());
+            return Ok(cached.pragmas);
+        }
         let p = program.as_program();
         let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
-        let out = self.preprocess(&p, &defines)?;
-        Ok(ComputePragmas::read(&out.pragmas))
+        let mut deps = crate::precache::DepRecorder::default();
+        let out = self.preprocess_tracked(&p, &defines, Some(&mut deps))?;
+        let pragmas = ComputePragmas::read(&out.pragmas);
+        if let Some(path) = &pre_path {
+            crate::precache::write_json(
+                path,
+                &crate::precache::CachedComputePragmas {
+                    deps: deps.into_deps(),
+                    pragmas: pragmas.clone(),
+                },
+            );
+        }
+        self.compute_pragmas
+            .insert(program.clone(), pragmas.clone());
+        Ok(pragmas)
     }
 
     /// A compute file's declared keywords (`ComputeShader.keywordSpace`) under the given rules
@@ -200,6 +229,39 @@ impl ShaderCompiler {
             .find(|k| k.name == kernel)
             .ok_or_else(|| anyhow!("no kernel `{kernel}` (#pragma kernel)"))?;
         let selected = pragmas.select(keywords);
+        let mem_key = (
+            program.clone(),
+            kernel.to_string(),
+            selected.clone(),
+            storage_formats.to_vec(),
+        );
+        if let Some(compiled) = self.compute_memory.get(&mem_key) {
+            return Ok(compiled.clone());
+        }
+        let cache_dir = self.cache_dir();
+        let pre_path = cache_dir.as_ref().map(|dir| {
+            let pre_key = crate::precache::compute_kernel_key(
+                &self.settings,
+                program,
+                kernel,
+                &declared.defines,
+                &selected,
+                storage_formats,
+            );
+            dir.join(format!("ck-{pre_key}.json"))
+        });
+        if let (Some(dir), Some(path)) = (&cache_dir, &pre_path)
+            && let Some(index) =
+                crate::precache::read_json::<crate::precache::CachedComputeIndex>(path)
+            && self.file_hashes.deps_valid(&index.deps)
+            && let Some(compiled) = crate::precache::read_json::<CompiledKernel>(
+                &dir.join(format!("k-{}.json", index.compiled_hash)),
+            )
+        {
+            let compiled = Arc::new(compiled);
+            self.compute_memory.insert(mem_key, compiled.clone());
+            return Ok(compiled);
+        }
         let p = program.as_program();
         let mut defines = self.defines(
             &p,
@@ -209,15 +271,29 @@ impl ShaderCompiler {
             "SHADER_STAGE_COMPUTE",
         );
         defines.extend(declared.defines.iter().cloned());
-        let source = typed_scalar_buffers_as_structured(&self.preprocess(&p, &defines)?.text);
+        let mut deps = crate::precache::DepRecorder::default();
+        let source = typed_scalar_buffers_as_structured(
+            &self.preprocess_tracked(&p, &defines, Some(&mut deps))?.text,
+        );
         let opengl = self.settings.opengl_shading_language;
         let hash = kernel_cache_key(&source, kernel, &selected, storage_formats, opengl);
-        let cached = self.cache_dir().map(|d| d.join(format!("k-{hash}.json")));
+        let cached = cache_dir.as_ref().map(|d| d.join(format!("k-{hash}.json")));
         if let Some(path) = &cached
             && let Ok(text) = std::fs::read_to_string(path)
             && let Ok(compiled) = serde_json::from_str::<CompiledKernel>(&text)
         {
-            return Ok(Arc::new(compiled));
+            if let Some(pre) = &pre_path {
+                crate::precache::write_json(
+                    pre,
+                    &crate::precache::CachedComputeIndex {
+                        deps: deps.into_deps(),
+                        compiled_hash: hash,
+                    },
+                );
+            }
+            let compiled = Arc::new(compiled);
+            self.compute_memory.insert(mem_key, compiled.clone());
+            return Ok(compiled);
         }
         let spv = self.glslang(&source, shaderc::ShaderKind::Compute, kernel, &program.file)?;
         let mut compiled = fit_kernel(&spv, storage_formats, opengl)
@@ -230,9 +306,20 @@ impl ShaderCompiler {
             let temp = path.with_extension(format!("{}.tmp", std::process::id()));
             if std::fs::write(&temp, serde_json::to_vec(&compiled)?).is_ok() {
                 let _ = std::fs::rename(&temp, path);
+                if let Some(pre) = &pre_path {
+                    crate::precache::write_json(
+                        pre,
+                        &crate::precache::CachedComputeIndex {
+                            deps: deps.into_deps(),
+                            compiled_hash: hash,
+                        },
+                    );
+                }
             }
         }
-        Ok(Arc::new(compiled))
+        let compiled = Arc::new(compiled);
+        self.compute_memory.insert(mem_key, compiled.clone());
+        Ok(compiled)
     }
 }
 

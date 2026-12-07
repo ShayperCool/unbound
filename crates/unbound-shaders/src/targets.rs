@@ -24,6 +24,7 @@
 //! Where this differs from the Manual's pragma target reference: 4.6 brings no cube arrays, and
 //! the `es3.0`, `es3.1` and `gl4.1` targets apply nothing on these devices.
 
+use serde::{Deserialize, Serialize};
 use unbound_graphics::GraphicsDevice;
 
 /// The GPU features Unity's `#pragma require` names, in an order of our own: a feature's bit is
@@ -74,7 +75,7 @@ const FEATURES: [&[&str]; 35] = [
 const ALIASES: [(&str, &str); 2] = [("uav", "randomwrite"), ("fbfetch", "framebufferfetch")];
 
 /// A set of GPU features.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Features(u64);
 
 const fn bit(index: usize) -> u64 {
@@ -189,6 +190,10 @@ impl Features {
             .map(|k| Features(bit(k)))
     }
 
+    pub(crate) fn bits(self) -> u64 {
+        self.0
+    }
+
     fn has(self, set: u64) -> bool {
         self.0 & set == set
     }
@@ -243,14 +248,14 @@ fn device_floor(device: GraphicsDevice) -> Features {
 
 /// One `#pragma target` or `#pragma require` line: its features and the keywords it is limited
 /// to (none: every variant).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Line {
     features: Features,
     keywords: Vec<String>,
 }
 
 /// A program's requirement lines (`#pragma target`, `#pragma require`) and declared extra stages.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Requirements {
     lines: Vec<Line>,
     /// Whether a line without keywords names a target (else the program requires 2.5's).
