@@ -110,6 +110,13 @@ namespace UnityEditor.Audio
         public bool mute { get => m_Mute; set => m_Mute = value; }
         public bool solo { get => m_Solo; set => m_Solo = value; }
         public bool bypassEffects { get => m_BypassEffects; set => m_BypassEffects = value; }
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor: returns the group's <see cref="Object.name"/>.</summary>
+        public string GetDisplayString() => name;
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor: returns the group's <see cref="Object.name"/>
+        /// rather than <see cref="Object.ToString"/>'s type-qualified format.</summary>
+        public override string ToString() => name;
     }
 
     /// <summary>Editor representation of an AudioMixerSnapshot (<c>classID: 245</c>).</summary>

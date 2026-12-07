@@ -436,6 +436,35 @@ AudioClip:
             }
         }
 
+        [Fact]
+        public void AudioMixerGroupControllerToStringAndDisplayStringReturnGroupName()
+        {
+            var logs = new List<string>();
+            var previous = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new CaptureHandler(logs);
+            try
+            {
+                var mixer = new AudioMixerController();
+                var group = new AudioMixerGroupController(mixer) { name = "SFX_Bus" };
+                Assert.Equal("SFX_Bus", group.ToString());
+                Assert.Equal("SFX_Bus", group.GetDisplayString());
+
+                group.name = "Music";
+                Assert.Equal("Music", group.ToString());
+                Assert.Equal("Music", group.GetDisplayString());
+
+                // Control: default empty name returns "" without logging a stub warning.
+                var unnamed = new AudioMixerGroupController(mixer);
+                Assert.Equal("", unnamed.ToString());
+                Assert.Equal("", unnamed.GetDisplayString());
+                Assert.Empty(logs);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previous;
+            }
+        }
+
         sealed class CaptureHandler : ILogHandler
         {
             readonly List<string> m_Logs;
