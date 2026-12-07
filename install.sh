@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh | sh
 #
 # Environment:
-#   UNBOUND_VERSION      release tag to install (e.g. v0.1.0); the latest release by default
+#   UNBOUND_VERSION      release tag to install (e.g. v0.2.0); the latest release by default
 #   UNBOUND_INSTALL_DIR  where to unpack (default ~/.unbound); replaced on reinstall
 #   UNBOUND_BIN_DIR      where to link the `unbound` command (default ~/.local/bin)
 #   UNBOUND_DOWNLOAD_URL where the archives are instead of the release (testing; file:// works)

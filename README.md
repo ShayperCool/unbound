@@ -30,8 +30,8 @@ references. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
 ## Feature parity
 
-Each feature is checked against the Unity 6000.0.71f1 Editor by 747 Editor-referenced probe
-projects in `tests/projects/` (1,454 Linux suite steps including 1,188 comparison checks, plus
+Each feature is checked against the Unity 6000.0.71f1 Editor by 751 Editor-referenced probe
+projects in `tests/projects/` (1,459 Linux suite steps including 1,193 comparison checks, plus
 macOS Apple Silicon Metal references). **[x]** means parity: the probe matches the Editor's
 reference, apart from small residuals the gap map lists. **[ ] 🚧** means it works in part, and
 some measured or listed cases are still open. **[ ]** means it has not started or is only a stub.
@@ -200,7 +200,7 @@ curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh
 ```
 
 This installs into `~/.unbound` and links `~/.local/bin/unbound`. To pick a release, set
-`UNBOUND_VERSION=v0.1.0`. You can also download an archive from
+`UNBOUND_VERSION=v0.2.0`. You can also download an archive from
 [Releases](https://github.com/ShayperCool/unbound/releases) and unpack it anywhere. The `unbound`
 binary in its `bin/` works from any location.
 

@@ -11,7 +11,7 @@ The binary finds `managed/` next to its own directory (`crates/unbound-host`), s
 directory works from any location. Debug info is stripped from the binary (symbols stay, so
 panics keep function names); macOS gets an ad-hoc signature again afterwards.
 
-    python3 tools/release/package.py --platform linux-x86_64 --out dist [--tag v0.1.0]
+    python3 tools/release/package.py --platform linux-x86_64 --out dist [--tag v0.2.0]
 """
 import argparse
 import hashlib

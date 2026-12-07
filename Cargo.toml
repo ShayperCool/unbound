@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/wgpu-sampler/wgpu", "vendor/wgpu-sampler/wgpu-core", "vendor/wgpu-sampler/wgpu-hal", "vendor/freetype-sys"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
