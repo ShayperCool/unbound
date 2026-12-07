@@ -1,5 +1,13 @@
 # Default state of implemented API types
 
+The assembly definition importer slice adds 18 rows (9 per type: `@factory` `class` and 8 inherited
+`AssetImporter`/`Object` getters throwing `System.NullReferenceException` on a bare instance) and 2
+inventory entries for newly hand-written `UnityEditorInternal.AssemblyDefinitionImporter` and
+`UnityEditorInternal.AssemblyDefinitionReferenceImporter`, appended before the completion row from
+two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier
+row and inventory entry is unchanged, and the two text-asset identity rows record their shifted
+implementation values (`-25198` and `-25224`).
+
 The GPU `GraphicsFence` parity slice adds 2 rows (`@factory` `struct` and `passed` `true`) and 1
 inventory entry for newly hand-written `UnityEngine.Rendering.GPUFence`, appended before the
 completion row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for

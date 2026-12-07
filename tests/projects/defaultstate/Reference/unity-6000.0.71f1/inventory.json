@@ -4198,6 +4198,18 @@
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
+      "type": "UnityEditorInternal.AssemblyDefinitionImporter"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditorInternal.AssemblyDefinitionReferenceImporter"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
       "type": "UnityEditorInternal.InternalEditorUtility"
     },
     {
