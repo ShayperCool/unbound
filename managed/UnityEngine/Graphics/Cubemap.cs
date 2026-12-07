@@ -566,11 +566,12 @@ namespace UnityEngine
         bool IsHdr => m_Format is TextureFormat.RGBAHalf or TextureFormat.RGBAFloat or TextureFormat.RGB9e5Float or TextureFormat.BC6H
             or TextureFormat.RHalf or TextureFormat.RGHalf or TextureFormat.RFloat or TextureFormat.RGFloat;
 
-        /// <summary>The renderer's format: floats for HDR formats, R8 and RG16 in one and two
+        /// <summary>The renderer's format: floats for HDR formats, Alpha8, R8 and RG16 in one and two
         /// channels as Texture2D's (<see cref="PixelFormats.GpuChannelFormat"/>), else RGBA8.</summary>
         int PacketFormat()
         {
             if (IsHdr) return PixelFormats.GpuFloatFormat(m_Format);
+            if (m_Format == TextureFormat.Alpha8) return PixelFormats.GpuAlpha8;
             int channels = PixelFormats.GpuChannelFormat(m_Format, m_Linear);
             return channels >= 0 ? channels : m_Linear ? 1 : 0;
         }

@@ -1557,9 +1557,9 @@ namespace Unbound.Runtime
             GpuRGB10A2UInt = 73, GpuR16SNorm = 74, GpuRG16SNorm = 75, GpuRGBA16SNorm = 76, GpuRGB16SNorm = 77;
 
         /// <summary>Packet formats of 8-bit texels with fewer than four channels: Alpha8 (one
-        /// byte, sampled (0, 0, 0, a); the renderer keeps it as RGBA8), R8_UNorm and R8G8_UNorm
-        /// (one and two bytes, sampled (r, 0, 0, 1) and (r, g, 0, 1); kept in their channels where
-        /// the device can, else as linear RGBA8 with a warning).</summary>
+        /// byte, sampled (0, 0, 0, a) via native R8Unorm view swizzle where supported, else RGBA8),
+        /// R8_UNorm and R8G8_UNorm (one and two bytes, sampled (r, 0, 0, 1) and (r, g, 0, 1); kept
+        /// in their channels where the device can, else as linear RGBA8 with a warning).</summary>
         internal const int GpuAlpha8 = 3, GpuR8UNorm = 45, GpuRG8UNorm = 46;
 
         /// <summary>The packet format of R8 and RG16 texels sampled without sRGB decoding (linear
@@ -1657,6 +1657,7 @@ namespace Unbound.Runtime
             UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8_SNorm => GpuRG8SNorm,
             UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_SNorm => GpuRGBA8SNorm,
             UnityEngine.Experimental.Rendering.GraphicsFormat.R8_UNorm => GpuR8UNorm,
+            UnityEngine.Experimental.Rendering.GraphicsFormatUtility.Texture2DAlpha8 => GpuR8UNorm,
             UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8_UNorm => GpuRG8UNorm,
             _ => -1,
         };

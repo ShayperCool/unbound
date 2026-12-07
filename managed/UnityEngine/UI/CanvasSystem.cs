@@ -522,7 +522,7 @@ namespace Unbound.Runtime
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, alphaTexture),
+                        Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture ?? material.mainTexture),
                         MainTexture = texture,
                         Queue = material.renderQueue,
                         SortingLayer = layer,
@@ -558,7 +558,7 @@ namespace Unbound.Runtime
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture),
+                        Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture ?? material.mainTexture),
                         MainTexture = texture,
                         Queue = material.renderQueue,
                         SortingLayer = layer,
@@ -575,11 +575,18 @@ namespace Unbound.Runtime
         /// Without one nothing is passed and the material's own value, else the shader's default,
         /// is sampled (matches the Unity 6000.0.71f1 Editor, tests/projects/uialphaborders canvas:
         /// UI/DefaultETC1 with and without a material _AlphaTex).</summary>
-        static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture)
+        static readonly int s_TextureSampleAddProperty = Shader.PropertyToID("_TextureSampleAdd");
+        static readonly object s_AlphaSampleAdd = new Vector4(1f, 1f, 1f, 0f);
+
+        static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture)
         {
             var properties = cr.CanvasProperties(alwaysGamma);
             if (alphaTexture != null) properties[s_AlphaTexProperty] = alphaTexture;
             else properties.Remove(s_AlphaTexProperty);
+            if (mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8)
+                properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
+            else
+                properties.Remove(s_TextureSampleAddProperty);
             return properties;
         }
 

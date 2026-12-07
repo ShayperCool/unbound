@@ -605,6 +605,7 @@ namespace UnityEngine
             if (material == null)
             {
                 if (s_TextureMaterial == null) s_TextureMaterial = new Material(Shader.Find("UI/Default")) { hideFlags = HideFlags.HideAndDontSave };
+                s_TextureMaterial.SetVector("_TextureSampleAdd", texture is Texture2D t2 && t2.format == TextureFormat.Alpha8 ? new Vector4(1f, 1f, 1f, 0f) : Vector4.zero);
                 material = s_TextureMaterial;
             }
             material.mainTexture = texture;

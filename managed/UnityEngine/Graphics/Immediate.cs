@@ -922,7 +922,11 @@ namespace UnityEngine
             }
             if (src.dimension != TextureDimension.Tex3D && dst.dimension != TextureDimension.Tex3D)
             {
-                CopyLevel(src, 0, 0, -1, -1, -1, -1, dst, 0, 0, 0, 0);
+                int mips = Math.Min(src.mipmapCount, dst.mipmapCount);
+                int layers = Math.Min(Immediate.GpuLayers(src), Immediate.GpuLayers(dst));
+                for (int layer = 0; layer < layers; layer++)
+                    for (int mip = 0; mip < mips; mip++)
+                        CopyLevel(src, layer, mip, -1, -1, -1, -1, dst, layer, mip, 0, 0);
                 return;
             }
             int depth = Immediate.GpuLayers(src);
@@ -1116,8 +1120,36 @@ namespace UnityEngine
                 return;
             }
             if (!CopyRegionFits(src, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstMip, dstX, dstY)) return;
+            if (Compat.RenderingMeasured && srcWidth > 0 && srcHeight > 0)
+            {
+                GraphicsFormat sf = src.graphicsFormat, df = dst.graphicsFormat;
+                if (!GraphicsFormatUtility.IsCompressedFormat(sf) && !GraphicsFormatUtility.IsCompressedFormat(df))
+                {
+                    uint sb = GraphicsFormatUtility.ComputeMipmapSize(srcWidth, srcHeight, sf);
+                    uint db = GraphicsFormatUtility.ComputeMipmapSize(srcWidth, srcHeight, df);
+                    if (sb != db)
+                    {
+                        Debug.LogError($"Graphics.CopyTexture can only copy memory with the same size (src={sb} bytes dst={db} bytes), maybe the size (src={srcWidth} * {srcHeight} dst={srcWidth} * {srcHeight}) or format (src={CopyFormatDisplayName(sf)} dst={CopyFormatDisplayName(df)}) are not compatible");
+                        return;
+                    }
+                }
+            }
             CopyLevel(src, srcElement, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstElement, dstMip, dstX, dstY);
         }
+
+        static string CopyFormatDisplayName(GraphicsFormat format) => format switch
+        {
+            GraphicsFormatUtility.Texture2DAlpha8 => "Alpha8 UNorm",
+            GraphicsFormat.R8G8B8A8_UNorm => "RGBA8 UNorm",
+            GraphicsFormat.R8G8B8A8_SRGB => "RGBA8 SRGB",
+            GraphicsFormat.B8G8R8A8_UNorm => "BGRA8 UNorm",
+            GraphicsFormat.B8G8R8A8_SRGB => "BGRA8 SRGB",
+            GraphicsFormat.R8_UNorm => "R8 UNorm",
+            GraphicsFormat.R8_SRGB => "R8 SRGB",
+            GraphicsFormat.R8G8_UNorm => "RG8 UNorm",
+            GraphicsFormat.R8G8_SRGB => "RG8 SRGB",
+            _ => format.ToString().Replace('_', ' '),
+        };
 
         /// <summary>Copies on the GPU; between Texture2Ds the retained CPU pixels too, independent
         /// of readability. A width of -1 is the whole level.</summary>

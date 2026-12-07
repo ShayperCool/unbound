@@ -395,7 +395,9 @@ namespace UnityEngine
             }
             bool hdr = Hdr;
             int channels = hdr ? -1 : PixelFormats.GpuChannelFormat(Format, linear);
-            int code = hdr ? PixelFormats.GpuFloatFormat(Format) : channels >= 0 ? channels : linear ? 1 : 0;
+            int code = Format == TextureFormat.Alpha8 ? PixelFormats.GpuAlpha8
+                : hdr ? PixelFormats.GpuFloatFormat(Format)
+                : channels >= 0 ? channels : linear ? 1 : 0;
             int texelBytes = hdr ? 16 : PixelFormats.GpuTexelBytes(code);
             bool rgbaChannelFallback = !hdr && texelBytes == 4 && Format is TextureFormat.R8 or TextureFormat.RG16;
             int texels = 0;

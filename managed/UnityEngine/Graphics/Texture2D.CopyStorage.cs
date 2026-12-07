@@ -17,12 +17,17 @@ namespace UnityEngine
         internal static void CopyRetained(Texture2D source, int sourceMip, int x, int y, int width, int height,
             Texture2D destination, int destinationMip, int destinationX, int destinationY)
         {
+            if (width < 0)
+            {
+                if (sourceMip >= 0 && sourceMip < source.m_MipCount && destinationMip >= 0 && destinationMip < destination.m_MipCount)
+                    source.CopyRetainedLevel(destination, sourceMip, destinationMip);
+                return;
+            }
             if (sourceMip != 0 || destinationMip != 0) return;
             static bool Fits(Texture2D t, int left, int bottom, int w, int h) =>
                 left >= 0 && bottom >= 0 && h >= 0 && (long)left + w <= t.width && (long)bottom + h <= t.height;
-            if (width >= 0 && (!Fits(source, x, y, width, height) || !Fits(destination, destinationX, destinationY, width, height))) return;
-            if (width < 0) source.CopyRetainedLevel(destination);
-            else source.CopyRetainedBytes(destination, x, y, width, height, destinationX, destinationY);
+            if (!Fits(source, x, y, width, height) || !Fits(destination, destinationX, destinationY, width, height)) return;
+            source.CopyRetainedBytes(destination, x, y, width, height, destinationX, destinationY);
         }
 
         /// <summary>A fitted region of the first level into <paramref name="destination"/>'s, its
@@ -91,15 +96,16 @@ namespace UnityEngine
         /// formats inferred from `element_same_bytes_other_format`, unmeasured on its own);
         /// otherwise the pixels both levels hold (unmeasured). The GPU copy that follows takes the
         /// region both levels share (the Editor's GPU side of this case is unmeasured).</summary>
-        internal void CopyRetainedLevel(Texture2D destination)
+        internal void CopyRetainedLevel(Texture2D destination, int sourceMip = 0, int destinationMip = 0)
         {
             if (!EnsureRetainedPixels() || !destination.EnsureRetainedPixels()) return;
-            if (RawMipSize(0) != destination.RawMipSize(0))
+            if (RawMipSize(sourceMip) != destination.RawMipSize(destinationMip))
             {
-                CopyRetainedPixels(destination, 0, 0, Math.Min(m_Width, destination.m_Width), Math.Min(m_Height, destination.m_Height), 0, 0);
+                if (sourceMip == 0 && destinationMip == 0)
+                    CopyRetainedPixels(destination, 0, 0, Math.Min(m_Width, destination.m_Width), Math.Min(m_Height, destination.m_Height), 0, 0);
                 return;
             }
-            destination.DecodeLevel(EncodeLevel(0), 0);
+            destination.DecodeLevel(EncodeLevel(sourceMip), destinationMip);
             destination.m_UnreadableRaw = null;
             destination.DropIfNotReadable();
             DropIfNotReadable();

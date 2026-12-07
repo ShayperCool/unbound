@@ -444,8 +444,19 @@ namespace UnityEngine
             var usages = Device.Caps.Usages;
             if (i <= 0 || i >= usages.Length) return false;
             long supported = usages[i];
-            if (Compat.DeviceTextureReadback && Device.Alpha8Readback == Alpha8ReadbackMode.Red && format == GraphicsFormatUtility.Texture2DAlpha8)
-                supported |= (long)GraphicsFormatUsage.ReadPixels;
+            if (Compat.DeviceTextureReadback && format == GraphicsFormatUtility.Texture2DAlpha8)
+            {
+                // Unnamed Alpha8 (54) capabilities measured on Unity 6000.0.71f1
+                // (tests/projects/alpha8storage meta.support.*, tests/projects/nativegfx).
+                if (Device.Alpha8Readback == Alpha8ReadbackMode.Unsupported)
+                    supported |= (long)(GraphicsFormatUsage.Sample | GraphicsFormatUsage.Linear
+                        | GraphicsFormatUsage.GetPixels | GraphicsFormatUsage.SetPixels | GraphicsFormatUsage.SetPixels32);
+                else if (Device.Alpha8Readback == Alpha8ReadbackMode.Red)
+                    supported |= (long)(GraphicsFormatUsage.Sample | GraphicsFormatUsage.Linear
+                        | GraphicsFormatUsage.Render | GraphicsFormatUsage.Blend
+                        | GraphicsFormatUsage.GetPixels | GraphicsFormatUsage.SetPixels | GraphicsFormatUsage.SetPixels32
+                        | GraphicsFormatUsage.ReadPixels | GraphicsFormatUsage.LoadStore);
+            }
             return (supported & (long)usage) == (long)usage;
         }
 

@@ -161,7 +161,7 @@ namespace Unbound.Runtime
             foreach (var o in ObjectRegistry.All(typeof(Texture2D)))
             {
                 if (!(o is Texture2D t) || t.m_NativeHandle == 0) continue;
-                long level = (long)t.width * t.height * (t.format == TextureFormat.Alpha8 ? 4 : 4);
+                long level = (long)t.width * t.height * (t.format is TextureFormat.Alpha8 or TextureFormat.R8 ? 1 : 4);
                 gpu += t.mipmapCount > 1 ? level * 4 / 3 : level;
                 gpuCount++;
             }

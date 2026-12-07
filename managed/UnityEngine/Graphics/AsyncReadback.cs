@@ -335,7 +335,11 @@ namespace Unbound.Runtime
                 result.HasError = true;
                 return result;
             }
-            if (format?.IsAlpha8 == true && !SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.ReadPixels))
+            bool alphaUnsupportedSource = Compat.DeviceTextureReadback
+                && GraphicsDeviceProfile.Current.Alpha8Readback == Alpha8ReadbackMode.Unsupported
+                && src.graphicsFormat == GraphicsFormatUtility.Texture2DAlpha8;
+            if ((format?.IsAlpha8 == true || alphaUnsupportedSource)
+                && !SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.ReadPixels))
             {
                 // A valid texture still supplies dimensions when the requested readback format
                 // is unsupported (tests/projects/gpubuffers --controls).
@@ -415,7 +419,7 @@ namespace Unbound.Runtime
                 result.Layers[layer] = format.Encode(texels, width * height, floats, alpha, channels,
                     Compat.DeviceTextureReadback && GraphicsDeviceProfile.Current.FramebufferReadback
                         && src.graphicsFormat == GraphicsFormat.R16G16B16_SNorm,
-                    // Our Alpha8 upload keeps its value in RGBA's alpha component.
+                    // Native readback unpacks Alpha8's single byte into channel 3 (0, 0, 0, a).
                     redSourceChannel: alphaAsRed ? 3 : 0, replicateRed: replicateRed,
                     metalSignedBits: metalSignedBits);
             }

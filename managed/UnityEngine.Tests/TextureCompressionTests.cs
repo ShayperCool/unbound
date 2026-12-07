@@ -509,9 +509,104 @@ namespace UnityEngine.Tests
             }
             Assert.Equal(45, PixelFormats.GpuChannelFormat(TextureFormat.R8, true));
             Assert.Equal(-1, PixelFormats.GpuChannelFormat(TextureFormat.Alpha8, true));
+            Assert.Equal(45, PixelFormats.GpuNormFormat(GraphicsFormatUtility.Texture2DAlpha8));
             var texels = new byte[4];
             PixelFormats.GpuTexels(46, new[] { new Color32(1, 2, 0, 255), new Color32(3, 4, 0, 255) }, texels);
             Assert.Equal(new byte[] { 1, 2, 3, 4 }, texels);
+            var alphaBytes = new byte[2];
+            PixelFormats.GpuTexels(PixelFormats.GpuAlpha8, new[] { new Color32(255, 255, 255, 42), new Color32(0, 0, 0, 211) }, alphaBytes);
+            Assert.Equal(new byte[] { 42, 211 }, alphaBytes);
+        }
+
+        [Fact]
+        public void Alpha8CapabilitiesAndCopyValidationFollowMeasuredRelease()
+        {
+            var previousDevice = GraphicsDeviceProfile.Current;
+            try
+            {
+                using (TestRelease.Pin("6000.0.71f1"))
+                {
+                    GraphicsDeviceProfile.Select("OpenGLCore");
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Sample));
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Linear));
+                    Assert.False(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Render));
+                    Assert.False(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.ReadPixels));
+
+                    GraphicsDeviceProfile.Select("Vulkan");
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Sample));
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Render));
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Blend));
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.ReadPixels));
+                    Assert.True(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.LoadStore));
+                }
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    GraphicsDeviceProfile.Select("Vulkan");
+                    Assert.False(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.Render));
+                    Assert.False(SystemInfo.IsFormatSupported(GraphicsFormatUtility.Texture2DAlpha8, GraphicsFormatUsage.ReadPixels));
+                }
+
+                // Whole CopyTexture copies all mip levels of mipmapped Alpha8 textures on CPU too.
+                var src = new Texture2D(4, 4, TextureFormat.Alpha8, true, false) { hideFlags = HideFlags.HideAndDontSave };
+                var dst = new Texture2D(4, 4, TextureFormat.Alpha8, true, false) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    var m0 = new byte[16];
+                    for (int i = 0; i < 16; i++) m0[i] = (byte)(10 + i);
+                    src.SetPixelData(m0, 0);
+                    src.SetPixelData(new byte[] { 60, 120, 180, 240 }, 1);
+                    src.SetPixelData(new byte[] { 150 }, 2);
+                    dst.SetPixelData(new byte[16], 0);
+                    dst.SetPixelData(new byte[4], 1);
+                    dst.SetPixelData(new byte[1], 2);
+                    Graphics.CopyTexture(src, dst);
+                    Assert.Equal(src.GetRawTextureData(), dst.GetRawTextureData());
+
+                    // Region CopyTexture between Alpha8 (1 Bpp) and RGBA32 (4 Bpp) logs a size-mismatch
+                    // error under 6000.0 and leaves destination CPU pixels untouched.
+                    var rgba = new Texture2D(4, 4, TextureFormat.RGBA32, false, false) { hideFlags = HideFlags.HideAndDontSave };
+                    var logger = Debug.unityLogger;
+                    var previousHandler = logger.logHandler;
+                    var captured = new System.Collections.Generic.List<string>();
+                    try
+                    {
+                        rgba.SetPixels32(Enumerable.Repeat(new Color32(11, 22, 33, 44), 16).ToArray());
+                        logger.logHandler = new CapturingLogHandler(captured);
+                        using (TestRelease.Pin("6000.0.71f1"))
+                        {
+                            Graphics.CopyTexture(src, 0, 0, 0, 0, 2, 2, rgba, 0, 0, 0, 0);
+                            Assert.Single(captured);
+                            Assert.Contains("same size (src=4 bytes dst=16 bytes)", captured[0]);
+                            Assert.Contains("src=Alpha8 UNorm dst=RGBA8 UNorm", captured[0]);
+                            Assert.Equal(new Color32(11, 22, 33, 44), rgba.GetPixels32()[0]);
+                        }
+                    }
+                    finally
+                    {
+                        logger.logHandler = previousHandler;
+                        Object.DestroyImmediate(rgba);
+                    }
+                }
+                finally
+                {
+                    Object.DestroyImmediate(src);
+                    Object.DestroyImmediate(dst);
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previousDevice.Type.ToString());
+            }
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly System.Collections.Generic.List<string> m_Messages;
+            internal CapturingLogHandler(System.Collections.Generic.List<string> messages) => m_Messages = messages;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                m_Messages.Add(string.Format(format, args));
+            public void LogException(Exception exception, Object context) => m_Messages.Add(exception.Message);
         }
 
         /// <summary>The engine's own reads of an unreadable compressed texture (particle shapes,
