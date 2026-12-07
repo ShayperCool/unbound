@@ -163,8 +163,10 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     Sprite v2, Tilemap, SpriteShape, 2D Animation
   - [x] First-run import pass, session re-imports, importer overrides, `Refresh` and
     `ImportAsset(ForceUpdate)` in-place updates, `AssetPostprocessor` callbacks, and `.meta` parity
-  - [ ] 🚧 Scene and prefab saves (prefab overrides, scene/material/ScriptableObject saves done;
-    some prefab-instance structural edits and component writers remain open)
+  - [ ] 🚧 Scene and prefab saves (scene/material/ScriptableObject saves, prefab overrides,
+    structural prefab saves, `SaveAsPrefabAssetAndConnect`, and dependent reload done; some
+    component writers, variant-base applies, and non-default `ConvertToPrefabInstance` modes remain
+    open)
   - [ ] `.dae`, `.3ds`, `.dxf`, `.max`, `.ma`, `.mb` models (fail loudly and listed by
     `unbound doctor`)
 - [ ] 🚧 **Networking and services**
