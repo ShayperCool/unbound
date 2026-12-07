@@ -516,6 +516,7 @@ pub fn run(
         pending_mouse_motion: Vec::new(),
         pending_events: Vec::new(),
         display_dirty: true,
+        display_poll_tick: 0,
         published_monitor: None,
         exiting: false,
         error: None,
@@ -555,6 +556,7 @@ struct App {
     pending_mouse_motion: Vec<Vec2>,
     pending_events: Vec<PendingWindowEvent>,
     display_dirty: bool,
+    display_poll_tick: u32,
     published_monitor: Option<PublishedMonitor>,
     exiting: bool,
     error: Option<anyhow::Error>,
@@ -1595,7 +1597,20 @@ impl App {
             return;
         };
         let host_changed = host_display::changed();
-        if !self.display_dirty && !host_changed {
+        let is_x11 = host_pointer::PointerWindow::of(window).is_x11();
+        let monitor_known = self
+            .published_monitor
+            .as_ref()
+            .is_some_and(|published| published.handle.is_some());
+        let poll_tick = self.display_poll_tick;
+        self.display_poll_tick = self.display_poll_tick.wrapping_add(1);
+        if !should_query_monitor(
+            self.display_dirty,
+            host_changed,
+            is_x11,
+            monitor_known,
+            poll_tick,
+        ) {
             return;
         }
         self.display_dirty = false;
@@ -1693,6 +1708,31 @@ impl App {
                 .collect(),
         }));
     }
+}
+
+/// How often (in frames) non-X11 window backends (Wayland, macOS) re-check `current_monitor()`,
+/// matching `host_display`'s screen geometry polling cadence.
+const MONITOR_POLL_FRAMES: u32 = 30;
+
+/// Whether `publish_display` should query `window.current_monitor()` on this frame.
+/// X11 stays event-driven (`display_dirty || host_changed`); Wayland and macOS retry immediately
+/// while no monitor handle has been discovered yet (Wayland reports a monitor only after the first
+/// buffer commit) and periodically every [`MONITOR_POLL_FRAMES`] frames to catch monitor or
+/// refresh-rate changes that do not emit a `WindowEvent`.
+fn should_query_monitor(
+    display_dirty: bool,
+    host_changed: bool,
+    is_x11: bool,
+    monitor_known: bool,
+    poll_tick: u32,
+) -> bool {
+    if display_dirty || host_changed {
+        return true;
+    }
+    if is_x11 {
+        return false;
+    }
+    !monitor_known || poll_tick.is_multiple_of(MONITOR_POLL_FRAMES)
 }
 
 #[cfg(target_os = "linux")]
@@ -2733,6 +2773,30 @@ mod warp_cursor_tests {
         window.physical_width = 320;
         window.physical_height = 240;
         assert_eq!(window.physical_cursor_position(), None);
+    }
+
+    #[test]
+    fn should_query_monitor_gates_x11_and_polls_wayland_and_macos() {
+        // X11 only queries on window events or host display changes (never periodic polling).
+        assert!(should_query_monitor(true, false, true, false, 0));
+        assert!(should_query_monitor(false, true, true, true, 1));
+        assert!(!should_query_monitor(false, false, true, false, 0));
+        assert!(!should_query_monitor(false, false, true, true, 30));
+
+        // Wayland / macOS retry immediately while no monitor handle has been discovered yet
+        // (e.g. after Wayland's initial buffer commit), then poll every MONITOR_POLL_FRAMES.
+        assert!(should_query_monitor(false, false, false, false, 1));
+        assert!(!should_query_monitor(false, false, false, true, 1));
+        assert!(!should_query_monitor(false, false, false, true, 29));
+        assert!(should_query_monitor(
+            false,
+            false,
+            false,
+            true,
+            MONITOR_POLL_FRAMES
+        ));
+        assert!(should_query_monitor(true, false, false, true, 5));
+        assert!(should_query_monitor(false, true, false, true, 5));
     }
 
     #[test]
