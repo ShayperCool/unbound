@@ -48,6 +48,9 @@
 {"k":"emptyFallAlpha.renderQueue","v":"2450"}
 {"k":"emptyFallAlpha.mat.renderQueue","v":"2450"}
 {"k":"emptyFallAlpha.mat.rawRenderQueue","v":"-1"}
+{"k":"errorShader.shaderInfo.supported","v":"False"}
+{"k":"errorShader.allShaderInfo.found","v":"True"}
+{"k":"errorShader.allShaderInfo.supported","v":"True"}
 {"k":"exclFirstOtherRP.otherRP.renderQueue","v":"4000"}
 {"k":"exclFirstOtherRP.otherRP.isSupported","v":"True"}
 {"k":"dyn.explicit.found","v":"True"}

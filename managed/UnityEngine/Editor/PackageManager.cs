@@ -169,8 +169,9 @@ namespace UnityEditor.PackageManager
 
         internal static PackageInfo CreateCatalogEntry(string name, string version, PackageSource source, string resolvedPath,
             string displayName, string description, string category, string type, string[] keywords) =>
-            new PackageInfo(name, version, source, resolvedPath, displayName, description, category, type, keywords, isDirectDependency: false,
-                versionsKnown: true, populateSingleVersion: true);
+            new PackageInfo(name, version, source, resolvedPath, displayName, description, category, type,
+                keywords != null && keywords.Length > 0 ? (string[])keywords.Clone() : Array.Empty<string>(),
+                isDirectDependency: false, versionsKnown: true, populateSingleVersion: true);
 
         PackageInfo(string name, string version, PackageSource source, string resolvedPath,
             string displayName, string description, string category, string type, string[] keywords, bool isDirectDependency,
@@ -444,9 +445,8 @@ namespace UnityEditor.PackageManager
                 string resolvedPath = reg != null && (reg.source == PackageSource.BuiltIn || reg.source == PackageSource.Registry)
                     ? (reg.resolvedPath ?? "")
                     : "";
-                var keywords = e.Keywords != null && e.Keywords.Length > 0 ? (string[])e.Keywords.Clone() : Array.Empty<string>();
                 result[i] = PackageInfo.CreateCatalogEntry(e.Name, e.Version, e.Source, resolvedPath,
-                    e.DisplayName, e.Description, e.Category, e.Type, keywords);
+                    e.DisplayName, e.Description, e.Category, e.Type, e.Keywords);
             }
             return result;
         }

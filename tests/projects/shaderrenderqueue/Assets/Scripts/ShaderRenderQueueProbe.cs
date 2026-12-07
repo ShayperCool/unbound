@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.IO;
+using System.Linq;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -63,6 +64,16 @@ public class ShaderRenderQueueProbe : MonoBehaviour
                     Row(label + ".mat.renderQueue", mat.renderQueue.ToString());
                     Row(label + ".mat.rawRenderQueue", mat.rawRenderQueue.ToString());
                     UnityEngine.Object.DestroyImmediate(mat);
+                }
+
+                var err = Shader.Find("Hidden/InternalErrorShader");
+                if (err != null)
+                {
+                    var errInfo = ShaderUtil.GetShaderInfo(err);
+                    Row("errorShader.shaderInfo.supported", errInfo.supported.ToString());
+                    var allErr = ShaderUtil.GetAllShaderInfo().FirstOrDefault(s => s.name == "Hidden/InternalErrorShader");
+                    Row("errorShader.allShaderInfo.found", (allErr.name == "Hidden/InternalErrorShader").ToString());
+                    Row("errorShader.allShaderInfo.supported", allErr.supported.ToString());
                 }
 
                 var exclOther = Shader.Find("Probe/RQ/ExclFirstOtherRP");

@@ -6,8 +6,9 @@ Measures `Shader.renderQueue` and `Shader.isSupported` on Unity 6000.0.71f1 acro
   `Fallback Off` (falling back to `Hidden/InternalErrorShader`, `renderQueue == 2000`,
   `isSupported == false`), with a supported `Fallback` shader, and with a later device-supported
   SubShader tagged for another render pipeline.
-- Empty shaders (`{}` / `Fallback Off` / `Fallback "..."`), `Hidden/InternalErrorShader`, and
-  `ShaderUtil.CreateShaderAsset` inputs including broken/unbalanced ShaderLab syntax.
+- Empty shaders (`{}` / `Fallback Off` / `Fallback "..."`), `Hidden/InternalErrorShader` (including
+  `ShaderUtil.GetShaderInfo` and `ShaderUtil.GetAllShaderInfo`), and `ShaderUtil.CreateShaderAsset`
+  inputs including broken/unbalanced ShaderLab syntax.
 
 ## Recording
 

@@ -255,7 +255,9 @@ namespace UnityEngine.Tests
 
         /// <summary>A SubShader the device runs none of the passes of is passed over, one it runs
         /// is picked whatever its passes' limits (graphicsgaps select.restricted.*): with nothing
-        /// in reach, a first SubShader the device does not run leaves the answer unknown.</summary>
+        /// in reach, Unity 6000.0 falls back to the first device-supported SubShader
+        /// (tests/projects/shaderrenderqueue exclFirstOtherRP.*), while unmeasured release families
+        /// keep the renderer's pass list when the first SubShader does not run.</summary>
         [Fact]
         public void ASubShaderTheDeviceDoesNotRunIsPassedOver()
         {

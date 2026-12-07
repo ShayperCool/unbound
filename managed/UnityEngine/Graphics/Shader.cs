@@ -253,7 +253,7 @@ namespace UnityEngine
                 var d = Unbound.Runtime.ShaderDeclarations.Of(this);
                 if (!d.Found) return true;
                 if (!d.Supported) return false;
-                return !d.SubShadersKnown || d.SubShaders.Count == 0 || !AllSubShadersUnsupported(d);
+                return !d.SubShadersKnown || !AllSubShadersUnsupported(d);
             }
         }
 

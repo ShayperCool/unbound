@@ -649,7 +649,11 @@ namespace UnityEditor
             foreach (var shader in Resources.FindObjectsOfTypeAll<Shader>())
             {
                 if (shader == null || shader.m_Variant || string.IsNullOrEmpty(shader.name) || !seen.Add(shader.name)) continue;
-                bool supported = string.Equals(shader.name, "Hidden/InternalErrorShader", StringComparison.Ordinal)
+                // Measured on Unity 6000.0.71f1 (tests/projects/shaderrenderqueue errorShader.allShaderInfo.supported):
+                // GetAllShaderInfo reports supported == true for Hidden/InternalErrorShader while
+                // Shader.isSupported and GetShaderInfo.supported report false.
+                bool supported = (Compat.ShaderSubShaderSelectionMeasured
+                    && string.Equals(shader.name, "Hidden/InternalErrorShader", StringComparison.Ordinal))
                     || shader.isSupported;
                 list.Add(new ShaderInfo
                 {

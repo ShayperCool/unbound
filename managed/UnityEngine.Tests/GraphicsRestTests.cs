@@ -60,8 +60,9 @@ namespace UnityEngine.Tests
 
             var info = ShaderUtil.GetShaderInfo(shader);
             Xunit.Assert.Equal("Hidden/InternalErrorShader", info.name);
-            // Measured on Unity 6000.0.71f1 (tests/projects/shaderrenderqueue): Hidden/InternalErrorShader
-            // reports isSupported / GetShaderInfo.supported == false, while GetAllShaderInfo lists it
+            // Measured on Unity 6000.0.71f1 (tests/projects/shaderrenderqueue errorShader.shaderInfo.supported
+            // and errorShader.allShaderInfo.supported): Hidden/InternalErrorShader reports
+            // isSupported / GetShaderInfo.supported == false, while GetAllShaderInfo lists it
             // with supported == true. Unmeasured release families keep true.
             Xunit.Assert.Equal(!Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured, info.supported);
             Xunit.Assert.False(info.hasErrors);
