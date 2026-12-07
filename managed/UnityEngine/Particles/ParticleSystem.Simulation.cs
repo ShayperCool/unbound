@@ -367,7 +367,8 @@ namespace UnityEngine
                 }
                 else if (m_HasDistWindow)
                     m_DistAfterDt += dt;
-                if (m_TrailList.Count > 0) UpdateTrails();
+                if (m_TrailList.Count > 0 || (Compat.ParticleTrailsAndBakeMeasured && m_Trails.enabled && m_Trails.mode == ParticleSystemTrailMode.PerParticle && m_Count > 0))
+                    UpdateTrails();
             }
             finally { m_HasContext = false; }
             m_SteppedOnce = true;

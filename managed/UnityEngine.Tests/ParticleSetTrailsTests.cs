@@ -683,13 +683,13 @@ namespace UnityEngine.Tests
                 var go = new GameObject("trail-expiry-boundary");
                 go.SetActive(false);
                 var ps = go.AddComponent<ParticleSystem>();
-                var main = ps.main; main.playOnAwake = false; main.startLifetime = 5f; main.startSpeed = 0f;
+                var main = ps.main; main.playOnAwake = false; main.startLifetime = 1f; main.startSpeed = 0f;
                 var emission = ps.emission; emission.enabled = false;
                 var trails = ps.trails; trails.enabled = true; trails.lifetime = 0.9f; trails.minVertexDistance = 10f;
                 go.SetActive(true);
                 try
                 {
-                    ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 5f }, 1);
+                    ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 1f }, 1);
                     int link = ps.m_Particles[0].m_TrailId;
                     var trail = ps.m_TrailList[link - 1];
                     trail.Lifetime = 0.9f;

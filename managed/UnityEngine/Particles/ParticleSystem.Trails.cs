@@ -118,12 +118,16 @@ namespace UnityEngine
         bool TrailsEnabled => m_Trails.enabled;
 
         /// <summary>The salt of the per-particle draw the trail ratio compares with: a particle gets a
-        /// trail when the draw is below the ratio (6000.0.71f1, tests/projects/particletrails
-        /// pp/ratiobig, 600 seeds at ratios 0.5 and 0.25; 0x8abff360 fits them equally).</summary>
+        /// trail when the draw is at or below the ratio (6000.0.71f1, tests/projects/particletrails
+        /// pp/ratiobig, api/rt/ratio/dropfirst).</summary>
         const uint TrailRatioSalt = 0x0abff360u;
+        const uint TrailRatioSaltMeasured = 0x8abff360u;
 
         /// <summary>Whether a particle with this seed gets a trail under the module's ratio.</summary>
-        internal static bool GetsTrail(uint seed, float ratio) => ratio >= 1f || TrailRandom(seed, TrailRatioSalt) < ratio;
+        internal static bool GetsTrail(uint seed, float ratio) =>
+            Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured
+                ? ratio > 0f && (ratio >= 1f || TrailRandom(seed, TrailRatioSaltMeasured) <= ratio)
+                : ratio >= 1f || TrailRandom(seed, TrailRatioSalt) < ratio;
 
         void EnsureTrailStorageForCount()
         {
@@ -175,13 +179,29 @@ namespace UnityEngine
             return trail;
         }
 
+        /// <summary>Computes a particle's current trail point lifetime from its age, seed, and size
+        /// (6000.0.71f1, tests/projects/particletrails).</summary>
+        float CalculateTrailLifetime(ref Particle p)
+        {
+            float t = Mathf.Clamp(p.m_AgePercent * 0.01f, 0f, 0.99999f);
+            float mult = m_Trails.lifetime.Evaluate(t, TrailRandom(p.m_RandomSeed, 0x34bbab1bu));
+            if (m_Trails.sizeAffectsLifetime)
+            {
+                var size = CurrentSize3D(ref p);
+                mult *= hasNonUniformParticleSizes ? Mathf.Max(size.x, Mathf.Max(size.y, size.z)) : size.x;
+            }
+            return p.m_InvStartLifetime > 0f ? mult / p.m_InvStartLifetime : mult * p.m_StartLifetime;
+        }
+
         /// <summary>The trail's lifetime and its width and color draws, from the particle's seed.</summary>
         void SetTrailDraws(ref Particle p, Trail trail)
         {
-            trail.Lifetime = m_Trails.lifetime.Evaluate(0f, TrailRandom(p.m_RandomSeed, 0x34bbab1bu)) * p.m_StartLifetime;
+            trail.Lifetime = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured
+                ? CalculateTrailLifetime(ref p)
+                : m_Trails.lifetime.Evaluate(0f, TrailRandom(p.m_RandomSeed, 0x34bbab1bu)) * p.m_StartLifetime;
             trail.WidthRandom = TrailRandom(p.m_RandomSeed, 0xfedc345bu);
             trail.ColorRandom = TrailRandom(p.m_RandomSeed, 0x6cf2ac20u);
-            if (m_Trails.sizeAffectsLifetime)
+            if (!Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured && m_Trails.sizeAffectsLifetime)
             {
                 var size = CurrentSize3D(ref p);
                 trail.Lifetime *= Mathf.Max(size.x, Mathf.Max(size.y, size.z));
@@ -265,65 +285,127 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>After a step: each trail takes a point where its particle moved far enough and
-        /// drops the points that lived out their time; orphaned trails only fade.</summary>
+        /// <summary>After a step: each trail drops expired points and records a new point when the
+        /// live particle passes the trail ratio and moved past minVertexDistance; orphaned trails
+        /// only fade.</summary>
         void UpdateTrails()
         {
-            if (m_TrailList.Count == 0) return;
+            bool measured = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
+            if (!measured)
+            {
+                if (m_TrailList.Count == 0) return;
+                EnsureTrailStorageForCount();
+                float legacyMinDist = Mathf.Max(m_Trails.minVertexDistance, 0f);
+                double legacyNow = m_TrailTime;
+                for (int i = 0; i < m_Count; i++)
+                {
+                    ref var p = ref m_Particles[i];
+                    if (p.m_TrailId == 0) continue;
+                    var trail = m_TrailList[p.m_TrailId - 1];
+                    if (trail == null || trail.Orphan) continue;
+                    UpdateTrailHead(ref p, trail);
+                    if (p.m_AgePercent >= 100f) continue;
+                    int newest = trail.Points.Count - 1;
+                    bool stale = newest >= 0 && TrailPointExpired(legacyNow, trail.Times[newest], trail.Lifetime, false);
+                    if (stale)
+                    {
+                        trail.Points.Clear();
+                        trail.Times.Clear();
+                    }
+                    if (newest < 0 || stale || (trail.Head - trail.Points[newest]).sqrMagnitude > legacyMinDist * legacyMinDist)
+                    {
+                        trail.Points.Add(trail.BirthPosition ?? trail.Head);
+                        trail.Times.Add((float)m_TrailTime);
+                        trail.BirthPosition = null;
+                    }
+                }
+                for (int id = 0; id < m_TrailList.Count; id++)
+                {
+                    var trail = m_TrailList[id];
+                    if (trail == null) continue;
+                    if (trail.Spent) continue;
+                    int expired = 0;
+                    while (expired < trail.Times.Count && TrailPointExpired(legacyNow, trail.Times[expired], trail.Lifetime, false)) expired++;
+                    if (expired == trail.Times.Count && trail.Orphan)
+                    {
+                        trail.Points.Clear();
+                        trail.Times.Clear();
+                        trail.Spent = true;
+                        continue;
+                    }
+                    expired = Mathf.Max(0, expired - 1);
+                    if (expired > 0)
+                    {
+                        trail.Points.RemoveRange(0, expired);
+                        trail.Times.RemoveRange(0, expired);
+                    }
+                    m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
+                }
+                return;
+            }
+
+            // Unity 6000.0.71f1: expire points before checking ratio and appending a new point,
+            // evaluating the trail ratio per particle on every step so SetTrails across shifted
+            // indices stops recording on slots failing ratio and starts recording on slots passing
+            // ratio (tests/projects/particletrails api/rt/ratio/dropfirst/0..2).
+            bool perParticleActive = m_Trails.enabled && m_Trails.mode == ParticleSystemTrailMode.PerParticle;
+            if (m_TrailList.Count == 0 && !(perParticleActive && m_Count > 0)) return;
             EnsureTrailStorageForCount();
             float minDistance = Mathf.Max(m_Trails.minVertexDistance, 0f);
-            bool measuredClock = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
+            float minDistSq = minDistance * minDistance;
             double now = m_TrailTime;
+            bool canAddPoints = perParticleActive && m_Trails.ratio > 0f;
             for (int i = 0; i < m_Count; i++)
             {
                 ref var p = ref m_Particles[i];
-                if (p.m_TrailId == 0) continue;
-                var trail = m_TrailList[p.m_TrailId - 1];
-                if (trail == null || trail.Orphan) continue;
-                UpdateTrailHead(ref p, trail);
-                if (p.m_AgePercent >= 100f) continue;
-                int newest = trail.Points.Count - 1;
-                // A live particle whose newest point outlived the trail lifetime (a minimum vertex
-                // distance it has not covered since) restarts its trail at its head: the expired
-                // points go, without a cut tail, and a point is taken whatever the distance
-                // (6000.0.71f1, tests/projects/particletrails cap/*/die0ntmv0.29, 3 and 0.31 alike).
-                bool stale = newest >= 0 && TrailPointExpired(now, trail.Times[newest], trail.Lifetime, measuredClock);
-                if (stale)
+                int link = p.m_TrailId;
+                var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
+                if (trail != null && !trail.Spent && trail.Points.Count > 0)
                 {
-                    trail.Points.Clear();
-                    trail.Times.Clear();
+                    float lifetime = CalculateTrailLifetime(ref p);
+                    trail.Lifetime = lifetime;
+                    int count = trail.Points.Count;
+                    int remove = 0;
+                    while (count - remove >= 2 && TrailPointExpired(now, trail.Times[remove + 1], lifetime, true))
+                        remove++;
+                    if (remove > 0)
+                    {
+                        trail.Points.RemoveRange(0, remove);
+                        trail.Times.RemoveRange(0, remove);
+                    }
+                    if (trail.Points.Count == 1 && TrailPointExpired(now, trail.Times[0], lifetime, true))
+                    {
+                        trail.Points.Clear();
+                        trail.Times.Clear();
+                        if (trail.Orphan) trail.Spent = true;
+                    }
                 }
-                if (newest < 0 || stale || (trail.Head - trail.Points[newest]).sqrMagnitude > minDistance * minDistance)
+                if (canAddPoints && p.m_AgePercent < 100f && GetsTrail(p.m_RandomSeed, m_Trails.ratio))
                 {
-                    // Automatic births keep their emission coordinate in the first scheduled
-                    // sample, even when newborn integration already moved the live head.
-                    trail.Points.Add(trail.BirthPosition ?? trail.Head);
-                    trail.Times.Add((float)m_TrailTime);
-                    trail.BirthPosition = null;
+                    if (trail == null)
+                    {
+                        trail = NewTrail(ref p);
+                        p.m_TrailId = AddTrail(trail) + 1;
+                    }
+                    if (!trail.Orphan)
+                    {
+                        UpdateTrailHead(ref p, trail);
+                        int newest = trail.Points.Count - 1;
+                        if (newest < 0 || (trail.Points[newest] - trail.Head).sqrMagnitude > minDistSq)
+                        {
+                            trail.Points.Add(trail.BirthPosition ?? trail.Head);
+                            trail.Times.Add((float)now);
+                            trail.BirthPosition = null;
+                        }
+                        m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
+                    }
                 }
-            }
-            for (int id = 0; id < m_TrailList.Count; id++)
-            {
-                var trail = m_TrailList[id];
-                if (trail == null) continue;
-                if (trail.Spent) continue;
-                int expired = 0;
-                while (expired < trail.Times.Count && TrailPointExpired(now, trail.Times[expired], trail.Lifetime, measuredClock)) expired++;
-                if (expired == trail.Times.Count && trail.Orphan)
+                else if (trail != null && !trail.Orphan)
                 {
-                    trail.Points.Clear();
-                    trail.Times.Clear();
-                    trail.Spent = true;
-                    continue;
+                    UpdateTrailHead(ref p, trail);
+                    if (trail.Points.Count > 0)
+                        m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
                 }
-                // Keep one expired anchor so the renderer can cut the tail at its exact age.
-                expired = Mathf.Max(0, expired - 1);
-                if (expired > 0)
-                {
-                    trail.Points.RemoveRange(0, expired);
-                    trail.Times.RemoveRange(0, expired);
-                }
-                m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
             }
         }
 
@@ -352,8 +434,13 @@ namespace UnityEngine
         }
 
         /// <summary>Whether a dying particle's trail stays to fade, the particle its carrier.</summary>
-        bool KeepsOrphanTrail(in Particle p) =>
-            !m_Trails.dieWithParticles && p.m_TrailId > 0 && p.m_TrailId <= m_TrailList.Count && m_TrailList[p.m_TrailId - 1] != null;
+        bool KeepsOrphanTrail(in Particle p)
+        {
+            if (m_Trails.dieWithParticles || p.m_TrailId <= 0 || p.m_TrailId > m_TrailList.Count) return false;
+            var trail = m_TrailList[p.m_TrailId - 1];
+            if (trail == null) return false;
+            return !Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured || trail.Points.Count > 0;
+        }
 
         /// <summary>A particle leaves the buffer (a death that keeps no fading trail, or a carrier
         /// whose trail is spent): its trail goes with it.</summary>
@@ -615,6 +702,8 @@ namespace UnityEngine
                     int link = m_Particles[i].m_TrailId;
                     var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
                     if (trail == null || trail.RenderPass == pass) continue;
+                    if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured)
+                        trail.Lifetime = CalculateTrailLifetime(ref m_Particles[i]);
                     trail.RenderPass = pass;
                     into.Add(trail);
                 }

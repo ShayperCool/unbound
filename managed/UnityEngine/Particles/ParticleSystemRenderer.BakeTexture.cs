@@ -10,8 +10,9 @@ namespace UnityEngine
         /// <summary>Vertex (or particle) records a vertices texture holds room for come in steps of
         /// this many, at least one step (6000.0.71f1, particlerender bakesize/* and bakecap/*).</summary>
         const int BakedVertexRecordStep = 64;
-        /// <summary>Likewise for indices (particles; trails: only bakes within the first step of
-        /// 256 were measured).</summary>
+        /// <summary>Likewise for indices (128 for particles, 256 for trails; 6000.0.71f1,
+        /// tests/projects/particlerender bakesize/* and bakecap/*,
+        /// tests/projects/particletrailsbake).</summary>
         const int BakedIndexStep = 128, BakedTrailIndexStep = 256;
 
         static float[] s_BakeVertices = Array.Empty<float>(), s_BakeIndices = Array.Empty<float>();
@@ -81,15 +82,28 @@ namespace UnityEngine
             int records = perVertex ? geometry.VertexCount : trails ? geometry.VertexCount / 2 : geometry.ParticleCount;
             int recordFloats = !perVertex && mesh ? geometry.MeshParticleFloats : stride;
             int floats = records * recordFloats;
+            bool measured = Compat.ParticleTrailsAndBakeMeasured;
+            int align = !trails && perVertex ? 16 : 4;
             int most = trails
-                ? (Compat.ParticleTrailsAndBakeMeasured ? ps.m_ParticleBufferCapacity * 2 : 0)
-                : (Compat.ParticleTrailsAndBakeMeasured ? Math.Max(ps.m_MostParticles, ps.m_ParticleBufferCapacity) : ps.m_MostParticles);
-            int capacity = RoundUp(Math.Max(1, Math.Max(records, most)), BakedVertexRecordStep) + 1;
-            // Room as for vertex records; mesh particle records are larger than a vertex, so the
-            // room also covers them all (the measured bakes fit; larger ones are not measured).
-            int room = Math.Max(capacity * stride, floats);
-            int width = RoundUp(CeilSqrt(room), stride);
-            int height = (room + width - 1) / width;
+                ? (measured ? ps.m_ParticleBufferCapacity * 2 : 0)
+                : (measured ? Math.Max(ps.m_MostParticles, ps.m_ParticleBufferCapacity) : ps.m_MostParticles);
+            int width, height;
+            bool resizeVertices;
+            if (measured)
+            {
+                int requested = Math.Max(1, Math.Max(records, most));
+                int aligned = (requested + align - 1) & ~(align - 1);
+                resizeVertices = verticesTexture == null || (verticesTexture.width / stride) * verticesTexture.height < aligned;
+                ComputeMeasuredBakeTextureSize(aligned, stride, BakedVertexRecordStep, floats, out width, out height);
+            }
+            else
+            {
+                int capacity = RoundUp(Math.Max(1, Math.Max(records, most)), BakedVertexRecordStep) + 1;
+                int room = Math.Max(capacity * stride, floats);
+                width = RoundUp(CeilSqrt(room), stride);
+                height = (room + width - 1) / width;
+                resizeVertices = false;
+            }
             int texels = Math.Max(floats, width * height);
             if (s_BakeVertices.Length < texels) s_BakeVertices = new float[texels];
             Array.Clear(s_BakeVertices, 0, texels);
@@ -102,19 +116,32 @@ namespace UnityEngine
                 for (int k = 0; k < geometry.ParticleCount; k++) geometry.PackMeshParticle(k, s_BakeVertices, ref at);
             else
                 for (int k = 0; k < geometry.ParticleCount; k++) geometry.PackVertex(geometry.ParticleFirst[k], s_BakeVertices, ref at);
-            int writeVertexFloats = Compat.ParticleTrailsAndBakeMeasured ? at : width * height;
-            WriteFloats(ref verticesTexture, width, height, TextureFormat.RFloat, s_BakeVertices, width * height, writeVertexFloats);
+            int writeVertexFloats = measured ? at : width * height;
+            WriteFloats(ref verticesTexture, width, height, TextureFormat.RFloat, s_BakeVertices, width * height, writeVertexFloats, measured, resizeVertices);
 
             if (withIndices)
             {
                 bool particleIndices = !trails && (options & ParticleSystemBakeTextureOptions.IncludeParticleIndices) != 0;
                 int channels = particleIndices ? 2 : 1;
                 int indexMost = trails
-                    ? (Compat.ParticleTrailsAndBakeMeasured ? ps.m_ParticleBufferCapacity * 3 : 0)
+                    ? (measured ? ps.m_ParticleBufferCapacity * 3 : 0)
                     : most;
-                int indexCapacity = RoundUp(Math.Max(1, Math.Max(geometry.IndexCount, indexMost)), trails ? BakedTrailIndexStep : BakedIndexStep) + 1;
-                int indexWidth = CeilSqrt(indexCapacity);
-                int indexHeight = (indexCapacity + indexWidth - 1) / indexWidth;
+                int indexWidth, indexHeight;
+                bool resizeIndices;
+                if (measured)
+                {
+                    int indexRequested = Math.Max(1, Math.Max(geometry.IndexCount, indexMost));
+                    int indexAligned = (indexRequested + align - 1) & ~(align - 1);
+                    resizeIndices = indicesTexture == null || indicesTexture.width * indicesTexture.height < indexAligned;
+                    ComputeMeasuredBakeTextureSize(indexAligned, 1, trails ? BakedTrailIndexStep : BakedIndexStep, indexAligned, out indexWidth, out indexHeight);
+                }
+                else
+                {
+                    int indexCapacity = RoundUp(Math.Max(1, Math.Max(geometry.IndexCount, indexMost)), trails ? BakedTrailIndexStep : BakedIndexStep) + 1;
+                    indexWidth = CeilSqrt(indexCapacity);
+                    indexHeight = (indexCapacity + indexWidth - 1) / indexWidth;
+                    resizeIndices = false;
+                }
                 int indexTexels = indexWidth * indexHeight;
                 if (s_BakeIndices.Length < indexTexels * channels) s_BakeIndices = new float[indexTexels * channels];
                 Array.Clear(s_BakeIndices, 0, indexTexels * channels);
@@ -146,9 +173,9 @@ namespace UnityEngine
                     for (int i = 0; i < n; i++) s_BakeIndices[i] = geometry.Indices[i];
                     writtenIndices = n;
                 }
-                int writeIndexFloats = Compat.ParticleTrailsAndBakeMeasured ? writtenIndices : indexTexels * channels;
+                int writeIndexFloats = measured ? writtenIndices : indexTexels * channels;
                 WriteFloats(ref indicesTexture, indexWidth, indexHeight, particleIndices ? TextureFormat.RGFloat : TextureFormat.RFloat,
-                    s_BakeIndices, indexTexels * channels, writeIndexFloats);
+                    s_BakeIndices, indexTexels * channels, writeIndexFloats, measured, resizeIndices);
             }
             return geometry.IndexCount;
         }
@@ -160,17 +187,29 @@ namespace UnityEngine
             return pose;
         }
 
+        static void ComputeMeasuredBakeTextureSize(int alignedRecords, int strideTexels, int step, int minTexels, out int width, out int height)
+        {
+            int rounded = RoundUp(Math.Max(1, alignedRecords), step);
+            int totalTexels = Math.Max(rounded * strideTexels, minTexels);
+            int rawWidth = (int)(MathF.Sqrt(totalTexels) + 1f);
+            width = RoundUp(rawWidth, strideTexels);
+            float fh = (float)totalTexels / width;
+            height = (int)(fh + BitConverter.Int32BitsToSingle(0x3f7fffff));
+        }
+
         /// <summary>Writes the floats' bytes into the texture: created at the size, or
-        /// reinitialized (keeping its format) when it has fewer bytes than <paramref name="requiredCount"/>;
+        /// reinitialized (keeping its format) when it has insufficient capacity;
         /// a larger texture keeps its size and only its first <paramref name="writeCount"/> floats change.</summary>
-        static void WriteFloats(ref Texture2D texture, int width, int height, TextureFormat format, float[] data, int requiredCount, int writeCount)
+        static void WriteFloats(ref Texture2D texture, int width, int height, TextureFormat format, float[] data,
+            int requiredCount, int writeCount, bool useExplicitResize, bool explicitResize)
         {
             int requiredBytes = requiredCount * sizeof(float);
             int writeBytes = writeCount * sizeof(float);
             bool allocated = texture == null;
             if (allocated) texture = new Texture2D(width, height, format, false);
             var raw = texture.GetRawTextureData<byte>();
-            if (raw.Length < requiredBytes)
+            bool needsResize = !allocated && (useExplicitResize ? explicitResize : raw.Length < requiredBytes);
+            if (needsResize)
             {
                 texture.ReinitializeForEngine(width, height, texture.format, false);
                 raw = texture.GetRawTextureData<byte>();

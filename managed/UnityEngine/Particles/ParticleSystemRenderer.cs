@@ -902,10 +902,11 @@ namespace UnityEngine
             /// <summary>Whether a particle mesh of the last build has 32-bit indices.</summary>
             bool m_SourceIndex32;
 
-            /// <summary>Whether the built geometry takes a 32-bit index buffer: more than 65535
-            /// vertices, or a particle mesh with 32-bit indices (6000.0.71f1,
-            /// tests/projects/particlerender meshindex/*: BakeMesh's index format).</summary>
-            internal bool Index32 => VertexCount > 65535 || m_SourceIndex32;
+            /// <summary>Whether the built geometry takes a 32-bit index buffer: more than 65534
+            /// vertices on Unity 6000.0 (65535 on unmeasured releases), or a particle mesh with
+            /// 32-bit indices (6000.0.71f1, tests/projects/particlerender meshindex/*,
+            /// tests/projects/particletrailsbake baketrails.*).</summary>
+            internal bool Index32 => VertexCount > (Compat.ParticleTrailsAndBakeMeasured ? 65534 : 65535) || m_SourceIndex32;
             readonly List<ParticleSystem.Trail> m_DrawTrails = new List<ParticleSystem.Trail>();
             readonly List<Vector3> m_TrailPoints = new List<Vector3>(), m_TrailSides = new List<Vector3>();
             readonly List<float> m_TrailWidths = new List<float>(), m_TrailDistances = new List<float>();
@@ -983,16 +984,48 @@ namespace UnityEngine
                     for (int i = 1; i < points.Count; i++)
                     { total += (points[i] - points[i - 1]).magnitude; distances.Add(total); }
                     segmentSides.Clear();
-                    for (int i = 0; i + 1 < points.Count; i++)
+                    if (Compat.ParticleTrailsAndBakeMeasured)
                     {
-                        var direction = points[i + 1] - points[i];
-                        for (int j = i + 2; direction.sqrMagnitude <= 1e-12f && j < points.Count; j++)
-                            direction = points[j] - points[i];
-                        if (Compat.ParticleTrailsAndBakeMeasured)
+                        // Camera-space facing side with 0.01 per-component position floor,
+                        // 1e-30 (2-point) / 1e-5 (>2-point) degenerate direction threshold,
+                        // previous valid direction reuse, and camera +X fallback (6000.0.71f1,
+                        // tests/projects/particletrails, tests/projects/particletrailsbake).
+                        float dirCutoff = points.Count > 2 ? 1e-5f : 1e-30f;
+                        bool hasPrevDir = false;
+                        Vector3 prevDir = Vector3.zero;
+                        for (int i = 0; i + 1 < points.Count; i++)
                         {
-                            // Camera-space facing side with 0.01 per-component position floor and
-                            // camera +X fallback for degenerate segments (6000.0.71f1,
-                            // tests/projects/particletrailsbake trails.emit.*, baketrails.litAxis.*).
+                            var dir = points[i] - points[i + 1];
+                            bool hasDir = dir.sqrMagnitude >= dirCutoff;
+                            if (!hasDir)
+                            {
+                                if (i + 2 < points.Count)
+                                {
+                                    dir = points[i + 1] - points[i + 2];
+                                    hasDir = dir.sqrMagnitude >= dirCutoff;
+                                }
+                            }
+                            if (hasDir)
+                            {
+                                hasPrevDir = true;
+                                prevDir = dir;
+                            }
+                            else if (hasPrevDir)
+                            {
+                                dir = prevDir;
+                                hasDir = true;
+                            }
+                            float dx, dy, dz;
+                            if (hasDir)
+                            {
+                                dx = Vector3.Dot(dir, view.Right);
+                                dy = Vector3.Dot(dir, view.Up);
+                                dz = -Vector3.Dot(dir, view.Forward);
+                            }
+                            else
+                            {
+                                dx = 1f; dy = 0f; dz = 0f;
+                            }
                             var camRel = points[i] - view.Position;
                             float cx = Vector3.Dot(camRel, view.Right);
                             float cy = Vector3.Dot(camRel, view.Up);
@@ -1000,34 +1033,25 @@ namespace UnityEngine
                             cx = (cx < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cx), 0.01f);
                             cy = (cy < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cy), 0.01f);
                             cz = (cz < 0f ? -1f : 1f) * Mathf.Max(Mathf.Abs(cz), 0.01f);
-                            var dir = -direction;
-                            float dx, dy, dz;
-                            if (dir.sqrMagnitude > 1e-12f)
-                            {
-                                dx = Vector3.Dot(dir, view.Right);
-                                dy = Vector3.Dot(dir, view.Up);
-                                dz = -Vector3.Dot(dir, view.Forward);
-                            }
-                            else if (segmentSides.Count > 0)
-                            {
-                                segmentSides.Add(segmentSides[segmentSides.Count - 1]);
-                                continue;
-                            }
-                            else
-                            {
-                                dx = 1f; dy = 0f; dz = 0f;
-                            }
                             float sx = cy * dz - cz * dy;
                             float sy = cz * dx - cx * dz;
                             float slen = Mathf.Sqrt(sx * sx + sy * sy);
                             segmentSides.Add(slen > 0f ? (view.Right * (sx / slen) + view.Up * (sy / slen)) : -view.Up);
-                            continue;
                         }
-                        var toCamera = view.Orthographic ? -view.Forward : (view.Position - points[i]).normalized;
-                        var side = Vector3.Cross(direction.normalized, toCamera).normalized;
-                        // Native stores the facing offset as two camera-plane components.
-                        side = (side - view.Forward * Vector3.Dot(side, view.Forward)).normalized;
-                        segmentSides.Add(side.sqrMagnitude > 0f ? side : view.Right);
+                    }
+                    else
+                    {
+                        for (int i = 0; i + 1 < points.Count; i++)
+                        {
+                            var direction = points[i + 1] - points[i];
+                            for (int j = i + 2; direction.sqrMagnitude <= 1e-12f && j < points.Count; j++)
+                                direction = points[j] - points[i];
+                            var toCamera = view.Orthographic ? -view.Forward : (view.Position - points[i]).normalized;
+                            var side = Vector3.Cross(direction.normalized, toCamera).normalized;
+                            // Native stores the facing offset as two camera-plane components.
+                            side = (side - view.Forward * Vector3.Dot(side, view.Forward)).normalized;
+                            segmentSides.Add(side.sqrMagnitude > 0f ? side : view.Right);
+                        }
                     }
                     float smoothingWidth = (trail.Ribbon ? maximumSize * T.widthOverTrail.scalar : trail.Width) * uniformScale;
                     for (int i = 1; i < segmentSides.Count; i++)
