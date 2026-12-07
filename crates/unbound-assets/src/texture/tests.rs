@@ -2999,3 +2999,170 @@ fn valid_image_header_sniffs_magic_across_extensions_and_rejects_corrupt() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Matches the Unity 6000.0.71f1 Editor: `alphaIsTransparency` dilation runs on the source image
+/// before `maxTextureSize` Mitchell downscaling so transparent background RGB does not bleed into
+/// semi-transparent edges.
+#[test]
+fn alpha_dilation_runs_before_max_size_downscale() {
+    let bytes = png(64, 64, |x, y| {
+        if (24..40).contains(&x) && (24..40).contains(&y) {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 0]
+        }
+    });
+    let run = |max_size: u32, dilate: bool| {
+        let meta = unbound_yaml::parse_value(&format!(
+            "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n  nPOTScale: 0\n  \
+             alphaUsage: 1\n  alphaIsTransparency: {}\n  textureCompression: 0\n  \
+             platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    \
+             maxTextureSize: {max_size}\n    resizeAlgorithm: 0\n    textureFormat: 4\n",
+            u8::from(dilate)
+        ))
+        .unwrap();
+        TextureImporter::default()
+            .import(Path::new("DilateOrder.png"), &bytes, &meta)
+            .unwrap()
+    };
+
+    let dilated_down = run(32, true);
+    assert_eq!((dilated_down.width, dilated_down.height), (32, 32));
+    let mid_row = |tex: &ImportedTexture, x: usize| {
+        let mid_y = tex.height as usize / 2;
+        let i = (mid_y * tex.width as usize + x) * 4;
+        [
+            tex.mips[0].data[i],
+            tex.mips[0].data[i + 1],
+            tex.mips[0].data[i + 2],
+            tex.mips[0].data[i + 3],
+        ]
+    };
+    // Dilation turned transparent blue into transparent red before Mitchell downscaling.
+    assert_eq!(mid_row(&dilated_down, 0), [255, 0, 0, 0]);
+    assert_eq!(mid_row(&dilated_down, 11), [255, 0, 0, 28]);
+    assert_eq!(mid_row(&dilated_down, 12), [255, 0, 0, 227]);
+    assert_eq!(mid_row(&dilated_down, 15), [255, 0, 0, 255]);
+
+    // Control without dilation: transparent blue bleeds into the downscaled edge texels.
+    let undilated_down = run(32, false);
+    assert_eq!(mid_row(&undilated_down, 0), [0, 0, 255, 0]);
+    assert_eq!(mid_row(&undilated_down, 11), [28, 0, 227, 28]);
+    assert_eq!(mid_row(&undilated_down, 12), [227, 0, 28, 227]);
+    assert_eq!(mid_row(&undilated_down, 15), [255, 0, 0, 255]);
+
+    // Without downscaling (`maxTextureSize >= src`), all transparent texels within Manhattan
+    // distance 31 reach red; a corner at distance 32 (`(0, 16)` to `(24, 24)`) keeps blue.
+    let dilated_full = run(64, true);
+    assert_eq!((dilated_full.width, dilated_full.height), (64, 64));
+    assert_eq!(mid_row(&dilated_full, 0), [255, 0, 0, 0]);
+    assert_eq!(mid_row(&dilated_full, 24), [255, 0, 0, 255]);
+    let far = (16 * 64) * 4;
+    assert_eq!(&dilated_full.mips[0].data[far..far + 4], &[0, 0, 255, 0]);
+}
+
+#[test]
+fn dilate_transparent_handles_edge_shapes_and_tile_seams() {
+    // 1x1 transparent and 1x1 opaque.
+    for px in [[10, 20, 30, 0], [10, 20, 30, 255]] {
+        let mut img = Image {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8,
+            data: px.to_vec(),
+        };
+        img.dilate_transparent();
+        assert_eq!(img.data, px);
+    }
+
+    // All-opaque and all-transparent non-square images straddling tile boundaries (256).
+    for alpha in [255u8, 0u8] {
+        let original: Vec<u8> = (0..530 * 19)
+            .flat_map(|i| [(i % 251) as u8, ((i * 3) % 251) as u8, 77, alpha])
+            .collect();
+        let mut img = Image {
+            width: 530,
+            height: 19,
+            format: TextureFormat::Rgba8,
+            data: original.clone(),
+        };
+        img.dilate_transparent();
+        assert_eq!(img.data, original);
+    }
+
+    // Thin 1px vertical island at x = 256 (tile seam) on a 520x300 transparent canvas.
+    let (w, h) = (520usize, 300usize);
+    let mut data = vec![0u8; w * h * 4];
+    for y in 240..272 {
+        let i = (y * w + 256) * 4;
+        data[i..i + 4].copy_from_slice(&[12, 200, 99, 255]);
+    }
+    let mut img = Image {
+        width: w as u32,
+        height: h as u32,
+        format: TextureFormat::Rgba8,
+        data,
+    };
+    img.dilate_transparent();
+    // 31 px left and right of x = 256 take the island's colour with alpha 0; 32 px away stays 0.
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * w + x) * 4;
+        img.data[i..i + 4].try_into().unwrap()
+    };
+    assert_eq!(at(256 - 31, 256), [12, 200, 99, 0]);
+    assert_eq!(at(256 + 31, 256), [12, 200, 99, 0]);
+    assert_eq!(at(256 - 32, 256), [0, 0, 0, 0]);
+    assert_eq!(at(256 + 32, 256), [0, 0, 0, 0]);
+    assert_eq!(at(256, 256), [12, 200, 99, 255]);
+}
+
+#[test]
+fn streaming_mitchell_and_bilinear_resize_preserve_large_dilated_image() {
+    // 1024x1024 image with an opaque band spanning tile boundaries, dilated then downscaled to 256x256
+    // via both Mitchell and Bilinear, and also upscaled (non-square).
+    let (w, h) = (1024usize, 1024usize);
+    let mut base = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if (250..774).contains(&x) && (250..774).contains(&y) {
+                base[i..i + 4].copy_from_slice(&[200, 80, 40, 255]);
+            } else {
+                base[i..i + 4].copy_from_slice(&[0, 0, 255, 0]);
+            }
+        }
+    }
+    let mut img = Image {
+        width: w as u32,
+        height: h as u32,
+        format: TextureFormat::Rgba8,
+        data: base,
+    };
+    img.dilate_transparent();
+    let m = resize::mitchell(&img, 256, 256);
+    assert_eq!((m.width, m.height), (256, 256));
+    // Edge texels near the band boundary have dilated RGB (no blue bleed).
+    let edge = (128 * 256 + 62) * 4;
+    assert_eq!(m.data[edge], 200);
+    assert_eq!(m.data[edge + 2], 40);
+    assert!(m.data[edge + 3] > 0 && m.data[edge + 3] < 255);
+
+    let b = img.resample_bilinear(256, 256);
+    assert_eq!((b.width, b.height), (256, 256));
+    assert_eq!(b.data[edge], 200);
+    assert_eq!(b.data[edge + 2], 40);
+
+    // Upsampling non-square RGBA8 through both Mitchell and Bilinear.
+    let small = Image {
+        width: 13,
+        height: 7,
+        format: TextureFormat::Rgba8,
+        data: (0..13 * 7)
+            .flat_map(|i| [(i * 7 % 256) as u8, (i * 13 % 256) as u8, 128, 255])
+            .collect(),
+    };
+    let up_m = resize::mitchell(&small, 41, 35);
+    let up_b = small.resample_bilinear(41, 35);
+    assert_eq!(up_m.data.len(), 41 * 35 * 4);
+    assert_eq!(up_b.data.len(), 41 * 35 * 4);
+}

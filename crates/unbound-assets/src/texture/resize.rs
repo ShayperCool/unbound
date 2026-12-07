@@ -195,41 +195,90 @@ fn contributors(
     contributors
 }
 
-/// Resamples `lines` of `input` texels each (`line(i, k)` is texel k of line i, k clamped into
-/// the line) to `output` texels per line.
-fn resample(
-    lines: usize,
-    line: impl Fn(usize, usize) -> [f32; 4],
-    input: usize,
-    output: usize,
-    kernel: Kernel,
-    scale: f32,
-    shift: f32,
-) -> Vec<[f32; 4]> {
-    let filters = contributors(kernel, scale, shift, input, output);
-    let clamp = |k: i32| k.clamp(0, input as i32 - 1) as usize;
-    let mut out = vec![[0f32; 4]; lines * output];
-    for l in 0..lines {
-        let row = &mut out[l * output..(l + 1) * output];
-        if upsampling(scale) {
-            for (x, c) in filters.iter().enumerate() {
-                for k in c.n0..=c.n1 {
-                    let (v, w) = (line(l, clamp(k)), c.weights[(k - c.n0) as usize]);
-                    (0..4).for_each(|ch| row[x][ch] += v[ch] * w);
+#[inline]
+fn clamp_index(k: i32, len: usize) -> usize {
+    k.clamp(0, len as i32 - 1) as usize
+}
+
+/// Decodes bottom-up row `bottom_up_y` of `image` (stored top-down) and resamples it horizontally
+/// into `out_row`, matching stb's exact accumulation order.
+fn resample_horizontal_row(
+    image: &Image,
+    bottom_up_y: usize,
+    x_filters: &[Contributor],
+    x_scale: f32,
+    x_margin: i32,
+    src_row: &mut [[f32; 4]],
+    out_row: &mut [[f32; 4]],
+) {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let top_y = h - 1 - bottom_up_y;
+    match image.format {
+        TextureFormat::Rgba8 => {
+            let bytes = &image.data[top_y * w * 4..(top_y + 1) * w * 4];
+            for (dst, p) in src_row.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = p.map(|v| v as f32 / 255.0);
+            }
+        }
+        TextureFormat::Rgba32F => {
+            let bytes = &image.data[top_y * w * 16..(top_y + 1) * w * 16];
+            for (dst, p) in src_row.iter_mut().zip(bytes.as_chunks::<16>().0) {
+                *dst = std::array::from_fn(|c| read_f32(&p[c * 4..c * 4 + 4]));
+            }
+        }
+    }
+    out_row.fill([0.0; 4]);
+    if upsampling(x_scale) {
+        for (x, c) in x_filters.iter().enumerate() {
+            for k in c.n0..=c.n1 {
+                let v = src_row[clamp_index(k, w)];
+                let weight = c.weights[(k - c.n0) as usize];
+                for ch in 0..4 {
+                    out_row[x][ch] += v[ch] * weight;
                 }
             }
-        } else {
-            let margin = margin(scale);
-            for (n, c) in filters.iter().enumerate() {
-                let v = line(l, clamp(n as i32 - margin));
-                for k in c.n0..=c.n1 {
-                    let w = c.weights[(k - c.n0) as usize];
-                    (0..4).for_each(|ch| row[k as usize][ch] += v[ch] * w);
+        }
+    } else {
+        for (n, c) in x_filters.iter().enumerate() {
+            let v = src_row[clamp_index(n as i32 - x_margin, w)];
+            for k in c.n0..=c.n1 {
+                let weight = c.weights[(k - c.n0) as usize];
+                let dst = &mut out_row[k as usize];
+                for ch in 0..4 {
+                    dst[ch] += v[ch] * weight;
                 }
             }
         }
     }
-    out
+}
+
+/// Encodes one completed bottom-up output row directly into top-down `data`.
+fn write_output_row(
+    data: &mut [u8],
+    format: TextureFormat,
+    dw: usize,
+    dh: usize,
+    bottom_up_y: usize,
+    row: &[[f32; 4]],
+) {
+    let top_y = dh - 1 - bottom_up_y;
+    match format {
+        TextureFormat::Rgba8 => {
+            let dst = &mut data[top_y * dw * 4..(top_y + 1) * dw * 4];
+            for (out_px, t) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+                *out_px = t.map(|v| ((v.clamp(0.0, 1.0) * 255.0) as f64 + 0.5) as u8);
+            }
+        }
+        TextureFormat::Rgba32F => {
+            let dst = &mut data[top_y * dw * 16..(top_y + 1) * dw * 16];
+            for (out_px, t) in dst.as_chunks_mut::<16>().0.iter_mut().zip(row) {
+                for c in 0..4 {
+                    out_px[c * 4..c * 4 + 4].copy_from_slice(&t[c].to_le_bytes());
+                }
+            }
+        }
+    }
 }
 
 /// The Editor's job worker count without `-job-worker-count`: the online
@@ -244,26 +293,23 @@ pub(crate) fn job_workers() -> usize {
 
 /// `image` (rows top-down) resized to `width` x `height`. The Editor resizes the bottom-up
 /// image; float rounding is not symmetric, so the rows are taken bottom-up here too.
+///
+/// Streams source rows horizontally on demand and flushes each output row as soon as its last
+/// vertical contributor has been accumulated, avoiding full-image float scratch buffers while
+/// preserving bit-exact float summation order.
 pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
     let (w, h) = (image.width as usize, image.height as usize);
     let (dw, dh) = (width as usize, height as usize);
-    let texels: Vec<[f32; 4]> = match image.format {
-        TextureFormat::Rgba8 => image
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| p.map(|v| v as f32 / 255.0))
-            .collect(),
-        TextureFormat::Rgba32F => image
-            .data
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|p| std::array::from_fn(|c| read_f32(&p[c * 4..c * 4 + 4])))
-            .collect(),
-    };
-    let texels: Vec<[f32; 4]> = texels.chunks(w).rev().flatten().copied().collect();
+    let bpp = image.format.bytes_per_pixel();
+    if w == 0 || h == 0 || dw == 0 || dh == 0 {
+        return Image {
+            width,
+            height,
+            format: image.format,
+            data: vec![0u8; dw * dh * bpp],
+        };
+    }
+
     let shrink = if image.format == TextureFormat::Rgba32F {
         Kernel::MitchellModified
     } else {
@@ -272,18 +318,11 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
     let kernel = |n: usize, dn: usize| {
         if dn < n { shrink } else { Kernel::CubicBSpline }
     };
-    // Horizontally first, every input row.
+
     let x_scale = dw as f32 / w as f32;
-    let rows = resample(
-        h,
-        |y, x| texels[y * w + x],
-        w,
-        dw,
-        kernel(w, dw),
-        x_scale,
-        0.0,
-    );
-    // Then each band of output rows as its own region.
+    let x_margin = margin(x_scale);
+    let x_filters = contributors(kernel(w, dw), x_scale, 0.0, w, dw);
+
     let jobs = (dh / 16).min(job_workers());
     let bands: Vec<(usize, usize)> = if jobs < 2 {
         vec![(0, dh)]
@@ -293,7 +332,23 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
             .map(|j| (j * per, if j + 1 == jobs { dh - j * per } else { per }))
             .collect()
     };
-    let mut out = Vec::with_capacity(dw * dh);
+
+    let mut data = vec![0u8; dw * dh * bpp];
+    let mut src_row = vec![[0f32; 4]; w];
+    // For vertical upsampling each output row gathers at most 2 * SUPPORT + 1 = 5 contiguous
+    // source rows; an 8-slot direct-mapped cache avoids redundant horizontal passes.
+    const UPSAMPLE_CACHE: usize = 8;
+    let mut up_cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = Vec::new();
+    let mut up_out: Vec<[f32; 4]> = Vec::new();
+
+    // For vertical downsampling each source row scatters into at most ~5 output rows; reuse those
+    // row accumulators across the whole resize.
+    let mut down_cached_sy: Option<usize> = None;
+    let mut down_hrow: Vec<[f32; 4]> = Vec::new();
+    let mut active: Vec<(usize, Vec<[f32; 4]>)> = Vec::new();
+    let mut free_rows: Vec<Vec<[f32; 4]>> = Vec::new();
+
+    let v_kernel = kernel(h, dh);
     for (start, count) in bands {
         let (scale, shift) = if jobs < 2 {
             (count as f32 / h as f32, 0.0)
@@ -305,30 +360,97 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
                 t0 * count as f32 / (t1 - t0),
             )
         };
-        let columns = resample(
-            dw,
-            |x, y| rows[y * dw + x],
-            h,
-            count,
-            kernel(h, dh),
-            scale,
-            shift,
-        );
-        for y in 0..count {
-            out.extend((0..dw).map(|x| columns[x * count + y]));
+        let v_filters = contributors(v_kernel, scale, shift, h, count);
+        if upsampling(scale) {
+            if up_cache.is_empty() {
+                up_cache = (0..UPSAMPLE_CACHE)
+                    .map(|_| (None, vec![[0f32; 4]; dw]))
+                    .collect();
+                up_out = vec![[0f32; 4]; dw];
+            }
+            for (y_in_band, c) in v_filters.iter().enumerate() {
+                up_out.fill([0.0; 4]);
+                for k in c.n0..=c.n1 {
+                    let sy = clamp_index(k, h);
+                    let slot = &mut up_cache[sy % UPSAMPLE_CACHE];
+                    if slot.0 != Some(sy) {
+                        resample_horizontal_row(
+                            image,
+                            sy,
+                            &x_filters,
+                            x_scale,
+                            x_margin,
+                            &mut src_row,
+                            &mut slot.1,
+                        );
+                        slot.0 = Some(sy);
+                    }
+                    let weight = c.weights[(k - c.n0) as usize];
+                    for (dst, src) in up_out.iter_mut().zip(&slot.1) {
+                        for ch in 0..4 {
+                            dst[ch] += src[ch] * weight;
+                        }
+                    }
+                }
+                write_output_row(&mut data, image.format, dw, dh, start + y_in_band, &up_out);
+            }
+        } else {
+            if down_hrow.is_empty() {
+                down_hrow = vec![[0f32; 4]; dw];
+            }
+            let v_margin = margin(scale);
+            let mut last_n = vec![usize::MAX; count];
+            for (n, c) in v_filters.iter().enumerate() {
+                for k in c.n0..=c.n1 {
+                    last_n[k as usize] = n;
+                }
+            }
+            for (n, c) in v_filters.iter().enumerate() {
+                if c.n0 > c.n1 {
+                    continue;
+                }
+                let sy = clamp_index(n as i32 - v_margin, h);
+                if down_cached_sy != Some(sy) {
+                    resample_horizontal_row(
+                        image,
+                        sy,
+                        &x_filters,
+                        x_scale,
+                        x_margin,
+                        &mut src_row,
+                        &mut down_hrow,
+                    );
+                    down_cached_sy = Some(sy);
+                }
+                for k in c.n0..=c.n1 {
+                    let ku = k as usize;
+                    let weight = c.weights[(k - c.n0) as usize];
+                    let pos = match active.iter().position(|(row_k, _)| *row_k == ku) {
+                        Some(pos) => pos,
+                        None => {
+                            let buf = free_rows.pop().unwrap_or_else(|| vec![[0f32; 4]; dw]);
+                            active.push((ku, buf));
+                            active.len() - 1
+                        }
+                    };
+                    let acc = &mut active[pos].1;
+                    for (dst, src) in acc.iter_mut().zip(&down_hrow) {
+                        for ch in 0..4 {
+                            dst[ch] += src[ch] * weight;
+                        }
+                    }
+                    if last_n[ku] == n {
+                        let (_, mut finished) = active.swap_remove(pos);
+                        write_output_row(&mut data, image.format, dw, dh, start + ku, &finished);
+                        finished.fill([0.0; 4]);
+                        free_rows.push(finished);
+                    }
+                }
+            }
+            debug_assert!(active.is_empty());
         }
     }
-    let out: Vec<[f32; 4]> = out.chunks(dw).rev().flatten().copied().collect();
-    let data = match image.format {
-        TextureFormat::Rgba8 => out
-            .iter()
-            .flat_map(|t| t.map(|v| ((v.clamp(0.0, 1.0) * 255.0) as f64 + 0.5) as u8))
-            .collect(),
-        TextureFormat::Rgba32F => out
-            .iter()
-            .flat_map(|t| t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
-            .collect(),
-    };
+
     Image {
         width,
         height,

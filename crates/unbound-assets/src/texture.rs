@@ -1944,17 +1944,26 @@ pub fn import_generated(
                 .iter()
                 .flat_map(|c| c.iter().flat_map(|v| v.to_le_bytes()))
                 .collect();
-            let top = mipmaps::Level::decode(
+            let top = mipmaps::Level::from_bytes(
                 width,
                 height,
-                &data,
+                data,
                 TextureFormat::Rgba32F,
                 mipmaps::Top::Bytes,
             );
+            let options = mip_options(settings);
             let encoding = mip_encoding(settings, None, srgb);
-            let chain = mipmaps::chain(top, &mip_options(settings));
-            for (i, level) in chain.iter().enumerate().skip(1) {
-                texture.mips[i].data = level.encode(i, TextureFormat::Rgba8, &encoding);
+            let mut level = mipmaps::next_level(&top, &options, None);
+            drop(top);
+            for i in 1..texture.mips.len() {
+                let next = (i + 1 < texture.mips.len())
+                    .then(|| mipmaps::next_level(&level, &options, None));
+                texture.mips[i].data = level.into_encode(i, TextureFormat::Rgba8, &encoding);
+                if let Some(next) = next {
+                    level = next;
+                } else {
+                    break;
+                }
             }
         } else {
             tracing::warn!(
@@ -2272,27 +2281,36 @@ fn mip_chain_with_columns(
     } else {
         mipmaps::Top::Bytes
     };
-    let columns = first_columns
+    let mut columns = first_columns
         .map(|data| mipmaps::Level::decode(image.width, image.height, data, format, top));
-    let top = mipmaps::Level::decode(image.width, image.height, &image.data, format, top);
+    let mut current =
+        mipmaps::Level::from_bytes(image.width, image.height, image.data, format, top);
     let options = mip_options(settings);
     let hdr_gamma = settings.gamma_hdr && format == TextureFormat::Rgba32F;
     let encoding = mip_encoding(settings, height, srgb || hdr_gamma);
-    let chain = if levels {
-        mipmaps::chain_with_columns(top, &options, columns.as_ref())
-    } else {
-        vec![top]
-    };
     let output_format = settings.output_format(format);
-    chain
-        .iter()
-        .enumerate()
-        .map(|(i, level)| MipLevel {
-            width: level.width,
-            height: level.height,
-            data: level.encode(i, output_format, &encoding),
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let first_cols = columns.take();
+        let next = (levels && (current.width > 1 || current.height > 1))
+            .then(|| mipmaps::next_level(&current, &options, first_cols.as_ref()));
+        drop(first_cols);
+        let (width, height) = (current.width, current.height);
+        out.push(MipLevel {
+            width,
+            height,
+            data: current.into_encode(i, output_format, &encoding),
+        });
+        match next {
+            Some(next) => {
+                current = next;
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 /// The chain's filtering settings.
@@ -2349,6 +2367,7 @@ fn import_flipbook(
     if dilate {
         image.dilate_flipbook_prefix(cell_w, cell_h);
     }
+    let (original_width, original_height, format) = (image.width, image.height, image.format);
     let mut cells = Vec::with_capacity((columns * rows) as usize);
     for row in 0..rows {
         for column in 0..columns {
@@ -2369,7 +2388,7 @@ fn import_flipbook(
             cells.push(cell);
         }
     }
-    let format = image.format;
+    drop(image);
     let has_alpha = cells.iter().any(Image::has_alpha);
     let (width, height) = (cells[0].width, cells[0].height);
     let layers = cells.len() as u32;
@@ -2397,8 +2416,8 @@ fn import_flipbook(
         name: asset_name(source),
         width,
         height,
-        original_width: image.width,
-        original_height: image.height,
+        original_width,
+        original_height,
         format,
         srgb: settings.srgb,
         mips,
@@ -2586,6 +2605,7 @@ fn import_cubemap(
     // were before their faces were cut, import_texture).
     let gamma = settings.gamma_hdr && image.format == TextureFormat::Rgba32F;
     let mut faces = cubemap::faces(&image, layout, size);
+    drop(image);
     if faces[0].width != size {
         faces = faces
             .into_iter()
@@ -2621,7 +2641,6 @@ fn import_cubemap(
                 } else {
                     mipmaps::Top::Bytes
                 };
-                let top = mipmaps::Level::decode(f.width, f.height, &f.data, f.format, top);
                 let encoding = mipmaps::Encoding {
                     srgb: face_srgb,
                     ..Default::default()
@@ -2633,18 +2652,32 @@ fn import_cubemap(
                 };
                 let format = f.format;
                 let mut chain = vec![f];
-                for (i, level) in mipmaps::chain(top, &options)
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .take(levels as usize - 1)
-                {
-                    chain.push(Image {
-                        width: level.width,
-                        height: level.height,
+                if levels > 1 {
+                    let top = mipmaps::Level::decode(
+                        chain[0].width,
+                        chain[0].height,
+                        &chain[0].data,
                         format,
-                        data: level.encode(i, format, &encoding),
-                    });
+                        top,
+                    );
+                    let mut level = mipmaps::next_level(&top, &options, None);
+                    drop(top);
+                    for i in 1..levels as usize {
+                        let next = (i + 1 < levels as usize)
+                            .then(|| mipmaps::next_level(&level, &options, None));
+                        let (w, h) = (level.width, level.height);
+                        chain.push(Image {
+                            width: w,
+                            height: h,
+                            format,
+                            data: level.into_encode(i, format, &encoding),
+                        });
+                        if let Some(next) = next {
+                            level = next;
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 chain
             })
@@ -3265,30 +3298,12 @@ impl Image {
     /// those of the texels k left, right, below and above (in that order), keeping the first
     /// one nearest in Manhattan distance. Texels the flood never reaches keep their colour.
     fn dilate_transparent(&mut self) {
-        /// The importer's longest jump.
-        const MAX_STEP: usize = 16;
         if self.format != TextureFormat::Rgba8 {
             return;
         }
         let (w, h) = (self.width as usize, self.height as usize);
         // Rows are stored top-down here; the Editor floods bottom-up (y = 0 is the last row).
-        let index = |x: usize, y: usize| (h - 1 - y) * w + x;
-        let data = &mut self.data;
-        let visible = |data: &[u8], i: usize| data[i * 4 + 3] != 0;
-        let seeds = crate::dilate::jump_flood(w, h, MAX_STEP, |x, y| visible(data, index(x, y)));
-        for y in 0..h {
-            for x in 0..w {
-                let (sx, sy) = seeds[y * w + x];
-                let i = index(x, y);
-                if (sx, sy) == crate::dilate::NONE || visible(data, i) {
-                    continue;
-                }
-                let s = index(sx as usize, sy as usize);
-                let color: [u8; 3] = data[s * 4..s * 4 + 3].try_into().unwrap();
-                data[i * 4..i * 4 + 3].copy_from_slice(&color);
-                data[i * 4 + 3] = 0;
-            }
-        }
+        dilate_rgba8(&mut self.data, w, h, true);
     }
 
     fn resize(self, width: u32, height: u32, algorithm: ResizeAlgorithm) -> Result<Image> {
@@ -3323,20 +3338,55 @@ impl Image {
                 out.extend_from_slice(&(a * (1.0 - t as f32) + b * t as f32).to_le_bytes());
             }),
         };
-        let (w, h) = (self.width as usize, self.height as usize);
+        let w = self.width as usize;
         let dw = width as usize;
-        let mut rows = Vec::with_capacity(h * dw * bpp);
-        for y in 0..h {
-            for &(a, b, t) in &taps(self.width, width) {
-                let at = |x: usize| &self.data[(y * w + x) * bpp..(y * w + x + 1) * bpp];
-                lerp(at(a), at(b), t, &mut rows);
+        let x_taps = taps(self.width, width);
+        let y_taps = taps(self.height, height);
+        let resample_row = |y: usize, dst: &mut Vec<u8>| {
+            dst.clear();
+            let row_base = y * w;
+            for &(a, b, t) in &x_taps {
+                let at = |x: usize| &self.data[(row_base + x) * bpp..(row_base + x + 1) * bpp];
+                lerp(at(a), at(b), t, dst);
             }
-        }
+        };
+        let mut cache: [(Option<usize>, Vec<u8>); 2] = [
+            (None, Vec::with_capacity(dw * bpp)),
+            (None, Vec::with_capacity(dw * bpp)),
+        ];
         let mut data = Vec::with_capacity(dw * height as usize * bpp);
-        for &(a, b, t) in &taps(self.height, height) {
+        for &(ya, yb, t) in &y_taps {
+            let ia = if cache[0].0 == Some(ya) {
+                0
+            } else if cache[1].0 == Some(ya) {
+                1
+            } else {
+                let slot = if cache[0].0 == Some(yb) { 1 } else { 0 };
+                resample_row(ya, &mut cache[slot].1);
+                cache[slot].0 = Some(ya);
+                slot
+            };
+            let ib = if ya == yb {
+                ia
+            } else if cache[0].0 == Some(yb) {
+                0
+            } else if cache[1].0 == Some(yb) {
+                1
+            } else {
+                let slot = 1 - ia;
+                resample_row(yb, &mut cache[slot].1);
+                cache[slot].0 = Some(yb);
+                slot
+            };
+            let (row_a, row_b) = (&cache[ia].1, &cache[ib].1);
             for x in 0..dw {
-                let at = |y: usize| &rows[(y * dw + x) * bpp..(y * dw + x + 1) * bpp];
-                lerp(at(a), at(b), t, &mut data);
+                let start = x * bpp;
+                lerp(
+                    &row_a[start..start + bpp],
+                    &row_b[start..start + bpp],
+                    t,
+                    &mut data,
+                );
             }
         }
         Image {
@@ -3382,20 +3432,17 @@ impl Image {
     /// their colour. (Each 64x64 cell of a 128x64 two-column flipbook is filled in its bottom 32
     /// rows only; measured texel for texel in tests/projects/texturearrays.)
     fn dilate_flipbook_prefix(&mut self, cell_w: u32, cell_h: u32) {
-        let bpp = self.format.bytes_per_pixel();
-        let len = (cell_w * cell_h) as usize * bpp;
+        if self.format != TextureFormat::Rgba8 {
+            return;
+        }
+        let len = (cell_w * cell_h) as usize * 4;
         self.flip_rows();
-        let mut prefix = Image {
-            width: cell_w,
-            height: cell_h,
-            format: self.format,
-            data: self.data[..len].to_vec(),
-        };
-        // The prefix is bottom-up; the flood takes top-down rows.
-        prefix.flip_rows();
-        prefix.dilate_transparent();
-        prefix.flip_rows();
-        self.data[..len].copy_from_slice(&prefix.data);
+        dilate_rgba8(
+            &mut self.data[..len],
+            cell_w as usize,
+            cell_h as usize,
+            false,
+        );
         self.flip_rows();
     }
 
@@ -3422,6 +3469,32 @@ impl Image {
             self.width as usize * self.format.bytes_per_pixel(),
         );
     }
+}
+
+/// Dilates transparent (alpha == 0) RGBA8 texels in place using the importer's jump flood
+/// (`MAX_STEP = 16`). `top_down` selects whether `data` stores rows top-down (converted to Unity's
+/// bottom-up order for the flood) or already bottom-up.
+fn dilate_rgba8(data: &mut [u8], w: usize, h: usize, top_down: bool) {
+    /// The importer's longest jump.
+    const MAX_STEP: usize = 16;
+    let index = |x: usize, y: usize| {
+        let row = if top_down { h - 1 - y } else { y };
+        row * w + x
+    };
+    crate::dilate::jump_flood_with(
+        w,
+        h,
+        MAX_STEP,
+        data,
+        |data, x, y| data[index(x, y) * 4 + 3] != 0,
+        |data, x, y, (sx, sy)| {
+            let i = index(x, y) * 4;
+            let s = index(sx as usize, sy as usize) * 4;
+            let color: [u8; 3] = data[s..s + 3].try_into().unwrap();
+            data[i..i + 3].copy_from_slice(&color);
+            data[i + 3] = 0;
+        },
+    );
 }
 
 /// Reverses the order of the rows (each `row_bytes` long) of an image in place: bottom-up to

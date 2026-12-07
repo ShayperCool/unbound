@@ -190,20 +190,21 @@ impl Layout {
                 }
             }
         }
-        let seeds = crate::dilate::jump_flood(w, h, FILL_MAX_STEP, |x, y| solid[y * w + x]);
-        let filled = out.clone();
-        for (i, &(sx, sy)) in seeds.iter().enumerate() {
-            if (sx, sy) == crate::dilate::NONE || solid[i] {
-                continue;
-            }
-            let s = (sy as usize * w + sx as usize) * 4;
-            out[i * 4..i * 4 + 3].copy_from_slice(&filled[s..s + 3]);
-            out[i * 4 + 3] = if settings.alpha_dilation {
-                0
-            } else {
-                filled[s + 3]
-            };
-        }
+        let alpha_dilation = settings.alpha_dilation;
+        crate::dilate::jump_flood_with(
+            w,
+            h,
+            FILL_MAX_STEP,
+            &mut out,
+            |_, x, y| solid[y * w + x],
+            |out, x, y, (sx, sy)| {
+                let i = (y * w + x) * 4;
+                let s = (sy as usize * w + sx as usize) * 4;
+                let color: [u8; 4] = out[s..s + 4].try_into().unwrap();
+                out[i..i + 3].copy_from_slice(&color[..3]);
+                out[i + 3] = if alpha_dilation { 0 } else { color[3] };
+            },
+        );
         out
     }
 }

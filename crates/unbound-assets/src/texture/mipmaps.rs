@@ -23,13 +23,21 @@ use std::sync::OnceLock;
 /// 1/255 as bytes are multiplied by it (a float, not a division).
 const INV_255: f32 = 1.0 / 255.0;
 
+#[derive(Clone)]
+enum LevelData {
+    /// Raw 8-bit RGBA bytes kept without expanding to 16-byte float texels.
+    Rgba8 { data: Vec<u8>, top: Top },
+    /// 32-bit float RGBA texels.
+    Float(Vec<[f32; 4]>),
+}
+
 /// One level of the chain: RGBA texels, rows bottom-up. A level `scale`d by 1/255 holds bytes
 /// (integer values 0..255); every other level holds its values as they are.
 #[derive(Clone)]
 pub(super) struct Level {
     pub width: u32,
     pub height: u32,
-    pub texels: Vec<[f32; 4]>,
+    data: LevelData,
     scale: f32,
 }
 
@@ -80,43 +88,39 @@ pub(super) struct Encoding {
 
 impl Level {
     pub fn decode(width: u32, height: u32, data: &[u8], format: TextureFormat, top: Top) -> Self {
-        let (texels, scale) = match format {
-            TextureFormat::Rgba8 => {
-                let bytes = data.as_chunks::<4>().0.iter();
-                match top {
-                    Top::Bytes => (bytes.map(|p| p.map(|v| v as f32)).collect(), INV_255),
-                    Top::Srgb => {
-                        let table = srgb_to_linear();
-                        let texels = bytes
-                            .map(|p| {
-                                std::array::from_fn(|c| {
-                                    if c < 3 {
-                                        table[p[c] as usize]
-                                    } else {
-                                        p[c] as f32 * INV_255
-                                    }
-                                })
-                            })
-                            .collect();
-                        (texels, 1.0)
-                    }
-                    Top::Unorm => (bytes.map(|p| p.map(|v| v as f32 * INV_255)).collect(), 1.0),
-                }
-            }
-            TextureFormat::Rgba32F => (
-                data.as_chunks::<16>()
-                    .0
-                    .iter()
-                    .map(|p| std::array::from_fn(|c| read_f32(&p[c * 4..c * 4 + 4])))
-                    .collect(),
-                1.0,
-            ),
-        };
-        Level {
-            width,
-            height,
-            texels,
-            scale,
+        match format {
+            TextureFormat::Rgba8 => Self::from_bytes(width, height, data.to_vec(), format, top),
+            TextureFormat::Rgba32F => Level {
+                width,
+                height,
+                data: LevelData::Float(
+                    data.as_chunks::<16>()
+                        .0
+                        .iter()
+                        .map(|p| std::array::from_fn(|c| read_f32(&p[c * 4..c * 4 + 4])))
+                        .collect(),
+                ),
+                scale: 1.0,
+            },
+        }
+    }
+
+    /// Creates a top level from owned raw bytes without expanding 8-bit texels to float.
+    pub fn from_bytes(
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+        format: TextureFormat,
+        top: Top,
+    ) -> Self {
+        match format {
+            TextureFormat::Rgba8 => Level {
+                width,
+                height,
+                data: LevelData::Rgba8 { data, top },
+                scale: if top == Top::Bytes { INV_255 } else { 1.0 },
+            },
+            TextureFormat::Rgba32F => Self::decode(width, height, &data, format, top),
         }
     }
 
@@ -124,26 +128,88 @@ impl Level {
         self.scale != 1.0
     }
 
-    /// The texels as floats (a byte level times 1/255).
-    fn values(&self) -> Vec<[f32; 4]> {
-        if self.bytes() {
-            self.texels
-                .iter()
-                .map(|t| t.map(|v| v * self.scale))
-                .collect()
-        } else {
-            self.texels.clone()
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    #[inline]
+    fn texel(&self, i: usize) -> [f32; 4] {
+        match &self.data {
+            LevelData::Float(texels) => texels[i],
+            LevelData::Rgba8 { data, top } => decode_rgba8_texel(&data[i * 4..i * 4 + 4], *top),
         }
     }
 
-    /// Level `index` of the chain in `format`.
-    pub fn encode(&self, index: usize, format: TextureFormat, encoding: &Encoding) -> Vec<u8> {
+    #[inline]
+    fn scaled_texel(&self, i: usize) -> [f32; 4] {
+        let t = self.texel(i);
         if self.bytes() {
-            return self.encode_bytes(encoding);
+            t.map(|v| v * self.scale)
+        } else {
+            t
+        }
+    }
+
+    #[inline]
+    fn alpha_scaled(&self, i: usize) -> f32 {
+        match &self.data {
+            LevelData::Float(texels) => texels[i][3] * self.scale,
+            LevelData::Rgba8 { data, .. } => data[i * 4 + 3] as f32 * INV_255,
+        }
+    }
+
+    fn floats_mut(&mut self) -> &mut [[f32; 4]] {
+        match &mut self.data {
+            LevelData::Float(texels) => texels,
+            LevelData::Rgba8 { .. } => unreachable!("derived mip levels are float"),
+        }
+    }
+
+    /// Consumes this level and encodes it as level `index` of the chain in `format` without
+    /// cloning its texel buffer.
+    pub fn into_encode(self, index: usize, format: TextureFormat, encoding: &Encoding) -> Vec<u8> {
+        if self.bytes() {
+            return self.into_encode_bytes(encoding);
+        }
+        if encoding.height.is_none() && format == TextureFormat::Rgba8 {
+            if let LevelData::Rgba8 { mut data, top } = self.data {
+                let fade_params = encoding
+                    .fade
+                    .filter(|_| index > 0)
+                    .filter(|&(start, _)| index as i32 >= start)
+                    .map(|(start, end)| fade_factors(index as i32, start, end, encoding));
+                for p in data.as_chunks_mut::<4>().0 {
+                    let mut t = decode_rgba8_texel(p, top);
+                    if encoding.normal_map && encoding.flip_green {
+                        t[1] = 1.0 - t[1];
+                    }
+                    if encoding.srgb {
+                        for c in 0..3 {
+                            t[c] = linear_to_gamma(t[c]);
+                        }
+                    }
+                    if encoding.normal_map && encoding.dxt5nm {
+                        t = [1.0, t[1], t[1], t[0]];
+                    }
+                    if let Some((dxt5nm, keep, half, blue, alpha)) = fade_params {
+                        apply_fade_texel(&mut t, dxt5nm, keep, half, blue, alpha);
+                    }
+                    *p = t.map(|v| quantize((v * 255.0) as f64));
+                }
+                return data;
+            }
         }
         let mut texels = match encoding.height {
-            Some((scale, sobel)) => normals_from_height(self, scale, sobel, encoding.dxt5nm),
-            None => self.texels.clone(),
+            Some((scale, sobel)) => normals_from_height(&self, scale, sobel, encoding.dxt5nm),
+            None => match self.data {
+                LevelData::Float(texels) => texels,
+                LevelData::Rgba8 { data, top } => data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| decode_rgba8_texel(p, top))
+                    .collect(),
+            },
         };
         if encoding.normal_map && encoding.flip_green {
             texels.iter_mut().for_each(|t| t[1] = 1.0 - t[1]);
@@ -175,20 +241,57 @@ impl Level {
     }
 
     /// A byte level is stored as it is: flip green is 255 - green and DXT5nm a swizzle.
-    fn encode_bytes(&self, encoding: &Encoding) -> Vec<u8> {
-        self.texels
-            .iter()
-            .flat_map(|t| {
-                let mut p = t.map(|v| v as u8);
-                if encoding.normal_map && encoding.flip_green {
-                    p[1] = 255 - p[1];
+    fn into_encode_bytes(self, encoding: &Encoding) -> Vec<u8> {
+        match self.data {
+            LevelData::Rgba8 { mut data, .. } => {
+                if encoding.normal_map && (encoding.flip_green || encoding.dxt5nm) {
+                    for p in data.as_chunks_mut::<4>().0 {
+                        if encoding.flip_green {
+                            p[1] = 255 - p[1];
+                        }
+                        if encoding.dxt5nm {
+                            *p = [255, p[1], p[1], p[0]];
+                        }
+                    }
                 }
-                if encoding.normal_map && encoding.dxt5nm {
-                    p = [255, p[1], p[1], p[0]];
-                }
-                p
-            })
-            .collect()
+                data
+            }
+            LevelData::Float(texels) => texels
+                .iter()
+                .flat_map(|t| {
+                    let mut p = t.map(|v| v as u8);
+                    if encoding.normal_map && encoding.flip_green {
+                        p[1] = 255 - p[1];
+                    }
+                    if encoding.normal_map && encoding.dxt5nm {
+                        p = [255, p[1], p[1], p[0]];
+                    }
+                    p
+                })
+                .collect(),
+        }
+    }
+}
+
+#[inline]
+fn decode_rgba8_texel(p: &[u8], top: Top) -> [f32; 4] {
+    match top {
+        Top::Bytes => [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32],
+        Top::Srgb => {
+            let table = srgb_to_linear();
+            [
+                table[p[0] as usize],
+                table[p[1] as usize],
+                table[p[2] as usize],
+                p[3] as f32 * INV_255,
+            ]
+        }
+        Top::Unorm => [
+            p[0] as f32 * INV_255,
+            p[1] as f32 * INV_255,
+            p[2] as f32 * INV_255,
+            p[3] as f32 * INV_255,
+        ],
     }
 }
 
@@ -243,10 +346,12 @@ pub(super) fn linear_to_gamma(v: f32) -> f32 {
     }
 }
 
-/// The mip fade: level `index` moves `(index - start) / (end - start)` of the way to
-/// mid-gray, or to the flat normal of the target's layout. DXT5nm keeps red (always 1) and fades
-/// alpha (x); other layouts keep alpha.
-fn fade(texels: &mut [[f32; 4]], index: i32, start: i32, end: i32, encoding: &Encoding) {
+fn fade_factors(
+    index: i32,
+    start: i32,
+    end: i32,
+    encoding: &Encoding,
+) -> (bool, f32, f32, f32, f32) {
     let t = if end == start {
         1.0
     } else {
@@ -256,51 +361,56 @@ fn fade(texels: &mut [[f32; 4]], index: i32, start: i32, end: i32, encoding: &En
     let dxt5nm = encoding.normal_map && encoding.dxt5nm;
     let flat = !encoding.normal_map || encoding.dxt5nm;
     let (blue, alpha) = if flat { (0.5, 0.5) } else { (1.0, 0.0) };
-    let (keep, half, blue, alpha) = (1.0 - t, 0.5 * t, blue * t, alpha * t);
+    (dxt5nm, 1.0 - t, 0.5 * t, blue * t, alpha * t)
+}
+
+#[inline]
+fn apply_fade_texel(
+    texel: &mut [f32; 4],
+    dxt5nm: bool,
+    keep: f32,
+    half: f32,
+    blue: f32,
+    alpha: f32,
+) {
+    if !dxt5nm {
+        texel[0] = texel[0] * keep + half;
+    }
+    texel[1] = texel[1] * keep + half;
+    texel[2] = texel[2] * keep + blue;
+    if dxt5nm {
+        texel[3] = texel[3] * keep + alpha;
+    }
+}
+
+/// The mip fade: level `index` moves `(index - start) / (end - start)` of the way to
+/// mid-gray, or to the flat normal of the target's layout. DXT5nm keeps red (always 1) and fades
+/// alpha (x); other layouts keep alpha.
+fn fade(texels: &mut [[f32; 4]], index: i32, start: i32, end: i32, encoding: &Encoding) {
+    let (dxt5nm, keep, half, blue, alpha) = fade_factors(index, start, end, encoding);
     for texel in texels {
-        if !dxt5nm {
-            texel[0] = texel[0] * keep + half;
-        }
-        texel[1] = texel[1] * keep + half;
-        texel[2] = texel[2] * keep + blue;
-        if dxt5nm {
-            texel[3] = texel[3] * keep + alpha;
-        }
+        apply_fade_texel(texel, dxt5nm, keep, half, blue, alpha);
     }
 }
 
-/// `top` and the levels below it down to 1x1 (each side halves, rounding down, at least 1).
-pub(super) fn chain(top: Level, options: &Options) -> Vec<Level> {
-    chain_with_columns(top, options, None)
-}
-
-/// [`chain`] whose first border mip takes its edge columns from `first_columns` (a level of
-/// the top's size and encoding) instead of the top level: a flipbook slice's view of its whole
-/// image (see `import_flipbook`).
-pub(super) fn chain_with_columns(
-    top: Level,
-    options: &Options,
-    first_columns: Option<&Level>,
-) -> Vec<Level> {
-    let mut levels = vec![top];
-    while let Some(last) = levels.last().filter(|l| l.width > 1 || l.height > 1) {
-        let mut next = if last.width % 2 == 1 || last.height % 2 == 1 {
-            bilinear(last)
-        } else if options.filter == Filter::Kaiser {
-            kaiser(last)
-        } else {
-            halve_box(last)
-        };
-        if options.border {
-            let columns = first_columns.filter(|_| levels.len() == 1).unwrap_or(last);
-            border(last, columns, &mut next);
-        }
-        if let Some(reference) = options.coverage {
-            preserve_coverage(last, &mut next, reference);
-        }
-        levels.push(next);
+/// Computes the next mip level down from `src` (halving, border mips and coverage preservation).
+/// `columns` overrides the edge-column source for border mipmaps (used for the first mip of a
+/// flipbook slice).
+pub(super) fn next_level(src: &Level, options: &Options, columns: Option<&Level>) -> Level {
+    let mut next = if src.width % 2 == 1 || src.height % 2 == 1 {
+        bilinear(src)
+    } else if options.filter == Filter::Kaiser {
+        kaiser(src)
+    } else {
+        halve_box(src)
+    };
+    if options.border {
+        border(src, columns.unwrap_or(src), &mut next);
     }
-    levels
+    if let Some(reference) = options.coverage {
+        preserve_coverage(src, &mut next, reference);
+    }
+    next
 }
 
 fn half_size(level: &Level) -> (usize, usize) {
@@ -314,7 +424,7 @@ fn float_level(width: usize, height: usize, texels: Vec<[f32; 4]>) -> Level {
     Level {
         width: width as u32,
         height: height as u32,
-        texels,
+        data: LevelData::Float(texels),
         scale: 1.0,
     }
 }
@@ -326,7 +436,7 @@ fn halve_box(src: &Level) -> Level {
     let mut texels = Vec::with_capacity(dw * dh);
     for y in 0..dh {
         for x in 0..dw {
-            let at = |dx: usize, dy: usize| src.texels[(2 * y + dy) * w + 2 * x + dx];
+            let at = |dx: usize, dy: usize| src.texel((2 * y + dy) * w + 2 * x + dx);
             let (p00, p10, p01, p11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
             texels.push(std::array::from_fn(|c| {
                 (((p00[c] + p10[c]) + p01[c]) + p11[c]) * scale
@@ -346,24 +456,33 @@ fn kaiser(src: &Level) -> Level {
         std::array::from_fn(|k| mirror(2 * x as isize - 3 + k as isize, n))
     };
     // x: bytes times 1/255 after each product (the 8-bit pass).
-    let mut rows = Vec::with_capacity(dw * h);
-    for y in 0..h {
-        for x in 0..dw {
-            let mut acc = [0f32; 4];
-            for (k, i) in taps(w, x).into_iter().enumerate() {
-                let v = src.texels[y * w + i];
-                (0..4).for_each(|c| acc[c] += weights[k] * v[c] * src.scale);
-            }
-            rows.push(acc);
-        }
-    }
+    // Each output row reads 8 consecutive source rows around 2*y (mirrored at the edges),
+    // so a 16-row direct-mapped cache avoids materializing all h horizontally-filtered rows.
+    const ROW_CACHE: usize = 16;
+    let mut cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = (0..ROW_CACHE)
+        .map(|_| (None, vec![[0f32; 4]; dw]))
+        .collect();
     let mut texels = Vec::with_capacity(dw * dh);
     for y in 0..dh {
-        let taps = taps(h, y);
+        let y_taps = taps(h, y);
+        for &j in &y_taps {
+            let slot = &mut cache[j % ROW_CACHE];
+            if slot.0 != Some(j) {
+                for x in 0..dw {
+                    let mut acc = [0f32; 4];
+                    for (k, i) in taps(w, x).into_iter().enumerate() {
+                        let v = src.texel(j * w + i);
+                        (0..4).for_each(|c| acc[c] += weights[k] * v[c] * src.scale);
+                    }
+                    slot.1[x] = acc;
+                }
+                slot.0 = Some(j);
+            }
+        }
         for x in 0..dw {
             let mut acc = [0f32; 4];
-            for (k, &j) in taps.iter().enumerate() {
-                let v = rows[j * dw + x];
+            for (k, &j) in y_taps.iter().enumerate() {
+                let v = cache[j % ROW_CACHE].1[x];
                 (0..4).for_each(|c| acc[c] += weights[k] * v[c]);
             }
             texels.push(acc);
@@ -440,7 +559,6 @@ fn fixed_steps(n: usize, dn: usize) -> (u32, u32) {
 fn bilinear(src: &Level) -> Level {
     let (w, h) = (src.width as usize, src.height as usize);
     let (dw, dh) = half_size(src);
-    let values = src.values();
     let (x0, x_step) = fixed_steps(w, dw);
     let (y0, y_step) = fixed_steps(h, dh);
     const FRACTION: f32 = 1.0 / 65536.0;
@@ -463,7 +581,7 @@ fn bilinear(src: &Level) -> Level {
             };
             let tx = (x_pos & 0xffff) as f32 * FRACTION;
             let lerp = |r: usize| -> [f32; 4] {
-                let (a, b) = (values[r * w + i], values[r * w + j]);
+                let (a, b) = (src.scaled_texel(r * w + i), src.scaled_texel(r * w + j));
                 std::array::from_fn(|c| a[c] * (1.0 - tx) + b[c] * tx)
             };
             let (top, bottom) = (lerp(row), lerp(next_row));
@@ -486,16 +604,17 @@ fn border(src: &Level, columns: &Level, dst: &mut Level) {
     let pair = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
         std::array::from_fn(|c| (a[c] + b[c]) * 0.5 * src.scale)
     };
+    let dst_texels = dst.floats_mut();
     for (dy, sy) in [(0, 0), (dh - 1, h - 1)] {
         for x in 0..dw {
             let (a, b) = ((2 * x).min(w - 1), (2 * x + 1).min(w - 1));
-            dst.texels[dy * dw + x] = pair(src.texels[sy * w + a], src.texels[sy * w + b]);
+            dst_texels[dy * dw + x] = pair(src.texel(sy * w + a), src.texel(sy * w + b));
         }
     }
     for (dx, sx) in [(0, 0), (dw - 1, w - 1)] {
         for y in 0..dh {
             let (a, b) = ((2 * y).min(h - 1), (2 * y + 1).min(h - 1));
-            dst.texels[y * dw + dx] = pair(columns.texels[a * w + sx], columns.texels[b * w + sx]);
+            dst_texels[y * dw + dx] = pair(columns.texel(a * w + sx), columns.texel(b * w + sx));
         }
     }
 }
@@ -509,13 +628,16 @@ fn preserve_coverage(src: &Level, dst: &mut Level, reference: f32) {
         return;
     }
     const CLOSE: f32 = 1.005;
-    let count = |texels: &[[f32; 4]], scale: f32, threshold: f32| {
-        texels.iter().filter(|t| t[3] * scale > threshold).count() as f32
-    };
+    let src_len = src.len();
+    let src_count = (0..src_len)
+        .filter(|&i| src.alpha_scaled(i) > reference)
+        .count() as f32;
     let ratio = |a: f32, b: f32| a.max(b) / a.min(b);
-    let desired = (1.0 / src.texels.len() as f32) * count(&src.texels, src.scale, reference);
-    let per_texel = 1.0 / dst.texels.len() as f32;
-    let coverage = |threshold: f32| count(&dst.texels, 1.0, threshold) * per_texel;
+    let desired = (1.0 / src_len as f32) * src_count;
+    let dst_texels = dst.floats_mut();
+    let count_dst = |threshold: f32| dst_texels.iter().filter(|t| t[3] > threshold).count() as f32;
+    let per_texel = 1.0 / dst_texels.len() as f32;
+    let coverage = |threshold: f32| count_dst(threshold) * per_texel;
     let current = coverage(reference);
     if current >= desired {
         return;
@@ -556,7 +678,7 @@ fn preserve_coverage(src: &Level, dst: &mut Level, reference: f32) {
         return;
     }
     let scale = reference / low;
-    dst.texels.iter_mut().for_each(|t| {
+    dst_texels.iter_mut().for_each(|t| {
         let a = t[3] * scale;
         t[3] = if a > 1.0 { 1.0 } else { a };
     });
@@ -575,10 +697,11 @@ fn normals_from_height(
     let (w, h) = (level.width as usize, level.height as usize);
     let k = 10f32.powf(height_scale) * 0.01 + -0.01;
     let k = (w + h) as f32 * k / 3.0;
-    let heights: Vec<f32> = level
-        .values()
-        .iter()
-        .map(|t| ((t[0] + t[1]) + t[2]) * k)
+    let heights: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let t = level.scaled_texel(i);
+            ((t[0] + t[1]) + t[2]) * k
+        })
         .collect();
     let at = |x: isize, y: isize| {
         heights[y.rem_euclid(h as isize) as usize * w + x.rem_euclid(w as isize) as usize]
