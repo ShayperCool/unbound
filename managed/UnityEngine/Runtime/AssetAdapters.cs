@@ -53,6 +53,10 @@ namespace Unbound.Runtime
             Clone<TextAsset>(a => a.CloneObject());
             Read<AudioClip>((a, b, r) => a.ReadSerialized(b, r));
             Clone<AudioClip>(a => a.CloneObject());
+            Read<AudioContainerElement>((a, b, r) => a.ReadSerialized(b, r));
+            Clone<AudioContainerElement>(a => a.CloneObject());
+            Read<AudioRandomContainer>((a, b, r) => a.ReadSerialized(b, r));
+            Clone<AudioRandomContainer>(a => a.CloneObject());
             Read<Font>((a, b, r) => a.ReadSerialized(b, r));
             Clone<Font>(a => a.CloneObject());
             Read<UnityEditor.VFX.VisualEffectResource>((a, b, r) => a.ReadSerialized(b, r));

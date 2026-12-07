@@ -282,6 +282,7 @@ namespace Unbound.Runtime
                 source.m_Paused = false;
                 source.m_Dirty = true;
                 source.m_HasAudioFrame = false;
+                source.OnAudioResetContainer();
             }
         }
 
@@ -550,11 +551,17 @@ namespace Unbound.Runtime
                     bool hasFilter = AudioFilters.Update(source.Handle, source.m_GameObject);
                     source.m_HasFilter = hasFilter;
                     source.Flush(always: true);
+                    source.UpdateContainerRuntime();
                     source.m_ReconnectionPending = false;
-                    if (source.m_Handle != 0 && !source.m_Paused)
+                    if (!source.m_Paused)
                     {
-                        var state = backend.State(source.m_Handle);
-                        if (state.Main != AudioVoiceState.None || state.OneShots > 0) playing++;
+                        bool isPlayingVoice = source.IsContainerVoicePlaying;
+                        if (!isPlayingVoice && source.m_Handle != 0)
+                        {
+                            var state = backend.State(source.m_Handle);
+                            isPlayingVoice = state.Main != AudioVoiceState.None || state.OneShots > 0;
+                        }
+                        if (isPlayingVoice) playing++;
                     }
                     source.m_HasAudioFrame = true;
                 }

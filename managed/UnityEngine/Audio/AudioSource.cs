@@ -24,7 +24,9 @@ namespace UnityEngine
     public sealed partial class AudioSource : AudioBehaviour
     {
         internal ulong m_Handle;
+        internal AudioResource m_Resource;
         internal AudioClip m_Clip;
+        internal AudioRandomContainerRuntime m_ContainerRuntime;
         internal AudioClip m_StreamBuffers;
         internal AudioMixerGroup m_OutputGroup;
         internal float m_Volume = 1f;
@@ -136,7 +138,17 @@ namespace UnityEngine
                 m_Pitch = clamped;
                 m_Dirty = true;
                 if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (m_ContainerRuntime != null && m_Resource is AudioRandomContainer)
+                    m_ContainerRuntime.Notify(AudioRandomContainer.ChangeEventType.Pitch);
             }
+        }
+
+        internal void SetPitchWithoutNotify(float clamped)
+        {
+            bool changed = m_Pitch != clamped;
+            m_Pitch = clamped;
+            m_Dirty = true;
+            if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
         }
 
         void LogNegativePitchIgnored() =>
@@ -147,7 +159,13 @@ namespace UnityEngine
             get
             { MainThreadCheck.Check("get_time");
                 var clip = m_Clip;
-                if (clip == null || clip.m_Frequency <= 0) return 0f;
+                if (clip == null)
+                {
+                    if (m_Resource != null && Compat.AudioRandomContainerMeasured)
+                        Debug.LogWarning("Attempting to get `time` on an audio source that has a resource that is not a clip will always return 0.", this);
+                    return 0f;
+                }
+                if (clip.m_Frequency <= 0) return 0f;
                 var state = State("get_time");
                 if (Compat.StreamingClipBufferLifetimeMeasured && state.HasChannel == 0) return 0f;
                 return (float)(state.Position / clip.m_Frequency);
@@ -155,17 +173,38 @@ namespace UnityEngine
             set
             { MainThreadCheck.Check("set_time");
                 var clip = m_Clip;
-                if (clip == null || clip.m_Frequency <= 0) return;
+                if (clip == null)
+                {
+                    if (m_Resource != null && Compat.AudioRandomContainerMeasured)
+                        Debug.LogWarning("Attempting to set `time` on an audio source that has a resource assigned that is not a clip is ignored!", this);
+                    return;
+                }
+                if (clip.m_Frequency <= 0) return;
                 Seek((double)value * clip.m_Frequency, "set_time");
             }
         }
 
         public int timeSamples
         {
-            get { MainThreadCheck.Check("get_timeSamples"); return m_Clip == null ? 0 : (int)State("get_timeSamples").Position; }
+            get
+            {
+                MainThreadCheck.Check("get_timeSamples");
+                if (m_Clip == null)
+                {
+                    if (m_Resource != null && Compat.AudioRandomContainerMeasured)
+                        Debug.LogWarning("Attempting to get `timeSamples` on an audio source that has a resource assigned that is not a clip is ignored!", this);
+                    return 0;
+                }
+                return (int)State("get_timeSamples").Position;
+            }
             set
             { MainThreadCheck.Check("set_timeSamples");
-                if (m_Clip == null) return;
+                if (m_Clip == null)
+                {
+                    if (m_Resource != null && Compat.AudioRandomContainerMeasured)
+                        Debug.LogWarning("Attempting to set `timeSamples` on an audio source that has a resource assigned that is not a clip is ignored!", this);
+                    return;
+                }
                 Seek(value, "set_timeSamples");
             }
         }
@@ -173,41 +212,50 @@ namespace UnityEngine
         public AudioClip clip
         {
             get { MainThreadCheck.Check("get_resource"); return m_Clip; }
-            set
-            { MainThreadCheck.Check("set_clip");
-                if (ReferenceEquals(m_Clip, value)) return;
-                // Another clip stops the main voice (one-shots play on) and clears saved seek state.
-                if (m_Handle != 0 && AudioSystem.IsCallerAllowed())
-                {
-                    if (Compat.StreamingClipBufferLifetimeMeasured)
-                    {
-                        AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
-                    }
-                    else
-                    {
-                        var state = AudioBackend.Current.State(m_Handle);
-                        if (state.Main != AudioVoiceState.None)
-                            AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
-                    }
-                }
-                if (ReferenceEquals(m_Clip?.m_StreamBufferOwner, this) && m_Clip.m_StreamBufferMain)
-                    m_Clip.ReleaseStreamBuffer();
-                m_Paused = false;
-                m_Clip = value;
-                m_Dirty = true;
-            }
+            set { MainThreadCheck.Check("set_clip"); SetResource(value); }
         }
 
         public AudioResource resource
         {
-            get { MainThreadCheck.Check("get_resource"); return m_Clip; }
-            set
-            { MainThreadCheck.Check("set_resource");
-                if (value == null || value is AudioClip)
-                    clip = (AudioClip)value;
-                else
-                    Debug.LogWarning($"Unbound: AudioSource.resource: {value.GetType().Name} is not supported; only AudioClips play.", this);
+            get { MainThreadCheck.Check("get_resource"); return m_Resource; }
+            set { MainThreadCheck.Check("set_resource"); SetResource(value); }
+        }
+
+        void SetResource(AudioResource value)
+        {
+            if (value != null && value is not AudioClip && (value is not AudioRandomContainer || !Compat.AudioRandomContainerMeasured))
+            {
+                Debug.LogWarning($"Unbound: AudioSource.resource: {value.GetType().Name} is not supported; only AudioClips play.", this);
+                return;
             }
+            if (ReferenceEquals(m_Resource, value)) return;
+            // Another resource stops the main voice (one-shots play on) and clears saved seek state.
+            if (m_Handle != 0 && AudioSystem.IsCallerAllowed())
+            {
+                if (Compat.StreamingClipBufferLifetimeMeasured)
+                {
+                    AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
+                }
+                else
+                {
+                    var state = AudioBackend.Current.State(m_Handle);
+                    if (state.Main != AudioVoiceState.None)
+                        AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
+                }
+            }
+            if (ReferenceEquals(m_Clip?.m_StreamBufferOwner, this) && m_Clip.m_StreamBufferMain)
+                m_Clip.ReleaseStreamBuffer();
+            if (m_ContainerRuntime != null)
+            {
+                m_ContainerRuntime.Dispose();
+                m_ContainerRuntime = null;
+            }
+            m_Paused = false;
+            m_Resource = value;
+            m_Clip = value as AudioClip;
+            m_Dirty = true;
+            if (value is AudioRandomContainer)
+                AudioRandomContainerRuntime.SanitizeAudioSourcePitch(this);
         }
 
         public AudioMixerGroup outputAudioMixerGroup
@@ -240,10 +288,48 @@ namespace UnityEngine
             get
             { MainThreadCheck.Check("get_isPlaying");
                 if (m_PendingPlayOnAwake || m_VideoAudioClaimed) return true;
-                if (m_Handle == 0 || m_Paused) return false;
+                if (m_Paused) return false;
+                if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
+                    return m_ContainerRuntime.IsPlaying();
+                if (m_Handle == 0) return false;
                 var state = State("get_isPlaying");
                 return state.Main == AudioVoiceState.Playing || state.Main == AudioVoiceState.Scheduled || state.OneShots > 0;
             }
+        }
+
+        internal bool isContainerPlaying
+        {
+            get
+            {
+                MainThreadCheck.Check("get_isContainerPlaying");
+                return m_Resource is AudioRandomContainer && m_ContainerRuntime != null && m_ContainerRuntime.IsContainerPlaying();
+            }
+        }
+
+        internal ActivePlayable[] containerActivePlayables
+        {
+            get
+            {
+                MainThreadCheck.Check("get_containerActivePlayables");
+                if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
+                    return m_ContainerRuntime.GetActivePlayables();
+                return Array.Empty<ActivePlayable>();
+            }
+        }
+
+        internal void SkipToNextElementIfHasContainer()
+        {
+            AudioSystem.CheckMainThread("SkipToNextElementIfHasContainer");
+            ThrowIfDestroyed();
+            if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
+                m_ContainerRuntime.Skip();
+        }
+
+        internal float GetAudioRandomContainerRuntimeMeterValue()
+        {
+            AudioSystem.CheckMainThread("GetAudioRandomContainerRuntimeMeterValue");
+            ThrowIfDestroyed();
+            return 0f;
         }
 
         public bool isVirtual { get { MainThreadCheck.Check("get_isVirtual"); return m_Handle != 0 && State("get_isVirtual").IsVirtual != 0; } }
@@ -551,10 +637,29 @@ namespace UnityEngine
             m_VideoAudioClaimed = false;
             AudioSystem.CheckMainThread(api == "Play" ? "PlayHelper" : "Play");
             ThrowIfDestroyed();
-            if (m_Clip != null) m_PendingPlayOnAwake = false;
+            if (m_Resource != null) m_PendingPlayOnAwake = false;
             if (!isActiveAndEnabled)
             {
                 Debug.LogWarning("Can not play a disabled audio source", this);
+                return;
+            }
+            if (m_Resource is AudioRandomContainer container)
+            {
+                if (!Compat.AudioRandomContainerMeasured)
+                {
+                    Debug.LogWarning("Unbound: AudioSource.Play: AudioRandomContainer is not supported on this release.", this);
+                    return;
+                }
+                m_Paused = false;
+                ResetPlaybackHistoryIfIdle();
+                PreparePlaybackMotion();
+                if (m_ContainerRuntime == null)
+                    m_ContainerRuntime = new AudioRandomContainerRuntime(this, container);
+                else
+                    m_ContainerRuntime.SetContainer(container);
+                double delay = time == 0.0 ? 0.0 : time < 0.0 ? -time : time - AudioSettings.dspTime;
+                m_ContainerRuntime.Play(delay);
+                if (Trace.AudioOn) Trace.Audio($"{api} container '{container.m_Name}' on '{m_GameObject.m_Name}' delay {delay:F3}");
                 return;
             }
             if (m_Clip != null && (m_Clip.channels == 0 || m_Clip.samples == 0)) return;
@@ -653,6 +758,11 @@ namespace UnityEngine
         public void SetScheduledStartTime(double time)
         {
             AudioSystem.CheckMainThread("SetScheduledStartTime");
+            if (m_Resource != null && m_Clip == null && Compat.AudioRandomContainerMeasured)
+            {
+                Debug.LogWarning("Calling `SetScheduledStartTime` on an audio source that has a resource assigned that is not a clip is ignored!", this);
+                return;
+            }
             if (m_Handle == 0) return;
             Command(new AudioSourceCommand { Kind = AudioCommandKind.SetScheduledStart, Time = time });
         }
@@ -660,6 +770,11 @@ namespace UnityEngine
         public void SetScheduledEndTime(double time)
         {
             AudioSystem.CheckMainThread("SetScheduledEndTime");
+            if (m_Resource != null && m_Clip == null && Compat.AudioRandomContainerMeasured)
+            {
+                Debug.LogWarning("Calling `SetScheduledEndTime` on an audio source that has a resource assigned that is not a clip is ignored!", this);
+                return;
+            }
             if (m_Handle == 0) return;
             Command(new AudioSourceCommand { Kind = AudioCommandKind.SetScheduledEnd, Time = time });
         }
@@ -678,6 +793,7 @@ namespace UnityEngine
             m_HasAudioFrame = false;
             m_Paused = false;
             m_EffectsStopped = true;
+            m_ContainerRuntime?.Stop();
             ReleaseStreamBuffers();
             if (m_Handle == 0) return;
             if (Trace.AudioOn) Trace.Audio($"Stop '{m_Clip?.m_Name}' on '{m_GameObject?.m_Name}'");
@@ -689,20 +805,28 @@ namespace UnityEngine
             m_VideoAudioClaimed = false;
             AudioSystem.CheckMainThread("Pause");
             ThrowIfDestroyed();
-            if (m_Handle == 0) return;
-            var state = AudioBackend.Current.State(m_Handle);
-            if (state.Main == AudioVoiceState.None && state.OneShots == 0) return;
+            bool containerActive = m_Resource is AudioRandomContainer && m_ContainerRuntime != null && m_ContainerRuntime.IsContainerPlaying();
+            bool handleActive = false;
+            if (m_Handle != 0)
+            {
+                var state = AudioBackend.Current.State(m_Handle);
+                handleActive = state.Main != AudioVoiceState.None || state.OneShots > 0;
+            }
+            if (!containerActive && !handleActive) return;
             m_Paused = true;
-            Command(new AudioSourceCommand { Kind = AudioCommandKind.Pause });
+            if (containerActive) m_ContainerRuntime.Pause();
+            if (handleActive) Command(new AudioSourceCommand { Kind = AudioCommandKind.Pause });
         }
 
         public void UnPause()
         {
             AudioSystem.CheckMainThread("UnPause");
             ThrowIfDestroyed();
-            if (!m_Paused || m_Handle == 0) return;
+            if (!m_Paused) return;
             m_Paused = false;
-            Command(new AudioSourceCommand { Kind = AudioCommandKind.UnPause });
+            if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
+                m_ContainerRuntime.UnPause();
+            if (m_Handle != 0) Command(new AudioSourceCommand { Kind = AudioCommandKind.UnPause });
         }
 
         public static void PlayClipAtPoint(AudioClip clip, Vector3 position) => PlayClipAtPoint(clip, position, 1f);
@@ -867,8 +991,11 @@ namespace UnityEngine
         }
 
         /// <summary>This source's settings (and transform) for a mixer source: its own, or a voice
-        /// playing another clip through it (audio playables).</summary>
-        internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop)
+        /// playing another clip through it (audio playables or container voices).</summary>
+        internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop) =>
+            SendPacket(handle, clip, volume, loop, m_Pitch);
+
+        internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch)
         {
             if (m_CurvesDirty)
             {
@@ -932,7 +1059,7 @@ namespace UnityEngine
                 ListenerUp = m_ListenerPose.Up,
                 DopplerListenerPosition = m_DopplerListenerPosition,
                 Volume = volume,
-                Pitch = Compat.StreamingClipBufferLifetimeMeasured && clip != null && clip.DisallowsNegativePitch && m_Pitch < 0f ? 1f : m_Pitch,
+                Pitch = Compat.StreamingClipBufferLifetimeMeasured && clip != null && clip.DisallowsNegativePitch && pitch < 0f ? 1f : pitch,
                 PanStereo = m_PanStereo,
                 SpatialBlend = blendValue,
                 Spread = spreadValue * 360f,
@@ -1032,24 +1159,38 @@ namespace UnityEngine
             m_SampledListenerVelocity = AudioSystem.s_HearingVelocity;
         }
 
+        internal void UpdateContainerRuntime()
+        {
+            if (m_Resource is AudioRandomContainer && m_ContainerRuntime != null)
+                m_ContainerRuntime.Update();
+        }
+
+        internal bool IsContainerVoicePlaying =>
+            m_Resource is AudioRandomContainer && m_ContainerRuntime != null && m_ContainerRuntime.IsPlaying();
+
+        internal void OnAudioResetContainer()
+        {
+            m_ContainerRuntime?.OnAudioReset();
+        }
+
         // ------------------------------------------------------------------ engine hooks
 
         internal override void OnEngineEnable()
         {
-            m_PendingPlayOnAwake = Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Clip == null;
+            m_PendingPlayOnAwake = Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Resource == null;
             m_HasAudioFrame = false;
             AudioSystem.Add(this);
             m_HasLastPosition = false;
             m_Velocity = Vector3.zero;
             m_Dirty = true;
-            if (m_PlayOnAwake && m_Clip != null) Play();
+            if (m_PlayOnAwake && m_Resource != null) Play();
         }
 
         internal override void OnEngineDisable()
         {
             m_PendingPlayOnAwake = false;
             AudioSystem.Remove(this);
-            if (m_Handle != 0 && AudioSystem.IsCallerAllowed()) StopInternal();
+            if ((m_Handle != 0 || m_ContainerRuntime != null) && AudioSystem.IsCallerAllowed()) StopInternal();
         }
 
         internal override void OnEngineDestroyRequested()
@@ -1059,6 +1200,11 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy()
         {
+            if (m_ContainerRuntime != null)
+            {
+                m_ContainerRuntime.Dispose();
+                m_ContainerRuntime = null;
+            }
             ReleaseStreamBuffers();
             AudioSystem.Remove(this);
             if (m_Handle == 0) return;
@@ -1080,6 +1226,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (AudioSource)source;
+            m_Resource = s.m_Resource;
             m_Clip = s.m_Clip;
             m_OutputGroup = s.m_OutputGroup;
             m_Volume = s.m_Volume;
@@ -1118,7 +1265,8 @@ namespace UnityEngine
             }
             m_OutputGroup = Resolve<AudioMixerGroup>("OutputAudioMixerGroup");
             // Unity 6 serializes the AudioResource; earlier releases the clip.
-            m_Clip = Resolve<AudioResource>("m_Resource") as AudioClip ?? Resolve<AudioClip>("m_audioClip");
+            m_Resource = Resolve<AudioResource>("m_Resource") ?? Resolve<AudioClip>("m_audioClip");
+            m_Clip = m_Resource as AudioClip;
             m_PlayOnAwake = body.Bool("m_PlayOnAwake", true);
             m_Volume = Mathf.Clamp01(body.Float("m_Volume", 1f));
             m_Pitch = body.Float("m_Pitch", 1f);

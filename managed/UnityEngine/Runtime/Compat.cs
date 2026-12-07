@@ -1406,6 +1406,14 @@ namespace Unbound.Runtime
         /// the loud stub behavior until measured.</summary>
         internal static bool AudioSpatializerPluginsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.Audio.AudioRandomContainer"/> and
+        /// <see cref="UnityEngine.Audio.AudioContainerElement"/> serialized asset loading and
+        /// <see cref="AudioSource.resource"/> container playback, measured on 6000.0.71f1
+        /// (tests/projects/audiorandomcontainer). Other releases report them unsupported until
+        /// measured.</summary>
+        internal static bool AudioRandomContainerMeasured => Family == ReleaseFamily.Unity6000_0;
+        internal static bool AudioRandomContainerMeasuredFor(string release) => FamilyOf(release) == ReleaseFamily.Unity6000_0;
+
         /// <summary>Source/listener bypass activation, retained disabled units and source chain
         /// reconnection measured by tests/projects/audiodistortion live controls on
         /// 6000.0.71f1. Other releases keep the previous bypass and disabled-unit behavior.</summary>

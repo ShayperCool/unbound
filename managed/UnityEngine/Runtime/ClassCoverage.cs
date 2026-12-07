@@ -95,6 +95,8 @@ namespace Unbound.Runtime
                 return (ClassReading.Ignored, "GUILayer: obsolete serialized component removed on load (tests/projects/classids)");
             if (classId == 181963792 && !Compat.EditorTitlebarMeasuredFor(release ?? ProjectInfo.UnityVersion))
                 return (ClassReading.Unsupported, "Preset: reading .preset assets is measured only for Unity 6000.0");
+            if ((classId == 1307931743 || classId == 1233149941) && !Compat.AudioRandomContainerMeasuredFor(release ?? ProjectInfo.UnityVersion))
+                return (ClassReading.Unsupported, (classId == 1307931743 ? "AudioRandomContainer" : "AudioContainerElement") + ": reading AudioRandomContainer assets is measured only for Unity 6000.0");
             if (s_Loader.TryGetValue(classId, out var loader)) return (ClassReading.Loader, loader);
             if (s_Ignored.TryGetValue(classId, out var reason)) return (ClassReading.Ignored, reason);
             if (s_IgnoredWithoutData.TryGetValue(classId, out var data))
