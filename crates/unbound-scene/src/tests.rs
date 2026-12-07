@@ -1054,3 +1054,525 @@ PrefabInstance:
     assert!(matches!(inner_pts[0], Value::Null));
     assert_eq!(inner_pts[1].get("x").unwrap().as_i64(), Some(99));
 }
+
+#[test]
+fn flatten_preserves_exact_order_and_semantics_across_removals_additions_and_nesting() {
+    let leaf_guid = Guid::parse("0000000000000000000000000000a001").unwrap();
+    let mid_guid = Guid::parse("0000000000000000000000000000a002").unwrap();
+
+    // Leaf prefab: root (100/101) -> branch_a (200/201) -> child_a (300/301 + comp 302)
+    //                             -> branch_b (400/401 + comp 402)
+    let leaf = "%YAML 1.1
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: LeafRoot
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children:
+  - {fileID: 201}
+  - {fileID: 401}
+  m_Father: {fileID: 0}
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  - component: {fileID: 202}
+  m_Name: BranchA
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children:
+  - {fileID: 301}
+  m_Father: {fileID: 101}
+--- !u!114 &202
+MonoBehaviour:
+  m_GameObject: {fileID: 200}
+  val: 1
+--- !u!1 &300
+GameObject:
+  m_Component:
+  - component: {fileID: 301}
+  - component: {fileID: 302}
+  m_Name: ChildA
+--- !u!4 &301
+Transform:
+  m_GameObject: {fileID: 300}
+  m_Children: []
+  m_Father: {fileID: 201}
+--- !u!114 &302
+MonoBehaviour:
+  m_GameObject: {fileID: 300}
+  val: 2
+--- !u!1 &400
+GameObject:
+  m_Component:
+  - component: {fileID: 401}
+  - component: {fileID: 402}
+  m_Name: BranchB
+--- !u!4 &401
+Transform:
+  m_GameObject: {fileID: 400}
+  m_Children: []
+  m_Father: {fileID: 101}
+--- !u!114 &402
+MonoBehaviour:
+  m_GameObject: {fileID: 400}
+  val: 3
+";
+
+    // Variant adds a component (610) to root (100) and a child (621) under root transform (101).
+    let mid = "%YAML 1.1
+--- !u!1001 &60
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 400, guid: 0000000000000000000000000000a001, type: 3}
+      propertyPath: m_Name
+      value: BranchBRenamed
+      objectReference: {fileID: 0}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects:
+    - targetCorrespondingSourceObject: {fileID: 101, guid: 0000000000000000000000000000a001, type: 3}
+      insertIndex: 0
+      addedObject: {fileID: 621}
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 100, guid: 0000000000000000000000000000a001, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 610}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000a001, type: 3}
+--- !u!1 &600 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 100, guid: 0000000000000000000000000000a001, type: 3}
+  m_PrefabInstance: {fileID: 60}
+--- !u!4 &601 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 0000000000000000000000000000a001, type: 3}
+  m_PrefabInstance: {fileID: 60}
+--- !u!114 &610
+MonoBehaviour:
+  m_GameObject: {fileID: 600}
+  layerVal: 10
+--- !u!1 &620
+GameObject:
+  m_Component:
+  - component: {fileID: 621}
+  m_Name: MidAdded
+--- !u!4 &621
+Transform:
+  m_GameObject: {fileID: 620}
+  m_Children: []
+  m_Father: {fileID: 601}
+";
+
+    // Scene instantiates mid, removes overlapping BranchA + ChildA + nonexistent GO, removes
+    // inner added component 610, and adds 20 children (including explicit insertIndex & duplicate)
+    // and 20 components (including duplicate) to exercise hashed dedup paths.
+    let mut scene = String::from(
+        "%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  m_Name: SceneRoot
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Children:
+  - {fileID: 999999}
+  m_Father: {fileID: 0}
+--- !u!1001 &70
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 2}
+    m_Modifications:
+    - target: {fileID: 600, guid: 0000000000000000000000000000a002, type: 3}
+      propertyPath: m_Name
+      value: SceneLeafRoot
+      objectReference: {fileID: 0}
+    m_RemovedComponents:
+    - {fileID: 610, guid: 0000000000000000000000000000a002, type: 3}
+    m_RemovedGameObjects:
+    - {fileID: 244, guid: 0000000000000000000000000000a002, type: 3}
+    - {fileID: 272, guid: 0000000000000000000000000000a002, type: 3}
+    - {fileID: 888888, guid: 0000000000000000000000000000a002, type: 3}
+    m_AddedGameObjects:
+",
+    );
+    // Note: in mid, BranchA is 60 ^ 200 = 244, ChildA is 60 ^ 300 = 272.
+    for i in 0..20 {
+        let tid = 2000 + i * 2 + 1;
+        let idx = if i == 0 { 0 } else { -1 };
+        scene.push_str(&format!(
+            "    - targetCorrespondingSourceObject: {{fileID: 601, guid: 0000000000000000000000000000a002, type: 3}}\n      insertIndex: {idx}\n      addedObject: {{fileID: {tid}}}\n"
+        ));
+    }
+    // Duplicate entry for the first added child must not create a duplicate in m_Children.
+    scene.push_str(
+        "    - targetCorrespondingSourceObject: {fileID: 601, guid: 0000000000000000000000000000a002, type: 3}\n      insertIndex: -1\n      addedObject: {fileID: 2001}\n",
+    );
+    scene.push_str("    m_AddedComponents:\n");
+    for i in 0..20 {
+        let cid = 3000 + i;
+        scene.push_str(&format!(
+            "    - targetCorrespondingSourceObject: {{fileID: 600, guid: 0000000000000000000000000000a002, type: 3}}\n      insertIndex: -1\n      addedObject: {{fileID: {cid}}}\n"
+        ));
+    }
+    // Duplicate added component must be deduplicated in both m_Component and ADDED_COMPONENT_LAYERS.
+    scene.push_str(
+        "    - targetCorrespondingSourceObject: {fileID: 600, guid: 0000000000000000000000000000a002, type: 3}\n      insertIndex: -1\n      addedObject: {fileID: 3000}\n",
+    );
+    scene.push_str(
+        "  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000a002, type: 3}\n",
+    );
+    for i in 0..20 {
+        let gid = 2000 + i * 2;
+        let tid = gid + 1;
+        let root_t = 70 ^ 601;
+        scene.push_str(&format!(
+            "--- !u!1 &{gid}\nGameObject:\n  m_Component:\n  - component: {{fileID: {tid}}}\n  m_Name: AddedChild_{i}\n--- !u!4 &{tid}\nTransform:\n  m_GameObject: {{fileID: {gid}}}\n  m_Children: []\n  m_Father: {{fileID: {root_t}}}\n"
+        ));
+    }
+    for i in 0..20 {
+        let cid = 3000 + i;
+        let root_go = 70 ^ 600;
+        scene.push_str(&format!(
+            "--- !u!114 &{cid}\nMonoBehaviour:\n  m_GameObject: {{fileID: {root_go}}}\n  idx: {i}\n"
+        ));
+    }
+
+    let fixture = Fixture(
+        [
+            (leaf_guid, parse_documents(leaf).unwrap()),
+            (mid_guid, parse_documents(mid).unwrap()),
+        ]
+        .into(),
+    );
+    let docs = flatten(&parse_documents(&scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let by_id = |id: i64| docs.iter().find(|d| d.file_id == id);
+
+    // BranchA (70 ^ 236), ChildA (70 ^ 344), and all their components are completely removed.
+    for removed_id in [
+        70 ^ (60 ^ 200),
+        70 ^ (60 ^ 201),
+        70 ^ (60 ^ 202),
+        70 ^ (60 ^ 300),
+        70 ^ (60 ^ 301),
+        70 ^ (60 ^ 302),
+        70 ^ 610,
+    ] {
+        assert!(by_id(removed_id).is_none(), "expected {removed_id} removed");
+    }
+
+    // BranchB survives with its variant rename.
+    let branch_b = by_id(70 ^ (60 ^ 400)).unwrap();
+    assert_eq!(
+        branch_b.body.get("m_Name").and_then(Value::as_str),
+        Some("BranchBRenamed")
+    );
+
+    // SceneRoot's m_Children drops dangling 999999 and lists the instance root transform once.
+    assert_eq!(ids(by_id(2).unwrap(), "m_Children", None), vec![70 ^ 601]);
+
+    // Instance root transform m_Children order:
+    // index 0 inserted AddedChild_0 (2001), then MidAdded (70 ^ 621), then BranchB (70 ^ (60 ^ 401)),
+    // then AddedChild_1..19 (2003..2039), with no duplicate 2001 and no removed BranchA.
+    let mut expected_children = vec![2001, 70 ^ 621, 70 ^ (60 ^ 401)];
+    expected_children.extend((1..20).map(|i| 2000 + i * 2 + 1));
+    assert_eq!(
+        ids(by_id(70 ^ 601).unwrap(), "m_Children", None),
+        expected_children
+    );
+
+    // Instance root GameObject m_Component has root transform + 20 unique added components.
+    let root_go = by_id(70 ^ 600).unwrap();
+    assert_eq!(
+        root_go.body.get("m_Name").and_then(Value::as_str),
+        Some("SceneLeafRoot")
+    );
+    let mut expected_comps = vec![70 ^ 601];
+    expected_comps.extend(3000..3020);
+    assert_eq!(
+        ids(root_go, "m_Component", Some("component")),
+        expected_comps
+    );
+
+    // ADDED_COMPONENT_LAYERS keeps tombstone for removed inner 610 in layer 0 and 20 unique ids in layer 1.
+    let layers = root_go
+        .body
+        .get(ADDED_COMPONENT_LAYERS)
+        .unwrap()
+        .as_seq()
+        .unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].as_seq().unwrap().len(), 1);
+    assert_eq!(
+        layers[0].as_seq().unwrap()[0]
+            .get("removed")
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    assert_eq!(layers[1].as_seq().unwrap().len(), 20);
+}
+
+#[test]
+fn collect_subtree_terminates_on_cyclic_children() {
+    let guid = Guid::parse("0000000000000000000000000000c0de").unwrap();
+    // Malformed prefab where transform 201 and 301 form a cycle in m_Children.
+    let prefab = "%YAML 1.1
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Root
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children:
+  - {fileID: 201}
+  m_Father: {fileID: 0}
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  m_Name: CycleA
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children:
+  - {fileID: 301}
+  m_Father: {fileID: 101}
+--- !u!1 &300
+GameObject:
+  m_Component:
+  - component: {fileID: 301}
+  m_Name: CycleB
+--- !u!4 &301
+Transform:
+  m_GameObject: {fileID: 300}
+  m_Children:
+  - {fileID: 201}
+  m_Father: {fileID: 201}
+";
+    let scene = "%YAML 1.1
+--- !u!1001 &50
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects:
+    - {fileID: 200, guid: 0000000000000000000000000000c0de, type: 3}
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000c0de, type: 3}
+";
+    let fixture = Fixture([(guid, parse_documents(prefab).unwrap())].into());
+    let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let remaining_gos: Vec<i64> = docs
+        .iter()
+        .filter(|d| d.class_id == 1)
+        .map(|d| d.file_id)
+        .collect();
+    assert_eq!(remaining_gos, vec![50 ^ 100]);
+    let root_t = docs.iter().find(|d| d.file_id == (50 ^ 101)).unwrap();
+    assert!(ids(root_t, "m_Children", None).is_empty());
+}
+
+#[test]
+fn collect_subtree_ignores_child_transform_with_null_owner() {
+    let guid = Guid::parse("0000000000000000000000000000c0df").unwrap();
+    // Malformed child transform (301) has m_GameObject: {fileID: 0}; removing 200 must not remove
+    // unrelated GameObjects (100, 400) that have no m_GameObject field of their own.
+    let prefab = "%YAML 1.1
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Root
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children:
+  - {fileID: 201}
+  - {fileID: 401}
+  m_Father: {fileID: 0}
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  m_Name: Removed
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children:
+  - {fileID: 301}
+  m_Father: {fileID: 101}
+--- !u!4 &301
+Transform:
+  m_GameObject: {fileID: 0}
+  m_Children: []
+  m_Father: {fileID: 201}
+--- !u!1 &400
+GameObject:
+  m_Component:
+  - component: {fileID: 401}
+  m_Name: Survivor
+--- !u!4 &401
+Transform:
+  m_GameObject: {fileID: 400}
+  m_Children: []
+  m_Father: {fileID: 101}
+";
+    let scene = "%YAML 1.1
+--- !u!1001 &50
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects:
+    - {fileID: 200, guid: 0000000000000000000000000000c0df, type: 3}
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000c0df, type: 3}
+";
+    let fixture = Fixture([(guid, parse_documents(prefab).unwrap())].into());
+    let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let remaining_gos: Vec<i64> = docs
+        .iter()
+        .filter(|d| d.class_id == 1)
+        .map(|d| d.file_id)
+        .collect();
+    assert_eq!(remaining_gos, vec![50 ^ 100, 50 ^ 400]);
+}
+
+#[test]
+fn large_scene_flattening_scales_linearly() {
+    let leaf_guid = Guid::parse("0000000000000000000000000000f001").unwrap();
+    let big_guid = Guid::parse("0000000000000000000000000000f002").unwrap();
+
+    // Small shared leaf prefab (2 GOs + 2 Transforms + 1 MonoBehaviour = 5 docs).
+    let leaf_docs = parse_documents(PREFAB).unwrap();
+
+    // Large composition prefab: 1 root + 2,500 child GameObjects + 1,000 nested leaf instances
+    // (4,501 GameObjects / 12,502 expanded documents before scene-level additions).
+    let mut big_yaml = String::from(
+        "%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: CompositionRoot
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Children: []
+  m_Father: {fileID: 0}
+",
+    );
+    let direct_children = 2500i64;
+    for i in 0..direct_children {
+        let go_id = 10_000 + i * 3;
+        let t_id = go_id + 1;
+        let c_id = go_id + 2;
+        big_yaml.push_str(&format!(
+            "--- !u!1 &{go_id}\nGameObject:\n  m_Component:\n  - component: {{fileID: {t_id}}}\n  - component: {{fileID: {c_id}}}\n  m_Name: Node_{i}\n--- !u!4 &{t_id}\nTransform:\n  m_GameObject: {{fileID: {go_id}}}\n  m_Children: []\n  m_Father: {{fileID: 11}}\n--- !u!114 &{c_id}\nMonoBehaviour:\n  m_GameObject: {{fileID: {go_id}}}\n  idx: {i}\n"
+        ));
+    }
+    let nested_instances = 1000i64;
+    for i in 0..nested_instances {
+        let pid = 500_000 + i * 1024;
+        big_yaml.push_str(&format!(
+            "--- !u!1001 &{pid}\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 11}}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {leaf_guid}, type: 3}}\n"
+        ));
+    }
+
+    // Scene instantiates the big composition prefab (5,502 total GOs pre-removal), removes 1,000
+    // direct children + 500 nested leaf roots (1,500 subtrees / 5,500 documents removed!), and
+    // adds 1,000 scene GameObjects under the composition root.
+    let mut scene_yaml = String::from(
+        "%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  m_Name: World
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1001 &9000000
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 2}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects:
+",
+    );
+    for i in 0..1000i64 {
+        let go_id = 10_000 + i * 3;
+        scene_yaml.push_str(&format!(
+            "    - {{fileID: {go_id}, guid: {big_guid}, type: 3}}\n"
+        ));
+    }
+    for i in 0..500i64 {
+        let pid = 500_000 + i * 1024;
+        let nested_root_go = pid ^ 100;
+        scene_yaml.push_str(&format!(
+            "    - {{fileID: {nested_root_go}, guid: {big_guid}, type: 3}}\n"
+        ));
+    }
+    scene_yaml.push_str("    m_AddedGameObjects:\n");
+    let added_count = 1000i64;
+    for i in 0..added_count {
+        let t_id = 20_000_000 + i * 2 + 1;
+        scene_yaml.push_str(&format!(
+            "    - targetCorrespondingSourceObject: {{fileID: 11, guid: {big_guid}, type: 3}}\n      insertIndex: -1\n      addedObject: {{fileID: {t_id}}}\n"
+        ));
+    }
+    scene_yaml.push_str(&format!(
+        "    m_AddedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {big_guid}, type: 3}}\n"
+    ));
+    let comp_root_t = 9_000_000i64 ^ 11;
+    for i in 0..added_count {
+        let go_id = 20_000_000 + i * 2;
+        let t_id = go_id + 1;
+        scene_yaml.push_str(&format!(
+            "--- !u!1 &{go_id}\nGameObject:\n  m_Component:\n  - component: {{fileID: {t_id}}}\n  m_Name: SceneAdded_{i}\n--- !u!4 &{t_id}\nTransform:\n  m_GameObject: {{fileID: {go_id}}}\n  m_Children: []\n  m_Father: {{fileID: {comp_root_t}}}\n"
+        ));
+    }
+
+    let fixture = Fixture(
+        [
+            (leaf_guid, leaf_docs),
+            (big_guid, parse_documents(&big_yaml).unwrap()),
+        ]
+        .into(),
+    );
+    let scene_docs = parse_documents(&scene_yaml).unwrap();
+
+    let start = std::time::Instant::now();
+    let flattened = flatten(&scene_docs, &fixture, &mut Vec::new()).unwrap();
+    let elapsed = start.elapsed();
+
+    // Surviving GameObjects: World (1) + SceneAdded (1000) + CompositionRoot (1)
+    // + surviving direct children (1500) + surviving nested leaf instances (500 * 2 = 1000) = 3502.
+    let go_count = flattened.iter().filter(|d| d.class_id == 1).count();
+    assert_eq!(go_count, 3502);
+
+    // CompositionRoot transform has 1500 direct + 500 nested + 1000 scene-added = 3000 children.
+    let root_t = flattened.iter().find(|d| d.file_id == comp_root_t).unwrap();
+    assert_eq!(ids(root_t, "m_Children", None).len(), 3000);
+
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "large scene flattening regressed to super-linear time: {elapsed:?}"
+    );
+}

@@ -3,14 +3,14 @@
 use unbound_yaml::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]
-enum Step {
-    Key(String),
+enum Step<'a> {
+    Key(&'a str),
     Index(usize),
     Size,
     ManagedReference(i64),
 }
 
-fn parse(path: &str) -> Option<Vec<Step>> {
+fn parse(path: &str) -> Option<Vec<Step<'_>>> {
     let mut steps = Vec::new();
     let mut parts = path.split('.');
     while let Some(part) = parts.next() {
@@ -35,7 +35,7 @@ fn parse(path: &str) -> Option<Vec<Step>> {
             let rid = rest.strip_suffix(']')?.parse().ok()?;
             steps.push(Step::ManagedReference(rid));
         } else {
-            steps.push(Step::Key(part.to_string()));
+            steps.push(Step::Key(part));
         }
     }
     Some(steps)
@@ -66,13 +66,25 @@ pub fn array_depth(path: &str) -> usize {
 /// The node a path names, if it exists.
 pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut node = root;
-    for step in parse(path)? {
-        node = match step {
-            Step::Key(key) => node.get(&key)?,
-            Step::Index(i) => node.as_seq()?.get(i)?,
-            Step::Size => return None,
-            Step::ManagedReference(rid) => managed_data(node, rid)?,
-        };
+    let mut parts = path.split('.');
+    while let Some(part) = parts.next() {
+        if part == "Array" {
+            match parts.next()? {
+                "size" => return None,
+                data => {
+                    let index: usize = data
+                        .strip_prefix("data[")
+                        .and_then(|s| s.strip_suffix(']'))
+                        .and_then(|s| s.parse().ok())?;
+                    node = node.as_seq()?.get(index)?;
+                }
+            }
+        } else if let Some(rest) = part.strip_prefix("managedReferences[") {
+            let rid: i64 = rest.strip_suffix(']')?.parse().ok()?;
+            node = managed_data(node, rid)?;
+        } else {
+            node = node.get(part)?;
+        }
     }
     Some(node)
 }
@@ -161,6 +173,10 @@ fn ensure_seq(node: &mut Value) -> &mut Vec<Value> {
 /// ignoring negative or non-integer sizes; out-of-bounds `Array.data[i]` paths are ignored without
 /// growing the array, matching Unity 6000.0.71f1 (`tests/projects/prefabarrayoverride`).
 pub fn set(root: &mut Value, path: &str, value: Value) {
+    if !path.contains('.') && path != "Array" && !path.starts_with("managedReferences[") {
+        ensure_map(root).insert(path, value);
+        return;
+    }
     let Some(steps) = parse(path) else {
         return;
     };
@@ -192,13 +208,18 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
             }
             Step::Key(key) => {
                 let map = ensure_map(node);
-                if map.get(key).is_none() {
-                    if matches!(steps.get(i + 1), Some(Step::Index(_))) {
-                        return;
+                let pos = map.0.iter().position(|(k, _)| k == *key);
+                let idx = match pos {
+                    Some(idx) => idx,
+                    None => {
+                        if matches!(steps.get(i + 1), Some(Step::Index(_))) {
+                            return;
+                        }
+                        map.0.push(((*key).to_string(), Value::Null));
+                        map.0.len() - 1
                     }
-                    map.0.push((key.clone(), Value::Null));
-                }
-                node = map.get_mut(key).unwrap();
+                };
+                node = &mut map.0[idx].1;
             }
             Step::Index(index) => {
                 if last && let Some(ops) = hex_ops_mut(node) {
@@ -371,5 +392,18 @@ mod tests {
             array_depth("a.Array.data[0].b.Array.data[2].c.Array.size"),
             2
         );
+
+        // Single-key fast path vs reserved/invalid standalone tokens.
+        set(&mut v, "singleKey", Value::Scalar("ok".into()));
+        assert_eq!(get(&v, "singleKey").and_then(Value::as_str), Some("ok"));
+        set(&mut v, "singleKey", Value::Scalar("updated".into()));
+        assert_eq!(
+            get(&v, "singleKey").and_then(Value::as_str),
+            Some("updated")
+        );
+        set(&mut v, "Array", Value::Scalar("ignored".into()));
+        assert!(v.get("Array").is_none());
+        assert!(get(&v, "pts.Array.size").is_none());
+        assert!(get(&v, "pts.Array.data[bad]").is_none());
     }
 }

@@ -97,17 +97,20 @@ fn object_ref(file_id: i64) -> Value {
 /// ids its objects get in the instance. A reference with the source's guid to an object that is
 /// not one of its documents (`objects`) stays as it is: an asset of the source's import (a
 /// ScriptedImporter's meshes and materials), loaded from the asset itself.
-fn remap_refs(value: &mut Value, source: Guid, objects: &HashSet<i64>, map: &dyn Fn(i64) -> i64) {
+fn remap_refs<F: Fn(i64) -> i64>(value: &mut Value, source: Guid, objects: &HashSet<i64>, map: &F) {
     match value {
         Value::Map(m) => {
-            let file = m.get("fileID").and_then(Value::as_i64);
-            if let Some(file) = file {
+            if m.len() <= 3
+                && let Some(file) = m.get("fileID").and_then(Value::as_i64)
+                && file != 0
+            {
                 let guid = m.get("guid").and_then(Value::as_guid).unwrap_or_default();
-                let local = guid.is_zero() || (guid == source && objects.contains(&file));
-                if file != 0 && local && m.len() <= 3 {
+                if guid.is_zero() || (guid == source && objects.contains(&file)) {
                     m.insert("fileID", Value::Scalar(map(file).to_string()));
-                    m.remove("guid");
-                    m.remove("type");
+                    if m.len() > 1 {
+                        m.remove("guid");
+                        m.remove("type");
+                    }
                     return;
                 }
             }
@@ -115,9 +118,11 @@ fn remap_refs(value: &mut Value, source: Guid, objects: &HashSet<i64>, map: &dyn
                 remap_refs(v, source, objects, map);
             }
         }
-        Value::Seq(items) => items
-            .iter_mut()
-            .for_each(|v| remap_refs(v, source, objects, map)),
+        Value::Seq(items) => {
+            for v in items.iter_mut() {
+                remap_refs(v, source, objects, map);
+            }
+        }
         _ => {}
     }
 }
@@ -130,18 +135,23 @@ pub fn flatten(
 ) -> Result<Vec<Document>> {
     let mut out: Vec<Document> = docs.iter().filter(|d| !d.stripped).cloned().collect();
 
-    // Ids the file gave instance objects it references (legacy files keep explicit ones).
-    let mut stripped: HashMap<(i64, i64), i64> = HashMap::new();
+    // Ids the file gave instance objects it references (legacy files keep explicit ones),
+    // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
+    let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
     for d in docs.iter().filter(|d| d.stripped) {
         let instance = file_id(d.body.get("m_PrefabInstance"));
         let source = file_id(d.body.get("m_CorrespondingSourceObject"));
         if instance != 0 && source != 0 {
-            stripped.insert((instance, source), d.file_id);
+            stripped
+                .entry(instance)
+                .or_default()
+                .insert(source, d.file_id);
         }
     }
 
     // Built at the first instance whose source does not load.
     let mut index: Option<PlaceholderIndex> = None;
+    let mut source_id_sets: HashMap<Guid, HashSet<i64>> = HashMap::new();
     for instance in docs
         .iter()
         .filter(|d| d.class_id == PREFAB_INSTANCE && !d.stripped)
@@ -187,20 +197,26 @@ pub fn flatten(
                 continue;
             }
         };
-        let map_id = |s: i64| stripped.get(&(p, s)).copied().unwrap_or((p ^ s) & ID_MASK);
-        let source_ids: HashSet<i64> = source.iter().map(|d| d.file_id).collect();
-        let mut objects: Vec<Document> = source
-            .iter()
-            .filter(|d| d.class_id != PREFAB_INSTANCE)
-            .map(|d| {
-                let mut d = d.clone();
-                let source_id = d.file_id;
-                d.file_id = map_id(source_id);
-                remap_refs(&mut d.body, source_guid, &source_ids, &map_id);
-                link_to_source(&mut d.body, source_id, source_guid, p);
-                d
-            })
-            .collect();
+        let instance_stripped = stripped.get(&p);
+        let map_id = |s: i64| {
+            instance_stripped
+                .and_then(|m| m.get(&s).copied())
+                .unwrap_or((p ^ s) & ID_MASK)
+        };
+        let source_ids = source_id_sets
+            .entry(source_guid)
+            .or_insert_with(|| source.iter().map(|d| d.file_id).collect());
+        let source_guid_str = source_guid.to_string();
+        let instance_str = p.to_string();
+        let mut objects: Vec<Document> = Vec::with_capacity(source.len());
+        for d in source.iter().filter(|d| d.class_id != PREFAB_INSTANCE) {
+            let mut d = d.clone();
+            let source_id = d.file_id;
+            d.file_id = map_id(source_id);
+            remap_refs(&mut d.body, source_guid, source_ids, &map_id);
+            link_to_source(&mut d.body, source_id, &source_guid_str, &instance_str);
+            objects.push(d);
+        }
         apply_instance(&mut objects, instance_modification(&instance.body), &map_id);
         out.extend(objects);
     }
@@ -222,17 +238,23 @@ pub fn root_is_missing_prefab(docs: &[Document]) -> bool {
 }
 
 /// Records where an instance's object comes from: the source prefab's object and the instance.
-fn link_to_source(body: &mut Value, source_id: i64, source: Guid, instance: i64) {
+fn link_to_source(body: &mut Value, source_id: i64, source_guid: &str, instance_id: &str) {
     let Some(map) = body.as_map_mut() else { return };
     map.insert(
         "m_CorrespondingSourceObject",
         Value::Map(Map::from(vec![
             ("fileID".into(), Value::Scalar(source_id.to_string())),
-            ("guid".into(), Value::Scalar(source.to_string())),
+            ("guid".into(), Value::Scalar(source_guid.to_string())),
             ("type".into(), Value::Scalar("3".into())),
         ])),
     );
-    map.insert("m_PrefabInstance", object_ref(instance));
+    map.insert(
+        "m_PrefabInstance",
+        Value::Map(Map::from(vec![(
+            "fileID".into(),
+            Value::Scalar(instance_id.to_string()),
+        )])),
+    );
 }
 
 /// The prefix of the name of the placeholder for a stripped object of a missing prefab's instance.
@@ -437,7 +459,7 @@ fn missing_prefab_placeholder(
             apply_modification(&mut root.body, m);
         }
     }
-    let mut out = vec![game_object(go_id, name, transform_id, root_go)];
+    let mut out = vec![game_object(go_id, name, transform_id, root_go), root];
     // The instance's added children of the root, then the placeholders.
     let mut children: Vec<i64> = index
         .children
@@ -462,6 +484,7 @@ fn missing_prefab_placeholder(
             c if is_transform(c) => (new_id(), d.file_id),
             _ => (new_id(), new_id()),
         };
+        let go_idx = out.len();
         out.push(game_object(go, &label, t, (d.class_id == 1).then_some(d)));
         out.push(transform(
             t,
@@ -475,41 +498,52 @@ fn missing_prefab_placeholder(
             if let Some(map) = component.body.as_map_mut() {
                 map.insert("m_GameObject", object_ref(go));
             }
-            if let Some(owner) = out.iter_mut().rev().find(|o| o.file_id == go) {
-                insert_ref(
-                    &mut owner.body,
-                    "m_Component",
-                    Some("component"),
-                    d.file_id,
-                    -1,
-                );
-            }
+            insert_ref(
+                &mut out[go_idx].body,
+                "m_Component",
+                Some("component"),
+                d.file_id,
+                -1,
+            );
             out.push(component);
         }
         children.push(t);
     }
-    if let Some(map) = root.body.as_map_mut() {
+    if let Some(map) = out[1].body.as_map_mut() {
         map.insert(
             "m_Children",
             Value::Seq(children.into_iter().map(object_ref).collect()),
         );
     }
-    out.insert(1, root);
     // Components the instance adds, on the objects they name as their GameObject.
-    for added in modification
+    let added_components = modification
         .get("m_AddedComponents")
         .and_then(Value::as_seq)
-        .unwrap_or_default()
-    {
-        let id = file_id(added.get("addedObject"));
-        let Some(&owner) = index.owners.get(&id) else {
-            continue;
-        };
-        if let Some(go) = out
-            .iter_mut()
-            .find(|o| o.class_id == 1 && o.file_id == owner)
-        {
-            insert_ref(&mut go.body, "m_Component", Some("component"), id, -1);
+        .unwrap_or_default();
+    if !added_components.is_empty() {
+        let mut go_index: HashMap<i64, usize> = HashMap::new();
+        for (i, o) in out.iter().enumerate() {
+            if o.class_id == 1 {
+                go_index.entry(o.file_id).or_insert(i);
+            }
+        }
+        let mut added_by_go: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
+        for added in added_components {
+            let id = file_id(added.get("addedObject"));
+            let Some(&owner) = index.owners.get(&id) else {
+                continue;
+            };
+            if let Some(&go_idx) = go_index.get(&owner) {
+                added_by_go.entry(go_idx).or_default().push((id, -1));
+            }
+        }
+        for (go_idx, entries) in added_by_go {
+            insert_refs_batch(
+                &mut out[go_idx].body,
+                "m_Component",
+                Some("component"),
+                entries.iter().copied(),
+            );
         }
     }
     out
@@ -522,10 +556,11 @@ fn apply_modification(body: &mut Value, m: &Value) {
     };
     let reference = m.get("objectReference").unwrap_or(&Value::Null);
     let reference_set = reference.as_ref().is_some_and(|r| r.file_id != 0);
-    let existing_is_ref = path::get(body, property)
-        .and_then(Value::as_map)
-        .is_some_and(|m| m.get("fileID").is_some());
-    let value = if reference_set || existing_is_ref {
+    let use_reference = reference_set
+        || path::get(body, property)
+            .and_then(Value::as_map)
+            .is_some_and(|m| m.get("fileID").is_some());
+    let value = if use_reference {
         reference.clone()
     } else {
         match m.get("value") {
@@ -536,13 +571,79 @@ fn apply_modification(body: &mut Value, m: &Value) {
     path::set(body, property, value);
 }
 
-fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dyn Fn(i64) -> i64) {
-    let index: HashMap<i64, usize> = objects
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.file_id, i))
-        .collect();
+fn build_file_id_index(objects: &[Document]) -> HashMap<i64, usize> {
+    let mut index = HashMap::with_capacity(objects.len());
+    for (i, d) in objects.iter().enumerate() {
+        index.insert(d.file_id, i);
+    }
+    index
+}
 
+/// Indexed view of an instance's objects for O(N) subtree collection across `m_RemovedGameObjects`.
+struct SubtreeIndex {
+    /// Indices into `objects` grouped by `m_GameObject.fileID`.
+    by_owner: HashMap<i64, Vec<usize>>,
+    /// First document's `m_GameObject.fileID` for each document `file_id`.
+    owner_by_id: HashMap<i64, i64>,
+}
+
+impl SubtreeIndex {
+    fn new(objects: &[Document]) -> Self {
+        let mut by_owner: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut owner_by_id: HashMap<i64, i64> = HashMap::with_capacity(objects.len());
+        for (i, d) in objects.iter().enumerate() {
+            let owner = file_id(d.body.get("m_GameObject"));
+            if owner != 0 {
+                by_owner.entry(owner).or_default().push(i);
+                owner_by_id.entry(d.file_id).or_insert(owner);
+            }
+        }
+        Self {
+            by_owner,
+            owner_by_id,
+        }
+    }
+
+    /// Collects a GameObject, its components, and every descendant's by the transform hierarchy.
+    fn collect_subtree(
+        &self,
+        objects: &[Document],
+        root_go: i64,
+        visited_gos: &mut HashSet<i64>,
+        into: &mut HashSet<i64>,
+    ) {
+        let mut stack = vec![root_go];
+        while let Some(go) = stack.pop() {
+            if !visited_gos.insert(go) {
+                continue;
+            }
+            into.insert(go);
+            let Some(component_indices) = self.by_owner.get(&go) else {
+                continue;
+            };
+            for &idx in component_indices {
+                let doc = &objects[idx];
+                into.insert(doc.file_id);
+                if is_transform(doc.class_id)
+                    && let Some(children) = doc.body.get("m_Children").and_then(Value::as_seq)
+                {
+                    for child in children {
+                        let child_transform = file_id(Some(child));
+                        if let Some(&owner) = self.owner_by_id.get(&child_transform) {
+                            stack.push(owner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_instance<F: Fn(i64) -> i64>(
+    objects: &mut Vec<Document>,
+    modification: &Value,
+    map_id: &F,
+) {
     // Property modifications: deduplicate by (target, propertyPath) keeping the last entry, then
     // apply Array.size modifications outermost-first before element/property values, matching
     // Unity 6000.0.71f1 (`tests/projects/prefabarrayoverride`).
@@ -550,38 +651,44 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
         .get("m_Modifications")
         .and_then(Value::as_seq)
         .unwrap_or_default();
-    let mut last_by_key: HashMap<(i64, &str), usize> = HashMap::with_capacity(mods.len());
-    let mut resolved: Vec<(i64, &str, &Value)> = Vec::with_capacity(mods.len());
-    for m in mods {
-        let target = map_id(file_id(m.get("target")));
-        let Some(property) = m.get("propertyPath").and_then(Value::as_str) else {
-            continue;
-        };
-        let pos = resolved.len();
-        last_by_key.insert((target, property), pos);
-        resolved.push((target, property, m));
-    }
-    let mut sizes: Vec<(usize, i64, &Value)> = Vec::new();
-    let mut others: Vec<(i64, &Value)> = Vec::new();
-    for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
-        if last_by_key.get(&(target, property)) != Some(&pos) {
-            continue;
+    let mut index: Option<HashMap<i64, usize>> = None;
+    if !mods.is_empty() {
+        let mut last_by_key: HashMap<(i64, &str), usize> = HashMap::with_capacity(mods.len());
+        let mut resolved: Vec<(i64, &str, &Value)> = Vec::with_capacity(mods.len());
+        for m in mods {
+            let target = map_id(file_id(m.get("target")));
+            let Some(property) = m.get("propertyPath").and_then(Value::as_str) else {
+                continue;
+            };
+            let pos = resolved.len();
+            last_by_key.insert((target, property), pos);
+            resolved.push((target, property, m));
         }
-        if path::is_array_size(property) {
-            sizes.push((path::array_depth(property), target, m));
-        } else {
-            others.push((target, m));
-        }
-    }
-    sizes.sort_by_key(|&(depth, _, _)| depth);
-    for (_, target, m) in sizes {
-        if let Some(&i) = index.get(&target) {
-            apply_modification(&mut objects[i].body, m);
-        }
-    }
-    for (target, m) in others {
-        if let Some(&i) = index.get(&target) {
-            apply_modification(&mut objects[i].body, m);
+        if !resolved.is_empty() && !objects.is_empty() {
+            let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
+            let mut sizes: Vec<(usize, i64, &Value)> = Vec::new();
+            let mut others: Vec<(i64, &Value)> = Vec::new();
+            for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
+                if last_by_key.get(&(target, property)) != Some(&pos) {
+                    continue;
+                }
+                if path::is_array_size(property) {
+                    sizes.push((path::array_depth(property), target, m));
+                } else {
+                    others.push((target, m));
+                }
+            }
+            sizes.sort_by_key(|&(depth, _, _)| depth);
+            for (_, target, m) in sizes {
+                if let Some(&i) = idx_map.get(&target) {
+                    apply_modification(&mut objects[i].body, m);
+                }
+            }
+            for (target, m) in others {
+                if let Some(&i) = idx_map.get(&target) {
+                    apply_modification(&mut objects[i].body, m);
+                }
+            }
         }
     }
 
@@ -594,34 +701,57 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
     {
         removed.insert(map_id(file_id(Some(r))));
     }
-    for r in modification
+    let removed_gos = modification
         .get("m_RemovedGameObjects")
         .and_then(Value::as_seq)
-        .unwrap_or_default()
-    {
-        let go = map_id(file_id(Some(r)));
-        collect_subtree(objects, go, &mut removed);
+        .unwrap_or_default();
+    if !removed_gos.is_empty() {
+        if objects.is_empty() {
+            for r in removed_gos {
+                removed.insert(map_id(file_id(Some(r))));
+            }
+        } else {
+            let subtree_index = SubtreeIndex::new(objects);
+            let mut visited_gos: HashSet<i64> = HashSet::new();
+            for r in removed_gos {
+                let go = map_id(file_id(Some(r)));
+                subtree_index.collect_subtree(objects, go, &mut visited_gos, &mut removed);
+            }
+        }
     }
-    if !removed.is_empty() {
-        let removed_meta: HashMap<i64, (i32, String, Option<Value>)> = objects
+    if !removed.is_empty() && !objects.is_empty() {
+        let any_added_layers = objects
             .iter()
-            .filter(|d| removed.contains(&d.file_id))
-            .map(|d| {
-                (
-                    d.file_id,
+            .any(|d| !removed.contains(&d.file_id) && d.body.get(ADDED_COMPONENT_LAYERS).is_some());
+        let removed_meta: HashMap<i64, (i32, String, Option<Value>)> = if any_added_layers {
+            objects
+                .iter()
+                .filter(|d| removed.contains(&d.file_id))
+                .map(|d| {
                     (
-                        d.class_id,
-                        d.type_name.clone(),
-                        d.body.get("m_Script").cloned(),
-                    ),
-                )
-            })
-            .collect();
+                        d.file_id,
+                        (
+                            d.class_id,
+                            d.type_name.clone(),
+                            d.body.get("m_Script").cloned(),
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let before_len = objects.len();
         objects.retain(|d| !removed.contains(&d.file_id));
+        if objects.len() != before_len {
+            index = None;
+        }
         for d in objects.iter_mut() {
             prune_refs(&mut d.body, "m_Component", "component", &removed);
             prune_list(&mut d.body, "m_Children", &removed);
-            prune_added_component_layers(&mut d.body, &removed, &removed_meta);
+            if any_added_layers {
+                prune_added_component_layers(&mut d.body, &removed, &removed_meta);
+            }
         }
     }
 
@@ -649,11 +779,6 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
             )
         })
         .collect();
-    for (target, added, at) in added_children {
-        if let Some(t) = objects.iter_mut().find(|d| d.file_id == target) {
-            insert_ref(&mut t.body, "m_Children", None, added, at);
-        }
-    }
     let added_components: Vec<(i64, i64, i64)> = modification
         .get("m_AddedComponents")
         .and_then(Value::as_seq)
@@ -667,53 +792,49 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
             )
         })
         .collect();
-    let mut added_by_target: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    for (target, added, at) in added_components {
-        if let Some(go) = objects.iter_mut().find(|d| d.file_id == target) {
-            insert_ref(&mut go.body, "m_Component", Some("component"), added, at);
-            if added != 0 {
-                let layer = added_by_target.entry(target).or_default();
-                if !layer.iter().any(|&(id, _)| id == added) {
-                    layer.push((added, at));
+    if (!added_children.is_empty() || !added_components.is_empty()) && !objects.is_empty() {
+        let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
+        if !added_children.is_empty() {
+            let mut children_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
+            for (target, added, at) in added_children {
+                if let Some(&i) = idx_map.get(&target) {
+                    children_by_target.entry(i).or_default().push((added, at));
                 }
             }
+            for (i, entries) in children_by_target {
+                insert_refs_batch(
+                    &mut objects[i].body,
+                    "m_Children",
+                    None,
+                    entries.iter().copied(),
+                );
+            }
         }
-    }
-    for (target, layer) in added_by_target {
-        if let Some(go) = objects.iter_mut().find(|d| d.file_id == target) {
-            append_added_component_layer(&mut go.body, &layer);
-        }
-    }
-}
-
-/// A GameObject, its components, and every descendant's, by the transform hierarchy.
-fn collect_subtree(objects: &[Document], go: i64, into: &mut HashSet<i64>) {
-    into.insert(go);
-    let components: Vec<i64> = objects
-        .iter()
-        .filter(|d| file_id(d.body.get("m_GameObject")) == go)
-        .map(|d| d.file_id)
-        .collect();
-    for c in &components {
-        into.insert(*c);
-    }
-    for t in objects
-        .iter()
-        .filter(|d| is_transform(d.class_id) && components.contains(&d.file_id))
-    {
-        for child in t
-            .body
-            .get("m_Children")
-            .and_then(Value::as_seq)
-            .unwrap_or_default()
-        {
-            let child_transform = file_id(Some(child));
-            if let Some(owner) = objects
-                .iter()
-                .find(|d| d.file_id == child_transform)
-                .map(|d| file_id(d.body.get("m_GameObject")))
-            {
-                collect_subtree(objects, owner, into);
+        if !added_components.is_empty() {
+            let mut comps_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
+            let mut added_by_target: HashMap<usize, (Vec<(i64, i64)>, HashSet<i64>)> =
+                HashMap::new();
+            for (target, added, at) in added_components {
+                if let Some(&i) = idx_map.get(&target) {
+                    comps_by_target.entry(i).or_default().push((added, at));
+                    if added != 0 {
+                        let (layer, seen) = added_by_target.entry(i).or_default();
+                        if seen.insert(added) {
+                            layer.push((added, at));
+                        }
+                    }
+                }
+            }
+            for (i, entries) in comps_by_target {
+                insert_refs_batch(
+                    &mut objects[i].body,
+                    "m_Component",
+                    Some("component"),
+                    entries.iter().copied(),
+                );
+            }
+            for (i, (layer, _)) in added_by_target {
+                append_added_component_layer(&mut objects[i].body, &layer);
             }
         }
     }
@@ -797,7 +918,35 @@ fn prune_added_component_layers(
     }
 }
 
+/// Threshold below which linear membership checks avoid allocating a `HashSet`.
+const LINEAR_REF_DEDUP_THRESHOLD: usize = 16;
+
+fn make_ref_entry(key: Option<&str>, id: i64) -> Value {
+    match key {
+        Some(k) => Value::Map(Map::from(vec![(k.to_string(), object_ref(id))])),
+        None => object_ref(id),
+    }
+}
+
+fn ref_item_id(item: &Value, key: Option<&str>) -> i64 {
+    match key {
+        Some(k) => file_id(item.get(k)),
+        None => file_id(Some(item)),
+    }
+}
+
 fn insert_ref(body: &mut Value, list: &str, key: Option<&str>, id: i64, at: i64) {
+    insert_refs_batch(body, list, key, std::iter::once((id, at)));
+}
+
+fn insert_refs_batch<I>(body: &mut Value, list: &str, key: Option<&str>, entries: I)
+where
+    I: ExactSizeIterator<Item = (i64, i64)>,
+{
+    let entry_count = entries.len();
+    if entry_count == 0 {
+        return;
+    }
     let Some(map) = body.as_map_mut() else { return };
     if map.get(list).is_none() {
         map.insert(list, Value::Seq(Vec::new()));
@@ -805,48 +954,64 @@ fn insert_ref(body: &mut Value, list: &str, key: Option<&str>, id: i64, at: i64)
     let Some(Value::Seq(items)) = map.get_mut(list) else {
         return;
     };
-    let present = items.iter().any(|item| match key {
-        Some(k) => file_id(item.get(k)) == id,
-        None => file_id(Some(item)) == id,
-    });
-    if present {
+    if items.len() + entry_count <= LINEAR_REF_DEDUP_THRESHOLD {
+        for (id, at) in entries {
+            if items.iter().any(|item| ref_item_id(item, key) == id) {
+                continue;
+            }
+            let entry = make_ref_entry(key, id);
+            if at >= 0 && (at as usize) <= items.len() {
+                items.insert(at as usize, entry);
+            } else {
+                items.push(entry);
+            }
+        }
         return;
     }
-    let entry = match key {
-        Some(k) => Value::Map(Map::from(vec![(k.to_string(), object_ref(id))])),
-        None => object_ref(id),
-    };
-    if at >= 0 && (at as usize) <= items.len() {
-        items.insert(at as usize, entry);
-    } else {
-        items.push(entry);
+    let mut existing: HashSet<i64> = HashSet::with_capacity(items.len() + entry_count);
+    for item in items.iter() {
+        existing.insert(ref_item_id(item, key));
+    }
+    for (id, at) in entries {
+        if !existing.insert(id) {
+            continue;
+        }
+        let entry = make_ref_entry(key, id);
+        if at >= 0 && (at as usize) <= items.len() {
+            items.insert(at as usize, entry);
+        } else {
+            items.push(entry);
+        }
     }
 }
 
 /// Every transform with a parent is listed in that parent's `m_Children`, once.
 fn link_children(docs: &mut [Document]) {
-    let index: HashMap<i64, usize> = docs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.file_id, i))
-        .collect();
-    let links: Vec<(usize, i64)> = docs
-        .iter()
-        .filter(|d| is_transform(d.class_id))
-        .filter_map(|d| {
-            let father = file_id(d.body.get("m_Father"));
-            index.get(&father).map(|&i| (i, d.file_id))
-        })
-        .collect();
-    for (parent, child) in links {
-        insert_ref(&mut docs[parent].body, "m_Children", None, child, -1);
+    let mut index: HashMap<i64, usize> = HashMap::with_capacity(docs.len());
+    for (i, d) in docs.iter().enumerate() {
+        index.insert(d.file_id, i);
+    }
+    let mut pending: HashMap<usize, Vec<i64>> = HashMap::new();
+    let mut fathers: HashMap<i64, i64> = HashMap::new();
+    for d in docs.iter() {
+        if !is_transform(d.class_id) {
+            continue;
+        }
+        let father = file_id(d.body.get("m_Father"));
+        fathers.insert(d.file_id, father);
+        if let Some(&parent) = index.get(&father) {
+            pending.entry(parent).or_default().push(d.file_id);
+        }
+    }
+    for (parent, children) in pending {
+        insert_refs_batch(
+            &mut docs[parent].body,
+            "m_Children",
+            None,
+            children.iter().map(|&id| (id, -1)),
+        );
     }
     // Drop children entries that point at objects no longer present or parented elsewhere.
-    let fathers: HashMap<i64, i64> = docs
-        .iter()
-        .filter(|d| is_transform(d.class_id))
-        .map(|d| (d.file_id, file_id(d.body.get("m_Father"))))
-        .collect();
     for d in docs.iter_mut().filter(|d| is_transform(d.class_id)) {
         let me = d.file_id;
         if let Some(Value::Seq(items)) = d.body.as_map_mut().and_then(|m| m.get_mut("m_Children")) {
