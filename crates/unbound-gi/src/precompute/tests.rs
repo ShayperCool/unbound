@@ -1471,52 +1471,62 @@ fn large_modelling_tolerance_keeps_open_interior_texels_valid() {
     use super::clusters::cluster;
     use super::scene::Scene;
     use super::transport::{DEFAULT_SETTINGS, transport};
-    // An enclosed 4x4x4 room with `modelling_tolerance = 0.25` (> 0.2): open interior floor
-    // texels must remain valid (not self-intersect via grazing backup), while a floor covered by
-    // a ceiling 0.1 m above it (inside the 0.25 gap) is still rejected as hidden.
-    let mut ground = floor(4.0, 4.0);
-    let mut ceiling = Mesh::default();
-    ceiling.quad(
-        [0.0, 4.0, 0.0],
-        [0.0, 0.0, 4.0],
-        [4.0, 0.0, 0.0],
-        [16.0, 0.0],
-    );
-    let mut inst_floor = ground.instance(1.0);
-    inst_floor.modelling_tolerance = 0.25;
-    let mut inst_ceil = ceiling.instance(1.0);
-    inst_ceil.modelling_tolerance = 0.25;
-    let instances = [inst_floor, inst_ceil];
-    let clustering = cluster(&instances, 64, 64).unwrap();
-    let scene = Scene::new(vec![&clustering], vec![[9; 16]]).unwrap();
-    let mut mask = vec![crate::data::NO_CHART; 64 * 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            mask[y * 64 + x] = 0;
+    // A 4x4 floor with a downward-facing ceiling 4 m above it and `modelling_tolerance = 0.25`
+    // (> 0.2): open interior floor texels must remain valid (not self-intersect via grazing
+    // backup), while a floor covered by a ceiling 0.05 m above it (inside `min_dist = 0.25 *
+    // system_scale`) is still rejected as hidden.
+    let count_lit = |ceiling_y: f32| -> usize {
+        let ground = floor(4.0, 4.0);
+        let mut ceiling = Mesh::default();
+        // Normal u x v = [4,0,0] x [0,0,4] = [0,-16,0], facing down toward the floor.
+        ceiling.quad(
+            [0.0, ceiling_y, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [16.0, 0.0],
+        );
+        let mut inst_floor = ground.instance(1.0);
+        inst_floor.modelling_tolerance = 0.25;
+        let mut inst_ceil = ceiling.instance(1.0);
+        inst_ceil.modelling_tolerance = 0.25;
+        let instances = [inst_floor, inst_ceil];
+        let clustering = cluster(&instances, 64, 64).unwrap();
+        let scene = Scene::new(vec![&clustering], vec![[9; 16]]).unwrap();
+        let mut mask = vec![crate::data::NO_CHART; 64 * 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                mask[y * 64 + x] = 0;
+            }
         }
-    }
-    let t = transport(&instances, &scene, 0, 64, 64, &mask, DEFAULT_SETTINGS).unwrap();
-    let mut lit = 0usize;
-    for seg in &t.segments {
-        let n = seg.references.len();
-        for (k, &(x, y)) in seg.texels.iter().enumerate() {
-            if x < 8 && y < 8 {
-                let sum: f32 = (0..n)
-                    .map(|r| {
-                        seg.reference_weights[r] as f32
-                            * seg.weights[k * n + r] as f32
-                            * seg.weight_scale()
-                    })
-                    .sum();
-                if sum > 0.8 {
-                    lit += 1;
+        let t = transport(&instances, &scene, 0, 64, 64, &mask, DEFAULT_SETTINGS).unwrap();
+        let mut lit = 0usize;
+        for seg in &t.segments {
+            let n = seg.references.len();
+            for (k, &(x, y)) in seg.texels.iter().enumerate() {
+                if x < 8 && y < 8 {
+                    let sum: f32 = (0..n)
+                        .map(|r| {
+                            seg.reference_weights[r] as f32
+                                * seg.weights[k * n + r] as f32
+                                * seg.weight_scale()
+                        })
+                        .sum();
+                    if sum > 0.8 {
+                        lit += 1;
+                    }
                 }
             }
         }
-    }
+        lit
+    };
     assert_eq!(
-        lit, 64,
+        count_lit(4.0),
+        64,
         "open interior texels with modelling_tolerance=0.25 must stay valid"
     );
-    let _ = &mut ground;
+    assert_eq!(
+        count_lit(0.05),
+        0,
+        "texels trapped inside the modelling_tolerance gap must still be rejected"
+    );
 }
