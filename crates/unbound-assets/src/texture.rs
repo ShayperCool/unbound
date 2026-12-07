@@ -34,15 +34,17 @@ pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "bmp", "gif", "psd", "tif", "tiff", "hdr", "exr",
 ];
 
-/// Lightweight header check for image files imported by `TextureImporter`: reads at most 16 bytes
+/// Lightweight header check for image files imported by `TextureImporter`: reads at most 18 bytes
 /// to detect empty or invalid magic headers without decoding pixels (invalid source images import
-/// as `DefaultAsset` in Unity 6000.0.71f1, tests/projects/maintypeunloaded `Corrupt.png`).
+/// as `DefaultAsset` in Unity 6000.0.71f1, tests/projects/maintypeunloaded `Corrupt.png`). Any
+/// recognized image container magic is accepted regardless of file extension (matching `decode`,
+/// which sniffs content first for e.g. JPEGs saved with a `.png` extension).
 pub fn has_valid_image_header(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 18];
     let mut n = 0;
     while n < buf.len() {
         let Ok(read) = file.read(&mut buf[n..]) else {
@@ -56,24 +58,35 @@ pub fn has_valid_image_header(path: &Path) -> bool {
     if n == 0 {
         return false;
     }
+    let head = &buf[..n];
+    if has_recognized_image_magic(head) {
+        return true;
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let head = &buf[..n];
     match ext.as_str() {
-        "png" => head.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" | "jpeg" => head.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "gif" => head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a"),
-        "bmp" => head.starts_with(b"BM"),
-        "tif" | "tiff" => head.starts_with(b"II*\0") || head.starts_with(b"MM\0*"),
-        "psd" => head.starts_with(b"8BPS"),
-        "exr" => head.starts_with(&[0x76, 0x2F, 0x31, 0x01]),
-        "hdr" => head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE"),
-        "tga" => n >= 16,
-        _ => true,
+        "tga" => n >= 18,
+        "iff" | "pict" => true,
+        _ => false,
     }
+}
+
+fn has_recognized_image_magic(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || head.starts_with(b"BM")
+        || head.starts_with(b"II*\0")
+        || head.starts_with(b"MM\0*")
+        || head.starts_with(b"8BPS")
+        || head.starts_with(&[0x76, 0x2F, 0x31, 0x01])
+        || head.starts_with(b"#?RADIANCE")
+        || head.starts_with(b"#?RGBE")
+        || head.starts_with(b"FORM")
 }
 
 /// The fileID of the Texture2D object of an imported texture.

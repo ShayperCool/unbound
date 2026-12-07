@@ -300,8 +300,8 @@ def make_textures() -> dict:
         ('Single_Cube', 10, 2, 0, 0, 1, 1, 1, png16x8),
         ('Single_2DArray', 10, 4, 0, 0, 2, 2, 1, png16x8),
         ('Single_3D', 10, 8, 0, 0, 2, 2, 1, png16x8),
-        ('DirLightmap_2D', 11, 1, 0, 0, 1, 1, 1, png16x8),
-        ('Shadowmask_2D', 12, 1, 0, 0, 1, 1, 1, png16x8),
+        ('DirLightmap_2D', 12, 1, 0, 0, 1, 1, 1, png16x8),
+        ('Shadowmask_2D', 11, 1, 0, 0, 1, 1, 1, png16x8),
         ('Cube_NpotNoScale', 0, 2, 0, 0, 1, 1, 0, png12x6),
     ]
     guids = {}

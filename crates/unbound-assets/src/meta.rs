@@ -409,18 +409,19 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
     let mut field_indent: Option<usize> = None;
     let mut in_script_block = false;
     let mut script_flow_buf: Option<String> = None;
-    let mut line = String::new();
+    let mut raw_bytes: Vec<u8> = Vec::new();
     let mut first_line = true;
 
     loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
+        raw_bytes.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw_bytes) else {
             return MainObjectPeek::Unsupported;
         };
         if n == 0 {
             break;
         }
-        let raw = line.trim_end_matches(['\r', '\n']);
+        let lossy = String::from_utf8_lossy(&raw_bytes);
+        let raw = lossy.trim_end_matches(['\r', '\n']);
         let raw = if first_line {
             first_line = false;
             raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
@@ -507,13 +508,14 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
             continue;
         }
 
-        if raw.is_empty() || raw.starts_with('#') {
+        let trimmed_start = raw.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
 
         let indent = raw.bytes().take_while(|&b| b == b' ').count();
         if !saw_root_type {
-            if indent == 0 && raw.ends_with(':') {
+            if indent == 0 && raw.trim_end().ends_with(':') {
                 saw_root_type = true;
             }
             continue;
@@ -645,7 +647,10 @@ fn select_yaml_main_doc<'a>(docs: &'a [YamlDocSummary], file_stem: &str) -> &'a 
 }
 
 fn parse_script_flow(value: &str, doc: &mut YamlDocSummary) {
-    let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+    let inner = match (value.find('{'), value.rfind('}')) {
+        (Some(open), Some(close)) if open < close => &value[open + 1..close],
+        _ => value.trim().trim_start_matches('{').trim_end_matches('}'),
+    };
     for part in inner.split(',') {
         let part = part.trim();
         if let Some(v) = part.strip_prefix("fileID:") {
@@ -1302,6 +1307,49 @@ mod tests {
         assert_eq!(
             ids.id(class::MESH, "d", Some(7)),
             (7, FileIdSource::Derived)
+        );
+    }
+
+    #[test]
+    fn peeks_yaml_with_non_utf8_bytes_comments_and_trailing_spaces() {
+        // Corrupt non-UTF-8 binary .asset without a valid SerializedFile header -> EmptyOrInvalid.
+        let dir = std::env::temp_dir().join(format!("unbound-meta-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt = dir.join("Corrupt.asset");
+        std::fs::write(&corrupt, [0xFF, 0xFE, 0x00, 0x80, 0x99, 0xAB, 0xCD]).unwrap();
+        assert_eq!(peek_main_object(&corrupt), MainObjectPeek::EmptyOrInvalid);
+
+        // Valid YAML with a stray non-UTF-8 byte in a comment still resolves its main object.
+        let mut yaml_with_bad_utf8 = Vec::new();
+        yaml_with_bad_utf8
+            .extend_from_slice(b"%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:   \n  # stray ");
+        yaml_with_bad_utf8.push(0xFF);
+        yaml_with_bad_utf8.extend_from_slice(
+            b"\n  m_Script: {fileID: 11500000, guid: aabbccddeeff00112233445566778899, type: 3} # inline\n  m_Name: Ok\n",
+        );
+        let stray = dir.join("Stray.asset");
+        std::fs::write(&stray, &yaml_with_bad_utf8).unwrap();
+        assert_eq!(
+            peek_main_object(&stray),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("aabbccddeeff00112233445566778899".into()),
+                script_file_id: 11500000,
+            })
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Blank/whitespace-only and comment lines inside a block m_Script mapping must not end it.
+        let block_with_blanks = "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour: \n  m_Script:\n    fileID: 11500000\n  \n    # comment\n    guid: 11223344556677889900aabbccddeeff\n  m_Name: Block\n";
+        assert_eq!(
+            peek_yaml_main_object(block_with_blanks, Some(11400000), "Block"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("11223344556677889900aabbccddeeff".into()),
+                script_file_id: 11500000,
+            })
         );
     }
 }

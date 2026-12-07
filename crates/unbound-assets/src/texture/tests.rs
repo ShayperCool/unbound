@@ -2960,3 +2960,42 @@ fn decodes_24bit_tga_with_nonzero_attribute_bits() {
     );
     assert!(guid_only_cube_measured(Path::new("Sky.tga"), &strip));
 }
+
+#[test]
+fn valid_image_header_sniffs_magic_across_extensions_and_rejects_corrupt() {
+    let dir = std::env::temp_dir().join(format!("unbound-tex-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Valid JPEG bytes saved with a .png extension must still be accepted.
+    let jpg_as_png = dir.join("Photo.png");
+    std::fs::write(&jpg_as_png, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+    assert!(has_valid_image_header(&jpg_as_png));
+
+    // Valid PNG bytes saved with a .jpg extension.
+    let png_as_jpg = dir.join("Sprite.jpg");
+    std::fs::write(&png_as_jpg, b"\x89PNG\r\n\x1a\n\x00\x00").unwrap();
+    assert!(has_valid_image_header(&png_as_jpg));
+
+    // Valid EXR magic.
+    let exr = dir.join("Sky.exr");
+    std::fs::write(&exr, [0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]).unwrap();
+    assert!(has_valid_image_header(&exr));
+
+    // TGA requires at least an 18-byte header when no container magic is present.
+    let short_tga = dir.join("Short.tga");
+    std::fs::write(&short_tga, [0u8; 17]).unwrap();
+    assert!(!has_valid_image_header(&short_tga));
+    let full_tga = dir.join("Full.tga");
+    std::fs::write(&full_tga, [0u8; 18]).unwrap();
+    assert!(has_valid_image_header(&full_tga));
+
+    // Corrupt and empty PNG files fail header validation.
+    let corrupt_png = dir.join("Corrupt.png");
+    std::fs::write(&corrupt_png, b"NOTAPNG!").unwrap();
+    assert!(!has_valid_image_header(&corrupt_png));
+    let empty_png = dir.join("Empty.png");
+    std::fs::write(&empty_png, b"").unwrap();
+    assert!(!has_valid_image_header(&empty_png));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

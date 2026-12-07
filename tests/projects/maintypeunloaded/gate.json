@@ -5,6 +5,7 @@
   "summary": "maintypeunloaded: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
     "crates/unbound-assets/src/meta.rs",
+    "crates/unbound-assets/src/texture.rs",
     "crates/unbound-assets/src/texture/ihv.rs",
     "crates/unbound-assets/src/serialized.rs",
     "crates/unbound-runtime/src/state.rs",
