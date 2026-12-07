@@ -191,7 +191,7 @@ impl Presenter {
             present_mode: wgpu_present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: if !format.is_srgb() {
+            view_formats: if view_format != format {
                 vec![view_format]
             } else {
                 Vec::new()
