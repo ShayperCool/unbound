@@ -48,11 +48,15 @@ namespace UnityEngine
         /// <summary>Cached instanced-terrain state for the current materials and height/normal textures.</summary>
         int m_InstancedMaterialStamp;
         int m_CheckedInstancedStamp = -1;
+        string m_CheckedRenderPipeline;
+        int m_CheckedLodEpoch = -1;
         bool m_PassesOfferInstancing;
         bool m_BaseOffersInstancing;
         bool m_PassesInstanced;
         bool m_BaseInstanced;
         int m_BoundInstancedStamp = -1;
+        bool m_BoundPassesInstanced;
+        bool m_BoundBaseInstanced;
         RenderTexture m_BoundHeightmap;
         RenderTexture m_BoundNormalmap;
         int m_BoundHeightmapResolution;
@@ -475,6 +479,7 @@ namespace UnityEngine
         }
 
         internal Material[] PassesForTest => m_Passes;
+        internal Material BaseMaterialForTest => m_BaseMaterial;
 
         internal void UpdateMaterials(Terrain terrain, TerrainData data)
         {
@@ -543,7 +548,7 @@ namespace UnityEngine
 
         /// <summary>Binds instanced terrain heightmap, normalmap, and scale parameters onto the
         /// splat and base-map materials when <see cref="Terrain.drawInstanced"/> is enabled and
-        /// their shaders offer an <c>INSTANCING_ON</c> variant.</summary>
+        /// their active SubShaders offer an <c>INSTANCING_ON</c> variant.</summary>
         void UpdateInstancedTerrain(Terrain terrain, TerrainData data)
         {
             if (!terrain.drawInstanced || !Compat.TerrainInstancedRenderingMeasured || !SystemInfo.supportsInstancing)
@@ -552,7 +557,11 @@ namespace UnityEngine
                 m_BaseInstanced = false;
                 return;
             }
-            if (m_CheckedInstancedStamp != m_InstancedMaterialStamp)
+            string pipeline = Shader.globalRenderPipeline;
+            int lodEpoch = Shader.s_LodEpoch;
+            if (m_CheckedInstancedStamp != m_InstancedMaterialStamp
+                || !string.Equals(m_CheckedRenderPipeline, pipeline, StringComparison.Ordinal)
+                || m_CheckedLodEpoch != lodEpoch)
             {
                 bool passesOk = m_Passes.Length > 0;
                 bool transient = false;
@@ -566,7 +575,7 @@ namespace UnityEngine
                     }
                     var decl = ShaderDeclarations.Of(shader);
                     transient |= decl.Transient;
-                    if (!ShaderDeclarations.AnyPassOffers(shader, ShaderDeclarations.InstancingKeyword))
+                    if (!ActiveSubShaderOffersInstancing(shader, decl))
                     {
                         passesOk = false;
                         break;
@@ -574,9 +583,20 @@ namespace UnityEngine
                 }
                 m_PassesOfferInstancing = passesOk;
                 var baseShader = m_BaseMaterial?.shader;
-                if (baseShader != null) transient |= ShaderDeclarations.Of(baseShader).Transient;
-                m_BaseOffersInstancing = baseShader != null && ShaderDeclarations.AnyPassOffers(baseShader, ShaderDeclarations.InstancingKeyword);
-                if (!transient) m_CheckedInstancedStamp = m_InstancedMaterialStamp;
+                bool baseOk = false;
+                if (baseShader != null)
+                {
+                    var baseDecl = ShaderDeclarations.Of(baseShader);
+                    transient |= baseDecl.Transient;
+                    baseOk = ActiveSubShaderOffersInstancing(baseShader, baseDecl);
+                }
+                m_BaseOffersInstancing = baseOk;
+                if (!transient)
+                {
+                    m_CheckedInstancedStamp = m_InstancedMaterialStamp;
+                    m_CheckedRenderPipeline = pipeline;
+                    m_CheckedLodEpoch = lodEpoch;
+                }
             }
             if (!m_PassesOfferInstancing && !m_BaseOffersInstancing)
             {
@@ -597,6 +617,8 @@ namespace UnityEngine
             int res = data.heightmapResolution;
             var size = data.size;
             if (m_BoundInstancedStamp == m_InstancedMaterialStamp
+                && m_BoundPassesInstanced == m_PassesInstanced
+                && m_BoundBaseInstanced == m_BaseInstanced
                 && ReferenceEquals(m_BoundHeightmap, heightmap)
                 && ReferenceEquals(m_BoundNormalmap, normalmap)
                 && m_BoundHeightmapResolution == res
@@ -616,10 +638,32 @@ namespace UnityEngine
             if (m_BaseInstanced && m_BaseMaterial != null)
                 BindInstancedMaterial(m_BaseMaterial, heightmap, normalmap, recipSize, hmScale);
             m_BoundInstancedStamp = m_InstancedMaterialStamp;
+            m_BoundPassesInstanced = m_PassesInstanced;
+            m_BoundBaseInstanced = m_BaseInstanced;
             m_BoundHeightmap = heightmap;
             m_BoundNormalmap = normalmap;
             m_BoundHeightmapResolution = res;
             m_BoundTerrainSize = size;
+        }
+
+        /// <summary>Checks only the shader's active SubShader (never inactive pipeline/LOD
+        /// SubShaders or Fallback chains) for an <c>INSTANCING_ON</c> pass variant.</summary>
+        static bool ActiveSubShaderOffersInstancing(Shader shader, ShaderDeclarations decl)
+        {
+            if (!decl.SubShadersKnown || decl.SubShaders.Count == 0) return false;
+            var sub = shader.ActiveSubShader(null, null);
+            if (sub == null)
+            {
+                var first = decl.SubShaders[0];
+                if (first.Lod != null
+                    || !ShaderDeclarations.RunsUnder(ShaderDeclarations.Tag(first.Tags, "RenderPipeline"), Shader.globalRenderPipeline))
+                    return false;
+                sub = first;
+            }
+            foreach (var sets in sub.KeywordSets)
+                if (ShaderDeclarations.Offers(sets, ShaderDeclarations.InstancingKeyword))
+                    return true;
+            return false;
         }
 
         static void BindInstancedMaterial(Material material, RenderTexture heightmap, RenderTexture normalmap, Vector4 recipSize, Vector4 hmScale)
@@ -804,7 +848,11 @@ namespace UnityEngine
             m_BoundHeightmap = null;
             m_BoundNormalmap = null;
             m_BoundInstancedStamp = -1;
+            m_BoundPassesInstanced = false;
+            m_BoundBaseInstanced = false;
             m_CheckedInstancedStamp = -1;
+            m_CheckedRenderPipeline = null;
+            m_CheckedLodEpoch = -1;
             m_PassesInstanced = false;
             m_BaseInstanced = false;
             if (m_Holes != null) DestroyImmediate(m_Holes);

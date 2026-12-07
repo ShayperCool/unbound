@@ -1589,8 +1589,7 @@ namespace Unbound.Runtime
                                 merged = baseLights;
                             else
                             {
-                                merged = new Dictionary<int, object>(baseLights.Count + item.Properties.Count);
-                                foreach (var p in baseLights) merged[p.Key] = p.Value;
+                                merged = DrawPropertyPool.Copy(baseLights);
                                 foreach (var p in item.Properties) merged[p.Key] = p.Value;
                                 if (block != null)
                                     foreach (int id in s_PerObjectLightIds)

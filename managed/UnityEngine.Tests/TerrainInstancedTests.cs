@@ -18,26 +18,36 @@ namespace UnityEngine.Tests
     public class TerrainInstancedTests : IDisposable
     {
         readonly Dictionary<string, string> m_Shaders = new Dictionary<string, string>();
+        readonly Dictionary<string, string> m_PassInfos = new Dictionary<string, string>();
         readonly List<Object> m_Objects = new List<Object>();
         readonly Func<string, string, string> m_PrevCall;
         readonly int? m_PrevFrame;
+        readonly Func<string, string> m_PrevPassCall;
+        readonly string m_PrevPipeline;
 
         public TerrainInstancedTests()
         {
             m_PrevCall = ShaderDeclarations.s_CallForTests;
             m_PrevFrame = ShaderDeclarations.s_FrameForTests;
+            m_PrevPassCall = ShaderPassInfo.s_CallForTests;
+            m_PrevPipeline = Shader.globalRenderPipeline;
             ShaderDeclarations.ResetForTests();
+            ShaderPassInfo.ResetForTests();
             ShaderDeclarations.s_FrameForTests = 1;
             ShaderDeclarations.s_CallForTests = Call;
+            ShaderPassInfo.s_CallForTests = CallPassInfo;
         }
 
         public void Dispose()
         {
             foreach (var o in m_Objects)
                 if (o != null) Object.DestroyImmediate(o);
+            Shader.globalRenderPipeline = m_PrevPipeline;
             ShaderDeclarations.s_CallForTests = m_PrevCall;
             ShaderDeclarations.s_FrameForTests = m_PrevFrame;
             ShaderDeclarations.ResetForTests();
+            ShaderPassInfo.ResetForTests();
+            ShaderPassInfo.s_CallForTests = m_PrevPassCall;
         }
 
         string Call(string method, string request)
@@ -48,14 +58,28 @@ namespace UnityEngine.Tests
                 : "{\"found\":false,\"subshaders_known\":false,\"keywords_known\":false,\"transient\":false,\"reason\":\"\",\"subshaders\":[],\"keywords\":[]}";
         }
 
+        string CallPassInfo(string name)
+        {
+            return m_PassInfos.TryGetValue(name, out var json)
+                ? json
+                : "{\"shader\":\"\",\"found\":false,\"tags\":{},\"passes\":[]}";
+        }
+
         void RegisterShader(string name, bool supportsInstancing, bool transient = false)
         {
             string sets = supportsInstancing ? "[[\"\",\"INSTANCING_ON\"]]" : "[]";
             m_Shaders[name] = "{\"found\":true,\"subshaders_known\":" + (!transient ? "true" : "false")
                 + ",\"keywords_known\":true,\"transient\":" + (transient ? "true" : "false") + ",\"reason\":\"\","
-                + "\"subshaders\":[{\"tags\":[],\"passes\":[{\"name\":\"ForwardLit\",\"tags\":[],\"instancing\":"
+                + "\"subshaders\":[{\"lod\":100,\"runs\":true,\"tags\":[],\"passes\":[{\"name\":\"ForwardLit\",\"tags\":[],\"instancing\":"
                 + (supportsInstancing ? "true" : "false")
                 + ",\"keyword_sets\":" + sets + "}]}],\"keywords\":[]}";
+        }
+
+        void RegisterDependencies(string shaderName, string baseMapShaderName)
+        {
+            m_PassInfos[shaderName] = "{\"shader\":\"" + shaderName + "\",\"found\":true,\"tags\":{},\"dependencies\":{\"BaseMapShader\":\""
+                + baseMapShaderName + "\",\"BaseMapGenShader\":\"" + baseMapShaderName
+                + "\"},\"passes\":[{\"name\":\"ForwardLit\",\"tags\":{}}]}";
         }
 
         (Terrain Terrain, TerrainData Data, Camera Camera) MakeScene(string shaderName, bool supportsInstancing, int resolution = 33)
@@ -212,6 +236,119 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void PartialTransientResolutionBindsNewlyInstancedBaseAndPassMaterials()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string splatName = "Test/TerrainMixedSplat";
+            const string baseName = "Test/TerrainMixedBase";
+            var baseShader = ShaderUtil.CreateShaderAsset(
+                $"Shader \"{baseName}\" {{ Properties {{ _TerrainHeightmapTexture(\"\", 2D) = \"\" {{}} _TerrainNormalmapTexture(\"\", 2D) = \"\" {{}} _TerrainHeightmapRecipSize(\"\", Vector) = (0,0,0,0) _TerrainHeightmapScale(\"\", Vector) = (0,0,0,0) }} SubShader {{ Pass {{ }} }} }}");
+            m_Objects.Add(baseShader);
+            RegisterDependencies(splatName, baseName);
+
+            // Case 1: splat shader resolves on frame 1 while base-map shader is transient.
+            RegisterShader(splatName, supportsInstancing: true, transient: false);
+            RegisterShader(baseName, supportsInstancing: false, transient: true);
+            var (terrain, data, camera) = MakeScene(splatName, supportsInstancing: true, resolution: 33);
+            terrain.drawInstanced = true;
+            terrain.basemapDistance = 0f;
+
+            var draws = new List<FrameBuilder.DrawItem>();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            var baseMat = terrain.Renderer.BaseMaterialForTest;
+            Assert.NotNull(baseMat);
+            Assert.Same(data.heightmapTexture, terrain.Renderer.PassesForTest[0].GetTexture("_TerrainHeightmapTexture"));
+            Assert.Null(baseMat.GetTexture("_TerrainHeightmapTexture"));
+            Assert.All(draws, d => Assert.False(d.Setup.HasValue));
+
+            // Frame 2: base-map shader resolves with INSTANCING_ON; m_BaseMaterial must now be bound.
+            RegisterShader(baseName, supportsInstancing: true, transient: false);
+            ShaderDeclarations.s_FrameForTests = 2;
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => Assert.True(d.Setup.HasValue));
+            Assert.Same(data.heightmapTexture, baseMat.GetTexture("_TerrainHeightmapTexture"));
+            Assert.Same(terrain.normalmapTexture, baseMat.GetTexture("_TerrainNormalmapTexture"));
+            Assert.Equal(1f / 33f, baseMat.GetVector("_TerrainHeightmapRecipSize").x, 5);
+            Assert.True(baseMat.GetVector("_TerrainHeightmapScale").y > 0f);
+
+            // Case 2: base-map shader resolves on frame 1 while splat shader is transient.
+            const string splatName2 = "Test/TerrainMixedSplat2";
+            const string baseName2 = "Test/TerrainMixedBase2";
+            var baseShader2 = ShaderUtil.CreateShaderAsset(
+                $"Shader \"{baseName2}\" {{ Properties {{ _TerrainHeightmapTexture(\"\", 2D) = \"\" {{}} _TerrainNormalmapTexture(\"\", 2D) = \"\" {{}} _TerrainHeightmapRecipSize(\"\", Vector) = (0,0,0,0) _TerrainHeightmapScale(\"\", Vector) = (0,0,0,0) }} SubShader {{ Pass {{ }} }} }}");
+            m_Objects.Add(baseShader2);
+            RegisterDependencies(splatName2, baseName2);
+            RegisterShader(baseName2, supportsInstancing: true, transient: false);
+            var (terrain2, data2, camera2) = MakeScene(splatName2, supportsInstancing: false, resolution: 33);
+            RegisterShader(splatName2, supportsInstancing: false, transient: true);
+            ShaderDeclarations.ResetForTests();
+            ShaderDeclarations.s_FrameForTests = 1;
+            terrain2.drawInstanced = true;
+            terrain2.basemapDistance = 1000f;
+
+            draws.Clear();
+            terrain2.Renderer.CollectDraws(MakeCameraContext(camera2), draws);
+            Assert.NotNull(terrain2.Renderer.BaseMaterialForTest);
+            Assert.Same(data2.heightmapTexture, terrain2.Renderer.BaseMaterialForTest.GetTexture("_TerrainHeightmapTexture"));
+            Assert.Null(terrain2.Renderer.PassesForTest[0].GetTexture("_TerrainHeightmapTexture"));
+            Assert.All(draws, d => Assert.False(d.Setup.HasValue));
+
+            RegisterShader(splatName2, supportsInstancing: true, transient: false);
+            ShaderDeclarations.s_FrameForTests = 2;
+            draws.Clear();
+            terrain2.Renderer.CollectDraws(MakeCameraContext(camera2), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => Assert.True(d.Setup.HasValue));
+            Assert.Same(data2.heightmapTexture, terrain2.Renderer.PassesForTest[0].GetTexture("_TerrainHeightmapTexture"));
+            Assert.Same(terrain2.normalmapTexture, terrain2.Renderer.PassesForTest[0].GetTexture("_TerrainNormalmapTexture"));
+        }
+
+        [Fact]
+        public void FallbackOrInactiveSubShaderWithInstancingDoesNotEnableInstancing()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string fallbackName = "Test/TerrainNonInstWithInstFallback";
+            var (terrain, data, camera) = MakeScene(fallbackName, supportsInstancing: false, resolution: 33);
+            // SubShader 0 (active under UniversalPipeline, LOD 200) has no INSTANCING_ON;
+            // SubShader 1 (Fallback / alternative pipeline, LOD 100) offers INSTANCING_ON.
+            m_Shaders[fallbackName] = "{\"found\":true,\"subshaders_known\":true,\"keywords_known\":true,\"transient\":false,\"reason\":\"\","
+                + "\"subshaders\":["
+                + "{\"lod\":200,\"runs\":true,\"tags\":[[\"RenderPipeline\",\"UniversalPipeline\"]],\"passes\":[{\"name\":\"Custom\",\"tags\":[],\"instancing\":false,\"keyword_sets\":[]}]},"
+                + "{\"lod\":100,\"runs\":true,\"tags\":[],\"passes\":[{\"name\":\"FallbackLit\",\"tags\":[],\"instancing\":true,\"keyword_sets\":[[\"\",\"INSTANCING_ON\"]]}]}"
+                + "],\"keywords\":[]}";
+            ShaderDeclarations.ResetForTests();
+            Shader.globalRenderPipeline = "UniversalPipeline";
+            terrain.drawInstanced = true;
+
+            var draws = new List<FrameBuilder.DrawItem>();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => { Assert.False(d.Setup.HasValue); Assert.Null(d.Properties); });
+
+            // Switching globalRenderPipeline to built-in ("") skips the URP SubShader and activates the instanced SubShader.
+            Shader.globalRenderPipeline = "";
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => Assert.True(d.Setup.HasValue));
+            Assert.Same(data.heightmapTexture, terrain.Renderer.PassesForTest[0].GetTexture("_TerrainHeightmapTexture"));
+
+            // Switching back to URP and capping shader.maximumLOD below 200 also activates SubShader 1 (LOD 100).
+            Shader.globalRenderPipeline = "UniversalPipeline";
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.All(draws, d => Assert.False(d.Setup.HasValue));
+
+            terrain.materialTemplate.shader.maximumLOD = 150;
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => Assert.True(d.Setup.HasValue));
+        }
+
+        [Fact]
         public void ShaderWithoutInstancingFallsBackToMeshPatches()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
@@ -287,6 +424,27 @@ namespace UnityEngine.Tests
                 Assert.True(draws[i].Properties.TryGetValue(patchId, out var rawPatch));
                 Assert.Equal(expectedPatches[i], (Vector4)rawPatch);
                 Assert.Equal(customLightData, (Vector4)draws[i].Properties[lightDataId]);
+            }
+
+            // Inside a DrawPropertyPool scope, repeated calls reuse pooled dictionaries without allocating new ones.
+            var firstPassDicts = new Dictionary<int, object>[draws.Count];
+            using (DrawPropertyPool.Begin())
+            {
+                draws.Clear();
+                terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+                FrameBuilder.ApplyPerObjectLights(culling, draws, mainLight: -1, lightmaps: false);
+                for (int i = 0; i < draws.Count; i++) firstPassDicts[i] = draws[i].Properties;
+            }
+            using (DrawPropertyPool.Begin())
+            {
+                draws.Clear();
+                terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+                FrameBuilder.ApplyPerObjectLights(culling, draws, mainLight: -1, lightmaps: false);
+                for (int i = 0; i < draws.Count; i++)
+                {
+                    Assert.Same(firstPassDicts[i], draws[i].Properties);
+                    Assert.Equal(expectedPatches[i], (Vector4)draws[i].Properties[patchId]);
+                }
             }
         }
     }
