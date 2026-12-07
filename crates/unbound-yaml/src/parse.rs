@@ -28,6 +28,19 @@ impl Line<'_> {
                 || self.text.starts_with("---\t")
                 || tag_manager_header(self.text).is_some())
     }
+
+    fn is_document_end(&self) -> bool {
+        self.indent == 0
+            && match self.text.strip_prefix("...") {
+                Some("") => true,
+                Some(rest) => {
+                    let after_ws = rest.trim_start_matches([' ', '\t']);
+                    after_ws.len() < rest.len()
+                        && (after_ws.is_empty() || after_ws.starts_with('#'))
+                }
+                None => false,
+            }
+    }
 }
 
 /// Unity recognizes a serialized class and object ID at the start of a tagged header.
@@ -151,7 +164,7 @@ impl<'a> Parser<'a> {
         let Some(line) = self.peek_content() else {
             return Ok(Value::Null);
         };
-        if line.indent < min_indent {
+        if line.indent < min_indent || line.is_document_end() {
             return Ok(Value::Null);
         }
         if line.text.starts_with('{') || line.text.starts_with('[') {
@@ -169,8 +182,8 @@ impl<'a> Parser<'a> {
     fn parse_map(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
         while let Some(line) = self.peek_content() {
-            if self.tag_manager_lines.is_some()
-                && (line.is_document_marker() || (line.indent == 0 && line.text == "..."))
+            if line.is_document_end()
+                || (self.tag_manager_lines.is_some() && line.is_document_marker())
             {
                 break;
             }
@@ -201,7 +214,10 @@ impl<'a> Parser<'a> {
             let tabbed_list = tag_list
                 && physical.and_then(|raw| raw.as_bytes().get(value_start)) == Some(&b'\t');
             let rest = raw_value.trim_start();
-            if tag_list && (tabbed_list || rest.is_empty()) && self.discard_body_at_list_comment(indent) {
+            if tag_list
+                && (tabbed_list || rest.is_empty())
+                && self.discard_body_at_list_comment(indent)
+            {
                 map.0.push((key, Value::Seq(Vec::new())));
                 break;
             }
@@ -241,7 +257,11 @@ impl<'a> Parser<'a> {
             .iter()
             .find(|next| !next.is_blank())
             .is_some_and(|next| next.indent == indent && next.comment);
-        if !comment || !self.peek_content().is_some_and(|next| next.indent == indent && next.is_seq_item()) {
+        if !comment
+            || !self
+                .peek_content()
+                .is_some_and(|next| next.indent == indent && next.is_seq_item())
+        {
             return false;
         }
         self.discard_body_lines(indent);
@@ -250,8 +270,10 @@ impl<'a> Parser<'a> {
 
     fn discard_body_lines(&mut self, indent: usize) {
         // Leave the next document available to the enclosing reader.
-        while self.lines.get(self.pos).is_some_and(|next|
-            next.is_blank() || next.comment || next.indent >= indent)
+        while self
+            .lines
+            .get(self.pos)
+            .is_some_and(|next| next.is_blank() || next.comment || next.indent >= indent)
         {
             self.pos += 1;
         }
@@ -285,7 +307,9 @@ impl<'a> Parser<'a> {
             let compact_item = content == "-" || content.starts_with("- ");
             if matches!(kind, SequenceKind::Names | SequenceKind::RenderingLayers)
                 && content.is_empty()
-                && self.tag_manager_lines.as_ref()
+                && self
+                    .tag_manager_lines
+                    .as_ref()
                     .is_some_and(|lines| &lines[self.pos][line.indent..] == "-")
             {
                 self.discard_tag_manager_body();
@@ -464,7 +488,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn discard_tabbed_block_body(&mut self, sequence_indent: usize, column: usize) -> TabbedBlockEnd {
+    fn discard_tabbed_block_body(
+        &mut self,
+        sequence_indent: usize,
+        column: usize,
+    ) -> TabbedBlockEnd {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let mut body_indent = None;
         while let Some(next) = self.lines.get(self.pos) {
@@ -552,7 +580,12 @@ impl<'a> Parser<'a> {
                 let physical = self.tag_manager_lines.as_deref();
                 let typed_item = matches!(
                     sequence,
-                    Some((_, SequenceKind::Names | SequenceKind::RenderingLayers | SequenceKind::SortingLayers))
+                    Some((
+                        _,
+                        SequenceKind::Names
+                            | SequenceKind::RenderingLayers
+                            | SequenceKind::SortingLayers
+                    ))
                 );
                 let mut text = self.physical_suffix(rest).to_owned();
                 loop {
@@ -616,10 +649,7 @@ impl<'a> Parser<'a> {
                 let (value, _) = self.parse_quoted_value(self.physical_suffix(rest), number)?;
                 Ok(Value::Scalar(value))
             }
-            _ if self.tag_manager_lines.is_some()
-                && sequence.is_some()
-                && rest.contains(":\t") =>
-            {
+            _ if self.tag_manager_lines.is_some() && sequence.is_some() && rest.contains(":\t") => {
                 Ok(Value::Null)
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
@@ -731,7 +761,10 @@ fn scalar_or_null(text: String, literal_strings: bool) -> Value {
 }
 
 fn is_tag_manager_list(key: &str) -> bool {
-    matches!(key, "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers")
+    matches!(
+        key,
+        "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers"
+    )
 }
 
 /// A decoded key and the slice immediately after its separator. The value's leading whitespace
@@ -1232,7 +1265,9 @@ impl Flow<'_> {
                             continue;
                         }
                         None => bail!("unterminated flow sequence"),
-                        Some(b) if self.literal_strings && !matches!(b, b'{' | b'[' | b'\'' | b'"') => {
+                        Some(b)
+                            if self.literal_strings && !matches!(b, b'{' | b'[' | b'\'' | b'"') =>
+                        {
                             let start = self.pos;
                             self.skip_plain(false);
                             if self.pos == start {
@@ -1241,7 +1276,11 @@ impl Flow<'_> {
                             let plain = &self.text[start..self.pos];
                             let terminal = self.chars.get(self.pos) == Some(&b']');
                             let count = items.len();
-                            read_tag_manager_flow_names(plain, &mut items, !(terminal && implicit_items));
+                            read_tag_manager_flow_names(
+                                plain,
+                                &mut items,
+                                !(terminal && implicit_items),
+                            );
                             implicit_items |= items.len() - count > 1;
                         }
                         _ => {
@@ -1288,9 +1327,14 @@ impl Flow<'_> {
             match byte {
                 b',' | b'}' | b']' => break,
                 b':' if self.literal_strings && key => break,
-                b':' if !self.literal_strings && matches!(
-                    self.chars.get(self.pos + 1), None | Some(b' ' | b',' | b'}' | b']')
-                ) => break,
+                b':' if !self.literal_strings
+                    && matches!(
+                        self.chars.get(self.pos + 1),
+                        None | Some(b' ' | b',' | b'}' | b']')
+                    ) =>
+                {
+                    break;
+                }
                 _ => self.pos += 1,
             }
         }
@@ -1299,7 +1343,11 @@ impl Flow<'_> {
 
 fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>, keep_invalid_slot: bool) {
     let mut name = String::new();
-    for line in plain.trim_end_matches([' ', '\t', '\n']).split('\n').map(str::trim) {
+    for line in plain
+        .trim_end_matches([' ', '\t', '\n'])
+        .split('\n')
+        .map(str::trim)
+    {
         if line.is_empty() || line.starts_with('#') {
             if !name.is_empty() {
                 items.push(Value::Scalar(std::mem::take(&mut name)));

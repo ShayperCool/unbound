@@ -277,9 +277,17 @@ fn tag_manager_continues_the_plain_item_after_a_quote() {
 fn tag_manager_flow_names_keep_apostrophes_and_quoted_padding() {
     let text = "--- !u!78 &1\nTagManager:\n  m_RenderingLayers: [Default, Designer's Layer, \"Before  \n    After\"] # note\n";
     let documents = super::parse_documents_with(text, true).unwrap();
-    let names = documents[0].body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
+    let names = documents[0]
+        .body
+        .get("m_RenderingLayers")
+        .unwrap()
+        .as_seq()
+        .unwrap();
     assert_eq!(
-        names.iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>(),
+        names
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["Default", "Designer's Layer", "Before   After"]
     );
 }
@@ -291,12 +299,17 @@ fn tag_manager_flow_distinguishes_plain_folding_from_standalone_names() {
     let body = &documents[0].body;
     let names = body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
     assert_eq!(
-        names.iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>(),
+        names
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["Default", "# note", "Plain Wrapped", "Left #literal"]
     );
     assert_eq!(
         body.get("m_SortingLayers").unwrap().as_seq().unwrap()[1]
-            .get("name").unwrap().as_str(),
+            .get("name")
+            .unwrap()
+            .as_str(),
         Some("Main")
     );
 }
@@ -308,12 +321,20 @@ fn tag_manager_flow_recovers_empty_items_and_reads_tight_mapping_values() {
     let body = &documents[0].body;
     assert!(body.get("tags").unwrap().as_seq().unwrap().is_empty());
     assert_eq!(
-        body.get("m_RenderingLayers").unwrap().as_seq().unwrap().iter()
-            .map(|name| name.as_str().unwrap_or("")).collect::<Vec<_>>(),
+        body.get("m_RenderingLayers")
+            .unwrap()
+            .as_seq()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
         ["Default", "", "Plain", ""]
     );
     assert_eq!(
-        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[1].get("name").unwrap().as_str(),
+        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[1]
+            .get("name")
+            .unwrap()
+            .as_str(),
         Some("Tight")
     );
 }
@@ -333,7 +354,10 @@ fn tag_manager_recovers_discarded_lists_at_the_measured_boundary() {
         let body = &documents[0].body;
         assert!(body.get("tags").unwrap().as_seq().unwrap().is_empty());
         assert_eq!(body.get("m_RenderingLayers").is_some(), retains_rendering);
-        assert_eq!(documents[1].body.get("tags").unwrap().as_seq().unwrap()[0].as_str(), Some("Following"));
+        assert_eq!(
+            documents[1].body.get("tags").unwrap().as_seq().unwrap()[0].as_str(),
+            Some("Following")
+        );
     }
 }
 
@@ -348,7 +372,10 @@ fn tag_manager_block_tabs_distinguish_names_and_sorting_entries() {
     let sorting = &body.get("m_SortingLayers").and_then(Value::as_seq).unwrap()[1];
     assert_eq!(sorting.get("name").and_then(Value::as_str), Some("Next"));
     assert_eq!(sorting.get("uniqueID").and_then(Value::as_i64), Some(42));
-    let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
     assert_eq!(rendering[1].as_str(), Some("CustomDraw"));
 }
 
@@ -413,7 +440,10 @@ fn tag_manager_tabbed_block_scalar_discards_its_body() {
     );
     let documents = super::parse_documents_with(text, true).unwrap();
     let body = &documents[0].body;
-    let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
     assert_eq!(rendering[1..3], [Value::Null, Value::Null]);
     assert_eq!(rendering[3].as_str(), Some("Tail"));
     let tags = body.get("tags").and_then(Value::as_seq).unwrap();
@@ -445,10 +475,17 @@ fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
         let body = &documents[0].body;
-        let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
         let empty_slots = 3 + usize::from(extra_slot);
         assert_eq!(rendering.len(), 1 + empty_slots + usize::from(keeps_tail));
-        assert!(rendering[1..=empty_slots].iter().all(|value| *value == Value::Null));
+        assert!(
+            rendering[1..=empty_slots]
+                .iter()
+                .all(|value| *value == Value::Null)
+        );
         if keeps_tail {
             assert_eq!(rendering.last().and_then(Value::as_str), Some("Tail"));
         }
@@ -471,8 +508,16 @@ fn tag_manager_tabbed_block_counts_quoted_and_terminal_delimiters() {
             "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - {header}\n    Body\n  - Tail\n",
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
-        let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
-        assert!(rendering[1..=slots].iter().all(|value| *value == Value::Null));
+        let rendering = documents[0]
+            .body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert!(
+            rendering[1..=slots]
+                .iter()
+                .all(|value| *value == Value::Null)
+        );
         assert_eq!(rendering.len(), 1 + slots + usize::from(keeps_tail));
     }
 }
@@ -490,7 +535,11 @@ fn tag_manager_tabbed_block_can_resume_at_consecutive_outdented_items() {
             quote = quote,
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
-        let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        let rendering = documents[0]
+            .body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
         assert_eq!(rendering[1], Value::Null);
         assert_eq!(rendering[2].as_str(), Some("First extra"));
         assert_eq!(rendering[3].as_str(), Some("Second extra"));
@@ -627,7 +676,11 @@ fn tag_manager_typed_flow_recovery_preserves_the_next_document() {
         assert_eq!(rendering[0].as_str(), Some("Default"));
         assert_eq!(rendering[1..], [Value::Null, Value::Null]);
         assert!(body.get("tags").is_none());
-        let tags = documents[1].body.get("tags").and_then(Value::as_seq).unwrap();
+        let tags = documents[1]
+            .body
+            .get("tags")
+            .and_then(Value::as_seq)
+            .unwrap();
         assert_eq!(tags[0].as_str(), Some("Following"));
     }
 }
@@ -882,7 +935,11 @@ fn tag_manager_tabbed_block_blank_slot_requires_a_line_break() {
             "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - | # Marker:\tcomment\n    Body{end}",
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
-        let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        let rendering = documents[0]
+            .body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
         assert_eq!(rendering.len(), slot_count);
     }
 }
@@ -890,17 +947,31 @@ fn tag_manager_tabbed_block_blank_slot_requires_a_line_break() {
 #[test]
 fn tag_manager_sorting_collections_read_values_in_source_order() {
     for (items, expected) in [
-        ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),
-        ("{first: {name: Other, uniqueID: 77}, unused: [One, Two], last: {name: Tail}}",
-            vec![("Default", 0), ("Other", 77), ("", 1), ("Tail", 1)]),
+        (
+            "{name: Custom, uniqueID: 42, locked: 0}",
+            vec![("Default", 0), ("", 1), ("", 1)],
+        ),
+        (
+            "{first: {name: Other, uniqueID: 77}, unused: [One, Two], last: {name: Tail}}",
+            vec![("Default", 0), ("Other", 77), ("", 1), ("Tail", 1)],
+        ),
     ] {
         let text = format!("--- !u!78 &1\nTagManager:\n  m_SortingLayers: {items}\n");
         let documents = super::parse_documents_with(&text, true).unwrap();
-        let layers = documents[0].body.get("m_SortingLayers").and_then(Value::as_seq).unwrap();
-        let layers: Vec<_> = layers.iter().map(|layer| (
-            layer.get("name").and_then(Value::as_str).unwrap(),
-            layer.get("uniqueID").and_then(Value::as_i64).unwrap(),
-        )).collect();
+        let layers = documents[0]
+            .body
+            .get("m_SortingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.get("name").and_then(Value::as_str).unwrap(),
+                    layer.get("uniqueID").and_then(Value::as_i64).unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(layers, expected);
     }
 }
@@ -957,15 +1028,35 @@ fn tag_manager_block_collections_stop_at_the_measured_breaks() {
 #[test]
 fn tag_manager_flow_mapping_items_do_not_erase_following_names() {
     for (flow, expected) in [
-        ("[Default, {name: [Wrong]}, After]", vec!["Default", "", "After"]),
+        (
+            "[Default, {name: [Wrong]}, After]",
+            vec!["Default", "", "After"],
+        ),
         ("[Default, A:  B, After]", vec!["Default", "", "After"]),
-        ("[Default,\n    # note\n    Custom, A:\tB]", vec!["Default", "# note", "Custom"]),
-        ("[Default,\n    # note\n    Custom, A:\tB, After]", vec!["Default", "# note", "Custom", "", "After"]),
+        (
+            "[Default,\n    # note\n    Custom, A:\tB]",
+            vec!["Default", "# note", "Custom"],
+        ),
+        (
+            "[Default,\n    # note\n    Custom, A:\tB, After]",
+            vec!["Default", "# note", "Custom", "", "After"],
+        ),
     ] {
         let text = format!("--- !u!78 &1\nTagManager:\n  m_RenderingLayers: {flow}\n");
         let documents = super::parse_documents_with(&text, true).unwrap();
-        let names = documents[0].body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
-        assert_eq!(names.iter().map(|name| name.as_str().unwrap_or("")).collect::<Vec<_>>(), expected);
+        let names = documents[0]
+            .body
+            .get("m_RenderingLayers")
+            .unwrap()
+            .as_seq()
+            .unwrap();
+        assert_eq!(
+            names
+                .iter()
+                .map(|name| name.as_str().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 }
 
@@ -980,4 +1071,72 @@ fn reads_multiline_double_quoted_and_blank_lines() {
     assert_eq!(value.get("b").unwrap().as_str(), Some("x\ny"));
     assert_eq!(value.get("c").unwrap().as_str(), Some("line1\nline2\n"));
     assert_eq!(value.get("d").unwrap().as_i64(), Some(1));
+}
+
+#[test]
+fn document_end_marker_ends_meta_and_preserves_multi_document_streams() {
+    let meta = "fileFormatVersion: 2\nguid: d2fe5546f775c47d2820aa5e8a715f53\nMonoImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  defaultReferences: []\n  executionOrder: 0\n  userData: ''\n  assetBundleName: ''\n  assetBundleVariant: ''\n...\n";
+    let value = parse_value(meta).unwrap();
+    assert_eq!(
+        value.get("guid").unwrap().as_guid().unwrap().to_string(),
+        "d2fe5546f775c47d2820aa5e8a715f53"
+    );
+    assert_eq!(
+        value.path("MonoImporter.executionOrder").unwrap().as_i64(),
+        Some(0)
+    );
+
+    // Trailing whitespace and comments on the document-end line, plus trailing content after it.
+    let with_comment = "a: 1\nb: 2\n...   # end of document\nignored: 3\n";
+    let v = parse_value(with_comment).unwrap();
+    assert_eq!(v.get("a").unwrap().as_i64(), Some(1));
+    assert_eq!(v.get("b").unwrap().as_i64(), Some(2));
+    assert!(v.get("ignored").is_none());
+
+    let with_tab_comment = "a: 1\n...\t# tab comment\n";
+    assert_eq!(
+        parse_value(with_tab_comment)
+            .unwrap()
+            .get("a")
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+
+    // A document containing only `...` parses as Null.
+    assert_eq!(parse_value("...\n").unwrap(), Value::Null);
+
+    // Multi-document `---` stream with `...` markers between and after documents.
+    let stream = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: First\n... # doc 1 end\n# inter-document note\n--- !u!4 &20\nTransform:\n  m_LocalPosition: {x: 1, y: 2, z: 3}\n...\n";
+    let docs = parse_documents(stream).unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0].body.get("m_Name").unwrap().as_str(), Some("First"));
+    assert_eq!(
+        docs[1].body.path("m_LocalPosition.y").unwrap().as_f64(),
+        Some(2.0)
+    );
+}
+
+#[test]
+fn document_end_marker_edge_cases_in_scalars_and_invalid_lines() {
+    // `...` inside quoted scalars, inline plain values, and indented block scalars is content.
+    let text = "plain: ...\ndouble: \"...\"\nsingle: '...'\nquoted_multi: \"line1\n  ...\n  line2\"\nblock: |\n  before\n  ...\n  after\nafter: ok\n...\n";
+    let v = parse_value(text).unwrap();
+    assert_eq!(v.get("plain").unwrap().as_str(), Some("..."));
+    assert_eq!(v.get("double").unwrap().as_str(), Some("..."));
+    assert_eq!(v.get("single").unwrap().as_str(), Some("..."));
+    assert_eq!(
+        v.get("quoted_multi").unwrap().as_str(),
+        Some("line1 ... line2")
+    );
+    assert_eq!(
+        v.get("block").unwrap().as_str(),
+        Some("before\n...\nafter\n")
+    );
+    assert_eq!(v.get("after").unwrap().as_str(), Some("ok"));
+
+    // Non-marker lines starting with `...` at column 0 are still rejected as invalid map entries.
+    assert!(parse_value("a: 1\n...foo\n").is_err());
+    assert!(parse_value("a: 1\n...#notcomment\n").is_err());
+    assert!(parse_value("a: 1\n... trailing\n").is_err());
 }
