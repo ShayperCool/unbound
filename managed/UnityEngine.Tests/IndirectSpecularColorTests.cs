@@ -503,11 +503,14 @@ namespace Unbound.Tests
                 Assert.True(probe.HasValue);
                 Assert.Equal(0.18f, probe.Value[0, 0], 4);
 
-                // Control: a genuine read error still logs a warning and does not upgrade.
+                // Control: a genuine read error still logs a single warning and does not retry or upgrade.
+                called.Clear();
                 var broken = new ObjectRef(112000009, "9dfd416195111dc46b09456ce5d2d7d8", 2);
                 var resolvedBroken = RenderSettings.ReadLightingData(broken, state.ResolverOf(legacy), firstScene: false);
                 Assert.Equal(broken, resolvedBroken);
-                Assert.Contains(logs, l => l.Contains("corrupt lighting data"));
+                Assert.Single(called);
+                Assert.Single(logs);
+                Assert.Contains("corrupt lighting data", logs[0]);
             }
             finally
             {

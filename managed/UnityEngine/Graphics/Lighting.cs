@@ -868,9 +868,11 @@ namespace UnityEngine
             if (firstScene) LightmapSettings.Reset();
             BindBakedSkybox(file, reference, null);
             bool loaded = false;
+            bool attempted = false;
             bool canRead = Native.IsReady || s_ReadLightingDataForTests != null;
             if (!reference.IsNull && reference.Guid != null && canRead)
             {
+                attempted = true;
                 if (TryReadLightingData(reference, file, scene, out ambient, out sky, out bool missing))
                     loaded = true;
                 else if (missing)
@@ -882,9 +884,12 @@ namespace UnityEngine
                     Unbound.Runtime.Stubs.Ignored("A scene without lighting data",
                         "has a zero ambient probe and a black default reflection, as measured in the Unity 6000.0.71f1 Editor; this project's release is not measured (releases before Unity 6 bake both by default, and Unity 6 gives an earlier release's default scene its built-in lighting data)");
                 else if (EarlierDefaultEnvironment(owner.Body, file))
+                {
                     reference = s_BuiltinLightingData;
+                    attempted = false;
+                }
             }
-            if (!loaded && !reference.IsNull && reference.Guid != null && canRead)
+            if (!loaded && !attempted && !reference.IsNull && reference.Guid != null && canRead)
                 TryReadLightingData(reference, file, scene, out ambient, out sky, out _);
             SetBakedEnvironment(owner, ambient, sky);
             return reference;
