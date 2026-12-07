@@ -15,7 +15,7 @@ namespace Unbound.Box3D
         const string Library = "unbound_physx";
 
         /// <summary>The shim version this binding was written for.</summary>
-        internal const int Version = 26;
+        internal const int Version = 27;
 
         // The per-body accessors called every step are constant time, never block and never call
         // back into managed code: they skip the GC transition ([SuppressGCTransition]).
@@ -259,7 +259,19 @@ namespace Unbound.Box3D
         [LibraryImport(Library), SuppressGCTransition] internal static partial int ua3_body_is_valid(ulong body);
         [LibraryImport(Library)] internal static partial void ua3_body_set_type(ulong body, int type);
         /// <summary>The pose and linear velocity of <paramref name="count"/> bodies.</summary>
+        /// <summary>Batch body pose update reading directly from a pinned TransformHierarchyHeader SoA slab.</summary>
+        [StructLayout(LayoutKind.Sequential)]
+        internal unsafe struct SoaBodySync
+        {
+            internal ulong Actor;
+            internal Vector3* WorldPos;
+            internal Quaternion* WorldRot;
+            internal int Slot;
+            internal int Flags; // 1 = setGlobalPose, 2 = setKinematicTarget
+        }
+
         [LibraryImport(Library)] internal static partial void ua3_bodies_state(ulong* bodies, int count, BodyState* output);
+        [LibraryImport(Library)] internal static partial void ua3_bodies_set_transforms_soa(SoaBodySync* entries, int count);
         [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_get_transform(ulong body, out Vector3 position, out Quaternion rotation);
         [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_set_transform(ulong body, Vector3 position, Quaternion rotation);
         [LibraryImport(Library)] internal static partial void ua3_body_publish_constraints(ulong body, int locks);

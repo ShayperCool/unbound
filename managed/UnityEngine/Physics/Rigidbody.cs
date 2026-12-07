@@ -258,6 +258,13 @@ namespace UnityEngine
 
         internal void ForgetMove() => m_HasMove = false;
 
+        internal void RecordMoveTarget(Vector3 position, Quaternion rotation)
+        {
+            m_HasMove = true;
+            m_MovePosition = position;
+            m_MoveRotation = rotation;
+        }
+
         void SetMoveTarget(Vector3 position, Quaternion rotation)
         {
             m_HasMove = true;

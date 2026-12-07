@@ -491,6 +491,20 @@ namespace Unbound.Runtime
             return true;
         }
 
+        /// <summary>Fast check whether <paramref name="shapeMatrix"/> equals <c>Matrix4x4.Scale(scale)</c>
+        /// (exact for a root collider whose frame matches its own transform) without inverting a 4x4 matrix.</summary>
+        static bool SameScaleShapeMatrix(in Matrix4x4 shapeMatrix, Vector3 scale)
+        {
+            const float eps = 1e-5f;
+            return Mathf.Abs(shapeMatrix.m00 - scale.x) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(shapeMatrix.m00), Mathf.Abs(scale.x)))
+                && Mathf.Abs(shapeMatrix.m11 - scale.y) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(shapeMatrix.m11), Mathf.Abs(scale.y)))
+                && Mathf.Abs(shapeMatrix.m22 - scale.z) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(shapeMatrix.m22), Mathf.Abs(scale.z)))
+                && Mathf.Abs(shapeMatrix.m10) <= eps && Mathf.Abs(shapeMatrix.m20) <= eps
+                && Mathf.Abs(shapeMatrix.m01) <= eps && Mathf.Abs(shapeMatrix.m21) <= eps
+                && Mathf.Abs(shapeMatrix.m02) <= eps && Mathf.Abs(shapeMatrix.m12) <= eps
+                && Mathf.Abs(shapeMatrix.m03) <= eps && Mathf.Abs(shapeMatrix.m13) <= eps && Mathf.Abs(shapeMatrix.m23) <= eps;
+        }
+
         static bool SamePose(Vector3 p1, Quaternion q1, Vector3 p2, Quaternion q2) =>
             p1 == p2 && Mathf.Abs(QuaternionMath.Dot(q1, q2)) > 1f - 1e-7f;
 
@@ -1195,11 +1209,38 @@ namespace Unbound.Runtime
                 using (Enter(s_Locals[i])) SyncCurrent();
         }
 
+        static B3.SoaBodySync[] s_SoaSyncBuffer = new B3.SoaBodySync[64];
+
+        static void FlushSoaSyncBatch(int count)
+        {
+            if (count <= 0) return;
+            fixed (B3.SoaBodySync* ptr = s_SoaSyncBuffer)
+                B3.ua3_bodies_set_transforms_soa(ptr, count);
+        }
+
+        static void EnqueueSoaSync(ref int count, ulong actor, TransformHierarchyHeader* header, int slot, int flags)
+        {
+            if (count == s_SoaSyncBuffer.Length)
+                Array.Resize(ref s_SoaSyncBuffer, s_SoaSyncBuffer.Length * 2);
+            s_SoaSyncBuffer[count++] = new B3.SoaBodySync
+            {
+                Actor = actor,
+                WorldPos = header->WorldPos,
+                WorldRot = header->WorldRot,
+                Slot = slot,
+                Flags = flags,
+            };
+        }
+
         /// <summary>The transform sync of the current physics scene.</summary>
         static void SyncCurrent()
         {
             if (s_World == 0) return;
             Flush();
+            Transform.SyncJobs();
+            TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
+
+            int batchCount = 0;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
@@ -1209,22 +1250,56 @@ namespace Unbound.Runtime
                 // ancestor never turns a later script move into a kinematic move.
                 long animatedSince = rb.m_AnimatedPhysicsSeen;
                 rb.m_AnimatedPhysicsSeen = AnimatedPhysicsWrites.s_LastStamp;
-                if (t.m_Version == rb.m_TransformVersion) continue;
-                rb.m_TransformVersion = t.m_Version;
-                var position = t.position;
-                var rotation = t.rotation;
+                var h = t.m_Header;
+                int ver = h != null ? h->Versions[t.m_Slot] : t.m_Version;
+                if (ver == rb.m_TransformVersion) continue;
+                rb.m_TransformVersion = ver;
+                Vector3 position;
+                Quaternion rotation;
+                if (h != null)
+                {
+                    if ((h->NodeFlags[t.m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                        t.EnsureWorld();
+                    h = t.m_Header;
+                    position = h->WorldPos[t.m_Slot];
+                    rotation = h->WorldRot[t.m_Slot];
+                }
+                else
+                {
+                    position = t.position;
+                    rotation = t.rotation;
+                }
                 if (SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation)) continue;
                 rb.m_SyncPosition = position;
                 rb.m_SyncRotation = rotation;
                 if (rb.m_IsKinematic && AnimatedPhysicsWrites.MovedSince(t, animatedSince))
                 {
-                    rb.MoveAnimated(position, rotation);
+                    if (h != null)
+                    {
+                        rb.RecordMoveTarget(position, QuaternionMath.Normalize(rotation));
+                        EnqueueSoaSync(ref batchCount, rb.m_Body, h, t.m_Slot, flags: 2);
+                    }
+                    else
+                    {
+                        rb.MoveAnimated(position, rotation);
+                    }
                     continue;
                 }
-                rb.Teleport(position, rotation);
+                if (h != null)
+                {
+                    if (rb.m_IsKinematic) rb.RecordMoveTarget(position, rotation);
+                    EnqueueSoaSync(ref batchCount, rb.m_Body, h, t.m_Slot, flags: rb.m_IsKinematic ? 3 : 1);
+                }
+                else
+                {
+                    rb.Teleport(position, rotation);
+                }
                 rb.m_PreviousPosition = rb.m_CurrentPosition = position;
                 rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
             }
+            FlushSoaSyncBatch(batchCount);
+
+            batchCount = 0;
             for (int i = 0; i < s_Colliders.Count; i++)
             {
                 var c = s_Colliders[i];
@@ -1238,8 +1313,10 @@ namespace Unbound.Runtime
                     UpdateMaterial(c);
                 if (c is TerrainCollider terrain) terrain.UpdateTreeMaterial();
                 var t = go.m_Transform;
-                if (t.m_Version == c.m_TransformVersion) continue;
-                c.m_TransformVersion = t.m_Version;
+                var h = t.m_Header;
+                int ver = h != null ? h->Versions[t.m_Slot] : t.m_Version;
+                if (ver == c.m_TransformVersion) continue;
+                c.m_TransformVersion = ver;
                 if (c is CharacterController controller)
                 {
                     controller.SyncFromTransform();
@@ -1252,6 +1329,8 @@ namespace Unbound.Runtime
                 if (art != null) rb = null;
                 if (!ReferenceEquals(rb, c.m_AttachedBody) || !ReferenceEquals(art, c.m_AttachedArticulation))
                 {
+                    FlushSoaSyncBatch(batchCount);
+                    batchCount = 0;
                     Rebuild(c, syncTransform: true);
                     continue;
                 }
@@ -1259,30 +1338,61 @@ namespace Unbound.Runtime
                 {
                     var frame = art.transform;
                     if (art.m_Link != 0 && !SameShapeMatrix(ToBodyMatrix(t, frame.position, frame.rotation), c.m_ShapeMatrix))
+                    {
+                        FlushSoaSyncBatch(batchCount);
+                        batchCount = 0;
                         Rebuild(c, syncTransform: true);
+                    }
                 }
                 else if (rb == null)
                 {
                     if (c.m_StaticBody == 0)
                     {
+                        FlushSoaSyncBatch(batchCount);
+                        batchCount = 0;
                         Rebuild(c, syncTransform: true);
                         continue;
+                    }
+                    if (h != null && t.m_Parent == null)
+                    {
+                        if ((h->NodeFlags[t.m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                            t.EnsureWorld();
+                        h = t.m_Header;
+                        if (SameScaleShapeMatrix(c.m_ShapeMatrix, h->LocalScale[t.m_Slot]))
+                        {
+                            EnqueueSoaSync(ref batchCount, c.m_StaticBody, h, t.m_Slot, flags: 1);
+                            continue;
+                        }
                     }
                     var position = t.position;
                     var rotation = t.rotation;
                     if (!SameShapeMatrix(ToBodyMatrix(t, position, rotation), c.m_ShapeMatrix))
                     {
+                        FlushSoaSyncBatch(batchCount);
+                        batchCount = 0;
                         Rebuild(c, syncTransform: true);
                         continue;
                     }
-                    B3.ua3_body_set_transform(c.m_StaticBody, position, rotation);
+                    if (h != null)
+                        EnqueueSoaSync(ref batchCount, c.m_StaticBody, h, t.m_Slot, flags: 1);
+                    else
+                        B3.ua3_body_set_transform(c.m_StaticBody, position, rotation);
                 }
                 else if (rb.m_Body != 0)
                 {
                     var bodyTransform = rb.m_GameObject.m_Transform;
-                    if (!SameShapeMatrix(ToBodyMatrix(t, bodyTransform.position, bodyTransform.rotation), c.m_ShapeMatrix)) Rebuild(c, syncTransform: true);
+                    if (ReferenceEquals(t, bodyTransform) && t.m_Parent == null && h != null
+                        && SameScaleShapeMatrix(c.m_ShapeMatrix, h->LocalScale[t.m_Slot]))
+                        continue;
+                    if (!SameShapeMatrix(ToBodyMatrix(t, bodyTransform.position, bodyTransform.rotation), c.m_ShapeMatrix))
+                    {
+                        FlushSoaSyncBatch(batchCount);
+                        batchCount = 0;
+                        Rebuild(c, syncTransform: true);
+                    }
                 }
             }
+            FlushSoaSyncBatch(batchCount);
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];

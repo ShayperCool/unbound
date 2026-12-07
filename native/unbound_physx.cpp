@@ -47,7 +47,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 26
+#define UA3_VERSION 27
 
 struct ua3_scene_def
 {
@@ -2506,6 +2506,49 @@ UA3_API void ua3_body_set_transform( uint64_t id, ua3_vec3 positionIn, ua3_quat 
 	if ( PxRigidActor* actor = body_of( id ) )
 	{
 		actor->setGlobalPose( PxTransform( position, rotation.getNormalized() ) );
+	}
+}
+
+// Batch transform sync entry referencing a pinned TransformHierarchyHeader SoA slab directly.
+// flags: bit 0 = setGlobalPose, bit 1 = setKinematicTarget.
+struct ua3_soa_body_sync
+{
+	uint64_t actor;
+	const float* world_pos;
+	const float* world_rot;
+	int32_t slot;
+	int32_t flags;
+};
+static_assert( sizeof( ua3_soa_body_sync ) == 32, "ua3_soa_body_sync is 32 bytes" );
+
+UA3_API void ua3_bodies_set_transforms_soa( const ua3_soa_body_sync* entries, int count )
+{
+	if ( entries == nullptr || count <= 0 ) return;
+	for ( int i = 0; i < count; i++ )
+	{
+		const ua3_soa_body_sync& e = entries[i];
+		if ( e.actor == 0 || e.world_pos == nullptr || e.world_rot == nullptr || e.slot < 0 )
+			continue;
+		PxRigidActor* actor = body_of( e.actor );
+		if ( actor == nullptr )
+			continue;
+		const float* p = e.world_pos + static_cast<size_t>( e.slot ) * 3;
+		const float* q = e.world_rot + static_cast<size_t>( e.slot ) * 4;
+		PxTransform pose( PxVec3( p[0], p[1], p[2] ), PxQuat( q[0], q[1], q[2], q[3] ).getNormalized() );
+		if ( e.flags & 1 )
+		{
+			actor->setGlobalPose( pose );
+		}
+		if ( e.flags & 2 )
+		{
+			if ( PxRigidDynamic* body = actor->is<PxRigidDynamic>() )
+			{
+				if ( body->getRigidBodyFlags() & PxRigidBodyFlag::eKINEMATIC )
+					body->setKinematicTarget( pose );
+				else if ( !( e.flags & 1 ) )
+					body->setGlobalPose( pose );
+			}
+		}
 	}
 }
 
