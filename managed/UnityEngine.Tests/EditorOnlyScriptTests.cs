@@ -104,5 +104,74 @@ namespace Unbound.Tests
             var warning = Assert.Single(m_Logs);
             Assert.StartsWith($"Warning: The referenced script (guid {DefaultResources}, fileID 12998) on this Behaviour is missing!", warning);
         }
+
+        [Fact]
+        public void SceneTemplateAndColorPresetLibraryBuiltinScriptsResolveAndLoad()
+        {
+            Assert.Equal(typeof(UnityEditor.SceneTemplate.SceneTemplateAsset), GameDomain.ResolveScript(DefaultResources, 13966));
+            Assert.Equal((DefaultResources, 13966L), EngineScripts.ScriptOf(typeof(UnityEditor.SceneTemplate.SceneTemplateAsset)));
+            Assert.Equal(typeof(UnityEditor.ColorPresetLibrary), GameDomain.ResolveScript(DefaultResources, 12323));
+            Assert.Equal((DefaultResources, 12323L), EngineScripts.ScriptOf(typeof(UnityEditor.ColorPresetLibrary)));
+
+            const string sceneTemplateYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 13966, guid: 0000000000000000e000000000000000, type: 0}
+  m_Name: Basic
+  m_EditorClassIdentifier: 
+  templateName: Basic (URP)
+  description: Default template
+  addToDefaults: 1
+";
+            var stFile = ObjectGraphBuilder.Build(UnityYaml.Parse(sceneTemplateYaml), "Basic.scenetemplate", null, ObjectGraphBuilder.Kind.Asset, null);
+            var st = Assert.IsType<UnityEditor.SceneTemplate.SceneTemplateAsset>(stFile.Objects[11400000]);
+            Assert.Equal("Basic (URP)", st.templateName);
+            Assert.Equal("Default template", st.description);
+            Assert.True(st.addToDefaults);
+
+            const string colorsYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &1
+MonoBehaviour:
+  m_ObjectHideFlags: 52
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 1
+  m_Script: {fileID: 12323, guid: 0000000000000000e000000000000000, type: 0}
+  m_Name: Palette
+  m_EditorClassIdentifier: 
+  m_Presets:
+  - m_Name: Red
+    m_Color: {r: 1, g: 0, b: 0, a: 1}
+  - m_Name: White
+    m_Color: {r: 1, g: 1, b: 1, a: 1}
+";
+            var clFile = ObjectGraphBuilder.Build(UnityYaml.Parse(colorsYaml), "Palette.colors", null, ObjectGraphBuilder.Kind.Asset, null);
+            var cl = Assert.IsType<UnityEditor.ColorPresetLibrary>(clFile.Objects[1]);
+            Assert.Equal(2, cl.Count());
+            Assert.Equal("Red", cl.GetName(0));
+            Assert.Equal(new Color(1f, 0f, 0f, 1f), Assert.IsType<Color>(cl.GetPreset(0)));
+            Assert.Equal("White", cl.GetName(1));
+
+            cl.Add(new Color(0f, 1f, 0f, 1f), "Green");
+            Assert.Equal(3, cl.Count());
+            cl.Replace(1, new Color(0f, 0f, 1f, 1f));
+            cl.SetName(1, "Blue");
+            Assert.Equal("Blue", cl.GetName(1));
+            Assert.Equal(new Color(0f, 0f, 1f, 1f), Assert.IsType<Color>(cl.GetPreset(1)));
+            cl.Move(2, 0, insertAfterDestIndex: false);
+            Assert.Equal("Green", cl.GetName(0));
+            cl.Remove(0);
+            Assert.Equal(2, cl.Count());
+            Assert.Empty(m_Logs);
+
+            Object.DestroyImmediate(st);
+            Object.DestroyImmediate(cl);
+        }
     }
 }

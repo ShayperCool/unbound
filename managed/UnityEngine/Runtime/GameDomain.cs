@@ -1181,11 +1181,13 @@ namespace Unbound.Runtime
             [19104] = "UnityEngine.UIElements.UIRenderer",
             [19105] = "UnityEngine.UIElements.InputSystem.InputSystemEventSystem",
             [19202] = "UnityEngine.UIElements.ThemeStyleSheet",
-            // The Editor's own scripted importers (crates/unbound-assets meta.rs / new_meta.rs).
+            // The Editor's own built-in ScriptableObject assets and scripted importers.
+            [12323] = "UnityEditor.ColorPresetLibrary",
             [12385] = "UnityEditor.UIElements.StyleSheets.StyleSheetImporter",
             [12388] = "UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter",
             [12405] = "UnityEditor.SpeedTree.Importer.SpeedTree9Importer",
             [13804] = "UnityEditor.UIElements.UIElementsViewImporter",
+            [13966] = "UnityEditor.SceneTemplate.SceneTemplateAsset",
         };
 
         /// <summary>MonoScripts of `unity default resources` that name Editor classes Unbound does
