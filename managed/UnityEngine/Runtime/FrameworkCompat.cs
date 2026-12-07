@@ -297,7 +297,10 @@ namespace Unbound
         public static string get_Location(Assembly assembly)
         {
             if (assembly is null) throw new NullReferenceException();
-            return Unbound.Runtime.GameDomain.ShownFile(assembly) ?? assembly.Location;
+            var shown = Unbound.Runtime.GameDomain.ShownFile(assembly);
+            if (shown != null) return shown;
+            var location = assembly.Location;
+            return string.IsNullOrEmpty(location) ? Unbound.Runtime.GameDomain.LoadedFile(assembly) ?? "" : location;
         }
 
 #pragma warning disable SYSLIB0012 // Mono's CodeBase, which Unity's code reads.
@@ -305,9 +308,30 @@ namespace Unbound
         {
             if (assembly is null) throw new NullReferenceException();
             var file = Unbound.Runtime.GameDomain.ShownFile(assembly);
+            if (file == null && !assembly.IsDynamic && string.IsNullOrEmpty(assembly.Location))
+                file = Unbound.Runtime.GameDomain.LoadedFile(assembly);
             return file == null ? assembly.CodeBase : "file://" + file;
         }
 #pragma warning restore SYSLIB0012
+
+        public static string get_FullyQualifiedName(Module module)
+        {
+            if (module is null) throw new NullReferenceException();
+            return Unbound.Runtime.GameDomain.ModulePath(module);
+        }
+
+        public static string get_Name(Module module)
+        {
+            if (module is null) throw new NullReferenceException();
+            var name = module.Name;
+            if (name == "<Unknown>")
+            {
+                var path = Unbound.Runtime.GameDomain.ModulePath(module);
+                if (!string.IsNullOrEmpty(path) && path != "<Unknown>")
+                    return System.IO.Path.GetFileName(path);
+            }
+            return name;
+        }
     }
 
     /// <summary>

@@ -41,13 +41,14 @@ namespace Unbound.Runtime
         /// <summary>The .pdb of a loaded assembly (null without one).</summary>
         internal static PortablePdb Of(Assembly assembly)
         {
-            if (assembly.IsDynamic || string.IsNullOrEmpty(assembly.Location)) return null;
+            var location = GameDomain.LoadedFile(assembly);
+            if (assembly.IsDynamic || string.IsNullOrEmpty(location)) return null;
             if (s_Loaded.TryGetValue(assembly, out var known)) return known;
             lock (s_Loaded)
             {
                 if (!s_Loaded.TryGetValue(assembly, out var pdb))
                 {
-                    pdb = Open(assembly.Location, keepImage: false);
+                    pdb = Open(location, keepImage: false);
                     s_Loaded.Add(assembly, pdb);
                 }
                 return pdb;

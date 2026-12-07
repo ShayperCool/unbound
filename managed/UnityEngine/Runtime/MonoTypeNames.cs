@@ -71,7 +71,19 @@ namespace Unbound
         {
             if (assembly == null) throw new NullReferenceException();
             var mapped = Mapped(assembly);
-            if (mapped == null) return assembly.GetName();
+            if (mapped == null)
+            {
+                var name = assembly.GetName();
+#pragma warning disable SYSLIB0044 // CodeBase: stream-loaded game assemblies keep their file URI
+                if (string.IsNullOrEmpty(name.CodeBase))
+                {
+                    var file = Runtime.GameDomain.ShownFile(assembly) ?? Runtime.GameDomain.LoadedFile(assembly);
+                    if (!string.IsNullOrEmpty(file))
+                        name.CodeBase = new Uri(Path.GetFullPath(file)).AbsoluteUri;
+                }
+#pragma warning restore SYSLIB0044
+                return name;
+            }
             // Mono's assembly as its metadata names it (version, public key, flags).
             lock (s_Lock)
                 return s_MonoAssemblies.TryGetValue(mapped, out var mono) ? (AssemblyName)mono.Clone() : new AssemblyName(mapped);

@@ -70,7 +70,7 @@ namespace UnityEngine
 
             try
             {
-                string location = fields[0].Module.Assembly.Location;
+                string location = Unbound.Runtime.GameDomain.LoadedFile(fields[0].Module.Assembly) ?? "";
                 if (!string.IsNullOrEmpty(location))
                     fields.Sort((a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
             }

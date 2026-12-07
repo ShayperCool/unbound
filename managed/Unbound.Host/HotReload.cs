@@ -106,7 +106,8 @@ internal static class HotReload
                     // loaded image's. Its debug information is the compiler's PDB: Edit and Continue
                     // finds locals and lambdas in it by syntax offsets, which adapting does not change.
                     var pdb = Path.ChangeExtension(loadedDll, ".pdb");
-                    var image = File.ReadAllBytes(string.IsNullOrEmpty(assembly.Location) ? loadedDll : assembly.Location);
+                    var loadedImage = GameDomain.LoadedFile(assembly);
+                    var image = File.ReadAllBytes(string.IsNullOrEmpty(loadedImage) ? loadedDll : loadedImage);
                     s_Enc.Begin(spec.Name, loadedCompilation, image, File.ReadAllBytes(pdb));
                     s_Applied[spec.Name] = (image, new List<byte[]>());
                 }

@@ -56,7 +56,7 @@ namespace Unbound.Runtime
             if (type == null || type.Name == Lifetime.CallsType) return false;
             var assembly = type.Assembly;
             if (assembly == s_Engine || assembly == s_CoreLib) return false;
-            string path = assembly.Location;
+            string path = GameDomain.LoadedFile(assembly) ?? "";
             if (string.IsNullOrEmpty(path)) return true;
             var directory = Path.GetDirectoryName(path.AsSpan());
             return !s_TrustedAssemblyPaths.Contains(path)

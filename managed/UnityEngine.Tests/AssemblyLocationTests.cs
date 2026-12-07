@@ -181,5 +181,186 @@ public static class Probe
                 Directory.Delete(directory, true);
             }
         }
+
+        const string StreamProbeSource = @"
+using System.Diagnostics;
+using System.Reflection;
+public static class StreamProbe
+{
+    public static string Location() => typeof(StreamProbe).Assembly.Location;
+#pragma warning disable SYSLIB0012
+    public static string CodeBase() => typeof(StreamProbe).Assembly.CodeBase;
+    public static string NameCodeBase() => typeof(StreamProbe).Assembly.GetName().CodeBase;
+#pragma warning restore SYSLIB0012
+    public static string ModulePath() => typeof(StreamProbe).Module.FullyQualifiedName;
+    public static string ModuleName() => typeof(StreamProbe).Module.Name;
+    public static string NullModulePath() => ((Module)null).FullyQualifiedName;
+    public static string NullModuleName() => ((Module)null).Name;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    public static string FrameLocation()
+#line 499 ""Assets/Scripts/StreamProbe.cs""
+    {
+        var frame = new StackTrace(0, true).GetFrame(0);
+        return frame.GetFileName() + "":"" + frame.GetFileLineNumber();
+    }
+}";
+
+        static (byte[] Image, byte[] Pdb) CompileWithPdb(string assemblyName, string pdbPath)
+        {
+            var compilation = WideFloatsTests.Compilation(StreamProbeSource, OptimizationLevel.Debug, assemblyName);
+            using var pe = new MemoryStream();
+            using var pdb = new MemoryStream();
+            var options = new Microsoft.CodeAnalysis.Emit.EmitOptions(
+                debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.PortablePdb,
+                pdbFilePath: pdbPath);
+            var result = compilation.Emit(pe, pdb, options: options);
+            Assert.True(result.Success, string.Join("\n", result.Diagnostics));
+            return (pe.ToArray(), pdb.ToArray());
+        }
+
+        static System.Collections.Generic.HashSet<string> OpenFdTargets()
+        {
+            var targets = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+            if (!OperatingSystem.IsLinux() || !Directory.Exists("/proc/self/fd")) return targets;
+            foreach (var entry in Directory.GetFileSystemEntries("/proc/self/fd"))
+            {
+                try
+                {
+                    var target = new FileInfo(entry).LinkTarget;
+                    if (!string.IsNullOrEmpty(target)) targets.Add(target);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return targets;
+        }
+
+        [Fact]
+        public void StreamLoadedAssembliesHoldNoFileDescriptorsAndPreservePathsAndDebugInfo()
+        {
+            var directory = TempDirectory();
+            var context = new System.Runtime.Loader.AssemblyLoadContext("stream-fd-probe-" + Guid.NewGuid(), isCollectible: true);
+            var controlContext = new System.Runtime.Loader.AssemblyLoadContext("path-fd-control-" + Guid.NewGuid(), isCollectible: true);
+            try
+            {
+                // Control on Linux: LoadFromAssemblyPath holds an open OS file descriptor for the DLL.
+                var controlDir = Directory.CreateDirectory(Path.Combine(directory, "control")).FullName;
+                var controlDll = Path.Combine(controlDir, "PathControl.dll");
+                var (controlRaw, _) = CompileWithPdb("PathControl", Path.Combine(controlDir, "PathControl.pdb"));
+                File.WriteAllBytes(controlDll, controlRaw);
+                var controlAsm = controlContext.LoadFromAssemblyPath(controlDll);
+                if (OperatingSystem.IsLinux())
+                    Assert.Contains(Path.GetFullPath(controlDll), OpenFdTargets());
+
+                // 1. Sibling Portable PDB.
+                var siblingDir = Directory.CreateDirectory(Path.Combine(directory, "sibling")).FullName;
+                var siblingDll = Path.Combine(siblingDir, "SiblingProbe.dll");
+                var siblingPdb = Path.Combine(siblingDir, "SiblingProbe.pdb");
+                var (siblingRaw, siblingPdbBytes) = CompileWithPdb("SiblingProbe", siblingPdb);
+                File.WriteAllBytes(siblingDll, FrameworkShims.Redirect(siblingRaw));
+                File.WriteAllBytes(siblingPdb, siblingPdbBytes);
+
+                // 2. CodeView-named Portable PDB (filename differs from the DLL, as adapted script assemblies use).
+                var renamedDir = Directory.CreateDirectory(Path.Combine(directory, "renamed")).FullName;
+                var renamedDll = Path.Combine(renamedDir, "RenamedProbe.dll");
+                var codeViewPdb = Path.Combine(renamedDir, "deadbeef1234.pdb");
+                var (renamedRaw, renamedPdbBytes) = CompileWithPdb("RenamedProbe", codeViewPdb);
+                Assert.Equal("deadbeef1234.pdb", PeImage.PdbName(renamedRaw));
+                File.WriteAllBytes(renamedDll, renamedRaw);
+                File.WriteAllBytes(codeViewPdb, renamedPdbBytes);
+
+                // 3. Non-portable (Windows-style) PDB beside a plugin DLL must not prevent loading.
+                var legacyDir = Directory.CreateDirectory(Path.Combine(directory, "legacy")).FullName;
+                var legacyDll = Path.Combine(legacyDir, "LegacyPdbProbe.dll");
+                var legacyPdb = Path.Combine(legacyDir, "LegacyPdbProbe.pdb");
+                var (legacyRaw, _) = CompileWithPdb("LegacyPdbProbe", legacyPdb);
+                File.WriteAllBytes(legacyDll, FrameworkShims.Redirect(legacyRaw));
+                File.WriteAllBytes(legacyPdb, System.Text.Encoding.ASCII.GetBytes("Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"));
+
+                var loaded = new System.Collections.Generic.List<Assembly>();
+                var streamPaths = new System.Collections.Generic.List<string>
+                {
+                    Path.GetFullPath(siblingDll), Path.GetFullPath(siblingPdb),
+                    Path.GetFullPath(renamedDll), Path.GetFullPath(codeViewPdb),
+                    Path.GetFullPath(legacyDll), Path.GetFullPath(legacyPdb),
+                };
+
+                var siblingAsm = GameDomain.LoadFromFile(context, siblingDll);
+                var renamedAsm = GameDomain.LoadFromFile(context, renamedDll);
+                var legacyAsm = GameDomain.LoadFromFile(context, legacyDll);
+                loaded.Add(siblingAsm);
+                loaded.Add(renamedAsm);
+                loaded.Add(legacyAsm);
+
+                // Load additional assemblies to confirm zero per-assembly FD growth.
+                for (int i = 0; i < 8; i++)
+                {
+                    var d = Directory.CreateDirectory(Path.Combine(directory, $"extra-{i}")).FullName;
+                    var p = Path.Combine(d, $"ExtraProbe{i}.dll");
+                    var (img, _) = CompileWithPdb($"ExtraProbe{i}", Path.Combine(d, $"ExtraProbe{i}.pdb"));
+                    File.WriteAllBytes(p, img);
+                    streamPaths.Add(Path.GetFullPath(p));
+                    loaded.Add(GameDomain.LoadFromFile(context, p));
+                }
+
+                // Core invariant on Linux: none of the stream-loaded DLLs or PDBs remain open as FDs.
+                if (OperatingSystem.IsLinux())
+                {
+                    var open = OpenFdTargets();
+                    foreach (var p in streamPaths)
+                        Assert.DoesNotContain(p, open);
+                }
+
+                // Backing path, redirected Assembly.Location/CodeBase/GetName().CodeBase, and Module path/name.
+                Assert.Equal(Path.GetFullPath(siblingDll), GameDomain.LoadedFile(siblingAsm));
+                Assert.Equal(Path.GetFullPath(siblingDll), CallStream(siblingAsm, "Location"));
+                Assert.Equal("file://" + Path.GetFullPath(siblingDll), CallStream(siblingAsm, "CodeBase"));
+                Assert.Equal(new Uri(Path.GetFullPath(siblingDll)).AbsoluteUri, CallStream(siblingAsm, "NameCodeBase"));
+                Assert.Equal(Path.GetFullPath(siblingDll), CallStream(siblingAsm, "ModulePath"));
+                Assert.Equal("SiblingProbe.dll", CallStream(siblingAsm, "ModuleName"));
+                Assert.Throws<NullReferenceException>(() => CallStream(siblingAsm, "NullModulePath"));
+                Assert.Throws<NullReferenceException>(() => CallStream(siblingAsm, "NullModuleName"));
+
+                // ShownFile overrides the loaded path when set.
+                GameDomain.Show(siblingAsm, "/project/Library/ScriptAssemblies/SiblingProbe.dll");
+                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "Location"));
+                Assert.Equal("file:///project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "CodeBase"));
+                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "ModulePath"));
+                Assert.Equal("SiblingProbe.dll", CallStream(siblingAsm, "ModuleName"));
+
+                // Stack trace source file and line numbers work for both sibling and CodeView-named Portable PDBs.
+                Assert.Equal("Assets/Scripts/StreamProbe.cs:500", CallStream(siblingAsm, "FrameLocation"));
+                Assert.Equal("Assets/Scripts/StreamProbe.cs:500", CallStream(renamedAsm, "FrameLocation"));
+
+                // PortablePdb.Of resolves via GameDomain.LoadedFile even though Assembly.Location is empty.
+                var portablePdb = PortablePdb.Of(renamedAsm);
+                Assert.NotNull(portablePdb);
+                var frameMethod = renamedAsm.GetType("StreamProbe")!.GetMethod("FrameLocation")!;
+                Assert.True(portablePdb!.Statement(frameMethod.MetadataToken, 0, out _, out var doc, out var line));
+                Assert.Equal("Assets/Scripts/StreamProbe.cs", doc);
+                Assert.Equal(499, line);
+
+                // GameDomain.ModulePath resolves the shown/loaded path for diagnostics (e.g. ScriptedImports).
+                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", GameDomain.ModulePath(siblingAsm.ManifestModule));
+                Assert.Equal(Path.GetFullPath(renamedDll), GameDomain.ModulePath(renamedAsm.ManifestModule));
+
+                // Legacy non-portable PDB loaded cleanly without throwing.
+                Assert.NotNull(legacyAsm.GetType("StreamProbe"));
+                GC.KeepAlive(loaded);
+                GC.KeepAlive(controlAsm);
+            }
+            finally
+            {
+                context.Unload();
+                controlContext.Unload();
+                Directory.Delete(directory, true);
+            }
+        }
+
+        static object CallStream(Assembly assembly, string method)
+        {
+            try { return assembly.GetType("StreamProbe")!.GetMethod(method)!.Invoke(null, null)!; }
+            catch (TargetInvocationException e) { throw e.InnerException!; }
+        }
     }
 }

@@ -50,6 +50,8 @@ static class FrameworkShims
         // The file a game assembly names as its own (tests/projects/compilesetup location.*).
         [("System.Reflection.Assembly", "get_Location")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_Location))!,
         [("System.Reflection.Assembly", "get_CodeBase")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_CodeBase))!,
+        [("System.Reflection.Module", "get_FullyQualifiedName")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_FullyQualifiedName))!,
+        [("System.Reflection.Module", "get_Name")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_Name))!,
         [("System.Runtime.InteropServices.GCHandle", "Free")] = typeof(Unbound.MonoGCHandle).GetMethod(nameof(Unbound.MonoGCHandle.Free))!,
     };
 
@@ -60,6 +62,7 @@ static class FrameworkShims
         ("System.Type", "get_AssemblyQualifiedName"), ("System.Type", "get_FullName"),
         ("System.Reflection.Assembly", "get_FullName"), ("System.Reflection.Assembly", "GetName"),
         ("System.Reflection.Assembly", "get_Location"), ("System.Reflection.Assembly", "get_CodeBase"),
+        ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
     };
 
     /// <summary>Members .NET has, with parameters, that must answer as the Editor's Mono does: the

@@ -804,7 +804,7 @@ namespace Unbound.Runtime
             {
                 if (declaring.Count > 1)
                 {
-                    var rejected = string.Join(", ", declaring.ConvertAll(t => $"{t.FullName} (assembly: {t.Module.FullyQualifiedName})"));
+                    var rejected = string.Join(", ", declaring.ConvertAll(t => $"{t.FullName} (assembly: {GameDomain.ModulePath(t.Module)})"));
                     selection.Errors.Add(string.Format("Multiple scripted importers are targeting the extension '{0}' and have all been rejected: {1} ", ext, rejected));
                     selection.Rejected.Add(ext);
                 }

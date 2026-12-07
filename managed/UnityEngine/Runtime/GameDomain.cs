@@ -56,6 +56,7 @@ namespace Unbound.Runtime
         internal static string FrameworkDir;
 
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_ShownFiles = new();
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_LoadedFiles = new();
 
         /// <summary>The file a game assembly names as its own (Assembly.Location), as in the Editor
         /// (tests/projects/compilesetup location.*): a precompiled plugin's file in the project
@@ -65,6 +66,109 @@ namespace Unbound.Runtime
         internal static string ShownFile(Assembly assembly) => s_ShownFiles.TryGetValue(assembly, out var file) ? file : null;
 
         internal static void Show(Assembly assembly, string file) => s_ShownFiles.AddOrUpdate(assembly, file);
+
+        /// <summary>The backing file on disk an assembly was loaded from: recorded by
+        /// <see cref="LoadFromFile"/> (which loads from a stream so CoreCLR holds no OS file
+        /// descriptors open per loaded DLL) and falling back to <see cref="Assembly.Location"/>
+        /// for assemblies loaded by path.</summary>
+        internal static string LoadedFile(Assembly assembly)
+        {
+            if (assembly == null) return null;
+            if (s_LoadedFiles.TryGetValue(assembly, out var file)) return file;
+            if (assembly.IsDynamic) return null;
+            var location = assembly.Location;
+            return string.IsNullOrEmpty(location) ? null : location;
+        }
+
+        /// <summary>The file path of <paramref name="module"/> for diagnostics and shims: the
+        /// shown or loaded backing file when the module was stream-loaded without an OS path.</summary>
+        internal static string ModulePath(Module module)
+        {
+            if (module == null) return null;
+            var assembly = module.Assembly;
+            if (assembly != null && module == assembly.ManifestModule)
+            {
+                var path = ShownFile(assembly) ?? LoadedFile(assembly);
+                if (!string.IsNullOrEmpty(path)) return path;
+            }
+            return module.FullyQualifiedName;
+        }
+
+        /// <summary>Loads an assembly (and its associated Portable PDB, if present) from disk
+        /// through closed <see cref="FileStream"/>s so CoreCLR does not retain persistent OS file
+        /// descriptors per assembly. On Linux CoreCLR's <c>LoadFromAssemblyPath</c> keeps two FDs
+        /// open per DLL for the context's lifetime, which across hundreds of module facades and
+        /// project assemblies pushes new native plugin sockets past <c>FD_SETSIZE</c> (1024) and
+        /// overflows fixed <c>fd_set</c> buffers in plugins calling <c>select()</c>.</summary>
+        internal static Assembly LoadFromFile(AssemblyLoadContext context, string path, string pdbPath = null)
+        {
+            var fullPath = Path.GetFullPath(path);
+            using var pe = File.OpenRead(fullPath);
+            var resolvedPdb = FindPortablePdb(pe, fullPath, pdbPath);
+            pe.Position = 0;
+            Assembly loaded;
+            if (resolvedPdb != null)
+            {
+                try
+                {
+                    using var pdbStream = File.OpenRead(resolvedPdb);
+                    loaded = context.LoadFromStream(pe, pdbStream);
+                }
+                catch (BadImageFormatException)
+                {
+                    // Non-portable or mismatched PDB: load the assembly itself without debug info.
+                    pe.Position = 0;
+                    loaded = context.LoadFromStream(pe);
+                }
+            }
+            else
+            {
+                loaded = context.LoadFromStream(pe);
+            }
+            s_LoadedFiles.AddOrUpdate(loaded, fullPath);
+            return loaded;
+        }
+
+        static string FindPortablePdb(Stream peStream, string assemblyPath, string explicitPdb)
+        {
+            if (!string.IsNullOrEmpty(explicitPdb) && IsPortablePdb(explicitPdb))
+                return explicitPdb;
+            var sibling = Path.ChangeExtension(assemblyPath, ".pdb");
+            if (!string.Equals(sibling, explicitPdb, StringComparison.Ordinal) && IsPortablePdb(sibling))
+                return sibling;
+            var dir = Path.GetDirectoryName(assemblyPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                var pdbName = PeImage.PdbName(peStream);
+                if (!string.IsNullOrEmpty(pdbName))
+                {
+                    var fromCodeView = Path.Combine(dir, pdbName);
+                    if (!string.Equals(fromCodeView, sibling, StringComparison.Ordinal)
+                        && !string.Equals(fromCodeView, explicitPdb, StringComparison.Ordinal)
+                        && IsPortablePdb(fromCodeView))
+                        return fromCodeView;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>Portable PDBs begin with the 4-byte BSJB metadata signature; Windows PDBs do not.</summary>
+        static bool IsPortablePdb(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                Span<byte> header = stackalloc byte[4];
+                return stream.Read(header) == 4
+                    && header[0] == (byte)'B' && header[1] == (byte)'S'
+                    && header[2] == (byte)'J' && header[3] == (byte)'B';
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
 
         /// <summary>The file <paramref name="game"/> loaded from <paramref name="loadedFrom"/> names as
         /// its own: a precompiled plugin (with or without a .meta) its project file when Unbound
@@ -369,7 +473,11 @@ namespace Unbound.Runtime
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         internal static WeakReference UnloadCurrent()
         {
-            foreach (var asm in s_Assemblies) s_ShownFiles.Remove(asm);
+            foreach (var asm in s_Assemblies)
+            {
+                s_ShownFiles.Remove(asm);
+                s_LoadedFiles.Remove(asm);
+            }
             s_Assemblies.Clear();
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
@@ -748,14 +856,14 @@ namespace Unbound.Runtime
             {
                 if (string.IsNullOrEmpty(FrameworkDir)) return null;
                 var path = Path.Combine(FrameworkDir, assemblyName.Name + ".dll");
-                return File.Exists(path) ? LoadFromAssemblyPath(path) : null;
+                return File.Exists(path) ? LoadFromFile(this, path) : null;
             }
 
             static Assembly ResolveFrameworkAssembly(AssemblyLoadContext context, AssemblyName assemblyName)
             {
                 if (string.IsNullOrEmpty(FrameworkDir)) return null;
                 var path = Path.Combine(FrameworkDir, assemblyName.Name + ".dll");
-                return File.Exists(path) ? context.LoadFromAssemblyPath(path) : null;
+                return File.Exists(path) ? LoadFromFile(context, path) : null;
             }
 
             protected override Assembly Load(AssemblyName assemblyName)
@@ -767,12 +875,12 @@ namespace Unbound.Runtime
                 if (m_FacadeDir != null)
                 {
                     var facade = Path.Combine(m_FacadeDir, name + ".dll");
-                    if (File.Exists(facade)) return LoadFromAssemblyPath(facade);
+                    if (File.Exists(facade)) return LoadFromFile(this, facade);
                 }
                 if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir))
                 {
                     var framework = Path.Combine(FrameworkDir, name + ".dll");
-                    if (File.Exists(framework)) return LoadFromAssemblyPath(framework);
+                    if (File.Exists(framework)) return LoadFromFile(this, framework);
                 }
                 return null;
             }
@@ -790,7 +898,7 @@ namespace Unbound.Runtime
                     if (!File.Exists(path)) GameLoadContext.WriteAtomically(path, image);
                     GameLoadContext.WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
                 }
-                return LoadFromAssemblyPath(path);
+                return LoadFromFile(this, path);
             }
         }
 
@@ -911,7 +1019,7 @@ namespace Unbound.Runtime
                     WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
                 }
                 var file = path.Length == 0 ? game.Dll : path;
-                var loaded = LoadFromAssemblyPath(file);
+                var loaded = LoadFromFile(this, file, pdbPath: path.Length == 0 ? game.Pdb : null);
                 // The image loaded is Unbound's: the game sees a plugin's own file, a script
                 // assembly's file where the Editor compiles it.
                 if (ShownFileOf(game, file) is string shown) Show(loaded, shown);
@@ -1080,9 +1188,17 @@ namespace Unbound.Runtime
         /// names none.</summary>
         internal static string PdbName(byte[] image)
         {
+            using var stream = new MemoryStream(image);
+            return PdbName(stream);
+        }
+
+        /// <summary>The file name of the PDB the stream's CodeView debug entry names; null when it
+        /// names none. Leaves <paramref name="stream"/> open.</summary>
+        internal static string PdbName(Stream stream)
+        {
             try
             {
-                using var pe = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(image));
+                using var pe = new System.Reflection.PortableExecutable.PEReader(stream, System.Reflection.PortableExecutable.PEStreamOptions.LeaveOpen);
                 foreach (var entry in pe.ReadDebugDirectory())
                 {
                     if (entry.Type != System.Reflection.PortableExecutable.DebugDirectoryEntryType.CodeView) continue;
