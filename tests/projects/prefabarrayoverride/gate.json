@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/prefabarrayoverride/run.py gate"
+  ],
+  "summary": "prefabarrayoverride: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-scene/src/path.rs",
+    "crates/unbound-scene/src/flatten.rs",
+    "managed/UnityEngine/Runtime/Serialization.cs",
+    "managed/UnityEngine/Editor/PrefabOverrides.cs",
+    "managed/UnityEngine/Editor/PrefabInstances.cs",
+    "tests/projects/prefabarrayoverride/",
+    "tests/projects/analyticssession/ProjectSettings/"
+  ]
+}
