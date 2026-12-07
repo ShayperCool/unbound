@@ -884,6 +884,84 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
                 DestroyImmediate(src.gameObject);
             }
         }
+
+        // 1h. Post-step ratio < 1 with shifted indices (dropfirst), dynamic ratio toggle, and animated trail lifetime curve
+        {
+            var ps = MakeTrailSystem("trails_ratio_dropfirst", lifetime: 0.6f, minVertexDistance: 0.05f);
+            var tr = ps.trails; tr.ratio = 0.5f;
+            for (int i = 0; i < 6; i++)
+                Emit(ps, new Vector3(0f, i * 0.4f, 0f), new Vector3(1.5f + i * 0.2f, 0.1f, 0f), lifetime: 1.5f, seed: (uint)(901 + i));
+            for (int step = 0; step < 6; step++) ps.Simulate(0.05f, true, false, false);
+
+            var saved = new ParticleSystem.Particle[8];
+            int count = ps.GetParticles(saved);
+            var state = ps.GetPlaybackState();
+            var captured = ps.GetTrails();
+            var fewer = new ParticleSystem.Particle[count - 1];
+            Array.Copy(saved, 1, fewer, 0, fewer.Length);
+            ps.SetParticles(fewer, fewer.Length);
+            ps.SetPlaybackState(state);
+            ps.SetTrails(captured);
+
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            for (int step = 0; step < 3; step++)
+            {
+                ps.Simulate(0.05f, true, false, false);
+                var m = new Mesh();
+                rdr.BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+                RecordMesh("trails.ratio.dropfirst.poststep." + step, m);
+                DestroyImmediate(m);
+            }
+            DestroyImmediate(ps.gameObject);
+        }
+
+        {
+            var ps = MakeTrailSystem("trails_ratio_dynamic", lifetime: 0.4f, minVertexDistance: 0.02f);
+            var tr = ps.trails; tr.ratio = 0f;
+            for (int i = 0; i < 4; i++)
+                Emit(ps, new Vector3(0f, i * 0.5f, 0f), new Vector3(2f, 0f, 0f), lifetime: 2f, seed: (uint)(920 + i));
+            for (int step = 0; step < 2; step++) ps.Simulate(0.05f, true, false, false);
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            var m = new Mesh();
+            rdr.BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.ratio.dynamic.zero", m);
+
+            tr.ratio = 1f;
+            for (int step = 0; step < 3; step++) ps.Simulate(0.05f, true, false, false);
+            rdr.BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.ratio.dynamic.raised", m);
+
+            tr.ratio = 0f;
+            for (int step = 0; step < 3; step++) ps.Simulate(0.05f, true, false, false);
+            rdr.BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordMesh("trails.ratio.dynamic.lowered", m);
+            DestroyImmediate(m);
+            DestroyImmediate(ps.gameObject);
+        }
+
+        {
+            var ps = MakeTrailSystem("trails_lifetime_curve", lifetime: 1f, minVertexDistance: 0.02f);
+            var tr = ps.trails;
+            tr.lifetime = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 0.8f), new Keyframe(1f, 0.15f)));
+            tr.sizeAffectsLifetime = true;
+            var sol = ps.sizeOverLifetime;
+            sol.enabled = true;
+            sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 0.4f)));
+            Emit(ps, Vector3.zero, new Vector3(2f, 0.3f, 0f), size: 1f, lifetime: 1f, seed: 940u);
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            for (int step = 1; step <= 12; step++)
+            {
+                ps.Simulate(0.05f, true, false, false);
+                if (step == 4 || step == 8 || step == 12)
+                {
+                    var m = new Mesh();
+                    rdr.BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+                    RecordMesh("trails.lifetime.curve." + step, m);
+                    DestroyImmediate(m);
+                }
+            }
+            DestroyImmediate(ps.gameObject);
+        }
     }
 
     // ------------------------------------------------------------------ 2. BakeMesh
@@ -1616,7 +1694,155 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
             }
         }
 
+        // 3d. Large trail bakes (>256 indices, plus 16-bit vs 32-bit index format boundary at 65534 vs 65536 vertices)
+        {
+            var ps = MakeTrailSystem("baketrails_large_pp", lifetime: 2f, minVertexDistance: 0.01f);
+            ps.transform.SetParent(parent.transform, false);
+            ps.transform.localPosition = new Vector3(1.5f, -0.5f, 2f);
+            ps.transform.localRotation = Quaternion.Euler(10f, 25f, -5f);
+            ps.transform.localScale = new Vector3(1.2f, 0.8f, 1.5f);
+            for (int i = 0; i < 20; i++)
+                Emit(ps, new Vector3(0f, (i - 10) * 0.2f, 0f), new Vector3(1.5f, 0.1f, 0f), lifetime: 3f, seed: (uint)(1100 + i));
+            for (int step = 0; step < 10; step++) ps.Simulate(0.05f, true, false, false);
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            foreach (var (tag, opt) in new[] { ("def", ParticleSystemBakeMeshOptions.Default), ("both", ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition) })
+            {
+                var m = new Mesh();
+                rdr.BakeTrailsMesh(m, m_AltCam, opt);
+                RecordLargeTrailMesh("baketrails.large.pp." + tag, m);
+                DestroyImmediate(m);
+            }
+            DestroyImmediate(ps.gameObject);
+        }
+
+        {
+            var ps = MakeTrailSystem("baketrails_large_ribbon", mode: ParticleSystemTrailMode.Ribbon, lifetime: 2f, minVertexDistance: 0.01f);
+            var main = ps.main; main.maxParticles = 128;
+            ps.transform.SetParent(parent.transform, false);
+            ps.transform.localPosition = new Vector3(1.5f, -0.5f, 2f);
+            ps.transform.localRotation = Quaternion.Euler(10f, 25f, -5f);
+            ps.transform.localScale = new Vector3(1.2f, 0.8f, 1.5f);
+            var arr = new ParticleSystem.Particle[60];
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = new ParticleSystem.Particle
+                {
+                    position = new Vector3(i * 0.15f, Mathf.Sin(i * 0.2f) * 0.5f, 0f),
+                    velocity = Vector3.zero,
+                    startLifetime = 10f,
+                    remainingLifetime = 10f - i * 0.05f,
+                    startSize = 0.5f,
+                    startColor = new Color32(200, 180, 140, 255),
+                    randomSeed = (uint)(1200 + i),
+                };
+            }
+            ps.SetParticles(arr, arr.Length);
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            foreach (var (tag, opt) in new[] { ("def", ParticleSystemBakeMeshOptions.Default), ("both", ParticleSystemBakeMeshOptions.BakeRotationAndScale | ParticleSystemBakeMeshOptions.BakePosition) })
+            {
+                var m = new Mesh();
+                rdr.BakeTrailsMesh(m, m_AltCam, opt);
+                RecordLargeTrailMesh("baketrails.large.ribbon." + tag, m);
+                DestroyImmediate(m);
+            }
+            DestroyImmediate(ps.gameObject);
+        }
+
+        foreach (var (tag, count) in new[] { ("idx16", 32767), ("idx32", 32768) })
+        {
+            var ps = MakeTrailSystem("baketrails_large_ribbon_" + tag, mode: ParticleSystemTrailMode.Ribbon, lifetime: 2f, minVertexDistance: 0.01f);
+            var main = ps.main; main.maxParticles = count + 16;
+            var arr = new ParticleSystem.Particle[count];
+            for (int i = 0; i < count; i++)
+            {
+                arr[i] = new ParticleSystem.Particle
+                {
+                    position = new Vector3(i * 0.01f, (i & 1) * 0.05f, 0f),
+                    velocity = Vector3.zero,
+                    startLifetime = 1000f,
+                    remainingLifetime = 1000f - i * 0.01f,
+                    startSize = 0.25f,
+                    startColor = new Color32(255, 255, 255, 255),
+                    randomSeed = (uint)(2000 + i),
+                };
+            }
+            ps.SetParticles(arr, count);
+            var m = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordLargeTrailMesh("baketrails.large.ribbon." + tag, m);
+            DestroyImmediate(m);
+            DestroyImmediate(ps.gameObject);
+        }
+
+        {
+            const int count = 16384;
+            var ps = MakeTrailSystem("baketrails_large_pp_idx32", mode: ParticleSystemTrailMode.PerParticle, lifetime: 2f, minVertexDistance: 0f);
+            var main = ps.main; main.maxParticles = count + 16;
+            for (int i = 0; i < count; i++)
+            {
+                var ep = new ParticleSystem.EmitParams
+                {
+                    position = new Vector3((i % 128) * 0.1f, (i / 128) * 0.1f, 0f),
+                    velocity = new Vector3(1f, 0f, 0f),
+                    startLifetime = 2f,
+                    startSize = 0.2f,
+                    startColor = new Color32(255, 255, 255, 255),
+                    randomSeed = (uint)(40000 + i),
+                };
+                ps.Emit(ep, 1);
+            }
+            ps.Simulate(0.05f, true, false, false);
+            var m = new Mesh();
+            ps.GetComponent<ParticleSystemRenderer>().BakeTrailsMesh(m, m_MainCam, ParticleSystemBakeMeshOptions.Default);
+            RecordLargeTrailMesh("baketrails.large.pp.idx32", m);
+            DestroyImmediate(m);
+            DestroyImmediate(ps.gameObject);
+        }
+
         DestroyImmediate(parent);
+    }
+
+    void RecordLargeTrailMesh(string key, Mesh mesh)
+    {
+        var sub = mesh.GetSubMesh(0);
+        var b = mesh.bounds;
+        var sb = sub.bounds;
+        var verts = mesh.vertices;
+        var tris = mesh.triangles;
+        RecordInts(key + ".meta", new[]
+        {
+            (int)mesh.indexFormat,
+            mesh.vertexCount,
+            (int)mesh.GetIndexCount(0),
+            sub.vertexCount,
+            sub.indexCount,
+        });
+        RecordFloats(key + ".bounds", new[] { b.center.x, b.center.y, b.center.z, b.size.x, b.size.y, b.size.z });
+        RecordFloats(key + ".subbounds", new[] { sb.center.x, sb.center.y, sb.center.z, sb.size.x, sb.size.y, sb.size.z });
+        if (verts.Length > 0)
+        {
+            int[] sampleVerts = { 0, 1, verts.Length / 2 - 1, verts.Length / 2, verts.Length - 2, verts.Length - 1 };
+            var pos = new List<float>(sampleVerts.Length * 3);
+            foreach (int idx in sampleVerts)
+            {
+                int v = Mathf.Clamp(idx, 0, verts.Length - 1);
+                var p = verts[v];
+                pos.Add(p.x); pos.Add(p.y); pos.Add(p.z);
+            }
+            RecordFloats(key + ".pos", pos);
+        }
+        if (tris.Length > 0)
+        {
+            int headLen = Math.Min(12, tris.Length);
+            var head = new int[headLen];
+            Array.Copy(tris, 0, head, 0, headLen);
+            RecordInts(key + ".idxHead", head);
+
+            int tailLen = Math.Min(12, tris.Length);
+            var tail = new int[tailLen];
+            Array.Copy(tris, tris.Length - tailLen, tail, 0, tailLen);
+            RecordInts(key + ".idxTail", tail);
+        }
     }
 
     // ------------------------------------------------------------------ 4. BakeTexture & BakeTrailsTexture
@@ -1783,5 +2009,167 @@ public sealed class ParticleTrailsBakeProbe : MonoBehaviour
         }
 
         DestroyImmediate(ps.gameObject);
+
+        // 4e. BakeTrailsTexture beyond 256 indices (PerParticle & Ribbon, PerVertex & PerParticle, and pre-allocated texture reuse/resize)
+        foreach (var (tag, pCount, steps) in new[] { ("med", 5, 10), ("big", 20, 10) })
+        {
+            var tps = MakeTrailSystem("baketex_large_pp_" + tag, lifetime: 2f, minVertexDistance: 0.01f);
+            var tm = tps.main; tm.maxParticles = 64;
+            for (int i = 0; i < pCount; i++)
+                Emit(tps, new Vector3(0f, i * 0.3f, 0f), new Vector3(1.5f, 0.1f, 0f), lifetime: 3f, seed: (uint)(1500 + i));
+            for (int s = 0; s < steps; s++) tps.Simulate(0.05f, true, false, false);
+            var trdr = tps.GetComponent<ParticleSystemRenderer>();
+            var refMesh = new Mesh();
+            trdr.BakeTrailsMesh(refMesh, m_AltCam, ParticleSystemBakeMeshOptions.Default);
+            int vCount = refMesh.vertexCount;
+            DestroyImmediate(refMesh);
+            foreach (var (oname, opt, perVert) in new[]
+            {
+                ("pv", ParticleSystemBakeTextureOptions.PerVertex, true),
+                ("pp", ParticleSystemBakeTextureOptions.Default, false),
+            })
+            {
+                Texture2D vt = null, it = null;
+                int n = trdr.BakeTrailsTexture(ref vt, ref it, m_AltCam, opt);
+                RecordInt($"baketex.trails.large.pp.{tag}.{oname}.n", n);
+                int vFloats = (perVert ? vCount : vCount / 2) * 6;
+                RecordRFloatSlice($"baketex.trails.large.pp.{tag}.{oname}.v", vt, vFloats);
+                RecordRFloatSlice($"baketex.trails.large.pp.{tag}.{oname}.i", it, n);
+                if (vt != null) DestroyImmediate(vt);
+                if (it != null) DestroyImmediate(it);
+            }
+            DestroyImmediate(tps.gameObject);
+        }
+
+        foreach (var (tag, count, cap) in new[] { ("354", 60, 64), ("594", 100, 128) })
+        {
+            var tps = MakeTrailSystem("baketex_large_ribbon_" + tag, mode: ParticleSystemTrailMode.Ribbon, lifetime: 2f, minVertexDistance: 0.01f);
+            var tm = tps.main; tm.maxParticles = cap;
+            tps.transform.position = new Vector3(1f, -0.5f, 2f);
+            tps.transform.rotation = Quaternion.Euler(10f, 20f, -5f);
+            tps.transform.localScale = new Vector3(1.5f, 0.75f, 2f);
+            var arr = new ParticleSystem.Particle[count];
+            for (int i = 0; i < count; i++)
+            {
+                arr[i] = new ParticleSystem.Particle
+                {
+                    position = new Vector3(i * 0.1f, Mathf.Sin(i * 0.25f) * 0.4f, 0f),
+                    velocity = Vector3.zero,
+                    startLifetime = 10f,
+                    remainingLifetime = 10f - i * 0.05f,
+                    startSize = 0.4f,
+                    startColor = new Color32(210, 170, 130, 255),
+                    randomSeed = (uint)(1600 + i),
+                };
+            }
+            tps.SetParticles(arr, count);
+            var trdr = tps.GetComponent<ParticleSystemRenderer>();
+            foreach (var (oname, opt, perVert) in new[]
+            {
+                ("pv", ParticleSystemBakeTextureOptions.PerVertex, true),
+                ("pp", ParticleSystemBakeTextureOptions.Default, false),
+                ("pvBoth", ParticleSystemBakeTextureOptions.PerVertex | ParticleSystemBakeTextureOptions.BakeRotationAndScale | ParticleSystemBakeTextureOptions.BakePosition, true),
+            })
+            {
+                Texture2D vt = null, it = null;
+                int n = trdr.BakeTrailsTexture(ref vt, ref it, m_AltCam, opt);
+                RecordInt($"baketex.trails.large.ribbon.{tag}.{oname}.n", n);
+                int vFloats = (perVert ? count * 2 : count) * 6;
+                RecordRFloatSlice($"baketex.trails.large.ribbon.{tag}.{oname}.v", vt, vFloats);
+                RecordRFloatSlice($"baketex.trails.large.ribbon.{tag}.{oname}.i", it, n);
+                if (vt != null) DestroyImmediate(vt);
+                if (it != null) DestroyImmediate(it);
+            }
+            DestroyImmediate(tps.gameObject);
+        }
+
+        // Pre-allocated RFloat(16,16) reuse vs resize boundary around 256 indices & buffer capacity
+        foreach (var (tag, count, maxP) in new[] { ("fit252_cap64", 43, 64), ("grow258_cap64", 44, 64), ("fit252_cap128", 43, 128) })
+        {
+            var tps = MakeTrailSystem("baketex_reuse_" + tag, mode: ParticleSystemTrailMode.Ribbon, lifetime: 2f, minVertexDistance: 0.01f);
+            var tm = tps.main; tm.maxParticles = maxP;
+            var arr = new ParticleSystem.Particle[count];
+            for (int i = 0; i < count; i++)
+            {
+                arr[i] = new ParticleSystem.Particle
+                {
+                    position = new Vector3(i * 0.1f, 0f, 0f),
+                    velocity = Vector3.zero,
+                    startLifetime = 10f,
+                    remainingLifetime = 10f - i * 0.05f,
+                    startSize = 0.4f,
+                    startColor = new Color32(255, 255, 255, 255),
+                    randomSeed = (uint)(1800 + i),
+                };
+            }
+            tps.SetParticles(arr, count);
+            var trdr = tps.GetComponent<ParticleSystemRenderer>();
+            var vt = new Texture2D(36, 36, TextureFormat.RFloat, false);
+            var it = new Texture2D(16, 16, TextureFormat.RFloat, false);
+            int n = trdr.BakeTrailsTexture(ref vt, ref it, m_MainCam, ParticleSystemBakeTextureOptions.PerVertex);
+            RecordInt($"baketex.trails.reuse.{tag}.n", n);
+            RecordRFloatSlice($"baketex.trails.reuse.{tag}.v", vt, count * 2 * 6);
+            RecordRFloatSlice($"baketex.trails.reuse.{tag}.i", it, n);
+            DestroyImmediate(vt);
+            DestroyImmediate(it);
+            DestroyImmediate(tps.gameObject);
+        }
+
+        // Pre-allocated sentinel RGBAFloat(32,32) with >256 indices preserves sentinel tail
+        {
+            const int count = 60;
+            var tps = MakeTrailSystem("baketex_reuse_sentinel354", mode: ParticleSystemTrailMode.Ribbon, lifetime: 2f, minVertexDistance: 0.01f);
+            var tm = tps.main; tm.maxParticles = 64;
+            var arr = new ParticleSystem.Particle[count];
+            for (int i = 0; i < count; i++)
+            {
+                arr[i] = new ParticleSystem.Particle
+                {
+                    position = new Vector3(i * 0.1f, Mathf.Sin(i * 0.25f) * 0.4f, 0f),
+                    velocity = Vector3.zero,
+                    startLifetime = 10f,
+                    remainingLifetime = 10f - i * 0.05f,
+                    startSize = 0.4f,
+                    startColor = new Color32(255, 255, 255, 255),
+                    randomSeed = (uint)(1900 + i),
+                };
+            }
+            tps.SetParticles(arr, count);
+            var trdr = tps.GetComponent<ParticleSystemRenderer>();
+            var vt = MakeSentinelTexture(48, 48);
+            var it = MakeSentinelTexture(32, 32);
+            int n = trdr.BakeTrailsTexture(ref vt, ref it, m_MainCam, ParticleSystemBakeTextureOptions.PerVertex);
+            RecordInt("baketex.trails.reuse.sentinel354.n", n);
+            RecordTextureSlice("baketex.trails.reuse.sentinel354.v", vt, 24, extraTailFloats: 16, tailStartFloat: count * 2 * 6 + 64);
+            RecordTextureSlice("baketex.trails.reuse.sentinel354.i", it, 24, extraTailFloats: 16, tailStartFloat: n + 32);
+            DestroyImmediate(vt);
+            DestroyImmediate(it);
+            DestroyImmediate(tps.gameObject);
+        }
+    }
+
+    void RecordRFloatSlice(string key, Texture2D tex, int writtenFloats)
+    {
+        if (tex == null)
+        {
+            RecordInts(key + ".meta", new[] { 0, 0, 0 });
+            return;
+        }
+        RecordInts(key + ".meta", new[] { tex.width, tex.height, (int)tex.format });
+        var pixels = tex.GetPixels();
+        int total = pixels.Length;
+        int n = Math.Min(writtenFloats, total);
+        int headLen = Math.Min(n, 24);
+        var head = new List<float>(headLen);
+        for (int i = 0; i < headLen; i++) head.Add(pixels[i].r);
+        RecordFloats(key + ".head", head);
+        if (n > 0)
+        {
+            int endLen = Math.Min(n, 24);
+            int start = n - endLen;
+            var end = new List<float>(endLen);
+            for (int i = start; i < n; i++) end.Add(pixels[i].r);
+            RecordFloats(key + ".end", end);
+        }
     }
 }
