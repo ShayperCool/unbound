@@ -313,7 +313,10 @@ impl ParsedStage {
             let op = inst[0] & 0xffff;
             match op {
                 OP_NAME if count >= 3 => {
-                    s.names.insert(inst[1], decode_str(&inst[2..]));
+                    let name = decode_str(&inst[2..]);
+                    if !name.is_empty() {
+                        s.names.insert(inst[1], name);
+                    }
                 }
                 OP_MEMBER_NAME if count >= 4 => {
                     s.member_names
@@ -962,7 +965,7 @@ fn slot_property(name: &str, is_sampler: bool) -> Option<String> {
     {
         return Some(tex.to_string());
     }
-    if InlineSampler::from_name(name).is_some() {
+    if InlineSampler::parse(name) != Ok(None) {
         return Some(name.to_string());
     }
     None
@@ -1455,11 +1458,12 @@ pub(crate) fn fit_stages(
             let raw_name = stage
                 .names
                 .get(&var_id)
-                .or_else(|| stage.names.get(&struct_id))
+                .filter(|n| !n.is_empty())
+                .or_else(|| stage.names.get(&struct_id).filter(|n| !n.is_empty()))
                 .cloned()
-                .unwrap_or_else(|| "$Globals".to_string());
-            let block_name = if raw_name == "$Global" || raw_name.is_empty() {
-                "$Globals".to_string()
+                .unwrap_or_else(|| "$Global".to_string());
+            let block_name = if raw_name.is_empty() {
+                "$Global".to_string()
             } else {
                 raw_name
             };
@@ -1770,7 +1774,8 @@ pub(crate) fn fit_stages(
                 let name = stage
                     .names
                     .get(&var_id)
-                    .or_else(|| stage.names.get(&ty_id))
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| stage.names.get(&ty_id).filter(|n| !n.is_empty()))
                     .cloned()
                     .unwrap_or_default();
                 let mut read_only = stage.non_writable.contains(&var_id);
@@ -1897,24 +1902,43 @@ pub(crate) fn fit_stages(
                             "sampler `{var_name}` is neither a texture's nor an inline sampler state"
                         )
                     })?;
+                    let is_inline_only = property == var_name || !image_props.contains(&property);
                     let comparison = stage.dref_vars.contains(&var_id)
-                        || var_name.to_ascii_lowercase().contains("compare")
+                        || (is_inline_only && var_name.to_ascii_lowercase().contains("compare"))
                         || (comparison_image_props.contains(&property)
                             && !non_comparison_image_props.contains(&property));
                     let key = (property.clone(), comparison);
                     let slot = tex_slots.entry(key.clone()).or_default();
                     slot.comparison = comparison;
                     slot.sampler = true;
-                    let read_inline = |n: &str| match named_samplers {
-                        Some(rule) if !rule.refuses_misspelt_inline => {
-                            InlineSampler::read_leniently(n)
+                    if is_inline_only {
+                        if let Some(rule) = named_samplers {
+                            let lower = var_name.to_ascii_lowercase();
+                            let named = if lower.starts_with("sampler") {
+                                lower
+                            } else {
+                                format!("sampler{lower}")
+                            };
+                            match InlineSampler::parse(&named) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => bail!(
+                                    "Unrecognized sampler '{named}' - does not match any texture and is not a recognized inline name (should contain filter and wrap modes)"
+                                ),
+                                Err(wrong) if rule.refuses_misspelt_inline => bail!("{wrong}"),
+                                Err(_) => {}
+                            }
                         }
-                        _ => InlineSampler::from_name(n),
-                    };
-                    if property == var_name {
-                        slot.inline = read_inline(&var_name);
-                    } else if !image_props.contains(&property) {
-                        slot.inline = read_inline(&property).or_else(|| read_inline(&var_name));
+                        let read_inline = |n: &str| match named_samplers {
+                            Some(rule) if !rule.refuses_misspelt_inline => {
+                                InlineSampler::read_leniently(n)
+                            }
+                            _ => InlineSampler::from_name(n),
+                        };
+                        slot.inline = if property == var_name {
+                            read_inline(&var_name)
+                        } else {
+                            read_inline(&property).or_else(|| read_inline(&var_name))
+                        };
                     }
                     tex_names.insert(key.clone());
                     var_slot_keys[s_idx].insert(var_id, (key, true));
@@ -2602,5 +2626,201 @@ mod tests {
         assert_eq!(storage_format_name(8), "Rg11b10Ufloat");
         assert_eq!(storage_format_name(11), "Rgb10a2Unorm");
         assert_eq!(storage_format_name(33), "R32Uint");
+    }
+
+    #[test]
+    fn named_cbuffer_compare_texture_and_inline_sampler_rules() {
+        let compiler = shaderc::Compiler::new().unwrap();
+        let compile = |src: &str, kind: shaderc::ShaderKind, entry: &str| -> Vec<u32> {
+            let mut o = shaderc::CompileOptions::new().unwrap();
+            o.set_source_language(shaderc::SourceLanguage::HLSL);
+            o.set_auto_bind_uniforms(true);
+            o.set_auto_map_locations(true);
+            o.set_hlsl_functionality1(true);
+            o.set_hlsl_io_mapping(true);
+            o.set_optimization_level(shaderc::OptimizationLevel::Zero);
+            o.set_target_env(
+                shaderc::TargetEnv::Vulkan,
+                shaderc::EnvVersion::Vulkan1_1 as u32,
+            );
+            compiler
+                .compile_into_spirv(src, kind, "test.hlsl", entry, Some(&o))
+                .unwrap()
+                .as_binary()
+                .to_vec()
+        };
+
+        let source = r#"
+cbuffer MyBuf {
+    float _A;
+    float _B;
+};
+float4 _LooseColor;
+Texture2D _CompareTex;
+SamplerState sampler_CompareTex;
+
+struct v2g { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+struct g2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+v2g vert(float4 v : POSITION, float2 uv : TEXCOORD0) {
+    v2g o;
+    o.pos = v + float4(_A, _B, 0, 0) + _LooseColor * 0.01;
+    o.uv = uv;
+    return o;
+}
+
+[maxvertexcount(3)]
+void geom(triangle v2g inp[3], inout TriangleStream<g2f> stream) {
+    for (int i = 0; i < 3; i++) {
+        g2f o;
+        o.pos = inp[i].pos + float4(_B, _A, 0, 0);
+        o.uv = inp[i].uv;
+        stream.Append(o);
+    }
+}
+
+float4 frag(g2f i) : SV_Target {
+    return _CompareTex.Sample(sampler_CompareTex, i.uv) * _LooseColor + float4(_A, _B, 0, 0);
+}
+"#;
+        let strict_rule = unbound_graphics::NamedSamplers {
+            per_stage: false,
+            refuses_misspelt_inline: true,
+        };
+        let vs = compile(source, shaderc::ShaderKind::Vertex, "vert");
+        let gs = compile(source, shaderc::ShaderKind::Geometry, "geom");
+        let fs = compile(source, shaderc::ShaderKind::Fragment, "frag");
+        let compiled = fit_stages(
+            (&vs, "vert"),
+            None,
+            None,
+            Some((&gs, "geom")),
+            (&fs, "frag"),
+            &HashMap::new(),
+            &[],
+            Some(strict_rule),
+            false,
+        )
+        .expect("named cbuffer + _CompareTex compile");
+
+        // 1) Named cbuffer `MyBuf` stays distinct from `$Global` and keeps packed offsets [0, 4].
+        let my_buf = compiled
+            .blocks
+            .iter()
+            .find(|b| b.name == "MyBuf")
+            .expect("MyBuf preserved in compiled.blocks");
+        assert!(
+            compiled.blocks.iter().any(|b| b.name == "$Global"),
+            "loose globals stay in $Global: {:?}",
+            compiled.blocks
+        );
+        let u_a = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "_A")
+            .expect("_A uniform");
+        let u_b = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "_B")
+            .expect("_B uniform");
+        assert_eq!(u_a.offset - my_buf.offset, 0);
+        assert_eq!(u_b.offset - my_buf.offset, 4);
+
+        // 2) Ordinary `_CompareTex` + `sampler_CompareTex` merge into one non-comparison slot.
+        let cmp_indices: Vec<_> = compiled
+            .textures
+            .iter()
+            .enumerate()
+            .filter(|&(_, t)| t == "_CompareTex")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            cmp_indices.len(),
+            1,
+            "_CompareTex and sampler_CompareTex must merge into one slot: {:?}",
+            compiled.textures
+        );
+        let cmp_slot = compiled.texture_slots[cmp_indices[0]];
+        assert!(!cmp_slot.comparison);
+        assert!(cmp_slot.sampler);
+        assert_eq!(cmp_slot.sample, SampleKind::Float);
+        assert_eq!(cmp_slot.inline, None);
+
+        // 3) Misspelt inline samplers: strict Vulkan rejects `sampler_PointLinearClamp`,
+        // while lenient mode accepts `my_point_clamp_aniso3_sampler`.
+        let make_inline_source = |sampler_name: &str| {
+            format!(
+                r#"
+Texture2D _Tex;
+SamplerState {sampler_name};
+struct v2g {{ float4 pos : SV_POSITION; float2 uv : TEXCOORD0; }};
+v2g vert(float4 v : POSITION, float2 uv : TEXCOORD0) {{
+    v2g o; o.pos = v; o.uv = uv; return o;
+}}
+[maxvertexcount(3)]
+void geom(triangle v2g inp[3], inout TriangleStream<v2g> stream) {{
+    for (int i = 0; i < 3; i++) stream.Append(inp[i]);
+}}
+float4 frag(v2g i) : SV_Target {{
+    return _Tex.Sample({sampler_name}, i.uv);
+}}
+"#
+            )
+        };
+
+        let strict_src = make_inline_source("sampler_PointLinearClamp");
+        let s_vs = compile(&strict_src, shaderc::ShaderKind::Vertex, "vert");
+        let s_gs = compile(&strict_src, shaderc::ShaderKind::Geometry, "geom");
+        let s_fs = compile(&strict_src, shaderc::ShaderKind::Fragment, "frag");
+        let strict_err = fit_stages(
+            (&s_vs, "vert"),
+            None,
+            None,
+            Some((&s_gs, "geom")),
+            (&s_fs, "frag"),
+            &HashMap::new(),
+            &[],
+            Some(strict_rule),
+            false,
+        );
+        assert!(
+            strict_err.is_err(),
+            "Vulkan strict named_samplers must reject misspelt inline sampler"
+        );
+
+        let lenient_src = make_inline_source("my_point_clamp_aniso3_sampler");
+        let l_vs = compile(&lenient_src, shaderc::ShaderKind::Vertex, "vert");
+        let l_gs = compile(&lenient_src, shaderc::ShaderKind::Geometry, "geom");
+        let l_fs = compile(&lenient_src, shaderc::ShaderKind::Fragment, "frag");
+        let lenient_rule = unbound_graphics::NamedSamplers {
+            per_stage: false,
+            refuses_misspelt_inline: false,
+        };
+        let lenient_compiled = fit_stages(
+            (&l_vs, "vert"),
+            None,
+            None,
+            Some((&l_gs, "geom")),
+            (&l_fs, "frag"),
+            &HashMap::new(),
+            &[],
+            Some(lenient_rule),
+            false,
+        )
+        .expect("lenient named_samplers must accept my_point_clamp_aniso3_sampler");
+        let idx = lenient_compiled
+            .textures
+            .iter()
+            .position(|t| t == "my_point_clamp_aniso3_sampler")
+            .expect("lenient inline sampler slot");
+        assert_eq!(
+            lenient_compiled.texture_slots[idx].inline,
+            Some(InlineSampler {
+                filter: 0,
+                wrap: [1, 1, 1],
+                aniso: 1,
+            })
+        );
     }
 }
