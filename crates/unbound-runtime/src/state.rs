@@ -1392,6 +1392,70 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .unwrap_or_default();
             Ok(json!({ "script": script }).to_string())
         }
+        "asset-main-type" => {
+            // Lightweight header-only inspection of an unloaded texture or native-format asset's
+            // main object without decoding pixels, building a YAML DOM or loading PPtr graphs.
+            #[derive(Deserialize)]
+            struct Request {
+                guid: String,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let db = s.db();
+            let asset = db
+                .by_guid(Guid::parse(&r.guid).context("bad guid")?)
+                .context("no such asset")?;
+            let (kind, _) = effective_kind(s, asset);
+            let answer = match kind {
+                "texture" => {
+                    if asset_importer(asset) == "IHVImageFormatImporter" {
+                        match unbound_assets::texture::ihv::peek_shape(&asset.file) {
+                            Some(unbound_assets::texture::TextureShape::Cube) => {
+                                json!({ "status": "texture", "shape": "cube" })
+                            }
+                            Some(unbound_assets::texture::TextureShape::Texture2D) => {
+                                json!({ "status": "texture", "shape": "2d" })
+                            }
+                            _ => json!({ "status": "default" }),
+                        }
+                    } else if !unbound_assets::texture::has_valid_image_header(&asset.file) {
+                        json!({ "status": "default" })
+                    } else {
+                        match unbound_assets::meta::peek_texture_meta_shape(&asset.file) {
+                            Some(unbound_assets::texture::TextureShape::Texture2D) => {
+                                json!({ "status": "texture", "shape": "2d" })
+                            }
+                            Some(unbound_assets::texture::TextureShape::Cube) => {
+                                json!({ "status": "texture", "shape": "cube" })
+                            }
+                            Some(unbound_assets::texture::TextureShape::Texture2DArray) => {
+                                json!({ "status": "texture", "shape": "2darray" })
+                            }
+                            Some(unbound_assets::texture::TextureShape::Texture3D) => {
+                                json!({ "status": "texture", "shape": "3d" })
+                            }
+                            None => json!({ "status": "fallback" }),
+                        }
+                    }
+                }
+                "yaml" => match unbound_assets::meta::peek_main_object(&asset.file) {
+                    unbound_assets::meta::MainObjectPeek::Found(h) => json!({
+                        "status": "object",
+                        "classId": h.class_id,
+                        "fileId": h.file_id,
+                        "scriptGuid": h.script_guid,
+                        "scriptFileId": h.script_file_id,
+                    }),
+                    unbound_assets::meta::MainObjectPeek::EmptyOrInvalid => {
+                        json!({ "status": "default" })
+                    }
+                    unbound_assets::meta::MainObjectPeek::Unsupported => {
+                        json!({ "status": "fallback" })
+                    }
+                },
+                _ => json!({ "status": "fallback" }),
+            };
+            Ok(answer.to_string())
+        }
         "model-mesh" => {
             #[derive(Deserialize)]
             struct Request {

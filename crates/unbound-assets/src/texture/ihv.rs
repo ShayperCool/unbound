@@ -24,6 +24,99 @@ pub fn is_source(path: &Path) -> bool {
         .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Peeks the texture shape of a DDS, KTX 1 or `.astc` file from its header bytes alone without
+/// reading or decoding texture data. Returns `None` if the file cannot be read or has an invalid
+/// or unsupported header (matching Unity 6000.0.71f1, tests/projects/maintypeunloaded).
+pub fn peek_shape(path: &Path) -> Option<TextureShape> {
+    use std::io::Read;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 148];
+    let mut read_len = 0;
+    while read_len < buf.len() {
+        let n = file.read(&mut buf[read_len..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    peek_shape_bytes(&ext, &buf[..read_len])
+}
+
+/// Header-only shape check for DDS, KTX 1 and `.astc` bytes.
+pub fn peek_shape_bytes(extension: &str, bytes: &[u8]) -> Option<TextureShape> {
+    match extension {
+        "dds" => {
+            if bytes.len() < 128 || &bytes[..4] != b"DDS " {
+                return None;
+            }
+            let pixel_flags = u32_at(bytes, 80).ok()?;
+            let fourcc = bytes.get(84..88)?;
+            let caps2 = u32_at(bytes, 112).ok()?;
+            let mut is_dx10_cube = false;
+            if pixel_flags & DDPF_FOURCC != 0 {
+                if fourcc == b"DX10" {
+                    if bytes.len() < 148 {
+                        return None;
+                    }
+                    let dxgi = u32_at(bytes, 128).ok()?;
+                    if dxgi == 0 {
+                        return None;
+                    }
+                    let misc_flag = u32_at(bytes, 136).ok()?;
+                    is_dx10_cube = (misc_flag & 0x4) != 0;
+                } else if fourcc == [0, 0, 0, 0] {
+                    return None;
+                }
+            } else if pixel_flags & DDPF_RGB == 0 {
+                return None;
+            }
+            if is_dx10_cube || (caps2 & DDSCAPS2_CUBEMAP) != 0 {
+                if !is_dx10_cube
+                    && (caps2 & DDSCAPS2_CUBEMAP_ALL_FACES) != DDSCAPS2_CUBEMAP_ALL_FACES
+                {
+                    return None;
+                }
+                Some(TextureShape::Cube)
+            } else {
+                Some(TextureShape::Texture2D)
+            }
+        }
+        "ktx" => {
+            if bytes.len() < 64 || &bytes[..12] != KTX_IDENTIFIER {
+                return None;
+            }
+            if u32_at(bytes, 12).ok()? != 0x0403_0201 {
+                return None;
+            }
+            let depth = u32_at(bytes, 44).ok()?;
+            let array = u32_at(bytes, 48).ok()?;
+            let faces = u32_at(bytes, 52).ok()?.max(1);
+            if depth > 1 || array > 0 {
+                return None;
+            }
+            match faces {
+                6 => Some(TextureShape::Cube),
+                1 => Some(TextureShape::Texture2D),
+                _ => None,
+            }
+        }
+        "astc" => {
+            if bytes.len() < 16 || u32_at(bytes, 0).ok()? != 0x5CA1_AB13 {
+                return None;
+            }
+            let bd = bytes[6];
+            let depth =
+                u32::from(bytes[13]) | (u32::from(bytes[14]) << 8) | (u32::from(bytes[15]) << 16);
+            if bd != 1 || depth != 1 {
+                return None;
+            }
+            Some(TextureShape::Texture2D)
+        }
+        _ => None,
+    }
+}
+
 /// Imports a source file as the Editor's IHVImageFormatImporter does (tests/projects/ihvsources
 /// asset.*): its own format, size and mip chain, a DDS cubemap a Cubemap, the importer's sampler,
 /// readability and colour-space settings (its `textureSettings`, `isReadable`, `sRGBTexture`);
@@ -636,5 +729,32 @@ mod tests {
         let error = read("dds", b"DDS \0\0\0\0").unwrap_err().to_string();
         assert!(error.contains("ends inside its header"), "{error}");
         assert!(read("png", &[]).is_err());
+    }
+
+    #[test]
+    fn peeks_ihv_texture_shapes_from_headers_only() {
+        assert_eq!(
+            peek_shape(&probe().join("Assets/Sources/BC1.dds")),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(
+            peek_shape(&probe().join("Assets/Sources/CubeBC1.dds")),
+            Some(TextureShape::Cube)
+        );
+        assert_eq!(
+            peek_shape(&probe().join("Assets/Sources/BC7.dds")),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(
+            peek_shape(&probe().join("Assets/Sources/ETC2RGBA.ktx")),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(
+            peek_shape(&probe().join("Assets/Sources/Block4x4.astc")),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(peek_shape_bytes("dds", b"NOTADDS!"), None);
+        assert_eq!(peek_shape_bytes("ktx", b"NOTAKTX!"), None);
+        assert_eq!(peek_shape_bytes("astc", b"NOTAASTC"), None);
     }
 }

@@ -174,6 +174,521 @@ pub fn conventional_main_file_id(text: &str) -> Option<i64> {
         })
 }
 
+/// Outcome of peeking a `TextureImporter` asset's effective shape from its `.meta` without
+/// decoding pixels or constructing a full YAML DOM (matches Unity 6000.0.71f1,
+/// tests/projects/maintypeunloaded).
+pub fn peek_texture_meta_shape(file: &std::path::Path) -> Option<crate::texture::TextureShape> {
+    let mut path = file.as_os_str().to_owned();
+    path.push(".meta");
+    let meta = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Some(crate::texture::TextureShape::Texture2D),
+    };
+    peek_texture_meta_shape_in(&meta)
+}
+
+/// [`peek_texture_meta_shape`] on a `.meta`'s text. Returns `None` if the `.meta` names a
+/// different importer section (e.g., a `ScriptedImporter` override).
+pub fn peek_texture_meta_shape_in(meta: &str) -> Option<crate::texture::TextureShape> {
+    let mut in_texture = false;
+    let mut saw_other_importer = false;
+    let mut texture_type: i64 = 0;
+    let mut texture_shape: i64 = 1;
+    let mut cookie_light_type: i64 = 0;
+
+    for raw in meta.lines() {
+        let line = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        if !line.starts_with(' ') && !line.is_empty() && !line.starts_with('#') {
+            let trimmed = line.trim_end();
+            if trimmed == "TextureImporter:" {
+                in_texture = true;
+            } else if in_texture {
+                break;
+            } else if trimmed.ends_with(':')
+                && trimmed != "importerOverride:"
+                && !trimmed.starts_with("fileFormatVersion:")
+                && !trimmed.starts_with("guid:")
+                && !trimmed.starts_with("timeCreated:")
+                && !trimmed.starts_with("licenseType:")
+                && !trimmed.starts_with("folderAsset:")
+            {
+                saw_other_importer = true;
+            }
+            continue;
+        }
+        if !in_texture {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("  textureType:") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                texture_type = n;
+            }
+        } else if let Some(v) = line.strip_prefix("  textureShape:") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                texture_shape = n;
+            }
+        } else if let Some(v) = line.strip_prefix("  cookieLightType:")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            cookie_light_type = n;
+        }
+    }
+
+    if !in_texture && saw_other_importer {
+        return None;
+    }
+    // Cookie textures select Cubemap for Point lights (cookieLightType == 2) and Texture2D
+    // otherwise, regardless of textureShape (Unity 6000.0.71f1, tests/projects/maintypeunloaded).
+    if texture_type == 4 {
+        return Some(if cookie_light_type == 2 {
+            crate::texture::TextureShape::Cube
+        } else {
+            crate::texture::TextureShape::Texture2D
+        });
+    }
+    Some(match texture_shape {
+        2 => crate::texture::TextureShape::Cube,
+        4 => crate::texture::TextureShape::Texture2DArray,
+        8 => crate::texture::TextureShape::Texture3D,
+        _ => crate::texture::TextureShape::Texture2D,
+    })
+}
+
+/// Header summary of a native-format asset's main object, read without deserializing `PPtr`
+/// references or loading dependent assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainObjectHeader {
+    pub class_id: i32,
+    pub file_id: i64,
+    pub script_guid: Option<String>,
+    pub script_file_id: i64,
+}
+
+/// Outcome of peeking a native-format asset's main object from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainObjectPeek {
+    Found(MainObjectHeader),
+    /// Empty or malformed file with no Unity object documents (imports as `DefaultAsset`).
+    EmptyOrInvalid,
+    /// Unreadable or binary-serialized `MonoBehaviour` requiring full load fallback.
+    Unsupported,
+}
+
+/// Class priority order when a multi-object native-format file has no `mainObjectFileID` set in
+/// its `.meta` (matches Unity 6000.0.71f1, tests/projects/maintypeunloaded).
+const MAIN_OBJECT_CLASS_PRIORITY: &[i32] = &[
+    13,         // InputManager
+    1001,       // Prefab
+    114,        // MonoBehaviour / ScriptableObject
+    128,        // Font
+    2058629509, // VisualEffectAsset
+    21,         // Material
+    152,        // MovieTexture
+    156,        // TerrainData
+    89,         // Cubemap
+    28,         // Texture2D
+    1029,       // DefaultAsset
+    91,         // AnimatorController
+    241,        // AudioMixerController
+    238,        // NavMeshData
+    1120,       // LightingDataAsset
+];
+
+/// Peeks the main object's class ID (and `m_Script` reference for class 114) of a YAML or binary
+/// native-format asset without constructing a YAML DOM or loading any referenced assets.
+pub fn peek_main_object(file: &std::path::Path) -> MainObjectPeek {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(file) else {
+        return MainObjectPeek::Unsupported;
+    };
+    let mut head = [0u8; 20];
+    let mut head_len = 0;
+    while head_len < head.len() {
+        let Ok(n) = f.read(&mut head[head_len..]) else {
+            return MainObjectPeek::Unsupported;
+        };
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
+    if head_len == 0 {
+        return MainObjectPeek::EmptyOrInvalid;
+    }
+    let meta_main_id = main_object_file_id(file);
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+
+    let trimmed_head = head[..head_len]
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&head[..head_len]);
+    let looks_yaml = trimmed_head.starts_with(b"%YAML") || trimmed_head.starts_with(b"--- ");
+    if !looks_yaml && head_len >= 20 {
+        let version = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+        if (9..=30).contains(&version) {
+            let Ok(bytes) = std::fs::read(file) else {
+                return MainObjectPeek::Unsupported;
+            };
+            if let Ok(sf) = crate::serialized::SerializedFile::parse(&bytes) {
+                return select_binary_main_object(&sf, meta_main_id);
+            }
+        }
+    }
+
+    let Ok(file_for_read) = std::fs::File::open(file) else {
+        return MainObjectPeek::Unsupported;
+    };
+    peek_yaml_main_object_reader(std::io::BufReader::new(file_for_read), meta_main_id, stem)
+}
+
+fn select_binary_main_object(
+    sf: &crate::serialized::SerializedFile<'_>,
+    meta_main_id: Option<i64>,
+) -> MainObjectPeek {
+    if sf.objects.is_empty() {
+        return MainObjectPeek::EmptyOrInvalid;
+    }
+    let chosen = meta_main_id
+        .and_then(|id| sf.objects.iter().find(|o| o.path_id == id))
+        .or_else(|| (sf.objects.len() == 1).then(|| &sf.objects[0]))
+        .or_else(|| {
+            MAIN_OBJECT_CLASS_PRIORITY
+                .iter()
+                .find_map(|&cid| sf.objects.iter().find(|o| o.class_id == cid))
+        })
+        .or_else(|| sf.objects.iter().min_by_key(|o| o.class_id));
+    let Some(obj) = chosen else {
+        return MainObjectPeek::EmptyOrInvalid;
+    };
+    // Binary-serialized MonoBehaviour needs type-tree field decoding for m_Script: fall back.
+    if obj.class_id == 114 {
+        return MainObjectPeek::Unsupported;
+    }
+    MainObjectPeek::Found(MainObjectHeader {
+        class_id: obj.class_id,
+        file_id: obj.path_id,
+        script_guid: None,
+        script_file_id: 0,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct YamlDocSummary {
+    class_id: i32,
+    file_id: i64,
+    name: String,
+    script_guid: Option<String>,
+    script_file_id: i64,
+    seen_script: bool,
+}
+
+/// Streaming YAML scanner that extracts `MainObjectHeader` without building a full YAML tree.
+pub fn peek_yaml_main_object(
+    text: &str,
+    meta_main_id: Option<i64>,
+    file_stem: &str,
+) -> MainObjectPeek {
+    peek_yaml_main_object_reader(
+        std::io::BufReader::new(text.as_bytes()),
+        meta_main_id,
+        file_stem,
+    )
+}
+
+fn peek_yaml_main_object_reader<R: std::io::BufRead>(
+    mut reader: R,
+    meta_main_id: Option<i64>,
+    file_stem: &str,
+) -> MainObjectPeek {
+    let mut docs: Vec<YamlDocSummary> = Vec::new();
+    let mut current: Option<YamlDocSummary> = None;
+    let mut skip_doc = false;
+    let mut saw_root_type = false;
+    let mut field_indent: Option<usize> = None;
+    let mut in_script_block = false;
+    let mut script_flow_buf: Option<String> = None;
+    let mut line = String::new();
+    let mut first_line = true;
+
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            return MainObjectPeek::Unsupported;
+        };
+        if n == 0 {
+            break;
+        }
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let raw = if first_line {
+            first_line = false;
+            raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
+        } else {
+            raw
+        };
+
+        if let Some(header) = raw.strip_prefix("--- !u!") {
+            if let Some(doc) = current.take() {
+                if meta_main_id == Some(doc.file_id) {
+                    return MainObjectPeek::Found(MainObjectHeader {
+                        class_id: doc.class_id,
+                        file_id: doc.file_id,
+                        script_guid: doc.script_guid,
+                        script_file_id: doc.script_file_id,
+                    });
+                }
+                docs.push(doc);
+            }
+            in_script_block = false;
+            script_flow_buf = None;
+            saw_root_type = false;
+            field_indent = None;
+            skip_doc = false;
+
+            let mut parts = header.split_whitespace();
+            let class_id = parts.next().and_then(|s| s.parse::<i32>().ok());
+            let file_id = parts
+                .next()
+                .and_then(|s| s.strip_prefix('&'))
+                .and_then(|s| s.parse::<i64>().ok());
+            let stripped = parts.next() == Some("stripped");
+            match (class_id, file_id, stripped) {
+                (Some(cid), Some(fid), false) => {
+                    // Fast path: when .meta names this exact non-MonoBehaviour document, the
+                    // header line alone already determines its class and file ID.
+                    if meta_main_id == Some(fid) && cid != 114 {
+                        return MainObjectPeek::Found(MainObjectHeader {
+                            class_id: cid,
+                            file_id: fid,
+                            script_guid: None,
+                            script_file_id: 0,
+                        });
+                    }
+                    current = Some(YamlDocSummary {
+                        class_id: cid,
+                        file_id: fid,
+                        name: String::new(),
+                        script_guid: None,
+                        script_file_id: 0,
+                        seen_script: false,
+                    });
+                }
+                _ => {
+                    skip_doc = true;
+                }
+            }
+            continue;
+        }
+
+        if skip_doc {
+            continue;
+        }
+        let Some(doc) = current.as_mut() else {
+            continue;
+        };
+
+        // Continue a multi-line flow m_Script: { ... } reference.
+        if let Some(ref mut buf) = script_flow_buf {
+            buf.push(' ');
+            buf.push_str(raw.trim());
+            if raw.contains('}') {
+                parse_script_flow(buf, doc);
+                script_flow_buf = None;
+                if meta_main_id == Some(doc.file_id) && doc.seen_script {
+                    return MainObjectPeek::Found(MainObjectHeader {
+                        class_id: doc.class_id,
+                        file_id: doc.file_id,
+                        script_guid: doc.script_guid.take(),
+                        script_file_id: doc.script_file_id,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+
+        let indent = raw.bytes().take_while(|&b| b == b' ').count();
+        if !saw_root_type {
+            if indent == 0 && raw.ends_with(':') {
+                saw_root_type = true;
+            }
+            continue;
+        }
+
+        let top_indent = match field_indent {
+            Some(i) => i,
+            None if indent > 0 => {
+                field_indent = Some(indent);
+                indent
+            }
+            None => continue,
+        };
+
+        if in_script_block {
+            if indent > top_indent {
+                let trimmed = raw[indent..].trim();
+                if let Some(v) = trimmed.strip_prefix("fileID:") {
+                    if let Ok(id) = v.trim().parse::<i64>() {
+                        doc.script_file_id = id;
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("guid:") {
+                    let g = unquote_yaml_scalar(v.trim());
+                    if !g.is_empty() {
+                        doc.script_guid = Some(g);
+                    }
+                }
+                continue;
+            }
+            in_script_block = false;
+            doc.seen_script = true;
+            if meta_main_id == Some(doc.file_id) {
+                return MainObjectPeek::Found(MainObjectHeader {
+                    class_id: doc.class_id,
+                    file_id: doc.file_id,
+                    script_guid: doc.script_guid.take(),
+                    script_file_id: doc.script_file_id,
+                });
+            }
+        }
+
+        if indent != top_indent {
+            continue;
+        }
+        let field = &raw[top_indent..];
+        if field.starts_with('-') {
+            continue;
+        }
+        if doc.class_id == 114
+            && !doc.seen_script
+            && let Some(rest) = field.strip_prefix("m_Script:")
+        {
+            let value = rest.trim();
+            if value.is_empty() {
+                in_script_block = true;
+            } else if value.starts_with('{') {
+                if value.contains('}') {
+                    parse_script_flow(value, doc);
+                    if meta_main_id == Some(doc.file_id) && doc.seen_script {
+                        return MainObjectPeek::Found(MainObjectHeader {
+                            class_id: doc.class_id,
+                            file_id: doc.file_id,
+                            script_guid: doc.script_guid.take(),
+                            script_file_id: doc.script_file_id,
+                        });
+                    }
+                } else {
+                    script_flow_buf = Some(value.to_string());
+                }
+            }
+        } else if doc.name.is_empty()
+            && let Some(rest) = field.strip_prefix("m_Name:")
+        {
+            doc.name = unquote_yaml_scalar(rest.trim());
+        }
+    }
+
+    if let Some(mut doc) = current.take() {
+        if in_script_block {
+            doc.seen_script = true;
+        }
+        if meta_main_id == Some(doc.file_id) {
+            return MainObjectPeek::Found(MainObjectHeader {
+                class_id: doc.class_id,
+                file_id: doc.file_id,
+                script_guid: doc.script_guid,
+                script_file_id: doc.script_file_id,
+            });
+        }
+        docs.push(doc);
+    }
+
+    if docs.is_empty() {
+        return MainObjectPeek::EmptyOrInvalid;
+    }
+    let chosen = if docs.len() == 1 {
+        &docs[0]
+    } else {
+        select_yaml_main_doc(&docs, file_stem)
+    };
+    MainObjectPeek::Found(MainObjectHeader {
+        class_id: chosen.class_id,
+        file_id: chosen.file_id,
+        script_guid: chosen.script_guid.clone(),
+        script_file_id: chosen.script_file_id,
+    })
+}
+
+fn select_yaml_main_doc<'a>(docs: &'a [YamlDocSummary], file_stem: &str) -> &'a YamlDocSummary {
+    for &cid in MAIN_OBJECT_CLASS_PRIORITY {
+        let mut first_of_class: Option<&YamlDocSummary> = None;
+        for doc in docs {
+            if doc.class_id != cid {
+                continue;
+            }
+            if !file_stem.is_empty() && doc.name == file_stem {
+                return doc;
+            }
+            if first_of_class.is_none() {
+                first_of_class = Some(doc);
+            }
+        }
+        if let Some(doc) = first_of_class {
+            return doc;
+        }
+    }
+    // No object matched the priority list: select lowest class ID (ties broken by document order).
+    docs.iter().min_by_key(|d| d.class_id).unwrap_or(&docs[0])
+}
+
+fn parse_script_flow(value: &str, doc: &mut YamlDocSummary) {
+    let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("fileID:") {
+            if let Ok(id) = v.trim().parse::<i64>() {
+                doc.script_file_id = id;
+            }
+        } else if let Some(v) = part.strip_prefix("guid:") {
+            let g = unquote_yaml_scalar(v.trim());
+            if !g.is_empty() {
+                doc.script_guid = Some(g);
+            }
+        }
+    }
+    doc.seen_script = true;
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::with_capacity(s.len() - 2);
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    s.to_string()
+}
+
 /// The importer section of a parsed `.meta` (`TextureImporter`, ...), or [`Value::Null`].
 pub fn importer<'a>(meta: &'a Value, name: &str) -> &'a Value {
     static NULL: Value = Value::Null;
@@ -527,6 +1042,138 @@ mod tests {
         assert_eq!(
             super::conventional_main_file_id("--- !u!1102 &5\nAnimatorState:\n"),
             None
+        );
+    }
+
+    #[test]
+    fn peeks_texture_meta_shape_including_cookie_light_type() {
+        use crate::texture::TextureShape;
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nTextureImporter:\n  textureType: 0\n  textureShape: 2\n"
+            ),
+            Some(TextureShape::Cube)
+        );
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nTextureImporter:\n  textureType: 1\n  textureShape: 4\n"
+            ),
+            Some(TextureShape::Texture2DArray)
+        );
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nTextureImporter:\n  textureType: 10\n  textureShape: 8\n"
+            ),
+            Some(TextureShape::Texture3D)
+        );
+        // Cookie textures follow cookieLightType (Point = 2 -> Cube, else Texture2D).
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nTextureImporter:\n  textureType: 4\n  textureShape: 2\n  cookieLightType: 0\n"
+            ),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nTextureImporter:\n  textureType: 4\n  textureShape: 1\n  cookieLightType: 2\n"
+            ),
+            Some(TextureShape::Cube)
+        );
+        // GUID-only meta defaults to Texture2D; another importer section falls back.
+        assert_eq!(
+            super::peek_texture_meta_shape_in("fileFormatVersion: 2\nguid: abcdef\n"),
+            Some(TextureShape::Texture2D)
+        );
+        assert_eq!(
+            super::peek_texture_meta_shape_in(
+                "fileFormatVersion: 2\nguid: abcdef\nScriptedImporter:\n  userData:\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn peeks_yaml_main_object_across_single_multi_nested_and_invalid_cases() {
+        use super::{MainObjectHeader, MainObjectPeek};
+
+        // Explicit mainObjectFileID picks the second document and ignores nested m_Script fields.
+        let multi = "\u{FEFF}%YAML 1.1\r\n%TAG !u! tag:unity3d.com,2011:\r\n--- !u!114 &101\r\nMonoBehaviour:\r\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\r\n  m_Name: Sub\r\n--- !u!114 &202\r\nMonoBehaviour:\r\n  nested:\r\n    m_Script: {fileID: 11500000, guid: ffffffffffffffffffffffffffffffff, type: 3}\r\n  m_Script: {fileID: 11500000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\r\n  m_Name: Main\r\n";
+        assert_eq!(
+            super::peek_yaml_main_object(multi, Some(202), "Main"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 202,
+                script_guid: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                script_file_id: 11500000,
+            })
+        );
+
+        // Unset mainObjectFileID prefers MonoBehaviour over Material.
+        let priority = "%YAML 1.1\n--- !u!21 &101\nMaterial:\n  m_Name: SubMat\n--- !u!114 &202\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: cccccccccccccccccccccccccccccccc, type: 3}\n  m_Name: Other\n";
+        assert_eq!(
+            super::peek_yaml_main_object(priority, None, "AssetName"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 202,
+                script_guid: Some("cccccccccccccccccccccccccccccccc".to_string()),
+                script_file_id: 11500000,
+            })
+        );
+
+        // Unset mainObjectFileID with two MonoBehaviours prefers the one matching filename stem.
+        assert_eq!(
+            super::peek_yaml_main_object(multi, None, "Main"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 202,
+                script_guid: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                script_file_id: 11500000,
+            })
+        );
+
+        // Unset mainObjectFileID with neither class in priority list picks smallest class ID.
+        let fallback = "%YAML 1.1\n--- !u!74 &101\nAnimationClip:\n  m_Name: Clip\n--- !u!43 &202\nMesh:\n  m_Name: Mesh\n";
+        assert_eq!(
+            super::peek_yaml_main_object(fallback, None, "Either"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 43,
+                file_id: 202,
+                script_guid: None,
+                script_file_id: 0,
+            })
+        );
+
+        // Block-style and multi-line flow m_Script + stripped doc skipped.
+        let block = "%YAML 1.1\n--- !u!114 &99 stripped\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n--- !u!114 &-500\nMonoBehaviour:\n  m_Script:\n    fileID: 12001\n    guid: 0000000000000000e000000000000000\n  m_Name: 'Skin'\n";
+        assert_eq!(
+            super::peek_yaml_main_object(block, None, "Skin"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: -500,
+                script_guid: Some("0000000000000000e000000000000000".to_string()),
+                script_file_id: 12001,
+            })
+        );
+
+        let wrapped = "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 11500000,\n    guid: dddddddddddddddddddddddddddddddd, type: 3}\n";
+        assert_eq!(
+            super::peek_yaml_main_object(wrapped, Some(11400000), "Wrapped"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("dddddddddddddddddddddddddddddddd".to_string()),
+                script_file_id: 11500000,
+            })
+        );
+
+        // Malformed and empty YAML report EmptyOrInvalid.
+        assert_eq!(
+            super::peek_yaml_main_object("not valid yaml ::: [", None, "Bad"),
+            MainObjectPeek::EmptyOrInvalid
+        );
+        assert_eq!(
+            super::peek_yaml_main_object("", None, "Empty"),
+            MainObjectPeek::EmptyOrInvalid
         );
     }
 
