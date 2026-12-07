@@ -92,7 +92,15 @@ namespace UnityEngine.Tests
         public void ImportTimeObjectsAreMadeWithoutNotices()
         {
             // A notice is logged once per member in a process: forget earlier tests' uses.
-            foreach (var member in new[] { "UnityEditor.ActiveEditorTracker.ForceRebuild", "UnityEditor.TrueTypeFontImporter.ctor", "UnityEditor.Presets.PresetManager.ctor", "UnityEditor.ComputeShaderImporter.ctor" })
+            foreach (var member in new[]
+            {
+                "UnityEditor.ActiveEditorTracker.ForceRebuild",
+                "UnityEditor.TrueTypeFontImporter.ctor",
+                "UnityEditor.Presets.PresetManager.ctor",
+                "UnityEditor.ComputeShaderImporter.ctor",
+                "UnityEditorInternal.AssemblyDefinitionImporter.ctor",
+                "UnityEditorInternal.AssemblyDefinitionReferenceImporter.ctor",
+            })
                 Stubs.Forget(member);
             ActiveEditorTracker.sharedTracker.ForceRebuild();
             Assert.Empty(ActiveEditorTracker.sharedTracker.activeEditors);
@@ -105,6 +113,14 @@ namespace UnityEngine.Tests
                 TestYaml.DocumentBody("ComputeShaderImporter:\n  externalObjects: {}\n"));
             Assert.IsType<UnityEditor.ComputeShaderImporter>(compute);
             Object.DestroyImmediate(compute);
+            var asmdef = AssetImporter.FromMeta("Assets/Code/Game.asmdef", "b123456789abcdef0123456789abcdef", "AssemblyDefinitionImporter",
+                TestYaml.DocumentBody("AssemblyDefinitionImporter:\n  externalObjects: {}\n"));
+            Assert.IsType<UnityEditorInternal.AssemblyDefinitionImporter>(asmdef);
+            Object.DestroyImmediate(asmdef);
+            var asmref = AssetImporter.FromMeta("Assets/Code/Game.asmref", "c123456789abcdef0123456789abcdef", "AssemblyDefinitionReferenceImporter",
+                TestYaml.DocumentBody("AssemblyDefinitionReferenceImporter:\n  externalObjects: {}\n"));
+            Assert.IsType<UnityEditorInternal.AssemblyDefinitionReferenceImporter>(asmref);
+            Object.DestroyImmediate(asmref);
             var presets = new UnityEditor.Presets.PresetManager();
             Object.DestroyImmediate(presets);
             Assert.DoesNotContain(m_Logs.Lines, l => l.Contains("not implemented"));

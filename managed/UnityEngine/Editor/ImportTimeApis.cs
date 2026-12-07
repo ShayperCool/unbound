@@ -137,6 +137,20 @@ namespace UnityEditorInternal
     {
         public PackageManifestImporter() { }
     }
+
+    /// <summary>An assembly definition's importer (<c>.asmdef</c>).</summary>
+    [global::UnityEngine.@ExcludeFromPresetAttribute]
+    public sealed partial class AssemblyDefinitionImporter : UnityEditor.AssetImporter
+    {
+        public AssemblyDefinitionImporter() { }
+    }
+
+    /// <summary>An assembly definition reference's importer (<c>.asmref</c>).</summary>
+    [global::UnityEngine.@ExcludeFromPresetAttribute]
+    public sealed partial class AssemblyDefinitionReferenceImporter : UnityEditor.AssetImporter
+    {
+        public AssemblyDefinitionReferenceImporter() { }
+    }
 }
 
 namespace UnityEditor.Presets
