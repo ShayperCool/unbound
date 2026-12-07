@@ -1,0 +1,27 @@
+{
+  "commands": [
+    "python3 tests/projects/alpha8storage/run.py check",
+    "python3 tests/projects/alpha8storage/run.py check --device vulkan"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "crates/unbound-app/src/render/compiled.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-app/src/render/mod.rs",
+    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-runtime/src/render_protocol.rs",
+    "managed/UnityEngine/Graphics/AsyncReadback.cs",
+    "managed/UnityEngine/Graphics/Cubemap.cs",
+    "managed/UnityEngine/Graphics/GraphicsDraws.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/Texture2D.CopyStorage.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/TextureArrays.cs",
+    "managed/UnityEngine/Platform/SystemInfo.cs",
+    "managed/UnityEngine/Profiling/MemorySizes.cs",
+    "managed/UnityEngine/UI/CanvasSystem.cs",
+    "vendor/wgpu-sampler/",
+    "tests/projects/nativegfx/",
+    "tests/projects/uitk/"
+  ]
+}
