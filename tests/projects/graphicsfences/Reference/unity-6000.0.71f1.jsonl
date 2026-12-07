@@ -1,0 +1,84 @@
+{"k":"cap.device","v":"OpenGLCore"}
+{"k":"cap.supportsGraphicsFence","v":"True"}
+{"k":"cap.supportsAsyncCompute","v":"False"}
+{"k":"default.passed.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"default.graphics.wait.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"default.graphics.wait.stage.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"default.cmd.wait.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"default.cmd.wait.stage.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"default.cmd.wait.flags.err","v":"InvalidOperationException: This GraphicsFence object has not been correctly constructed see Graphics.CreateGraphicsFence() or CommandBuffer.CreateGraphicsFence()"}
+{"k":"stage.zero.graphics.cpu.f0","v":"False"}
+{"k":"stage.zero.graphics.cpu.ok","v":"true"}
+{"k":"stage.99.graphics.cpu.f0","v":"False"}
+{"k":"stage.99.graphics.cpu.ok","v":"true"}
+{"k":"stage.zero.cmd.async.ok","v":"true"}
+{"k":"stage.99.cmd.async.ok","v":"true"}
+{"k":"wait.cpu.graphics.err","v":"ArgumentException: Graphics.WaitOnGraphicsFence can only be called with fences created with GraphicsFenceType.AsyncQueueSynchronization."}
+{"k":"wait.cpu.graphics.stage.err","v":"ArgumentException: Graphics.WaitOnGraphicsFence can only be called with fences created with GraphicsFenceType.AsyncQueueSynchronization."}
+{"k":"wait.cpu.cmd.err","v":"ArgumentException: Attempting to call WaitOnAsyncGPUFence on a fence that is not of GraphicsFenceType.AsyncQueueSynchronization"}
+{"k":"wait.cpu.cmd.stage.err","v":"ArgumentException: Attempting to call WaitOnAsyncGPUFence on a fence that is not of GraphicsFenceType.AsyncQueueSynchronization"}
+{"k":"wait.cpu.cmd.flags.err","v":"ArgumentException: Attempting to call WaitOnAsyncGPUFence on a fence that is not of GraphicsFenceType.AsyncQueueSynchronization"}
+{"k":"async.imm.passed.err","v":"NotSupportedException: Cannot determine if this AsyncQueueSynchronisation GraphicsFence has passed as this platform does not support async compute."}
+{"k":"async.imm.stage.passed.err","v":"NotSupportedException: Cannot determine if this AsyncQueueSynchronisation GraphicsFence has passed as this platform does not support async compute."}
+{"k":"disposed.create.err","v":"NullReferenceException: Object reference not set to an instance of an object."}
+{"k":"disposed.wait.err","v":"NullReferenceException: Object reference not set to an instance of an object."}
+{"k":"size.empty","v":"0"}
+{"k":"size.create_cpu","v":"24"}
+{"k":"size.create_async","v":"48"}
+{"k":"size.wait_default","v":"72"}
+{"k":"size.wait_stage","v":"96"}
+{"k":"size.wait_flags","v":"120"}
+{"k":"deprecated.gpufence.default.passed","v":"True"}
+{"k":"deprecated.cmd.create.passed","v":"True,True"}
+{"k":"deprecated.cmd.size","v":"0"}
+{"k":"exec_async.null.err","v":"ArgumentNullException: Value cannot be null.\nParameter name: buffer"}
+{"k":"exec_async.missing_flag.ok","v":"true"}
+{"k":"exec_async.with_flag.ok","v":"true"}
+{"k":"cpu.cmd.before_exec","v":"False,False"}
+{"k":"cpu.cmd.after_exec_f0","v":"False,False"}
+{"k":"cpu.cmd.after_readback_f0","v":"False"}
+{"k":"cpu.imm.f0","v":"False,False,False"}
+{"k":"cpu.after_gl_flush_f0","v":"False,False"}
+{"k":"cpu.unexec.f0","v":"False"}
+{"k":"cpu.cleared.f0","v":"False"}
+{"k":"cpu.reexec.f0","v":"False"}
+{"k":"cpu.deferred.f0","v":"False"}
+{"k":"cpu.cam.before_render","v":"False"}
+{"k":"cpu.cam.after_render_f0","v":"False"}
+{"k":"f1.cpu.cmd","v":"False,False"}
+{"k":"f1.cpu.imm","v":"False,False,False"}
+{"k":"f1.cpu.unexec","v":"False"}
+{"k":"f1.cpu.cleared","v":"False"}
+{"k":"f1.cpu.cam","v":"False"}
+{"k":"f1.cpu.deferred.before","v":"False"}
+{"k":"f1.cpu.deferred.after","v":"False"}
+{"k":"f1.cpu.reexec.before","v":"False"}
+{"k":"f1.cpu.reexec.after","v":"False"}
+{"k":"f2.cpu.cmd","v":"True,True"}
+{"k":"f2.cpu.imm","v":"True,True,True"}
+{"k":"f2.cpu.unexec","v":"False"}
+{"k":"f2.cpu.cleared","v":"False"}
+{"k":"f2.cpu.deferred","v":"False"}
+{"k":"f2.cpu.reexec","v":"False"}
+{"k":"f2.cpu.cam","v":"True"}
+{"k":"f2.wait_old_imm.size","v":"0"}
+{"k":"f2.wait_old_cmd.size","v":"0"}
+{"k":"order.comp_frag_comp.0","v":"123000ff,123101ff,123202ff,123303ff,123404ff,123505ff,123606ff,123707ff,123808ff,123909ff,123a0aff,123b0bff,123c0cff,123d0dff,123e0eff,123f0fff"}
+{"k":"order.fdone.0.f0","v":"False"}
+{"k":"order.fdone.0.f1","v":"False"}
+{"k":"order.comp_frag_comp.1","v":"567000ff,567101ff,567202ff,567303ff,567404ff,567505ff,567606ff,567707ff,567808ff,567909ff,567a0aff,567b0bff,567c0cff,567d0dff,567e0eff,567f0fff"}
+{"k":"order.fdone.1.f0","v":"False"}
+{"k":"order.fdone.1.f1","v":"False"}
+{"k":"many.f0","v":"False,False"}
+{"k":"many.f1","v":"False,False"}
+{"k":"same_cb.create_then_wait.ok","v":"true"}
+{"k":"deadlock.wait_before_exec.waiter.ok","v":"true"}
+{"k":"deadlock.wait_before_exec.creator.err","v":"InvalidOperationException: A circular GPUFence dependency was detected, this will cause a GPU deadlock. Check earlier fence creations / waits being performed on the graphics queue or on other async compute queues and remove this deadlock before proceeding."}
+{"k":"deadlock.mutual_cycle.err","v":"InvalidOperationException: A circular GPUFence dependency was detected, this will cause a GPU deadlock. Check earlier fence creations / waits being performed on the graphics queue or on other async compute queues and remove this deadlock before proceeding."}
+{"k":"wait.cleared_async.ok","v":"true"}
+{"k":"wait.unexec.gfx.ok","v":"true"}
+{"k":"logs.count","v":"3"}
+{"k":"logs.0","v":"Error:CommandBuffer 'AsyncMissingFlag' is being executed on an async compute queue but does not have the CommandBufferExecutionFlag AsyncCompute. Use CommandBuffer.SetExecutionFlags() to fix this."}
+{"k":"logs.1","v":"Error:GPUFence: A WaitOnGPUFence command has been issued against a fence that has not completed and will not be created this frame, this will cause the GPU to hang. The fence should have been created by command buffer ClearedAsyncOwner. Check that command buffer ClearedAsyncOwner has been executed this frame \n"}
+{"k":"logs.2","v":"Error:GPUFence: A WaitOnGPUFence command has been issued against a fence that has not completed and will not be created this frame, this will cause the GPU to hang. The fence should have been created by command buffer UnexecForGfx. Check that command buffer UnexecForGfx has been executed this frame \n"}
+{"k":"complete","v":true}

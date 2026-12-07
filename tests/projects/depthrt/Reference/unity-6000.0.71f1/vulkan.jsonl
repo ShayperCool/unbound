@@ -1,0 +1,116 @@
+{"k":"device.type","v":"Vulkan"}
+{"k":"device.reversedZ","v":"true"}
+{"k":"desc.d24","v":"None|D32_SFloat_S8_UInt|Depth|32|None"}
+{"k":"desc.d16","v":"None|D16_UNorm|Depth|16|None"}
+{"k":"desc.d32","v":"None|D32_SFloat_S8_UInt|Depth|32|None"}
+{"k":"desc.s24","v":"None|D24_UNorm|Shadowmap|24|CompareDepths"}
+{"k":"desc.std.logCount","v":"0"}
+{"k":"desc.d0.ctorLogs","v":"1"}
+{"k":"desc.d0","v":"True|None|D16_UNorm|Depth|16"}
+{"k":"desc.d0.logCount","v":"1"}
+{"k":"desc.d0.log.0","v":"Warning:Depth RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture."}
+{"k":"desc.s0.ctorLogs","v":"1"}
+{"k":"desc.s0","v":"True|None|D16_UNorm|Shadowmap|16"}
+{"k":"desc.s0.logCount","v":"1"}
+{"k":"desc.s0.log.0","v":"Warning:Shadowmap RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture."}
+{"k":"desc.none_none.ctorLogs","v":"1"}
+{"k":"desc.none_none","v":"True|None|D16_UNorm|Depth|16"}
+{"k":"desc.none_none.after_clear","v":"5,5,5,5"}
+{"k":"desc.none_none.after_draw","v":"4,8,12,16"}
+{"k":"desc.none_none.logCount","v":"1"}
+{"k":"desc.none_none.log.0","v":"Warning:Depth RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture."}
+{"k":"ctrl.color.clear_hex","v":"407fbfff"}
+{"k":"ctrl.color.draw_hex","v":"7f40bfff"}
+{"k":"ctrl.color.logCount","v":"0"}
+{"k":"bind.d24.after_clear","v":"5,5,5,5"}
+{"k":"bind.d24.after_draw","v":"4,8,12,16"}
+{"k":"bind.d24.after_gl_clear","v":"13,13,13,13"}
+{"k":"bind.d24.after_blit","v":"3,7,11,17"}
+{"k":"bind.d24.color_depth_buffers_clear","v":"7,7,7,7"}
+{"k":"bind.cross.color_hex","v":"bf7f40ff"}
+{"k":"bind.cross.depth","v":"5,9,13,19"}
+{"k":"bind.d24.logCount","v":"0"}
+{"k":"bind.s24.after_clear_raw","v":"5,5,5,5"}
+{"k":"bind.s24.after_draw_raw","v":"4,8,12,16"}
+{"k":"bind.s24.after_draw_cmp05","v":"20,20,0,0"}
+{"k":"bind.s24.logCount","v":"0"}
+{"k":"readpixels.ctrl.color.rgba32.px0","v":"20609fff"}
+{"k":"readpixels.ctrl.color.rgba32.px15","v":"20609fff"}
+{"k":"readpixels.ctrl.color.rgba32.logCount","v":"0"}
+{"k":"readpixels.d24.rgba32.px0","v":"aa55ccff"}
+{"k":"readpixels.d24.rgba32.px15","v":"aa55ccff"}
+{"k":"readpixels.d24.rgba32.logCount","v":"0"}
+{"k":"readpixels.d24.rgbafloat.px0","v":"aa55ccff"}
+{"k":"readpixels.d24.rgbafloat.px15","v":"aa55ccff"}
+{"k":"readpixels.d24.rgbafloat.logCount","v":"0"}
+{"k":"readpixels.d16.rgba32.px0","v":"aa55ccff"}
+{"k":"readpixels.d16.rgba32.px15","v":"aa55ccff"}
+{"k":"readpixels.d16.rgba32.logCount","v":"0"}
+{"k":"readpixels.s24.rgba32.px0","v":"aa55ccff"}
+{"k":"readpixels.s24.rgba32.px15","v":"aa55ccff"}
+{"k":"readpixels.s24.rgba32.logCount","v":"0"}
+{"k":"async.ctrl.color.state","v":"True|False"}
+{"k":"async.ctrl.color.len","v":"64"}
+{"k":"async.ctrl.color.logCount","v":"0"}
+{"k":"async.d24.state","v":"True|True"}
+{"k":"async.d24.logCount","v":"1"}
+{"k":"async.d24.log.0","v":"Error:AsyncGPUReadback - None (0) graphics format is not supported as source for async read back"}
+{"k":"async.d16.state","v":"True|True"}
+{"k":"async.d16.logCount","v":"1"}
+{"k":"async.d16.log.0","v":"Error:AsyncGPUReadback - None (0) graphics format is not supported as source for async read back"}
+{"k":"async.s24.state","v":"True|True"}
+{"k":"async.s24.logCount","v":"1"}
+{"k":"async.s24.log.0","v":"Error:AsyncGPUReadback - None (0) graphics format is not supported as source for async read back"}
+{"k":"copy.ctrl.col2col.whole","v":"40bf7fff"}
+{"k":"copy.ctrl.col2col.whole.logCount","v":"0"}
+{"k":"copy.d24_to_d24.whole","v":"4,8,12,16"}
+{"k":"copy.d24_to_d24.whole.logCount","v":"0"}
+{"k":"copy.d24_to_d24.elem","v":"4,8,12,16"}
+{"k":"copy.d24_to_d24.elem.logCount","v":"0"}
+{"k":"copy.d24_to_d24.full_region","v":"4,8,12,16"}
+{"k":"copy.d24_to_d24.full_region.logCount","v":"0"}
+{"k":"copy.d24_to_d24.region","v":"18,18,18,18"}
+{"k":"copy.d24_to_d24.region.logCount","v":"1"}
+{"k":"copy.d24_to_d24.region.log.0","v":"Error:Graphics.CopyTexture called with depth resource with region not fitting whole subresource (dst offset on gpu = 0, 0 ; src size 2 x 2 at mip 0)"}
+{"k":"copy.cmd.d24_to_d24.whole","v":"4,8,12,16"}
+{"k":"copy.cmd.d24_to_d24.whole.logCount","v":"0"}
+{"k":"copy.cmd.d24_to_d24.full_region","v":"4,8,12,16"}
+{"k":"copy.cmd.d24_to_d24.full_region.logCount","v":"0"}
+{"k":"copy.cmd.d24_to_d24.region","v":"18,18,18,18"}
+{"k":"copy.cmd.d24_to_d24.region.logCount","v":"1"}
+{"k":"copy.cmd.d24_to_d24.region.log.0","v":"Error:Graphics.CopyTexture called with depth resource with region not fitting whole subresource (dst offset on gpu = 0, 2 ; src size 2 x 2 at mip 0)"}
+{"k":"copy.d16_to_d16.whole","v":"4,8,12,16"}
+{"k":"copy.d16_to_d16.whole.logCount","v":"0"}
+{"k":"copy.d16_to_d16.region","v":"18,18,18,18"}
+{"k":"copy.d16_to_d16.region.logCount","v":"1"}
+{"k":"copy.d16_to_d16.region.log.0","v":"Error:Graphics.CopyTexture called with depth resource with region not fitting whole subresource (dst offset on gpu = 0, 0 ; src size 2 x 2 at mip 0)"}
+{"k":"copy.s24_to_s24.whole","v":"4,8,12,16"}
+{"k":"copy.s24_to_s24.whole.logCount","v":"0"}
+{"k":"copy.s24_to_s24.region","v":"18,18,18,18"}
+{"k":"copy.s24_to_s24.region.logCount","v":"1"}
+{"k":"copy.s24_to_s24.region.log.0","v":"Error:Graphics.CopyTexture called with depth resource with region not fitting whole subresource (dst offset on gpu = 0, 0 ; src size 2 x 2 at mip 0)"}
+{"k":"copy.d24_to_s24.whole","v":"18,18,18,18"}
+{"k":"copy.d24_to_s24.whole.logCount","v":"0"}
+{"k":"copy.s24_to_d24.whole","v":"18,18,18,18"}
+{"k":"copy.s24_to_d24.whole.logCount","v":"0"}
+{"k":"copy.d24_to_d16.whole","v":"18,18,18,18"}
+{"k":"copy.d24_to_d16.whole.logCount","v":"0"}
+{"k":"copy.d24_to_d16.elem","v":"18,18,18,18"}
+{"k":"copy.d24_to_d16.elem.logCount","v":"1"}
+{"k":"copy.d24_to_d16.elem.log.0","v":"Error:Graphics.CopyTexture called with mismatching data size (src (4x4 with format 94 -> 128 bytes) dst (4x4 with format 90 -> 32 bytes))"}
+{"k":"copy.d24_to_argb32.whole.hex","v":"7f40bfff"}
+{"k":"copy.d24_to_argb32.whole.logCount","v":"0"}
+{"k":"copy.d16_to_argb32.whole.hex","v":"7f40bfff"}
+{"k":"copy.d16_to_argb32.whole.logCount","v":"0"}
+{"k":"copy.d24_to_rfloat.whole.logCount","v":"0"}
+{"k":"copy.argb32_to_d24.whole","v":"18,18,18,18"}
+{"k":"copy.argb32_to_d24.whole.logCount","v":"0"}
+{"k":"copy.rfloat_to_d24.whole","v":"18,18,18,18"}
+{"k":"copy.rfloat_to_d24.whole.logCount","v":"0"}
+{"k":"copy.d24_to_tex2d_rgba.whole.logCount","v":"0"}
+{"k":"copy.tex2d_rgba_to_d24.whole.logCount","v":"0"}
+{"k":"copy.mip.count","v":"4|4"}
+{"k":"copy.mip.mip0.logCount","v":"0"}
+{"k":"copy.mip.logCount","v":"1"}
+{"k":"copy.mip.log.0","v":"Error:Graphics.CopyTexture called with invalid source mip level: got 1, have 1 mips (after mipmap limits if applicable)"}
+{"k":"complete","v":true}

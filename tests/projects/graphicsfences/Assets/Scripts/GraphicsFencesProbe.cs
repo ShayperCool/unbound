@@ -57,6 +57,14 @@ public class UitkProbe : MonoBehaviour
 
         var rt = Own(new RenderTexture(16, 1, 0, RenderTextureFormat.ARGB32));
         rt.Create();
+        // Prime an initial GPU command so Unity 6000.0.71f1 Vulkan has an active command buffer
+        // before immediate Graphics.CreateGraphicsFence calls (no effect on Metal or OpenGL Core).
+        using (var prime = new CommandBuffer { name = "Prime" })
+        {
+            prime.SetRenderTarget(rt);
+            prime.ClearRenderTarget(false, true, Color.black);
+            Graphics.ExecuteCommandBuffer(prime);
+        }
 
         // 1. Device capabilities
         Record("cap.device", SystemInfo.graphicsDeviceType.ToString());

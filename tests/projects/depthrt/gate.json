@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/depthrt/run.py check",
+    "python3 tests/projects/depthrt/run.py check --device vulkan"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/RenderTexture.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Graphics/CommandBuffer.cs",
+    "managed/UnityEngine/Graphics/AsyncReadback.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-app/src/render/resources.rs",
+    "tests/projects/nativegfx/",
+    "tests/projects/uitk/"
+  ]
+}

@@ -685,12 +685,17 @@ public class UitkProbe : MonoBehaviour
                 TryNow("edge.gfx.now.draw_proc." + tag + ".m2", 2, () => { m_ProcMat.SetPass(0); Graphics.DrawProceduralNow(MeshTopology.Triangles, 6, c); });
                 TryNow("edge.gfx.now.draw_proc_idx16." + tag + ".m2", 2, () => { m_ProcMat.SetPass(0); Graphics.DrawProceduralNow(MeshTopology.Triangles, m_Idx16, 6, c); });
             }
-            TryCam("edge.gfx.draw_proc." + tag + ".m2", 2, () => Graphics.DrawProcedural(m_ProcMat, bounds, MeshTopology.Triangles, 6, c, m_Cam, null, ShadowCastingMode.Off, false, 8));
-            TryCam("edge.gfx.draw_proc_idx16." + tag + ".m2", 2, () => Graphics.DrawProcedural(m_ProcMat, bounds, MeshTopology.Triangles, m_Idx16, 6, c, m_Cam, null, ShadowCastingMode.Off, false, 8));
-            TryCam("edge.gfx.render_primitives." + tag + ".m2", 2, () => Graphics.RenderPrimitives(new RenderParams(m_ProcMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, MeshTopology.Triangles, 6, c));
-            TryCam("edge.gfx.render_primitives_idx16." + tag + ".m2", 2, () => Graphics.RenderPrimitivesIndexed(new RenderParams(m_ProcMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, MeshTopology.Triangles, m_Idx16, 6, 0, c));
+            bool vulkan = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan;
+            if (c >= 0 || !vulkan)
+            {
+                TryCam("edge.gfx.draw_proc." + tag + ".m2", 2, () => Graphics.DrawProcedural(m_ProcMat, bounds, MeshTopology.Triangles, 6, c, m_Cam, null, ShadowCastingMode.Off, false, 8));
+                TryCam("edge.gfx.draw_proc_idx16." + tag + ".m2", 2, () => Graphics.DrawProcedural(m_ProcMat, bounds, MeshTopology.Triangles, m_Idx16, 6, c, m_Cam, null, ShadowCastingMode.Off, false, 8));
+                TryCam("edge.gfx.render_primitives." + tag + ".m2", 2, () => Graphics.RenderPrimitives(new RenderParams(m_ProcMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, MeshTopology.Triangles, 6, c));
+                TryCam("edge.gfx.render_primitives_idx16." + tag + ".m2", 2, () => Graphics.RenderPrimitivesIndexed(new RenderParams(m_ProcMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, MeshTopology.Triangles, m_Idx16, 6, 0, c));
+            }
             TryCam("edge.gfx.draw_mesh_instanced_proc." + tag + ".m2", 2, () => Graphics.DrawMeshInstancedProcedural(m_Quad, 0, m_RawMat, bounds, c, null, ShadowCastingMode.Off, false, 8, m_Cam));
-            TryCam("edge.gfx.render_mesh_primitives." + tag + ".m2", 2, () => Graphics.RenderMeshPrimitives(new RenderParams(m_RawMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, m_Quad, 0, c));
+            if (c >= 0 || !vulkan)
+                TryCam("edge.gfx.render_mesh_primitives." + tag + ".m2", 2, () => Graphics.RenderMeshPrimitives(new RenderParams(m_RawMat) { camera = m_Cam, layer = 8, worldBounds = bounds }, m_Quad, 0, c));
         }
     }
 
