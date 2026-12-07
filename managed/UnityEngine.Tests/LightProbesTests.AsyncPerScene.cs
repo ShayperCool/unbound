@@ -247,7 +247,9 @@ namespace Unbound.Tests
                 Assert.Equal(2, done);
                 Assert.Equal(origExtraX0 + 50f, LightmapSettings.lightProbes.positions[8].x, 4);
 
-                // Synchronous Tetrahedralize supersedes any older queued TetrahedralizeAsync.
+                // Synchronous Tetrahedralize completes immediately without cancelling an earlier
+                // queued TetrahedralizeAsync job (matches Unity 6000.0.71f1,
+                // tests/projects/lightprobes unload-geometry.jsonl).
                 Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(10f, 0f, 0f)), true));
                 LightProbes.TetrahedralizeAsync();
                 Assert.True(extraInst.SetPositionsSelf(Shifted(Box, new Vector3(30f, 0f, 0f)), true));
@@ -255,12 +257,13 @@ namespace Unbound.Tests
                 Assert.Equal(3, done);
                 Assert.Equal(origExtraX0 + 30f, LightmapSettings.lightProbes.positions[8].x, 4);
                 LightProbes.ExecuteMainThreadJobs();
-                Assert.Equal(3, done);
-                Assert.Equal(origExtraX0 + 30f, LightmapSettings.lightProbes.positions[8].x, 4);
+                Assert.Equal(4, done);
+                Assert.Equal(origExtraX0 + 10f, LightmapSettings.lightProbes.positions[8].x, 4);
 
                 // Two queued async jobs where the first completion calls synchronous Tetrahedralize
-                // and queues a fresh async job: must neither throw on empty queue nor drain the
-                // freshly queued job in the same ExecuteMainThreadJobs pass.
+                // and queues a fresh async job: the second already-queued async job still runs in
+                // the same ExecuteMainThreadJobs pass while the freshly queued +60 job waits for
+                // the next pass.
                 int reentrantDone = 0;
                 Action onReentrant = null;
                 onReentrant = () =>
@@ -281,13 +284,13 @@ namespace Unbound.Tests
                     LightProbes.TetrahedralizeAsync();
                     LightProbes.TetrahedralizeAsync();
                     LightProbes.ExecuteMainThreadJobs();
-                    // First async completed (1) + sync Tetrahedralize inside callback (2); second
-                    // stale async was cleared and the new +60 async is deferred to the next frame.
-                    Assert.Equal(2, reentrantDone);
-                    Assert.Equal(origExtraX0 + 40f, LightmapSettings.lightProbes.positions[8].x, 4);
+                    // First async (1) + sync Tetrahedralize inside callback (2) + second queued
+                    // async (3); the new +60 async is deferred to the next frame.
+                    Assert.Equal(3, reentrantDone);
+                    Assert.Equal(origExtraX0 + 5f, LightmapSettings.lightProbes.positions[8].x, 4);
 
                     LightProbes.ExecuteMainThreadJobs();
-                    Assert.Equal(3, reentrantDone);
+                    Assert.Equal(4, reentrantDone);
                     Assert.Equal(origExtraX0 + 60f, LightmapSettings.lightProbes.positions[8].x, 4);
                 }
                 finally
@@ -545,6 +548,146 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void UnloadSceneAsyncMarksUnloadingSwitchesActiveGuardsDuplicatesAndKeepsSceneListedDuringCallbacks()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            var events = new List<string>();
+            Action onNeeds = () => events.Add($"needs:cnt={SceneManager.sceneCount},loaded={SceneManager.loadedSceneCount}");
+            UnityEngine.Events.UnityAction<Scene> onUnloaded = s =>
+                events.Add($"unloaded:{s.name},cnt={SceneManager.sceneCount},loaded={SceneManager.loadedSceneCount},valid={s.IsValid()},isLoaded={s.isLoaded},shared={(LightProbes.GetSharedLightProbesForScene(s) != null)}");
+            UnityEngine.Events.UnityAction<Scene, Scene> onActive = (a, b) =>
+                events.Add($"active:{a.name}->{b.name},globalSelf={(LightmapSettings.lightProbes?.countSelf ?? -1)}");
+            LightProbes.needsRetetrahedralization += onNeeds;
+            SceneManager.sceneUnloaded += onUnloaded;
+            SceneManager.activeSceneChanged += onActive;
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var extraScene = scenes.Loaded("Extra", UniqueScenePath());
+                var mainProbes = Tetrahedralized(MainBox, 1f);
+                var extraProbes = Tetrahedralized(Box, 2f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), mainProbes);
+                LightProbes.SceneLoaded(extraScene.Handle.Value, NewLightingData(), extraProbes);
+                LightProbes.Tetrahedralize();
+
+                var main = new Scene(mainScene.Handle);
+                var extra = new Scene(extraScene.Handle);
+                SceneManager.SetActiveScene(extra);
+                Assert.Same(extraProbes, LightmapSettings.lightProbes);
+
+                events.Clear();
+                var op = SceneManager.UnloadSceneAsync(extra);
+                Assert.NotNull(op);
+                Assert.False(op.isDone);
+                bool completedFired = false;
+                op.completed += _ =>
+                {
+                    completedFired = true;
+                    events.Add($"completed:cnt={SceneManager.sceneCount},loaded={SceneManager.loadedSceneCount},valid={extra.IsValid()},shared={(LightProbes.GetSharedLightProbesForScene(extra) != null)}");
+                };
+
+                // Immediately after UnloadSceneAsync: active scene switched, isLoaded false,
+                // loadedSceneCount decremented, scene still valid/listed with shared probes.
+                Assert.Equal(main, SceneManager.GetActiveScene());
+                Assert.Same(mainProbes, LightmapSettings.lightProbes);
+                Assert.Equal(2, SceneManager.sceneCount);
+                Assert.Equal(1, SceneManager.loadedSceneCount);
+                Assert.True(extra.IsValid());
+                Assert.False(extra.isLoaded);
+                Assert.Same(extraProbes, LightProbes.GetSharedLightProbesForScene(extra));
+
+                // Guards: double unload returns null, last-loaded-scene unload returns null,
+                // SetActiveScene on unloading scene throws ArgumentException.
+                Assert.Null(SceneManager.UnloadSceneAsync(extra));
+                Assert.Null(SceneManager.UnloadSceneAsync(main));
+                Assert.Throws<ArgumentException>(() => SceneManager.SetActiveScene(extra));
+
+                // Process pending async unload: needsRetetrahedralization & sceneUnloaded still
+                // see sceneCount 2, loadedSceneCount 1, valid True, shared non-null; completed
+                // sees sceneCount 1, valid False, shared null.
+                SceneManagerInternal.ProcessPending();
+                Assert.True(op.isDone);
+                Assert.True(completedFired);
+                Assert.Equal(new[]
+                {
+                    "active:Extra->Main,globalSelf=8",
+                    "needs:cnt=2,loaded=1",
+                    "unloaded:Extra,cnt=2,loaded=1,valid=True,isLoaded=False,shared=True",
+                    "completed:cnt=1,loaded=1,valid=False,shared=False",
+                }, events);
+            }
+            finally
+            {
+                LightProbes.needsRetetrahedralization -= onNeeds;
+                SceneManager.sceneUnloaded -= onUnloaded;
+                SceneManager.activeSceneChanged -= onActive;
+                SceneManagerInternal.ResetPending();
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void UnloadSceneAsyncAndTetrahedralizeAsyncPreserveCallTimeSnapshotInBothOrders()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scenes = new Scenes();
+            int done = 0;
+            Action onDone = () => done++;
+            LightProbes.tetrahedralizationCompleted += onDone;
+            try
+            {
+                LightmapSettings.Reset();
+                var mainScene = scenes.Loaded("Main", UniqueScenePath());
+                var extraScene = scenes.Loaded("Extra", UniqueScenePath());
+                var mainProbes = Tetrahedralized(MainBox, 1f);
+                var extraProbes = Tetrahedralized(Box, 2f);
+                LightProbes.SceneLoaded(mainScene.Handle.Value, NewLightingData(), mainProbes);
+                LightProbes.SceneLoaded(extraScene.Handle.Value, NewLightingData(), extraProbes);
+                LightProbes.Tetrahedralize();
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+
+                // Order 1: UnloadSceneAsync followed immediately by TetrahedralizeAsync.
+                // UnloadSceneAsync has not removed staged probes yet, so TetrahedralizeAsync
+                // snapshots both scenes and completes even if ProcessPending runs before it.
+                done = 0;
+                var op1 = SceneManager.UnloadSceneAsync(new Scene(extraScene.Handle));
+                Assert.NotNull(op1);
+                LightProbes.TetrahedralizeAsync();
+                SceneManagerInternal.ProcessPending();
+                Assert.True(op1.isDone);
+                LightProbes.ExecuteMainThreadJobs();
+                Assert.Equal(1, done);
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+
+                // Explicit Tetrahedralize after unload drops back to Main alone (8 probes).
+                LightProbes.Tetrahedralize();
+                Assert.Equal(8, LightmapSettings.lightProbes.count);
+
+                // Order 2: TetrahedralizeAsync followed immediately by UnloadSceneAsync.
+                var extraScene2 = scenes.Loaded("Extra2", UniqueScenePath());
+                var extraProbes2 = Tetrahedralized(Box, 3f);
+                LightProbes.SceneLoaded(extraScene2.Handle.Value, NewLightingData(), extraProbes2);
+                done = 0;
+                LightProbes.TetrahedralizeAsync();
+                var op2 = SceneManager.UnloadSceneAsync(new Scene(extraScene2.Handle));
+                Assert.NotNull(op2);
+                LightProbes.ExecuteMainThreadJobs();
+                SceneManagerInternal.ProcessPending();
+                Assert.True(op2.isDone);
+                Assert.Equal(1, done);
+                Assert.Equal(16, LightmapSettings.lightProbes.count);
+            }
+            finally
+            {
+                LightProbes.tetrahedralizationCompleted -= onDone;
+                SceneManagerInternal.ResetPending();
+                LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
         public void UnmeasuredFamilyRetainsLegacyFallbackBehavior()
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
@@ -562,9 +705,16 @@ namespace Unbound.Tests
 
                 SceneManager.SetActiveScene(new Scene(empty.Handle));
                 Assert.Same(main, LightmapSettings.lightProbes);
+
+                // Unmeasured family retains synchronous UnloadSceneAsync fallback.
+                var op = SceneManager.UnloadSceneAsync(new Scene(empty.Handle));
+                Assert.NotNull(op);
+                Assert.True(op.isDone);
+                Assert.False(new Scene(empty.Handle).IsValid());
             }
             finally
             {
+                SceneManagerInternal.ResetPending();
                 LightmapSettings.Reset();
             }
         }

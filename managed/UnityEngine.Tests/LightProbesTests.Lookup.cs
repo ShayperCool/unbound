@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Tests;
 using Xunit;
 
 namespace Unbound.Tests
@@ -11,6 +12,7 @@ namespace Unbound.Tests
         [Fact]
         public void InvalidBoundsDoNotHideFiniteNearestProbeLighting()
         {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
             var set = new ProbeSet
             {
                 Positions = new[] { Vector3.zero, Vector3.right, new Vector3(float.NaN, 0, 0) },
@@ -22,6 +24,37 @@ namespace Unbound.Tests
             int hint = -1;
             Assert.True(set.Evaluate(Vector3.right, ref hint, out var sh, out _));
             Assert.Equal(7f, sh[0, 0]);
+        }
+
+        [Fact]
+        public void CoplanarAndSubFourProbeSetsReturnAmbientUnderMeasuredRelease()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var coplanar = new ProbeSet
+            {
+                Positions = new[]
+                {
+                    Vector3.zero, new Vector3(2, 0, 0), new Vector3(0, 0, 2),
+                    new Vector3(2, 0, 2), new Vector3(1, 0, 1),
+                },
+                Probes = new SphericalHarmonicsL2[5],
+                Occlusion = new[] { Vector4.zero, Vector4.zero, Vector4.zero, Vector4.zero, Vector4.zero },
+            };
+            for (int i = 0; i < coplanar.Probes.Length; i++) coplanar.Probes[i][0, 0] = 8f;
+            ProbeTetrahedralization.Build(coplanar);
+            Assert.Empty(coplanar.Cells);
+            int hint = 0;
+            Assert.False(coplanar.Evaluate(Vector3.zero, ref hint, out _, out var occ));
+            Assert.Equal(-1, hint);
+            Assert.Equal(Vector4.one, occ);
+            // Unmeasured release families retain the nearest-probe fallback when no cells exist.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                int unmeasuredHint = -1;
+                Assert.True(coplanar.Evaluate(Vector3.zero, ref unmeasuredHint, out var unmeasuredSh, out var unmeasuredOcc));
+                Assert.Equal(8f, unmeasuredSh[0, 0]);
+                Assert.Equal(Vector4.zero, unmeasuredOcc);
+            }
         }
 
         [Fact]

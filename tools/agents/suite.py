@@ -644,6 +644,17 @@ def recipes(release):
                                              '--report', '{work}/report.json'])
     R['lightprobes'] = guarded(lambda runs: ['{probe}/Reference/unity-{release}/probe.jsonl', f'{runs}/probe.jsonl',
                                              '--residuals', '{probe}/residuals.json'])
+    for profile, comp, fname in (
+        ('lifecycle', 'compare_lifecycle.py', 'lifecycle.jsonl'),
+        ('async-perscene', 'compare_async_perscene.py', 'async-perscene.jsonl'),
+        ('unload-geometry', 'compare_async_perscene.py', 'unload-geometry.jsonl'),
+    ):
+        if (PROJECTS/'lightprobes/Reference'/f'unity-{release}'/fname).is_file():
+            R['lightprobes'] += [
+                driver('run.py', f'{profile}-unbound', '--release', '{release}', '--label', f'{{label}}-{profile}',
+                       env={'UNBOUND_CLI': '{cli}', 'UNBOUND_MANAGED_DIR': '{managed}'}),
+                py(comp, f'{{probe}}/Reference/unity-{{release}}/{fname}', f'{{runs}}-{profile}/unbound/{fname}',
+                   '--report', f'{{work}}/report-{profile}.json')]
     # These drivers compare inside `unbound` mode and exit nonzero on a difference.
     for name in ('cullinggroup', 'inputframes'):
         R[name] = [driver('run.py', 'unbound', '--release', '{release}', '--label', '{label}',

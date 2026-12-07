@@ -1,0 +1,49 @@
+{"k":"lm.null.counts","v":"0 0"}
+{"k":"lm.empty.counts","v":"0 0"}
+{"k":"lm.1pt.counts","v":"1 0"}
+{"k":"lm.3pt.counts","v":"3 0"}
+{"k":"lm.4dup.counts","v":"1 0"}
+{"k":"lm.collinear.counts","v":"4 0"}
+{"k":"lm.coplanar.counts","v":"5 0"}
+{"k":"lm.dup_near.counts","v":"4 1"}
+{"k":"lm.dup_near.positions","v":"0,0,0 2,0,0 0,2,0 0,0,2"}
+{"k":"lm.dup_threshold.counts","v":"5 2"}
+{"k":"lm.dup_threshold.positions","v":"0,0,0 2,0,0 0,2,0 0,0,2 0.05,0,0"}
+{"k":"lm.dup_beyond.counts","v":"5 2"}
+{"k":"lm.dup_beyond.positions","v":"0,0,0 2,0,0 0,2,0 0,0,2 0.051,0,0"}
+{"k":"lm.dup_chain.counts","v":"4 1"}
+{"k":"lm.dup_chain.positions","v":"0,0,0 2,0,0 0,2,0 0,0,2"}
+{"k":"lm.thin_1e4.counts","v":"4 1"}
+{"k":"lm.large_dedup.pos_count","v":"80"}
+{"k":"lm.large_dedup.has_cells","v":"True"}
+{"k":"lm.large_dedup.last_pos","v":"3,3,4"}
+{"k":"unload.immediate.state","v":"cnt=2 loaded=1 valid=True isLoaded=False sharedSame=True"}
+{"k":"unload.guard.double_unload_null","v":"True"}
+{"k":"unload.guard.last_scene_null","v":"True"}
+{"k":"unload.guard.set_active_unloading_threw","v":"True"}
+{"k":"async_unload.unload_then_async.unload_events","v":"Preload:needsRetet | Preload:sceneUnloaded(Extra,cnt=2,loaded=1,valid=True,isLoaded=False) | Preload:op.completed"}
+{"k":"async_unload.unload_then_async.async_events","v":"MainJobs:tetDone(26/121)"}
+{"k":"async_unload.unload_then_async.counts","v":"26 121"}
+{"k":"async_unload.async_then_unload.unload_events","v":"Preload:needsRetet | Preload:sceneUnloaded(Extra,cnt=2,loaded=1,valid=True,isLoaded=False) | Preload:op.completed"}
+{"k":"async_unload.async_then_unload.async_events","v":"MainJobs:tetDone(26/121)"}
+{"k":"async_unload.async_then_unload.counts","v":"26 121"}
+{"k":"async_unload.async_then_sync.after_sync","v":"1 34.17"}
+{"k":"async_unload.async_then_sync.after_wait","v":"2 14.17"}
+{"k":"unload.active.immediate","v":"active=Main globalIsMain=True valid=True isLoaded=False sharedIsExtra=True"}
+{"k":"unload.active.events","v":"Update:activeChanged(Extra->Main,globalSelf=18) | Preload:needsRetet | Preload:sceneUnloaded(Extra,cnt=2,loaded=1,valid=True,isLoaded=False) | Preload:op.completed"}
+{"k":"unload.active.after","v":"valid=False sharedNull=True"}
+{"k":"coplanar.set_ok","v":"True"}
+{"k":"coplanar.counts","v":"18 0"}
+{"k":"coplanar.interp_is_ambient","v":"True"}
+{"k":"coplanar.calc_is_ambient","v":"True"}
+{"k":"coplanar.calc_occ","v":"1 1 1 1"}
+{"k":"coplanar.query_hint","v":"-1"}
+{"k":"coplanar.query_is_ambient","v":"True"}
+{"k":"coplanar.query_occ","v":"1 1 1 1"}
+{"k":"thin.has_cells","v":"True"}
+{"k":"thin.interp_sh","v":"8"}
+{"k":"thin.query_has_cell","v":"True"}
+{"k":"thin.query_sh","v":"8"}
+{"k":"single_dup.set_ok","v":"True"}
+{"k":"single_dup.counts","v":"18 18"}
+{"k":"complete","v":true}

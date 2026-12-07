@@ -531,5 +531,104 @@ namespace Unbound.Tests
             Assert.True(set.Interpolate(new Vector3(8f, 1.3f, 0f), ref cell, out var sh));
             Assert.True(float.IsFinite(sh[0, 0]));
         }
+
+        [Fact]
+        public void LightmappingTetrahedralizeDeduplicatesAgainstAllEarlierInputsAndHandlesDegeneracies()
+        {
+            using var release = UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured);
+            var tetra = new[] { Vector3.zero, new Vector3(2, 0, 0), new Vector3(0, 2, 0), new Vector3(0, 0, 2) };
+
+            UnityEditor.Lightmapping.Tetrahedralize(null, out var nullIdx, out var nullPos);
+            Assert.Empty(nullPos);
+            Assert.Empty(nullIdx);
+
+            UnityEditor.Lightmapping.Tetrahedralize(new[] { Vector3.zero, Vector3.right, Vector3.up }, out var threeIdx, out var threePos);
+            Assert.Equal(3, threePos.Length);
+            Assert.Empty(threeIdx);
+
+            UnityEditor.Lightmapping.Tetrahedralize(
+                new[] { Vector3.zero, new Vector3(2, 0, 0), new Vector3(0, 0, 2), new Vector3(2, 0, 2), new Vector3(1, 0, 1) },
+                out var coplanarIdx, out var coplanarPos);
+            Assert.Equal(5, coplanarPos.Length);
+            Assert.Empty(coplanarIdx);
+
+            // Chained duplicates: 0.04 is within 0.05 of 0, and 0.08 is within 0.05 of discarded 0.04.
+            var chain = tetra.Concat(new[] { new Vector3(0.04f, 0, 0), new Vector3(0.08f, 0, 0) }).ToArray();
+            UnityEditor.Lightmapping.Tetrahedralize(chain, out var chainIdx, out var chainPos);
+            Assert.Equal(4, chainPos.Length);
+            Assert.Equal(4, chainIdx.Length);
+
+            // Exact threshold 0.05 is retained (>= 0.05).
+            var threshold = tetra.Concat(new[] { new Vector3(0.05f, 0, 0) }).ToArray();
+            UnityEditor.Lightmapping.Tetrahedralize(threshold, out var threshIdx, out var threshPos);
+            Assert.Equal(5, threshPos.Length);
+            Assert.Equal(8, threshIdx.Length);
+
+            // Unmeasured family keeps the unimplemented stub fallback.
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                UnityEditor.Lightmapping.Tetrahedralize(tetra, out var unmeasuredIdx, out var unmeasuredPos);
+                Assert.Null(unmeasuredIdx);
+                Assert.Null(unmeasuredPos);
+            }
+        }
+
+        [Fact]
+        public void SpatialHashDeduplicationMatchesBruteForceOnLargeSetsAndEdgeCoordinates()
+        {
+            // > 64 positions to exercise the spatial hash path in RemoveDuplicatePositions,
+            // HasDuplicatePositions, and Combine(..., deduplicate: true).
+            var pts = new List<Vector3>();
+            for (int ix = 0; ix < 4; ix++)
+            for (int iy = 0; iy < 4; iy++)
+            for (int iz = 0; iz < 5; iz++)
+                pts.Add(new Vector3(ix, iy, iz)); // 80 distinct points
+            Assert.False(ProbeTetrahedralization.HasDuplicatePositions(pts.ToArray()));
+
+            pts.Add(new Vector3(0.04f, 0f, 0f));          // within 0.05 of (0,0,0)
+            pts.Add(new Vector3(0.08f, 0f, 0f));          // chained duplicate of discarded 0.04
+            pts.Add(new Vector3(3f, 3f, 4.049f));         // within 0.05 of (3,3,4)
+            pts.Add(new Vector3(3f, 3f, 4.051f));         // kept (81st)
+            pts.Add(new Vector3(1e16f, 0f, 0f));          // overflow bucket (82nd)
+            pts.Add(new Vector3(1e16f, 0f, 0f));          // duplicate in overflow bucket
+            var arr = pts.ToArray();
+            Assert.True(ProbeTetrahedralization.HasDuplicatePositions(arr));
+
+            var actual = ProbeTetrahedralization.RemoveDuplicatePositions(arr);
+            // Reference O(N^2) specification against all earlier input points.
+            const float epsSq = 0.05f * 0.05f;
+            var expected = new List<Vector3>();
+            for (int i = 0; i < arr.Length; i++)
+            {
+                bool dup = false;
+                for (int j = 0; j < i; j++)
+                    if ((arr[j] - arr[i]).sqrMagnitude < epsSq) { dup = true; break; }
+                if (!dup) expected.Add(arr[i]);
+            }
+            Assert.Equal(expected, actual);
+
+            // Large multi-scene Combine deduplication overwrites the first matching earlier probe.
+            var first = new ProbeSet
+            {
+                Positions = expected.Take(80).ToArray(),
+                Probes = Enumerable.Range(0, 80).Select(_ => { var sh = default(UnityEngine.Rendering.SphericalHarmonicsL2); sh[0, 0] = 1f; return sh; }).ToArray(),
+                Occlusion = Enumerable.Repeat(Vector4.one, 80).ToArray(),
+            };
+            var second = new ProbeSet
+            {
+                Positions = new[] { new Vector3(0.02f, 0f, 0f), new Vector3(10f, 10f, 10f) },
+                Probes = new[]
+                {
+                    new UnityEngine.Rendering.SphericalHarmonicsL2 { [0, 0] = 9f },
+                    new UnityEngine.Rendering.SphericalHarmonicsL2 { [0, 0] = 5f },
+                },
+                Occlusion = new[] { new Vector4(0.25f, 1f, 1f, 1f), Vector4.one },
+            };
+            var combined = ProbeTetrahedralization.Combine(new List<ProbeSet> { first, second }, deduplicate: true);
+            Assert.Equal(81, combined.Positions.Length);
+            Assert.Equal(9f, combined.Probes[0][0, 0]);
+            Assert.Equal(0.25f, combined.Occlusion[0].x);
+            Assert.Equal(5f, combined.Probes[80][0, 0]);
+        }
     }
 }

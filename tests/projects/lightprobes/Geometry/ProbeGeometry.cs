@@ -39,30 +39,7 @@ public static class ProbeGeometry
 
     static void Mesh(Vector3[] points, out int[] indices, out Vector3[] positions)
     {
-        if (!IsEngine)
-        {
-            UnityEditor.Lightmapping.Tetrahedralize(points, out indices, out positions);
-            return;
-        }
-        // This diagnostic uses the engine's mesh builder directly, separately from baked data.
-        var assembly = typeof(LightProbes).Assembly;
-        var setType = assembly.GetType("UnityEngine.ProbeSet", true);
-        var builder = assembly.GetType("UnityEngine.ProbeTetrahedralization", true);
-        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
-        var set = Activator.CreateInstance(setType, true);
-        setType.GetField("Positions", fields).SetValue(set, points);
-        builder.GetMethod("Build", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new[] { set });
-        var cells = (Array)setType.GetField("Cells", fields).GetValue(set);
-        var result = new List<int>();
-        foreach (var cell in cells)
-        {
-            var type = cell.GetType();
-            int d = (int)type.GetField("I3", fields).GetValue(cell);
-            if (d < 0) continue;
-            foreach (var name in new[] { "I0", "I1", "I2", "I3" }) result.Add((int)type.GetField(name, fields).GetValue(cell));
-        }
-        indices = result.ToArray();
-        positions = points;
+        UnityEditor.Lightmapping.Tetrahedralize(points, out indices, out positions);
     }
 
     static void Cycle()
