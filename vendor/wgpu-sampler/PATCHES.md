@@ -337,7 +337,7 @@ swizzle rather than expanding to 4-byte `RGBA8`.
 
 `wgpu-core` and `wgpu` expose opt-in `Device::supports_texture_view_swizzle` and
 `Texture::create_view_swizzled`, validating that non-identity swizzles only target sampled-only
-`R8Unorm` views (without `RENDER_ATTACHMENT` or `STORAGE_BINDING`) on supported backends. Ordinary
+`R8Unorm` textures and views (without `RENDER_ATTACHMENT` or `STORAGE_BINDING`) on supported backends. Ordinary
 `Texture::create_view` calls remain unchanged.
 
 Measured on Linux OpenGL Core and Vulkan against Unity 6000.0.71f1 (`tests/projects/alpha8storage`).

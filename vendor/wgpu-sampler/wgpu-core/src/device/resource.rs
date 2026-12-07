@@ -2198,17 +2198,18 @@ impl Device {
         };
 
         if swizzle != hal::TextureViewSwizzle::Identity {
+            let incompatible =
+                wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING;
             let unsupported = !self.supports_texture_view_swizzle()
                 || resolved_format != TextureFormat::R8Unorm
                 || !resolved_usage.contains(wgt::TextureUsages::TEXTURE_BINDING)
-                || resolved_usage.intersects(
-                    wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING,
-                );
+                || resolved_usage.intersects(incompatible)
+                || texture.desc.usage.intersects(incompatible);
             if unsupported {
                 return Err(resource::CreateTextureViewError::UnsupportedSwizzle(
                     swizzle,
                     resolved_format,
-                    resolved_usage,
+                    resolved_usage | texture.desc.usage,
                 ));
             }
         }

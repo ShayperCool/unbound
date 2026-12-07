@@ -1467,6 +1467,13 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
             device.supports_texture_view_swizzle(),
             "{label}: expected native texture view swizzle support"
         );
+        struct RestoreCaps(super::resources::NormFormatCaps);
+        impl Drop for RestoreCaps {
+            fn drop(&mut self) {
+                super::resources::set_norm_format_caps(self.0);
+            }
+        }
+        let _restore_caps = RestoreCaps(super::resources::norm_format_caps());
         let caps = super::resources::NormFormatCaps::query_with_swizzle(
             &adapter,
             device.features(),
@@ -1563,6 +1570,35 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
             )[0],
             [0, 0, 0, 180],
             "{label}: mip_base=1 load must keep AlphaFromRed swizzle"
+        );
+
+        // A parent R8Unorm texture with RENDER_ATTACHMENT usage must reject swizzled views cleanly
+        // via validation even when the view descriptor narrows usage to TEXTURE_BINDING.
+        let rt_r8 = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("alpha8 swizzle render-target control"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = rt_r8.create_view_swizzled(
+            &wgpu::TextureViewDescriptor {
+                usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                ..Default::default()
+            },
+            wgpu::TextureViewSwizzle::AlphaFromRed,
+        );
+        assert!(
+            bevy::tasks::block_on(scope.pop()).is_some(),
+            "{label}: swizzled view on RENDER_ATTACHMENT R8Unorm texture must fail validation"
         );
     }
 

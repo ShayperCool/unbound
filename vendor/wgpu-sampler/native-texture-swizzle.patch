@@ -43,7 +43,7 @@ index 8d853c1a44..db8b676d32 100644
                  Err(e) => break 'error e,
              };
 diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
-index f88433dc76..88f5eb132d 100644
+index f88433dc76..253981df01 100644
 --- a/wgpu-core/src/device/resource.rs
 +++ b/wgpu-core/src/device/resource.rs
 @@ -1387,6 +1387,28 @@ impl Device {
@@ -99,22 +99,23 @@ index f88433dc76..88f5eb132d 100644
      ) -> Result<Arc<TextureView>, resource::CreateTextureViewError> {
          self.check_is_valid()?;
  
-@@ -2165,12 +2197,33 @@ impl Device {
+@@ -2165,12 +2197,34 @@ impl Device {
              array_layer_count: Some(resolved_array_layer_count),
          };
  
 +        if swizzle != hal::TextureViewSwizzle::Identity {
++            let incompatible =
++                wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING;
 +            let unsupported = !self.supports_texture_view_swizzle()
 +                || resolved_format != TextureFormat::R8Unorm
 +                || !resolved_usage.contains(wgt::TextureUsages::TEXTURE_BINDING)
-+                || resolved_usage.intersects(
-+                    wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::STORAGE_BINDING,
-+                );
++                || resolved_usage.intersects(incompatible)
++                || texture.desc.usage.intersects(incompatible);
 +            if unsupported {
 +                return Err(resource::CreateTextureViewError::UnsupportedSwizzle(
 +                    swizzle,
 +                    resolved_format,
-+                    resolved_usage,
++                    resolved_usage | texture.desc.usage,
 +                ));
 +            }
 +        }
