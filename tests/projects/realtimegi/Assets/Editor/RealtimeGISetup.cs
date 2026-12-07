@@ -918,6 +918,81 @@ public static class RealtimeGISetup
                 lit.Add(Static(PrimitiveType.Cube, "Box120", new Vector3(0.6f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
                 limits["Box120"] = (0.5f, 120f);
 
+                // Max Angle > 180, NaN and negative: wraps cosine without clamping at 180 (200 joins
+                // 110-degree roof sides; 270 and 360 keep them apart; NaN and < 0 preserve UVs).
+                lit.Add(Solid(name, "Roof200", new Vector3(-2.2f, 2.0f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(55f, 0.4f, 1.3f)));
+                limits["Roof200"] = (0.5f, 200f);
+                lit.Add(Solid(name, "Roof270", new Vector3(-2.2f, 1.2f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(55f, 0.4f, 1.3f)));
+                limits["Roof270"] = (0.5f, 270f);
+                lit.Add(Solid(name, "Roof360", new Vector3(2.2f, 2.0f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(55f, 0.4f, 1.3f)));
+                limits["Roof360"] = (0.5f, 360f);
+                lit.Add(Solid(name, "RoofNaN", new Vector3(2.2f, 1.2f, -1.6f), Vector3.zero, white, new Vector3(0f, -1f, 0.65f), false, Roof(55f, 0.4f, 1.3f)));
+                limits["RoofNaN"] = (0.5f, float.NaN);
+                lit.Add(Static(PrimitiveType.Cube, "Box200", new Vector3(-1.4f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
+                limits["Box200"] = (0.5f, 200f);
+                lit.Add(Static(PrimitiveType.Cube, "Box270", new Vector3(1.4f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
+                limits["Box270"] = (0.5f, 270f);
+                lit.Add(Static(PrimitiveType.Cube, "Box360", new Vector3(2.2f, 0.35f, -2.2f), new Vector3(0.6f, 0.5f, 0.4f), white));
+                limits["Box360"] = (0.5f, 360f);
+
+                // Zero / singular scales: single-axis zero keeps non-zero faces plus a degenerate
+                // chart; two-axis or all-zero collapses every triangle to zero area and is excluded.
+                lit.Add(Static(PrimitiveType.Cube, "ScaleZeroX", new Vector3(-1.8f, 1.5f, 1.6f), new Vector3(0f, 0.6f, 0.6f), white));
+                var zeroParent = new GameObject("ZeroParent");
+                zeroParent.transform.position = new Vector3(-1.0f, 1.5f, 1.6f);
+                zeroParent.transform.localScale = new Vector3(0f, 1f, 1f);
+                var childZero = Static(PrimitiveType.Cube, "ChildZeroParent", Vector3.zero, new Vector3(0.6f, 0.6f, 0.6f), white);
+                childZero.transform.SetParent(zeroParent.transform, false);
+                lit.Add(childZero);
+                lit.Add(Static(PrimitiveType.Cube, "ScaleZeroXY", new Vector3(-0.2f, 1.5f, 1.6f), new Vector3(0f, 0f, 0.6f), white));
+                lit.Add(Static(PrimitiveType.Cube, "ScaleAllZero", new Vector3(0.4f, 1.5f, 1.6f), Vector3.zero, white));
+
+                // Projected parts whose normals cancel out: a closed shared-vertex box and a
+                // double-sided quad with collapsed own UVs so projection is chosen.
+                {
+                    var cv = new[]
+                    {
+                        new Vector3(-0.35f, -0.25f, -0.2f), new Vector3(0.35f, -0.25f, -0.2f),
+                        new Vector3(0.35f, 0.25f, -0.2f), new Vector3(-0.35f, 0.25f, -0.2f),
+                        new Vector3(-0.35f, -0.25f, 0.2f), new Vector3(0.35f, -0.25f, 0.2f),
+                        new Vector3(0.35f, 0.25f, 0.2f), new Vector3(-0.35f, 0.25f, 0.2f),
+                    };
+                    var cn = new Vector3[8];
+                    var cuv = new Vector2[8];
+                    for (int i = 0; i < 8; i++) { cn[i] = cv[i].normalized; cuv[i] = new Vector2(0.5f, 0.5f); }
+                    var ct = new[] { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5 };
+                    var cbox = new Mesh { name = "CancelledBox" };
+                    cbox.SetVertices(cv); cbox.SetNormals(cn); cbox.SetUVs(0, cuv); cbox.SetUVs(1, cuv); cbox.SetTriangles(ct, 0);
+                    cbox.RecalculateBounds();
+                    AssetDatabase.CreateAsset(cbox, $"{Scenes}/{name}CancelledBox.asset");
+                    var cboxR = Shape("CancelledBox", cbox, new Vector3(-0.4f, 2.3f, 1.6f), Vector3.zero, Vector3.one, white);
+                    var cso = new SerializedObject(cboxR);
+                    cso.FindProperty("m_IgnoreNormalsForChartDetection").boolValue = true;
+                    cso.ApplyModifiedPropertiesWithoutUndo();
+                    lit.Add(cboxR);
+
+                    var dv = new[]
+                    {
+                        new Vector3(-0.45f, 0f, -0.25f), new Vector3(0.45f, 0f, -0.25f),
+                        new Vector3(0.45f, 0f, 0.25f), new Vector3(-0.45f, 0f, 0.25f),
+                        new Vector3(-0.45f, 0f, -0.25f), new Vector3(0.45f, 0f, -0.25f),
+                        new Vector3(0.45f, 0f, 0.25f), new Vector3(-0.45f, 0f, 0.25f),
+                    };
+                    var dn = new[] { Vector3.up, Vector3.up, Vector3.up, Vector3.up, Vector3.down, Vector3.down, Vector3.down, Vector3.down };
+                    var duv = new Vector2[8];
+                    for (int i = 0; i < 8; i++) duv[i] = new Vector2(0.5f, 0.5f);
+                    var dt = new[] { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7 };
+                    var dquad = new Mesh { name = "DoubleSidedQuad" };
+                    dquad.SetVertices(dv); dquad.SetNormals(dn); dquad.SetUVs(0, duv); dquad.SetUVs(1, duv); dquad.SetTriangles(dt, 0);
+                    dquad.RecalculateBounds();
+                    AssetDatabase.CreateAsset(dquad, $"{Scenes}/{name}DoubleSidedQuad.asset");
+                    var dquadR = Shape("DoubleSidedQuad", dquad, new Vector3(0.7f, 2.3f, 1.6f), Vector3.zero, Vector3.one, white);
+                    var dso = new SerializedObject(dquadR);
+                    dso.FindProperty("m_IgnoreNormalsForChartDetection").boolValue = true;
+                    dso.ApplyModifiedPropertiesWithoutUndo();
+                    lit.Add(dquadR);
+                }
+
                 // Scale In Lightmap 0 (both Preserve UVs off and on) and a mesh without normals:
                 // excluded from realtime systems by the Editor's precompute.
                 lit.Add(Static(PrimitiveType.Cube, "ScaleZeroAuto", new Vector3(0f, 3.2f, -1.8f), new Vector3(0.6f, 0.6f, 0.6f), white));

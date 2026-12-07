@@ -104,18 +104,25 @@ fn inverse_transpose(m: &Matrix) -> Option<Matrix> {
 /// The mesh's positions and normals under the matrix: positions and normals (turned by the
 /// inverse transpose) summed as ((x + y) + z) terms, normals divided by their length (its
 /// square summed as (y + x) + z). A normal of no length stays zero, which the charts handle as
-/// they did before (a vertex no triangle with area uses, say). `None` when the matrix is
-/// singular.
+/// they did before (a vertex no triangle with area uses, say). When the matrix is finite but
+/// singular (a zero scale along an axis, tests/projects/realtimegi RoomEdge `ScaleZeroX`),
+/// positions are still transformed and all normals become zero, matching the Unity 6000.0.71f1
+/// Editor. `None` when the matrix has a non-finite entry.
 pub fn apply(
     m: &Matrix,
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
 ) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
-    let t = inverse_transpose(m)?;
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let placed = positions
         .iter()
         .map(|&[x, y, z]| [0, 1, 2].map(|r| ((m[r] * x + m[3 + r] * y) + m[6 + r] * z) + 0.0))
         .collect();
+    let Some(t) = inverse_transpose(m) else {
+        return Some((placed, vec![[0.0; 3]; normals.len()]));
+    };
     let mut turned = Vec::with_capacity(normals.len());
     for &[x, y, z] in normals {
         let n = [0, 1, 2].map(|r| (t[r] * x + t[3 + r] * y) + t[6 + r] * z);
@@ -223,9 +230,20 @@ mod tests {
         let n = [0.6f32 * 0.5, 0.8 * (1.0 / 3.0), 0.0];
         let length = (n[1] * n[1] + n[0] * n[0]).sqrt();
         assert_eq!(turned, [[n[0] / length, n[1] / length, 0.0]]);
-        // A singular matrix is not made; a normal of no length stays zero, and one that is not
-        // finite or whose length is not stays so.
-        assert!(apply(&[0.0; 9], &[[0.0; 3]], &[[0.0, 1.0, 0.0]]).is_none());
+        // A finite singular matrix transforms positions and zeroes normals; a non-finite matrix
+        // returns None. A normal of no length stays zero, and one that is not finite or whose
+        // length is not stays so.
+        let flat_x = [0.0, 0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0, 0.6];
+        let (placed_flat, turned_flat) =
+            apply(&flat_x, &[[1.0, -2.0, 3.0]], &[[1.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(placed_flat, [[0.0, -1.2, 1.8000001]]);
+        assert_eq!(turned_flat, [[0.0; 3]]);
+        assert_eq!(
+            apply(&[0.0; 9], &[[1.0, 2.0, 3.0]], &[[0.0, 1.0, 0.0]]).unwrap(),
+            (vec![[0.0; 3]], vec![[0.0; 3]])
+        );
+        assert!(apply(&[f32::NAN; 9], &[[0.0; 3]], &[[0.0, 1.0, 0.0]]).is_none());
+        assert!(apply(&[f32::INFINITY; 9], &[[0.0; 3]], &[[0.0, 1.0, 0.0]]).is_none());
         assert_eq!(apply(&m, &[[0.0; 3]], &[[0.0; 3]]).unwrap().1, [[0.0; 3]]);
         let odd = [[f32::NAN, 0.0, 1.0], [f32::MAX, f32::MAX, 0.0]];
         let (_, turned) = apply(&m, &[[0.0; 3]; 2], &odd).unwrap();

@@ -1040,7 +1040,7 @@ namespace UnityEngine
                 if (!(pair.Value is MeshRenderer renderer) || renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
                 if (!TakesContributor(file.Path, pair.Key, renderer, lowerLods)) continue;
                 if (BakeRequestOf(pair.Key, renderer, resolution, settings, out var why) is object request) renderers.Add(request);
-                else refused.Add($"'{renderer.name}': {why}");
+                else if (why != null) refused.Add($"'{renderer.name}': {why}");
             }
             foreach (var why in refused)
                 Warn("bake:" + file.Path + why, $"{file.Path}: a renderer is left out of Unbound's realtime GI bake: {why}");
@@ -1108,7 +1108,9 @@ namespace UnityEngine
             for (int sub = 0; sub < mesh.subMeshCount; sub++)
                 if (mesh.GetTopology(sub) != MeshTopology.Triangles) { why = $"a submesh of {mesh.GetTopology(sub)}"; return null; }
             float scale = RealtimeTexelsPerUnit(renderer, resolution);
-            if (!(scale > 0f)) { why = "it has no realtime lightmap resolution (Scale In Lightmap 0 is not measured)"; return null; }
+            // Scale In Lightmap 0 is excluded from realtime systems by the Unity 6000.0.71f1
+            // Editor (tests/projects/realtimegi RoomEdge: ScaleZeroAuto, ScaleZeroPreserved).
+            if (!(scale > 0f)) return null;
             if (!(ParametersOf(renderer.m_LightmapParameters, settings) is BakeParameters parameters))
             {
                 why = EffectiveParameters(renderer.m_LightmapParameters, settings).Guid == BuiltinExtraGuid
@@ -1118,9 +1120,28 @@ namespace UnityEngine
             }
             if (parameters.Refusal() is string refusal) { why = "its Lightmap Parameters have " + refusal; return null; }
             bool automatic = MakesAutomaticCharts(renderer);
-            if (automatic && AutomaticChartsRefusal(renderer, mesh, s_NoRenderers) is string charts) { why = charts; return null; }
             var vertices = mesh.vertices;
             var normals = mesh.normals;
+            // A mesh without normals is excluded from realtime systems (RoomEdge: NoNormals).
+            if (automatic && normals.Length != vertices.Length) return null;
+            if (automatic && AutomaticChartsRefusal(renderer, mesh, s_NoRenderers) is string charts) { why = charts; return null; }
+            var triangles = mesh.triangles;
+            var m = renderer.transform.localToWorldMatrix;
+            // A renderer whose world triangles all have zero area (e.g. localScale (0, 0, 0) or
+            // (0, 0, 0.6)) is excluded from realtime systems by the Unity 6000.0.71f1 Editor
+            // (RoomEdge: ScaleZeroXY, ScaleAllZero).
+            bool hasArea = false;
+            for (int t = 0; t + 2 < triangles.Length; t += 3)
+            {
+                int i0 = triangles[t], i1 = triangles[t + 1], i2 = triangles[t + 2];
+                if ((uint)i0 >= (uint)vertices.Length || (uint)i1 >= (uint)vertices.Length || (uint)i2 >= (uint)vertices.Length)
+                    continue;
+                var a = m.MultiplyPoint3x4(vertices[i0]);
+                var b = m.MultiplyPoint3x4(vertices[i1]);
+                var c = m.MultiplyPoint3x4(vertices[i2]);
+                if (Vector3.Cross(b - a, c - a).sqrMagnitude > 0f) { hasArea = true; break; }
+            }
+            if (!hasArea) return null;
             var source = mesh.uv3;
             if (source.Length != vertices.Length) source = mesh.uv2;
             if (source.Length != vertices.Length) source = mesh.uv;
@@ -1137,7 +1158,6 @@ namespace UnityEngine
                     normalValues[3 * v] = normals[v].x; normalValues[3 * v + 1] = normals[v].y; normalValues[3 * v + 2] = normals[v].z;
                 }
             }
-            var m = renderer.transform.localToWorldMatrix;
             var matrix = new float[16];
             for (int c = 0; c < 4; c++)
                 for (int r = 0; r < 4; r++) matrix[4 * c + r] = m[r, c];
@@ -1148,7 +1168,7 @@ namespace UnityEngine
                 positions,
                 normals = normalValues,
                 uvs,
-                triangles = mesh.triangles,
+                triangles,
                 localToWorld = matrix,
                 pixelSize = 1f / scale,
                 minChartTexels = renderer.m_MinimumChartSize,

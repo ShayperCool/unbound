@@ -1069,27 +1069,26 @@ namespace UnityEngine
         }
 
         /// <summary>Why the charts of a renderer with Optimize Realtime UVs are not made, or
-        /// null: what is not measured (a zero or non-finite scale up the hierarchy, a Max Angle
-        /// over 180 degrees, no normals),
-        /// and a renderer of <paramref name="unshared"/> (renderers sharing a geometry whose
-        /// layouts depend on which of their matrices it is made of).
+        /// null: what is not measured (a non-finite scale up the hierarchy, a non-finite Max Angle,
+        /// no normals), and a renderer of <paramref name="unshared"/> (renderers sharing a geometry
+        /// whose layouts depend on which of their matrices it is made of).
         /// (Renderers with the same mesh and instance matrix share their charts:
-        /// tests/projects/realtimegi RoomTurned, SharedTurned and SharedFlat; mirrored scales and
-        /// Max Angle 90 and 120: RoomEdge.)</summary>
+        /// tests/projects/realtimegi RoomTurned, SharedTurned and SharedFlat; mirrored/zero scales
+        /// and Max Angle 90..360: RoomEdge.)</summary>
         internal static string AutomaticChartsRefusal(MeshRenderer renderer, Mesh mesh, Dictionary<Renderer, string> unshared)
         {
             using var engineReads = Mesh.EngineReads();
             if (unshared.TryGetValue(renderer, out var shared)) return shared;
-            if (!(renderer.m_AutoUVMaxAngle <= 180f))
-                return $"'{renderer.name}' has Optimize Realtime UVs with Max Angle {renderer.m_AutoUVMaxAngle} (over 180 degrees is not measured)";
+            if (!float.IsFinite(renderer.m_AutoUVMaxAngle))
+                return $"'{renderer.name}' has Optimize Realtime UVs with non-finite Max Angle {renderer.m_AutoUVMaxAngle}";
             var size = renderer.transform.lossyScale;
-            if (!(size.x != 0f && size.y != 0f && size.z != 0f && float.IsFinite(size.x) && float.IsFinite(size.y) && float.IsFinite(size.z)))
-                return $"'{renderer.name}' has Optimize Realtime UVs and a scale of {size} (a zero scale is not measured)";
+            if (!(float.IsFinite(size.x) && float.IsFinite(size.y) && float.IsFinite(size.z)))
+                return $"'{renderer.name}' has Optimize Realtime UVs and a non-finite scale of {size}";
             for (var t = renderer.transform; t != null; t = t.parent)
             {
                 var s = t.localScale;
-                if (!(s.x != 0f && s.y != 0f && s.z != 0f && float.IsFinite(s.x) && float.IsFinite(s.y) && float.IsFinite(s.z)))
-                    return $"'{renderer.name}' has Optimize Realtime UVs and '{t.name}' a scale of {s} (a zero scale is not measured)";
+                if (!(float.IsFinite(s.x) && float.IsFinite(s.y) && float.IsFinite(s.z)))
+                    return $"'{renderer.name}' has Optimize Realtime UVs and '{t.name}' a non-finite scale of {s}";
             }
             if (mesh.normals.Length != mesh.vertexCount)
                 return $"'{renderer.name}' has Optimize Realtime UVs and no normals";

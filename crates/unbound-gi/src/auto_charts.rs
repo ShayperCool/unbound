@@ -1593,10 +1593,14 @@ fn check_mesh(mesh: &Mesh, params: &Params) -> Result<()> {
         mesh.uvs.len(),
         mesh.positions.len()
     );
-    // (With a limit of zero the precompute keeps the mesh's own charts: those are not made
-    // here.)
+    // (With a limit of zero or NaN the precompute keeps the mesh's own charts: those are not
+    // made here. Finite Max Angle > 180 uses `cos(2 * (angle / 360) * pi)` without clamping,
+    // matching the Unity 6000.0.71f1 Editor, tests/projects/realtimegi RoomEdge.)
     ensure!(
-        params.max_distance > 0.0 && params.max_angle > 0.0 && params.max_angle <= 180.0,
+        params.max_distance > 0.0
+            && params.max_distance.is_finite()
+            && params.max_angle > 0.0
+            && params.max_angle.is_finite(),
         "automatic charts with Max Distance {} and Max Angle {}",
         params.max_distance,
         params.max_angle
@@ -1709,12 +1713,6 @@ fn charts_with(
             for &v in &group.vertices {
                 uvs[v] = mesh.uvs[v];
             }
-        } else {
-            ensure!(
-                group.normal != [0.0; 3],
-                "a part of the mesh ({} triangles) whose normals cancel out is projected: on which side of its plane is not made yet",
-                group.triangles.len()
-            );
         }
     }
     // Each chart from the corner of its bounds.
@@ -2138,13 +2136,22 @@ mod tests {
         let counts: Vec<usize> = choices(20.0).iter().map(|c| c.triangles.len()).collect();
         assert_eq!(counts, [1, 2]);
         assert_eq!(choices(20.5).len(), 1);
-        // Max Angle >= 90 is accepted up to 180 (tests/projects/realtimegi RoomEdge: 90 and 120).
+        // Max Angle >= 90 is accepted without clamping at 180 (tests/projects/realtimegi
+        // RoomEdge: 90, 120, 200, 270, 360).
         assert_eq!(at(90.0).unwrap().triangles.len(), 1);
         assert_eq!(at(120.0).unwrap().triangles.len(), 1);
         assert_eq!(at(180.0).unwrap().triangles.len(), 1);
+        assert_eq!(at(200.0).unwrap().triangles.len(), 1);
+        assert_eq!(at(270.0).unwrap().triangles.len(), 1);
+        // At 360 degrees, cos(2*pi) = 1.0 rejects the 20-degree tilt -> 2 separate charts.
+        assert_eq!(at(360.0).unwrap().triangles.len(), 2);
         for limits in [
             Params {
                 max_distance: 0.0,
+                ..LIMITS
+            },
+            Params {
+                max_distance: f32::INFINITY,
                 ..LIMITS
             },
             Params {
@@ -2152,7 +2159,11 @@ mod tests {
                 ..LIMITS
             },
             Params {
-                max_angle: 181.0,
+                max_angle: -10.0,
+                ..LIMITS
+            },
+            Params {
+                max_angle: f32::INFINITY,
                 ..LIMITS
             },
             Params {
@@ -2166,6 +2177,48 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Control for Max Angle > 180: two faces 110 degrees apart join at 200 degrees
+    /// (`cos(200°) = -0.94`), stay separate at 270 degrees (`cos(270°) = +1.19e-8` in f32) and
+    /// 360 degrees (`cos(360°) = +1.0`), matching the Unity 6000.0.71f1 Editor (RoomEdge).
+    #[test]
+    fn wide_max_angle_wraps_cosine_without_clamping() {
+        let (sin, cos) = 55.0f32.to_radians().sin_cos();
+        let mut roof = Shape::default();
+        roof.quad(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0],
+                [cos, -sin, 2.0],
+                [cos, -sin, 0.0],
+            ],
+            [sin, cos, 0.0],
+        );
+        roof.quad(
+            [
+                [0.0, 0.0, 0.0],
+                [-cos, -sin, 0.0],
+                [-cos, -sin, 2.0],
+                [0.0, 0.0, 2.0],
+            ],
+            [-sin, cos, 0.0],
+        );
+        let count = |max_angle: f32| {
+            auto_charts(
+                &roof.mesh(),
+                &Params {
+                    max_angle,
+                    ..LIMITS
+                },
+            )
+            .unwrap()
+            .triangles
+            .len()
+        };
+        assert_eq!(count(200.0), 1);
+        assert_eq!(count(270.0), 2);
+        assert_eq!(count(360.0), 2);
     }
 
     /// Control for Max Angle >= 90: two faces 110 degrees apart stay separate at 89 and 90
@@ -2576,13 +2629,34 @@ mod tests {
         assert_eq!(charts.triangles[6], [12]);
         assert!(charts.uvs[24..].iter().all(|uv| *uv == [0.0, 0.0]));
 
-        // A face whose normals cancel out, projected: on which side is not made.
+        // A face whose normals cancel out (or are zero from a singular scale) is projected onto
+        // its unflipped best-fit plane (matching the Unity 6000.0.71f1 Editor, RoomEdge).
         let mut cube = solid([1.0, 1.0, 1.0]);
         for normal in &mut cube.normals[..4] {
             *normal = [0.0; 3];
         }
-        let error = auto_charts(&cube.mesh(), &LIMITS).unwrap_err().to_string();
-        assert!(error.contains("normals cancel out"), "{error}");
+        let charts = auto_charts(&cube.mesh(), &LIMITS).unwrap();
+        assert_eq!(charts.triangles.len(), 6);
+        assert!(charts.uvs.iter().flatten().all(|v| v.is_finite()));
+
+        // Singular scale (0, 0.6, 0.6) on a unit cube: flattens 4 side faces to zero area and
+        // zeroes all normals; produces the two non-zero faces plus degenerate chart(s).
+        let base = solid([1.0, 1.0, 1.0]);
+        let flat_x = [0.0, 0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0, 0.6];
+        let (positions, normals) =
+            crate::instance::apply(&flat_x, &base.positions, &base.normals).unwrap();
+        let flat_charts = auto_charts(
+            &Mesh {
+                positions: &positions,
+                normals: &normals,
+                uvs: &base.uvs,
+                triangles: &base.triangles,
+            },
+            &LIMITS,
+        )
+        .unwrap();
+        assert!(flat_charts.triangles.len() >= 2);
+        assert!(flat_charts.uvs.iter().flatten().all(|v| v.is_finite()));
     }
 
     /// Max Angle bounds each part's lean from the plane through a pair, Max Distance its

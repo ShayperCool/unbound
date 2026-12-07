@@ -811,9 +811,7 @@ extern "C" fn gi_automatic_uvs(
             )
         };
         let (positions, normals) = unbound_gi::instance::apply(&matrix, positions, normals)
-            .ok_or_else(|| {
-                anyhow::anyhow!("the instance's matrix {matrix:?} is singular (not measured)")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("the instance's matrix {matrix:?} is not finite"))?;
         let input = crate::realtime_gi::UvInput {
             positions: &positions,
             uvs,

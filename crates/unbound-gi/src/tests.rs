@@ -4970,6 +4970,54 @@ fn room_edge_automatic_charts_match_the_editors_precompute() {
                 let (q, s) = scene_transform("RoomEdge", name);
                 (cube(), root_instance_matrix(q, s), limits(120.0))
             }
+            "Roof200" => (
+                probe_mesh("RoomEdgeRoof200"),
+                ONE.map(f32::from_bits),
+                limits(200.0),
+            ),
+            "Roof270" => (
+                probe_mesh("RoomEdgeRoof270"),
+                ONE.map(f32::from_bits),
+                limits(270.0),
+            ),
+            "Roof360" => (
+                probe_mesh("RoomEdgeRoof360"),
+                ONE.map(f32::from_bits),
+                limits(360.0),
+            ),
+            "Box200" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), limits(200.0))
+            }
+            "Box270" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), limits(270.0))
+            }
+            "Box360" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), limits(360.0))
+            }
+            "ScaleZeroX" => {
+                let (q, s) = scene_transform("RoomEdge", name);
+                (cube(), root_instance_matrix(q, s), DEFAULT_LIMITS)
+            }
+            "ChildZeroParent" => (cube(), child_matrix("ZeroParent", name), DEFAULT_LIMITS),
+            "CancelledBox" => (
+                probe_mesh("RoomEdgeCancelledBox"),
+                ONE.map(f32::from_bits),
+                crate::auto_charts::Params {
+                    ignore_normals: true,
+                    ..DEFAULT_LIMITS
+                },
+            ),
+            "DoubleSidedQuad" => (
+                probe_mesh("RoomEdgeDoubleSidedQuad"),
+                ONE.map(f32::from_bits),
+                crate::auto_charts::Params {
+                    ignore_normals: true,
+                    ..DEFAULT_LIMITS
+                },
+            ),
             _ => continue,
         };
         let (positions, normals) = crate::instance::apply(&matrix, &mesh.0, &mesh.1).unwrap();
@@ -4988,15 +5036,42 @@ fn room_edge_automatic_charts_match_the_editors_precompute() {
         res.unwrap_or_else(|e| panic!("{name}: {e:#}"));
         checked += 1;
     }
-    assert_eq!(checked, 8);
-    // Scale In Lightmap 0 (both Preserve UVs off and on) and meshes without normals are excluded
-    // from realtime systems by the Editor's precompute.
+    assert_eq!(checked, 18);
+    // RoofNaN skips automatic charts (Max Angle NaN) and uses Preserved UVs.
+    let roof_nan_k = data
+        .renderers
+        .iter()
+        .position(|&(obj, _)| names[&obj] == "RoofNaN")
+        .unwrap();
+    let roof_nan = probe_mesh("RoomEdgeRoofNaN");
+    crate::realtime_uv::fitting_uvs(
+        &crate::realtime_uv::Input {
+            positions: &roof_nan.0,
+            uvs: &roof_nan.2,
+            triangles: &roof_nan.3,
+            pixel_size: 0.5,
+            min_chart_texels: 4,
+            charts: crate::realtime_uv::Charts::Preserved,
+        },
+        system,
+        roof_nan_k,
+        data.renderer_st[roof_nan_k],
+    )
+    .unwrap();
+    // Scale In Lightmap 0 (both Preserve UVs off and on), meshes without normals, and
+    // renderers whose triangles all collapse to zero area are excluded from realtime systems.
     let included: std::collections::HashSet<&str> = data
         .renderers
         .iter()
         .map(|&(obj, _)| names[&obj].as_str())
         .collect();
-    for excluded in ["ScaleZeroAuto", "ScaleZeroPreserved", "NoNormals"] {
+    for excluded in [
+        "ScaleZeroAuto",
+        "ScaleZeroPreserved",
+        "NoNormals",
+        "ScaleZeroXY",
+        "ScaleAllZero",
+    ] {
         assert!(
             !included.contains(excluded),
             "{excluded} should be excluded from RoomEdge systems"

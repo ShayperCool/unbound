@@ -156,12 +156,15 @@ namespace Unbound.Tests
                 made.Add(plate);
                 made.Add(bare);
 
-                // Mirrored scales (direct and nested) are measured (tests/projects/realtimegi
-                // RoomEdge) and accepted; zero scale is still refused.
+                // Mirrored and zero scales (direct and nested) are measured (tests/projects/realtimegi
+                // RoomEdge) and accepted; non-finite scale is refused.
                 var mirrored = Make("Mirrored", plate, Quaternion.identity, new Vector3(-1f, 1f, 1f), made);
                 Assert.Null(RealtimeGI.AutomaticChartsRefusal(mirrored, plate, none));
                 var flat = Make("Flat", plate, Quaternion.identity, new Vector3(1f, 0f, 1f), made);
-                Assert.Contains("a zero scale", RealtimeGI.AutomaticChartsRefusal(flat, plate, none));
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(flat, plate, none));
+                var nanScale = Make("NanScale", plate, Quaternion.identity, Vector3.one, made);
+                nanScale.transform.m_LocalScale = new Vector3(float.NaN, 1f, 1f);
+                Assert.Contains("non-finite scale", RealtimeGI.AutomaticChartsRefusal(nanScale, plate, none));
 
                 var mirror = Node("Mirror", Quaternion.Euler(0f, 45f, 0f), new Vector3(-1f, 1f, 1f), made);
                 var twice = Make("Twice", plate, Quaternion.Euler(10f, 0f, 0f), new Vector3(-1f, 1f, 1f), made);
@@ -169,16 +172,23 @@ namespace Unbound.Tests
                 Assert.True(twice.transform.lossyScale.x > 0f);
                 Assert.Null(RealtimeGI.AutomaticChartsRefusal(twice, plate, none));
 
-                // A zero scale on an ancestor is refused even if the renderer's own scale is non-zero.
+                // A zero scale on an ancestor is accepted; a non-finite scale on an ancestor is refused.
                 var zeroParent = Node("ZeroParent", Quaternion.identity, new Vector3(0f, 1f, 1f), made);
                 var underZero = Make("UnderZero", plate, Quaternion.identity, Vector3.one, made);
                 underZero.transform.SetParent(zeroParent.transform, false);
-                Assert.Contains("a zero scale", RealtimeGI.AutomaticChartsRefusal(underZero, plate, none));
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(underZero, plate, none));
+
+                var infParent = Node("InfParent", Quaternion.identity, Vector3.one, made);
+                infParent.transform.m_LocalScale = new Vector3(float.PositiveInfinity, 1f, 1f);
+                var underInf = Make("UnderInf", plate, Quaternion.identity, Vector3.one, made);
+                underInf.transform.SetParent(infParent.transform, false);
+                Assert.Contains("non-finite scale", RealtimeGI.AutomaticChartsRefusal(underInf, plate, none));
 
                 var unlit = Make("Unlit", bare, Quaternion.identity, Vector3.one, made);
                 Assert.Contains("no normals", RealtimeGI.AutomaticChartsRefusal(unlit, bare, none));
 
-                // Max Angle up to 180 degrees is measured (RoomEdge: 90 and 120); over 180 or NaN is refused.
+                // Finite Max Angle > 0 (including > 180) is accepted (RoomEdge: 90, 120, 200, 270, 360);
+                // non-finite Max Angle is refused by AutomaticChartsRefusal (NaN/<=0 skip auto charts).
                 var wide = Make("Wide", plate, Quaternion.identity, Vector3.one, made);
                 wide.m_AutoUVMaxAngle = 90f;
                 Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
@@ -186,10 +196,17 @@ namespace Unbound.Tests
                 Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
                 wide.m_AutoUVMaxAngle = 180f;
                 Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
-                wide.m_AutoUVMaxAngle = 181f;
-                Assert.Contains("over 180 degrees", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = 200f;
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = 360f;
+                Assert.Null(RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                wide.m_AutoUVMaxAngle = float.PositiveInfinity;
+                Assert.Contains("non-finite Max Angle", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
                 wide.m_AutoUVMaxAngle = float.NaN;
-                Assert.Contains("over 180 degrees", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                Assert.Contains("non-finite Max Angle", RealtimeGI.AutomaticChartsRefusal(wide, plate, none));
+                Assert.False(RealtimeGI.MakesAutomaticCharts(wide));
+                wide.m_AutoUVMaxAngle = -10f;
+                Assert.False(RealtimeGI.MakesAutomaticCharts(wide));
 
                 // A turned renderer is made.
                 var turned = Make("Turned", plate, Quaternion.Euler(20f, 40f, 10f), new Vector3(2f, 3f, 0.5f), made);

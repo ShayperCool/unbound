@@ -1354,6 +1354,65 @@ fn check_input(input: &Input) -> Result<()> {
     Ok(())
 }
 
+/// Cross-product length at or below which a triangle counts as degenerate (`1000 * FLT_MIN`).
+const DEGENERATE_CROSS_LENGTH: f32 = 1000.0 * f32::MIN_POSITIVE;
+/// 3D bounding-box max extent at or below which a chart counts as degenerate (`FLT_EPSILON`).
+const DEGENERATE_EXTENT: f32 = f32::EPSILON;
+
+/// Whether every triangle in `tris` is degenerate or the chart's 3D bounds have no extent.
+fn is_degenerate_chart(input: &Input, tris: &[usize]) -> bool {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut all_zero = true;
+    for &t in tris {
+        let [a, b, c] = input.triangles[t].map(|v| input.positions[v as usize]);
+        for p in [a, b, c] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if all_zero {
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let len = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+            if len > DEGENERATE_CROSS_LENGTH {
+                all_zero = false;
+            }
+        }
+    }
+    let max_extent = (hi[0] - lo[0])
+        .max(hi[1] - lo[1])
+        .max(hi[2] - lo[2])
+        .max(0.0);
+    all_zero || max_extent <= DEGENERATE_EXTENT
+}
+
+/// Merges all degenerate charts into the first degenerate chart, matching the Unity 6000.0.71f1
+/// Editor (tests/projects/realtimegi RoomEdge `ScaleZeroX`, `ChildZeroParent`).
+fn merge_degenerate_charts(input: &Input, lists: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(lists.len());
+    let mut first_degenerate: Option<usize> = None;
+    for tris in lists {
+        if is_degenerate_chart(input, &tris) {
+            if let Some(target) = first_degenerate {
+                out[target].extend(tris);
+            } else {
+                first_degenerate = Some(out.len());
+                out.push(tris);
+            }
+        } else {
+            out.push(tris);
+        }
+    }
+    out
+}
+
 /// The charts (`lists`: each chart's triangles; `chart_uvs`: their UVs) sized, packed and laid
 /// out in the instance's UV space.
 fn laid_out(
@@ -1362,6 +1421,7 @@ fn laid_out(
     chart_uvs: &[[f32; 2]],
     automatic: bool,
 ) -> Result<Output> {
+    let lists = merge_degenerate_charts(input, lists);
     let charts: Vec<Chart> = lists
         .into_iter()
         .map(|t| build_chart(input, chart_uvs, automatic, t))
@@ -1584,5 +1644,67 @@ mod tests {
         assert_eq!(regions.label(0, 2), 0);
         assert_eq!(skylines.column_top[0], 3);
         assert_eq!(skylines.row_end[2], 2);
+    }
+
+    #[test]
+    fn degenerate_charts_merge_into_one() {
+        // Two separate degenerate charts (zero-area triangles at distinct UVs) plus one real face:
+        // the two degenerate charts merge into one 1-block chart while the real face stays intact.
+        let positions = [
+            // Degenerate chart 1 (collinear)
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.5, 0.0],
+            // Non-degenerate chart (1x1 square)
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0],
+            // Degenerate chart 2 (collapsed point)
+            [0.0, 2.0, 2.0],
+            [0.0, 2.0, 2.0],
+            [0.0, 2.0, 2.0],
+        ];
+        let uvs = [
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.05, 0.1],
+            [0.2, 0.2],
+            [0.8, 0.2],
+            [0.8, 0.8],
+            [0.2, 0.8],
+            [0.9, 0.9],
+            [0.95, 0.9],
+            [0.9, 0.95],
+        ];
+        let normals = [[0.0; 3]; 10];
+        let triangles = [[0, 1, 2], [3, 4, 5], [3, 5, 6], [7, 8, 9]];
+        let input = Input {
+            positions: &positions,
+            uvs: &uvs,
+            triangles: &triangles,
+            pixel_size: 0.5,
+            min_chart_texels: 4,
+            charts: Charts::Automatic {
+                normals: &normals,
+                params: auto_charts::Params {
+                    max_distance: 0.5,
+                    max_angle: 89.0,
+                    ignore_normals: false,
+                },
+            },
+        };
+        let out = realtime_uvs(&input).unwrap();
+        assert_eq!(out.charts.len(), 2);
+        // Control: giving the third chart non-zero area keeps all 3 charts separate.
+        let mut non_deg = positions;
+        non_deg[8] = [0.0, 3.0, 2.0];
+        non_deg[9] = [0.0, 2.0, 3.0];
+        let out_ctrl = realtime_uvs(&Input {
+            positions: &non_deg,
+            ..input
+        })
+        .unwrap();
+        assert_eq!(out_ctrl.charts.len(), 3);
     }
 }

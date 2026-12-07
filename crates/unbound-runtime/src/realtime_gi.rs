@@ -869,7 +869,7 @@ pub fn read_probes(handle: u64, out: &mut [f32]) -> Result<usize> {
 /// chooses; choices the rounding decides are taken as the system's layout and clusters have
 /// them (`realtime_uv::fitting_uvs`), so an entry is of one system (its hash, the renderer's
 /// place in it, and whether it is Unbound's own bake).
-const UV_CACHE_VERSION: u32 = 6;
+const UV_CACHE_VERSION: u32 = 7;
 
 /// Renderer `renderer` of system `system`'s realtime lightmap UVs
 /// (`unbound_gi::realtime_uv::fitting_uvs`: among the ways the precompute's rounding allows, the
@@ -1355,7 +1355,7 @@ fn place(input: &BakeInput) -> Result<Placed> {
         },
         Some((matrix, params)) => {
             placed = unbound_gi::instance::apply(matrix, &input.positions, &input.normals)
-                .ok_or_else(|| anyhow::anyhow!("the instance's matrix {matrix:?} is singular"))?;
+                .ok_or_else(|| anyhow::anyhow!("the instance's matrix {matrix:?} is not finite"))?;
             UvInput {
                 positions: &placed.0,
                 uvs: &input.uvs,
