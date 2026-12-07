@@ -110,7 +110,12 @@ namespace Unbound.Runtime
             /// <summary>The one visible instance (from the command's first) a draw of a command
             /// with sorting positions draws, -1 for the command's whole visible range.</summary>
             internal int Instance;
+            /// <summary>Whether <see cref="BatchDrawCommandFlags.LODCrossFadeKeyword"/> was set
+            /// on this draw command.</summary>
+            internal bool LodCrossFadeKeyword;
         }
+
+        const string LodFadeCrossFadeKeyword = "LOD_FADE_CROSSFADE";
 
         /// <summary>The bit of an indirect command's packed visible offset that marks it indirect
         /// (core's UnityDOTSInstancing.hlsl <c>kIndirectVisibleOffsetEnabledBit</c>).</summary>
@@ -891,7 +896,8 @@ namespace Unbound.Runtime
             bool legacy = (commandFlags & BatchDrawCommandFlags.UseLegacyLightmapsKeyword) != 0;
             int lightmap = legacy && BakedLighting.IsLightmapIndex(lightmapIndex) ? lightmapIndex : -1;
             bool lightmapped = lightmap >= 0 || (commandFlags & BatchDrawCommandFlags.IsLightMapped) != 0;
-            if ((commandFlags & BatchDrawCommandFlags.LODCrossFadeKeyword) == BatchDrawCommandFlags.LODCrossFadeKeyword) WarnOnce(UnsupportedCrossFadeKeyword);
+            bool lodCrossFade = (commandFlags & BatchDrawCommandFlags.LODCrossFadeKeyword) != 0;
+            if (lodCrossFade && !Compat.RenderingMeasured) WarnOnce(UnsupportedCrossFadeKeyword);
             var header = new Header
             {
                 RenderingLayer = filter.renderingLayerMask,
@@ -915,7 +921,7 @@ namespace Unbound.Runtime
                 Bounds = group.m_GlobalBounds ?? default,
                 CullBounds = group.m_GlobalBounds ?? default,
                 Layer = filter.layer,
-                Dots = new DrawRef { Output = output, Command = command, Header = header, Kind = kind, Instance = -1 },
+                Dots = new DrawRef { Output = output, Command = command, Header = header, Kind = kind, Instance = -1, LodCrossFadeKeyword = lodCrossFade },
             };
         }
 
@@ -924,6 +930,28 @@ namespace Unbound.Runtime
         /// instance's item draws that instance alone); an indirect command's one draw, its counts
         /// from its arguments buffer.</summary>
         internal static void Draw(in FrameBuilder.DrawItem item, DrawRef dots, ulong material, int pass, Dictionary<int, object> properties, int passes = 1)
+        {
+            bool enableCrossFade = false, disableCrossFade = false;
+            if (Compat.RenderingMeasured)
+            {
+                bool globalCrossFade = Shader.s_GlobalKeywords.Contains(LodFadeCrossFadeKeyword);
+                if (dots.LodCrossFadeKeyword) enableCrossFade = !globalCrossFade;
+                else disableCrossFade = globalCrossFade;
+            }
+            if (enableCrossFade) GfxStream.Keyword(LodFadeCrossFadeKeyword, true);
+            else if (disableCrossFade) GfxStream.Keyword(LodFadeCrossFadeKeyword, false);
+            try
+            {
+                DrawCore(item, dots, material, pass, properties, passes);
+            }
+            finally
+            {
+                if (enableCrossFade) GfxStream.Keyword(LodFadeCrossFadeKeyword, false);
+                else if (disableCrossFade) GfxStream.Keyword(LodFadeCrossFadeKeyword, true);
+            }
+        }
+
+        static void DrawCore(in FrameBuilder.DrawItem item, DrawRef dots, ulong material, int pass, Dictionary<int, object> properties, int passes)
         {
             ref var d = ref dots.Output.Drawn;
             var group = dots.Output.Group;

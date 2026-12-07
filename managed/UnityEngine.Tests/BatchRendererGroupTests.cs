@@ -194,7 +194,9 @@ namespace UnityEngine.Tests
         {
             var filter = new BatchFilterSettings { layer = 5, shadowCastingMode = ShadowCastingMode.ShadowsOnly, motionMode = MotionVectorGenerationMode.ForceNoMotion, receiveShadows = true };
             // The Editor's default scene culling mask (tests/projects/defaultcontrols bfs.default).
-            Assert.Equal(UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask, filter.sceneCullingMask);
+            Assert.Equal(Compat.DefaultConstructorStateMeasured
+                ? UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask
+                : ulong.MaxValue, filter.sceneCullingMask);
             filter.sceneCullingMask = 0;
             Assert.Equal(0ul, filter.sceneCullingMask);
             Assert.Equal(ShadowCastingMode.ShadowsOnly, filter.shadowCastingMode);
@@ -637,10 +639,17 @@ namespace UnityEngine.Tests
                 Assert.Single(Collect(Cull(), all));
                 Assert.Single(Collect(Cull(), all));
                 Assert.Empty(logged.FindAll(m => m.Contains("IsLightMapped")));
-                Assert.Equal(1, logged.FindAll(m => m.Contains("LODCrossFadeKeyword")).Count);
-                // The cross-fade keyword is the only part warned about.
-                Assert.Single(logged);
-                Assert.Equal(1, System.Numerics.BitOperations.PopCount(BatchCulling.s_Warned));
+                if (Compat.RenderingMeasured)
+                {
+                    Assert.Empty(logged);
+                    Assert.Equal(0, System.Numerics.BitOperations.PopCount(BatchCulling.s_Warned));
+                }
+                else
+                {
+                    Assert.Single(logged.FindAll(m => m.Contains("LODCrossFadeKeyword")));
+                    Assert.Single(logged);
+                    Assert.Equal(1, System.Numerics.BitOperations.PopCount(BatchCulling.s_Warned));
+                }
                 mode = 1;
                 Assert.Empty(Collect(Cull(), all));
                 Assert.Contains(logged, m => m.Contains("without allocating"));
@@ -649,6 +658,58 @@ namespace UnityEngine.Tests
             {
                 Debug.unityLogger.logHandler = previous;
                 BatchCulling.s_Warned = warned;
+            }
+        }
+
+        /// <summary>A command flagged <see cref="BatchDrawCommandFlags.LODCrossFadeKeyword"/>
+        /// enables <c>LOD_FADE_CROSSFADE</c> for its draw (and disables it afterward); a command
+        /// without the flag temporarily disables a globally enabled <c>LOD_FADE_CROSSFADE</c>
+        /// keyword for its draw (Unity 6000.0, tests/projects/brgcrossfade).</summary>
+        [Fact]
+        public void LodCrossFadeKeywordTogglesKeywordPerDraw()
+        {
+            BatchDrawCommandFlags flags = BatchDrawCommandFlags.LODCrossFadeKeyword | BatchDrawCommandFlags.LODCrossFadeValuePacked;
+            var group = Group((g, c, o, u) => Emit(new BatchFilterSettings { renderingLayerMask = uint.MaxValue }, 1, new BatchDrawCommand
+            {
+                batchID = new BatchID { value = 1 }, meshID = new BatchMeshID { value = 1 }, materialID = new BatchMaterialID { value = 1 },
+                visibleCount = 1, flags = flags,
+            })(g, c, o, u));
+            group.RegisterMesh(m_Mesh);
+            group.RegisterMaterial(m_Material);
+            AddBatch(group);
+            var all = new FilteringSettings(RenderQueueRange.all) { renderingLayerMask = uint.MaxValue };
+            byte[] kwName = System.Text.Encoding.UTF8.GetBytes("LOD_FADE_CROSSFADE");
+            try
+            {
+                var item = Assert.Single(Collect(Cull(), all));
+                Assert.True(item.Dots.Value.LodCrossFadeKeyword);
+                Assert.Equal(32u, item.Dots.Value.Header.Flags & 32u);
+                GfxStream.Flush();
+                BatchCulling.Draw(item, item.Dots.Value, 1, 0, null);
+                var recorded = GfxStream.Recorded;
+                if (Compat.RenderingMeasured)
+                    Assert.True(Holds(recorded, kwName));
+                else
+                    Assert.False(Holds(recorded, kwName));
+                GfxStream.Flush();
+
+                // Control: global keyword enabled, command lacks LODCrossFadeKeyword -> still toggles keyword off/on.
+                flags = BatchDrawCommandFlags.None;
+                Shader.EnableKeyword("LOD_FADE_CROSSFADE");
+                var plain = Assert.Single(Collect(Cull(), all));
+                Assert.False(plain.Dots.Value.LodCrossFadeKeyword);
+                GfxStream.Flush();
+                BatchCulling.Draw(plain, plain.Dots.Value, 1, 0, null);
+                recorded = GfxStream.Recorded;
+                if (Compat.RenderingMeasured)
+                    Assert.True(Holds(recorded, kwName));
+                else
+                    Assert.False(Holds(recorded, kwName));
+                GfxStream.Flush();
+            }
+            finally
+            {
+                Shader.DisableKeyword("LOD_FADE_CROSSFADE");
             }
         }
 
