@@ -20,7 +20,7 @@ namespace UnityEngine
 
         /// <summary>A serialized MinMaxCurve into the module property <paramref name="current"/> (keeping its
         /// range); missing data gives the constant <paramref name="fallback"/>.</summary>
-        static ModuleCurve Curve(YNode module, string key, in ModuleCurve current, float fallback) =>
+        internal static ModuleCurve Curve(YNode module, string key, in ModuleCurve current, float fallback) =>
             ModuleCurve.Constant(fallback, current.range).Read(module?.Get(key));
 
         /// <summary>A serialized MinMaxCurve over the property's own value, which missing data keeps.</summary>
@@ -186,10 +186,7 @@ namespace UnityEngine
                 D.influenceMask = Mask(X.Get("influenceMask"), -1);
                 D.influences.Clear();
                 foreach (var item in X.Get("influenceList")?.Seq() ?? Array.Empty<YNode>())
-                {
-                    var field = Resolve<ParticleSystemForceField>(resolver, item);
-                    if (field != null) D.influences.Add(field);
-                }
+                    D.influences.Add(Resolve<ParticleSystemForceField>(resolver, item));
             }
 
             if (body.Get("ClampVelocityModule") is YNode L)

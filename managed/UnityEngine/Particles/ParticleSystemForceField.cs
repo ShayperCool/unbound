@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 
 namespace UnityEngine
 {
     /// <summary>A force field for the external forces module: particles inside its shape (between
     /// the start and end range) are pushed along its direction and pulled to its center.</summary>
+    [ClassId(330)]
     [RequireComponent(typeof(Transform))]
     public partial class ParticleSystemForceField : Behaviour
     {
@@ -119,5 +121,75 @@ namespace UnityEngine
         }
 
         internal override void OnEngineDisable() => s_All.Remove(this);
+
+        // Serialized range clamping for consistency on load (matches Unity 6000.0.71f1,
+        // tests/projects/particleforcefieldscene yaml/outofrange_*); runtime setters stay unclamped.
+        static ParticleSystem.ModuleCurve ClampCurve(ParticleSystem.ModuleCurve curve, float min, float max)
+        {
+            curve.scalar = Mathf.Clamp(curve.scalar, min, max);
+            curve.minScalar = Mathf.Clamp(curve.minScalar, min, max);
+            return curve;
+        }
+
+        static ParticleSystem.ModuleCurve ClampCurveMin(ParticleSystem.ModuleCurve curve, float min)
+        {
+            curve.scalar = Mathf.Max(min, curve.scalar);
+            curve.minScalar = Mathf.Max(min, curve.minScalar);
+            return curve;
+        }
+
+        internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            if (body.Get("m_Parameters") is not YNode p) return;
+            shape = (ParticleSystemForceFieldShape)p.Int("m_Shape");
+            endRange = Mathf.Max(0f, p.Float("m_EndRange", 1f));
+            startRange = Mathf.Clamp(p.Float("m_StartRange"), 0f, endRange);
+            length = Mathf.Max(0f, p.Float("m_Length", length));
+            gravityFocus = Mathf.Clamp01(p.Float("m_GravityFocus"));
+            var randomness = p.Vector2("m_RotationRandomness");
+            rotationRandomness = new Vector2(Mathf.Clamp01(randomness.x), Mathf.Clamp01(randomness.y));
+            m_DirectionX = ParticleSystem.Curve(p, "m_DirectionCurveX", m_DirectionX, 0f);
+            m_DirectionY = ParticleSystem.Curve(p, "m_DirectionCurveY", m_DirectionY, 0f);
+            m_DirectionZ = ParticleSystem.Curve(p, "m_DirectionCurveZ", m_DirectionZ, 0f);
+            m_Gravity = ParticleSystem.Curve(p, "m_GravityCurve", m_Gravity, 1f);
+            m_RotationSpeed = ParticleSystem.Curve(p, "m_RotationSpeedCurve", m_RotationSpeed, 0f);
+            m_RotationAttraction = ClampCurve(ParticleSystem.Curve(p, "m_RotationAttractionCurve", m_RotationAttraction, 0f), 0f, 1f);
+            m_Drag = ClampCurveMin(ParticleSystem.Curve(p, "m_DragCurve", m_Drag, 0f), 0f);
+            var vfRef = p.Ref("m_VectorField");
+            vectorField = resolver != null && !vfRef.IsNull ? resolver.Resolve(vfRef, typeof(Texture3D)) as Texture3D : null;
+            m_VectorFieldSpeed = ParticleSystem.Curve(p, "m_VectorFieldSpeedCurve", m_VectorFieldSpeed, 1f);
+            m_VectorFieldAttraction = ClampCurve(ParticleSystem.Curve(p, "m_VectorFieldAttractionCurve", m_VectorFieldAttraction, 0f), 0f, 1f);
+            multiplyDragByParticleSize = p.Bool("m_MultiplyDragByParticleSize", true);
+            multiplyDragByParticleVelocity = p.Bool("m_MultiplyDragByParticleVelocity", true);
+        }
+
+        internal override void CopyFrom(Component source, Func<Object, Object> remap)
+        {
+            var s = (ParticleSystemForceField)source;
+            shape = s.shape;
+            startRange = s.startRange;
+            endRange = s.endRange;
+            length = s.length;
+            gravityFocus = s.gravityFocus;
+            rotationRandomness = s.rotationRandomness;
+            multiplyDragByParticleSize = s.multiplyDragByParticleSize;
+            multiplyDragByParticleVelocity = s.multiplyDragByParticleVelocity;
+            m_DirectionX = s.m_DirectionX;
+            m_DirectionY = s.m_DirectionY;
+            m_DirectionZ = s.m_DirectionZ;
+            m_Gravity = s.m_Gravity;
+            m_RotationSpeed = s.m_RotationSpeed;
+            m_RotationAttraction = s.m_RotationAttraction;
+            m_Drag = s.m_Drag;
+            m_VectorFieldSpeed = s.m_VectorFieldSpeed;
+            m_VectorFieldAttraction = s.m_VectorFieldAttraction;
+            vectorField = s.vectorField == null ? null : (remap?.Invoke(s.vectorField) as Texture3D) ?? s.vectorField;
+            m_VectorFieldCheckedStep = -1;
+            m_VectorFieldSupported = false;
+            m_TexelSource = null;
+            m_TexelVersion = 0;
+            m_TexelsRead = false;
+            m_Texels = null;
+        }
     }
 }

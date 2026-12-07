@@ -451,7 +451,7 @@ namespace UnityEngine
 
             public bool IsAffectedBy(ParticleSystemForceField field)
             {
-                if (field == null) return false;
+                if (field == null || !field.isActiveAndEnabled) return false;
                 bool inList = D.influences.Contains(field);
                 bool inMask = (D.influenceMask.value & (1 << field.gameObject.layer)) != 0;
                 switch (D.influenceFilter)
