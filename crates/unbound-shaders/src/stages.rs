@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAIN_TEXTURE: &str = "_MainTex";
 
@@ -24,6 +24,7 @@ const OP_MEMBER_NAME: u32 = 6;
 const OP_EXTENSION: u32 = 10;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_EXECUTION_MODE: u32 = 16;
+const OP_CAPABILITY: u32 = 17;
 const OP_TYPE_VOID: u32 = 19;
 const OP_TYPE_BOOL: u32 = 20;
 const OP_TYPE_INT: u32 = 21;
@@ -43,6 +44,8 @@ const OP_IMAGE_TEXEL_POINTER: u32 = 60;
 const OP_LOAD: u32 = 61;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
+const OP_VECTOR_SHUFFLE: u32 = 79;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_SAMPLED_IMAGE: u32 = 86;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
 const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
@@ -50,12 +53,16 @@ const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
 const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
 const OP_IMAGE_DREF_GATHER: u32 = 97;
 const OP_IMAGE_READ: u32 = 98;
+const OP_IMAGE_WRITE: u32 = 99;
 const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 307;
 const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 308;
 const OP_IMAGE_SPARSE_DREF_GATHER: u32 = 315;
 const OP_IMAGE_SPARSE_READ: u32 = 320;
 const OP_DECORATE_STRING: u32 = 5632;
 const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+
+// SPIR-V capabilities
+const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 42;
 
 // SPIR-V storage classes
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -260,6 +267,8 @@ struct ParsedStage {
     member_new_offsets: HashMap<(u32, u32), u32>,
     /// Resource variable id -> (group, binding).
     resource_bindings: HashMap<u32, (u32, u32)>,
+    /// Specialized SPIR-V `ImageFormat` for storage image variables (`var_id -> spv_format`).
+    storage_image_formats: HashMap<u32, u32>,
 }
 
 fn decode_str(words: &[u32]) -> String {
@@ -305,6 +314,7 @@ impl ParsedStage {
             add_flat: HashSet::new(),
             member_new_offsets: HashMap::new(),
             resource_bindings: HashMap::new(),
+            storage_image_formats: HashMap::new(),
         };
         let mut load_src: HashMap<u32, u32> = HashMap::new();
         let mut sampled_img: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -675,13 +685,163 @@ impl ParsedStage {
     }
 
     /// Emits rewritten SPIR-V binary: strips `SPV_GOOGLE_hlsl_functionality1` and string
-    /// decorations, applies Location/BuiltIn/Flat/Offset/DescriptorSet/Binding updates, and
-    /// collects OpenGL `gl_binding_remaps` when `opengl_mode` is true.
+    /// decorations, applies Location/BuiltIn/Flat/Offset/DescriptorSet/Binding updates,
+    /// specializes storage image `OpTypeImage` formats, widens `< 4`-component `OpImageWrite`
+    /// texels to 4 components (matching `fit.rs` / Unity 6000.0.71f1), and collects OpenGL
+    /// `gl_binding_remaps` when `opengl_mode` is true.
     fn emit(&self, opengl_mode: bool) -> Result<NativeSpirv> {
         let list = crate::fit::instructions(&self.words)?;
+        let mut bound = self.words[3];
+
+        // 1) Plan storage image OpTypeImage format specialization.
+        let mut img_ty_vars: BTreeMap<u32, Vec<(u32, u32, u32)>> = BTreeMap::new(); // img_ty -> [(var_id, ptr_ty, desired_fmt)]
+        let mut img_ty_orig_fmt: HashMap<u32, u32> = HashMap::new();
+        for &(var_id, ptr_ty, sc) in &self.variables {
+            if sc != SC_UNIFORM_CONSTANT {
+                continue;
+            }
+            let Some(img_ty) = self.pointee(ptr_ty) else {
+                continue;
+            };
+            if let Some(&SpvType::Image {
+                sampled: 2, format, ..
+            }) = self.types.get(&img_ty)
+            {
+                let desired = self
+                    .storage_image_formats
+                    .get(&var_id)
+                    .copied()
+                    .unwrap_or(format);
+                img_ty_orig_fmt.insert(img_ty, format);
+                img_ty_vars
+                    .entry(img_ty)
+                    .or_default()
+                    .push((var_id, ptr_ty, desired));
+            }
+        }
+        let mut in_place_image_format: HashMap<u32, u32> = HashMap::new();
+        let mut clone_image_types: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        let mut clone_ptr_types: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        let mut var_new_ptr_ty: HashMap<u32, u32> = HashMap::new();
+        let mut var_new_img_ty: HashMap<u32, u32> = HashMap::new();
+        let mut need_ext_storage_cap = false;
+
+        for (img_ty, vars) in &img_ty_vars {
+            let orig_fmt = img_ty_orig_fmt[img_ty];
+            if vars.iter().all(|&(_, _, d)| d == orig_fmt) {
+                continue;
+            }
+            let first = vars[0].2;
+            if vars.iter().all(|&(_, _, d)| d == first) {
+                in_place_image_format.insert(*img_ty, first);
+                if needs_extended_storage_format_cap(first) {
+                    need_ext_storage_cap = true;
+                }
+            } else {
+                let mut per_fmt_img: HashMap<u32, u32> = HashMap::new();
+                let mut per_ptr_fmt: HashMap<(u32, u32), u32> = HashMap::new();
+                for &(var_id, ptr_ty, desired) in vars {
+                    if desired == orig_fmt {
+                        continue;
+                    }
+                    if needs_extended_storage_format_cap(desired) {
+                        need_ext_storage_cap = true;
+                    }
+                    let new_img_ty = *per_fmt_img.entry(desired).or_insert_with(|| {
+                        let id = bound;
+                        bound += 1;
+                        clone_image_types
+                            .entry(*img_ty)
+                            .or_default()
+                            .push((id, desired));
+                        id
+                    });
+                    let new_ptr_ty = *per_ptr_fmt.entry((ptr_ty, desired)).or_insert_with(|| {
+                        let id = bound;
+                        bound += 1;
+                        clone_ptr_types
+                            .entry(ptr_ty)
+                            .or_default()
+                            .push((id, new_img_ty));
+                        id
+                    });
+                    var_new_ptr_ty.insert(var_id, new_ptr_ty);
+                    var_new_img_ty.insert(var_id, new_img_ty);
+                }
+            }
+        }
+
+        // 2) Plan scalar/vec2/vec3 OpImageWrite texel widening to vec4 (v.xxxx, v.xyxx, v.xyzx),
+        // matching `fit.rs::widen_image_writes` and Unity 6000.0.71f1 (`tests/projects/uavtextures`).
+        let mut has_ext_storage_cap = false;
+        let mut scalar_tys: HashSet<u32> = HashSet::new();
+        let mut vec23_tys: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut vec4_for: HashMap<u32, u32> = HashMap::new();
+        for (&id, ty) in &self.types {
+            match *ty {
+                SpvType::Float | SpvType::Int { .. } => {
+                    scalar_tys.insert(id);
+                }
+                SpvType::Vector { elem, count } if count == 2 || count == 3 => {
+                    vec23_tys.insert(id, (elem, count));
+                }
+                SpvType::Vector { elem, count: 4 } => {
+                    vec4_for.insert(elem, id);
+                }
+                _ => {}
+            }
+        }
+        let mut val_narrow: HashMap<u32, (u32, u32)> = HashMap::new(); // val_id -> (scalar_ty, components)
+        let mut new_vec4_after_scalar: HashMap<u32, u32> = HashMap::new();
+        for &(at, count) in &list {
+            let inst = &self.words[at..at + count];
+            let op = inst[0] & 0xffff;
+            if op == OP_CAPABILITY && count >= 2 && inst[1] == CAP_STORAGE_IMAGE_EXTENDED_FORMATS {
+                has_ext_storage_cap = true;
+            }
+            if op == OP_IMAGE_WRITE && count >= 4 {
+                if let Some(&(scalar_ty, _)) = val_narrow.get(&inst[3])
+                    && !vec4_for.contains_key(&scalar_ty)
+                {
+                    let id = bound;
+                    bound += 1;
+                    vec4_for.insert(scalar_ty, id);
+                    new_vec4_after_scalar.insert(scalar_ty, id);
+                }
+                continue;
+            }
+            if !matches!(
+                op,
+                0..=40
+                    | 54
+                    | 56
+                    | 59
+                    | 62..=64
+                    | 71..=76
+                    | 99
+                    | 218..=229
+                    | 246..=255
+                    | 317
+                    | 332
+                    | 5632
+                    | 5633
+            ) && count >= 3
+            {
+                if scalar_tys.contains(&inst[1]) {
+                    val_narrow.insert(inst[2], (inst[1], 1));
+                } else if let Some(&(elem, n)) = vec23_tys.get(&inst[1])
+                    && scalar_tys.contains(&elem)
+                {
+                    val_narrow.insert(inst[2], (elem, n));
+                }
+            }
+        }
+        let emit_ext_storage_cap = need_ext_storage_cap && !has_ext_storage_cap;
+
         let mut out: Vec<u32> = Vec::with_capacity(self.words.len() + 64);
         out.extend_from_slice(&self.words[..5]);
 
+        let mut inserted_ext_cap = false;
         let mut inserted_decs = false;
         let mut inserted_exec_modes = false;
         let mut emitted_locations: HashSet<u32> = HashSet::new();
@@ -702,6 +862,17 @@ impl ParsedStage {
                 continue;
             }
             if op == OP_DECORATE_STRING || op == OP_MEMBER_DECORATE_STRING {
+                continue;
+            }
+            if op == OP_CAPABILITY {
+                out.extend_from_slice(inst);
+                if emit_ext_storage_cap && !inserted_ext_cap {
+                    inserted_ext_cap = true;
+                    out.extend_from_slice(&[
+                        (2 << 16) | OP_CAPABILITY,
+                        CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
+                    ]);
+                }
                 continue;
             }
             if op == OP_EXECUTION_MODE && count >= 3 && self.strip_exec_modes.contains(&inst[2]) {
@@ -840,8 +1011,112 @@ impl ParsedStage {
                 continue;
             }
 
+            if (op == OP_TYPE_INT || op == OP_TYPE_FLOAT)
+                && count >= 3
+                && let Some(&v4) = new_vec4_after_scalar.get(&inst[1])
+            {
+                out.extend_from_slice(inst);
+                out.extend_from_slice(&[(4 << 16) | OP_TYPE_VECTOR, v4, inst[1], 4]);
+                continue;
+            }
+
+            if op == OP_TYPE_IMAGE && count >= 9 {
+                if let Some(&new_fmt) = in_place_image_format.get(&inst[1]) {
+                    let mut patched = inst.to_vec();
+                    patched[8] = new_fmt;
+                    out.extend_from_slice(&patched);
+                } else {
+                    out.extend_from_slice(inst);
+                }
+                if let Some(clones) = clone_image_types.get(&inst[1]) {
+                    for &(new_img_ty, new_fmt) in clones {
+                        let mut patched = inst.to_vec();
+                        patched[1] = new_img_ty;
+                        patched[8] = new_fmt;
+                        out.extend_from_slice(&patched);
+                    }
+                }
+                continue;
+            }
+
+            if op == OP_TYPE_POINTER && count >= 4 {
+                out.extend_from_slice(inst);
+                if let Some(clones) = clone_ptr_types.get(&inst[1]) {
+                    for &(new_ptr_ty, new_img_ty) in clones {
+                        out.extend_from_slice(&[
+                            (4 << 16) | OP_TYPE_POINTER,
+                            new_ptr_ty,
+                            inst[2],
+                            new_img_ty,
+                        ]);
+                    }
+                }
+                continue;
+            }
+
+            if op == OP_VARIABLE
+                && count >= 4
+                && let Some(&new_ptr_ty) = var_new_ptr_ty.get(&inst[2])
+            {
+                let mut patched = inst.to_vec();
+                patched[1] = new_ptr_ty;
+                out.extend_from_slice(&patched);
+                continue;
+            }
+
+            if op == OP_LOAD
+                && count >= 4
+                && let Some(&new_img_ty) = var_new_img_ty.get(&inst[3])
+            {
+                let mut patched = inst.to_vec();
+                patched[1] = new_img_ty;
+                out.extend_from_slice(&patched);
+                continue;
+            }
+
+            if op == OP_IMAGE_WRITE
+                && count >= 4
+                && let Some(&(scalar_ty, n)) = val_narrow.get(&inst[3])
+            {
+                let v4 = vec4_for[&scalar_ty];
+                let widened = bound;
+                bound += 1;
+                if n == 1 {
+                    out.extend_from_slice(&[
+                        (7 << 16) | OP_COMPOSITE_CONSTRUCT,
+                        v4,
+                        widened,
+                        inst[3],
+                        inst[3],
+                        inst[3],
+                        inst[3],
+                    ]);
+                } else {
+                    let third = if n == 3 { 2 } else { 0 };
+                    out.extend_from_slice(&[
+                        (9 << 16) | OP_VECTOR_SHUFFLE,
+                        v4,
+                        widened,
+                        inst[3],
+                        inst[3],
+                        0,
+                        1,
+                        third,
+                        0,
+                    ]);
+                }
+                out.push(inst[0]);
+                out.push(inst[1]);
+                out.push(inst[2]);
+                out.push(widened);
+                out.extend_from_slice(&inst[4..]);
+                continue;
+            }
+
             out.extend_from_slice(inst);
         }
+
+        out[3] = bound;
 
         Ok(NativeSpirv {
             words: out,
@@ -1068,6 +1343,58 @@ fn storage_format_name(spv_fmt: u32) -> &'static str {
         39 => "R8Uint",
         _ => "Rgba8Unorm",
     }
+}
+
+/// Inverse of [`storage_format_name`]: maps a PascalCase `StorageFormat` name to its SPIR-V
+/// `ImageFormat` operand and compatible `OpTypeImage` sampled scalar kind.
+fn spv_storage_format(name: &str) -> Option<(u32, Scalar)> {
+    Some(match name {
+        "Rgba32Float" => (1, Scalar::Float),
+        "Rgba16Float" => (2, Scalar::Float),
+        "R32Float" => (3, Scalar::Float),
+        "Rgba8Unorm" => (4, Scalar::Float),
+        "Rgba8Snorm" => (5, Scalar::Float),
+        "Rg32Float" => (6, Scalar::Float),
+        "Rg16Float" => (7, Scalar::Float),
+        "Rg11b10Ufloat" => (8, Scalar::Float),
+        "R16Float" => (9, Scalar::Float),
+        "Rgba16Unorm" => (10, Scalar::Float),
+        "Rgb10a2Unorm" => (11, Scalar::Float),
+        "Rg16Unorm" => (12, Scalar::Float),
+        "Rg8Unorm" => (13, Scalar::Float),
+        "R16Unorm" => (14, Scalar::Float),
+        "R8Unorm" => (15, Scalar::Float),
+        "Rgba16Snorm" => (16, Scalar::Float),
+        "Rg16Snorm" => (17, Scalar::Float),
+        "Rg8Snorm" => (18, Scalar::Float),
+        "R16Snorm" => (19, Scalar::Float),
+        "R8Snorm" => (20, Scalar::Float),
+        "Rgba32Sint" => (21, Scalar::Int),
+        "Rgba16Sint" => (22, Scalar::Int),
+        "Rgba8Sint" => (23, Scalar::Int),
+        "R32Sint" => (24, Scalar::Int),
+        "Rg32Sint" => (25, Scalar::Int),
+        "Rg16Sint" => (26, Scalar::Int),
+        "Rg8Sint" => (27, Scalar::Int),
+        "R16Sint" => (28, Scalar::Int),
+        "R8Sint" => (29, Scalar::Int),
+        "Rgba32Uint" => (30, Scalar::Uint),
+        "Rgba16Uint" => (31, Scalar::Uint),
+        "Rgba8Uint" => (32, Scalar::Uint),
+        "R32Uint" => (33, Scalar::Uint),
+        "Rgb10a2Uint" => (34, Scalar::Uint),
+        "Rg32Uint" => (35, Scalar::Uint),
+        "Rg16Uint" => (36, Scalar::Uint),
+        "Rg8Uint" => (37, Scalar::Uint),
+        "R16Uint" => (38, Scalar::Uint),
+        "R8Uint" => (39, Scalar::Uint),
+        _ => return None,
+    })
+}
+
+/// True if SPIR-V `ImageFormat` requires `OpCapability StorageImageExtendedFormats`.
+fn needs_extended_storage_format_cap(spv_fmt: u32) -> bool {
+    !matches!(spv_fmt, 0..=5 | 21..=24 | 30..=33)
 }
 
 /// Aligns and fits a multi-stage SPIR-V shader program (VS + optional HS/DS/GS + FS) to
@@ -2052,6 +2379,28 @@ pub(crate) fn fit_stages(
         }
         for (&var_id, &idx) in &var_stex_idx[s_idx] {
             stage.resource_bindings.insert(var_id, (3, buf_count + idx));
+            let st_slot = &storage_textures[idx as usize];
+            if let Some((spv_fmt, expected_scalar)) = spv_storage_format(&st_slot.format) {
+                let var_scalar = stage
+                    .variables
+                    .iter()
+                    .find(|&&(id, _, _)| id == var_id)
+                    .and_then(|&(_, ptr_ty, _)| stage.pointee(ptr_ty))
+                    .and_then(|img_ty| match stage.types.get(&img_ty) {
+                        Some(SpvType::Image { sampled_ty, .. }) => {
+                            match stage.types.get(sampled_ty) {
+                                Some(SpvType::Float) => Some(Scalar::Float),
+                                Some(SpvType::Int { signed: true }) => Some(Scalar::Int),
+                                Some(SpvType::Int { signed: false }) => Some(Scalar::Uint),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    });
+                if var_scalar == Some(expected_scalar) {
+                    stage.storage_image_formats.insert(var_id, spv_fmt);
+                }
+            }
         }
     }
 
@@ -2821,6 +3170,293 @@ float4 frag(v2g i) : SV_Target {{
                 wrap: [1, 1, 1],
                 aniso: 1,
             })
+        );
+    }
+
+    #[test]
+    fn specializes_storage_image_formats_and_widens_narrow_image_writes() {
+        // Round-trip every SPIR-V ImageFormat 1..=39 through name <-> (spv_fmt, scalar).
+        for fmt in 1..=39u32 {
+            let name = storage_format_name(fmt);
+            let (roundtrip, _) = spv_storage_format(name)
+                .unwrap_or_else(|| panic!("missing inverse mapping for format {fmt} ({name})"));
+            assert_eq!(roundtrip, fmt, "format {fmt} ({name}) round-trip mismatch");
+        }
+
+        let compiler = shaderc::Compiler::new().unwrap();
+        let compile =
+            |src: &str, kind: shaderc::ShaderKind, entry: &str, opengl: bool| -> Vec<u32> {
+                let mut o = shaderc::CompileOptions::new().unwrap();
+                o.set_source_language(shaderc::SourceLanguage::HLSL);
+                o.set_auto_bind_uniforms(true);
+                o.set_auto_map_locations(true);
+                o.set_hlsl_functionality1(true);
+                o.set_hlsl_io_mapping(true);
+                o.set_optimization_level(shaderc::OptimizationLevel::Zero);
+                if opengl {
+                    o.set_target_env(
+                        shaderc::TargetEnv::OpenGL,
+                        shaderc::EnvVersion::OpenGL4_5 as u32,
+                    );
+                    o.set_auto_combined_image_sampler(true);
+                } else {
+                    o.set_target_env(
+                        shaderc::TargetEnv::Vulkan,
+                        shaderc::EnvVersion::Vulkan1_1 as u32,
+                    );
+                }
+                compiler
+                    .compile_into_spirv(src, kind, "vox.hlsl", entry, Some(&o))
+                    .unwrap()
+                    .as_binary()
+                    .to_vec()
+            };
+
+        // 1) Single RWTexture3D<float> : register(u4) specialized to Rgba16Float (APV voxelizer
+        // pattern): OpTypeImage must become Rgba16f (2) and scalar OpImageWrite must widen to
+        // vec4 via OpCompositeConstruct (v.xxxx) on both OpenGL Core and Vulkan.
+        let vox_src = r#"
+RWTexture3D<float> _Output : register(u4);
+struct v2g { float4 vertex : SV_POSITION; float3 pos01 : TEXCOORD0; };
+v2g vert(float4 v : POSITION) {
+    v2g o;
+    o.vertex = v;
+    o.pos01 = v.xyz * 0.5 + 0.5;
+    return o;
+}
+[maxvertexcount(3)]
+void geom(triangle v2g inp[3], inout TriangleStream<v2g> stream) {
+    for (int i = 0; i < 3; i++) stream.Append(inp[i]);
+}
+float4 frag(v2g i) : SV_Target {
+    _Output[uint3(i.pos01 * 4.0)] = 1.0;
+    return float4(i.pos01, 1.0);
+}
+"#;
+        let mut regs = HashMap::new();
+        regs.insert("_Output".to_string(), 4);
+        for opengl in [false, true] {
+            let vs = compile(vox_src, shaderc::ShaderKind::Vertex, "vert", opengl);
+            let gs = compile(vox_src, shaderc::ShaderKind::Geometry, "geom", opengl);
+            let fs = compile(vox_src, shaderc::ShaderKind::Fragment, "frag", opengl);
+            let compiled = fit_stages(
+                (&vs, "vert"),
+                None,
+                None,
+                Some((&gs, "geom")),
+                (&fs, "frag"),
+                &regs,
+                &[(4, "Rgba16Float".to_string())],
+                None,
+                opengl,
+            )
+            .unwrap();
+            assert_eq!(compiled.storage_textures.len(), 1);
+            assert_eq!(compiled.storage_textures[0].format, "Rgba16Float");
+            let fs_words = &compiled.native_stages.as_ref().unwrap().fragment.words;
+            let parsed =
+                ParsedStage::parse(StageKind::Fragment, "frag".into(), fs_words.clone()).unwrap();
+            let img_fmt = parsed
+                .types
+                .values()
+                .find_map(|t| match *t {
+                    SpvType::Image {
+                        sampled: 2, format, ..
+                    } => Some(format),
+                    _ => None,
+                })
+                .expect("storage OpTypeImage");
+            assert_eq!(
+                img_fmt, 2,
+                "opengl={opengl}: OpTypeImage format must be specialized to Rgba16f (2)"
+            );
+            // Verify OpImageWrite writes a 4-component float vector built by OpCompositeConstruct.
+            let list = crate::fit::instructions(fs_words).unwrap();
+            let mut val_type: HashMap<u32, u32> = HashMap::new();
+            let mut construct_ids: HashSet<u32> = HashSet::new();
+            let mut write_texel = None;
+            for &(at, count) in &list {
+                let inst = &fs_words[at..at + count];
+                let op = inst[0] & 0xffff;
+                if op == OP_COMPOSITE_CONSTRUCT && count == 7 {
+                    construct_ids.insert(inst[2]);
+                    val_type.insert(inst[2], inst[1]);
+                } else if op == OP_IMAGE_WRITE && count >= 4 {
+                    write_texel = Some(inst[3]);
+                } else if !matches!(op, 0..=40 | 54 | 56 | 59 | 62..=64 | 71..=76 | 99)
+                    && count >= 3
+                {
+                    val_type.insert(inst[2], inst[1]);
+                }
+            }
+            let texel = write_texel.expect("OpImageWrite");
+            assert!(
+                construct_ids.contains(&texel),
+                "opengl={opengl}: scalar OpImageWrite texel must be widened via OpCompositeConstruct"
+            );
+            let texel_ty = val_type[&texel];
+            assert!(
+                matches!(
+                    parsed.types.get(&texel_ty),
+                    Some(SpvType::Vector { count: 4, .. })
+                ),
+                "opengl={opengl}: widened OpImageWrite texel must be vec4"
+            );
+        }
+
+        // 2) Two RWTexture2D<float> globals sharing one OpTypeImage specialized to distinct
+        // formats (Rgba16Float + extended R16Float), plus RWTexture2D<float2> (.xyxx),
+        // RWTexture2D<float3> (.xyzx), RWTexture2D<uint> (.xxxx into Rgba32Uint), and a
+        // RWTexture2D<float4> control (no redundant shuffle/construct).
+        let multi_src = r#"
+RWTexture2D<float> _OutA : register(u1);
+RWTexture2D<float> _OutB : register(u2);
+RWTexture2D<float2> _Out2 : register(u3);
+RWTexture2D<float3> _Out3 : register(u4);
+RWTexture2D<uint> _OutU : register(u5);
+RWTexture2D<float4> _Out4 : register(u6);
+float4 _Val;
+uint _UVal;
+struct v2g { float4 vertex : SV_POSITION; };
+v2g vert(float4 v : POSITION) { v2g o; o.vertex = v; return o; }
+[maxvertexcount(3)]
+void geom(triangle v2g inp[3], inout TriangleStream<v2g> stream) {
+    for (int i = 0; i < 3; i++) stream.Append(inp[i]);
+}
+float4 frag(v2g i) : SV_Target {
+    _OutA[uint2(0, 0)] = _Val.x;
+    _OutB[uint2(0, 0)] = _Val.y;
+    _Out2[uint2(0, 0)] = _Val.xy;
+    _Out3[uint2(0, 0)] = _Val.xyz;
+    _OutU[uint2(0, 0)] = _UVal;
+    _Out4[uint2(0, 0)] = _Val;
+    return _Val;
+}
+"#;
+        let mut multi_regs = HashMap::new();
+        for (name, reg) in [
+            ("_OutA", 1),
+            ("_OutB", 2),
+            ("_Out2", 3),
+            ("_Out3", 4),
+            ("_OutU", 5),
+            ("_Out4", 6),
+        ] {
+            multi_regs.insert(name.to_string(), reg);
+        }
+        let vs = compile(multi_src, shaderc::ShaderKind::Vertex, "vert", false);
+        let gs = compile(multi_src, shaderc::ShaderKind::Geometry, "geom", false);
+        let fs = compile(multi_src, shaderc::ShaderKind::Fragment, "frag", false);
+        let compiled = fit_stages(
+            (&vs, "vert"),
+            None,
+            None,
+            Some((&gs, "geom")),
+            (&fs, "frag"),
+            &multi_regs,
+            &[
+                (1, "Rgba16Float".to_string()),
+                (2, "R16Float".to_string()),
+                (3, "Rgba16Float".to_string()),
+                (4, "Rgba16Float".to_string()),
+                (5, "Rgba32Uint".to_string()),
+                (6, "Rgba16Float".to_string()),
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        let fs_words = &compiled.native_stages.as_ref().unwrap().fragment.words;
+        let parsed =
+            ParsedStage::parse(StageKind::Fragment, "frag".into(), fs_words.clone()).unwrap();
+        let var_fmt = |name: &str| -> u32 {
+            let &(var_id, ptr_ty, _) = parsed
+                .variables
+                .iter()
+                .find(|&&(id, _, _)| parsed.names.get(&id).map(String::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("missing variable {name}"));
+            let _ = var_id;
+            let img_ty = parsed.pointee(ptr_ty).unwrap();
+            match parsed.types.get(&img_ty) {
+                Some(&SpvType::Image { format, .. }) => format,
+                other => panic!("unexpected image type for {name}: {other:?}"),
+            }
+        };
+        assert_eq!(var_fmt("_OutA"), 2, "_OutA must specialize to Rgba16f (2)");
+        assert_eq!(var_fmt("_OutB"), 9, "_OutB must clone to R16f (9)");
+        assert_eq!(var_fmt("_Out2"), 2, "_Out2 must specialize to Rgba16f (2)");
+        assert_eq!(var_fmt("_Out3"), 2, "_Out3 must specialize to Rgba16f (2)");
+        assert_eq!(
+            var_fmt("_OutU"),
+            30,
+            "_OutU must specialize to Rgba32ui (30)"
+        );
+        assert_eq!(var_fmt("_Out4"), 2, "_Out4 must specialize to Rgba16f (2)");
+
+        // R16Float (9) requires OpCapability StorageImageExtendedFormats (42).
+        let list = crate::fit::instructions(fs_words).unwrap();
+        let has_ext_cap = list.iter().any(|&(at, count)| {
+            let inst = &fs_words[at..at + count];
+            (inst[0] & 0xffff) == OP_CAPABILITY
+                && count >= 2
+                && inst[1] == CAP_STORAGE_IMAGE_EXTENDED_FORMATS
+        });
+        assert!(
+            has_ext_cap,
+            "specializing to R16Float must emit OpCapability StorageImageExtendedFormats"
+        );
+        // Verify exact shuffle masks: .xyxx (0,1,0,0) for float2 and .xyzx (0,1,2,0) for float3.
+        let shuffles: Vec<[u32; 4]> = list
+            .iter()
+            .filter_map(|&(at, count)| {
+                let inst = &fs_words[at..at + count];
+                ((inst[0] & 0xffff) == OP_VECTOR_SHUFFLE && count == 9)
+                    .then(|| [inst[5], inst[6], inst[7], inst[8]])
+            })
+            .collect();
+        assert!(
+            shuffles.contains(&[0, 1, 0, 0]),
+            "expected .xyxx shuffle for float2 store, got {shuffles:?}"
+        );
+        assert!(
+            shuffles.contains(&[0, 1, 2, 0]),
+            "expected .xyzx shuffle for float3 store, got {shuffles:?}"
+        );
+        // Control: mismatched scalar kind (Uint format on RWTexture3D<float>) leaves OpTypeImage untouched.
+        let vs_c = compile(vox_src, shaderc::ShaderKind::Vertex, "vert", false);
+        let gs_c = compile(vox_src, shaderc::ShaderKind::Geometry, "geom", false);
+        let fs_c = compile(vox_src, shaderc::ShaderKind::Fragment, "frag", false);
+        let mismatch = fit_stages(
+            (&vs_c, "vert"),
+            None,
+            None,
+            Some((&gs_c, "geom")),
+            (&fs_c, "frag"),
+            &regs,
+            &[(4, "Rgba32Uint".to_string())],
+            None,
+            false,
+        )
+        .unwrap();
+        let parsed_m = ParsedStage::parse(
+            StageKind::Fragment,
+            "frag".into(),
+            mismatch.native_stages.unwrap().fragment.words,
+        )
+        .unwrap();
+        let kept_fmt = parsed_m
+            .types
+            .values()
+            .find_map(|t| match *t {
+                SpvType::Image {
+                    sampled: 2, format, ..
+                } => Some(format),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            kept_fmt, 3,
+            "scalar-kind mismatch must not overwrite float OpTypeImage with uint format"
         );
     }
 }
