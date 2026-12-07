@@ -190,7 +190,9 @@ public static class StreamProbe
     public static string Location() => typeof(StreamProbe).Assembly.Location;
 #pragma warning disable SYSLIB0012
     public static string CodeBase() => typeof(StreamProbe).Assembly.CodeBase;
+    public static string EscapedCodeBase() => typeof(StreamProbe).Assembly.EscapedCodeBase;
     public static string NameCodeBase() => typeof(StreamProbe).Assembly.GetName().CodeBase;
+    public static string NullEscapedCodeBase() => ((Assembly)null).EscapedCodeBase;
 #pragma warning restore SYSLIB0012
     public static string ModulePath() => typeof(StreamProbe).Module.FullyQualifiedName;
     public static string ModuleName() => typeof(StreamProbe).Module.Name;
@@ -277,20 +279,40 @@ public static class StreamProbe
                 File.WriteAllBytes(legacyDll, FrameworkShims.Redirect(legacyRaw));
                 File.WriteAllBytes(legacyPdb, System.Text.Encoding.ASCII.GetBytes("Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"));
 
+                // 4. Explicit pdbPath in a separate directory (as unadapted script assemblies pass game.Pdb).
+                var explicitDllDir = Directory.CreateDirectory(Path.Combine(directory, "explicit-dll")).FullName;
+                var explicitPdbDir = Directory.CreateDirectory(Path.Combine(directory, "explicit-pdb")).FullName;
+                var explicitDll = Path.Combine(explicitDllDir, "ExplicitPdbProbe.dll");
+                var explicitPdb = Path.Combine(explicitPdbDir, "detached.pdb");
+                var (explicitRaw, explicitPdbBytes) = CompileWithPdb("ExplicitPdbProbe", explicitPdb);
+                File.WriteAllBytes(explicitDll, explicitRaw);
+                File.WriteAllBytes(explicitPdb, explicitPdbBytes);
+
+                var explicitControlDir = Directory.CreateDirectory(Path.Combine(directory, "explicit-control")).FullName;
+                var explicitControlDll = Path.Combine(explicitControlDir, "ExplicitPdbControl.dll");
+                var (explicitControlRaw, _) = CompileWithPdb("ExplicitPdbControl", Path.Combine(explicitPdbDir, "missing.pdb"));
+                File.WriteAllBytes(explicitControlDll, explicitControlRaw);
+
                 var loaded = new System.Collections.Generic.List<Assembly>();
                 var streamPaths = new System.Collections.Generic.List<string>
                 {
                     Path.GetFullPath(siblingDll), Path.GetFullPath(siblingPdb),
                     Path.GetFullPath(renamedDll), Path.GetFullPath(codeViewPdb),
                     Path.GetFullPath(legacyDll), Path.GetFullPath(legacyPdb),
+                    Path.GetFullPath(explicitDll), Path.GetFullPath(explicitPdb),
+                    Path.GetFullPath(explicitControlDll),
                 };
 
                 var siblingAsm = GameDomain.LoadFromFile(context, siblingDll);
                 var renamedAsm = GameDomain.LoadFromFile(context, renamedDll);
                 var legacyAsm = GameDomain.LoadFromFile(context, legacyDll);
+                var explicitAsm = GameDomain.LoadFromFile(context, explicitDll, pdbPath: explicitPdb);
+                var explicitControlAsm = GameDomain.LoadFromFile(context, explicitControlDll);
                 loaded.Add(siblingAsm);
                 loaded.Add(renamedAsm);
                 loaded.Add(legacyAsm);
+                loaded.Add(explicitAsm);
+                loaded.Add(explicitControlAsm);
 
                 // Load additional assemblies to confirm zero per-assembly FD growth.
                 for (int i = 0; i < 8; i++)
@@ -311,26 +333,45 @@ public static class StreamProbe
                         Assert.DoesNotContain(p, open);
                 }
 
-                // Backing path, redirected Assembly.Location/CodeBase/GetName().CodeBase, and Module path/name.
+                // Control without FrameworkShims.Redirect: raw stream-loaded assemblies lose Location/Module
+                // paths and .NET falls back to System.Private.CoreLib.dll for CodeBase/EscapedCodeBase.
+                Assert.Equal("", CallStream(renamedAsm, "Location"));
+                Assert.Equal("<Unknown>", CallStream(renamedAsm, "ModulePath"));
+                Assert.Equal("<Unknown>", CallStream(renamedAsm, "ModuleName"));
+                Assert.Equal("", CallStream(renamedAsm, "NameCodeBase"));
+                Assert.NotEqual("file://" + Path.GetFullPath(renamedDll), CallStream(renamedAsm, "CodeBase"));
+                Assert.NotEqual(new Uri(Path.GetFullPath(renamedDll)).AbsoluteUri, CallStream(renamedAsm, "EscapedCodeBase"));
+
+                // Backing path, redirected Assembly.Location/CodeBase/EscapedCodeBase/GetName().CodeBase, and Module path/name.
                 Assert.Equal(Path.GetFullPath(siblingDll), GameDomain.LoadedFile(siblingAsm));
                 Assert.Equal(Path.GetFullPath(siblingDll), CallStream(siblingAsm, "Location"));
                 Assert.Equal("file://" + Path.GetFullPath(siblingDll), CallStream(siblingAsm, "CodeBase"));
+                Assert.Equal(new Uri(Path.GetFullPath(siblingDll)).AbsoluteUri, CallStream(siblingAsm, "EscapedCodeBase"));
                 Assert.Equal(new Uri(Path.GetFullPath(siblingDll)).AbsoluteUri, CallStream(siblingAsm, "NameCodeBase"));
                 Assert.Equal(Path.GetFullPath(siblingDll), CallStream(siblingAsm, "ModulePath"));
                 Assert.Equal("SiblingProbe.dll", CallStream(siblingAsm, "ModuleName"));
+                Assert.Throws<NullReferenceException>(() => CallStream(siblingAsm, "NullEscapedCodeBase"));
                 Assert.Throws<NullReferenceException>(() => CallStream(siblingAsm, "NullModulePath"));
                 Assert.Throws<NullReferenceException>(() => CallStream(siblingAsm, "NullModuleName"));
 
-                // ShownFile overrides the loaded path when set.
-                GameDomain.Show(siblingAsm, "/project/Library/ScriptAssemblies/SiblingProbe.dll");
-                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "Location"));
-                Assert.Equal("file:///project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "CodeBase"));
-                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", CallStream(siblingAsm, "ModulePath"));
-                Assert.Equal("SiblingProbe.dll", CallStream(siblingAsm, "ModuleName"));
+                // ShownFile overrides the loaded path (with distinct filename, spaces, and '#' to exercise escaping).
+                const string shownPath = "/project/Library/ScriptAssemblies/Shown Probe#1.dll";
+                var expectedShownUri = new Uri(shownPath).AbsoluteUri;
+                GameDomain.Show(siblingAsm, shownPath);
+                Assert.Equal(shownPath, CallStream(siblingAsm, "Location"));
+                Assert.Equal("file://" + shownPath, CallStream(siblingAsm, "CodeBase"));
+                Assert.Equal(expectedShownUri, CallStream(siblingAsm, "EscapedCodeBase"));
+                Assert.Equal(shownPath, new Uri((string)CallStream(siblingAsm, "EscapedCodeBase")).LocalPath);
+                Assert.Equal(expectedShownUri, CallStream(siblingAsm, "NameCodeBase"));
+                Assert.Equal(shownPath, CallStream(siblingAsm, "ModulePath"));
+                Assert.Equal("Shown Probe#1.dll", CallStream(siblingAsm, "ModuleName"));
 
-                // Stack trace source file and line numbers work for both sibling and CodeView-named Portable PDBs.
+                // Stack trace source file and line numbers work for sibling, CodeView-named, and explicit pdbPath Portable PDBs.
                 Assert.Equal("Assets/Scripts/StreamProbe.cs:500", CallStream(siblingAsm, "FrameLocation"));
                 Assert.Equal("Assets/Scripts/StreamProbe.cs:500", CallStream(renamedAsm, "FrameLocation"));
+                Assert.Equal("Assets/Scripts/StreamProbe.cs:500", CallStream(explicitAsm, "FrameLocation"));
+                // Control: without pdbPath and with no PDB in the DLL's directory, stack frame has no source info.
+                Assert.Equal(":0", CallStream(explicitControlAsm, "FrameLocation"));
 
                 // PortablePdb.Of resolves via GameDomain.LoadedFile even though Assembly.Location is empty.
                 var portablePdb = PortablePdb.Of(renamedAsm);
@@ -341,7 +382,7 @@ public static class StreamProbe
                 Assert.Equal(499, line);
 
                 // GameDomain.ModulePath resolves the shown/loaded path for diagnostics (e.g. ScriptedImports).
-                Assert.Equal("/project/Library/ScriptAssemblies/SiblingProbe.dll", GameDomain.ModulePath(siblingAsm.ManifestModule));
+                Assert.Equal(shownPath, GameDomain.ModulePath(siblingAsm.ManifestModule));
                 Assert.Equal(Path.GetFullPath(renamedDll), GameDomain.ModulePath(renamedAsm.ManifestModule));
 
                 // Legacy non-portable PDB loaded cleanly without throwing.

@@ -312,6 +312,15 @@ namespace Unbound
                 file = Unbound.Runtime.GameDomain.LoadedFile(assembly);
             return file == null ? assembly.CodeBase : "file://" + file;
         }
+
+        public static string get_EscapedCodeBase(Assembly assembly)
+        {
+            if (assembly is null) throw new NullReferenceException();
+            var file = Unbound.Runtime.GameDomain.ShownFile(assembly);
+            if (file == null && !assembly.IsDynamic && string.IsNullOrEmpty(assembly.Location))
+                file = Unbound.Runtime.GameDomain.LoadedFile(assembly);
+            return file == null ? assembly.EscapedCodeBase : new Uri(System.IO.Path.GetFullPath(file)).AbsoluteUri;
+        }
 #pragma warning restore SYSLIB0012
 
         public static string get_FullyQualifiedName(Module module)
