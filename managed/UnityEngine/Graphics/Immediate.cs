@@ -952,7 +952,8 @@ namespace UnityEngine
             if (!CopyLevelsExist(src, srcElement, srcMip, dst, dstElement, dstMip)) return;
             int sw = Math.Max(1, src.width >> srcMip), sh = Math.Max(1, src.height >> srcMip);
             int dw = Math.Max(1, dst.width >> dstMip), dh = Math.Max(1, dst.height >> dstMip);
-            GraphicsFormat sf = src.graphicsFormat, df = dst.graphicsFormat;
+            GraphicsFormat sf = Compat.RenderingMeasured ? EffectiveCopyFormat(src) : src.graphicsFormat;
+            GraphicsFormat df = Compat.RenderingMeasured ? EffectiveCopyFormat(dst) : dst.graphicsFormat;
             uint sb = GraphicsFormatUtility.ComputeMipmapSize(sw, sh, sf), db = GraphicsFormatUtility.ComputeMipmapSize(dw, dh, df);
             if (sb != db && !GraphicsFormatUtility.IsCompressedFormat(sf) && !GraphicsFormatUtility.IsCompressedFormat(df))
             {
@@ -966,11 +967,95 @@ namespace UnityEngine
         internal static void CopyElement(Texture src, int srcElement, int srcMip, Texture dst, int dstElement, int dstMip) =>
             CopyLevel(src, srcElement, srcMip, -1, -1, -1, -1, dst, dstElement, dstMip, 0, 0);
 
+        internal static bool IsDepthOnly(Texture texture) =>
+            texture is RenderTexture rt && rt.graphicsFormat == GraphicsFormat.None && rt.depthStencilFormat != GraphicsFormat.None;
+
+        internal static GraphicsFormat EffectiveCopyFormat(Texture texture) =>
+            texture is RenderTexture rt && rt.graphicsFormat == GraphicsFormat.None ? rt.depthStencilFormat : texture.graphicsFormat;
+
+        /// <summary>Depth-only render textures allocate a single GPU mip level even when
+        /// <c>useMipMap</c> is enabled (measured on Unity 6000.0.71f1 OpenGL Core and Vulkan,
+        /// tests/projects/depthrt).</summary>
+        static int CopyMipCount(Texture texture) =>
+            Compat.RenderingMeasured && IsDepthOnly(texture) ? 1 : texture.mipmapCount;
+
+        static bool TryGetOpenGlCopyFormat(GraphicsFormat format, out int glInternalFormat, out int blockSize)
+        {
+            switch (format)
+            {
+                case GraphicsFormat.D16_UNorm:
+                    (glInternalFormat, blockSize) = (33189, 2); return true;
+                case GraphicsFormat.D24_UNorm:
+                    (glInternalFormat, blockSize) = (33190, 3); return true;
+                case GraphicsFormat.D24_UNorm_S8_UInt:
+                    (glInternalFormat, blockSize) = (35056, 4); return true;
+                case GraphicsFormat.D32_SFloat:
+                    (glInternalFormat, blockSize) = (36012, 4); return true;
+                case GraphicsFormat.D32_SFloat_S8_UInt:
+                    (glInternalFormat, blockSize) = (36013, 8); return true;
+                case GraphicsFormat.R8G8B8A8_UNorm:
+                    (glInternalFormat, blockSize) = (32856, 4); return true;
+                case GraphicsFormat.R8G8B8A8_SRGB:
+                    (glInternalFormat, blockSize) = (35907, 4); return true;
+                case GraphicsFormat.R32_SFloat:
+                    (glInternalFormat, blockSize) = (33326, 4); return true;
+                case GraphicsFormat.R16G16B16A16_SFloat:
+                    (glInternalFormat, blockSize) = (34842, 8); return true;
+                case GraphicsFormat.R32G32B32A32_SFloat:
+                    (glInternalFormat, blockSize) = (34836, 16); return true;
+                case GraphicsFormat.R8_UNorm:
+                    (glInternalFormat, blockSize) = (33321, 1); return true;
+                case GraphicsFormat.R8G8_UNorm:
+                    (glInternalFormat, blockSize) = (33323, 2); return true;
+                case GraphicsFormat.R16_UNorm:
+                    (glInternalFormat, blockSize) = (33322, 2); return true;
+                case GraphicsFormat.R16_SFloat:
+                    (glInternalFormat, blockSize) = (33325, 2); return true;
+                default:
+                    (glInternalFormat, blockSize) = (0, 0); return false;
+            }
+        }
+
+        /// <summary>Validates depth-only render texture copy rules for Unity 6000.0.71f1
+        /// (tests/projects/depthrt): whole-subresource region requirement, OpenGL Core format-group
+        /// block-size check, and skipping cross-aspect or mismatched depth copies without emitting
+        /// invalid GPU copies. Returns true when the copy should be emitted to <see cref="GfxStream"/>.</summary>
+        internal static bool ValidateDepthCopy(Texture src, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight,
+            Texture dst, int dstMip, int dstX, int dstY)
+        {
+            bool srcDepth = IsDepthOnly(src), dstDepth = IsDepthOnly(dst);
+            if (!srcDepth && !dstDepth) return true;
+            if (!Compat.RenderingMeasured) return true;
+            if (srcWidth >= 0)
+            {
+                int sw = Math.Max(1, src.width >> srcMip), sh = Math.Max(1, src.height >> srcMip);
+                int dw = Math.Max(1, dst.width >> dstMip), dh = Math.Max(1, dst.height >> dstMip);
+                if (srcX != 0 || srcY != 0 || dstX != 0 || dstY != 0 || srcWidth != sw || srcHeight != sh || sw != dw || sh != dh)
+                {
+                    Debug.LogError($"Graphics.CopyTexture called with depth resource with region not fitting whole subresource (dst offset on gpu = {dstX}, {dstY} ; src size {srcWidth} x {srcHeight} at mip {srcMip})");
+                    return false;
+                }
+            }
+            var sf = EffectiveCopyFormat(src);
+            var df = EffectiveCopyFormat(dst);
+            if (GraphicsDeviceProfile.Current.Type == GraphicsDeviceType.OpenGLCore
+                && TryGetOpenGlCopyFormat(sf, out int glSrc, out int bsSrc)
+                && TryGetOpenGlCopyFormat(df, out int glDst, out int bsDst)
+                && bsSrc != bsDst)
+            {
+                Debug.LogError($"Graphics.CopyTexture can only copy between same texture format groups (OpenGL internal formats: src={glSrc}, blockSize={bsSrc} ; dst={glDst}, blockSize={bsDst})");
+                return false;
+            }
+            if (srcDepth != dstDepth || sf != df)
+                return false;
+            return true;
+        }
+
         /// <summary>The elements and levels a copy names exist (the Unity 6000.0.71f1 Editor's
         /// errors, tests/projects/apierrors `texture.copy_case.bad_*`); a copy naming another copies
         /// nothing.</summary>
         static bool CopyLevelsExist(Texture src, int srcElement, int srcMip, Texture dst, int dstElement, int dstMip) =>
-            CopyLevelsExist(Immediate.GpuLayers(src), src.mipmapCount, srcElement, srcMip, Immediate.GpuLayers(dst), dst.mipmapCount, dstElement, dstMip);
+            CopyLevelsExist(Immediate.GpuLayers(src), CopyMipCount(src), srcElement, srcMip, Immediate.GpuLayers(dst), CopyMipCount(dst), dstElement, dstMip);
 
         static bool CopyLevelsExist(int srcLayers, int srcMips, int srcElement, int srcMip, int dstLayers, int dstMips, int dstElement, int dstMip)
         {
@@ -1038,6 +1123,8 @@ namespace UnityEngine
         /// of readability. A width of -1 is the whole level.</summary>
         static void CopyLevel(Texture src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight, Texture dst, int dstElement, int dstMip, int dstX, int dstY)
         {
+            if (!ValidateDepthCopy(src, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstMip, dstX, dstY))
+                return;
             if (src is Texture2D b1 && dst is Texture2D b2
                 && (BlockFormats.BlockBytes(b1.format) > 0 || BlockFormats.BlockBytes(b2.format) > 0))
             {
@@ -1337,7 +1424,11 @@ namespace UnityEngine
         public static void Begin(int mode) => Immediate.Begin(mode);
         public static void End() => Immediate.End();
 
-        public static void Flush() => GfxStream.Flush();
+        public static void Flush()
+        {
+            GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: false);
+        }
         [Unbound.EditorFaithful("a barrier for framebuffer fetch on tile GPUs: nothing to wait for on the Editor's OpenGLCore device")]
         public static void RenderTargetBarrier() { }
         [Unbound.EditorFaithful("no-op is equivalent: no native plugin shares the renderer's cached state")]

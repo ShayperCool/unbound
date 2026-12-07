@@ -176,8 +176,9 @@ namespace UnityEngine.Rendering
             if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProcedural")) return;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
             }
             var values = Immediate.Values(properties);
             var setup = IndexedDraws.Direct(indexBuffer, 0, count, instanceCount);
@@ -355,13 +356,16 @@ namespace UnityEngine
         public static void DrawProceduralNow(MeshTopology topology, int vertexCount, int instanceCount = 1)
         {
             if (vertexCount <= 0 || instanceCount < 0) return;
+            DrawSetup? setup = null;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
+                else instanceCount = 1;
             }
-            Immediate.DrawNow(ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity,
-                instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null);
+            if (setup == null && instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
+            Immediate.DrawNow(ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity, setup);
         }
 
         public static void DrawProceduralIndirectNow(MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset = 0) =>
@@ -386,8 +390,9 @@ namespace UnityEngine
             if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProceduralNow")) return;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
             }
             Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity,
                 IndexedDraws.Direct(indexBuffer, 0, count, instanceCount));
@@ -418,8 +423,9 @@ namespace UnityEngine
             if (count <= 0 || instanceCount < 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProcedural")) return;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
             }
             QueueMesh(IndexedDraws.StandIn(topology), 0, material, bounds, properties, layer, camera, IndexedDraws.Direct(indexBuffer, 0, count, instanceCount), castShadows, receiveShadows);
         }

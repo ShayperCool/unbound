@@ -633,6 +633,7 @@ namespace Unbound.Runtime
                 DrawOverlayCanvases(null);
             TraceFrame();
             EndFrameMotion();
+            if (cameras.Count > 0) GraphicsFences.MarkSubmitted(synchronous: false);
             if (screen) GfxStream.EndFrame();
             else GfxStream.Flush();
             Immediate.Queued.Clear();

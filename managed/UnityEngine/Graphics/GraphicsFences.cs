@@ -40,6 +40,8 @@ namespace Unbound.Runtime
         }
 
         static ulong s_NextSequence;
+        static ulong s_SubmittedSequence;
+        static ulong s_CompletedSubmitSequence;
         static readonly List<State> s_FrameStates = new List<State>();
         static bool s_RendererPresent;
         [ThreadStatic]
@@ -99,9 +101,13 @@ namespace Unbound.Runtime
             }
             state.PendingWaitAtEndOfFrame = false;
 
-            // Re-executing a CommandBuffer whose CPU fence has already completed in an earlier
-            // frame keeps the fence passed on Unity 6000.0.71f1 (tests/projects/graphicsfences).
-            if (firstRun)
+            // Re-executing a CommandBuffer whose CPU fence already ran resets its frame timestamp
+            // and re-signals it on OpenGL Core, while Metal and Vulkan keep it passed (Unity
+            // 6000.0.71f1, tests/projects/graphicsfences).
+            bool reSignal = firstRun || (Compat.RenderingMeasured
+                && fence.m_FenceType == GraphicsFenceType.CPUSynchronisation
+                && GraphicsDeviceProfile.Current.FenceReexecResetsFrame);
+            if (reSignal)
             {
                 ulong sequence = ++s_NextSequence;
                 state.Sequence = sequence;
@@ -109,6 +115,18 @@ namespace Unbound.Runtime
                 if (fence.m_FenceType == GraphicsFenceType.CPUSynchronisation)
                     GfxStream.SignalFence(sequence);
             }
+        }
+
+        /// <summary>Records that buffered GPU commands up to the latest fence sequence have been
+        /// submitted to the GPU queue (<paramref name="synchronous"/> when a blocking readback
+        /// also waited for their completion on the CPU).</summary>
+        internal static void MarkSubmitted(bool synchronous)
+        {
+            ulong seq = s_NextSequence;
+            if (seq > s_SubmittedSequence)
+                s_SubmittedSequence = seq;
+            if (synchronous && seq > s_CompletedSubmitSequence)
+                s_CompletedSubmitSequence = seq;
         }
 
         internal static void WaitExecuted(GraphicsFence fence)
@@ -133,6 +151,8 @@ namespace Unbound.Runtime
 
         internal static void EndFrame()
         {
+            if (s_SubmittedSequence > s_CompletedSubmitSequence)
+                s_CompletedSubmitSequence = s_SubmittedSequence;
             if (s_FrameStates.Count == 0) return;
             for (int i = 0; i < s_FrameStates.Count; i++)
             {
@@ -170,6 +190,25 @@ namespace Unbound.Runtime
 
         static bool HasCompletedOnGpuAndFrameDelay(State state, GraphicsFenceType type)
         {
+            if (Compat.RenderingMeasured && GraphicsDeviceProfile.Current.FencePollsGpuDirectly)
+            {
+                if (type != GraphicsFenceType.CPUSynchronisation || state.Sequence == 0)
+                    return Time.frameCount > state.RanFrame;
+                if (state.Sequence > s_CompletedSubmitSequence)
+                    return false;
+                if (Native.GraphicsFenceCompleted() >= state.Sequence)
+                    return true;
+                if (!Native.IsReady)
+                    return true;
+                try
+                {
+                    return ulong.Parse(Native.Call("graphics-fence", "poll"), System.Globalization.CultureInfo.InvariantCulture) >= state.Sequence;
+                }
+                catch (Exception)
+                {
+                    return true;
+                }
+            }
             int delay = Compat.GraphicsFenceFrames;
             if (Time.frameCount - state.RanFrame < delay)
                 return false;
@@ -221,6 +260,8 @@ namespace Unbound.Runtime
         {
             s_FrameStates.Clear();
             s_DeadlockPending = false;
+            s_SubmittedSequence = 0;
+            s_CompletedSubmitSequence = 0;
         }
     }
 }

@@ -5484,7 +5484,11 @@ impl UnityRenderer {
                             }
                             for p in &mut planned {
                                 if let Planned::Draw(p) = p {
-                                    p.instances = instances.max(1);
+                                    p.instances = if buffer.is_some() {
+                                        instances.max(1)
+                                    } else {
+                                        instances
+                                    };
                                     p.indirect = buffer.clone().map(|b| (b, draw_offset, indexed));
                                 }
                             }
@@ -5525,10 +5529,14 @@ impl UnityRenderer {
                                     }
                                     // A mesh-instancing call's instances are drawn one by one, the
                                     // multiplier's are added after them (`multiplied_instances`).
+                                    // `d.instances == 0` encodes an unmultiplied single-instance
+                                    // draw (OpenGL Core zero-count procedural draws,
+                                    // tests/projects/instancemultiplier).
                                     if d.indirect.is_none() && mesh_instance.is_none() {
-                                        d.instances = d
-                                            .instances
-                                            .wrapping_mul(self.state.instance_multiplier);
+                                        d.instances = effective_direct_instances(
+                                            d.instances,
+                                            self.state.instance_multiplier,
+                                        );
                                         d.first_instance = d
                                             .first_instance
                                             .wrapping_mul(self.state.instance_multiplier);
@@ -5747,7 +5755,16 @@ impl UnityRenderer {
                             [destination_x, destination_y],
                             true,
                         ) {
+                            let copied_depth = self
+                                .textures
+                                .get(&destination)
+                                .is_some_and(|t| t.depth_only);
                             passes.push(Op::Copy(copy));
+                            if copied_depth
+                                && let Some(depth_copy) = self.depth_copy_op(destination)
+                            {
+                                passes.push(Op::DepthCopy(depth_copy));
+                            }
                         }
                     }
                     Command::CopyDepth {
@@ -7158,7 +7175,83 @@ impl UnityRenderer {
         };
         let depth_only = |handle| self.textures.get(&handle).is_some_and(|t| t.depth_only);
         if depth_only(source) || depth_only(destination) {
-            // Its texels are its depth, which CopyTexture does not copy here (unmeasured).
+            if depth_only(source) && depth_only(destination) {
+                let Some(src_depth) = self
+                    .textures
+                    .get(&source)
+                    .and_then(|t| t.depth_texture.clone())
+                else {
+                    return None;
+                };
+                let Some(dst_depth) = self
+                    .textures
+                    .get(&destination)
+                    .and_then(|t| t.depth_texture.clone())
+                else {
+                    return None;
+                };
+                if src_depth.format() != dst_depth.format()
+                    || src_depth.sample_count() != 1
+                    || dst_depth.sample_count() != 1
+                {
+                    return None;
+                }
+                let (smip, dmip) = (source_mip.max(0) as u32, destination_mip.max(0) as u32);
+                if smip >= src_depth.mip_level_count() || dmip >= dst_depth.mip_level_count() {
+                    return None;
+                }
+                let src_layers = src_depth
+                    .size()
+                    .mip_level_size(smip, src_depth.dimension())
+                    .depth_or_array_layers;
+                let dst_layers = dst_depth
+                    .size()
+                    .mip_level_size(dmip, dst_depth.dimension())
+                    .depth_or_array_layers;
+                if source_slice < 0
+                    || source_slice as u32 >= src_layers
+                    || destination_slice < 0
+                    || destination_slice as u32 >= dst_layers
+                {
+                    return None;
+                }
+                let sw = (src_depth.width() >> smip).max(1) as i32;
+                let sh = (src_depth.height() >> smip).max(1) as i32;
+                let dw = (dst_depth.width() >> dmip).max(1) as i32;
+                let dh = (dst_depth.height() >> dmip).max(1) as i32;
+                let [x, y, w, h] = rect;
+                let whole_mip = w < 0;
+                if sw != dw
+                    || sh != dh
+                    || (!whole_mip
+                        && (x != 0 || y != 0 || dx != 0 || dy != 0 || w != sw || h != sh))
+                {
+                    return None;
+                }
+                return Some(Copy {
+                    channels: None,
+                    source: src_depth,
+                    source_mip: smip,
+                    source_origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: source_slice as u32,
+                    },
+                    destination: dst_depth,
+                    destination_mip: dmip,
+                    destination_origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: destination_slice as u32,
+                    },
+                    size: wgpu::Extent3d {
+                        width: sw as u32,
+                        height: sh as u32,
+                        depth_or_array_layers: 1,
+                    },
+                });
+            }
+            // Mixed depth-only and color copy (unmeasured release families): skip loudly.
             self.warn_once(format!("copy-depth-only{source}-{destination}"), || {
                 format!("CopyTexture from {source} to {destination} involves a depth-only render texture, which has no color image: skipped")
             });
@@ -8841,6 +8934,17 @@ fn external_index_refusal(
     None
 }
 
+/// Direct draw instance count after applying `CommandBuffer.SetInstanceMultiplier`.
+/// `instances == 0` encodes an unmultiplied single-instance draw (OpenGL Core zero-count
+/// procedural draws in Unity 6000.0, tests/projects/instancemultiplier).
+fn effective_direct_instances(instances: u32, multiplier: u32) -> u32 {
+    if instances == 0 {
+        1
+    } else {
+        instances.wrapping_mul(multiplier)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9694,5 +9798,28 @@ mod tests {
         let sm = scan_draw_properties(&masked);
         assert_eq!(sm.main_tex_override, Some(0));
         assert!(sm.has_texture_override);
+    }
+
+    #[test]
+    fn effective_direct_instances_keeps_zero_marker_unmultiplied() {
+        for mult in [1u32, 2, 3, 5] {
+            assert_eq!(effective_direct_instances(0, mult), 1);
+            assert_eq!(effective_direct_instances(1, mult), mult);
+            assert_eq!(effective_direct_instances(2, mult), 2 * mult);
+        }
+    }
+
+    #[test]
+    fn depth_texture_usage_enables_copies_for_single_sample_only() {
+        let single = resources::depth_texture_usage(1);
+        assert!(single.contains(wgpu::TextureUsages::COPY_SRC));
+        assert!(single.contains(wgpu::TextureUsages::COPY_DST));
+        assert!(single.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+        assert!(single.contains(wgpu::TextureUsages::TEXTURE_BINDING));
+
+        let msaa = resources::depth_texture_usage(4);
+        assert!(!msaa.contains(wgpu::TextureUsages::COPY_SRC));
+        assert!(!msaa.contains(wgpu::TextureUsages::COPY_DST));
+        assert!(msaa.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
     }
 }

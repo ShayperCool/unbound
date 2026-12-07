@@ -98,10 +98,95 @@ namespace Unbound.Tests
                 Time.s_FrameCount = savedFrame + 3;
                 Assert.True(fGl.passed);
 
+                GraphicsDeviceProfile.Select("Vulkan");
+                Assert.Equal(0, Compat.GraphicsFenceFrames);
+                GraphicsFences.ResetForTests();
+                var fVkUnsubmitted = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                Assert.False(fVkUnsubmitted.passed);
+                GraphicsFences.EndFrame();
+                Time.s_FrameCount = savedFrame + 4;
+                // Without a GPU queue submission (GL.Flush / Camera.Render / readback), Vulkan keeps it false.
+                Assert.False(fVkUnsubmitted.passed);
+
+                var fVkAsync = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                GL.Flush();
+                Assert.False(fVkAsync.passed);
+                GraphicsFences.EndFrame();
+                Time.s_FrameCount = savedFrame + 5;
+                Assert.True(fVkAsync.passed);
+                Assert.True(fVkUnsubmitted.passed);
+
+                var fVkSync = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                Assert.False(fVkSync.passed);
+                GraphicsFences.MarkSubmitted(synchronous: true);
+                Assert.True(fVkSync.passed);
+
                 ProjectInfo.UnityVersion = "6000.3.0f1";
                 Assert.Equal(0, Compat.GraphicsFenceFrames);
                 var fUnmeasured = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
                 Assert.True(fUnmeasured.passed);
+            }
+            finally
+            {
+                Time.s_FrameCount = savedFrame;
+            }
+        }
+
+        [Fact]
+        public void ReexecutingCommandBufferResetsCpuFenceOnOpenGlCoreOnly()
+        {
+            ProjectInfo.UnityVersion = "6000.0.71f1";
+            int savedFrame = Time.frameCount;
+            try
+            {
+                // OpenGL Core: re-execution on frame +1 resets the fence's 2-frame delay.
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                GraphicsFences.ResetForTests();
+                using (var cmd = new CommandBuffer { name = "ReexecGL" })
+                {
+                    var f = cmd.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Assert.False(f.passed);
+                    Time.s_FrameCount = savedFrame + 1;
+                    Assert.False(f.passed);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Time.s_FrameCount = savedFrame + 2;
+                    Assert.False(f.passed);
+                    Time.s_FrameCount = savedFrame + 3;
+                    Assert.True(f.passed);
+                }
+
+                // Metal: re-execution keeps an already-passed fence passed.
+                Time.s_FrameCount = savedFrame;
+                GraphicsDeviceProfile.Select("Metal");
+                GraphicsFences.ResetForTests();
+                using (var cmd = new CommandBuffer { name = "ReexecMetal" })
+                {
+                    var f = cmd.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Time.s_FrameCount = savedFrame + 1;
+                    Assert.True(f.passed);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Assert.True(f.passed);
+                    Time.s_FrameCount = savedFrame + 2;
+                    Assert.True(f.passed);
+                }
+
+                // Vulkan: re-execution keeps an already-passed fence passed.
+                Time.s_FrameCount = savedFrame;
+                GraphicsDeviceProfile.Select("Vulkan");
+                GraphicsFences.ResetForTests();
+                using (var cmd = new CommandBuffer { name = "ReexecVulkan" })
+                {
+                    var f = cmd.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.PixelProcessing);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    GL.Flush();
+                    GraphicsFences.EndFrame();
+                    Time.s_FrameCount = savedFrame + 1;
+                    Assert.True(f.passed);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                    Assert.True(f.passed);
+                }
             }
             finally
             {

@@ -362,13 +362,16 @@ namespace UnityEngine
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
             WarnUnhonoured(rparams, nameof(RenderPrimitives));
             if (vertexCount <= 0 || instanceCount < 0) return;
+            DrawSetup? setup = null;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
+                else instanceCount = 1;
             }
-            Render(rparams, ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity,
-                instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null);
+            if (setup == null && instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
+            Render(rparams, ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity, setup);
         }
 
         /// <summary>Instances of a mesh's submesh whose per-instance data the shader reads itself
@@ -535,8 +538,9 @@ namespace UnityEngine
             if (indexCount <= 0 || instanceCount < 0) return;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroIndexedInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
             }
             if (!IndexedDraws.Supported(indexBuffer, topology, k_Indexed)) return;
             Render(rparams, IndexedDraws.StandIn(topology), 0, Matrix4x4.identity, IndexedDraws.Direct(indexBuffer, startIndex, indexCount, instanceCount));
@@ -567,14 +571,18 @@ namespace UnityEngine
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
             if (vertexCount <= 0 || instanceCount < 0) return;
+            DrawSetup? setup = null;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
+                else instanceCount = 1;
             }
+            if (setup == null && instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
             int queued = Immediate.Queued.Count;
             Immediate.Queue(ProceduralMeshes.Get(topology, vertexCount), Matrix4x4.identity, material, layer, camera, 0, properties,
-                instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null, ImmediateLighting.Of(castShadows, receiveShadows));
+                setup, ImmediateLighting.Of(castShadows, receiveShadows));
             WithWorldBounds(queued, bounds);
         }
 

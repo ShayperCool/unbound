@@ -164,6 +164,7 @@ namespace Unbound.Runtime
             var fn = s_Api.ReadPixels;
             if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: true);
             NativeBuffer buffer;
             if (fn(texture, x, y, width, height, asFloat ? 1 : 0, &buffer) == 0) return null;
             try
@@ -194,6 +195,7 @@ namespace Unbound.Runtime
             var fn = s_Api.ReadTexture;
             if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: true);
             NativeBuffer buffer;
             int flags = (asFloat ? 1 : 0) | (currentAttachment ? 2 : 0) | (unorm16Reciprocal ? 4 : 0);
             if (fn(texture, mip, layer, x, y, width, height, flags, &buffer) == 0) return null;
@@ -216,6 +218,7 @@ namespace Unbound.Runtime
             var fn = s_Api.ReadBuffer;
             if (!s_Ready || fn == null) return null;
             GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: true);
             NativeBuffer bytes;
             if (fn(buffer, offset, size, &bytes) == 0) return null;
             try
@@ -238,6 +241,7 @@ namespace Unbound.Runtime
             var fn = s_Api.ReadBuffer;
             if (!s_Ready || fn == null) return false;
             GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: true);
             NativeBuffer bytes;
             if (fn(buffer, offset, into.Length, &bytes) == 0) return false;
             try

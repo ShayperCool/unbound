@@ -6,6 +6,8 @@ namespace Unbound.Runtime
 {
     internal enum Alpha8ReadbackMode { Unmeasured, Unsupported, Red }
 
+    internal enum ZeroProceduralInstanceMode { Skip, DrawOneUnmultiplied, DrawOneMultiplied }
+
     /// <summary>
     /// The run's graphics device and what the Editor answers on it, as the native side chose it
     /// once at startup (unbound_compat::graphics: `--force-vulkan`/`--force-glcore`, the project's
@@ -178,10 +180,31 @@ namespace Unbound.Runtime
         internal bool? Compressed3DTextures { get; init; }
 
         /// <summary>Frames after a CPU synchronisation GraphicsFence ran until it reports passed on
-        /// this device: 2 on OpenGL Core (tests/projects/cmdbuffers fence.*) and 1 on Metal
-        /// (tests/projects/cmdbuffers Reference/unity-6000.0.71f1/metal.jsonl fence.frame1.cpu.passed,
-        /// tests/projects/graphicsfences). Non-6000.0 families report immediately once the GPU passes.</summary>
+        /// this device: 2 on OpenGL Core (tests/projects/cmdbuffers fence.*,
+        /// tests/projects/graphicsfences), 1 on Metal (tests/projects/cmdbuffers
+        /// Reference/unity-6000.0.71f1/metal.jsonl, tests/projects/graphicsfences), and 0 on Vulkan
+        /// (tests/projects/graphicsfences Reference/unity-6000.0.71f1/vulkan.jsonl). Non-6000.0
+        /// families report immediately once the GPU passes.</summary>
         internal int GraphicsFenceFrames { get; init; } = 2;
+
+        /// <summary>Re-executing a CommandBuffer whose CPU fence already ran resets its frame
+        /// timestamp and re-signals it on OpenGL Core (tests/projects/graphicsfences
+        /// <c>f2.cpu.reexec</c>, Unity 6000.0.71f1); Vulkan and Metal keep an already-passed fence
+        /// passed.</summary>
+        internal bool FenceReexecResetsFrame { get; init; }
+
+        /// <summary>Querying <see cref="GraphicsFence.passed"/> polls submitted GPU completion
+        /// without flushing buffered stream commands on Vulkan (tests/projects/graphicsfences
+        /// <c>Reference/unity-6000.0.71f1/vulkan.jsonl</c>, Unity 6000.0.71f1).</summary>
+        internal bool FencePollsGpuDirectly { get; init; }
+
+        /// <summary>How direct non-mesh procedural draws (<c>CommandBuffer.DrawProcedural</c>,
+        /// <c>Graphics.DrawProcedural</c>, <c>Graphics.DrawProceduralNow</c>,
+        /// <c>Graphics.RenderPrimitives</c>, <c>Graphics.RenderPrimitivesIndexed</c>) treat
+        /// <c>instanceCount == 0</c> in Unity 6000.0 (tests/projects/instancemultiplier): Metal
+        /// draws <c>1 * multiplier</c>, OpenGL Core draws <c>1</c> unmultiplied, and Vulkan skips
+        /// the draw. Non-6000.0 release families skip the draw.</summary>
+        internal ZeroProceduralInstanceMode ZeroProceduralInstances { get; init; }
 
         /// <summary>SystemInfo.supportsDynamicResolution is measured on the device: true where
         /// <see cref="EditorDynamicResolution"/> (Metal, Vulkan), else false (OpenGL Core:
@@ -334,6 +357,8 @@ namespace Unbound.Runtime
             PackedTargetsKeepChannelBits = true,
             ScreenCaptureUsesActiveRenderState = true,
             RestoreCommandBufferTargets = true,
+            FenceReexecResetsFrame = true,
+            ZeroProceduralInstances = ZeroProceduralInstanceMode.DrawOneUnmultiplied,
             // tests/projects/urp CapsProbe `device-opengl.jsonl` (two identical captures, NVIDIA
             // RTX 4060).
             Compressed3DTextures = false,
@@ -356,6 +381,9 @@ namespace Unbound.Runtime
         {
             CameraMemoryBytes = 4088,
             MaterialMemoryBytes = 2072,
+            GraphicsFenceFrames = 0,
+            FencePollsGpuDirectly = true,
+            ZeroProceduralInstances = ZeroProceduralInstanceMode.Skip,
             ProceduralQuads = UnityEngine.MeshTopology.Triangles,
             PackedTargetsKeepChannelBits = true,
             // tests/projects/urp CapsProbe `device-vulkan.jsonl` (two identical captures, NVIDIA
@@ -391,6 +419,7 @@ namespace Unbound.Runtime
             CameraMemoryBytes = 4064,
             MaterialMemoryBytes = 1832,
             GraphicsFenceFrames = 1,
+            ZeroProceduralInstances = ZeroProceduralInstanceMode.DrawOneMultiplied,
             ProceduralQuads = UnityEngine.MeshTopology.Triangles,
             MaxMsaaSamples = 4,
             DepthFetchInRenderPass = false,

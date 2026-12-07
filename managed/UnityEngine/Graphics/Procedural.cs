@@ -52,13 +52,17 @@ namespace Unbound.Runtime
         internal static void Draw(UnityEngine.Matrix4x4 matrix, UnityEngine.Material material, int shaderPass, UnityEngine.MeshTopology topology, int vertexCount, int instanceCount, Dictionary<int, object> properties)
         {
             if (vertexCount <= 0 || instanceCount < 0) return;
+            bool unmultipliedZero = false;
             if (instanceCount == 0)
             {
-                if (!Compat.ZeroProceduralInstancesDrawOne) return;
-                instanceCount = 1;
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return;
+                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) unmultipliedZero = true;
+                else instanceCount = 1;
             }
             var mesh = Get(topology, vertexCount);
-            if (instanceCount > 1) GfxStream.DrawSetup(new DrawSetup { Instances = (uint)instanceCount });
+            if (unmultipliedZero) GfxStream.DrawSetup(new DrawSetup { Instances = 0 });
+            else if (instanceCount > 1) GfxStream.DrawSetup(new DrawSetup { Instances = (uint)instanceCount });
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, UnityEngine.Color.white, properties: properties);
         }

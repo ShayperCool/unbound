@@ -147,10 +147,29 @@ namespace UnityEngine
                 throw new ArgumentException($"RenderTextureDesc graphicsFormat {desc.graphicsFormat} is not supported on this platform.", "desc.graphicsFormat");
             m_Descriptor = desc;
             m_Descriptor.depthStencilFormat = RenderableDepthFormat(desc.depthStencilFormat);
+            if (Compat.RenderingMeasured)
+                UpgradeDepthOnlyWithoutDepthBuffer(ref m_Descriptor);
             m_CreatedFromScript = true;
             m_Width = desc.width;
             m_Height = desc.height;
             ClampByDefault();
+        }
+
+        /// <summary>Depth-only render textures created without a depth buffer are upgraded to a
+        /// 16-bit depth buffer with Unity's warning (measured on Unity 6000.0.71f1 OpenGL Core and
+        /// Vulkan, tests/projects/depthrt).</summary>
+        static void UpgradeDepthOnlyWithoutDepthBuffer(ref RenderTextureDescriptor desc, RenderTextureFormat? requestedFormat = null)
+        {
+            if (desc.depthStencilFormat != GraphicsFormat.None) return;
+            if (requestedFormat == null && desc.graphicsFormat != GraphicsFormat.None) return;
+            string kind = requestedFormat switch
+            {
+                RenderTextureFormat.Shadowmap => "Shadowmap",
+                RenderTextureFormat.Depth => "Depth",
+                _ => desc.shadowSamplingMode == ShadowSamplingMode.CompareDepths ? "Shadowmap" : "Depth",
+            };
+            Debug.LogWarning($"{kind} RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture.");
+            desc.depthStencilFormat = RenderableDepthFormat(GraphicsFormat.D16_UNorm);
         }
 
         public RenderTexture(RenderTexture textureToCopy) : this(textureToCopy.m_Descriptor) { }
@@ -206,11 +225,7 @@ namespace UnityEngine
                 Change();
                 if (value == RenderTextureFormat.Depth || value == RenderTextureFormat.Shadowmap)
                 {
-                    if (m_Descriptor.depthStencilFormat == GraphicsFormat.None)
-                    {
-                        Debug.LogWarning($"{value} RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture.");
-                        m_Descriptor.depthStencilFormat = RenderableDepthFormat(GraphicsFormat.D16_UNorm);
-                    }
+                    UpgradeDepthOnlyWithoutDepthBuffer(ref m_Descriptor, value);
                     if (value == RenderTextureFormat.Shadowmap)
                     {
                         if (ShadowSamplingMeasured) SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
@@ -286,6 +301,8 @@ namespace UnityEngine
                 m_CreatedFromScript = true;
                 m_Descriptor = value;
                 m_Descriptor.depthStencilFormat = RenderableDepthFormat(value.depthStencilFormat);
+                if (Compat.RenderingMeasured)
+                    UpgradeDepthOnlyWithoutDepthBuffer(ref m_Descriptor);
                 m_Width = value.width;
                 m_Height = value.height;
                 if (!m_Created) m_AllocatedMipCount = null;

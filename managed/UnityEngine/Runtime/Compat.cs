@@ -1486,21 +1486,30 @@ namespace Unbound.Runtime
 
         /// <summary>Frames after a CPU synchronisation GraphicsFence ran until it reports passed
         /// (measured on the 6000.0.71f1 Editors: 2 on OpenGL Core in tests/projects/cmdbuffers
-        /// fence.*, 1 on macOS Metal in tests/projects/cmdbuffers metal.jsonl and
-        /// tests/projects/graphicsfences). Other releases report it once the GPU has passed it.</summary>
+        /// fence.* and tests/projects/graphicsfences, 1 on macOS Metal in tests/projects/cmdbuffers
+        /// metal.jsonl and tests/projects/graphicsfences, 0 on Linux Vulkan in
+        /// tests/projects/graphicsfences vulkan.jsonl). Other releases report it once the GPU has
+        /// passed it.</summary>
         internal static int GraphicsFenceFrames => RenderingMeasured ? GraphicsDeviceProfile.Current.GraphicsFenceFrames : 0;
 
-        /// <summary>Graphics.RenderPrimitivesIndexed with an instance count of zero draws one
-        /// instance (measured on 6000.0.71f1 OpenGLCore: cmdbuffers render.indexed.instances.zero);
-        /// other releases draw none, as the count says.</summary>
-        internal static bool ZeroIndexedInstancesDrawOne => RenderingMeasured;
+        /// <summary>How direct non-mesh procedural draw APIs (<c>CommandBuffer.DrawProcedural</c>,
+        /// <c>Graphics.DrawProcedural</c>, <c>Graphics.DrawProceduralNow</c>,
+        /// <c>Graphics.RenderPrimitives</c>, and <c>Graphics.RenderPrimitivesIndexed</c>) treat
+        /// <c>instanceCount == 0</c> on Unity 6000.0 (tests/projects/instancemultiplier): Metal
+        /// draws <c>1 * multiplier</c>, OpenGL Core draws <c>1</c> unmultiplied, and Vulkan skips
+        /// the draw. Non-6000.0 release families skip the draw.</summary>
+        internal static ZeroProceduralInstanceMode ZeroProceduralInstances =>
+            RenderingMeasured ? GraphicsDeviceProfile.Current.ZeroProceduralInstances : ZeroProceduralInstanceMode.Skip;
 
-        /// <summary>Direct procedural draw APIs (CommandBuffer.DrawProcedural, Graphics.DrawProcedural,
-        /// Graphics.DrawProceduralNow, and Graphics.RenderPrimitives, indexed and non-indexed) with
-        /// an instance count of zero draw one base instance (multiplied by the active instance
-        /// multiplier) on Unity 6000.0.71f1 (tests/projects/instancemultiplier); other release
-        /// families draw none, as the count says.</summary>
-        internal static bool ZeroProceduralInstancesDrawOne => RenderingMeasured;
+        /// <summary>Whether <c>Graphics.RenderPrimitivesIndexed</c> with an instance count of zero
+        /// draws an instance (true on OpenGL Core and Metal in 6000.0, false on Vulkan and other
+        /// release families).</summary>
+        internal static bool ZeroIndexedInstancesDrawOne => ZeroProceduralInstances != ZeroProceduralInstanceMode.Skip;
+
+        /// <summary>Whether direct non-mesh procedural draw APIs with an instance count of zero
+        /// draw an instance (true on OpenGL Core and Metal in 6000.0, false on Vulkan and other
+        /// release families).</summary>
+        internal static bool ZeroProceduralInstancesDrawOne => ZeroProceduralInstances != ZeroProceduralInstanceMode.Skip;
 
         /// <summary>CommandBuffer.DrawMeshInstancedProcedural and Graphics.DrawMeshInstancedProcedural
         /// throw ArgumentOutOfRangeException("count") when count &lt;= 0 on Unity 6000.0.71f1

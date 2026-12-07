@@ -843,6 +843,8 @@ namespace UnityEngine.Rendering
                 else if (!blocks && srcElement == 0 && dstElement == 0 && source2D.isReadable && destination2D.isReadable)
                     Texture2D.CopyRetained(source2D, srcMip, srcX, srcY, srcWidth, srcHeight, destination2D, dstMip, dstX, dstY);
             }
+            if (!Graphics.ValidateDepthCopy(sourceTexture, srcMip, srcX, srcY, srcWidth, srcHeight, destinationTexture, dstMip, dstX, dstY))
+                return;
             ulong source = TextureHandles.Of(sourceTexture), destination = TextureHandles.Of(destinationTexture);
             GfxStream.CopyTexture(source, srcElement, srcMip, new RectInt(srcX, srcY, srcWidth, srcHeight), destination, dstElement, dstMip, dstX, dstY);
         }, 72);

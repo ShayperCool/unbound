@@ -196,25 +196,57 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void ZeroDirectInstanceCountUsesOneInstanceOnMeasuredGlCore()
+        public void ZeroDirectInstanceCountFollowsDeviceAndReleaseFamily()
         {
             string version = ProjectInfo.UnityVersion;
+            var prevDevice = GraphicsDeviceProfile.Current;
+            var prevThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
             try
             {
                 var index = NewBuffer(GraphicsBuffer.Target.Index, 6, 2);
                 var rp = new RenderParams(NewMaterial());
                 ProjectInfo.UnityVersion = "6000.0.71f1";
+
+                // OpenGL Core: zero-count procedural draws encode Instances = 0 (1 unmultiplied).
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 0);
+                Assert.Equal(0u, Assert.Single(TakeQueued()).Setup.Value.Instances);
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                Assert.Equal(0u, Assert.Single(TakeQueued()).Setup.Value.Instances);
+
+                // Metal: zero-count procedural draws encode Instances = 1 (multiplied by multiplier).
+                GraphicsDeviceProfile.Select("Metal");
                 Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 0);
                 Assert.Equal(1u, Assert.Single(TakeQueued()).Setup.Value.Instances);
-                // Unmeasured release: zero instances draw nothing (Compat.ZeroIndexedInstancesDrawOne).
-                ProjectInfo.UnityVersion = "6000.1.0f1";
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                Assert.Null(Assert.Single(TakeQueued()).Setup);
+
+                // Vulkan: zero-count procedural draws are skipped.
+                GraphicsDeviceProfile.Select("Vulkan");
+                Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 0);
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                Assert.Empty(TakeQueued());
+
+                // Unmeasured release: zero instances draw nothing on every device.
+                ProjectInfo.UnityVersion = "6000.3.0f1";
+                GraphicsDeviceProfile.Select("OpenGLCore");
+                Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 0);
+                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                Assert.Empty(TakeQueued());
+                GraphicsDeviceProfile.Select("Metal");
                 Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 0);
                 Assert.Empty(TakeQueued());
-                // A count of one is drawn on every release.
+
+                // Control: a count of one is drawn on every device and release.
+                GraphicsDeviceProfile.Select("Vulkan");
                 Graphics.RenderPrimitivesIndexed(rp, MeshTopology.Triangles, index, 6, 0, 1);
                 Assert.Equal(1u, Assert.Single(TakeQueued()).Setup.Value.Instances);
             }
-            finally { ProjectInfo.UnityVersion = version; }
+            finally
+            {
+                ProjectInfo.UnityVersion = version;
+                GraphicsDeviceProfile.Select(prevDevice.Type.ToString(), prevThreading);
+            }
         }
 
         // ---------------------------------------------------------------- argument checks

@@ -132,11 +132,32 @@ namespace Unbound.Tests
 
             using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured))
             {
-                // Unity 6000.0.71f1: instanceCount == 0 draws 1 base instance (multiplied by active multiplier).
-                Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
-                var zero = Assert.Single(TakeQueued());
-                Assert.Same(ProceduralMeshes.Get(MeshTopology.Triangles, 3), zero.Mesh);
-                Assert.Null(zero.Setup);
+                // Unity 6000.0.71f1: OpenGL Core draws 1 unmultiplied instance (Setup.Instances == 0),
+                // Metal draws 1 multiplied instance (Setup == null), Vulkan skips.
+                var prevDevice = GraphicsDeviceProfile.Current;
+                var prevThreading = GraphicsDeviceProfile.CurrentThreadingMode.ToString();
+                try
+                {
+                    GraphicsDeviceProfile.Select("OpenGLCore");
+                    Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                    var zeroGl = Assert.Single(TakeQueued());
+                    Assert.Same(ProceduralMeshes.Get(MeshTopology.Triangles, 3), zeroGl.Mesh);
+                    Assert.Equal(0u, Assert.IsType<DrawSetup>(zeroGl.Setup).Instances);
+
+                    GraphicsDeviceProfile.Select("Metal");
+                    Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                    var zeroMetal = Assert.Single(TakeQueued());
+                    Assert.Same(ProceduralMeshes.Get(MeshTopology.Triangles, 3), zeroMetal.Mesh);
+                    Assert.Null(zeroMetal.Setup);
+
+                    GraphicsDeviceProfile.Select("Vulkan");
+                    Graphics.RenderPrimitives(rp, MeshTopology.Triangles, 3, 0);
+                    Assert.Empty(TakeQueued());
+                }
+                finally
+                {
+                    GraphicsDeviceProfile.Select(prevDevice.Type.ToString(), prevThreading);
+                }
             }
 
             using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))

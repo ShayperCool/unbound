@@ -536,6 +536,18 @@ pub const TEX2D_ARRAY: i32 = 5;
 
 /// A texture packet's depth storage. The managed compatibility profile chooses the requested
 /// format; packet tags preserve depth-only and stencil storage.
+/// Depth texture usage flags: single-sample depth targets allow whole-subresource copies
+/// (`Graphics.CopyTexture` / `CommandBuffer.CopyTexture`, tests/projects/depthrt); multisampled
+/// ones are read by the depth copy only.
+pub(crate) fn depth_texture_usage(samples: u32) -> wgpu::TextureUsages {
+    let base = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    if samples == 1 {
+        base | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST
+    } else {
+        base
+    }
+}
+
 pub fn depth_format(device: &wgpu::Device, bits: i32) -> wgpu::TextureFormat {
     use unbound_runtime::render_protocol::{DEPTH24_BITS, DEPTH32_STENCIL_BITS};
     match bits {
@@ -2073,9 +2085,10 @@ pub fn upload_texture_with_packed(
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
                     format: depth_format(device, t.depth_bits),
-                    // A multisampled one is read by the depth copy only.
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    // Single-sample depth targets support whole-subresource depth copies
+                    // (`Graphics.CopyTexture` / `CommandBuffer.CopyTexture`, tests/projects/depthrt);
+                    // multisampled ones are read by the depth copy only.
+                    usage: depth_texture_usage(samples),
                     view_formats: &[],
                 })
             });

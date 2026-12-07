@@ -754,6 +754,12 @@ namespace UnityEngine
             // screen's checks: tests/projects/nativegfx screenself.read.pixels).
             var target = active != null && ReferenceEquals(active, RenderTexture.ScreenStandIn) ? null : active;
             GraphicsFormat? targetFormat = target != null ? target.graphicsFormat : (activeGt != null ? activeGt.Format : (GraphicsFormat?)null);
+            // Depth-only render textures (graphicsFormat == None) have no color attachment to read;
+            // on Unity 6000.0.71f1 (OpenGL Core and Vulkan, tests/projects/depthrt) ReadPixels logs
+            // nothing (leaving the destination untouched on Vulkan). Unmeasured release families
+            // retain the explicit unsupported diagnostic below.
+            if (Compat.RenderingMeasured && targetFormat == GraphicsFormat.None)
+                return;
             // The Editor's OpenGLCore device cannot read an integer target (a GL error; the texels
             // stay as they were: tests/projects/textureformats).
             if (targetFormat is { } tf && RenderTexture.IntegerPacketFormat(tf) >= 0)

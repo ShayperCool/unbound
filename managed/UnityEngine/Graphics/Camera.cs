@@ -770,6 +770,7 @@ namespace UnityEngine
             }
             finally
             {
+                GraphicsFences.MarkSubmitted(synchronous: false);
                 RenderTexture.RestoreActiveAndBind(active);
             }
         }
