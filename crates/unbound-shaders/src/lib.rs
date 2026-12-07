@@ -12,6 +12,7 @@ pub mod compute;
 pub mod fixed;
 pub mod keywords;
 pub mod preprocess;
+pub mod stages;
 
 mod buffer_members;
 mod buffer_parameters;
@@ -200,6 +201,19 @@ pub struct Compiled {
     /// renderer copies each there before each draw.
     #[serde(default)]
     pub framebuffer_fetch: u8,
+    /// Native SPIR-V graphics stages for passes declaring `#pragma geometry`, `#pragma hull`,
+    /// and/or `#pragma domain`. `None` for ordinary vertex+fragment passes compiled to WGSL.
+    #[serde(default)]
+    pub native_stages: Option<stages::NativeStages>,
+    /// Fragment color output bitmask (`SV_Target0..7`) for native SPIR-V passes.
+    #[serde(default)]
+    pub native_fragment_outputs: u8,
+    /// Fragment color output scalar kinds by target location for native SPIR-V passes.
+    #[serde(default)]
+    pub native_fragment_output_kinds: Vec<(u32, Scalar)>,
+    /// Whether a native SPIR-V fragment stage writes `SV_Depth`.
+    #[serde(default)]
+    pub native_writes_depth: bool,
 }
 
 /// A buffer a program reads (or, in the fragment program, writes) by name.
@@ -446,6 +460,9 @@ pub enum TextureDim {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pragmas {
     pub vertex: Option<String>,
+    pub hull: Option<String>,
+    pub domain: Option<String>,
+    pub geometry: Option<String>,
     pub fragment: Option<String>,
     /// `multi_compile` / `shader_feature` sets: (keywords, whether "none" is an option).
     pub keyword_sets: Vec<(Vec<String>, bool)>,
@@ -457,7 +474,7 @@ pub struct Pragmas {
     /// A surface shader's `#pragma surface` words after `surface` (its function, lighting model
     /// and options); `vertex`, `fragment` and the keyword sets are then the generated pass's.
     pub surface: Option<Vec<String>>,
-    /// A stage or kind of program Unbound cannot compile (`geometry`, `hull`, ...).
+    /// A stage or kind of program Unbound cannot compile (`kernel`, `raytracing`, ...).
     pub unsupported: Option<String>,
 }
 
@@ -473,11 +490,23 @@ impl Pragmas {
             };
             match first.as_str() {
                 "vertex" => p.vertex = rest.first().cloned(),
+                "hull" => {
+                    p.hull = rest.first().cloned();
+                    p.requirements.require_tessellation_stage();
+                }
+                "domain" => {
+                    p.domain = rest.first().cloned();
+                    p.requirements.require_tessellation_stage();
+                }
+                "geometry" => {
+                    p.geometry = rest.first().cloned();
+                    p.requirements.require_geometry_stage();
+                }
                 "fragment" => p.fragment = rest.first().cloned(),
                 "target" => p.requirements.target(rest),
                 "require" => p.requirements.require(rest),
                 "surface" => p.surface = Some(rest.to_vec()),
-                "geometry" | "hull" | "domain" | "kernel" | "raytracing" => {
+                "kernel" | "raytracing" => {
                     p.unsupported = Some(format!("#pragma {first}"));
                 }
                 "multi_compile_fog" => p
@@ -705,9 +734,60 @@ void UnitySetupInstanceID(uint id) { unity_InstanceID = id; }
 const SRP_INSTANCE_MACROS: &str =
     "#undef UNITY_ANY_INSTANCING_ENABLED\n#define UNITY_ANY_INSTANCING_ENABLED 1\n";
 
+/// OpenGL 4.5 SPIR-V macro replacement for the DX9 `tex*` helpers in [`SAMPLERS`]: glslang's
+/// `set_auto_combined_image_sampler(true)` combines `x.t` and `x.s` on direct global `sampler*_f`
+/// references, whereas passing `sampler*_f` through a helper function leaves an uncombined
+/// `OpTypeImage` inside `OpImageSampleExplicitLod`.
+const SAMPLERS_TEX_MACROS_OPENGL: &str = "\
+float2 _unbound_tex2dproj_uv(float3 v) { return v.xy / v.z; } float2 _unbound_tex2dproj_uv(float4 v) { return v.xy / v.w; }\n\
+#define _UNBOUND_T2D_2(x, v) ((x).t.Sample((x).s, (v)))\n\
+#define _UNBOUND_T2D_4(x, v, dx, dy) ((x).t.SampleGrad((x).s, (v), (dx), (dy)))\n\
+#define _UNBOUND_T2D_PICK(_1, _2, _3, _4, M, ...) M\n\
+#define tex2D(...) _UNBOUND_T2D_PICK(__VA_ARGS__, _UNBOUND_T2D_4, _, _UNBOUND_T2D_2)(__VA_ARGS__)\n\
+#define tex1D(x, v) ((x).t.Sample((x).s, (v)))\n\
+#define tex2Dlod(x, v) ((x).t.SampleLevel((x).s, (v).xy, (v).w))\n\
+#define tex2Dbias(x, v) ((x).t.SampleBias((x).s, (v).xy, (v).w))\n\
+#define tex2Dgrad(x, v, dx, dy) ((x).t.SampleGrad((x).s, (v), (dx), (dy)))\n\
+#define tex2Dproj(x, v) ((x).t.Sample((x).s, _unbound_tex2dproj_uv(v)))\n\
+#define tex3D(x, v) ((x).t.Sample((x).s, (v)))\n\
+#define tex3Dlod(x, v) ((x).t.SampleLevel((x).s, (v).xyz, (v).w))\n\
+#define texCUBE(x, v) ((x).t.Sample((x).s, (v)))\n\
+#define texCUBElod(x, v) ((x).t.SampleLevel((x).s, (v).xyz, (v).w))\n\
+#define texCUBEbias(x, v) ((x).t.SampleBias((x).s, (v).xyz, (v).w))";
+
 /// DX9-style samplers as texture-and-sampler pairs (glslang has no `sampler2D` for HLSL), the
 /// way Unity's own DXC path emulates them; Unity's emulation is skipped (it names the struct
 /// `sampler2D` on OpenGL, a glslang keyword).
+const SAMPLERS_HEAD: &str = r#"
+#define DXC_SAMPLER_COMPATIBILITY 1
+struct sampler1D_f { Texture1D<float4> t; SamplerState s; };
+struct sampler2D_f { Texture2D<float4> t; SamplerState s; };
+struct sampler3D_f { Texture3D<float4> t; SamplerState s; };
+struct samplerCUBE_f { TextureCube<float4> t; SamplerState s; };
+#define sampler1D sampler1D_f
+#define sampler2D sampler2D_f
+#define sampler3D sampler3D_f
+#define samplerCUBE samplerCUBE_f
+#define sampler2D_half sampler2D_f
+#define sampler2D_float sampler2D_f
+#define samplerCUBE_half samplerCUBE_f
+#define samplerCUBE_float samplerCUBE_f
+"#;
+
+const SAMPLERS_TAIL: &str = r#"
+// abs of a matrix, which FXC takes per component: glslang's would be invalid SPIR-V (FAbs of a
+// matrix type), so it goes row by row.
+float2x2 abs(float2x2 m) { return float2x2(abs(m[0]), abs(m[1])); }
+float2x3 abs(float2x3 m) { return float2x3(abs(m[0]), abs(m[1])); }
+float2x4 abs(float2x4 m) { return float2x4(abs(m[0]), abs(m[1])); }
+float3x2 abs(float3x2 m) { return float3x2(abs(m[0]), abs(m[1]), abs(m[2])); }
+float3x3 abs(float3x3 m) { return float3x3(abs(m[0]), abs(m[1]), abs(m[2])); }
+float3x4 abs(float3x4 m) { return float3x4(abs(m[0]), abs(m[1]), abs(m[2])); }
+float4x2 abs(float4x2 m) { return float4x2(abs(m[0]), abs(m[1]), abs(m[2]), abs(m[3])); }
+float4x3 abs(float4x3 m) { return float4x3(abs(m[0]), abs(m[1]), abs(m[2]), abs(m[3])); }
+float4x4 abs(float4x4 m) { return float4x4(abs(m[0]), abs(m[1]), abs(m[2]), abs(m[3])); }
+"#;
+
 const SAMPLERS: &str = r#"
 #define DXC_SAMPLER_COMPATIBILITY 1
 struct sampler1D_f { Texture1D<float4> t; SamplerState s; };
@@ -909,6 +989,17 @@ impl ShaderCompiler {
             .fragment
             .clone()
             .ok_or_else(|| anyhow!("no #pragma fragment"))?;
+        let hull_entry = pragmas.hull.clone();
+        let domain_entry = pragmas.domain.clone();
+        let geometry_entry = pragmas.geometry.clone();
+        let has_extra_stages =
+            hull_entry.is_some() || domain_entry.is_some() || geometry_entry.is_some();
+        if hull_entry.is_some() != domain_entry.is_some() {
+            bail!("tessellation requires both #pragma hull and #pragma domain");
+        }
+        if has_extra_stages && self.settings.device == unbound_graphics::GraphicsDevice::Metal {
+            bail!("geometry/tessellation stages are not supported on Metal");
+        }
         let mut selected = pragmas.select(keywords);
         if keywords.iter().any(|k| k == MESH_INSTANCE_REPLAY) {
             selected.push(MESH_INSTANCE_REPLAY.into());
@@ -962,8 +1053,36 @@ impl ShaderCompiler {
             linear,
             "SHADER_STAGE_FRAGMENT",
         );
-        let vertex = self.preprocess(program, &vertex_defines)?;
-        let fragment = self.preprocess(program, &fragment_defines)?;
+        let opengl_tex_macros = has_extra_stages && self.settings.opengl_shading_language;
+        let vertex = self.preprocess_stage(program, &vertex_defines, opengl_tex_macros)?;
+        let hull_pp = match hull_entry.as_deref() {
+            Some(_) => {
+                let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
+                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+            }
+            None => None,
+        };
+        let domain_pp = match domain_entry.as_deref() {
+            Some(_) => {
+                let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_DOMAIN");
+                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+            }
+            None => None,
+        };
+        let geometry_pp = match geometry_entry.as_deref() {
+            Some(_) => {
+                let d = self.defines(
+                    program,
+                    &selected,
+                    &variant,
+                    linear,
+                    "SHADER_STAGE_GEOMETRY",
+                );
+                Some(self.preprocess_stage(program, &d, opengl_tex_macros)?)
+            }
+            None => None,
+        };
+        let fragment = self.preprocess_stage(program, &fragment_defines, opengl_tex_macros)?;
         let mut instanced_properties: Vec<_> = vertex
             .instanced_properties
             .union(&fragment.instanced_properties)
@@ -1044,10 +1163,16 @@ impl ShaderCompiler {
             h.update(self.settings.device.name().as_bytes());
             h.update(&[self.settings.opengl_shading_language as u8]);
             for part in [
-                &vertex_source,
-                &fragment_source,
-                &vertex_entry,
-                &fragment_entry,
+                vertex_source.as_str(),
+                hull_pp.as_ref().map_or("", |p| p.text.as_str()),
+                domain_pp.as_ref().map_or("", |p| p.text.as_str()),
+                geometry_pp.as_ref().map_or("", |p| p.text.as_str()),
+                fragment_source.as_str(),
+                vertex_entry.as_str(),
+                hull_entry.as_deref().unwrap_or(""),
+                domain_entry.as_deref().unwrap_or(""),
+                geometry_entry.as_deref().unwrap_or(""),
+                fragment_entry.as_str(),
             ] {
                 h.update(&(part.len() as u64).to_le_bytes());
                 h.update(part.as_bytes());
@@ -1076,27 +1201,99 @@ impl ShaderCompiler {
             return Ok(compiled);
         }
 
-        let vertex_spv = self.glslang(
-            &vertex_source,
-            shaderc::ShaderKind::Vertex,
-            &vertex_entry,
-            &program.file,
-        )?;
-        let fragment_spv = self.glslang(
-            &fragment_source,
-            shaderc::ShaderKind::Fragment,
-            &fragment_entry,
-            &program.file,
-        )?;
-        let mut compiled = fit::fit(
-            &vertex_spv,
-            &fragment_spv,
-            &uav_registers(&fragment_source),
-            &effective_uav_formats,
-            fit::ClipSpace::of(self.settings.device.conventions()),
-            self.settings.device.named_samplers(),
-            self.settings.opengl_shading_language,
-        )?;
+        let mut compiled = if has_extra_stages {
+            let opengl_spv = self.settings.opengl_shading_language;
+            // Neither OpenGL Core (bottom-up RT, gl_Position.y unflipped) nor Vulkan (wgpu's
+            // negative-height viewport already maps WebGPU Y-up NDC to Vulkan's Y-down framebuffer,
+            // matching `fit::ClipSpace::Renderer`) should invert clip-space Y.
+            let vertex_spv = self.glslang_stage(
+                &vertex_source,
+                shaderc::ShaderKind::Vertex,
+                &vertex_entry,
+                &program.file,
+                opengl_spv,
+            )?;
+            let hull_spv = match (hull_pp.as_ref(), hull_entry.as_deref()) {
+                (Some(pp), Some(entry)) => Some((
+                    self.glslang_stage(
+                        &pp.text,
+                        shaderc::ShaderKind::TessControl,
+                        entry,
+                        &program.file,
+                        opengl_spv,
+                    )?,
+                    entry,
+                    pp.text.as_str(),
+                )),
+                _ => None,
+            };
+            let domain_spv = match (domain_pp.as_ref(), domain_entry.as_deref()) {
+                (Some(pp), Some(entry)) => Some((
+                    self.glslang_stage(
+                        &pp.text,
+                        shaderc::ShaderKind::TessEvaluation,
+                        entry,
+                        &program.file,
+                        opengl_spv,
+                    )?,
+                    entry,
+                )),
+                _ => None,
+            };
+            let geometry_spv = match (geometry_pp.as_ref(), geometry_entry.as_deref()) {
+                (Some(pp), Some(entry)) => Some((
+                    self.glslang_stage(
+                        &pp.text,
+                        shaderc::ShaderKind::Geometry,
+                        entry,
+                        &program.file,
+                        opengl_spv,
+                    )?,
+                    entry,
+                )),
+                _ => None,
+            };
+            let fragment_spv = self.glslang_stage(
+                &fragment_source,
+                shaderc::ShaderKind::Fragment,
+                &fragment_entry,
+                &program.file,
+                opengl_spv,
+            )?;
+            stages::fit_stages(
+                (&vertex_spv, &vertex_entry),
+                hull_spv.as_ref().map(|(w, e, s)| (w.as_slice(), *e, *s)),
+                domain_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
+                geometry_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
+                (&fragment_spv, &fragment_entry),
+                &uav_registers(&fragment_source),
+                &effective_uav_formats,
+                self.settings.device.named_samplers(),
+                opengl_spv,
+            )?
+        } else {
+            let vertex_spv = self.glslang(
+                &vertex_source,
+                shaderc::ShaderKind::Vertex,
+                &vertex_entry,
+                &program.file,
+            )?;
+            let fragment_spv = self.glslang(
+                &fragment_source,
+                shaderc::ShaderKind::Fragment,
+                &fragment_entry,
+                &program.file,
+            )?;
+            fit::fit(
+                &vertex_spv,
+                &fragment_spv,
+                &uav_registers(&fragment_source),
+                &effective_uav_formats,
+                fit::ClipSpace::of(self.settings.device.conventions()),
+                self.settings.device.named_samplers(),
+                self.settings.opengl_shading_language,
+            )?
+        };
         compiled.keywords = selected;
         compiled.framebuffer_fetch = framebuffer_fetch;
         compiled.instanced_properties = instanced_properties;
@@ -1186,7 +1383,16 @@ impl ShaderCompiler {
         program: &Program,
         defines: &[(String, String)],
     ) -> Result<preprocess::Output> {
-        self.preprocess_with(program, defines, false)
+        self.preprocess_with_options(program, defines, false, false)
+    }
+
+    fn preprocess_stage(
+        &self,
+        program: &Program,
+        defines: &[(String, String)],
+        opengl_tex_macros: bool,
+    ) -> Result<preprocess::Output> {
+        self.preprocess_with_options(program, defines, false, opengl_tex_macros)
     }
 
     /// [`Self::preprocess`], skipping active `#error` lines when `defer_errors`.
@@ -1195,6 +1401,16 @@ impl ShaderCompiler {
         program: &Program,
         defines: &[(String, String)],
         defer_errors: bool,
+    ) -> Result<preprocess::Output> {
+        self.preprocess_with_options(program, defines, defer_errors, false)
+    }
+
+    fn preprocess_with_options(
+        &self,
+        program: &Program,
+        defines: &[(String, String)],
+        defer_errors: bool,
+        opengl_tex_macros: bool,
     ) -> Result<preprocess::Output> {
         let includes = &self.settings.includes;
         let root = program.file.parent();
@@ -1234,7 +1450,18 @@ impl ShaderCompiler {
             // coarse derivatives (it has no instruction of its own).
             pp.provide(COARSE_FWIDTH)?;
         }
-        let mut source = String::from(SAMPLERS);
+        let mut source = if opengl_tex_macros {
+            let mut s = String::with_capacity(
+                SAMPLERS_HEAD.len() + SAMPLERS_TEX_MACROS_OPENGL.len() + SAMPLERS_TAIL.len(),
+            );
+            s.push_str(SAMPLERS_HEAD);
+            s.push_str(SAMPLERS_TEX_MACROS_OPENGL);
+            s.push('\n');
+            s.push_str(SAMPLERS_TAIL);
+            s
+        } else {
+            String::from(SAMPLERS)
+        };
         if self.settings.device.compiler_precision_types() {
             source.push_str(PRECISION_TYPES);
         }
@@ -1266,6 +1493,17 @@ impl ShaderCompiler {
         entry: &str,
         file: &Path,
     ) -> Result<Vec<u32>> {
+        self.glslang_stage(source, kind, entry, file, false)
+    }
+
+    fn glslang_stage(
+        &self,
+        source: &str,
+        kind: shaderc::ShaderKind,
+        entry: &str,
+        file: &Path,
+        opengl_spv: bool,
+    ) -> Result<Vec<u32>> {
         let mut o = shaderc::CompileOptions::new().context("glslang options")?;
         o.set_source_language(shaderc::SourceLanguage::HLSL);
         o.set_auto_bind_uniforms(true);
@@ -1274,10 +1512,18 @@ impl ShaderCompiler {
         o.set_hlsl_io_mapping(true);
         // Names survive (textures and uniforms are matched by name); drivers optimize anyway.
         o.set_optimization_level(shaderc::OptimizationLevel::Zero);
-        o.set_target_env(
-            shaderc::TargetEnv::Vulkan,
-            shaderc::EnvVersion::Vulkan1_1 as u32,
-        );
+        if opengl_spv {
+            o.set_target_env(
+                shaderc::TargetEnv::OpenGL,
+                shaderc::EnvVersion::OpenGL4_5 as u32,
+            );
+            o.set_auto_combined_image_sampler(true);
+        } else {
+            o.set_target_env(
+                shaderc::TargetEnv::Vulkan,
+                shaderc::EnvVersion::Vulkan1_1 as u32,
+            );
+        }
         o.set_suppress_warnings();
         // Before either compile: glslang folds an integer literal cast to a float matrix into
         // another constant from one compile to the next ([`matrix_casts`]).
@@ -1432,6 +1678,21 @@ impl ShaderCompiler {
                 pragmas.vertex.as_deref(),
                 shaderc::ShaderKind::Vertex,
                 "SHADER_STAGE_VERTEX",
+            ),
+            (
+                pragmas.hull.as_deref(),
+                shaderc::ShaderKind::TessControl,
+                "SHADER_STAGE_HULL",
+            ),
+            (
+                pragmas.domain.as_deref(),
+                shaderc::ShaderKind::TessEvaluation,
+                "SHADER_STAGE_DOMAIN",
+            ),
+            (
+                pragmas.geometry.as_deref(),
+                shaderc::ShaderKind::Geometry,
+                "SHADER_STAGE_GEOMETRY",
             ),
             (
                 pragmas.fragment.as_deref(),
@@ -2452,6 +2713,10 @@ fn drop_duplicate_overloads(source: &str) -> String {
 fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
     match kind {
         shaderc::ShaderKind::Vertex => "vertex program",
+        shaderc::ShaderKind::TessControl => "hull program",
+        shaderc::ShaderKind::TessEvaluation => "domain program",
+        shaderc::ShaderKind::Geometry => "geometry program",
+        shaderc::ShaderKind::Compute => "compute program",
         _ => "fragment program",
     }
 }
@@ -5179,16 +5444,32 @@ float4 frag(float4 p : SV_POSITION) : SV_Target
 
     #[test]
     fn unsupported_programs_fail_with_their_reason() {
-        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let mut metal = ShaderCompiler::new(Settings {
+            device: unbound_graphics::GraphicsDevice::Metal,
+            ..Settings::default()
+        })
+        .unwrap();
         let geometry = program(
-            "#pragma vertex vert\n#pragma geometry geom\n#pragma fragment frag",
+            "#pragma vertex vert\n#pragma geometry geom\n#pragma fragment frag\n\
+             struct V { float4 pos : SV_POSITION; };\n\
+             V vert(float4 p : POSITION) { V o; o.pos = p; return o; }\n\
+             [maxvertexcount(3)]\n\
+             void geom(triangle V input[3], inout TriangleStream<V> s) { s.Append(input[0]); s.Append(input[1]); s.Append(input[2]); }\n\
+             float4 frag(V i) : SV_Target { return 1; }",
             false,
         );
-        let error = compiler
+        let error = metal
             .compile(&geometry, &[], false)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("#pragma geometry"), "{error}");
+        assert!(
+            error.contains("geometry") && error.contains("Metal"),
+            "{error}"
+        );
+
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled_geom = compiler.compile(&geometry, &[], false).unwrap();
+        assert!(compiled_geom.native_stages.is_some());
         let broken = program(
             "#pragma vertex vert\n#pragma fragment frag\nfloat4 vert() : SV_POSITION { return nope; }\nfloat4 frag() : SV_Target { return 1; }",
             false,

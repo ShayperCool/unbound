@@ -2560,6 +2560,10 @@ pub(crate) fn fit(
         extra_vertex_inputs,
         vertex_inputs,
         framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        native_writes_depth: false,
     })
 }
 

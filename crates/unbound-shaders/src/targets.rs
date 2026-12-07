@@ -249,12 +249,14 @@ struct Line {
     keywords: Vec<String>,
 }
 
-/// A program's requirement lines (`#pragma target`, `#pragma require`).
+/// A program's requirement lines (`#pragma target`, `#pragma require`) and declared extra stages.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Requirements {
     lines: Vec<Line>,
     /// Whether a line without keywords names a target (else the program requires 2.5's).
     targeted: bool,
+    /// Stage features declared directly by `#pragma geometry` / `#pragma hull` / `#pragma domain`.
+    stage_features: Features,
     /// What the lines name that Unity does not know, each once, in reading order: left out of
     /// every variant; the compiler warns of them once per shader file.
     pub unknown: Vec<String>,
@@ -298,6 +300,19 @@ impl Variant {
 }
 
 impl Requirements {
+    /// Marks a program as declaring `#pragma geometry` (adds `geometry` to requirements and
+    /// `SHADER_AVAILABLE_GEOMETRY`, raising `SHADER_TARGET` to at least 4.0).
+    pub fn require_geometry_stage(&mut self) {
+        self.stage_features |= Features(GEOMETRY);
+    }
+
+    /// Marks a program as declaring `#pragma hull` or `#pragma domain` (adds `tesshw` and
+    /// `tessellation` to requirements and `SHADER_AVAILABLE_TESSELLATION`, raising `SHADER_TARGET`
+    /// to at least 4.6).
+    pub fn require_tessellation_stage(&mut self) {
+        self.stage_features |= Features(TESSHW | TESSELLATION);
+    }
+
     fn left_out(&mut self, what: String) {
         if !self.unknown.contains(&what) {
             self.unknown.push(what);
@@ -371,10 +386,11 @@ impl Requirements {
                 keyed |= Features(set);
             }
         }
-        let required = Features(base.0 & !STAGES) | keyed;
+        let keep_stages = self.stage_features.0;
+        let required = Features((base.0 & (!STAGES | keep_stages)) | keep_stages) | keyed;
         Variant {
             target: shader_target(required),
-            available: Features((required | device_floor(device)).0 & !STAGES),
+            available: Features((required | device_floor(device)).0 & (!STAGES | keep_stages)),
             missing: Features(required.0 & refused(device)).names().next(),
         }
     }
