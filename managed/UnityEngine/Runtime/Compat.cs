@@ -1501,16 +1501,6 @@ namespace Unbound.Runtime
         internal static ZeroProceduralInstanceMode ZeroProceduralInstances =>
             RenderingMeasured ? GraphicsDeviceProfile.Current.ZeroProceduralInstances : ZeroProceduralInstanceMode.Skip;
 
-        /// <summary>Whether <c>Graphics.RenderPrimitivesIndexed</c> with an instance count of zero
-        /// draws an instance (true on OpenGL Core and Metal in 6000.0, false on Vulkan and other
-        /// release families).</summary>
-        internal static bool ZeroIndexedInstancesDrawOne => ZeroProceduralInstances != ZeroProceduralInstanceMode.Skip;
-
-        /// <summary>Whether direct non-mesh procedural draw APIs with an instance count of zero
-        /// draw an instance (true on OpenGL Core and Metal in 6000.0, false on Vulkan and other
-        /// release families).</summary>
-        internal static bool ZeroProceduralInstancesDrawOne => ZeroProceduralInstances != ZeroProceduralInstanceMode.Skip;
-
         /// <summary>CommandBuffer.DrawMeshInstancedProcedural and Graphics.DrawMeshInstancedProcedural
         /// throw ArgumentOutOfRangeException("count") when count &lt;= 0 on Unity 6000.0.71f1
         /// (tests/projects/instancemultiplier); other release families return without drawing.</summary>

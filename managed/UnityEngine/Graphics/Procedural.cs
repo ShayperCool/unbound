@@ -49,20 +49,47 @@ namespace Unbound.Runtime
             return Get(topology, vertices);
         }
 
-        internal static void Draw(UnityEngine.Matrix4x4 matrix, UnityEngine.Material material, int shaderPass, UnityEngine.MeshTopology topology, int vertexCount, int instanceCount, Dictionary<int, object> properties)
+        /// <summary>Resolves <paramref name="instanceCount"/> for direct non-mesh procedural draws
+        /// according to <see cref="Compat.ZeroProceduralInstances"/>. Returns false when the draw
+        /// should be skipped; otherwise sets <paramref name="setup"/> (<c>null</c> for a plain
+        /// single multiplied instance, <c>Instances = 0</c> for OpenGL Core's unmultiplied
+        /// zero-count draw).</summary>
+        internal static bool TryResolveDirectInstances(int instanceCount, out DrawSetup? setup)
         {
-            if (vertexCount <= 0 || instanceCount < 0) return;
-            bool unmultipliedZero = false;
+            setup = null;
+            if (instanceCount < 0) return false;
             if (instanceCount == 0)
             {
                 var mode = Compat.ZeroProceduralInstances;
-                if (mode == ZeroProceduralInstanceMode.Skip) return;
-                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) unmultipliedZero = true;
-                else instanceCount = 1;
+                if (mode == ZeroProceduralInstanceMode.Skip) return false;
+                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
+                return true;
             }
+            if (instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
+            return true;
+        }
+
+        /// <summary>Resolves <paramref name="instanceCount"/> for direct indexed procedural draws
+        /// according to <see cref="Compat.ZeroProceduralInstances"/>. Returns false when the draw
+        /// should be skipped; otherwise updates <paramref name="instanceCount"/> (<c>0</c> for
+        /// OpenGL Core's unmultiplied zero-count draw, <c>1</c> for Metal's multiplied draw).</summary>
+        internal static bool TryResolveIndexedInstances(ref int instanceCount)
+        {
+            if (instanceCount < 0) return false;
+            if (instanceCount == 0)
+            {
+                var mode = Compat.ZeroProceduralInstances;
+                if (mode == ZeroProceduralInstanceMode.Skip) return false;
+                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
+            }
+            return true;
+        }
+
+        internal static void Draw(UnityEngine.Matrix4x4 matrix, UnityEngine.Material material, int shaderPass, UnityEngine.MeshTopology topology, int vertexCount, int instanceCount, Dictionary<int, object> properties)
+        {
+            if (vertexCount <= 0 || !TryResolveDirectInstances(instanceCount, out var setup)) return;
             var mesh = Get(topology, vertexCount);
-            if (unmultipliedZero) GfxStream.DrawSetup(new DrawSetup { Instances = 0 });
-            else if (instanceCount > 1) GfxStream.DrawSetup(new DrawSetup { Instances = (uint)instanceCount });
+            if (setup is DrawSetup s) GfxStream.DrawSetup(s);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, UnityEngine.Color.white, properties: properties);
         }

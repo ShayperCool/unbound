@@ -361,16 +361,7 @@ namespace UnityEngine
         {
             if (rparams.material == null) throw new ArgumentNullException("rparams.material");
             WarnUnhonoured(rparams, nameof(RenderPrimitives));
-            if (vertexCount <= 0 || instanceCount < 0) return;
-            DrawSetup? setup = null;
-            if (instanceCount == 0)
-            {
-                var mode = Compat.ZeroProceduralInstances;
-                if (mode == ZeroProceduralInstanceMode.Skip) return;
-                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
-                else instanceCount = 1;
-            }
-            if (setup == null && instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
+            if (vertexCount <= 0 || !ProceduralMeshes.TryResolveDirectInstances(instanceCount, out var setup)) return;
             Render(rparams, ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity, setup);
         }
 
@@ -535,13 +526,7 @@ namespace UnityEngine
                     $"{method}: indices {startIndex} to {(long)startIndex + indexCount - 1} do not fit the index buffer's {indexBuffer.count} indices.");
             if (rparams.material == null) return;
             WarnUnhonoured(rparams, nameof(RenderPrimitivesIndexed));
-            if (indexCount <= 0 || instanceCount < 0) return;
-            if (instanceCount == 0)
-            {
-                var mode = Compat.ZeroProceduralInstances;
-                if (mode == ZeroProceduralInstanceMode.Skip) return;
-                instanceCount = mode == ZeroProceduralInstanceMode.DrawOneMultiplied ? 1 : 0;
-            }
+            if (indexCount <= 0 || !ProceduralMeshes.TryResolveIndexedInstances(ref instanceCount)) return;
             if (!IndexedDraws.Supported(indexBuffer, topology, k_Indexed)) return;
             Render(rparams, IndexedDraws.StandIn(topology), 0, Matrix4x4.identity, IndexedDraws.Direct(indexBuffer, startIndex, indexCount, instanceCount));
         }
@@ -570,16 +555,7 @@ namespace UnityEngine
             MaterialPropertyBlock properties = null, ShadowCastingMode castShadows = ShadowCastingMode.On, bool receiveShadows = true, int layer = 0)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
-            if (vertexCount <= 0 || instanceCount < 0) return;
-            DrawSetup? setup = null;
-            if (instanceCount == 0)
-            {
-                var mode = Compat.ZeroProceduralInstances;
-                if (mode == ZeroProceduralInstanceMode.Skip) return;
-                if (mode == ZeroProceduralInstanceMode.DrawOneUnmultiplied) setup = new DrawSetup { Instances = 0 };
-                else instanceCount = 1;
-            }
-            if (setup == null && instanceCount > 1) setup = new DrawSetup { Instances = (uint)instanceCount };
+            if (vertexCount <= 0 || !ProceduralMeshes.TryResolveDirectInstances(instanceCount, out var setup)) return;
             int queued = Immediate.Queued.Count;
             Immediate.Queue(ProceduralMeshes.Get(topology, vertexCount), Matrix4x4.identity, material, layer, camera, 0, properties,
                 setup, ImmediateLighting.Of(castShadows, receiveShadows));
