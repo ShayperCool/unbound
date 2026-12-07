@@ -146,6 +146,37 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void DestroyedRendererTextureFallsBackToMaterialMainTextureForSampleAdd()
+        {
+            int sampleAddId = Shader.PropertyToID("_TextureSampleAdd");
+            var destroyedAlpha = new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave };
+            var destroyedRgba = new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            var liveRgba = Own(new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave });
+            var liveAlpha = Own(new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave });
+            var rgbaMat = Own(new Material(m_Shader) { mainTexture = liveRgba, hideFlags = HideFlags.HideAndDontSave });
+            var alphaMat = Own(new Material(m_Shader) { mainTexture = liveAlpha, hideFlags = HideFlags.HideAndDontSave });
+
+            var first = Renderer("destroyed-alpha", destroyedAlpha);
+            first.SetMaterial(rgbaMat, 0);
+            Object.DestroyImmediate(destroyedAlpha);
+
+            var second = Renderer("destroyed-rgba", destroyedRgba);
+            second.SetMaterial(alphaMat, 0);
+            second.popMaterialCount = 1;
+            second.SetPopMaterial(rgbaMat, 0);
+            Object.DestroyImmediate(destroyedRgba);
+
+            var draws = Draws();
+            Assert.Equal(3, draws.Count);
+            Assert.Equal(0UL, draws[0].MainTexture);
+            Assert.False(draws[0].Properties.ContainsKey(sampleAddId));
+            Assert.Equal(0UL, draws[1].MainTexture);
+            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[1].Properties[sampleAddId]);
+            Assert.Equal(0UL, draws[2].MainTexture);
+            Assert.False(draws[2].Properties.ContainsKey(sampleAddId));
+        }
+
+        [Fact]
         public void ANullAlphaTexturePassesNone()
         {
             var alpha = MakeTexture("alpha");

@@ -75,7 +75,22 @@ namespace UnityEngine
         internal void CopyRetainedPixels(Texture2D destination, int x, int y, int width, int height, int destinationX, int destinationY)
         {
             // Graphics.CopyTexture has fitted the regions to both textures.
-            if (!EnsureRetainedPixels() || !destination.EnsureRetainedPixels()) return;
+            if (!EnsureRetainedPixels()) return;
+            if (!destination.EnsureRetainedPixels())
+            {
+                DropIfNotReadable();
+                return;
+            }
+            CopyRetainedPixelsCore(destination, x, y, width, height, destinationX, destinationY);
+            destination.m_UnreadableRaw = null;
+            destination.DropIfNotReadable();
+            DropIfNotReadable();
+            // The existing GPU copy follows this bookkeeping. Do not upload CPU pixels here:
+            // the GPU's source may contain changes which have no CPU representation.
+        }
+
+        void CopyRetainedPixelsCore(Texture2D destination, int x, int y, int width, int height, int destinationX, int destinationY)
+        {
             var pixels = new Color[width * height];
             for (int row = 0; row < height; row++)
                 for (int column = 0; column < width; column++)
@@ -83,11 +98,6 @@ namespace UnityEngine
             for (int row = 0; row < height; row++)
                 for (int column = 0; column < width; column++)
                     destination.Write(0, (destinationY + row) * destination.m_Width + destinationX + column, pixels[row * width + column]);
-            destination.m_UnreadableRaw = null;
-            destination.DropIfNotReadable();
-            DropIfNotReadable();
-            // The existing GPU copy follows this bookkeeping. Do not upload CPU pixels here:
-            // the GPU's source may contain changes which have no CPU representation.
         }
 
         /// <summary>A whole first level into <paramref name="destination"/>'s: its bytes in order
@@ -138,14 +148,7 @@ namespace UnityEngine
                 {
                     if (mip == 0)
                     {
-                        int w = Math.Min(m_Width, destination.m_Width), h = Math.Min(m_Height, destination.m_Height);
-                        var pixels = new Color[w * h];
-                        for (int row = 0; row < h; row++)
-                            for (int column = 0; column < w; column++)
-                                pixels[row * w + column] = Read(0, row * m_Width + column);
-                        for (int row = 0; row < h; row++)
-                            for (int column = 0; column < w; column++)
-                                destination.Write(0, row * destination.m_Width + column, pixels[row * w + column]);
+                        CopyRetainedPixelsCore(destination, 0, 0, Math.Min(m_Width, destination.m_Width), Math.Min(m_Height, destination.m_Height), 0, 0);
                         copied = true;
                     }
                     continue;

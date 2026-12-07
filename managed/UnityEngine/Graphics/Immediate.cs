@@ -922,7 +922,9 @@ namespace UnityEngine
             }
             if (src.dimension != TextureDimension.Tex3D && dst.dimension != TextureDimension.Tex3D)
             {
-                int mips = Math.Min(src.mipmapCount, dst.mipmapCount);
+                if ((IsDepthOnly(src) || IsDepthOnly(dst)) && !ValidateDepthCopy(src, 0, -1, -1, -1, -1, dst, 0, 0, 0))
+                    return;
+                int mips = Math.Min(CopyMipCount(src), CopyMipCount(dst));
                 if (src is Texture2D s2 && dst is Texture2D d2)
                 {
                     s2.CopyRetainedAllLevels(d2, mips);
@@ -1129,7 +1131,7 @@ namespace UnityEngine
                 return;
             }
             if (!CopyRegionFits(src, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstMip, dstX, dstY)) return;
-            if (Compat.RenderingMeasured && srcWidth > 0 && srcHeight > 0)
+            if (Compat.RenderingMeasured && srcWidth > 0 && srcHeight > 0 && !IsDepthOnly(src) && !IsDepthOnly(dst))
             {
                 GraphicsFormat sf = src.graphicsFormat, df = dst.graphicsFormat;
                 if (!GraphicsFormatUtility.IsCompressedFormat(sf) && !GraphicsFormatUtility.IsCompressedFormat(df))

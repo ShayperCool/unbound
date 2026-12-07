@@ -2240,29 +2240,6 @@ impl UnityRenderer {
         self.drawn_into_entry(handle, t)
     }
 
-    /// Whether the legacy `_MainTex` binding for `handle` resolves to an alpha-only texture
-    /// (matching [`Self::main_bind_group`]'s `alpha_only` result without creating a bind group).
-    #[inline]
-    fn main_texture_alpha_only(&self, handle: u64) -> bool {
-        if handle == 0 {
-            return false;
-        }
-        let (base, depth_element) = handle::split(handle);
-        if depth_element {
-            return false;
-        }
-        let Some(t) = self.textures.get(&base) else {
-            return false;
-        };
-        if !t.alpha_only || t.cube || t.cube_array || resources::is_integer(t.texture.format()) {
-            return false;
-        }
-        if self.drawn_into_entry(base, t) && (t.layers > 1 || t.volume || t.format == 5) {
-            return false;
-        }
-        true
-    }
-
     /// The view a draw samples a texture it draws into through: a copy made right before the
     /// draw (sampling the texture itself would read and write it in one pass, which the device
     /// refuses), so the draw reads what the texture held before it, as the Editor does
@@ -6206,7 +6183,6 @@ impl UnityRenderer {
             (0, material) => material,
             (renderer, _) => renderer,
         };
-        let alpha_only = self.main_texture_alpha_only(main_handle);
         let mut main_texture_bg: Option<wgpu::BindGroup> = None;
         let screen = [
             tw as f32,
@@ -6220,7 +6196,7 @@ impl UnityRenderer {
             proj: gpu_projection,
             color: vertex_tint(draw.tint, draw.color),
             screen,
-            misc: [time, space as f32, if alpha_only { 1.0 } else { 0.0 }, 0.0],
+            misc: [time, space as f32, 0.0, 0.0],
             pad: [0.0; 4],
         };
         let offset = self.push_uniform(uniform);

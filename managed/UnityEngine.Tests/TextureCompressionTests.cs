@@ -590,6 +590,49 @@ namespace UnityEngine.Tests
                             Assert.Contains("same size (src=4 bytes dst=16 bytes)", captured[0]);
                             Assert.Contains("src=Alpha8 UNorm dst=RGBA8 UNorm", captured[0]);
                             Assert.Equal(new Color32(11, 22, 33, 44), rgba.GetPixels32()[0]);
+
+                            // Depth-only RT <-> color region copy must route to ValidateDepthCopy
+                            // instead of logging a bogus src=0 bytes / format=None size mismatch.
+                            var d24Desc = new RenderTextureDescriptor(4, 4, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt)
+                            {
+                                useMipMap = true,
+                                autoGenerateMips = false,
+                            };
+                            var d16Desc = new RenderTextureDescriptor(4, 4, GraphicsFormat.None, GraphicsFormat.D16_UNorm)
+                            {
+                                useMipMap = true,
+                                autoGenerateMips = false,
+                            };
+                            var d24Rt = new RenderTexture(d24Desc) { hideFlags = HideFlags.HideAndDontSave };
+                            var d16Rt = new RenderTexture(d16Desc) { hideFlags = HideFlags.HideAndDontSave };
+                            try
+                            {
+                                d24Rt.Create();
+                                d16Rt.Create();
+                                Assert.Equal(3, d24Rt.mipmapCount);
+                                Assert.Equal(3, d16Rt.mipmapCount);
+
+                                GraphicsDeviceProfile.Select("OpenGLCore");
+                                captured.Clear();
+                                Graphics.CopyTexture(d24Rt, 0, 0, 0, 0, 2, 2, rgba, 0, 0, 0, 0);
+                                Assert.Single(captured);
+                                Assert.Contains("depth resource with region not fitting whole subresource", captured[0]);
+                                Assert.DoesNotContain("src=0 bytes", captured[0]);
+
+                                // 2-argument whole copy of mipmapped incompatible depth-only RTs on OpenGL Core
+                                // logs the format-group mismatch once, not once per logical mip level.
+                                captured.Clear();
+                                Graphics.CopyTexture(d24Rt, d16Rt);
+                                Assert.Single(captured);
+                                Assert.Contains("same texture format groups", captured[0]);
+                            }
+                            finally
+                            {
+                                d24Rt.Release();
+                                d16Rt.Release();
+                                Object.DestroyImmediate(d24Rt);
+                                Object.DestroyImmediate(d16Rt);
+                            }
                         }
                     }
                     finally
