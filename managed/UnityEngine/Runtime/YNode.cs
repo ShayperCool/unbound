@@ -171,21 +171,28 @@ namespace Unbound.Runtime
 
         /// <summary>A JSON tree as the native side writes serialized objects (scalars as text,
         /// references as {fileID, guid}) as a node of the same shape.</summary>
-        internal static YNode FromJson(System.Text.Json.JsonElement value)
+        internal static YNode FromJson(System.Text.Json.JsonElement value, bool track = false)
         {
             switch (value.ValueKind)
             {
                 case JsonValueKind.Object:
                     var keys = new List<string>();
                     var values = new List<YNode>();
-                    foreach (var p in value.EnumerateObject()) { keys.Add(p.Name); values.Add(FromJson(p.Value)); }
-                    return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray() };
+                    foreach (var p in value.EnumerateObject()) { keys.Add(p.Name); values.Add(FromJson(p.Value, track)); }
+                    return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray(), CoverageOn = track };
                 case JsonValueKind.Array:
-                    var items = new List<YNode>();
-                    foreach (var item in value.EnumerateArray()) items.Add(FromJson(item));
-                    return new YNode { Kind = YKind.Seq, Items = items.ToArray() };
-                case JsonValueKind.Null: return new YNode { Kind = YKind.Null };
-                default: return MakeScalar(value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString());
+                    int length = value.GetArrayLength();
+                    var items = length == 0 ? Array.Empty<YNode>() : new YNode[length];
+                    int i = 0;
+                    foreach (var item in value.EnumerateArray()) items[i++] = FromJson(item, track);
+                    return new YNode { Kind = YKind.Seq, Items = items, CoverageOn = track };
+                case JsonValueKind.Null: return new YNode { Kind = YKind.Null, CoverageOn = track };
+                default: return new YNode
+                {
+                    Kind = YKind.Scalar,
+                    Scalar = value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString(),
+                    CoverageOn = track,
+                };
             }
         }
 

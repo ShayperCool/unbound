@@ -306,6 +306,7 @@ namespace Unbound.Runtime
         readonly IReferenceResolver m_Resolver;
         Dictionary<long, object> m_ManagedReferences;
         YNode m_ReferenceTable;
+        Dictionary<long, YNode> m_RefIdIndex;
         readonly List<ISerializationCallbackReceiver> m_Callbacks = new List<ISerializationCallbackReceiver>();
 
         /// <summary>Whether the data is an importer's .meta settings, whose field names are
@@ -323,6 +324,7 @@ namespace Unbound.Runtime
         internal void ReadScriptObject(object target, YNode body)
         {
             m_ReferenceTable = body.Get("references");
+            m_RefIdIndex = null;
             m_ManagedReferences = null;
             m_Callbacks.Clear();
             m_Script = target.GetType().Name;
@@ -409,6 +411,7 @@ namespace Unbound.Runtime
         internal void ScanScriptObject(Type type, YNode body)
         {
             m_ReferenceTable = body.Get("references");
+            m_RefIdIndex = null;
             var visited = new HashSet<long>();
             void Fields(Type owner, YNode map, int depth, bool guiStatePayload = false)
             {
@@ -434,7 +437,72 @@ namespace Unbound.Runtime
                     var target = ManagedReferenceType(entry);
                     if (target != null) Fields(target, entry.Get("data"), 1);
                 }
-                else ReadValue(node, valueType, shape, element, elementShape, null, depth);
+                else ScanLeafValue(node, valueType, shape, element, elementShape, depth);
+            }
+            void ScanLeafValue(YNode node, Type valueType, Shape shape, Type element, Shape elementShape, int depth)
+            {
+                // Mark the exact same coverage flags as ReadValue without parsing scalars or boxing
+                // structs on large arrays during field-coverage scans.
+                switch (shape)
+                {
+                    case Shape.SByte:
+                    case Shape.Byte:
+                    case Shape.Short:
+                    case Shape.UShort:
+                    case Shape.Int:
+                    case Shape.UInt:
+                    case Shape.Long:
+                    case Shape.Float:
+                    case Shape.Double:
+                    case Shape.Char:
+                    case Shape.Enum:
+                        if (node.CoverageOn) node.CoverageRead = true;
+                        return;
+                    case Shape.String:
+                        return;
+                    case Shape.UnityObject:
+                    case Shape.LazyReference:
+                        if (node.Kind == YKind.Map) { node.Get("fileID"); node.Get("guid"); node.Get("type"); }
+                        return;
+                    case Shape.Bool:
+                        if (node.Kind == YKind.Scalar && node.Scalar is "0" or "1" or "false" or "False" or "true" or "True")
+                            return;
+                        node.AsBool();
+                        return;
+                    case Shape.Vector2:
+                    case Shape.Vector2Int:
+                        node.Get("x"); node.Get("y");
+                        return;
+                    case Shape.Vector3:
+                    case Shape.Vector3Int:
+                        if (node.Kind == YKind.Map) { node.Get("x"); node.Get("y"); node.Get("z"); }
+                        return;
+                    case Shape.Vector4:
+                    case Shape.Quaternion:
+                        if (node.Kind == YKind.Map) { node.Get("x"); node.Get("y"); node.Get("z"); node.Get("w"); }
+                        return;
+                    case Shape.Color:
+                        if (node.Kind == YKind.Map) { node.Get("r"); node.Get("g"); node.Get("b"); node.Get("a"); }
+                        return;
+                    case Shape.Color32:
+                        node.Get("rgba");
+                        return;
+                    case Shape.Rect:
+                    case Shape.RectInt:
+                        node.Get("x"); node.Get("y"); node.Get("width"); node.Get("height");
+                        return;
+                    case Shape.Bounds:
+                        if (node.Get("m_Center") is YNode c && c.Kind == YKind.Map) { c.Get("x"); c.Get("y"); c.Get("z"); }
+                        if (node.Get("m_Extent") is YNode e && e.Kind == YKind.Map) { e.Get("x"); e.Get("y"); e.Get("z"); }
+                        return;
+                    case Shape.BoundsInt:
+                        if (node.Get("m_Position") is YNode p) { p.Get("x"); p.Get("y"); p.Get("z"); }
+                        if (node.Get("m_Size") is YNode s) { s.Get("x"); s.Get("y"); s.Get("z"); }
+                        return;
+                    default:
+                        ReadValue(node, valueType, shape, element, elementShape, null, depth);
+                        return;
+                }
             }
             Fields(type, body, 0);
         }
@@ -716,9 +784,13 @@ namespace Unbound.Runtime
             var list = m_ReferenceTable.Get("RefIds");
             if (list != null)
             {
-                foreach (var entry in list.Seq())
-                    if (entry.Long("rid", long.MinValue) == rid) return entry;
-                return null;
+                if (m_RefIdIndex == null)
+                {
+                    m_RefIdIndex = new Dictionary<long, YNode>();
+                    foreach (var entry in list.Seq())
+                        m_RefIdIndex.TryAdd(entry.Long("rid", long.MinValue), entry);
+                }
+                return m_RefIdIndex.TryGetValue(rid, out var found) ? found : null;
             }
             return m_ReferenceTable.Get(rid.ToString("X8", CultureInfo.InvariantCulture));
         }

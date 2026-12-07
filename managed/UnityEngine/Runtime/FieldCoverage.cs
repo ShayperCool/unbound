@@ -141,8 +141,7 @@ namespace Unbound.Runtime
             {
                 var result = new Result { FileId = doc.FileId };
                 results.Add(result);
-                var body = Node(doc.Body);
-                Track(body);
+                var body = YNode.FromJson(doc.Body, track: true);
                 void Schema(Type owner, string method, int parameters, int nodeParameter = 0) =>
                     ReaderFieldSchema.Consume(body, ReaderFieldSchema.Fields(owner, method, parameters, nodeParameter));
                 try
@@ -190,8 +189,14 @@ namespace Unbound.Runtime
                     }
                 }
                 catch (Exception e) { result.Error = e.GetType().Name + ": " + e.Message; }
-                Leaves(body, "", result.Consumed);
-                result.Consumed.Sort(StringComparer.Ordinal);
+                var consumed = new HashSet<string>(StringComparer.Ordinal);
+                Leaves(body, "", consumed);
+                if (consumed.Count > 0)
+                {
+                    result.Consumed.Capacity = consumed.Count;
+                    result.Consumed.AddRange(consumed);
+                    result.Consumed.Sort(StringComparer.Ordinal);
+                }
             }
             return results;
         }
@@ -206,6 +211,13 @@ namespace Unbound.Runtime
 
         internal static void Leaves(YNode node, string path, List<string> consumed, bool parentRead = false)
         {
+            var unique = new HashSet<string>(StringComparer.Ordinal);
+            Leaves(node, path, unique, parentRead);
+            consumed.AddRange(unique);
+        }
+
+        internal static void Leaves(YNode node, string path, HashSet<string> consumed, bool parentRead = false)
+        {
             if (node.Kind == YKind.Map && node.Keys.Length != 0)
             {
                 for (int i = 0; i < node.Keys.Length; i++)
@@ -213,14 +225,32 @@ namespace Unbound.Runtime
             }
             else if (node.Kind == YKind.Seq && node.Items.Length != 0)
             {
-                foreach (var item in node.Items) Leaves(item, path + "[]", consumed, node.CoverageRead);
+                string itemPath = path + "[]";
+                bool seqRead = node.CoverageRead;
+                bool addedScalar = false;
+                foreach (var item in node.Items)
+                {
+                    if ((item.Kind == YKind.Map && item.Keys.Length != 0)
+                        || (item.Kind == YKind.Seq && item.Items.Length != 0))
+                    {
+                        Leaves(item, itemPath, consumed, seqRead);
+                    }
+                    else if (!addedScalar && (item.CoverageRead || seqRead))
+                    {
+                        consumed.Add(itemPath);
+                        addedScalar = true;
+                    }
+                }
             }
             else if (node.CoverageRead || parentRead) consumed.Add(path);
         }
 
+        static readonly char[] s_EscapedPathChars = { '\\', '.', '[', ']' };
+
         static string JoinPath(string prefix, string key)
         {
-            key = key.Replace("\\", "\\\\").Replace(".", "\\.").Replace("[", "\\[").Replace("]", "\\]");
+            if (key.IndexOfAny(s_EscapedPathChars) >= 0)
+                key = key.Replace("\\", "\\\\").Replace(".", "\\.").Replace("[", "\\[").Replace("]", "\\]");
             return prefix.Length == 0 ? key : prefix + "." + key;
         }
 

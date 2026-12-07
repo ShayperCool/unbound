@@ -601,7 +601,8 @@ namespace Unbound.Runtime
             ("f5f67c52d1564df4a8936ccd202a3bd8", "UnityEngine.UI", "ImplicitUguiReferences"),
         };
 
-        static readonly Dictionary<string, Dictionary<long, Type>> s_LegacyScripts = new Dictionary<string, Dictionary<long, Type>>(StringComparer.OrdinalIgnoreCase);
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<long, Type>> s_LegacyScripts =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<long, Type>>(StringComparer.OrdinalIgnoreCase);
 
         static Type ResolveLegacy(string guid, long fileId)
         {
@@ -609,15 +610,15 @@ namespace Unbound.Runtime
             {
                 if (!string.Equals(guid, legacyGuid, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!ProjectInfo.Features.Contains(feature)) return null;
-                if (!s_LegacyScripts.TryGetValue(legacyGuid, out var byFileId))
+                var byFileId = s_LegacyScripts.GetOrAdd(legacyGuid, _ =>
                 {
-                    byFileId = new Dictionary<long, Type>();
+                    var map = new Dictionary<long, Type>();
                     var assembly = Find(assemblyName);
                     if (assembly != null)
                         foreach (var type in SafeTypes(assembly))
-                            if (IsScriptClass(type)) AddPluginScript(byFileId, PluginScriptFileId(type), type);
-                    s_LegacyScripts[legacyGuid] = byFileId;
-                }
+                            if (IsScriptClass(type)) AddPluginScript(map, PluginScriptFileId(type), type);
+                    return map;
+                });
                 return byFileId.TryGetValue(fileId, out var found) ? found : null;
             }
             return null;

@@ -243,5 +243,64 @@ namespace Unbound.Tests
             Assert.DoesNotContain("nested.ignored", paths);
             Assert.DoesNotContain("nested.extra", paths);
         }
+
+        class LargeCoverageScript : MonoBehaviour
+        {
+            public float[] samples;
+            public Vector3[] points;
+            public Color tint;
+            public Rect area;
+            public Bounds bounds;
+            public GameObject target;
+            [SerializeReference] public LargeCoverageManagedRefPayload[] refs;
+        }
+
+        [Fact]
+        public void LargeArraysDeduplicateConsumedPathsAndScanPrimitivesWithoutBoxedReads()
+        {
+            const int scalarCount = 20_000;
+            const int structCount = 2_000;
+            var sb = new System.Text.StringBuilder();
+            sb.Append("{\"samples\":[");
+            for (int i = 0; i < scalarCount; i++) { if (i > 0) sb.Append(','); sb.Append("\"1.5\""); }
+            sb.Append("],\"points\":[");
+            for (int i = 0; i < structCount; i++) { if (i > 0) sb.Append(','); sb.Append("{\"x\":\"1\",\"y\":\"2\",\"z\":\"3\",\"extra\":\"4\"}"); }
+            sb.Append("],\"tint\":{\"r\":\"1\",\"g\":\"0.5\",\"b\":\"0.25\",\"a\":\"1\"}");
+            sb.Append(",\"area\":{\"x\":\"0\",\"y\":\"0\",\"width\":\"10\",\"height\":\"20\"}");
+            sb.Append(",\"bounds\":{\"m_Center\":{\"x\":\"0\",\"y\":\"0\",\"z\":\"0\"},\"m_Extent\":{\"x\":\"1\",\"y\":\"1\",\"z\":\"1\"}}");
+            sb.Append(",\"target\":{\"fileID\":\"0\"}");
+            sb.Append(",\"refs\":[{\"rid\":\"100\"},{\"rid\":\"101\"}]");
+            sb.Append(",\"references\":{\"RefIds\":[");
+            sb.Append("{\"rid\":\"100\",\"type\":{\"class\":\"LargeCoverageManagedRefPayload\",\"ns\":\"Unbound.Tests\",\"asm\":\"UnityEngine.Tests\"},\"data\":{\"payloadValue\":\"7\",\"unused\":\"8\"}},");
+            sb.Append("{\"rid\":\"101\",\"type\":{\"class\":\"LargeCoverageManagedRefPayload\",\"ns\":\"Unbound.Tests\",\"asm\":\"UnityEngine.Tests\"},\"data\":{\"payloadValue\":\"9\"}}");
+            sb.Append("]}}");
+
+            using var json = System.Text.Json.JsonDocument.Parse(sb.ToString());
+            var body = YNode.FromJson(json.RootElement, track: true);
+            new YamlReader(null).ScanScriptObject(typeof(LargeCoverageScript), body);
+            var consumed = new List<string>();
+            FieldCoverage.Leaves(body, "", consumed);
+            Assert.Equal(consumed.Count, consumed.Distinct(StringComparer.Ordinal).Count());
+            Assert.Contains("samples[]", consumed);
+            Assert.Contains("points[].x", consumed);
+            Assert.Contains("points[].y", consumed);
+            Assert.Contains("points[].z", consumed);
+            Assert.DoesNotContain("points[].extra", consumed);
+            Assert.Contains("tint.r", consumed);
+            Assert.Contains("area.width", consumed);
+            Assert.Contains("bounds.m_Center.x", consumed);
+            Assert.Contains("bounds.m_Extent.z", consumed);
+            Assert.Contains("target.fileID", consumed);
+            Assert.Contains("refs[].rid", consumed);
+            Assert.Contains("references.RefIds[].rid", consumed);
+            Assert.Contains("references.RefIds[].data.payloadValue", consumed);
+            Assert.DoesNotContain("references.RefIds[].data.unused", consumed);
+        }
+    }
+
+    [Serializable]
+    internal sealed class LargeCoverageManagedRefPayload
+    {
+        public int payloadValue;
     }
 }
