@@ -12,8 +12,9 @@ unbound run -p ~/projects/my-game
 ```
 
 Under the hood, game code runs on .NET (CoreCLR) against Unbound's own implementation of the
-Unity API. Windowing, input, rendering and audio come from [Bevy](https://bevyengine.org), 3D
-physics from PhysX 4.1 (the version Unity uses) and 2D physics from a C# port of Box2D. Shaders are compiled
+Unity API. Windowing and input use [winit](https://github.com/rust-windowing/winit), rendering uses
+[wgpu](https://wgpu.rs), audio runs in Unbound's own native mixer, 3D
+physics comes from PhysX 4.1 (the version Unity uses) and 2D physics from a C# port of Box2D. Shaders are compiled
 from Unity's own shader sources, so they are not hand-ported. Behaviour is checked against the
 Unity Editor with probe projects (`tests/projects/`) that record the Editor's results as
 references. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.

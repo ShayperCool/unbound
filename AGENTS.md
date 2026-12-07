@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Unbound is a Unity-API-compatible engine built on Bevy (Rust) with game code running on CoreCLR.
+Unbound is a Unity-API-compatible engine built in Rust (`winit` + `wgpu`) with game code running on CoreCLR.
 It runs Unity projects straight from their sources (scenes, prefabs, `.meta`, C# code) without the
 Unity Editor and without building a player. See `docs/ARCHITECTURE.md` for the design.
 

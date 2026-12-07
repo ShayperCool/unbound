@@ -15,21 +15,6 @@ unbound-compat.workspace = true
 unbound-gi.workspace = true
 unbound-shaders.workspace = true
 unbound-remote.workspace = true
-bevy = { version = "0.20", default-features = false, features = [
-    "std",
-    "async_executor",
-    "multi_threaded",
-    "bevy_asset",
-    "bevy_window",
-    "bevy_winit",
-    "bevy_render",
-    "bevy_core_pipeline",
-    "x11",
-    "wayland",
-] }
-# Custom cursor images (Cursor.SetCursor), without the picking crate bevy's own feature pulls in.
-bevy_window = { version = "0.20", default-features = false, features = ["custom_cursor"] }
-bevy_winit = { version = "0.20", default-features = false, features = ["custom_cursor"] }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

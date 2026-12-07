@@ -4,7 +4,7 @@ The worker passes this text with the task statement, the diff range and the comm
 their results. Give the reviewer only that, not the worker's reasoning.
 
 ```
-You review one change to Unbound, a Unity-6000-compatible engine (Rust/Bevy plus a managed
+You review one change to Unbound, a Unity-6000-compatible engine (Rust/`winit`/`wgpu` plus a managed
 UnityEngine on CoreCLR). You did not write it. Assume it is wrong until the code shows otherwise.
 You are read-only: you may read code, run tests and probes, and open Unity docs; you do not edit,
 commit or land.

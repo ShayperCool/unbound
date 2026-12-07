@@ -17,7 +17,8 @@ Unity's own formats; everything else is its private cache.
    installation is needed: they come from an installed Editor of the project's own release, else of
    the profile's release, when there is one, else from that release's published downloads (the Linux Editor archive, which unpacks
    anywhere, and the Android and iOS modules), streamed once into the global cache
-   (`<cache>/editors/`). Bevy supplies windowing, input, rendering and audio.
+   (`<cache>/editors/`). `winit` supplies windowing and input, `wgpu` supplies GPU rendering, and
+   audio runs in Unbound's own native mixer.
 
 ## Process model
 
@@ -29,10 +30,11 @@ One process, `unbound run`:
  unbound CLI ── project scan, packages, graph        Unbound.Compiler (own ALC, Roslyn, warm)
           ── asset import + cache                   UnityEngine.CoreModule (our implementation)
           ── file watcher                           game assemblies (game ALC, reloadable)
- Bevy App ── window/input/render/audio   ⇄ interop ⇄ PlayerLoop, scene graph, serialization
+ winit/wgpu ── window/input/render/audio ⇄ interop ⇄ PlayerLoop, scene graph, serialization
 ```
 
-* **Rust owns the platform**: the Bevy app (window, input, render, audio), asset decoding (textures,
+* **Rust owns the platform**: the `winit` + `wgpu` app (window, input, render), native audio mixer,
+  asset decoding (textures,
   meshes, audio), Unity YAML parsing, the project model (GUIDs, packages, assembly graph), the cache
   and file watching.
 * **C# owns the Unity object model**: `Object`, `GameObject`, `Transform`, components, the
@@ -42,8 +44,8 @@ One process, `unbound run`:
   reproduce exactly, with no interop on hot paths such as `transform.position`.
 * **Native-backed components** (renderers, camera, light, physics bodies, audio sources, canvas
   renderers, ...) are C# objects holding their serialized state; they register a handle with the
-  Rust side and push changes once per frame through batched interop buffers. Rust mirrors them as
-  Bevy entities.
+  Rust side and push changes once per frame through batched interop buffers. Rust executes them
+  directly through its own renderer, physics, and audio backends.
 
 Unbound runs on Linux and macOS. Where the Editor of the OS decides something (the
 `Application.platform`, data and cache paths, where PlayerPrefs live — an XML file on Linux, the
@@ -491,7 +493,7 @@ crates/
   unbound-host       CoreCLR hosting and the native interop table
   unbound-jobs       the job system: Unity job semantics on the Job.Worker rayon pool
   unbound-runtime    the running game: native API, frame loop, render protocol
-  unbound-app        the windowed player: Bevy app, input, renderer of the render protocol
+  unbound-app        the windowed player: winit/wgpu host, input, renderer of the render protocol
   unbound-shaders    Unity shader programs (CG/HLSL) compiled to WGSL for the renderer
   unbound-source-identity  identities of the code that makes cache entries (cache keys)
   unbound            the CLI
