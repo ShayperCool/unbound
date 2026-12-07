@@ -498,11 +498,150 @@ AudioContainerElement:
                 StepAudio(0.02);
                 Assert.False(src.isPlaying);
                 Assert.Contains(capture.Warnings, w => w.Contains("Triggering an infinite amount of samples at the same time"));
+
+                // Runtime-mutated Infinite+Pulse container with automaticTriggerTime == 0 also stops when loop == false.
+                capture.Warnings.Clear();
+                src.loop = false;
+                arc.loopMode = AudioRandomContainerLoopMode.Infinite;
+                arc.automaticTriggerTime = 0f;
+                src.Play();
+                StepAudio(0.02);
+                Assert.False(src.isPlaying);
+                Assert.Contains(capture.Warnings, w => w.Contains("Triggering an infinite amount of samples at the same time"));
             }
             finally
             {
                 logger.logHandler = prev;
             }
+        }
+
+        [Fact]
+        public void FreshContainerSourcePlayOneShotDoesNotReportIsPlaying()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            new GameObject("Listener").AddComponent<AudioListener>();
+            var clip = MakeToneClip("ShotClip", 0.1f);
+            var arc = new AudioRandomContainer
+            {
+                triggerMode = AudioRandomContainerTriggerMode.Manual,
+                elements = new[] { MakeElement(clip) },
+            };
+
+            var go = new GameObject("FreshContainerSrc");
+            go.SetActive(false);
+            var src = go.AddComponent<AudioSource>();
+            src.playOnAwake = false;
+            src.resource = arc;
+            go.SetActive(true);
+
+            // Before Play() has ever been called (runtime still lazy/null), PlayOneShot must not make isPlaying true.
+            src.PlayOneShot(clip, 0.5f);
+            Assert.Same(arc, src.resource);
+            Assert.Null(src.clip);
+            Assert.False(src.isPlaying);
+        }
+
+        [Fact]
+        public void PausedManualContainerResumesOnPlayAndIgnoresSkip()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            new GameObject("Listener").AddComponent<AudioListener>();
+            var c0 = MakeToneClip("ManualA", 0.08f);
+            var c1 = MakeToneClip("ManualB", 0.08f);
+            var arc = new AudioRandomContainer
+            {
+                playbackMode = AudioRandomContainerPlaybackMode.Sequential,
+                triggerMode = AudioRandomContainerTriggerMode.Manual,
+                elements = new[] { MakeElement(c0), MakeElement(c1) },
+            };
+
+            var go = new GameObject("PausedManualSrc");
+            var src = go.AddComponent<AudioSource>();
+            src.playOnAwake = false;
+            src.resource = arc;
+
+            src.Play();
+            StepAudio(0.02);
+            Assert.True(src.isPlaying);
+            src.Pause();
+            Assert.False(src.isPlaying);
+
+            // Skip while paused must not start audible playback.
+            int countBeforeSkip = src.containerActivePlayables.Length;
+            src.SkipToNextElementIfHasContainer();
+            Assert.False(src.isPlaying);
+            Assert.Equal(countBeforeSkip, src.containerActivePlayables.Length);
+
+            // Calling Play() on a paused Manual container resumes the paused voice rather than orphaning it.
+            src.Play();
+            Assert.True(src.isPlaying);
+            StepAudio(0.02);
+            StepAudio(0.20);
+            Assert.False(src.isPlaying);
+            Assert.Empty(src.containerActivePlayables);
+        }
+
+        [Fact]
+        public void NonFiniteInputsAreSanitizedAndNeverSpawnUnboundedVoices()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            new GameObject("Listener").AddComponent<AudioListener>();
+            var clip = MakeToneClip("FiniteClip", 0.08f);
+
+            var elem = MakeElement(clip);
+            elem.volume = float.NaN;
+            Assert.True(float.IsFinite(elem.volume));
+            Assert.Equal(0f, elem.volume);
+            elem.volume = float.NegativeInfinity;
+            Assert.Equal(AudioContainerElement.MinVolumeDb, elem.volume);
+            elem.volume = float.PositiveInfinity;
+            Assert.Equal(AudioContainerElement.MaxVolumeDb, elem.volume);
+
+            var arc = new AudioRandomContainer
+            {
+                elements = new[] { elem },
+                volume = float.NaN,
+                pitch = float.NaN,
+                automaticTriggerTime = float.NaN,
+                volumeRandomizationRange = new Vector2(float.NaN, float.PositiveInfinity),
+                pitchRandomizationRange = new Vector2(float.NegativeInfinity, float.NaN),
+                automaticTriggerTimeRandomizationRange = new Vector2(float.NaN, float.NaN),
+                loopCountRandomizationRange = new Vector2(float.NaN, float.PositiveInfinity),
+                triggerMode = AudioRandomContainerTriggerMode.Automatic,
+                automaticTriggerMode = AudioRandomContainerAutomaticTriggerMode.Offset,
+                loopMode = AudioRandomContainerLoopMode.Clips,
+                loopCount = 1,
+            };
+
+            Assert.Equal(0f, arc.volume);
+            Assert.Equal(0f, arc.pitch);
+            Assert.Equal(0f, arc.automaticTriggerTime);
+            Assert.Equal(new Vector2(0f, AudioRandomContainer.MaxVolumeRangeDb), arc.volumeRandomizationRange);
+            Assert.Equal(new Vector2(AudioRandomContainer.MinPitchCents, 0f), arc.pitchRandomizationRange);
+            Assert.Equal(Vector2.zero, arc.automaticTriggerTimeRandomizationRange);
+            Assert.Equal(new Vector2(0f, AudioRandomContainer.MaxLoopCountRange), arc.loopCountRandomizationRange);
+
+            var go = new GameObject("NonFiniteSrc");
+            var src = go.AddComponent<AudioSource>();
+            src.playOnAwake = false;
+            // Public setter rejects NaN/Infinity (keeps 1f); internal non-finite m_Pitch is sanitized on resource assign / Play.
+            src.pitch = float.NaN;
+            Assert.Equal(1f, src.pitch);
+            src.m_Pitch = float.NaN;
+            src.resource = arc;
+            Assert.Equal(AudioRandomContainerRuntime.MinSanitizedSourcePitch, src.pitch);
+
+            src.m_Pitch = float.PositiveInfinity;
+            src.PlayDelayed(float.NaN);
+            Assert.Equal(AudioRandomContainerRuntime.MaxLinearPitch, src.pitch);
+            StepAudio(0.02);
+            Assert.Single(src.containerActivePlayables);
+            src.Stop();
+
+            src.PlayScheduled(double.NaN);
+            StepAudio(0.02);
+            Assert.Single(src.containerActivePlayables);
+            src.Stop();
         }
 
         [Fact]

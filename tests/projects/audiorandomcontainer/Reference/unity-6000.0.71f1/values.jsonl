@@ -30,6 +30,8 @@
 {"k":"load.randomAvoid.pitchRandRange","v":"(-200.00, 200.00)"}
 {"k":"load.randomAvoid.playbackMode","v":"Random"}
 {"k":"load.shuffleAuto.playbackMode","v":"Shuffle"}
+{"k":"load.badInfinitePulse.triggerTime","v":0.01}
+{"k":"load.badLoopPulse.triggerTime","v":0}
 {"k":"clone.notNull","v":true}
 {"k":"clone.sameType","v":true}
 {"k":"clone.elements.len","v":4}
@@ -76,6 +78,10 @@
 {"k":"badInfinitePulse.loopFalse.log","v":""}
 {"k":"badInfinitePulse.loopTrue.isPlaying","v":true}
 {"k":"badInfinitePulse.loopTrue.log","v":""}
+{"k":"badLoopPulse.loopFalse.isPlaying","v":true}
+{"k":"badLoopPulse.loopFalse.log","v":""}
+{"k":"badLoopPulse.loopTrue.isPlaying","v":false}
+{"k":"badLoopPulse.loopTrue.log","v":"Warning:AudioSource Stopped: Triggering an infinite amount of samples at the same time in audio random containers is not supported. (Because 'automatic trigger mode' was set to 'pulse', 'time' was set to a very small number, and 'AudioSource.loop' was set to 'infinite'.) | Warning:AudioSource Stopped: Triggering an infinite amount of samples at the same time in audio random containers is not supported. (Because 'automatic trigger mode' was set to 'pulse', 'time' was set to a very small number, and 'AudioSource.loop' was set to 'infinite'.)"}
 {"k":"render.seq1.audible","v":true}
 {"k":"render.seq1.isToneA","v":true}
 {"k":"render.seq2.audible","v":true}

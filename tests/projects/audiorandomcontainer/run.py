@@ -12,7 +12,7 @@ BASE = ('Assets/Editor', 'Assets/Scenes', 'Packages', 'ProjectSettings')
 if __name__ == '__main__':
     sys.exit(value_probe.main(
         PROBE, 'ProbeRunner.Record', 'AUDIO_RANDOM_CONTAINER_OUT',
-        tolerance=0.05,
+        tolerance=1e-5,
         engine_args=['--frames', '20000', '--size', '320x180'],
         batch=True,
         record_timeout=180,

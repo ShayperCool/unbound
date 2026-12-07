@@ -18,7 +18,8 @@ and rendered audio output.
   `SetScheduledStartTime`, `SetScheduledEndTime`, and negative/zero `pitch`.
 - Lifecycle (`Play`, `Pause`, `UnPause`, `Stop`, `PlayDelayed`, `PlayScheduled`,
   `PlayOneShot` on a container source, disabled source warning, empty container
-  warning, and infinite zero-interval Pulse loop stop guard).
+  warning, `Infinite`+`Pulse` load-time `0.01s` floor clamp, and `Clips`+`Pulse`
+  zero-interval `AudioSource.loop = true` infinite-pulse stop guard).
 - `AudioRenderer` waveform verification of `Sequential` element order (skipping
   disabled and null-clip elements), container and element dB volume gain,
   container pitch shift in cents, `Automatic` `Offset` (`Clips` loop mode) and
@@ -27,9 +28,10 @@ and rendered audio output.
 
 ## Tolerance
 
-Numeric values compare with `tolerance = 0.05` (used for rendered RMS ratios and
-normalized zero-crossing frequency checks). Strings, booleans, warnings, and
-enum/integer fields compare exactly.
+Numeric values compare with `tolerance = 1e-5` (tight enough to validate exact
+YAML/API floats such as `0.0001` pitch sanitization and `0.05` trigger time,
+while covering `render.seq2.rmsRatio`). Frequency checks are recorded as
+booleans; strings, booleans, warnings, and enum/integer fields compare exactly.
 
 ## Recording & Gating
 

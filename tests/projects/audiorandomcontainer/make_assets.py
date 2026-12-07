@@ -76,6 +76,7 @@ GUIDS = {
     'ShuffleAuto': 'c3030303030303030303030303030305',
     'EmptyContainer': 'c3030303030303030303030303030306',
     'BadInfinitePulse': 'c3030303030303030303030303030307',
+    'BadLoopPulse': 'c3030303030303030303030303030308',
     'SerializedSource': 'd4040404040404040404040404040401',
 }
 
@@ -411,6 +412,18 @@ def main():
         trigger_mode=1,
         auto_trigger_mode=0,
         loop_mode=0,
+    )
+    write_container(
+        'BadLoopPulse',
+        [
+            ('ShortPulse', 0.0, 1),
+        ],
+        trigger_time=0.0,
+        loop_count=1,
+        playback_mode=0,
+        trigger_mode=1,
+        auto_trigger_mode=0,
+        loop_mode=1,
     )
     write_prefab()
     print('Generated audiorandomcontainer assets in', RES)

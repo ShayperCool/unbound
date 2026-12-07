@@ -163,6 +163,7 @@ public sealed class AudioRandomContainerProbe : MonoBehaviour
         var shuffleAuto = Resources.Load<AudioResource>("ShuffleAuto");
         var emptyCont = Resources.Load<AudioResource>("EmptyContainer");
         var badPulse = Resources.Load<AudioResource>("BadInfinitePulse");
+        var badLoopPulse = Resources.Load<AudioResource>("BadLoopPulse");
 
         Record("load.seqManual.notNull", seqManual != null);
         Record("load.seqManual.type", seqManual != null ? seqManual.GetType().FullName : "null");
@@ -196,6 +197,8 @@ public sealed class AudioRandomContainerProbe : MonoBehaviour
         Record("load.randomAvoid.playbackMode", GetProp(randomAvoid, "playbackMode")?.ToString());
 
         Record("load.shuffleAuto.playbackMode", GetProp(shuffleAuto, "playbackMode")?.ToString());
+        Record("load.badInfinitePulse.triggerTime", Convert.ToSingle(GetProp(badPulse, "automaticTriggerTime"), CultureInfo.InvariantCulture));
+        Record("load.badLoopPulse.triggerTime", Convert.ToSingle(GetProp(badLoopPulse, "automaticTriggerTime"), CultureInfo.InvariantCulture));
 
         // Clone / Instantiate check
         var clonedArc = UnityEngine.Object.Instantiate(seqManual);
@@ -327,7 +330,8 @@ public sealed class AudioRandomContainerProbe : MonoBehaviour
         yield return null;
         DrainLogs();
 
-        // Infinite zero-interval Pulse loop guard: loop=false control vs loop=true stop
+        // Infinite zero-interval Pulse loop guard:
+        // 1) Infinite+Pulse asset is clamped to 0.01s on load so loop=false and loop=true both keep playing.
         src.resource = badPulse;
         src.loop = false;
         src.Play();
@@ -343,6 +347,27 @@ public sealed class AudioRandomContainerProbe : MonoBehaviour
         yield return WaitFrames(4);
         Record("badInfinitePulse.loopTrue.isPlaying", src.isPlaying);
         Record("badInfinitePulse.loopTrue.log", DrainLogs());
+        src.loop = false;
+        src.Stop();
+        yield return null;
+        DrainLogs();
+
+        // 2) Clips+Pulse asset with triggerTime=0: loop=false stays playing cleanly, loop=true triggers the infinite-pulse stop guard.
+        src.resource = badLoopPulse;
+        src.loop = false;
+        src.Play();
+        yield return WaitFrames(2);
+        Record("badLoopPulse.loopFalse.isPlaying", src.isPlaying);
+        Record("badLoopPulse.loopFalse.log", DrainLogs());
+        src.Stop();
+        yield return null;
+        DrainLogs();
+
+        src.loop = true;
+        src.Play();
+        yield return WaitFrames(4);
+        Record("badLoopPulse.loopTrue.isPlaying", src.isPlaying);
+        Record("badLoopPulse.loopTrue.log", DrainLogs());
         src.loop = false;
         src.Stop();
         yield return null;
