@@ -487,10 +487,12 @@ namespace UnityEditor
             return false;
         }
 
+        static Type s_LightmapParametersType;
+
         static Type EngineTypeForUnloadedClassId(int classId) => classId switch
         {
             1029 => typeof(DefaultAsset),
-            1113 => typeof(LightmapParameters),
+            1113 => s_LightmapParametersType ??= typeof(AssetDatabase).Assembly.GetType("UnityEditor.LightmapParameters"),
             1120 => typeof(LightingDataAsset),
             _ => EngineTypes.ForClassId(classId, "", warn: false),
         };
