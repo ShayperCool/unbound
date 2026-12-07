@@ -1,5 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using Unbound.Runtime;
+using UnityEditor;
 using UnityEditor.PackageManager;
 using UnityEditor.PackageManager.Requests;
 using UnityEngine;
@@ -17,9 +23,12 @@ namespace UnityEngine.Tests
     public sealed class PackageManagerTests : IDisposable
     {
         readonly List<PackageInfo> m_SavedPackages = new List<PackageInfo>(PackageInfo.Registered);
+        readonly string m_SavedDataPath = UnityInstallInfo.DataPath;
 
         public PackageManagerTests()
         {
+            UnityInstallInfo.DataPath = null;
+            Client.ResetSearchAllCatalogCacheForTests();
             PackageInfo.Register(new[]
             {
                 PackageInfo.Create("com.probe.pm", "0.1.0", PackageSource.Embedded, "/tmp/pm", "Probe PM", null, null, null, null, true),
@@ -32,6 +41,8 @@ namespace UnityEngine.Tests
         public void Dispose()
         {
             PackageInfo.Register(m_SavedPackages);
+            UnityInstallInfo.DataPath = m_SavedDataPath;
+            Client.ResetSearchAllCatalogCacheForTests();
         }
 
         sealed class CaptureLogHandler : ILogHandler
@@ -217,9 +228,157 @@ namespace UnityEngine.Tests
             Assert.Contains(combinedLogs, m => m.Contains("Client.Search(Registry)"));
 
             SearchRequest allReq = null;
-            var allLogs = CaptureLogs(() => allReq = Client.SearchAll(offlineMode: true), "Client.SearchAll");
-            Assert.Equal(StatusCode.Success, allReq.Status);
-            Assert.Contains(allLogs, m => m.Contains("Client.SearchAll"));
+            if (Compat.PackageManagerSearchAllMeasured)
+            {
+                var offlineLogs = CaptureLogs(() => allReq = Client.SearchAll(offlineMode: true),
+                    "Client.SearchAll", "Client.SearchAll(online)", "Client.SearchAll(no-catalog)", "PackageInfo.versions");
+                Assert.True(allReq.IsCompleted);
+                Assert.Equal(StatusCode.Success, allReq.Status);
+                Assert.Null(allReq.Error);
+                Assert.Equal("", allReq.PackageIdOrName);
+                Assert.Empty(offlineLogs);
+                Assert.Equal(new[] { "com.probe.registry", "com.unity.modules.audio" }, allReq.Result.Select(p => p.name).ToArray());
+                Assert.All(allReq.Result, p =>
+                {
+                    Assert.False(p.isDirectDependency);
+                    var vLogs = CaptureLogs(() => _ = p.versions, "PackageInfo.versions");
+                    Assert.Empty(vLogs);
+                    Assert.Equal(new[] { p.version }, p.versions.all);
+                    Assert.Equal(p.version, p.versions.recommended);
+                });
+
+                SearchRequest onlineAllReq = null;
+                var onlineLogs = CaptureLogs(() => onlineAllReq = Client.SearchAll(), "Client.SearchAll(online)");
+                Assert.Equal(StatusCode.Success, onlineAllReq.Status);
+                Assert.Contains(onlineLogs, m => m.Contains("Client.SearchAll(online)"));
+            }
+            else
+            {
+                var allLogs = CaptureLogs(() => allReq = Client.SearchAll(offlineMode: true), "Client.SearchAll");
+                Assert.Equal(StatusCode.Success, allReq.Status);
+                Assert.Contains(allLogs, m => m.Contains("Client.SearchAll"));
+            }
+        }
+
+        [Fact]
+        public void SearchAllOfflineReadsInstalledEditorCatalogAndGatesUnmeasuredReleases()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "unbound-pm-catalog-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string editorDir = Path.Combine(root, "Resources", "PackageManager", "Editor");
+                string builtinAudio = Path.Combine(root, "Resources", "PackageManager", "BuiltInPackages", "com.unity.modules.audio");
+                string builtinXr = Path.Combine(root, "Resources", "PackageManager", "BuiltInPackages", "com.unity.modules.xr");
+                string builtinHidden = Path.Combine(root, "Resources", "PackageManager", "BuiltInPackages", "com.unity.modules.hidden");
+                Directory.CreateDirectory(editorDir);
+                Directory.CreateDirectory(builtinAudio);
+                Directory.CreateDirectory(builtinXr);
+                Directory.CreateDirectory(builtinHidden);
+
+                File.WriteAllText(Path.Combine(builtinAudio, "package.json"),
+                    "{\"name\":\"com.unity.modules.audio\",\"version\":\"1.0.0\",\"displayName\":\"Audio\",\"type\":\"module\",\"description\":\"Audio module\"}");
+                File.WriteAllText(Path.Combine(builtinXr, "package.json"),
+                    "{\"name\":\"com.unity.modules.xr\",\"version\":\"1.0.0\",\"displayName\":\"XR\",\"type\":\"module\"}");
+                File.WriteAllText(Path.Combine(builtinHidden, "package.json"),
+                    "{\"name\":\"com.unity.modules.hidden\",\"version\":\"1.0.0\",\"displayName\":\"Hidden\",\"type\":\"module\"}");
+                WriteSingleFileTgz(
+                    Path.Combine(editorDir, "com.unity.timeline-1.8.10.tgz"),
+                    "package/package.json",
+                    "{\"name\":\"com.unity.timeline\",\"version\":\"1.8.10\",\"displayName\":\"Timeline\",\"type\":\"tool\",\"description\":\"Create cinematic content\",\"keywords\":[\"cinematics\",\"sequencer\"]}");
+                File.WriteAllText(Path.Combine(editorDir, "manifest.json"), @"{
+  ""schemaVersion"": 4,
+  ""packages"": {
+    ""com.unity.modules.audio"": { ""isDiscoverable"": true, ""version"": ""1.0.0"" },
+    ""com.unity.modules.xr"": { ""isDiscoverable"": true, ""version"": ""1.0.0"" },
+    ""com.unity.modules.hidden"": { ""isDiscoverable"": false, ""version"": ""1.0.0"" },
+    ""com.unity.timeline"": { ""isDiscoverable"": true, ""version"": ""1.8.10"" },
+    ""com.unity.sysroot"": { ""isDiscoverable"": true, ""version"": ""2.0.10"" }
+  }
+}");
+                UnityInstallInfo.DataPath = root;
+                Client.ResetSearchAllCatalogCacheForTests();
+
+                if (Compat.PackageManagerSearchAllMeasured)
+                {
+                    SearchRequest req = null;
+                    var logs = CaptureLogs(() => req = Client.SearchAll(offlineMode: true),
+                        "Client.SearchAll", "Client.SearchAll(online)", "Client.SearchAll(no-catalog)", "PackageInfo.versions");
+                    Assert.Empty(logs);
+                    Assert.True(req.IsCompleted);
+                    Assert.Equal(StatusCode.Success, req.Status);
+                    Assert.Null(req.Error);
+                    Assert.Equal("", req.PackageIdOrName);
+                    Assert.Equal(new[] { "com.unity.modules.audio", "com.unity.modules.xr", "com.unity.timeline" },
+                        req.Result.Select(p => p.name).ToArray());
+
+                    var audio = req.Result[0];
+                    Assert.Equal(PackageSource.BuiltIn, audio.source);
+                    Assert.Equal("Audio", audio.displayName);
+                    Assert.Equal("module", audio.type);
+                    Assert.False(audio.isDirectDependency);
+                    Assert.Equal("/tmp/audio", audio.resolvedPath);
+                    Assert.Equal("Packages/com.unity.modules.audio", audio.assetPath);
+                    Assert.Equal(new[] { "1.0.0" }, audio.versions.all);
+
+                    var xr = req.Result[1];
+                    Assert.Equal(PackageSource.BuiltIn, xr.source);
+                    Assert.Equal("", xr.resolvedPath);
+                    Assert.False(xr.isDirectDependency);
+                    Assert.Equal(new[] { "1.0.0" }, xr.versions.all);
+
+                    var timeline = req.Result[2];
+                    Assert.Equal(PackageSource.Registry, timeline.source);
+                    Assert.Equal("1.8.10", timeline.version);
+                    Assert.Equal("Timeline", timeline.displayName);
+                    Assert.Equal("tool", timeline.type);
+                    Assert.Equal(new[] { "cinematics", "sequencer" }, timeline.keywords);
+                    Assert.Equal("", timeline.resolvedPath);
+                    Assert.False(timeline.isDirectDependency);
+                    var vLogs = CaptureLogs(() => Assert.Equal("1.8.10", timeline.versions.recommended), "PackageInfo.versions");
+                    Assert.Empty(vLogs);
+                }
+
+                // Under an unmeasured release family (6000.3.0f1), SearchAll keeps the prior fallback and logs once.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    SearchRequest unm = null;
+                    var unmLogs = CaptureLogs(() => unm = Client.SearchAll(offlineMode: true), "Client.SearchAll");
+                    Assert.Equal(StatusCode.Success, unm.Status);
+                    Assert.Contains(unmLogs, m => m.Contains("Client.SearchAll"));
+                    Assert.Equal(4, unm.Result.Length);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
+
+        static void WriteSingleFileTgz(string path, string entryName, string content)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(content);
+            var header = new byte[512];
+            Encoding.ASCII.GetBytes(entryName).CopyTo(header, 0);
+            Encoding.ASCII.GetBytes("0000644\0").CopyTo(header, 100);
+            Encoding.ASCII.GetBytes("0000000\0").CopyTo(header, 108);
+            Encoding.ASCII.GetBytes("0000000\0").CopyTo(header, 116);
+            Encoding.ASCII.GetBytes(Convert.ToString(payload.Length, 8).PadLeft(11, '0') + "\0").CopyTo(header, 124);
+            Encoding.ASCII.GetBytes("00000000000\0").CopyTo(header, 136);
+            for (int i = 148; i < 156; i++) header[i] = (byte)' ';
+            header[156] = (byte)'0';
+            Encoding.ASCII.GetBytes("ustar\0").CopyTo(header, 257);
+            Encoding.ASCII.GetBytes("00").CopyTo(header, 263);
+            int sum = 0;
+            for (int i = 0; i < 512; i++) sum += header[i];
+            Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(header, 148);
+
+            using var fs = File.Create(path);
+            using var gz = new GZipStream(fs, CompressionMode.Compress);
+            gz.Write(header, 0, header.Length);
+            gz.Write(payload, 0, payload.Length);
+            int pad = (512 - (payload.Length % 512)) % 512;
+            if (pad > 0) gz.Write(new byte[pad], 0, pad);
+            gz.Write(new byte[1024], 0, 1024);
         }
 
         [Fact]

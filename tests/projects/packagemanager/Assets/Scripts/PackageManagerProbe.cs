@@ -181,5 +181,61 @@ public class PackageManagerProbe : MonoBehaviour
         Row("embed/alreadyEmbedded.errorCode", embedEmbedded.Error == null ? "null" : embedEmbedded.Error.errorCode.ToString());
         Row("embed/alreadyEmbedded.hasMessage", (embedEmbedded.Error != null && !string.IsNullOrEmpty(embedEmbedded.Error.message)).ToString());
         Row("embed/alreadyEmbedded.resultNull", (embedEmbedded.Result == null).ToString());
+
+        // 7. Client.SearchAll(offlineMode: true): discoverable built-in and bundled registry packages (excludes embedded/local).
+        var searchAll = Client.SearchAll(offlineMode: true);
+        while (!searchAll.IsCompleted) yield return null;
+        Row("searchAll/offline.packageIdOrName", S(searchAll.PackageIdOrName));
+        Row("searchAll/offline.status", searchAll.Status.ToString());
+        Row("searchAll/offline.hasError", (searchAll.Error != null).ToString());
+        Row("searchAll/offline.errorCode", searchAll.Error == null ? "null" : searchAll.Error.errorCode.ToString());
+        var allResult = searchAll.Result;
+        Row("searchAll/offline.hasResult", (allResult != null).ToString());
+        if (allResult != null)
+        {
+            Row("searchAll/offline.hasBuiltIn", allResult.Any(p => p.source == PackageSource.BuiltIn).ToString());
+            Row("searchAll/offline.hasRegistry", allResult.Any(p => p.source == PackageSource.Registry).ToString());
+            Row("searchAll/offline.hasEmbedded", allResult.Any(p => p.name == "com.probe.pm" || p.source == PackageSource.Embedded).ToString());
+            Row("searchAll/offline.hasLocal", allResult.Any(p => p.name == "com.probe.local" || p.source == PackageSource.Local).ToString());
+            Row("searchAll/offline.allDirectFalse", allResult.All(p => !p.isDirectDependency).ToString());
+
+            var audio = allResult.FirstOrDefault(p => p.name == "com.unity.modules.audio");
+            Row("searchAll/offline.audio.found", (audio != null).ToString());
+            if (audio != null)
+            {
+                Row("searchAll/offline.audio.source", audio.source.ToString());
+                Row("searchAll/offline.audio.hasResolvedPath", (!string.IsNullOrEmpty(audio.resolvedPath)).ToString());
+                Row("searchAll/offline.audio.assetPath", S(audio.assetPath));
+                Row("searchAll/offline.audio.versions", VersionsText(audio.versions));
+                Row("searchAll/offline.audio.errors", ErrorsText(audio.errors));
+            }
+
+            var xr = allResult.FirstOrDefault(p => p.name == "com.unity.modules.xr");
+            Row("searchAll/offline.xr.found", (xr != null).ToString());
+            if (xr != null)
+            {
+                Row("searchAll/offline.xr.source", xr.source.ToString());
+                Row("searchAll/offline.xr.hasResolvedPath", (!string.IsNullOrEmpty(xr.resolvedPath)).ToString());
+                Row("searchAll/offline.xr.versions", VersionsText(xr.versions));
+                Row("searchAll/offline.xr.errors", ErrorsText(xr.errors));
+            }
+
+            var timeline = allResult.FirstOrDefault(p => p.name == "com.unity.timeline");
+            Row("searchAll/offline.timeline.found", (timeline != null).ToString());
+            if (timeline != null)
+            {
+                Row("searchAll/offline.timeline.source", timeline.source.ToString());
+                Row("searchAll/offline.timeline.displayName", S(timeline.displayName));
+                Row("searchAll/offline.timeline.hasResolvedPath", (!string.IsNullOrEmpty(timeline.resolvedPath)).ToString());
+                bool versionsHasSelf = timeline.versions != null
+                    && timeline.versions.all != null && timeline.versions.all.Contains(timeline.version)
+                    && timeline.versions.compatible != null && timeline.versions.compatible.Contains(timeline.version)
+                    && timeline.versions.recommended == timeline.version
+                    && !string.IsNullOrEmpty(timeline.versions.latest)
+                    && !string.IsNullOrEmpty(timeline.versions.latestCompatible);
+                Row("searchAll/offline.timeline.versionsHasSelf", versionsHasSelf.ToString());
+                Row("searchAll/offline.timeline.errors", ErrorsText(timeline.errors));
+            }
+        }
     }
 }

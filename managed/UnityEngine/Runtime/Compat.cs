@@ -18,6 +18,14 @@ namespace Unbound.Runtime
         /// retain the prior unmeasured fallback paths.</summary>
         internal static bool ShaderSubShaderSelectionMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Unity 6000.0.71f1 <c>UnityEditor.PackageManager.Client.SearchAll(offlineMode: true)</c>
+        /// (tests/projects/packagemanager): returns discoverable built-in and bundled registry packages
+        /// from the installed Editor's PackageManager catalog (excluding Embedded and Local packages,
+        /// with <c>isDirectDependency == false</c>, empty <c>PackageIdOrName</c>, <c>resolvedPath</c>
+        /// set only for installed packages, and single-version <c>VersionsInfo</c>). Other release
+        /// families retain the prior unmeasured fallback.</summary>
+        internal static bool PackageManagerSearchAllMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Legacy Input appends SDL hat components to the analog axes (Linux
         /// 6000.0.71f1, tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
         internal static bool LegacyJoystickHatAxes => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;

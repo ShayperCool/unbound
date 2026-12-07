@@ -84,4 +84,31 @@
 {"k":"embed/alreadyEmbedded.errorCode","v":"Unknown"}
 {"k":"embed/alreadyEmbedded.hasMessage","v":"True"}
 {"k":"embed/alreadyEmbedded.resultNull","v":"True"}
+{"k":"searchAll/offline.packageIdOrName","v":"\"\""}
+{"k":"searchAll/offline.status","v":"Success"}
+{"k":"searchAll/offline.hasError","v":"False"}
+{"k":"searchAll/offline.errorCode","v":"null"}
+{"k":"searchAll/offline.hasResult","v":"True"}
+{"k":"searchAll/offline.hasBuiltIn","v":"True"}
+{"k":"searchAll/offline.hasRegistry","v":"True"}
+{"k":"searchAll/offline.hasEmbedded","v":"False"}
+{"k":"searchAll/offline.hasLocal","v":"False"}
+{"k":"searchAll/offline.allDirectFalse","v":"True"}
+{"k":"searchAll/offline.audio.found","v":"True"}
+{"k":"searchAll/offline.audio.source","v":"BuiltIn"}
+{"k":"searchAll/offline.audio.hasResolvedPath","v":"True"}
+{"k":"searchAll/offline.audio.assetPath","v":"\"Packages/com.unity.modules.audio\""}
+{"k":"searchAll/offline.audio.versions","v":"all=[\"1.0.0\"] compatible=[\"1.0.0\"] recommended=\"1.0.0\" verified=\"1.0.0\" deprecated=[] latest=\"1.0.0\" latestCompatible=\"1.0.0\""}
+{"k":"searchAll/offline.audio.errors","v":"count=0"}
+{"k":"searchAll/offline.xr.found","v":"True"}
+{"k":"searchAll/offline.xr.source","v":"BuiltIn"}
+{"k":"searchAll/offline.xr.hasResolvedPath","v":"False"}
+{"k":"searchAll/offline.xr.versions","v":"all=[\"1.0.0\"] compatible=[\"1.0.0\"] recommended=\"1.0.0\" verified=\"1.0.0\" deprecated=[] latest=\"1.0.0\" latestCompatible=\"1.0.0\""}
+{"k":"searchAll/offline.xr.errors","v":"count=0"}
+{"k":"searchAll/offline.timeline.found","v":"True"}
+{"k":"searchAll/offline.timeline.source","v":"Registry"}
+{"k":"searchAll/offline.timeline.displayName","v":"\"Timeline\""}
+{"k":"searchAll/offline.timeline.hasResolvedPath","v":"False"}
+{"k":"searchAll/offline.timeline.versionsHasSelf","v":"True"}
+{"k":"searchAll/offline.timeline.errors","v":"count=0"}
 {"k":"complete","v":true}

@@ -1,9 +1,14 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
 using UnityEditor.PackageManager.Requests;
 using UnityEngine;
 
@@ -149,6 +154,7 @@ namespace UnityEditor.PackageManager
 
         [SerializeField] VersionsInfo m_Versions;
         [SerializeField] Error[] m_Errors = Array.Empty<Error>();
+        readonly bool m_VersionsKnown;
 
         internal PackageInfo()
         {
@@ -157,10 +163,18 @@ namespace UnityEditor.PackageManager
 
         internal static PackageInfo Create(string name, string version, PackageSource source, string resolvedPath,
             string displayName, string description, string category, string type, string[] keywords, bool isDirectDependency) =>
-            new PackageInfo(name, version, source, resolvedPath, displayName, description, category, type, keywords, isDirectDependency);
+            new PackageInfo(name, version, source, resolvedPath, displayName, description, category, type, keywords, isDirectDependency,
+                versionsKnown: source == PackageSource.BuiltIn || source == PackageSource.Embedded || source == PackageSource.Local,
+                populateSingleVersion: source == PackageSource.BuiltIn);
+
+        internal static PackageInfo CreateCatalogEntry(string name, string version, PackageSource source, string resolvedPath,
+            string displayName, string description, string category, string type, string[] keywords) =>
+            new PackageInfo(name, version, source, resolvedPath, displayName, description, category, type, keywords, isDirectDependency: false,
+                versionsKnown: true, populateSingleVersion: true);
 
         PackageInfo(string name, string version, PackageSource source, string resolvedPath,
-            string displayName, string description, string category, string type, string[] keywords, bool isDirectDependency)
+            string displayName, string description, string category, string type, string[] keywords, bool isDirectDependency,
+            bool versionsKnown, bool populateSingleVersion)
         {
             this.name = name;
             this.version = version;
@@ -172,7 +186,8 @@ namespace UnityEditor.PackageManager
             this.type = type;
             this.keywords = keywords ?? Array.Empty<string>();
             this.isDirectDependency = isDirectDependency;
-            if (source == PackageSource.BuiltIn && !string.IsNullOrEmpty(version))
+            m_VersionsKnown = versionsKnown;
+            if (populateSingleVersion && !string.IsNullOrEmpty(version))
             {
                 var single = new[] { version };
                 m_Versions = new VersionsInfo(single, single, version, null);
@@ -214,7 +229,7 @@ namespace UnityEditor.PackageManager
         {
             get
             {
-                if (source != PackageSource.BuiltIn && source != PackageSource.Embedded && source != PackageSource.Local)
+                if (!m_VersionsKnown)
                     Unbound.Runtime.Stubs.Ignored("PackageInfo.versions", "is not known for remote/archive packages (Unbound reads no registry metadata)");
                 return m_Versions;
             }
@@ -339,8 +354,302 @@ namespace UnityEditor.PackageManager
 
         public static SearchRequest SearchAll(bool offlineMode)
         {
-            Unbound.Runtime.Stubs.Ignored("Client.SearchAll", "returns only registered packages offline (no registry catalog)");
-            return new SearchRequest(PackageInfo.GetAllRegisteredPackages(), "");
+            if (!Unbound.Runtime.Compat.PackageManagerSearchAllMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("Client.SearchAll", "returns only registered packages offline (no registry catalog)");
+                return new SearchRequest(PackageInfo.GetAllRegisteredPackages(), "");
+            }
+            if (!offlineMode)
+                Unbound.Runtime.Stubs.Ignored("Client.SearchAll(online)", "returns only offline catalog packages (no registry network access)");
+            return new SearchRequest(BuildOfflineSearchAllCatalog(), "");
+        }
+
+        sealed class CatalogEntry
+        {
+            internal string Name;
+            internal string Version;
+            internal PackageSource Source;
+            internal string DisplayName;
+            internal string Description;
+            internal string Category;
+            internal string Type;
+            internal string[] Keywords;
+        }
+
+        static readonly object s_CatalogLock = new object();
+        static string s_CatalogDataPath;
+        static CatalogEntry[] s_CatalogEntries;
+
+        internal static void ResetSearchAllCatalogCacheForTests()
+        {
+            lock (s_CatalogLock)
+            {
+                s_CatalogDataPath = null;
+                s_CatalogEntries = null;
+            }
+        }
+
+        static PackageInfo[] BuildOfflineSearchAllCatalog()
+        {
+            var dataPath = UnityInstallInfo.DataPath;
+            if (string.IsNullOrEmpty(dataPath))
+            {
+                // Without an Editor installation path (e.g. unit tests), answer from registered
+                // BuiltIn and Registry packages, excluding Embedded and Local packages as Unity 6000.0 does.
+                var list = new List<PackageInfo>();
+                foreach (var p in PackageInfo.Registered)
+                {
+                    if (p.source != PackageSource.BuiltIn && p.source != PackageSource.Registry) continue;
+                    list.Add(PackageInfo.CreateCatalogEntry(p.name, p.version, p.source, p.resolvedPath ?? "",
+                        p.displayName, p.description, p.category, p.type, p.keywords));
+                }
+                list.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
+                return list.ToArray();
+            }
+
+            var manifestPath = Path.Combine(dataPath, "Resources", "PackageManager", "Editor", "manifest.json");
+            if (!File.Exists(manifestPath))
+            {
+                Unbound.Runtime.Stubs.Ignored("Client.SearchAll(no-catalog)",
+                    "installed Editor PackageManager catalog is not available; returning only registered BuiltIn/Registry packages");
+                var list = new List<PackageInfo>();
+                foreach (var p in PackageInfo.Registered)
+                {
+                    if (p.source != PackageSource.BuiltIn && p.source != PackageSource.Registry) continue;
+                    list.Add(PackageInfo.CreateCatalogEntry(p.name, p.version, p.source, p.resolvedPath ?? "",
+                        p.displayName, p.description, p.category, p.type, p.keywords));
+                }
+                list.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
+                return list.ToArray();
+            }
+
+            CatalogEntry[] entries;
+            lock (s_CatalogLock)
+            {
+                if (string.Equals(s_CatalogDataPath, dataPath, StringComparison.Ordinal) && s_CatalogEntries != null)
+                    entries = s_CatalogEntries;
+                else
+                {
+                    entries = LoadEditorOfflineCatalog(dataPath, manifestPath);
+                    s_CatalogDataPath = dataPath;
+                    s_CatalogEntries = entries;
+                }
+            }
+
+            var result = new PackageInfo[entries.Length];
+            for (int i = 0; i < entries.Length; i++)
+            {
+                var e = entries[i];
+                var reg = PackageInfo.FindForPackageName(e.Name);
+                string resolvedPath = reg != null && (reg.source == PackageSource.BuiltIn || reg.source == PackageSource.Registry)
+                    ? (reg.resolvedPath ?? "")
+                    : "";
+                result[i] = PackageInfo.CreateCatalogEntry(e.Name, e.Version, e.Source, resolvedPath,
+                    e.DisplayName, e.Description, e.Category, e.Type, e.Keywords);
+            }
+            return result;
+        }
+
+        static CatalogEntry[] LoadEditorOfflineCatalog(string dataPath, string manifestPath)
+        {
+            var builtinRoot = Path.Combine(dataPath, "Resources", "PackageManager", "BuiltInPackages");
+            var editorRoot = Path.Combine(dataPath, "Resources", "PackageManager", "Editor");
+            var specs = new List<(string Name, string Version, PackageSource Source, string SourcePath)>();
+            using (var doc = JsonDocument.Parse(File.ReadAllBytes(manifestPath)))
+            {
+                if (doc.RootElement.TryGetProperty("packages", out var packages) && packages.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in packages.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                        if (!prop.Value.TryGetProperty("isDiscoverable", out var disc) || disc.ValueKind != JsonValueKind.True)
+                            continue;
+                        string name = prop.Name;
+                        string builtinJson = Path.Combine(builtinRoot, name, "package.json");
+                        if (File.Exists(builtinJson))
+                        {
+                            string ver = prop.Value.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
+                            specs.Add((name, ver ?? "", PackageSource.BuiltIn, builtinJson));
+                            continue;
+                        }
+                        if (prop.Value.TryGetProperty("version", out var verEl) && verEl.ValueKind == JsonValueKind.String)
+                        {
+                            string ver = verEl.GetString();
+                            if (!string.IsNullOrEmpty(ver))
+                            {
+                                string tgz = Path.Combine(editorRoot, name + "-" + ver + ".tgz");
+                                if (File.Exists(tgz))
+                                    specs.Add((name, ver, PackageSource.Registry, tgz));
+                            }
+                        }
+                    }
+                }
+            }
+            specs.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+            var entries = new CatalogEntry[specs.Count];
+            Parallel.For(0, specs.Count, i =>
+            {
+                var (name, version, source, path) = specs[i];
+                byte[] jsonBytes = source == PackageSource.BuiltIn ? File.ReadAllBytes(path) : ReadPackageJsonFromTgz(path);
+                entries[i] = ParseCatalogEntry(name, version, source, jsonBytes);
+            });
+            return entries;
+        }
+
+        static CatalogEntry ParseCatalogEntry(string name, string fallbackVersion, PackageSource source, byte[] jsonBytes)
+        {
+            string version = fallbackVersion ?? "";
+            string displayName = name;
+            string description = "";
+            string category = "";
+            string type = "";
+            string[] keywords = Array.Empty<string>();
+            if (jsonBytes != null && jsonBytes.Length > 0)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(jsonBytes);
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        if (root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(v.GetString()))
+                            version = v.GetString();
+                        if (root.TryGetProperty("displayName", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(d.GetString()))
+                            displayName = d.GetString();
+                        if (root.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String)
+                            description = desc.GetString() ?? "";
+                        if (root.TryGetProperty("category", out var cat) && cat.ValueKind == JsonValueKind.String)
+                            category = cat.GetString() ?? "";
+                        if (root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String)
+                            type = t.GetString() ?? "";
+                        if (root.TryGetProperty("keywords", out var kw) && kw.ValueKind == JsonValueKind.Array)
+                        {
+                            var kws = new List<string>();
+                            foreach (var item in kw.EnumerateArray())
+                                if (item.ValueKind == JsonValueKind.String) kws.Add(item.GetString() ?? "");
+                            keywords = kws.ToArray();
+                        }
+                    }
+                }
+                catch (JsonException) { }
+            }
+            return new CatalogEntry
+            {
+                Name = name,
+                Version = version,
+                Source = source,
+                DisplayName = displayName,
+                Description = description,
+                Category = category,
+                Type = type,
+                Keywords = keywords,
+            };
+        }
+
+        static byte[] ReadPackageJsonFromTgz(string tgzPath)
+        {
+            try
+            {
+                using var fs = File.OpenRead(tgzPath);
+                using var gz = new GZipStream(fs, CompressionMode.Decompress);
+                var header = new byte[512];
+                var skipBuf = new byte[8192];
+                string pendingLongName = null;
+                while (ReadExact(gz, header, 512) == 512)
+                {
+                    bool allZero = true;
+                    for (int i = 0; i < 512; i++) if (header[i] != 0) { allZero = false; break; }
+                    if (allZero) break;
+                    long size = ParseTarSize(header, 124, 12);
+                    if (size < 0) break;
+                    byte typeFlag = header[156];
+                    string entryName = pendingLongName ?? ParseTarName(header);
+                    pendingLongName = null;
+                    if (typeFlag == (byte)'L')
+                    {
+                        if (size > 0 && size <= 65536)
+                        {
+                            var nameBytes = new byte[size];
+                            if (ReadExact(gz, nameBytes, (int)size) != size) break;
+                            pendingLongName = Encoding.UTF8.GetString(nameBytes).TrimEnd('\0');
+                            int rem = (int)((512 - (size % 512)) % 512);
+                            if (rem > 0 && !SkipBytes(gz, rem, skipBuf)) break;
+                            continue;
+                        }
+                    }
+                    string normalized = entryName.Replace('\\', '/');
+                    while (normalized.StartsWith("./", StringComparison.Ordinal)) normalized = normalized.Substring(2);
+                    if ((typeFlag == 0 || typeFlag == (byte)'0') && string.Equals(normalized, "package/package.json", StringComparison.Ordinal) && size <= 4 * 1024 * 1024)
+                    {
+                        var data = new byte[size];
+                        return ReadExact(gz, data, (int)size) == size ? data : null;
+                    }
+                    long padded = ((size + 511) / 512) * 512;
+                    if (!SkipBytes(gz, padded, skipBuf)) break;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        static int ReadExact(Stream stream, byte[] buffer, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int n = stream.Read(buffer, total, count - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            return total;
+        }
+
+        static bool SkipBytes(Stream stream, long count, byte[] scratch)
+        {
+            while (count > 0)
+            {
+                int chunk = count > scratch.Length ? scratch.Length : (int)count;
+                int n = stream.Read(scratch, 0, chunk);
+                if (n <= 0) return false;
+                count -= n;
+            }
+            return true;
+        }
+
+        static string ParseTarName(byte[] header)
+        {
+            string name = ReadNullTerminatedAscii(header, 0, 100);
+            bool ustar = header[257] == (byte)'u' && header[258] == (byte)'s' && header[259] == (byte)'t'
+                && header[260] == (byte)'a' && header[261] == (byte)'r';
+            string prefix = ustar ? ReadNullTerminatedAscii(header, 345, 155) : "";
+            return prefix.Length > 0 ? prefix + "/" + name : name;
+        }
+
+        static string ReadNullTerminatedAscii(byte[] buffer, int offset, int maxLength)
+        {
+            int len = 0;
+            while (len < maxLength && buffer[offset + len] != 0) len++;
+            return Encoding.UTF8.GetString(buffer, offset, len);
+        }
+
+        static long ParseTarSize(byte[] header, int offset, int length)
+        {
+            if ((header[offset] & 0x80) != 0)
+            {
+                long value = header[offset] & 0x7F;
+                for (int i = 1; i < length; i++) value = (value << 8) | header[offset + i];
+                return value;
+            }
+            long result = 0;
+            int end = offset + length;
+            int idx = offset;
+            while (idx < end && (header[idx] == ' ' || header[idx] == 0)) idx++;
+            while (idx < end && header[idx] >= '0' && header[idx] <= '7')
+            {
+                result = (result << 3) + (header[idx] - '0');
+                idx++;
+            }
+            return result;
         }
 
         public static AddRequest Add(string identifier)
