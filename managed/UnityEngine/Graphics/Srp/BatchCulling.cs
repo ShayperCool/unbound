@@ -781,8 +781,8 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The sorting distance of an indirect command, whose instance count is on the GPU:
-        /// with sorting positions and a camera, its first instance's (unmeasured for indirect
-        /// commands), else its sortingPosition's.</summary>
+        /// with sorting positions and a camera, its first instance's (measured in
+        /// tests/projects/brgcrossfade), else its sortingPosition's.</summary>
         static float IndirectDistance(FrameBuilder.CameraContext camera, ref BatchCullingOutputDrawCommands d, BatchDrawCommandFlags flags, int sortingPosition) =>
             (flags & BatchDrawCommandFlags.HasSortingPosition) != 0 && camera != null
                 ? SortingDistance(camera, ref d, sortingPosition, sortingPosition)

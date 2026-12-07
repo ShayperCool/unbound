@@ -4,6 +4,8 @@
   ],
   "summary": "lightingdatasetter: \\d+/\\d+ records match.*",
   "engine_paths": [
+    "managed/UnityEngine/Core/SceneManagement.cs",
+    "managed/UnityEngine/Editor/LightingDataAsset.cs",
     "managed/UnityEngine/Editor/Lightmapping.cs",
     "managed/UnityEngine/Graphics/Lightmapping.cs",
     "managed/UnityEngine/Graphics/Lighting.cs",

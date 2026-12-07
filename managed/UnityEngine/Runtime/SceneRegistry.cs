@@ -259,11 +259,51 @@ namespace Unbound.Runtime
             if (s_DontDestroyOnLoad != null && !scenes.Contains(s_DontDestroyOnLoad)) scenes.Add(s_DontDestroyOnLoad);
             if (s_Detached != null && !scenes.Contains(s_Detached)) scenes.Add(s_Detached);
             List<Object> stale = null;
+            List<long> staleIds = null;
             foreach (var scene in scenes)
             {
                 if (scene == null) continue;
                 EvictDomainKeys(scene.FileIds, oldContext, ref stale);
                 EvictDomainKeys(scene.StrippedIds, oldContext, ref stale);
+                EvictDomainLoadedFile(scene.File, oldContext, ref staleIds, ref stale);
+            }
+        }
+
+        static void EvictDomainLoadedFile(LoadedFile file, System.Runtime.Loader.AssemblyLoadContext oldContext,
+            ref List<long> staleIds, ref List<Object> stale)
+        {
+            if (file == null) return;
+            if (file.MainObject is not null && GameDomain.BelongsTo(file.MainObject.GetType(), oldContext))
+                file.MainObject = null;
+            if (file.Objects.Count > 0)
+            {
+                staleIds?.Clear();
+                foreach (var pair in file.Objects)
+                    if (pair.Value is null || GameDomain.BelongsTo(pair.Value.GetType(), oldContext))
+                        (staleIds ??= new List<long>()).Add(pair.Key);
+                if (staleIds != null)
+                    for (int i = 0; i < staleIds.Count; i++)
+                        file.Objects.Remove(staleIds[i]);
+            }
+            if (file.UnloadedObjects != null && file.UnloadedObjects.Count > 0)
+            {
+                staleIds?.Clear();
+                foreach (var pair in file.UnloadedObjects)
+                    if (pair.Value == null || GameDomain.BelongsTo(pair.Value, oldContext))
+                        (staleIds ??= new List<long>()).Add(pair.Key);
+                if (staleIds != null)
+                    for (int i = 0; i < staleIds.Count; i++)
+                        file.UnloadedObjects.Remove(staleIds[i]);
+            }
+            if (file.SourceObjects != null && file.SourceObjects.Count > 0)
+            {
+                stale?.Clear();
+                foreach (var obj in file.SourceObjects)
+                    if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                        (stale ??= new List<Object>()).Add(obj);
+                if (stale != null)
+                    for (int i = 0; i < stale.Count; i++)
+                        file.SourceObjects.Remove(stale[i]);
             }
         }
 

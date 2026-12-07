@@ -2212,6 +2212,96 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             return (engineClip, domainGo, materialEditor, progressId);
         }
 
+        [Fact]
+        public void DomainReloadEvictsDomainComponentsFromSceneDataFileAndCollectsContext()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-scenefile-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "SceneFileDomainAsm_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            SceneData scene = null;
+            GameObject go = null;
+            MeshRenderer mr = null;
+            Light light = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                GameDomain.ImageFilter = null;
+
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using UnityEngine;
+public class SceneFileDomainBehaviour : MonoBehaviour { }
+public class SceneFileDomainAsset : ScriptableObject { }
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/SceneFileDomainBehaviour.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/SceneFileDomainBehaviour.cs" },
+                };
+                gameAsm.Scripts.Add(("SceneFileDomainBehaviour", "55555555555555555555555555555551", "", "SceneFileDomainBehaviour"));
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                (scene, go, mr, light) = SeedSceneDataFileInDomain1(asmName);
+
+                bool collected = EditStartupDomainReload.Reload();
+
+                Assert.True(collected);
+                Assert.NotNull(scene.File);
+                Assert.Null(scene.File.MainObject);
+                Assert.DoesNotContain(1003L, scene.File.Objects.Keys);
+                Assert.DoesNotContain(1004L, scene.File.UnloadedObjects.Keys);
+                Assert.Empty(scene.File.SourceObjects);
+                // Pure-engine scene objects remain mapped for live lighting reloads after domain reload.
+                Assert.Same(mr, scene.File.Objects[1001L]);
+                Assert.Same(light, scene.File.Objects[1002L]);
+            }
+            finally
+            {
+                if (go) Object.DestroyImmediate(go);
+                if (scene != null) SceneRegistry.Forget(scene);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (SceneData Scene, GameObject Go, MeshRenderer Renderer, Light Light) SeedSceneDataFileInDomain1(string asmName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("SceneFileDomainBehaviour", throwOnError: true);
+            var assetType = asm.GetType("SceneFileDomainAsset", throwOnError: true);
+
+            var created = UnityEngine.SceneManagement.SceneManager.CreateScene("SceneFileDomain");
+            var scene = SceneRegistry.Get(new SceneHandle(created.handle));
+            Assert.NotNull(scene);
+            var go = new GameObject("SceneFileHost");
+            UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(go, created);
+            var mr = go.AddComponent<MeshRenderer>();
+            var light = go.AddComponent<Light>();
+            var behaviour = go.AddComponent(behaviourType);
+            var domainAsset = ScriptableObject.CreateInstance(assetType);
+
+            var file = new LoadedFile { Path = scene.Path, MainObject = domainAsset };
+            file.Objects[1001L] = mr;
+            file.Objects[1002L] = light;
+            file.Objects[1003L] = behaviour;
+            file.SourceObjects = new HashSet<Object>(ReferenceEqualityComparer.Instance) { behaviour, domainAsset };
+            file.UnloadedObjects = new Dictionary<long, Type> { [1004L] = assetType };
+            scene.File = file;
+            return (scene, go, mr, light);
+        }
+
         sealed class DomainStageCallbackHolder<T>
         {
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
