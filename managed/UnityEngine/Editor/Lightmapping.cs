@@ -299,6 +299,48 @@ namespace UnityEditor
             return settings;
         }
 
+        /// <summary>Removes duplicate probe positions strictly closer than 0.05 m to any earlier
+        /// input position and builds the inner Delaunay tetrahedra (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/lightprobes geometry.jsonl and unload-geometry.jsonl). Unmeasured
+        /// release families retain the stub notice.</summary>
+        public static void Tetrahedralize(Vector3[] positions, out int[] outIndices, out Vector3[] outPositions)
+        {
+            if (!Compat.LightProbesRuntimeMeasured)
+            {
+                outIndices = default;
+                outPositions = default;
+                Stubs.NotImplemented("UnityEditor.Lightmapping.Tetrahedralize");
+                return;
+            }
+            outPositions = ProbeTetrahedralization.RemoveDuplicatePositions(positions);
+            if (outPositions.Length < 4)
+            {
+                outIndices = Array.Empty<int>();
+                return;
+            }
+            var set = new ProbeSet { Positions = outPositions };
+            ProbeTetrahedralization.Build(set);
+            int innerCount = 0;
+            for (int i = 0; i < set.Cells.Length; i++)
+                if (set.Cells[i].I3 >= 0) innerCount++;
+            if (innerCount == 0)
+            {
+                outIndices = Array.Empty<int>();
+                return;
+            }
+            outIndices = new int[innerCount * 4];
+            int dst = 0;
+            for (int i = 0; i < set.Cells.Length; i++)
+            {
+                ref readonly var cell = ref set.Cells[i];
+                if (cell.I3 < 0) continue;
+                outIndices[dst++] = cell.I0;
+                outIndices[dst++] = cell.I1;
+                outIndices[dst++] = cell.I2;
+                outIndices[dst++] = cell.I3;
+            }
+        }
+
         /// <summary>A scene's settings; null when it has none (or they were destroyed).</summary>
         static LightingSettings Of(SceneData scene) => scene?.LightingSettings is LightingSettings s && s != null ? s : null;
     }
