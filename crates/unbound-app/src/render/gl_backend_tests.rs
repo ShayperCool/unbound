@@ -1436,3 +1436,136 @@ fn gles_context_pinning_handles_nesting_foreign_context_unwind_and_concurrency()
     egl.destroy_context(display, ours).unwrap();
     assert_eq!(current, Some(ours));
 }
+
+#[test]
+fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
+    fn run_on_backend(backends: wgpu::Backends, label: &str) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Some(adapter) = bevy::tasks::block_on(instance.enumerate_adapters(backends))
+            .into_iter()
+            .find(|a| {
+                let info = a.get_info();
+                !(info.backend == wgpu::Backend::Gl && info.driver_info.starts_with("OpenGL ES"))
+            })
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some(label),
+                required_features: adapter.features(),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        assert!(
+            device.supports_texture_view_swizzle(),
+            "{label}: expected native texture view swizzle support"
+        );
+        let caps = super::resources::NormFormatCaps::query_with_swizzle(
+            &adapter,
+            device.features(),
+            device.supports_texture_view_swizzle(),
+        );
+        super::resources::set_norm_format_caps(caps);
+
+        // 4x4 mipmapped Alpha8: mip0=40 (16 bytes), mip1=180 (4 bytes), mip2=220 (1 byte).
+        let mut data = vec![40u8; 16];
+        data.extend([180u8; 4]);
+        data.push(220u8);
+        let packet = unbound_runtime::render_protocol::owned::Texture {
+            width: 4,
+            height: 4,
+            format: unbound_runtime::render_protocol::texture_format::ALPHA8,
+            mip_count: 3,
+            data,
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: false,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        };
+        let mut gpu = super::resources::upload_texture(&device, &queue, None, &packet, 1);
+        assert_eq!(
+            gpu.texture.format(),
+            wgpu::TextureFormat::R8Unorm,
+            "{label}: Alpha8 must be stored as 1-byte R8Unorm"
+        );
+
+        let sampler = device.create_sampler(&Default::default());
+        let sample_shader = "@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+             return textureSampleLevel(t, s, vec2<f32>(0.25, 0.25), 0.0);\n}";
+        let load_shader = "@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+             return textureLoad(t, vec2<i32>(0, 0), 0) + 0.0 * textureSampleLevel(t, s, vec2<f32>(0.25, 0.25), 0.0);\n}";
+        assert_eq!(
+            draw(
+                &device,
+                &queue,
+                SAMPLED,
+                sample_shader,
+                sampled(&gpu.view, &sampler),
+            )[0],
+            [0, 0, 0, 40],
+            "{label}: mip0 sample"
+        );
+        assert_eq!(
+            draw(
+                &device,
+                &queue,
+                SAMPLED,
+                load_shader,
+                sampled(&gpu.view, &sampler),
+            )[0],
+            [0, 0, 0, 40],
+            "{label}: mip0 load"
+        );
+
+        // Changing mip_base (mipmap limit) must preserve the (0, 0, 0, R) swizzle.
+        assert!(gpu.set_mip_base(1));
+        assert_eq!(
+            draw(
+                &device,
+                &queue,
+                SAMPLED,
+                sample_shader,
+                sampled(&gpu.view, &sampler),
+            )[0],
+            [0, 0, 0, 180],
+            "{label}: mip_base=1 sample must keep AlphaFromRed swizzle"
+        );
+        assert_eq!(
+            draw(
+                &device,
+                &queue,
+                SAMPLED,
+                load_shader,
+                sampled(&gpu.view, &sampler),
+            )[0],
+            [0, 0, 0, 180],
+            "{label}: mip_base=1 load must keep AlphaFromRed swizzle"
+        );
+    }
+
+    run_on_backend(wgpu::Backends::GL, "gl alpha8 swizzle");
+    run_on_backend(wgpu::Backends::VULKAN, "vulkan alpha8 swizzle");
+}

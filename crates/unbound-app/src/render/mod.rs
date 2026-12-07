@@ -151,9 +151,10 @@ impl Plugin for UnityRenderPlugin {
         );
         // What the device does with the normalized 16-bit and 10-10-10-2 formats (its features
         // are the adapter's: WgpuSettings' default priority asks for all of them).
-        resources::set_norm_format_caps(resources::NormFormatCaps::query(
+        resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
             render_app.world().resource::<RenderAdapter>(),
             device.wgpu_device().features(),
+            device.wgpu_device().supports_texture_view_swizzle(),
         ));
         let wgpu_queue: wgpu::Queue = std::ops::Deref::deref(&queue).clone();
         let gfx_device = unbound_runtime::graphics_device::get();

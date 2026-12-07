@@ -2276,8 +2276,12 @@ impl UnityRenderer {
             });
             return None;
         }
-        let (source, srgb, native_packed) =
-            (t.texture.clone(), t.srgb_view.is_some(), t.native_packed);
+        let (source, srgb, native_packed, alpha_only) = (
+            t.texture.clone(),
+            t.srgb_view.is_some(),
+            t.native_packed,
+            t.alpha_only,
+        );
         // The copy's sRGB view takes the source's channel order (a screen camera's stand-in is
         // stored blue first where the screen is).
         let srgb_format = source.format().add_srgb_suffix();
@@ -2323,10 +2327,14 @@ impl UnityRenderer {
                     .mip_level_size(mip, wgpu::TextureDimension::D2),
             });
         }
-        Some(copy.create_view(&wgpu::TextureViewDescriptor {
-            format: (srgb && space == 1).then_some(srgb_format),
-            ..Default::default()
-        }))
+        Some(resources::create_sampled_view(
+            &copy,
+            wgpu::TextureViewDescriptor {
+                format: (srgb && space == 1).then_some(srgb_format),
+                ..Default::default()
+            },
+            alpha_only,
+        ))
     }
 
     /// Whether a float slot cannot read a texture: an integer one, which it reads as its default
@@ -3199,15 +3207,22 @@ impl UnityRenderer {
                         if let Some(view) = self.resolved_array_view(t, space) {
                             return Some(view);
                         }
+                        if t.array && t.layers > 1 {
+                            return Some(self.sampled_texture_view(t, space));
+                        }
                         let srgb = space == 1 && t.srgb_view.is_some();
                         let format = srgb.then_some(t.texture.format().add_srgb_suffix());
-                        Some(t.texture.create_view(&wgpu::TextureViewDescriptor {
-                            format,
-                            dimension: Some(wgpu::TextureViewDimension::D2Array),
-                            usage: resources::view_usage(&t.texture, format),
-                            base_mip_level: t.mip_base,
-                            ..Default::default()
-                        }))
+                        Some(resources::create_sampled_view(
+                            &t.texture,
+                            wgpu::TextureViewDescriptor {
+                                format,
+                                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                                usage: resources::view_usage(&t.texture, format),
+                                base_mip_level: t.mip_base,
+                                ..Default::default()
+                            },
+                            t.alpha_only,
+                        ))
                     }
                     _ => None,
                 });
@@ -6659,7 +6674,6 @@ impl UnityRenderer {
                 globals_revision: self.globals_revision,
                 textures_generation: self.generation,
                 main_texture_handle: main_handle,
-                main_alpha_only: alpha_only,
                 texture_size: &size,
                 constant_buffer: &constant_buffer,
                 instance: mesh_instance.map(|m| m.index),
@@ -7352,6 +7366,7 @@ impl UnityRenderer {
         } else {
             None
         };
+        let alpha_only = |handle: u64| self.textures.get(&handle).is_some_and(|t| t.alpha_only);
         let channel_transfer = match packed_plan {
             Some(PackedCopyPlan::Storage(kind)) => Some(ChannelTransfer::Storage(kind)),
             Some(PackedCopyPlan::Bits {
@@ -7369,7 +7384,11 @@ impl UnityRenderer {
                 .then(|| swapped_copy_kind(src.format(), dst.format()))
                 .flatten()
                 .or(rg8_srgb_kind)
-                .or_else(|| channel_copy_kind(src.format(), dst.format(), screen_order))
+                .or_else(|| {
+                    (!alpha_only(source) && !alpha_only(destination))
+                        .then(|| channel_copy_kind(src.format(), dst.format(), screen_order))
+                        .flatten()
+                })
                 .filter(|_| {
                     src.dimension() == wgpu::TextureDimension::D2
                         && dst.dimension() == wgpu::TextureDimension::D2
@@ -8175,12 +8194,14 @@ impl UnityRenderer {
             current_attachment,
             unorm16_reciprocal,
         } = options;
-        let native_packed = if texture == 0 {
-            wgpu::MetalPackedFormat::None
+        let (native_packed, alpha_only) = if texture == 0 {
+            (wgpu::MetalPackedFormat::None, false)
         } else {
             self.textures
                 .get(&texture)
-                .map_or(wgpu::MetalPackedFormat::None, |g| g.native_packed)
+                .map_or((wgpu::MetalPackedFormat::None, false), |g| {
+                    (g.native_packed, g.alpha_only)
+                })
         };
         let source = if texture == 0 {
             if self.screen_touched {
@@ -8380,7 +8401,19 @@ impl UnityRenderer {
                                 }
                             }
                         }
-                        // One- and two-channel 8-bit texels read as they sample.
+                        // One- and two-channel 8-bit texels read as they sample: Alpha8 as
+                        // (0, 0, 0, a), R8/RG8 as (r, 0, 0, 1) / (r, g, 0, 1).
+                        wgpu::TextureFormat::R8Unorm if alpha_only => {
+                            for &a in line {
+                                for b in [0, 0, 0, a] {
+                                    if float {
+                                        out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
+                                    } else {
+                                        out.push(b);
+                                    }
+                                }
+                            }
+                        }
                         wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::Rg8Unorm => {
                             for pixel in line.chunks_exact(texel as usize) {
                                 let g = pixel.get(1).copied().unwrap_or(0);

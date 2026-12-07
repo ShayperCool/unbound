@@ -172,10 +172,7 @@ impl ProgramBindings {
                         Source::Named => {}
                     }
                 }
-                if u.name == SPRITE_COLOR
-                    || u.name == "_TextureSampleAdd"
-                    || program.instanced_properties.contains(&u.name)
-                {
+                if u.name == SPRITE_COLOR || program.instanced_properties.contains(&u.name) {
                     b.has_per_draw_builtin = true;
                 }
                 if let Some(base) = u
@@ -616,8 +613,6 @@ pub struct DrawValues<'a, 'buffers> {
     pub textures_generation: u64,
     /// The draw's resolved `_MainTex` handle (for caching bindings with `_MainTex_ST`/`_TexelSize`).
     pub main_texture_handle: u64,
-    /// Whether the main texture is alpha-only (UI text): `_TextureSampleAdd` defaults to white.
-    pub main_alpha_only: bool,
     /// A texture property's texture size (width, height), when one is bound.
     pub texture_size: &'a dyn Fn(&str) -> Option<(u32, u32)>,
     /// The constant buffer bound to a cbuffer's name, when one is.
@@ -1892,8 +1887,6 @@ fn derived_value(name: &str, v: &DrawValues, textures: &[String]) -> Option<Valu
         // unconditionally (Spine's SkeletonGraphic) test object-space positions, which
         // can lie far past ±32767.
         "_ClipRect" => vec([-2e10, -2e10, 2e10, 2e10]),
-        // Alpha-only textures (UI text) sample white with the texture's alpha.
-        "_TextureSampleAdd" if v.main_alpha_only => vec([1.0, 1.0, 1.0, 0.0]),
         // A sprite's renderer color, which URP's sprite shaders apply in the vertex program
         // (the draw's own renderer color, white for other draws).
         SPRITE_COLOR => vec(v.sprite_color),
@@ -1952,10 +1945,7 @@ fn may_derive(name: &str) -> bool {
     name.ends_with("_ST")
         || name.ends_with("_TexelSize")
         || name.ends_with("_HDR")
-        || matches!(
-            name,
-            "_ClipRect" | "_TextureSampleAdd" | SPRITE_COLOR | "unity_SpriteProps"
-        )
+        || matches!(name, "_ClipRect" | SPRITE_COLOR | "unity_SpriteProps")
 }
 
 /// Where a global property is among the globals, learnt once per uniform: global properties are
@@ -3312,7 +3302,6 @@ mod tests {
                 globals_revision: 0,
                 textures_generation: 0,
                 main_texture_handle: 0,
-                main_alpha_only: false,
                 texture_size: &size,
                 constant_buffer: &|name| {
                     (name == bound_name).then_some(ConstantBufferRef {
@@ -3543,7 +3532,6 @@ mod tests {
             globals_revision: 0,
             textures_generation: 0,
             main_texture_handle: 0,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &|name| {
                 (name == "Bound").then_some(ConstantBufferRef {
@@ -3877,7 +3865,6 @@ mod tests {
             globals_revision: 0,
             textures_generation: 0,
             main_texture_handle: 0,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &none_cb,
             instance: None,
@@ -4255,7 +4242,6 @@ mod tests {
             globals_revision: 1,
             textures_generation: 1,
             main_texture_handle: 6,
-            main_alpha_only: false,
             texture_size: &small,
             constant_buffer: &bound_1,
             instance: None,
@@ -4545,7 +4531,6 @@ mod tests {
             globals_revision: 1,
             textures_generation: 1,
             main_texture_handle: 0,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &none_cb,
             instance: None,
@@ -4965,7 +4950,6 @@ mod tests {
             globals_revision: 1,
             textures_generation: 1,
             main_texture_handle: 5,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &cb,
             instance: None,
@@ -5049,7 +5033,6 @@ mod tests {
             globals_revision: 1,
             textures_generation: 1,
             main_texture_handle: 0,
-            main_alpha_only: false,
             texture_size: &size,
             constant_buffer: &cb,
             instance: None,

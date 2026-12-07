@@ -655,6 +655,23 @@ pub struct GpuTexture {
     pub bind_groups: [Option<wgpu::BindGroup>; 2],
 }
 
+/// Creates a sampled texture view, applying `AlphaFromRed` swizzle for `Alpha8` textures stored in
+/// 1-byte `R8Unorm` memory (restricting view usage to `TEXTURE_BINDING`).
+pub(crate) fn create_sampled_view(
+    texture: &wgpu::Texture,
+    mut desc: wgpu::TextureViewDescriptor<'_>,
+    alpha_only: bool,
+) -> wgpu::TextureView {
+    if alpha_only && texture.format() == wgpu::TextureFormat::R8Unorm {
+        desc.usage = Some(wgpu::TextureUsages::TEXTURE_BINDING);
+        texture
+            .create_view_swizzled(&desc, wgpu::TextureViewSwizzle::AlphaFromRed)
+            .unwrap_or_else(|| texture.create_view(&desc))
+    } else {
+        texture.create_view(&desc)
+    }
+}
+
 impl GpuTexture {
     /// Makes the sampled views start at mip `base` (at most the last mip): the texture as the
     /// Editor uploads it under a mipmap limit. False when they already do.
@@ -670,11 +687,15 @@ impl GpuTexture {
         } else {
             None
         };
-        self.view = self.texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension,
-            base_mip_level: base,
-            ..Default::default()
-        });
+        self.view = create_sampled_view(
+            &self.texture,
+            wgpu::TextureViewDescriptor {
+                dimension,
+                base_mip_level: base,
+                ..Default::default()
+            },
+            self.alpha_only,
+        );
         if self.srgb_view.is_some() {
             let format = self.texture.format().add_srgb_suffix();
             self.srgb_view = Some(self.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -815,6 +836,9 @@ pub struct NormFormatCaps {
     /// `RG11B10UFLOAT_RENDERABLE` feature, or on a backend that draws into them without it
     /// (wgpu's OpenGL backend).
     pub packed_float_target: bool,
+    /// The backend supports native sampled texture view channel swizzles (`TextureViewSwizzle`),
+    /// allowing `Alpha8` textures to be stored in 1-byte `R8Unorm` GPU memory.
+    pub alpha_swizzle: bool,
 }
 
 /// The formats of the integer codes, in code order ([`texture_format::integer`]).
@@ -1122,11 +1146,22 @@ impl NormFormatCaps {
         rg8: None,
         integer_storage: 0,
         packed_float_target: false,
+        alpha_swizzle: false,
     };
 
     /// The device's, from its adapter. The device asks for the adapter's features when it is
     /// made, so it has the 16-bit normalized formats exactly where the adapter does.
     pub fn query(adapter: &wgpu::Adapter, device_features: wgpu::Features) -> Self {
+        Self::query_with_swizzle(adapter, device_features, false)
+    }
+
+    /// As [`Self::query`], recording whether the created device supports native texture view
+    /// channel swizzles (`wgpu::Device::supports_texture_view_swizzle`).
+    pub fn query_with_swizzle(
+        adapter: &wgpu::Adapter,
+        device_features: wgpu::Features,
+        alpha_swizzle: bool,
+    ) -> Self {
         let features = |format: wgpu::TextureFormat| {
             if device_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
                 adapter.get_texture_format_features(format)
@@ -1161,6 +1196,7 @@ impl NormFormatCaps {
                     .contains(U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST | U::RENDER_ATTACHMENT)
                     && f.flags.contains(Flags::FILTERABLE | Flags::BLENDABLE)
             },
+            alpha_swizzle,
         }
     }
 }
@@ -1305,6 +1341,12 @@ pub fn texture_storage(t: &owned::Texture, samples: u32, caps: &NormFormatCaps) 
             stored(wgpu::TextureFormat::Rg11b10Ufloat, 4)
         }
         4 => stored(wgpu::TextureFormat::Rgba16Float, 8),
+        texture_format::ALPHA8 if !t.render_target && !t.random_write && caps.alpha_swizzle => {
+            match norm_format(texture_format::R8_UNORM, caps, false, false, 1) {
+                Ok(format) => stored(format, 1),
+                Err(why) => rgba8(FormatFallback::Unsupported(why)),
+            }
+        }
         texture_format::RG16_UNORM..=texture_format::R16_UNORM
         | texture_format::R8_SNORM..=texture_format::RGBA8_SNORM
         | texture_format::R16_SNORM..=texture_format::RGB16_SNORM
@@ -2023,10 +2065,14 @@ pub fn upload_texture_with_packed(
             } else {
                 None
             };
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: view_dimension,
-                ..Default::default()
-            });
+            let view = create_sampled_view(
+                &texture,
+                wgpu::TextureViewDescriptor {
+                    dimension: view_dimension,
+                    ..Default::default()
+                },
+                !depth_only && t.format == texture_format::ALPHA8,
+            );
             let srgb_view = (color && !depth_only).then(|| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(srgb_format),
@@ -2349,8 +2395,9 @@ pub fn upload_texture_with_packed(
                 offset += len;
                 let converted;
                 let bytes: &[u8] = match t.format {
-                    // Alpha8 samples as (0, 0, 0, a), like Unity's.
-                    3 => {
+                    // Alpha8 keeps 1-byte R8Unorm storage (sampled as (0, 0, 0, a) via view
+                    // swizzle); expand to RGBA8 only when falling back without R8/swizzle support.
+                    texture_format::ALPHA8 if format == wgpu::TextureFormat::Rgba8Unorm => {
                         converted = src.iter().flat_map(|&a| [0, 0, 0, a]).collect::<Vec<u8>>();
                         &converted
                     }
@@ -2737,6 +2784,7 @@ mod tests {
             rg16snorm: full(),
             rgba16snorm: full(),
             packed_integer_storage: true,
+            alpha_swizzle: true,
         }
     }
 
@@ -3251,6 +3299,38 @@ mod tests {
             );
             assert!(matches!(s.fallback, Some(FormatFallback::Unsupported(_))));
         }
+    }
+
+    #[test]
+    fn alpha8_uses_single_channel_r8_when_swizzle_and_r8_supported() {
+        let caps = full_caps();
+        let s = stored(texture_format::ALPHA8, false, false, 1, &caps);
+        assert_eq!(
+            (s.format, s.bytes_per_pixel),
+            (wgpu::TextureFormat::R8Unorm, 1)
+        );
+        assert!(s.fallback.is_none());
+
+        let no_swizzle = NormFormatCaps {
+            alpha_swizzle: false,
+            ..caps
+        };
+        let fallback_swizzle = stored(texture_format::ALPHA8, false, false, 1, &no_swizzle);
+        assert_eq!(
+            (fallback_swizzle.format, fallback_swizzle.bytes_per_pixel),
+            (wgpu::TextureFormat::Rgba8Unorm, 4)
+        );
+
+        let no_r8 = NormFormatCaps { r8: None, ..caps };
+        let fallback_r8 = stored(texture_format::ALPHA8, false, false, 1, &no_r8);
+        assert_eq!(
+            (fallback_r8.format, fallback_r8.bytes_per_pixel),
+            (wgpu::TextureFormat::Rgba8Unorm, 4)
+        );
+        assert!(matches!(
+            fallback_r8.fallback,
+            Some(FormatFallback::Unsupported(_))
+        ));
     }
 
     #[test]
