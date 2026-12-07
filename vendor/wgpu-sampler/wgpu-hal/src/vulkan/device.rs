@@ -977,6 +977,20 @@ impl super::Device {
             .as_any()
             .downcast_ref::<super::PipelineLayout>()
             .expect("pipeline layout is not a Vulkan pipeline layout");
+        if native.geometry.is_some() && !self.shared.private_caps.geometry_shader {
+            return Err(crate::PipelineError::Linkage(
+                wgt::ShaderStages::VERTEX,
+                "Vulkan device does not support geometryShader".into(),
+            ));
+        }
+        if (native.hull.is_some() || native.domain.is_some() || native.patch_control_points > 0)
+            && !self.shared.private_caps.tessellation_shader
+        {
+            return Err(crate::PipelineError::Linkage(
+                wgt::ShaderStages::VERTEX,
+                "Vulkan device does not support tessellationShader".into(),
+            ));
+        }
         let dynamic_states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,

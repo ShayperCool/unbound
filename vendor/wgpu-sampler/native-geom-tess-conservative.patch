@@ -996,10 +996,10 @@ index f3e19462f8..73b83dc051 100644
          let capabilities = crate::Capabilities {
              limits: phd_capabilities.to_wgpu_limits(),
 diff --git a/wgpu-hal/src/vulkan/device.rs b/wgpu-hal/src/vulkan/device.rs
-index 2147ff69b6..5b46fd600f 100644
+index 2147ff69b6..6c5044b201 100644
 --- a/wgpu-hal/src/vulkan/device.rs
 +++ b/wgpu-hal/src/vulkan/device.rs
-@@ -951,6 +951,369 @@ impl super::Device {
+@@ -951,6 +951,383 @@ impl super::Device {
          })
      }
  
@@ -1029,6 +1029,20 @@ index 2147ff69b6..5b46fd600f 100644
 +            .as_any()
 +            .downcast_ref::<super::PipelineLayout>()
 +            .expect("pipeline layout is not a Vulkan pipeline layout");
++        if native.geometry.is_some() && !self.shared.private_caps.geometry_shader {
++            return Err(crate::PipelineError::Linkage(
++                wgt::ShaderStages::VERTEX,
++                "Vulkan device does not support geometryShader".into(),
++            ));
++        }
++        if (native.hull.is_some() || native.domain.is_some() || native.patch_control_points > 0)
++            && !self.shared.private_caps.tessellation_shader
++        {
++            return Err(crate::PipelineError::Linkage(
++                wgt::ShaderStages::VERTEX,
++                "Vulkan device does not support tessellationShader".into(),
++            ));
++        }
 +        let dynamic_states = [
 +            vk::DynamicState::VIEWPORT,
 +            vk::DynamicState::SCISSOR,
@@ -1369,7 +1383,7 @@ index 2147ff69b6..5b46fd600f 100644
      /// Predict whether a proposed allocation will result in an OOM condition.
      ///
      /// If so, returns `Err(crate::DeviceError::OutOfMemory)`. If not, returns
-@@ -1523,11 +1886,24 @@ impl crate::Device for super::Device {
+@@ -1523,11 +1900,24 @@ impl crate::Device for super::Device {
              match entry.ty {
                  wgt::BindingType::ExternalTexture => unimplemented!(),
                  _ => {
@@ -1411,7 +1425,7 @@ index 96aa3fc6da..68329baf47 100644
  
  bitflags::bitflags!(
 diff --git a/wgpu/src/api/device.rs b/wgpu/src/api/device.rs
-index 6a9bedffdb..b3da51f457 100644
+index 6a9bedffdb..25f343e5f4 100644
 --- a/wgpu/src/api/device.rs
 +++ b/wgpu/src/api/device.rs
 @@ -575,6 +575,26 @@ impl Device {
@@ -1441,7 +1455,7 @@ index 6a9bedffdb..b3da51f457 100644
      /// Creates a Metal texture with a native 16-bit packed pixel format while keeping a 2-byte
      /// logical `Rg8Unorm` format in `wgpu-core`. Returns `None` on non-Core backends.
      #[cfg(wgpu_core)]
-@@ -623,6 +643,23 @@ impl Device {
+@@ -623,6 +643,36 @@ impl Device {
          None
      }
  
@@ -1455,6 +1469,19 @@ index 6a9bedffdb..b3da51f457 100644
 +        native_stages: &crate::NativeGraphicsStages,
 +    ) -> Option<RenderPipeline> {
 +        if let Some(device) = self.inner.as_core_opt() {
++            let needs_geom = native_stages.geometry.is_some();
++            let needs_tess = native_stages.hull.is_some()
++                || native_stages.domain.is_some()
++                || native_stages.patch_control_points > 0;
++            if (needs_geom && !device.supports_native_geometry_shaders())
++                || (needs_tess && !device.supports_native_tessellation_shaders())
++                || (!needs_geom
++                    && !needs_tess
++                    && !device.supports_native_geometry_shaders()
++                    && !device.supports_native_tessellation_shaders())
++            {
++                return None;
++            }
 +            return Some(RenderPipeline {
 +                inner: device.create_render_pipeline_native_stages(desc, native_stages),
 +            });

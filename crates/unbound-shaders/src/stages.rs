@@ -39,8 +39,21 @@ const OP_TYPE_STRUCT: u32 = 30;
 const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT: u32 = 43;
 const OP_VARIABLE: u32 = 59;
+const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+const OP_LOAD: u32 = 61;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
+const OP_SAMPLED_IMAGE: u32 = 86;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
+const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
+const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
+const OP_IMAGE_DREF_GATHER: u32 = 97;
+const OP_IMAGE_READ: u32 = 98;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 308;
+const OP_IMAGE_SPARSE_DREF_GATHER: u32 = 315;
+const OP_IMAGE_SPARSE_READ: u32 = 320;
 const OP_DECORATE_STRING: u32 = 5632;
 const OP_MEMBER_DECORATE_STRING: u32 = 5633;
 
@@ -60,6 +73,7 @@ const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
 const DEC_PATCH: u32 = 15;
 const DEC_NON_WRITABLE: u32 = 24;
+const DEC_NON_READABLE: u32 = 25;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -79,10 +93,22 @@ const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
 const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_POINT_MODE: u32 = 10;
+const EXEC_MODE_INPUT_POINTS: u32 = 19;
+const EXEC_MODE_INPUT_LINES: u32 = 20;
+const EXEC_MODE_INPUT_LINES_ADJACENCY: u32 = 21;
 const EXEC_MODE_TRIANGLES: u32 = 22;
+const EXEC_MODE_INPUT_TRIANGLES_ADJACENCY: u32 = 23;
 const EXEC_MODE_QUADS: u32 = 24;
 const EXEC_MODE_ISOLINES: u32 = 25;
 const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+
+/// Input primitive topology class declared by a geometry shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeometryInput {
+    Points,
+    Lines,
+    Triangles,
+}
 
 fn is_tess_eval_exec_mode(mode: u32) -> bool {
     matches!(
@@ -121,6 +147,10 @@ pub struct NativeStages {
     /// Input patch control point count when tessellation stages (`hull` + `domain`) are active;
     /// 0 for non-tessellated pipelines.
     pub patch_control_points: u32,
+    /// Input primitive class declared by the geometry stage (when present), used to constrain
+    /// `ShaderVariantCollection.WarmUp` to compatible input-assembly topologies.
+    #[serde(default)]
+    pub geometry_input: Option<GeometryInput>,
     /// OpenGL-only: `(tex_group, tex_binding, samp_group, samp_binding)` pairs used to populate
     /// `sampler_map[tex_slot] = Some(samp_slot)`.
     #[serde(default)]
@@ -206,7 +236,10 @@ struct ParsedStage {
     block_structs: HashSet<u32>,
     buffer_block_structs: HashSet<u32>,
     non_writable: HashSet<u32>,
+    non_readable: HashSet<u32>,
     member_non_writable: HashSet<(u32, u32)>,
+    image_read_vars: HashSet<u32>,
+    dref_vars: HashSet<u32>,
     builtins: HashMap<u32, u32>,
     member_builtins: HashMap<(u32, u32), u32>,
     patches: HashSet<u32>,
@@ -223,8 +256,8 @@ struct ParsedStage {
     new_locations: HashMap<u32, u32>,
     new_builtins: HashMap<u32, u32>,
     add_flat: HashSet<u32>,
-    /// Top-level UBO block struct_id -> byte offset delta to add to every direct member Offset.
-    struct_offset_delta: HashMap<u32, u32>,
+    /// Rewritten byte offset for each `(struct_id, member_idx)` in top-level UBO blocks.
+    member_new_offsets: HashMap<(u32, u32), u32>,
     /// Resource variable id -> (group, binding).
     resource_bindings: HashMap<u32, (u32, u32)>,
 }
@@ -251,7 +284,10 @@ impl ParsedStage {
             block_structs: HashSet::new(),
             buffer_block_structs: HashSet::new(),
             non_writable: HashSet::new(),
+            non_readable: HashSet::new(),
             member_non_writable: HashSet::new(),
+            image_read_vars: HashSet::new(),
+            dref_vars: HashSet::new(),
             builtins: HashMap::new(),
             member_builtins: HashMap::new(),
             patches: HashSet::new(),
@@ -267,9 +303,11 @@ impl ParsedStage {
             new_locations: HashMap::new(),
             new_builtins: HashMap::new(),
             add_flat: HashSet::new(),
-            struct_offset_delta: HashMap::new(),
+            member_new_offsets: HashMap::new(),
             resource_bindings: HashMap::new(),
         };
+        let mut load_src: HashMap<u32, u32> = HashMap::new();
+        let mut sampled_img: HashMap<u32, (u32, u32)> = HashMap::new();
         for &(at, count) in &list {
             let inst = &words[at..at + count];
             let op = inst[0] & 0xffff;
@@ -303,6 +341,9 @@ impl ParsedStage {
                     }
                     DEC_NON_WRITABLE => {
                         s.non_writable.insert(inst[1]);
+                    }
+                    DEC_NON_READABLE => {
+                        s.non_readable.insert(inst[1]);
                     }
                     DEC_PATCH => {
                         s.patches.insert(inst[1]);
@@ -418,6 +459,38 @@ impl ParsedStage {
                 }
                 OP_VARIABLE if count >= 4 => {
                     s.variables.push((inst[2], inst[1], inst[3]));
+                }
+                OP_LOAD if count >= 4 => {
+                    load_src.insert(inst[2], inst[3]);
+                }
+                OP_SAMPLED_IMAGE if count >= 5 => {
+                    sampled_img.insert(inst[2], (inst[3], inst[4]));
+                }
+                OP_IMAGE_READ | OP_IMAGE_SPARSE_READ if count >= 4 => {
+                    let var = load_src.get(&inst[3]).copied().unwrap_or(inst[3]);
+                    s.image_read_vars.insert(var);
+                }
+                OP_IMAGE_TEXEL_POINTER if count >= 4 => {
+                    s.image_read_vars.insert(inst[3]);
+                }
+                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+                | OP_IMAGE_DREF_GATHER
+                | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+                | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+                | OP_IMAGE_SPARSE_DREF_GATHER
+                    if count >= 4 =>
+                {
+                    if let Some(&(img_val, samp_val)) = sampled_img.get(&inst[3]) {
+                        let img_var = load_src.get(&img_val).copied().unwrap_or(img_val);
+                        let samp_var = load_src.get(&samp_val).copied().unwrap_or(samp_val);
+                        s.dref_vars.insert(img_var);
+                        s.dref_vars.insert(samp_var);
+                    } else if let Some(&var) = load_src.get(&inst[3]) {
+                        s.dref_vars.insert(var);
+                    }
                 }
                 _ => {}
             }
@@ -756,11 +829,10 @@ impl ParsedStage {
             if op == OP_MEMBER_DECORATE
                 && count >= 5
                 && inst[3] == DEC_OFFSET
-                && let Some(&delta) = self.struct_offset_delta.get(&inst[1])
-                && delta != 0
+                && let Some(&new_off) = self.member_new_offsets.get(&(inst[1], inst[2]))
             {
                 let mut patched = inst.to_vec();
-                patched[4] += delta;
+                patched[4] = new_off;
                 out.extend_from_slice(&patched);
                 continue;
             }
@@ -899,11 +971,21 @@ fn slot_property(name: &str, is_sampler: bool) -> Option<String> {
 /// Parses HLSL hull shader tessellation attributes (`[domain(...)]`, `[partitioning(...)]`,
 /// `[outputtopology(...)]`) into SPIR-V `OpExecutionMode` values for the domain shader.
 fn parse_hull_tess_modes(source: &str) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let bytes = source.as_bytes();
     let find_attr = |attr: &str| -> Option<String> {
         let mut pos = 0;
         while let Some(rel) = source[pos..].find(attr) {
-            let start = pos + rel + attr.len();
+            let attr_start = pos + rel;
+            let start = attr_start + attr.len();
             pos = start;
+            // Require an HLSL attribute bracket `[` immediately before `attr` (modulo whitespace).
+            let mut b = attr_start;
+            while b > 0 && bytes[b - 1].is_ascii_whitespace() {
+                b -= 1;
+            }
+            if b == 0 || bytes[b - 1] != b'[' {
+                continue;
+            }
             let rest = source[start..].trim_start();
             let Some(rest) = rest.strip_prefix('(') else {
                 continue;
@@ -940,40 +1022,48 @@ fn parse_hull_tess_modes(source: &str) -> (Option<u32>, Option<u32>, Option<u32>
 }
 
 fn storage_format_name(spv_fmt: u32) -> &'static str {
-    // SPIR-V ImageFormat
+    // SPIR-V ImageFormat -> PascalCase Naga/wgpu StorageFormat name (matches compute::wgpu_storage_format).
     match spv_fmt {
-        1 => "rgba32f",
-        2 => "rgba16f",
-        3 => "r32f",
-        4 => "rgba8",
-        5 => "rgba8snorm",
-        6 => "rg32f",
-        7 => "rg16f",
-        9 => "r16f",
-        10 => "rgba16",
-        12 => "rg16",
-        13 => "rg8",
-        14 => "r16",
-        15 => "r8",
-        21 => "rgba32i",
-        22 => "rgba16i",
-        23 => "rgba8i",
-        24 => "r32i",
-        25 => "rg32i",
-        26 => "rg16i",
-        27 => "rg8i",
-        28 => "r16i",
-        29 => "r8i",
-        30 => "rgba32ui",
-        31 => "rgba16ui",
-        32 => "rgba8ui",
-        33 => "r32ui",
-        35 => "rg32ui",
-        36 => "rg16ui",
-        37 => "rg8ui",
-        38 => "r16ui",
-        39 => "r8ui",
-        _ => "rgba8",
+        1 => "Rgba32Float",
+        2 => "Rgba16Float",
+        3 => "R32Float",
+        4 => "Rgba8Unorm",
+        5 => "Rgba8Snorm",
+        6 => "Rg32Float",
+        7 => "Rg16Float",
+        8 => "Rg11b10Ufloat",
+        9 => "R16Float",
+        10 => "Rgba16Unorm",
+        11 => "Rgb10a2Unorm",
+        12 => "Rg16Unorm",
+        13 => "Rg8Unorm",
+        14 => "R16Unorm",
+        15 => "R8Unorm",
+        16 => "Rgba16Snorm",
+        17 => "Rg16Snorm",
+        18 => "Rg8Snorm",
+        19 => "R16Snorm",
+        20 => "R8Snorm",
+        21 => "Rgba32Sint",
+        22 => "Rgba16Sint",
+        23 => "Rgba8Sint",
+        24 => "R32Sint",
+        25 => "Rg32Sint",
+        26 => "Rg16Sint",
+        27 => "Rg8Sint",
+        28 => "R16Sint",
+        29 => "R8Sint",
+        30 => "Rgba32Uint",
+        31 => "Rgba16Uint",
+        32 => "Rgba8Uint",
+        33 => "R32Uint",
+        34 => "Rgb10a2Uint",
+        35 => "Rg32Uint",
+        36 => "Rg16Uint",
+        37 => "Rg8Uint",
+        38 => "R16Uint",
+        39 => "R8Uint",
+        _ => "Rgba8Unorm",
     }
 }
 
@@ -1085,7 +1175,7 @@ pub(crate) fn fit_stages(
                     | EXEC_MODE_SPACING_FRACTIONAL_ODD
             )
         });
-        let has_winding = ds.exec_modes.iter().any(|&m| {
+        let ds_winding = ds.exec_modes.iter().copied().find(|&m| {
             matches!(
                 m,
                 EXEC_MODE_VERTEX_ORDER_CW | EXEC_MODE_VERTEX_ORDER_CCW | EXEC_MODE_POINT_MODE
@@ -1125,16 +1215,30 @@ pub(crate) fn fit_stages(
                 other => other,
             }
         };
-        if let Some(m) = hs_winding {
-            ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CW);
-            ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CCW);
-            ds.strip_exec_modes.insert(EXEC_MODE_POINT_MODE);
-            ds.add_exec_modes.push(map_winding(m));
-        } else if !has_winding {
-            ds.add_exec_modes
-                .push(map_winding(EXEC_MODE_VERTEX_ORDER_CW));
-        }
+        let effective_winding = hs_winding
+            .or(ds_winding)
+            .unwrap_or(EXEC_MODE_VERTEX_ORDER_CW);
+        ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CW);
+        ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CCW);
+        ds.strip_exec_modes.insert(EXEC_MODE_POINT_MODE);
+        ds.add_exec_modes.push(map_winding(effective_winding));
     }
+
+    let geometry_input = stages
+        .iter()
+        .find(|s| s.kind == StageKind::Geometry)
+        .and_then(|gs| {
+            gs.exec_modes.iter().find_map(|&m| match m {
+                EXEC_MODE_INPUT_POINTS => Some(GeometryInput::Points),
+                EXEC_MODE_INPUT_LINES | EXEC_MODE_INPUT_LINES_ADJACENCY => {
+                    Some(GeometryInput::Lines)
+                }
+                EXEC_MODE_TRIANGLES | EXEC_MODE_INPUT_TRIANGLES_ADJACENCY => {
+                    Some(GeometryInput::Triangles)
+                }
+                _ => None,
+            })
+        });
 
     let patch_control_points = if let Some(hs) = stages.iter().find(|s| s.kind == StageKind::Hull) {
         hull_source
@@ -1271,7 +1375,6 @@ pub(crate) fn fit_stages(
     // 4) Fragment outputs.
     let mut native_fragment_outputs: u8 = 0;
     let mut native_fragment_output_kinds: Vec<(u32, Scalar)> = Vec::new();
-    let mut native_writes_depth = false;
     {
         let fs = stages.last_mut().unwrap();
         let vars: Vec<_> = fs.variables.clone();
@@ -1280,7 +1383,6 @@ pub(crate) fn fit_stages(
                 continue;
             }
             if fs.builtins.get(&id) == Some(&BUILTIN_FRAG_DEPTH) {
-                native_writes_depth = true;
                 continue;
             }
             if fs.is_builtin_var(id, ptr) {
@@ -1289,7 +1391,6 @@ pub(crate) fn fit_stages(
             let sem = fs.semantics.get(&id).map(String::as_str).unwrap_or("");
             if matches!(sem, "DEPTH" | "DEPTH0" | "SV_DEPTH") {
                 fs.new_builtins.insert(id, BUILTIN_FRAG_DEPTH);
-                native_writes_depth = true;
                 continue;
             }
             let target_idx = sem
@@ -1315,19 +1416,28 @@ pub(crate) fn fit_stages(
 
     // 5) Uniform buffers across all stages (packed into group 0 bindings 0, 2, 3, ...).
     // Binding 1 in group 0 is reserved for `_UnboundDraw`.
-    let mut uniforms: Vec<Uniform> = Vec::new();
-    let mut blocks: Vec<BlockRange> = Vec::new();
-    let mut uniform_bindings: Vec<UniformBinding> = Vec::new();
-    let mut cur_binding_idx: u32 = 0; // logical index: 0 -> binding 0, k>=1 -> binding k+1
-    let mut cur_binding_start: u32 = 0;
-    let mut cur_offset: u32 = 0;
-    // Deduplicate identical (block_name, member_signatures) across stages.
-    type BlockSig = (String, Vec<(String, u32, u32)>);
-    let mut seen_blocks: HashMap<BlockSig, (u32, u32)> = HashMap::new(); // sig -> (group0_binding, delta_in_binding)
-
-    for stage in &mut stages {
-        let vars: Vec<_> = stage.variables.clone();
-        for (var_id, ptr_ty, sc) in vars {
+    // Merge blocks sharing a name (especially `$Globals`) across stages so every uniform name
+    // appears once at a single shared offset, rewriting per-member `OpMemberDecorate Offset` in
+    // every stage's SPIR-V.
+    #[derive(Clone)]
+    struct StageBlockOcc {
+        stage_idx: usize,
+        var_id: u32,
+        struct_id: u32,
+        members: Vec<StageMember>,
+    }
+    #[derive(Clone)]
+    struct StageMember {
+        member_idx: u32,
+        name: Option<String>,
+        orig_offset: u32,
+        size: u32,
+        desc: Option<(Scalar, u32, u32, u32, u32)>,
+    }
+    let mut block_order: Vec<String> = Vec::new();
+    let mut blocks_by_name: HashMap<String, Vec<StageBlockOcc>> = HashMap::new();
+    for (stage_idx, stage) in stages.iter().enumerate() {
+        for &(var_id, ptr_ty, sc) in &stage.variables {
             if sc != SC_UNIFORM {
                 continue;
             }
@@ -1339,7 +1449,7 @@ pub(crate) fn fit_stages(
             {
                 continue;
             }
-            let Some(SpvType::Struct { members }) = stage.types.get(&struct_id).cloned() else {
+            let Some(SpvType::Struct { members }) = stage.types.get(&struct_id) else {
                 continue;
             };
             let raw_name = stage
@@ -1353,94 +1463,210 @@ pub(crate) fn fit_stages(
             } else {
                 raw_name
             };
-            let mut sig_members = Vec::with_capacity(members.len());
-            let mut block_size = 0u32;
+            let mut stage_members = Vec::with_capacity(members.len());
             for (m_idx, &m_ty) in members.iter().enumerate() {
-                let m_name = stage
+                let name = stage
                     .member_names
                     .get(&(struct_id, m_idx as u32))
-                    .cloned()
-                    .unwrap_or_default();
-                let m_off = stage
+                    .filter(|n| !n.is_empty())
+                    .cloned();
+                let orig_offset = stage
                     .member_offsets
                     .get(&(struct_id, m_idx as u32))
                     .copied()
                     .unwrap_or(0);
-                let m_sz = stage
-                    .describe_uniform_type(m_ty, struct_id, m_idx as u32)
+                let described = stage.describe_uniform_type(m_ty, struct_id, m_idx as u32);
+                let size = described
                     .map(|x| x.5)
                     .unwrap_or_else(|| stage.type_byte_size(m_ty));
-                block_size = block_size.max(m_off + m_sz);
-                sig_members.push((m_name, m_off, m_sz));
-            }
-            block_size = block_size.max(16).div_ceil(16) * 16;
-            let sig = (block_name.clone(), sig_members);
-            if let Some(&(g0_binding, delta)) = seen_blocks.get(&sig) {
-                stage.resource_bindings.insert(var_id, (0, g0_binding));
-                if delta != 0 {
-                    stage.struct_offset_delta.insert(struct_id, delta);
-                }
-                continue;
-            }
-
-            if cur_offset - cur_binding_start + block_size > UNIFORM_BINDING_BYTES
-                && cur_offset > cur_binding_start
-            {
-                let size = (cur_offset - cur_binding_start).div_ceil(16) * 16;
-                uniform_bindings.push(UniformBinding {
-                    offset: cur_binding_start,
+                let desc = described.map(|(s, r, c, cnt, st, _)| (s, r, c, cnt, st));
+                stage_members.push(StageMember {
+                    member_idx: m_idx as u32,
+                    name,
+                    orig_offset,
                     size,
+                    desc,
                 });
-                cur_offset = cur_offset.div_ceil(UNIFORM_BINDING_ALIGN) * UNIFORM_BINDING_ALIGN;
-                cur_binding_start = cur_offset;
-                cur_binding_idx += 1;
             }
+            if !blocks_by_name.contains_key(&block_name) {
+                block_order.push(block_name.clone());
+            }
+            blocks_by_name
+                .entry(block_name)
+                .or_default()
+                .push(StageBlockOcc {
+                    stage_idx,
+                    var_id,
+                    struct_id,
+                    members: stage_members,
+                });
+        }
+    }
 
-            let g0_binding = if cur_binding_idx == 0 {
-                0
-            } else {
-                cur_binding_idx + 1
-            };
-            let block_global_offset = cur_offset;
-            let delta_in_binding = block_global_offset - cur_binding_start;
-            cur_offset += block_size;
+    let mut uniforms: Vec<Uniform> = Vec::new();
+    let mut blocks: Vec<BlockRange> = Vec::new();
+    let mut uniform_bindings: Vec<UniformBinding> = Vec::new();
+    let mut cur_binding_idx: u32 = 0; // logical index: 0 -> binding 0, k>=1 -> binding k+1
+    let mut cur_binding_start: u32 = 0;
+    let mut cur_offset: u32 = 0;
+    let mut emitted_uniform_names: HashSet<String> = HashSet::new();
 
-            blocks.push(BlockRange {
-                name: block_name,
-                offset: block_global_offset,
-                size: block_size,
-            });
-            for (m_idx, &m_ty) in members.iter().enumerate() {
-                let Some(m_name) = stage.member_names.get(&(struct_id, m_idx as u32)) else {
-                    continue;
-                };
-                let m_off = stage
-                    .member_offsets
-                    .get(&(struct_id, m_idx as u32))
-                    .copied()
-                    .unwrap_or(0);
-                if let Some((scalar, rows, columns, count, stride, _)) =
-                    stage.describe_uniform_type(m_ty, struct_id, m_idx as u32)
-                {
-                    uniforms.push(Uniform {
-                        name: m_name.clone(),
-                        offset: block_global_offset + m_off,
-                        scalar,
-                        rows,
-                        columns,
-                        count,
-                        stride,
-                        unread: false,
-                    });
+    for block_name in block_order {
+        let occs = blocks_by_name.remove(&block_name).unwrap_or_default();
+        if occs.is_empty() {
+            continue;
+        }
+        // Check if every stage occurrence agrees on original offsets (e.g., a named cbuffer used
+        // with `SetConstantBuffer`), with no conflicting offsets for the same name and no two
+        // distinct members overlapping in byte range.
+        let mut consistent_offsets = true;
+        let mut named_orig_offset: HashMap<String, (u32, u32)> = HashMap::new();
+        let mut ranges: Vec<(u32, u32, Option<String>)> = Vec::new();
+        'check: for occ in &occs {
+            for m in &occ.members {
+                if let Some(ref name) = m.name {
+                    if let Some(&(prev_off, prev_sz)) = named_orig_offset.get(name) {
+                        if prev_off != m.orig_offset || prev_sz != m.size {
+                            consistent_offsets = false;
+                            break 'check;
+                        }
+                        continue;
+                    }
+                    named_orig_offset.insert(name.clone(), (m.orig_offset, m.size));
+                } else if occs.len() > 1 {
+                    consistent_offsets = false;
+                    break 'check;
+                }
+                let start = m.orig_offset;
+                let end = start + m.size;
+                for &(r_start, r_end, ref r_name) in &ranges {
+                    if r_name != &m.name && start < r_end && r_start < end {
+                        consistent_offsets = false;
+                        break 'check;
+                    }
+                }
+                ranges.push((start, end, m.name.clone()));
+            }
+        }
+
+        // Compute each member's merged block-local offset.
+        // Key for named members: name; key for unnamed members: (occ_idx, member_idx).
+        let mut merged_named_offset: HashMap<String, u32> = HashMap::new();
+        let mut merged_unnamed_offset: HashMap<(usize, u32), u32> = HashMap::new();
+        let mut merged_uniforms: Vec<(String, u32, (Scalar, u32, u32, u32, u32))> = Vec::new();
+        let block_size: u32;
+
+        if consistent_offsets {
+            let mut max_end = 0u32;
+            for (occ_idx, occ) in occs.iter().enumerate() {
+                for m in &occ.members {
+                    max_end = max_end.max(m.orig_offset + m.size);
+                    if let Some(ref name) = m.name {
+                        if !merged_named_offset.contains_key(name) {
+                            merged_named_offset.insert(name.clone(), m.orig_offset);
+                            if let Some(desc) = m.desc {
+                                merged_uniforms.push((name.clone(), m.orig_offset, desc));
+                            }
+                        }
+                    } else {
+                        merged_unnamed_offset.insert((occ_idx, m.member_idx), m.orig_offset);
+                    }
                 }
             }
-            stage.resource_bindings.insert(var_id, (0, g0_binding));
-            if delta_in_binding != 0 {
-                stage
-                    .struct_offset_delta
-                    .insert(struct_id, delta_in_binding);
+            block_size = max_end.max(16).div_ceil(16) * 16;
+        } else {
+            // Merge distinct members sequentially at 16-byte-aligned offsets (valid std140 for
+            // every scalar, vector, matrix, array, and nested struct).
+            let mut named_max_size: HashMap<String, u32> = HashMap::new();
+            let mut named_desc: HashMap<String, (Scalar, u32, u32, u32, u32)> = HashMap::new();
+            let mut named_order: Vec<String> = Vec::new();
+            for occ in &occs {
+                for m in &occ.members {
+                    if let Some(ref name) = m.name {
+                        if !named_max_size.contains_key(name) {
+                            named_order.push(name.clone());
+                        }
+                        let entry = named_max_size.entry(name.clone()).or_insert(0);
+                        *entry = (*entry).max(m.size);
+                        if let Some(desc) = m.desc {
+                            named_desc.entry(name.clone()).or_insert(desc);
+                        }
+                    }
+                }
             }
-            seen_blocks.insert(sig, (g0_binding, delta_in_binding));
+            let mut cursor = 0u32;
+            for name in named_order {
+                let sz = named_max_size[&name];
+                merged_named_offset.insert(name.clone(), cursor);
+                if let Some(desc) = named_desc.get(&name).copied() {
+                    merged_uniforms.push((name, cursor, desc));
+                }
+                cursor += sz.max(4).div_ceil(16) * 16;
+            }
+            for (occ_idx, occ) in occs.iter().enumerate() {
+                for m in &occ.members {
+                    if m.name.is_none() {
+                        merged_unnamed_offset.insert((occ_idx, m.member_idx), cursor);
+                        cursor += m.size.max(4).div_ceil(16) * 16;
+                    }
+                }
+            }
+            block_size = cursor.max(16).div_ceil(16) * 16;
+        }
+
+        if cur_offset - cur_binding_start + block_size > UNIFORM_BINDING_BYTES
+            && cur_offset > cur_binding_start
+        {
+            let size = (cur_offset - cur_binding_start).div_ceil(16) * 16;
+            uniform_bindings.push(UniformBinding {
+                offset: cur_binding_start,
+                size,
+            });
+            cur_offset = cur_offset.div_ceil(UNIFORM_BINDING_ALIGN) * UNIFORM_BINDING_ALIGN;
+            cur_binding_start = cur_offset;
+            cur_binding_idx += 1;
+        }
+
+        let g0_binding = if cur_binding_idx == 0 {
+            0
+        } else {
+            cur_binding_idx + 1
+        };
+        let block_global_offset = cur_offset;
+        let delta_in_binding = block_global_offset - cur_binding_start;
+        cur_offset += block_size;
+
+        blocks.push(BlockRange {
+            name: block_name,
+            offset: block_global_offset,
+            size: block_size,
+        });
+        for (name, local_off, (scalar, rows, columns, count, stride)) in merged_uniforms {
+            if emitted_uniform_names.insert(name.clone()) {
+                uniforms.push(Uniform {
+                    name,
+                    offset: block_global_offset + local_off,
+                    scalar,
+                    rows,
+                    columns,
+                    count,
+                    stride,
+                    unread: false,
+                });
+            }
+        }
+        for (occ_idx, occ) in occs.iter().enumerate() {
+            let stage = &mut stages[occ.stage_idx];
+            stage.resource_bindings.insert(occ.var_id, (0, g0_binding));
+            for m in &occ.members {
+                let local_off = match &m.name {
+                    Some(name) => merged_named_offset[name],
+                    None => merged_unnamed_offset[&(occ_idx, m.member_idx)],
+                };
+                stage
+                    .member_new_offsets
+                    .insert((occ.struct_id, m.member_idx), delta_in_binding + local_off);
+            }
         }
     }
     if cur_offset > cur_binding_start {
@@ -1461,6 +1687,77 @@ pub(crate) fn fit_stages(
     let mut var_slot_keys: Vec<HashMap<u32, (SlotKey, bool)>> = vec![HashMap::new(); stages.len()];
     let mut var_buf_idx: Vec<HashMap<u32, u32>> = vec![HashMap::new(); stages.len()];
     let mut var_stex_idx: Vec<HashMap<u32, u32>> = vec![HashMap::new(); stages.len()];
+
+    // Pre-pass: collect sampled texture property names (with comparison vs non-comparison) and
+    // explicit RWTexture* UAV registers so samplers can distinguish inline samplers / comparison
+    // samplers and unnumbered buffers/RWTextures never collide on register numbers.
+    let mut image_props: HashSet<String> = HashSet::new();
+    let mut comparison_image_props: HashSet<String> = HashSet::new();
+    let mut non_comparison_image_props: HashSet<String> = HashSet::new();
+    let mut explicit_storage_texture_registers: HashSet<u32> = HashSet::new();
+    for stage in &stages {
+        for &(var_id, ptr_ty, sc) in &stage.variables {
+            if sc != SC_UNIFORM_CONSTANT {
+                continue;
+            }
+            let Some(ty_id) = stage.pointee(ptr_ty) else {
+                continue;
+            };
+            let var_name = stage.names.get(&var_id).cloned().unwrap_or_default();
+            match stage.types.get(&ty_id) {
+                Some(SpvType::Image { depth, sampled, .. }) => {
+                    if *sampled == 2 {
+                        if let Some(&reg) = uav_registers.get(&var_name) {
+                            explicit_storage_texture_registers.insert(reg);
+                        }
+                    } else {
+                        let prop =
+                            slot_property(&var_name, false).unwrap_or_else(|| var_name.clone());
+                        let is_cmp = *depth == 1 || stage.dref_vars.contains(&var_id);
+                        image_props.insert(prop.clone());
+                        if is_cmp {
+                            comparison_image_props.insert(prop);
+                        } else {
+                            non_comparison_image_props.insert(prop);
+                        }
+                    }
+                }
+                Some(SpvType::SampledImage { image_ty }) => {
+                    if let Some(SpvType::Image { depth, .. }) = stage.types.get(image_ty) {
+                        let stripped = var_name
+                            .strip_prefix("sampler")
+                            .filter(|s| !s.is_empty() && s.starts_with('_'))
+                            .unwrap_or(&var_name);
+                        let prop = stripped
+                            .strip_suffix(".t")
+                            .or_else(|| stripped.strip_suffix(".s"))
+                            .unwrap_or(stripped)
+                            .to_string();
+                        let is_cmp = *depth == 1 || stage.dref_vars.contains(&var_id);
+                        image_props.insert(prop.clone());
+                        if is_cmp {
+                            comparison_image_props.insert(prop);
+                        } else {
+                            non_comparison_image_props.insert(prop);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Collect buffers first so we can auto-assign unnumbered UAV registers after fragment outputs,
+    // matching `fit.rs`.
+    struct PendingStorageTex {
+        stage_idx: usize,
+        var_id: u32,
+        name: String,
+        dim: TextureDim,
+        spv_format: u32,
+        write_only: bool,
+    }
+    let mut pending_stex: Vec<PendingStorageTex> = Vec::new();
 
     for (s_idx, stage) in stages.iter().enumerate() {
         for &(var_id, ptr_ty, sc) in &stage.variables {
@@ -1519,39 +1816,27 @@ pub(crate) fn fit_stages(
                     format,
                 }) => {
                     if sampled == 2 {
-                        // Storage texture (RWTexture*)
                         let dimension = spv_texture_dim(&var_name, dim, arrayed)?;
-                        let register = uav_registers.get(&var_name).copied().unwrap_or(0);
-                        let fmt = uav_texture_formats
-                            .iter()
-                            .find(|(r, _)| *r == register)
-                            .map(|(_, f)| f.clone())
-                            .unwrap_or_else(|| storage_format_name(format).to_string());
-                        let write_only = false;
-                        let idx = match storage_textures.iter().position(|st| st.name == var_name) {
-                            Some(i) => i as u32,
-                            None => {
-                                let i = storage_textures.len() as u32;
-                                storage_textures.push(StorageTextureSlot {
-                                    name: var_name,
-                                    dim: dimension,
-                                    format: fmt,
-                                    write_only,
-                                    register,
-                                });
-                                i
-                            }
-                        };
-                        var_stex_idx[s_idx].insert(var_id, idx);
+                        let write_only = stage.non_readable.contains(&var_id)
+                            || !stage.image_read_vars.contains(&var_id);
+                        pending_stex.push(PendingStorageTex {
+                            stage_idx: s_idx,
+                            var_id,
+                            name: var_name,
+                            dim: dimension,
+                            spv_format: format,
+                            write_only,
+                        });
                         continue;
                     }
                     let prop = slot_property(&var_name, false).unwrap_or_else(|| var_name.clone());
-                    let key = (prop.clone(), depth == 1);
+                    let is_cmp = depth == 1 || stage.dref_vars.contains(&var_id);
+                    let key = (prop.clone(), is_cmp);
                     let dimension = spv_texture_dim(&prop, dim, arrayed)?;
                     let slot = tex_slots.entry(key.clone()).or_default();
                     slot.comparison = key.1;
                     slot.multisampled = ms != 0;
-                    slot.sample = if depth == 1 {
+                    slot.sample = if is_cmp {
                         SampleKind::Depth
                     } else {
                         match stage.types.get(&sampled_ty) {
@@ -1586,13 +1871,14 @@ pub(crate) fn fit_stages(
                         .or_else(|| stripped.strip_suffix(".s"))
                         .unwrap_or(stripped)
                         .to_string();
-                    let key = (prop.clone(), depth == 1);
+                    let is_cmp = depth == 1 || stage.dref_vars.contains(&var_id);
+                    let key = (prop.clone(), is_cmp);
                     let dimension = spv_texture_dim(&prop, dim, arrayed)?;
                     let slot = tex_slots.entry(key.clone()).or_default();
                     slot.comparison = key.1;
                     slot.multisampled = ms != 0;
                     slot.sampler = true;
-                    slot.sample = if depth == 1 {
+                    slot.sample = if is_cmp {
                         SampleKind::Depth
                     } else {
                         match stage.types.get(&sampled_ty) {
@@ -1611,13 +1897,24 @@ pub(crate) fn fit_stages(
                             "sampler `{var_name}` is neither a texture's nor an inline sampler state"
                         )
                     })?;
-                    let comparison = var_name.to_ascii_lowercase().contains("compare");
+                    let comparison = stage.dref_vars.contains(&var_id)
+                        || var_name.to_ascii_lowercase().contains("compare")
+                        || (comparison_image_props.contains(&property)
+                            && !non_comparison_image_props.contains(&property));
                     let key = (property.clone(), comparison);
                     let slot = tex_slots.entry(key.clone()).or_default();
                     slot.comparison = comparison;
                     slot.sampler = true;
+                    let read_inline = |n: &str| match named_samplers {
+                        Some(rule) if !rule.refuses_misspelt_inline => {
+                            InlineSampler::read_leniently(n)
+                        }
+                        _ => InlineSampler::from_name(n),
+                    };
                     if property == var_name {
-                        slot.inline = InlineSampler::from_name(&var_name);
+                        slot.inline = read_inline(&var_name);
+                    } else if !image_props.contains(&property) {
+                        slot.inline = read_inline(&property).or_else(|| read_inline(&var_name));
                     }
                     tex_names.insert(key.clone());
                     var_slot_keys[s_idx].insert(var_id, (key, true));
@@ -1625,6 +1922,70 @@ pub(crate) fn fit_stages(
                 _ => {}
             }
         }
+    }
+
+    // Auto-assign UAV registers for unnumbered writable buffers and storage textures starting
+    // past the fragment color targets, skipping explicit registers (matches `fit.rs`).
+    let mut next_uav_register = native_fragment_outputs.count_ones();
+    for k in 0..buffers.len() {
+        if buffers[k].read_only
+            || buffers[k].register.is_some()
+            || buffers[k].name.ends_with("@count")
+        {
+            continue;
+        }
+        while buffers
+            .iter()
+            .any(|b| b.register == Some(next_uav_register))
+            || explicit_storage_texture_registers.contains(&next_uav_register)
+        {
+            next_uav_register += 1;
+        }
+        buffers[k].register = Some(next_uav_register);
+        next_uav_register += 1;
+    }
+    for st in pending_stex {
+        let idx = match storage_textures.iter().position(|x| x.name == st.name) {
+            Some(i) => {
+                storage_textures[i].write_only &= st.write_only;
+                i as u32
+            }
+            None => {
+                let register = match uav_registers.get(&st.name).copied() {
+                    Some(r) => r,
+                    None => {
+                        while buffers
+                            .iter()
+                            .any(|b| b.register == Some(next_uav_register))
+                            || explicit_storage_texture_registers.contains(&next_uav_register)
+                            || storage_textures
+                                .iter()
+                                .any(|t| t.register == next_uav_register)
+                        {
+                            next_uav_register += 1;
+                        }
+                        let r = next_uav_register;
+                        next_uav_register += 1;
+                        r
+                    }
+                };
+                let fmt = uav_texture_formats
+                    .iter()
+                    .find(|(r, _)| *r == register)
+                    .map(|(_, f)| f.clone())
+                    .unwrap_or_else(|| storage_format_name(st.spv_format).to_string());
+                let i = storage_textures.len() as u32;
+                storage_textures.push(StorageTextureSlot {
+                    name: st.name,
+                    dim: st.dim,
+                    format: fmt,
+                    write_only: st.write_only,
+                    register,
+                });
+                i
+            }
+        };
+        var_stex_idx[st.stage_idx].insert(st.var_id, idx);
     }
 
     let main_key = (MAIN_TEXTURE.to_string(), false);
@@ -1704,6 +2065,7 @@ pub(crate) fn fit_stages(
         geometry: emitted_gs,
         fragment: emitted_fs.expect("fragment stage"),
         patch_control_points,
+        geometry_input,
         gl_sampler_pairs,
     };
 
@@ -1734,7 +2096,6 @@ pub(crate) fn fit_stages(
         native_stages: Some(native_stages),
         native_fragment_outputs,
         native_fragment_output_kinds,
-        native_writes_depth,
     })
 }
 
@@ -1832,6 +2193,16 @@ mod tests {
             assert!(compiled.uniforms.iter().any(|u| u.name == "_HalfSize"));
             assert!(compiled.uniforms.iter().any(|u| u.name == "_MVP"));
             assert!(compiled.textures.iter().any(|t| t == "_DataTex"));
+            let data_tex_idx = compiled
+                .textures
+                .iter()
+                .position(|t| t == "_DataTex")
+                .unwrap();
+            assert!(!compiled.texture_slots[data_tex_idx].comparison);
+            assert_eq!(
+                compiled.texture_slots[data_tex_idx].sample,
+                SampleKind::Float
+            );
             assert!(
                 compiled
                     .buffers
@@ -2033,5 +2404,203 @@ mod tests {
                     .any(|&m| is_tess_eval_exec_mode(m))
             );
         }
+    }
+
+    #[test]
+    fn merges_shared_stage_uniforms_inline_and_comparison_samplers_uavs_and_geom_input() {
+        let compiler = shaderc::Compiler::new().unwrap();
+        let compile =
+            |src: &str, kind: shaderc::ShaderKind, entry: &str, opengl: bool| -> Vec<u32> {
+                let mut o = shaderc::CompileOptions::new().unwrap();
+                o.set_source_language(shaderc::SourceLanguage::HLSL);
+                o.set_auto_bind_uniforms(true);
+                o.set_auto_map_locations(true);
+                o.set_hlsl_functionality1(true);
+                o.set_hlsl_io_mapping(true);
+                o.set_optimization_level(shaderc::OptimizationLevel::Zero);
+                if opengl {
+                    o.set_target_env(
+                        shaderc::TargetEnv::OpenGL,
+                        shaderc::EnvVersion::OpenGL4_5 as u32,
+                    );
+                    o.set_auto_combined_image_sampler(true);
+                } else {
+                    o.set_target_env(
+                        shaderc::TargetEnv::Vulkan,
+                        shaderc::EnvVersion::Vulkan1_1 as u32,
+                    );
+                }
+                compiler
+                    .compile_into_spirv(src, kind, "r.hlsl", entry, Some(&o))
+                    .unwrap()
+                    .as_binary()
+                    .to_vec()
+            };
+
+        // 1) Differing $Globals per stage sharing `_Color`, plus inline sampler, comparison
+        // sampler without "compare" in its name, write-only & read-write RWTexture2D, and
+        // unnumbered RWStructuredBuffer.
+        let src = r#"
+            float4 _VsOnly;
+            float4 _Color;
+            float4 _FsOnly;
+            Texture2D _Albedo;
+            SamplerState sampler_linear_clamp;
+            Texture2D _ShadowMap;
+            SamplerComparisonState sampler_ShadowMap;
+            RWStructuredBuffer<float4> _OutBuf;
+            RWTexture2D<float4> _OutWoTex;
+            RWTexture2D<float4> _OutRwTex;
+            struct v2g { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+            struct g2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+            v2g vert(float4 p : POSITION, float2 uv : TEXCOORD0) {
+                v2g o;
+                o.pos = p + _VsOnly + _Color;
+                o.uv = uv;
+                return o;
+            }
+            [maxvertexcount(3)]
+            void geom(line v2g input[2], inout TriangleStream<g2f> stream) {
+                for (int i = 0; i < 3; i++) {
+                    g2f o;
+                    o.pos = input[i % 2].pos;
+                    o.uv = input[i % 2].uv;
+                    o.col = _Color;
+                    stream.Append(o);
+                }
+            }
+            float4 frag(g2f i) : SV_Target {
+                float4 a = _Albedo.Sample(sampler_linear_clamp, i.uv);
+                float sh = _ShadowMap.SampleCmpLevelZero(sampler_ShadowMap, i.uv, 0.5);
+                _OutBuf[0] = i.col + _FsOnly;
+                _OutWoTex[int2(0, 0)] = a;
+                float4 prev = _OutRwTex[int2(0, 0)];
+                _OutRwTex[int2(0, 0)] = prev + _Color;
+                return (a * sh + _Color + _FsOnly);
+            }
+        "#;
+        let vs = compile(src, shaderc::ShaderKind::Vertex, "vert", false);
+        let gs = compile(src, shaderc::ShaderKind::Geometry, "geom", false);
+        let fs = compile(src, shaderc::ShaderKind::Fragment, "frag", false);
+        let compiled = fit_stages(
+            (&vs, "vert"),
+            None,
+            None,
+            Some((&gs, "geom")),
+            (&fs, "frag"),
+            &HashMap::new(),
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Shared `_Color` appears exactly once in `uniforms` and at the same UBO offset in VS, GS, FS.
+        let color_uniforms: Vec<_> = compiled
+            .uniforms
+            .iter()
+            .filter(|u| u.name == "_Color")
+            .collect();
+        assert_eq!(
+            color_uniforms.len(),
+            1,
+            "shared uniform must be deduplicated"
+        );
+        let expected_color_offset = color_uniforms[0].offset;
+        let ns = compiled.native_stages.as_ref().unwrap();
+        assert_eq!(ns.geometry_input, Some(GeometryInput::Lines));
+        for (kind, spv) in [
+            (StageKind::Vertex, &ns.vertex.words),
+            (StageKind::Geometry, &ns.geometry.as_ref().unwrap().words),
+            (StageKind::Fragment, &ns.fragment.words),
+        ] {
+            let parsed = ParsedStage::parse(kind, "ep".into(), spv.clone()).unwrap();
+            let member = parsed
+                .member_names
+                .iter()
+                .find(|&(_, name)| name == "_Color")
+                .map(|(&key, _)| key)
+                .expect("_Color member in stage UBO");
+            assert_eq!(
+                parsed.member_offsets.get(&member).copied(),
+                Some(expected_color_offset),
+                "stage {kind:?} must read `_Color` at the shared merged offset"
+            );
+        }
+
+        // Inline sampler `sampler_linear_clamp` resolves its inline state.
+        let inline_idx = compiled
+            .textures
+            .iter()
+            .position(|t| t == "_linear_clamp")
+            .expect("inline sampler slot");
+        let inline_slot = compiled.texture_slots[inline_idx];
+        assert!(inline_slot.sampler);
+        assert_eq!(
+            inline_slot.inline,
+            Some(InlineSampler {
+                filter: 1,
+                wrap: [1, 1, 1],
+                aniso: 1,
+            })
+        );
+
+        // `SamplerComparisonState sampler_ShadowMap` merges into ONE comparison slot with `_ShadowMap`.
+        let shadow_indices: Vec<_> = compiled
+            .textures
+            .iter()
+            .enumerate()
+            .filter(|&(_, t)| t == "_ShadowMap")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            shadow_indices.len(),
+            1,
+            "comparison image+sampler must share one slot"
+        );
+        let shadow_slot = compiled.texture_slots[shadow_indices[0]];
+        assert!(shadow_slot.comparison);
+        assert!(shadow_slot.sampler);
+        assert_eq!(shadow_slot.sample, SampleKind::Depth);
+
+        // UAVs: unnumbered buffer + two RWTextures auto-assign non-colliding registers >= 1,
+        // PascalCase storage format names, and accurate write_only detection.
+        assert_eq!(compiled.buffers.len(), 1);
+        assert_eq!(compiled.buffers[0].register, Some(1));
+        assert_eq!(compiled.storage_textures.len(), 2);
+        let wo = compiled
+            .storage_textures
+            .iter()
+            .find(|s| s.name == "_OutWoTex")
+            .unwrap();
+        let rw = compiled
+            .storage_textures
+            .iter()
+            .find(|s| s.name == "_OutRwTex")
+            .unwrap();
+        assert!(wo.write_only, "write-only RWTexture must be detected");
+        assert!(!rw.write_only, "read-write RWTexture must be detected");
+        assert_eq!(wo.format, "Rgba32Float");
+        assert_eq!(rw.format, "Rgba32Float");
+        assert_ne!(wo.register, rw.register);
+        assert!(wo.register >= 2 && rw.register >= 2);
+
+        // Bracket anchor in `parse_hull_tess_modes`: non-attribute identifiers do not falsely match.
+        let (d, sp, w) = parse_hull_tess_modes(
+            "float my_domain(string s) { return my_domain(\"quad\"); }\n\
+             [ domain(\"tri\") ] [outputtopology(\"triangle_ccw\")]",
+        );
+        assert_eq!(d, Some(EXEC_MODE_TRIANGLES));
+        assert_eq!(sp, None);
+        assert_eq!(w, Some(EXEC_MODE_VERTEX_ORDER_CCW));
+
+        // Storage format names match PascalCase wgpu StorageFormat names.
+        assert_eq!(storage_format_name(1), "Rgba32Float");
+        assert_eq!(storage_format_name(2), "Rgba16Float");
+        assert_eq!(storage_format_name(3), "R32Float");
+        assert_eq!(storage_format_name(4), "Rgba8Unorm");
+        assert_eq!(storage_format_name(8), "Rg11b10Ufloat");
+        assert_eq!(storage_format_name(11), "Rgb10a2Unorm");
+        assert_eq!(storage_format_name(33), "R32Uint");
     }
 }

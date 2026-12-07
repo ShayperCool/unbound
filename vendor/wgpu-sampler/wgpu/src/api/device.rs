@@ -653,6 +653,19 @@ impl Device {
         native_stages: &crate::NativeGraphicsStages,
     ) -> Option<RenderPipeline> {
         if let Some(device) = self.inner.as_core_opt() {
+            let needs_geom = native_stages.geometry.is_some();
+            let needs_tess = native_stages.hull.is_some()
+                || native_stages.domain.is_some()
+                || native_stages.patch_control_points > 0;
+            if (needs_geom && !device.supports_native_geometry_shaders())
+                || (needs_tess && !device.supports_native_tessellation_shaders())
+                || (!needs_geom
+                    && !needs_tess
+                    && !device.supports_native_geometry_shaders()
+                    && !device.supports_native_tessellation_shaders())
+            {
+                return None;
+            }
             return Some(RenderPipeline {
                 inner: device.create_render_pipeline_native_stages(desc, native_stages),
             });

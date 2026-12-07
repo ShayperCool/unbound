@@ -40,7 +40,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 80;
+pub const FORMAT_VERSION: u32 = 81;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -211,9 +211,6 @@ pub struct Compiled {
     /// Fragment color output scalar kinds by target location for native SPIR-V passes.
     #[serde(default)]
     pub native_fragment_output_kinds: Vec<(u32, Scalar)>,
-    /// Whether a native SPIR-V fragment stage writes `SV_Depth`.
-    #[serde(default)]
-    pub native_writes_depth: bool,
 }
 
 /// A buffer a program reads (or, in the fragment program, writes) by name.
@@ -1083,15 +1080,22 @@ impl ShaderCompiler {
             None => None,
         };
         let fragment = self.preprocess_stage(program, &fragment_defines, opengl_tex_macros)?;
-        let mut instanced_properties: Vec<_> = vertex
-            .instanced_properties
-            .union(&fragment.instanced_properties)
-            .cloned()
-            .collect();
+        let mut instanced_set = vertex.instanced_properties.clone();
+        for pp in [&hull_pp, &domain_pp, &geometry_pp].into_iter().flatten() {
+            instanced_set.extend(pp.instanced_properties.iter().cloned());
+        }
+        instanced_set.extend(fragment.instanced_properties.iter().cloned());
+        let mut instanced_properties: Vec<_> = instanced_set.into_iter().collect();
         instanced_properties.sort();
         let mesh_instance_stride = vertex
             .instanced_buffer_sizes
             .values()
+            .chain(
+                [&hull_pp, &domain_pp, &geometry_pp]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|pp| pp.instanced_buffer_sizes.values()),
+            )
             .chain(fragment.instanced_buffer_sizes.values())
             .try_fold(0u32, |max, size| {
                 size.map(|size| max.max(size.div_ceil(16) * 16))
@@ -1134,7 +1138,18 @@ impl ShaderCompiler {
             );
         }
 
-        let effective_uav_formats: Vec<(u32, String)> = if fragment_source.contains("RWTexture") {
+        let has_rw_texture = fragment_source.contains("RWTexture")
+            || vertex_source.contains("RWTexture")
+            || hull_pp
+                .as_ref()
+                .is_some_and(|p| p.text.contains("RWTexture"))
+            || domain_pp
+                .as_ref()
+                .is_some_and(|p| p.text.contains("RWTexture"))
+            || geometry_pp
+                .as_ref()
+                .is_some_and(|p| p.text.contains("RWTexture"));
+        let effective_uav_formats: Vec<(u32, String)> = if has_rw_texture {
             uav_formats.clone()
         } else {
             Vec::new()
@@ -1260,13 +1275,18 @@ impl ShaderCompiler {
                 &program.file,
                 opengl_spv,
             )?;
+            let mut all_uav_regs = uav_registers(&vertex_source);
+            for pp in [&hull_pp, &domain_pp, &geometry_pp].into_iter().flatten() {
+                all_uav_regs.extend(uav_registers(&pp.text));
+            }
+            all_uav_regs.extend(uav_registers(&fragment_source));
             stages::fit_stages(
                 (&vertex_spv, &vertex_entry),
                 hull_spv.as_ref().map(|(w, e, s)| (w.as_slice(), *e, *s)),
                 domain_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
                 geometry_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
                 (&fragment_spv, &fragment_entry),
-                &uav_registers(&fragment_source),
+                &all_uav_regs,
                 &effective_uav_formats,
                 self.settings.device.named_samplers(),
                 opengl_spv,

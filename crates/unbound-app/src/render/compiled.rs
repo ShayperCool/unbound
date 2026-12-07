@@ -1118,6 +1118,15 @@ impl CompiledPrograms {
             .map_or(0, |s| s.patch_control_points)
     }
 
+    /// Input primitive class declared by a geometry-shader program (`None` without a geometry stage).
+    pub fn geometry_input(&self, id: u32) -> Option<unbound_shaders::stages::GeometryInput> {
+        self.programs[id as usize]
+            .program
+            .native_stages
+            .as_ref()
+            .and_then(|s| s.geometry_input)
+    }
+
     /// Programs can prepare before their typed render targets are bound. Target-specific
     /// pipelines wait until a compatible attachment configuration is available.
     pub fn accepts_target(
@@ -2919,7 +2928,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let desktop = wgpu::Limits {
             max_uniform_buffer_binding_size: 65536,
@@ -3176,7 +3184,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         fill_over_block_matches(&program, "Bound", &BOUND);
     }
@@ -3238,7 +3245,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let tiles: Vec<u8> = (0..24)
             .flat_map(|i| (i as f32 + 0.5).to_le_bytes())
@@ -3616,7 +3622,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let size = |name: &str| (name == "_MainTex").then_some((64, 32));
         let globals_index = Default::default();
@@ -3919,7 +3924,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -4273,7 +4277,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -4569,7 +4572,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
 
         let plan: Vec<Source> = program
@@ -4980,7 +4982,6 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
-            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms

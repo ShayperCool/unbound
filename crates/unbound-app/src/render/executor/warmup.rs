@@ -102,12 +102,30 @@ impl UnityRenderer {
                         {
                             continue;
                         }
-                        for topology in [
-                            resources::Topology::Triangles,
-                            resources::Topology::Lines,
-                            resources::Topology::LineStrip,
-                            resources::Topology::Points,
-                        ] {
+                        let topologies: &[resources::Topology] =
+                            if self.compiled.patch_control_points(id) > 0 {
+                                &[resources::Topology::Triangles]
+                            } else {
+                                match self.compiled.geometry_input(id) {
+                                    Some(unbound_shaders::stages::GeometryInput::Points) => {
+                                        &[resources::Topology::Points]
+                                    }
+                                    Some(unbound_shaders::stages::GeometryInput::Lines) => &[
+                                        resources::Topology::Lines,
+                                        resources::Topology::LineStrip,
+                                    ],
+                                    Some(unbound_shaders::stages::GeometryInput::Triangles) => {
+                                        &[resources::Topology::Triangles]
+                                    }
+                                    None => &[
+                                        resources::Topology::Triangles,
+                                        resources::Topology::Lines,
+                                        resources::Topology::LineStrip,
+                                        resources::Topology::Points,
+                                    ],
+                                }
+                            };
+                        for &topology in topologies {
                             for mirrored in [false, true] {
                                 let (state, _) = self.draw_state(
                                     if errored {

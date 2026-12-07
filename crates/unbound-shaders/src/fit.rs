@@ -2563,7 +2563,6 @@ pub(crate) fn fit(
         native_stages: None,
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
-        native_writes_depth: false,
     })
 }
 
