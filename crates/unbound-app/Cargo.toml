@@ -31,7 +31,8 @@ bevy = { version = "0.20", default-features = false, features = [
 bevy_window = { version = "0.20", default-features = false, features = ["custom_cursor"] }
 bevy_winit = { version = "0.20", default-features = false, features = ["custom_cursor"] }
 bytemuck = { version = "1", features = ["derive"] }
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 unbound-assets.workspace = true
 unbound-project.workspace = true
@@ -46,11 +47,16 @@ ash = "0.38"
 khronos-egl = { version = "6", features = ["dynamic"] }
 libloading = "0.8"
 # Load libwayland-client when a Wayland session needs it instead of linking it, so the binary
-# also starts on X11-only and headless systems that lack the library (only adds a feature to
-# bevy's winit).
-winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
+# also starts on X11-only and headless systems that lack the library.
+winit = { version = "0.30", default-features = false, features = [
+    "x11",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
 # The Metal device's plugin interface (render/executor/plugins_metal.rs) and GPU frame timing
 # (render/executor/metal_timing.rs): the renderer's own Metal objects, as wgpu's Metal backend
 # has them.

@@ -1,12 +1,9 @@
 //! Remote play ([`unbound_remote::Session`]) in the windowed app: each presented frame goes to the
 //! session while someone watches, the viewers' input joins the window's, and the game's sound
 //! plays in the browser (the session is the audio output device).
+use crate::Vec2;
 use crate::input::{self, KeySet};
 use anyhow::Result;
-use bevy::{
-    prelude::*,
-    render::view::window::screenshot::{Screenshot, ScreenshotCaptured},
-};
 use std::{
     sync::{
         Arc,
@@ -106,7 +103,11 @@ pub type CaptureState = Arc<std::sync::Mutex<Option<Instant>>>;
 
 /// Captures the window's next presented image for the session, unless a capture is in flight. A
 /// capture that never completes (the window was not presented) is given up after a second.
-pub fn capture(commands: &mut Commands, session: &Arc<Session>, in_flight: &CaptureState) {
+pub fn capture(
+    captures: &crate::render::WindowCaptures,
+    session: &Arc<Session>,
+    in_flight: &CaptureState,
+) {
     if !session.watching() {
         return;
     }
@@ -119,39 +120,12 @@ pub fn capture(commands: &mut Commands, session: &Arc<Session>, in_flight: &Capt
     }
     let session = session.clone();
     let in_flight = in_flight.clone();
-    commands.spawn(Screenshot::primary_window()).observe(
-        move |captured: On<ScreenshotCaptured>| {
-            match rgba(&captured.image) {
-                Some((width, height, rgba)) => session.push_frame(width, height, rgba),
-                None => tracing::warn!(
-                    "remote: the window's image ({:?}) cannot be streamed",
-                    captured.image.texture_descriptor.format
-                ),
-            }
-            *in_flight.lock().unwrap() = None;
-        },
-    );
-}
-
-/// A captured window image as RGBA, top row first.
-fn rgba(image: &Image) -> Option<(u32, u32, Vec<u8>)> {
-    use bevy::render::render_resource::TextureFormat;
-    let data = image.data.as_ref()?;
-    let mut out = Vec::with_capacity(data.len());
-    match image.texture_descriptor.format {
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => {
-            for px in data.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
-            }
+    captures.request_rgba(move |captured| {
+        if let Some((width, height, rgba)) = captured {
+            session.push_frame(width, height, rgba);
         }
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
-            for px in data.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        _ => return None,
-    }
-    Some((image.width(), image.height(), out))
+        *in_flight.lock().unwrap() = None;
+    });
 }
 
 /// The session as the game's audio output: a thread renders the mix in 10 ms chunks at 48 kHz on

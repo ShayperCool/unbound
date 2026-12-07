@@ -1,6 +1,6 @@
 //! The renderer. The managed engine's rendering commands execute on the GPU as they are submitted
-//! (`executor`, on the game's thread, through `GpuBackend`); the window's render schedule
-//! (`UnityFrameGraph`) only shows the latest complete frame.
+//! (`executor`, on the render thread through `GpuBackend`); [`Presenter`] shows the latest
+//! complete frame on the `wgpu::Surface` owned by the `winit` window.
 pub mod compiled;
 pub mod device;
 pub mod dots;
@@ -14,15 +14,7 @@ pub mod pipelines;
 pub mod resources;
 
 use crate::backend::GpuBackend;
-use bevy::{
-    ecs::schedule::{ScheduleBuildSettings, ScheduleLabel},
-    prelude::*,
-    render::{
-        Render, RenderApp, RenderSystems,
-        renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        view::{ExtractedWindow, ViewTarget},
-    },
-};
+use anyhow::Context;
 use executor::{Presented, UnityRenderer};
 use pipelines::Pipelines;
 use std::{
@@ -30,18 +22,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The render schedule of the window's camera.
-#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct UnityFrameGraph;
+/// Vertical sync presentation policy for the window surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentMode {
+    AutoVsync,
+    AutoNoVsync,
+}
 
-pub struct UnityRenderPlugin {
-    pub backend: Arc<GpuBackend>,
-    /// Where `.shader` files are: Assets and package roots, then Unity's built-in shaders.
-    pub shader_roots: Vec<PathBuf>,
-    /// How shader programs compile (none: nothing draws).
-    pub shader_compiler: Option<unbound_shaders::Settings>,
-    /// Whether Metal 6000.0 native packed target and integer clear parity is enabled.
-    pub metal_packed_measured: bool,
+enum CaptureTarget {
+    Png {
+        path: PathBuf,
+        written: Box<dyn FnOnce() + Send>,
+    },
+    Rgba {
+        done: Box<dyn FnOnce(Option<(u32, u32, Vec<u8>)>) + Send>,
+    },
 }
 
 /// A capture of the window's image ([`WindowCaptures`]).
@@ -49,18 +44,15 @@ struct WindowCapture {
     /// The frame captured: the latest complete one when it was asked for (none before the
     /// first: the window then shows black).
     frame: Option<Presented>,
-    /// The PNG file written.
-    path: PathBuf,
-    /// Called once the file is written (or failed to be).
-    written: Box<dyn FnOnce() + Send>,
+    target: CaptureTarget,
 }
 
-/// Captures of the window's image the main world asks for: each is the latest complete frame
+/// Captures of the window's image asked for by the frame driver: each is the latest complete frame
 /// when it is asked for, as the window shows it (its size and image format, the fixed Game
 /// view's rectangle), drawn apart from the window. A window macOS reports covered gets no image
 /// of its own to read (no surface texture is acquired while it is occluded), so a capture of the
 /// window's own image would be black there.
-#[derive(Resource, Clone)]
+#[derive(Clone)]
 pub struct WindowCaptures {
     backend: Arc<GpuBackend>,
     pending: Arc<Mutex<Vec<WindowCapture>>>,
@@ -85,164 +77,337 @@ impl WindowCaptures {
         let frame = self.latest.lock().unwrap().clone();
         self.pending.lock().unwrap().push(WindowCapture {
             frame,
-            path,
-            written: Box::new(written),
+            target: CaptureTarget::Png {
+                path,
+                written: Box::new(written),
+            },
+        });
+    }
+
+    /// Asks for the image of the latest complete frame as top-row-first opaque RGBA8 bytes (for
+    /// remote streaming). Does not stall the game thread with a backend flush.
+    pub fn request_rgba(&self, done: impl FnOnce(Option<(u32, u32, Vec<u8>)>) + Send + 'static) {
+        let frame = self.latest.lock().unwrap().clone();
+        self.pending.lock().unwrap().push(WindowCapture {
+            frame,
+            target: CaptureTarget::Rgba {
+                done: Box::new(done),
+            },
         });
     }
 }
 
-/// Shows the latest complete frame on the window.
-#[derive(Resource)]
-struct Presenter {
-    device: RenderDevice,
-    queue: RenderQueue,
-    latest: Arc<Mutex<Option<Presented>>>,
+/// Installs [`UnityRenderer`] on `backend` using `resources`, publishing GPU capabilities and
+/// returning the shared latest-frame handle and [`WindowCaptures`] queue for [`Presenter`].
+pub fn install_renderer(
+    resources: &device::RenderResources,
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    metal_packed_measured: bool,
+) -> WindowCaptures {
+    let captures = WindowCaptures::new(backend.clone());
+    let resolver = backend.take_resolver(shader_roots);
+    unbound_runtime::state::set_gpu_bc7(
+        resources
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+    );
+    unbound_runtime::state::set_gpu_shader_caps(
+        resources.device.supports_native_geometry_shaders(),
+        resources.device.supports_native_tessellation_shaders(),
+        resources
+            .device
+            .features()
+            .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
+    );
+    resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
+        &resources.adapter,
+        resources.device.features(),
+        resources.device.supports_texture_view_swizzle(),
+    ));
+    let gfx_device = unbound_runtime::graphics_device::get();
+    let conventions = device::DeviceConventions::of(gfx_device).with_metal_measured(
+        gfx_device,
+        metal_packed_measured,
+        resources.device.supports_metal_packed_formats(),
+    );
+    let rendering_measured = backend.rendering_measured();
+    backend.install(UnityRenderer::new(
+        resources.adapter.clone(),
+        resources.device.clone(),
+        resources.queue.clone(),
+        resolver,
+        compiled::CompiledPrograms::new(shader_compiler),
+        captures.latest.clone(),
+        conventions,
+        rendering_measured,
+    ));
+    captures
+}
+
+/// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
+/// captures.
+pub struct Presenter {
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    view_format: wgpu::TextureFormat,
+    present_mode: PresentMode,
+    surface_dirty: bool,
+    /// On Wayland, windows must present at least once before they are shown.
+    needs_initial_present: bool,
+    captures: WindowCaptures,
     pipelines: Pipelines,
     sampler: wgpu::Sampler,
     /// Per output kind (non-sRGB, sRGB): the present mode parameters.
     params: [Option<wgpu::Buffer>; 2],
-    /// What this frame presents.
-    current: Option<(wgpu::RenderPipeline, wgpu::BindGroup, (u32, u32), bool)>,
-    /// The window's size and image format this frame.
-    output: Option<((u32, u32), wgpu::TextureFormat)>,
 }
 
-impl Plugin for UnityRenderPlugin {
-    fn build(&self, app: &mut App) {
-        let captures = WindowCaptures::new(self.backend.clone());
-        app.insert_resource(captures.clone());
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-            return;
+impl Presenter {
+    pub fn new(
+        window: Arc<winit::window::Window>,
+        resources: &device::RenderResources,
+        captures: WindowCaptures,
+        physical_size: (u32, u32),
+    ) -> anyhow::Result<Self> {
+        let surface = resources
+            .instance
+            .create_surface(window)
+            .context("creating wgpu window surface")?;
+        let caps = surface.get_capabilities(&resources.adapter);
+        let format = select_surface_format(&caps.formats)?;
+        let view_format = format.add_srgb_suffix();
+        let present_mode = PresentMode::AutoVsync;
+        let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: physical_size.0.max(1),
+            height: physical_size.1.max(1),
+            present_mode: wgpu_present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: if !format.is_srgb() {
+                vec![view_format]
+            } else {
+                Vec::new()
+            },
+            color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        render_app.insert_resource(captures);
-        let mut schedule = Schedule::new(UnityFrameGraph);
-        schedule.set_build_settings(ScheduleBuildSettings {
-            auto_insert_apply_deferred: false,
+        surface.configure(&resources.device, &config);
+        let sampler = resources.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("unbound present"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        render_app
-            .add_schedule(schedule)
-            .add_systems(
-                Render,
-                (prepare_present, capture_window)
-                    .chain()
-                    .in_set(RenderSystems::PrepareResources),
-            )
-            .add_systems(UnityFrameGraph, encode_present);
-    }
-
-    fn finish(&self, app: &mut App) {
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-            return;
-        };
-        let device = render_app.world().resource::<RenderDevice>().clone();
-        let queue = render_app.world().resource::<RenderQueue>().clone();
-        let resolver = self.backend.take_resolver(&self.shader_roots);
-        let latest = render_app
-            .world()
-            .resource::<WindowCaptures>()
-            .latest
-            .clone();
-        unbound_runtime::state::set_gpu_bc7(
-            device
-                .wgpu_device()
-                .features()
-                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
-        );
-        unbound_runtime::state::set_gpu_shader_caps(
-            device.wgpu_device().supports_native_geometry_shaders(),
-            device.wgpu_device().supports_native_tessellation_shaders(),
-            device
-                .wgpu_device()
-                .features()
-                .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
-        );
-        // What the device does with the normalized 16-bit and 10-10-10-2 formats (its features
-        // are the adapter's: WgpuSettings' default priority asks for all of them).
-        resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
-            render_app.world().resource::<RenderAdapter>(),
-            device.wgpu_device().features(),
-            device.wgpu_device().supports_texture_view_swizzle(),
-        ));
-        let wgpu_queue: wgpu::Queue = std::ops::Deref::deref(&queue).clone();
-        let gfx_device = unbound_runtime::graphics_device::get();
-        let conventions = device::DeviceConventions::of(gfx_device).with_metal_measured(
-            gfx_device,
-            self.metal_packed_measured,
-            device.wgpu_device().supports_metal_packed_formats(),
-        );
-        let rendering_measured = self.backend.rendering_measured();
-        self.backend.install(UnityRenderer::new(
-            (**render_app.world().resource::<RenderAdapter>()).clone(),
-            device.wgpu_device().clone(),
-            wgpu_queue,
-            resolver,
-            compiled::CompiledPrograms::new(self.shader_compiler.clone()),
-            latest.clone(),
-            conventions,
-            rendering_measured,
-        ));
-        let sampler = device
-            .wgpu_device()
-            .create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("unbound present"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
-        let pipelines = Pipelines::new(device.wgpu_device());
-        render_app.insert_resource(Presenter {
-            device,
-            queue,
-            latest,
+        let pipelines = Pipelines::new(&resources.device);
+        Ok(Self {
+            adapter: resources.adapter.clone(),
+            device: resources.device.clone(),
+            queue: resources.queue.clone(),
+            surface,
+            config,
+            view_format,
+            present_mode,
+            surface_dirty: false,
+            needs_initial_present: true,
+            captures,
             pipelines,
             sampler,
             params: [None, None],
-            current: None,
-            output: None,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.config.width != width || self.config.height != height {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface_dirty = true;
+        }
+    }
+
+    pub fn set_present_mode(&mut self, mode: PresentMode) {
+        if self.present_mode == mode {
+            return;
+        }
+        self.present_mode = mode;
+        let caps = self.surface.get_capabilities(&self.adapter);
+        self.config.present_mode = resolve_present_mode(mode, &caps.present_modes);
+        self.surface_dirty = true;
+    }
+
+    /// Processes pending window captures, presents the latest complete frame when the window is
+    /// not minimized, and polls the GPU device so async readback callbacks fire.
+    pub fn present(&mut self, window: &winit::window::Window, minimized: bool) {
+        if !minimized && self.surface_dirty {
+            self.surface.configure(&self.device, &self.config);
+            self.surface_dirty = false;
+        }
+        self.capture_window();
+        if !minimized {
+            let frame = self.captures.latest.lock().unwrap().clone();
+            if frame.is_some() || self.needs_initial_present {
+                self.present_surface(window, frame.as_ref());
+            }
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Processes any queued captures and polls the GPU device without presenting a new frame.
+    pub fn poll_captures(&mut self) {
+        self.capture_window();
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    fn acquire_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    other => {
+                        tracing::warn!(
+                            "couldn't acquire swap chain texture after reconfiguring: {other:?}"
+                        );
+                        None
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => None,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                tracing::trace!("timed out acquiring swap chain texture");
+                None
+            }
+            other => {
+                tracing::error!("couldn't acquire swap chain texture: {other:?}");
+                None
+            }
+        }
+    }
+
+    fn present_surface(&mut self, window: &winit::window::Window, frame: Option<&Presented>) {
+        let Some(surface_texture) = self.acquire_surface_texture() else {
+            return;
+        };
+        let view_format = surface_texture.texture.format().add_srgb_suffix();
+        self.view_format = view_format;
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                format: Some(view_format),
+                ..Default::default()
+            });
+        let size = surface_texture.texture.size();
+        let blit = frame.map(|frame| {
+            let pipeline = self.pipelines.blit(&self.device, view_format);
+            let srgb = view_format.is_srgb();
+            let params = self.params[usize::from(srgb)]
+                .get_or_insert_with(|| present_params(&self.device))
+                .clone();
+            self.queue
+                .write_buffer(&params, 0, bytemuck::cast_slice(&present_mode(frame, srgb)));
+            let bind_group = present_bind_group(self, frame, &params);
+            (pipeline, bind_group, frame.size, frame.fixed_game_view)
         });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unbound present"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some((pipeline, bind_group, screen, fixed_game_view)) = &blit {
+                draw_present(
+                    &mut pass,
+                    (pipeline, bind_group),
+                    (size.width, size.height),
+                    *screen,
+                    *fixed_game_view,
+                );
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        window.pre_present_notify();
+        self.queue.present(surface_texture);
+        self.needs_initial_present = false;
+    }
+
+    /// Draws the window captures asked for since the last render ([`WindowCaptures`]): each one's
+    /// frame, as on the window, into a texture of the window's size and image format, read back
+    /// off the main thread. One asked for before any frame was complete is the window's image
+    /// then: black.
+    fn capture_window(&mut self) {
+        let pending = std::mem::take(&mut *self.captures.pending.lock().unwrap());
+        if pending.is_empty() {
+            return;
+        }
+        let size = (self.config.width, self.config.height);
+        let format = self.view_format;
+        for capture in pending {
+            let frame = capture.frame.clone();
+            capture_frame(self, frame.as_ref(), size, format, capture);
+        }
     }
 }
 
-/// Picks the frame to show and its present pipeline and bind group, for the window's image
-/// format (its surface's, viewed as sRGB as the window's camera views it), known also while the
-/// window is covered.
-fn prepare_present(
-    presenter: Option<ResMut<Presenter>>,
-    windows: Query<&ExtractedWindow, With<bevy::window::PrimaryWindow>>,
-) {
-    let Some(mut presenter) = presenter else {
-        return;
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> anyhow::Result<wgpu::TextureFormat> {
+    let first = *formats
+        .first()
+        .context("window surface reports no supported texture formats")?;
+    for &format in formats {
+        if format == wgpu::TextureFormat::Rgba8UnormSrgb
+            || format == wgpu::TextureFormat::Bgra8UnormSrgb
+        {
+            return Ok(format);
+        }
+    }
+    Ok(first)
+}
+
+fn resolve_present_mode(
+    requested: PresentMode,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    let fallbacks: &[wgpu::PresentMode] = match requested {
+        PresentMode::AutoVsync => &[wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo],
+        PresentMode::AutoNoVsync => &[
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Fifo,
+        ],
     };
-    let presenter = &mut *presenter;
-    presenter.current = None;
-    presenter.output = None;
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let Some(format) = window.swap_chain_texture_view_format.or(window
-        .swap_chain_texture_format
-        .map(|f| f.add_srgb_suffix()))
-    else {
-        return;
-    };
-    presenter.output = Some(((window.physical_width, window.physical_height), format));
-    let Some(frame) = presenter.latest.lock().unwrap().clone() else {
-        return;
-    };
-    let device = presenter.device.wgpu_device().clone();
-    let pipeline = presenter.pipelines.blit(&device, format);
-    let srgb = format.is_srgb();
-    let params = presenter.params[usize::from(srgb)]
-        .get_or_insert_with(|| present_params(&device))
-        .clone();
-    presenter.queue.write_buffer(
-        &params,
-        0,
-        bytemuck::cast_slice(&present_mode(&frame, srgb)),
-    );
-    let bind_group = present_bind_group(presenter, &frame, &params);
-    presenter.current = Some((pipeline, bind_group, frame.size, frame.fixed_game_view));
+    fallbacks
+        .iter()
+        .copied()
+        .find(|mode| supported.contains(mode))
+        .or_else(|| supported.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
 /// The present blit's parameters buffer.
@@ -274,7 +439,6 @@ fn present_bind_group(
 ) -> wgpu::BindGroup {
     presenter
         .device
-        .wgpu_device()
         .create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("unbound present"),
             layout: &presenter.pipelines.blit_layout,
@@ -293,42 +457,6 @@ fn present_bind_group(
                 },
             ],
         })
-}
-
-fn encode_present(
-    view: ViewQuery<&ViewTarget>,
-    presenter: Option<Res<Presenter>>,
-    mut ctx: RenderContext,
-) {
-    let Some(presenter) = presenter else {
-        return;
-    };
-    let target = view.into_inner();
-    let Some((pipeline, bind_group, screen, fixed_game_view)) = &presenter.current else {
-        return;
-    };
-    // Taken as Bevy's output attachment, which marks the window's texture as drawn: Bevy only
-    // presents windows whose texture was (otherwise it keeps showing the first frame).
-    let Some(out) = target.out_texture_color_attachment(Some(LinearRgba::BLACK)) else {
-        return;
-    };
-    let encoder = ctx.command_encoder();
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("unbound present"),
-        color_attachments: &[Some(out)],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    let size = target.main_texture().size();
-    draw_present(
-        &mut pass,
-        (pipeline, bind_group),
-        (size.width, size.height),
-        *screen,
-        *fixed_game_view,
-    );
 }
 
 /// Draws the presented frame into a pass on an output of `output` pixels: the whole output, or
@@ -356,24 +484,6 @@ fn draw_present(
     pass.draw(0..3, 0..1);
 }
 
-/// Draws the window captures asked for since the last render ([`WindowCaptures`]): each one's
-/// frame, as on the window, into a texture of the window's size and image format, read back and
-/// written as PNG off the render thread. One asked for before any frame was complete is the
-/// window's image then: black. Before the window's image format is known they wait.
-fn capture_window(presenter: Option<ResMut<Presenter>>, captures: Res<WindowCaptures>) {
-    let Some(mut presenter) = presenter else {
-        return;
-    };
-    let Some((size, format)) = presenter.output else {
-        return;
-    };
-    let pending = std::mem::take(&mut *captures.pending.lock().unwrap());
-    for capture in pending {
-        let frame = capture.frame.clone();
-        capture_frame(&mut presenter, frame.as_ref(), size, format, capture);
-    }
-}
-
 /// Draws one capture of `frame` as the window shows it on an output of `size` and `format`
 /// (black without a frame).
 fn capture_frame(
@@ -383,7 +493,7 @@ fn capture_frame(
     format: wgpu::TextureFormat,
     capture: WindowCapture,
 ) {
-    let device = presenter.device.wgpu_device().clone();
+    let device = presenter.device.clone();
     let (width, height) = (size.0.max(1), size.1.max(1));
     let extent = wgpu::Extent3d {
         width,
@@ -470,25 +580,36 @@ fn capture_frame(
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            // Encoding a PNG is no work for the thread that polls the device.
+            // Encoding a PNG or pushing a remote frame is no work for the thread that polls the device.
             std::thread::spawn(move || {
-                let written = result.map_err(anyhow::Error::from).and_then(|()| {
+                let image = result.map_err(anyhow::Error::from).and_then(|()| {
                     let data = mapped
                         .slice(..)
                         .get_mapped_range()
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    write_png(
-                        &rgba_rows(&data, width, height, row_bytes, format)?,
-                        &capture.path,
-                    )
+                    rgba_rows(&data, width, height, row_bytes, format)
                 });
-                match written {
-                    Ok(()) => tracing::info!("screenshot written to {}", capture.path.display()),
-                    Err(e) => {
-                        tracing::error!("writing the screenshot {}: {e:#}", capture.path.display())
+                match capture.target {
+                    CaptureTarget::Png { path, written } => {
+                        let res = image.and_then(|img| write_png(&img, &path));
+                        match res {
+                            Ok(()) => {
+                                tracing::info!("screenshot written to {}", path.display())
+                            }
+                            Err(e) => {
+                                tracing::error!("writing the screenshot {}: {e:#}", path.display())
+                            }
+                        }
+                        written();
                     }
+                    CaptureTarget::Rgba { done } => match image {
+                        Ok(img) => done(Some((width, height, img.into_raw()))),
+                        Err(e) => {
+                            tracing::warn!("remote: the window's image cannot be streamed: {e:#}");
+                            done(None);
+                        }
+                    },
                 }
-                (capture.written)();
             });
         });
 }

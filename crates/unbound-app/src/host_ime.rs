@@ -20,10 +20,11 @@ pub(crate) enum ImeWindow {
 }
 
 impl ImeWindow {
-    pub(crate) fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
-        match handle.get_window_handle() {
+    pub(crate) fn of(window: &winit::window::Window) -> Self {
+        use wgpu::rwh::HasWindowHandle as _;
+        match window.window_handle().ok().map(|handle| handle.as_raw()) {
             #[cfg(target_os = "macos")]
-            wgpu::rwh::RawWindowHandle::AppKit(appkit) => {
+            Some(wgpu::rwh::RawWindowHandle::AppKit(appkit)) => {
                 ImeWindow::AppKit(appkit.ns_view.as_ptr())
             }
             _ => ImeWindow::None,

@@ -1,5 +1,5 @@
 //! Window input → Unity's `FrameInput`: keys as Unity `KeyCode` values, mouse in pixels.
-use bevy::input::keyboard::KeyCode as K;
+use winit::keyboard::KeyCode as K;
 
 /// The Unity `KeyCode` of a physical key (0: none).
 pub fn unity_key(key: K) -> u16 {

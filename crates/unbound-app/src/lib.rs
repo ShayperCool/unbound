@@ -1,11 +1,12 @@
-//! The windowed player: a Bevy app that drives the game's frames on the main thread and executes
-//! the managed engine's rendering commands with Unity's shaders compiled from their sources.
+//! The windowed player: a `winit` + `wgpu` host that drives the game's frames on the main thread
+//! and executes the managed engine's rendering commands with Unity's shaders compiled from their
+//! sources.
 //!
 //! ```text
-//! main thread (Bevy PreUpdate)                         render world (Bevy render app)
-//! ────────────────────────────                         ──────────────────────────────
+//! main thread (winit event loop)                       render thread (GpuBackend)
+//! ──────────────────────────────                       ──────────────────────────
 //! FrameDriver::frame ─calls─▶ GpuBackend ─▶ UnityRenderer   Presenter: shows the latest frame
-//!                              (encodes and queues on the GPU at once)
+//!                              (encodes and queues on the GPU)
 //! ```
 pub mod backend;
 pub mod input;
@@ -43,31 +44,93 @@ pub fn initialize_ime() {
     }
 }
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use backend::GpuBackend;
-use bevy::{
-    app::AppExit,
-    input::{
-        ButtonState,
-        mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
-    },
-    prelude::*,
-    render::camera::CameraRenderGraph,
-    window::{
-        CursorGrabMode, CursorIcon, CursorOptions, CustomCursor, CustomCursorImage, ExitCondition,
-        PresentMode, PrimaryWindow, SystemCursorIcon, WindowCloseRequested, WindowEvent,
-        WindowResolution,
-    },
-};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 pub use unbound_runtime::{FrameInput, KeyEvent, PenEvent};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{
+        DeviceEvent, DeviceId, ElementState, Ime, Modifiers, MouseButton, MouseScrollDelta,
+        WindowEvent,
+    },
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, KeyCode, ModifiersKeyState, NamedKey, PhysicalKey},
+    monitor::MonitorHandle,
+    window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Window, WindowId},
+};
+
+/// Two-dimensional `f32` vector for window/input coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+impl From<[f32; 2]> for Vec2 {
+    fn from([x, y]: [f32; 2]) -> Self {
+        Self { x, y }
+    }
+}
+
+impl std::ops::Add for Vec2 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+impl std::ops::AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl std::ops::Sub for Vec2 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+
+impl std::ops::Mul<f32> for Vec2 {
+    type Output = Self;
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+impl std::ops::Mul for Vec2 {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(self.x * rhs.x, self.y * rhs.y)
+    }
+}
+
+impl std::ops::Div<f32> for Vec2 {
+    type Output = Self;
+    fn div(self, rhs: f32) -> Self {
+        Self::new(self.x / rhs, self.y / rhs)
+    }
+}
 
 /// What produces frames: the managed game, or a synthetic producer (tests, demos). Called on
 /// the main thread only.
@@ -150,14 +213,8 @@ impl Default for AppOptions {
     }
 }
 
-/// Schedule running strictly after `Last` (after `bevy_winit::changed_cursor_options` ungrabs the
-/// pointer) so a same-frame unlock + outside-window X11 warp executes without X11 pointer
-/// confinement.
-#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
-struct AfterLast;
-
-/// Deferred unlocked Linux X11 warp queued when `Cursor.lockState` unlocks on the same frame as
-/// `Mouse.WarpCursorPosition`.
+/// Unlocked Linux X11 warp applied immediately after ungrabbing the pointer when
+/// `Cursor.lockState` unlocks on the same frame as `Mouse.WarpCursorPosition`.
 #[derive(Clone, Copy)]
 struct DeferredX11Warp {
     window: host_pointer::PointerWindow,
@@ -165,6 +222,74 @@ struct DeferredX11Warp {
     y: f64,
     width: u32,
     height: u32,
+}
+
+/// Tracked primary-window geometry, focus, cursor, and IME state.
+struct WindowState {
+    physical_width: u32,
+    physical_height: u32,
+    base_scale_factor: f64,
+    focused: bool,
+    cursor_position: Option<Vec2>,
+    grab_mode: CursorGrabMode,
+    cursor_visible: bool,
+    ime_enabled: bool,
+    ime_position: Vec2,
+    present_mode: render::PresentMode,
+}
+
+impl WindowState {
+    fn new(width: u32, height: u32, scale_factor: f64) -> Self {
+        Self {
+            physical_width: width,
+            physical_height: height,
+            base_scale_factor: if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor
+            } else {
+                1.0
+            },
+            focused: true,
+            cursor_position: None,
+            grab_mode: CursorGrabMode::None,
+            cursor_visible: true,
+            ime_enabled: false,
+            ime_position: Vec2::ZERO,
+            present_mode: render::PresentMode::AutoVsync,
+        }
+    }
+
+    fn physical_width(&self) -> u32 {
+        self.physical_width
+    }
+
+    fn physical_height(&self) -> u32 {
+        self.physical_height
+    }
+
+    fn physical_cursor_position(&self) -> Option<Vec2> {
+        self.cursor_position
+    }
+
+    fn set_physical_cursor_position(&mut self, pos: Option<(f64, f64)>) {
+        self.cursor_position = pos.map(|(x, y)| Vec2::new(x as f32, y as f32));
+    }
+}
+
+/// Buffered per-frame window events processed in chronological order inside [`App::drive`].
+enum PendingWindowEvent {
+    CursorMoved(Vec2),
+    KeyboardInput {
+        key_code: Option<KeyCode>,
+        logical_key: Key,
+        pressed: bool,
+        text: Option<String>,
+    },
+    MouseButton {
+        bit: usize,
+        pressed: bool,
+    },
+    Ime(Ime),
+    FocusLost,
 }
 
 struct Driver {
@@ -205,7 +330,7 @@ struct Driver {
     /// event frame so Quartz's warp-induced delta jump is excluded while keeping real motion.
     pending_locked_warp_jump: Option<Vec2>,
     /// Native AppKit mouse-motion event counter snapshot taken on the last frame or locked warp,
-    /// used to detect single zero-delta native motion events dropped by winit before Bevy sees them.
+    /// used to detect single zero-delta native motion events dropped by winit before delivery.
     locked_warp_motion_seq: u64,
     /// True once a locked Linux X11 cursor has observed motion or a warp and centered in the view.
     linux_locked_engaged: bool,
@@ -218,8 +343,6 @@ struct Driver {
     /// Pending Linux X11 locked-warp delta (right and down in window pixels) to deliver on the next
     /// frame as raw motion while the locked cursor stays centered.
     pending_linux_locked_warp_delta: Option<Vec2>,
-    /// Unlocked Linux X11 warp deferred to `AfterLast` when unlocking on the same frame.
-    deferred_x11_warp: Option<DeferredX11Warp>,
     /// True after an X11 dead-key press on Linux 6000.0 so the next composed key press can attach
     /// its uncomposed XKB character for legacy `Input.inputString`.
     #[cfg(target_os = "linux")]
@@ -253,12 +376,14 @@ impl Drop for Driver {
     }
 }
 
-#[derive(Resource)]
 struct RunSettings {
+    title: String,
+    width: u32,
+    height: u32,
     screenshot: Option<PathBuf>,
     frames: Option<u32>,
     screenshot_requested: bool,
-    /// Set by the screenshot observer once the file is written.
+    /// Set by the screenshot callback once the file is written.
     saved: Arc<AtomicBool>,
     snapshots: Vec<(u32, PathBuf)>,
     /// Snapshots requested but not yet written; the run waits for them before exiting.
@@ -267,6 +392,13 @@ struct RunSettings {
     /// A frame for the remote session being captured.
     remote_capture: remote::CaptureState,
     ime_supported: bool,
+}
+
+#[derive(PartialEq)]
+struct PublishedMonitor {
+    handle: Option<MonitorHandle>,
+    size: Option<(u32, u32)>,
+    refresh_rate_millihertz: Option<u32>,
 }
 
 /// Starts the graphics device: makes its GPU device, which the window's renderer then takes;
@@ -304,127 +436,91 @@ pub fn run(
     backend: Arc<GpuBackend>,
     options: AppOptions,
 ) -> Result<()> {
-    let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: options.title.clone(),
-                    // Unity's screen sizes are pixels (`Screen.width`, `Screen.SetResolution`), so is
-                    // the size the run asks for: on a display that scales its windows (a HiDPI Mac,
-                    // 2x) the window has that many pixels, not that many points.
-                    resolution: WindowResolution::new(options.width.max(1), options.height.max(1))
-                        .with_scale_factor_override(1.0),
-                    resizable: true,
-                    // Any size the run asks for (`--size`, `Screen.SetResolution`): Bevy's default
-                    // minimum of 180x120 goes into the X11 size hints, and a smaller window is
-                    // then made that size.
-                    resize_constraints: bevy::window::WindowResizeConstraints {
-                        min_width: 1.0,
-                        min_height: 1.0,
-                        ..default()
-                    },
-                    present_mode: PresentMode::AutoVsync,
-                    // The OpenGL backend's window surfaces take its EGL config's visual, 32-bit
-                    // with alpha: winit makes a window of that visual when it may be transparent
-                    // (the present writes opaque alpha).
-                    transparent: render::device::backends(unbound_runtime::graphics_device::get())
-                        == wgpu::Backends::GL,
-                    ..default()
-                }),
-                exit_condition: ExitCondition::DontExit,
-                close_when_requested: false,
-                ..default()
-            })
-            .set(bevy::render::RenderPlugin {
-                // The GPU device started for the run's graphics device.
-                render_creation: bevy::render::settings::RenderCreation::Manual(Box::new(
-                    render::device::take_started(unbound_runtime::graphics_device::get()),
-                )),
-                ..default()
-            })
-            .build(),
+    let resources = render::device::take_started(unbound_runtime::graphics_device::get());
+    let captures = render::install_renderer(
+        &resources,
+        &backend,
+        &options.shader_roots,
+        options.shader_compiler.clone(),
+        options.metal_packed_measured,
     );
-    app.add_plugins(render::UnityRenderPlugin {
-        backend: backend.clone(),
-        shader_roots: options.shader_roots.clone(),
-        shader_compiler: options.shader_compiler.clone(),
-        metal_packed_measured: options.metal_packed_measured,
-    });
-    app.insert_non_send(Driver {
-        inner: driver,
-        backend,
-        last: None,
-        frames: 0,
-        stopped: false,
-        keys: input::KeySet::default(),
-        text: String::new(),
-        key_events: Vec::new(),
-        pen_events: Vec::new(),
-        mouse: Vec2::ZERO,
-        quit_requested: false,
-        remote: remote::RemoteInput::default(),
-        cursor_seen: 0,
-        cursor: None,
-        cursor_released: false,
-        cursor_images: CursorImages::default(),
-        warp_outside_warned: false,
-        mac_warp_measured: options.mac_warp_measured,
-        mac_pen_measured: options.mac_pen_measured,
-        linux_warp_measured: options.linux_warp_measured,
-        applied_warp: None,
-        pending_locked_warp_jump: None,
-        locked_warp_motion_seq: 0,
-        linux_locked_engaged: false,
-        linux_locked_anchor: None,
-        linux_locked_size: None,
-        pending_linux_locked_warp_delta: None,
-        deferred_x11_warp: None,
-        #[cfg(target_os = "linux")]
-        dead_key_pending: false,
-        #[cfg(target_os = "linux")]
-        shift_left_down: false,
-        #[cfg(target_os = "linux")]
-        shift_right_down: false,
-        #[cfg(target_os = "linux")]
-        linux_external_xim: host_ime::has_active_external_xim(),
-    });
-    app.insert_resource(RunSettings {
-        screenshot: options.screenshot.clone(),
-        frames: options.frames,
-        screenshot_requested: false,
-        saved: Arc::new(AtomicBool::new(false)),
-        snapshots: options.snapshots.clone(),
-        pending: Arc::new(AtomicUsize::new(0)),
-        remote: options.remote.clone(),
-        remote_capture: Default::default(),
-        ime_supported: options.ime_supported,
-    });
-    app.init_schedule(AfterLast);
-    app.world_mut()
-        .resource_mut::<bevy::app::MainScheduleOrder>()
-        .insert_after(Last, AfterLast);
-    app.add_systems(Startup, spawn_view);
-    app.add_systems(PreUpdate, drive.after(bevy::input::InputSystems));
-    app.add_systems(PreUpdate, publish_display.before(drive));
-    app.add_systems(Update, finish_run);
-    app.add_systems(AfterLast, flush_deferred_x11_warp);
-    match app.run() {
-        AppExit::Success => Ok(()),
-        AppExit::Error(code) => anyhow::bail!("the app exited with code {code}"),
-    }
-}
-
-fn spawn_view(mut commands: Commands) {
-    commands.spawn((
-        Camera2d,
-        Camera {
-            clear_color: ClearColorConfig::None,
-            ..default()
+    let event_loop = EventLoop::new().context("creating window event loop")?;
+    let mut app = App {
+        resources,
+        captures,
+        window: None,
+        window_state: WindowState::new(options.width.max(1), options.height.max(1), 1.0),
+        presenter: None,
+        driver: Driver {
+            inner: driver,
+            backend,
+            last: None,
+            frames: 0,
+            stopped: false,
+            keys: input::KeySet::default(),
+            text: String::new(),
+            key_events: Vec::new(),
+            pen_events: Vec::new(),
+            mouse: Vec2::ZERO,
+            quit_requested: false,
+            remote: remote::RemoteInput::default(),
+            cursor_seen: 0,
+            cursor: None,
+            cursor_released: false,
+            cursor_images: CursorImages::default(),
+            warp_outside_warned: false,
+            mac_warp_measured: options.mac_warp_measured,
+            mac_pen_measured: options.mac_pen_measured,
+            linux_warp_measured: options.linux_warp_measured,
+            applied_warp: None,
+            pending_locked_warp_jump: None,
+            locked_warp_motion_seq: 0,
+            linux_locked_engaged: false,
+            linux_locked_anchor: None,
+            linux_locked_size: None,
+            pending_linux_locked_warp_delta: None,
+            #[cfg(target_os = "linux")]
+            dead_key_pending: false,
+            #[cfg(target_os = "linux")]
+            shift_left_down: false,
+            #[cfg(target_os = "linux")]
+            shift_right_down: false,
+            #[cfg(target_os = "linux")]
+            linux_external_xim: host_ime::has_active_external_xim(),
         },
-        CameraRenderGraph::new(render::UnityFrameGraph),
-        Msaa::Off,
-    ));
+        settings: RunSettings {
+            title: options.title,
+            width: options.width,
+            height: options.height,
+            screenshot: options.screenshot,
+            frames: options.frames,
+            screenshot_requested: false,
+            saved: Arc::new(AtomicBool::new(false)),
+            snapshots: options.snapshots,
+            pending: Arc::new(AtomicUsize::new(0)),
+            remote: options.remote,
+            remote_capture: Default::default(),
+            ime_supported: options.ime_supported,
+        },
+        pressed_keys: HashMap::new(),
+        pressed_mouse_buttons: 0,
+        just_pressed_escape: false,
+        just_pressed_left_mouse: false,
+        pending_modifiers: None,
+        pending_scroll: Vec2::ZERO,
+        pending_mouse_motion: Vec::new(),
+        pending_events: Vec::new(),
+        published_monitor: None,
+        exiting: false,
+        error: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .context("running window event loop")?;
+    if let Some(error) = app.error.take() {
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The window's mouse buttons in `FrameInput::mouse_buttons` bit order (Unity's `Mouse0` on).
@@ -436,506 +532,870 @@ const MOUSE_BUTTONS: [MouseButton; 5] = [
     MouseButton::Forward,
 ];
 
-#[allow(clippy::too_many_arguments)]
-fn drive(
-    mut driver: NonSendMut<Driver>,
-    mut settings: ResMut<RunSettings>,
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    mut wheel: MessageReader<MouseWheel>,
-    mut window_events: MessageReader<WindowEvent>,
-    mut close: MessageReader<WindowCloseRequested>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
-    mut mouse_motion: MessageReader<MouseMotion>,
-    mut cursors: Query<(Entity, &mut CursorOptions), With<PrimaryWindow>>,
-    handles: Query<&bevy::window::RawHandleWrapper, With<PrimaryWindow>>,
-    mut images: ResMut<Assets<Image>>,
-    captures: Res<render::WindowCaptures>,
-    mut commands: Commands,
-    mut exit: MessageWriter<AppExit>,
-) {
-    if close.read().count() > 0 {
-        driver.quit_requested = true;
-    }
-    if driver.stopped {
-        return;
-    }
-    if let Some(limit) = settings.frames
-        && driver.frames >= limit
-    {
-        // Frozen on the last frame: wait for the screenshot (finish_run exits).
-        if settings.screenshot.is_some() && !settings.screenshot_requested {
-            settings.screenshot_requested = true;
-            let path = settings.screenshot.clone().unwrap();
-            let saved = settings.saved.clone();
-            captures.request(path, move || saved.store(true, Ordering::SeqCst));
-        }
-        return;
-    }
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let now = Instant::now();
-    let dt = driver.last.map_or(0.0, |last| (now - last).as_secs_f64());
-    driver.last = Some(now);
+struct App {
+    resources: render::device::RenderResources,
+    captures: render::WindowCaptures,
+    window: Option<Arc<Window>>,
+    window_state: WindowState,
+    presenter: Option<render::Presenter>,
+    driver: Driver,
+    settings: RunSettings,
+    pressed_keys: HashMap<KeyCode, Key>,
+    pressed_mouse_buttons: u32,
+    just_pressed_escape: bool,
+    just_pressed_left_mouse: bool,
+    pending_modifiers: Option<Modifiers>,
+    pending_scroll: Vec2,
+    pending_mouse_motion: Vec<Vec2>,
+    pending_events: Vec<PendingWindowEvent>,
+    published_monitor: Option<PublishedMonitor>,
+    exiting: bool,
+    error: Option<anyhow::Error>,
+}
 
-    let mut set = input::KeySet::default();
-    for key in keys.get_pressed() {
-        set.set(input::unity_key(*key));
-    }
-    let mut mouse_buttons = 0u32;
-    for (bit, button) in MOUSE_BUTTONS.into_iter().enumerate() {
-        if buttons.pressed(button) {
-            mouse_buttons |= 1 << bit;
-            set.set(input::MOUSE0 + bit as u16);
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
         }
-    }
-    driver.keys = set;
-    let mut scroll = Vec2::ZERO;
-    for event in wheel.read() {
-        let scale = match event.unit {
-            MouseScrollUnit::Line => 1.0,
-            // Unity reports wheel notches; a notch is ~16 pixels of smooth scrolling.
-            MouseScrollUnit::Pixel => 1.0 / 16.0,
-        };
-        scroll += Vec2::new(event.x, event.y) * scale;
-    }
-    driver.text.clear();
-    driver.key_events.clear();
-    #[cfg(target_os = "linux")]
-    {
-        let before = driver.key_events.len();
-        host_keyboard::configuration_events(&mut driver.key_events);
-        if driver.key_events.len() != before {
-            driver.dead_key_pending = false;
-        }
-    }
-    let pointer_window = handles
-        .single()
-        .ok()
-        .map(host_pointer::PointerWindow::of)
-        .unwrap_or(host_pointer::PointerWindow::None);
-    // The input method is the window's own; a remote session's viewers type elsewhere.
-    // On macOS 6000.0 (tests/projects/macime), host IME composition and Carbon TIS input-source
-    // selection are active. On Linux X11 6000.0 (tests/projects/linuxime), the host attaches
-    // without warnings while compositionString stays empty and imeIsSelected stays false, and
-    // committed XIM/compose text flows through normal text events. Wayland, other OSes, and
-    // unmeasured release families keep legacy composition explicitly unsupported with a warning.
-    let mac_ime_active =
-        cfg!(target_os = "macos") && settings.ime_supported && settings.remote.is_none();
-    let linux_x11_ime_active = cfg!(target_os = "linux")
-        && settings.ime_supported
-        && settings.remote.is_none()
-        && pointer_window.is_x11();
-    if mac_ime_active {
-        host_ime::initialize();
-        unbound_runtime::ime::attach(true);
-        host_ime::poll_selected();
-    } else if linux_x11_ime_active {
-        unbound_runtime::ime::attach(true);
-    } else {
-        unbound_runtime::ime::attach(false);
-    }
-    if cfg!(target_os = "macos") && driver.mac_pen_measured && settings.remote.is_none() {
-        host_pen::ensure_monitor();
-        host_pen::drain_into(pointer_window, &mut driver.pen_events);
-    } else {
-        driver.pen_events.clear();
-    }
-    // Key and mouse button changes in the order they happened: several may fall between two
-    // frames (a click within a frame is a press and a release). Also capture the last
-    // `CursorMoved` event in physical pixels so unclamped coordinates (such as X11 drags outside
-    // the window, where `Window::physical_cursor_position()` returns `None`) and locked-cursor
-    // displacement around window center are preserved.
-    let mut last_cursor_moved: Option<Vec2> = None;
-    for event in window_events.read() {
-        match event {
-            WindowEvent::CursorMoved(event) => {
-                last_cursor_moved = Some(event.position * window.resolution.scale_factor());
+        // Unity's screen sizes are pixels (`Screen.width`, `Screen.SetResolution`), so is the
+        // size the run asks for: on a display that scales its windows (a HiDPI Mac, 2x) the
+        // window has that many pixels, not that many points.
+        let requested_width = self.settings.width.max(1);
+        let requested_height = self.settings.height.max(1);
+        // The OpenGL backend's window surfaces take its EGL config's visual, 32-bit with alpha:
+        // winit makes a window of that visual when it may be transparent (the present writes
+        // opaque alpha).
+        let transparent =
+            render::device::backends(unbound_runtime::graphics_device::get()) == wgpu::Backends::GL;
+        // Any size the run asks for (`--size`, `Screen.SetResolution`): keep the minimum size
+        // constraint at 1x1 so X11 size hints never clamp small windows up.
+        let attrs = Window::default_attributes()
+            .with_title(self.settings.title.as_str())
+            .with_inner_size(PhysicalSize::new(requested_width, requested_height))
+            .with_min_inner_size(LogicalSize::new(1.0, 1.0))
+            .with_resizable(true)
+            .with_transparent(transparent);
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.error = Some(anyhow::anyhow!("creating window: {error}"));
+                self.exit_app(event_loop);
+                return;
             }
-            WindowEvent::KeyboardInput(event) => {
-                let pressed = event.state == ButtonState::Pressed;
-                let unity_key = input::unity_key(event.key_code);
-                let start = driver.text.len() as i32;
-                if pressed && let Some(text) = &event.text {
-                    let text = text.clone();
-                    driver.text.push_str(&text);
+        };
+        let size = window.inner_size();
+        let width = if size.width > 0 {
+            size.width
+        } else {
+            requested_width
+        };
+        let height = if size.height > 0 {
+            size.height
+        } else {
+            requested_height
+        };
+        self.window_state = WindowState::new(width, height, window.scale_factor());
+        match render::Presenter::new(
+            window.clone(),
+            &self.resources,
+            self.captures.clone(),
+            (width, height),
+        ) {
+            Ok(presenter) => {
+                self.presenter = Some(presenter);
+                self.window = Some(window);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.exit_app(event_loop);
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if window.id() != window_id {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                self.driver.quit_requested = true;
+            }
+            WindowEvent::Resized(size) => {
+                self.window_state.physical_width = size.width;
+                self.window_state.physical_height = size.height;
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.resize(size.width, size.height);
                 }
-                let text_length = driver.text.len() as i32 - start;
-                driver.key_events.push(KeyEvent {
-                    key: i32::from(unity_key),
-                    pressed: i32::from(pressed),
-                    text_start: start,
-                    text_length,
-                });
-                #[cfg(target_os = "linux")]
-                {
-                    match event.key_code {
-                        KeyCode::ShiftLeft => driver.shift_left_down = pressed,
-                        KeyCode::ShiftRight => driver.shift_right_down = pressed,
-                        _ => {}
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if scale_factor.is_finite() && scale_factor > 0.0 {
+                    self.window_state.base_scale_factor = scale_factor;
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_state.focused = focused;
+                if !focused {
+                    for (key_code, logical_key) in self.pressed_keys.drain() {
+                        self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                            key_code: Some(key_code),
+                            logical_key,
+                            pressed: false,
+                            text: None,
+                        });
                     }
-                    if linux_x11_ime_active && pressed {
-                        if matches!(event.logical_key, bevy::input::keyboard::Key::Dead(_)) {
-                            // A double dead-key press can commit a standalone accent with
-                            // non-empty text; only leave `dead_key_pending` armed when no text
-                            // was committed.
-                            driver.dead_key_pending =
-                                event.text.as_deref().is_none_or(str::is_empty);
-                        } else if !is_modifier_key(event.key_code) && driver.dead_key_pending {
-                            driver.dead_key_pending = false;
-                            if let Some(composed) = &event.text
-                                && !composed.is_empty()
+                    self.pending_events.push(PendingWindowEvent::FocusLost);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                // Ignore platform-specific synthetic key events on focus changes; focus-loss
+                // releases are synthesized consistently from `pressed_keys` above.
+                is_synthetic: false,
+                ..
+            } => {
+                let pressed = event.state == ElementState::Pressed;
+                let key_code = match event.physical_key {
+                    PhysicalKey::Code(code) => Some(code),
+                    PhysicalKey::Unidentified(_) => None,
+                };
+                if let Some(code) = key_code {
+                    if pressed {
+                        if code == KeyCode::Escape && !self.pressed_keys.contains_key(&code) {
+                            self.just_pressed_escape = true;
+                        }
+                        self.pressed_keys.insert(code, event.logical_key.clone());
+                    } else {
+                        self.pressed_keys.remove(&code);
+                    }
+                }
+                self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                    key_code,
+                    logical_key: event.logical_key,
+                    pressed,
+                    text: event.text.map(|t| t.to_string()),
+                });
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.pending_modifiers = Some(mods);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = Vec2::new(position.x as f32, position.y as f32);
+                self.window_state.cursor_position = Some(pos);
+                self.pending_events
+                    .push(PendingWindowEvent::CursorMoved(pos));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.window_state.cursor_position = None;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(bit) = MOUSE_BUTTONS.iter().position(|b| *b == button) else {
+                    return;
+                };
+                let pressed = state == ElementState::Pressed;
+                if pressed {
+                    if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
+                        self.just_pressed_left_mouse = true;
+                    }
+                    self.pressed_mouse_buttons |= 1 << bit;
+                } else {
+                    self.pressed_mouse_buttons &= !(1 << bit);
+                }
+                self.pending_events
+                    .push(PendingWindowEvent::MouseButton { bit, pressed });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    // Unity reports wheel notches; a notch is ~16 pixels of smooth scrolling.
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 16.0, p.y as f32 / 16.0),
+                };
+                self.pending_scroll += Vec2::new(x, y);
+            }
+            WindowEvent::Ime(ime) => {
+                self.pending_events.push(PendingWindowEvent::Ime(ime));
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
+            self.pending_mouse_motion
+                .push(Vec2::new(x as f32, y as f32));
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exiting || self.window.is_none() {
+            return;
+        }
+        self.step(event_loop);
+        if self.exiting {
+            return;
+        }
+        let minimized =
+            self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
+        let waiting_for_captures = self
+            .settings
+            .frames
+            .is_some_and(|limit| self.driver.frames >= limit);
+        if waiting_for_captures {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(2),
+            ));
+        } else if minimized {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.driver.stop();
+        // Drop the wgpu Surface before the winit Window, both on the main thread (macOS hangs if
+        // a window is dropped on another thread or after the event loop tears down).
+        self.presenter = None;
+        self.window = None;
+    }
+}
+
+impl App {
+    fn exit_app(&mut self, event_loop: &ActiveEventLoop) {
+        self.exiting = true;
+        self.driver.stop();
+        self.presenter = None;
+        self.window = None;
+        event_loop.exit();
+    }
+
+    /// Reconciles `WindowEvent::ModifiersChanged` against `pressed_keys`, synthesizing key
+    /// press/release events for modifier transitions the OS consumed without delivering a key
+    /// event (e.g. macOS shortcut chords or focus return with a modifier already held).
+    fn reconcile_pending_modifiers(&mut self) {
+        let Some(mods) = self.pending_modifiers.take() else {
+            return;
+        };
+        let state = mods.state();
+        for (key_codes, logical_key, group_pressed) in [
+            (
+                [
+                    (KeyCode::SuperLeft, mods.lsuper_state()),
+                    (KeyCode::SuperRight, mods.rsuper_state()),
+                ],
+                Key::Named(NamedKey::Super),
+                state.super_key(),
+            ),
+            (
+                [
+                    (KeyCode::ControlLeft, mods.lcontrol_state()),
+                    (KeyCode::ControlRight, mods.rcontrol_state()),
+                ],
+                Key::Named(NamedKey::Control),
+                state.control_key(),
+            ),
+            (
+                [
+                    (KeyCode::AltLeft, mods.lalt_state()),
+                    (KeyCode::AltRight, mods.ralt_state()),
+                ],
+                Key::Named(NamedKey::Alt),
+                state.alt_key(),
+            ),
+            (
+                [
+                    (KeyCode::ShiftLeft, mods.lshift_state()),
+                    (KeyCode::ShiftRight, mods.rshift_state()),
+                ],
+                Key::Named(NamedKey::Shift),
+                state.shift_key(),
+            ),
+        ] {
+            let any_group_keycode_pressed = key_codes
+                .iter()
+                .any(|(_, s)| *s == ModifiersKeyState::Pressed);
+            for (key_code, key_state) in key_codes {
+                let recorded = self.pressed_keys.contains_key(&key_code);
+                let known_released = !group_pressed
+                    || (key_state == ModifiersKeyState::Unknown && any_group_keycode_pressed);
+                if key_state == ModifiersKeyState::Pressed && !recorded {
+                    self.pressed_keys.insert(key_code, logical_key.clone());
+                    self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                        key_code: Some(key_code),
+                        logical_key: logical_key.clone(),
+                        pressed: true,
+                        text: None,
+                    });
+                } else if recorded && known_released {
+                    let Some(removed_logical) = self.pressed_keys.remove(&key_code) else {
+                        continue;
+                    };
+                    self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                        key_code: Some(key_code),
+                        logical_key: removed_logical,
+                        pressed: false,
+                        text: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn step(&mut self, event_loop: &ActiveEventLoop) {
+        self.reconcile_pending_modifiers();
+        self.publish_display(event_loop);
+        let should_exit = self.drive(event_loop);
+        let minimized =
+            self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
+        let frozen = self
+            .settings
+            .frames
+            .is_some_and(|limit| self.driver.frames >= limit);
+        if let (Some(presenter), Some(window)) = (self.presenter.as_mut(), self.window.as_ref()) {
+            if frozen && self.settings.screenshot_requested {
+                presenter.poll_captures();
+            } else {
+                presenter.present(window, minimized);
+            }
+        }
+        if should_exit || self.is_run_finished() {
+            self.exit_app(event_loop);
+        }
+    }
+
+    fn is_run_finished(&self) -> bool {
+        let Some(limit) = self.settings.frames else {
+            return false;
+        };
+        let done = if self.settings.screenshot.is_some() {
+            self.settings.saved.load(Ordering::SeqCst)
+        } else {
+            self.driver.frames >= limit
+        };
+        done && self.settings.pending.load(Ordering::SeqCst) == 0
+    }
+
+    /// Runs one game frame and applies host window/cursor/IME/presentation changes. Returns `true`
+    /// when the game or window asked to exit immediately.
+    fn drive(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let just_pressed_escape = std::mem::take(&mut self.just_pressed_escape);
+        let just_pressed_left_mouse = std::mem::take(&mut self.just_pressed_left_mouse);
+        let scroll_events = std::mem::replace(&mut self.pending_scroll, Vec2::ZERO);
+        let raw_motion_events = std::mem::take(&mut self.pending_mouse_motion);
+        let window_events = std::mem::take(&mut self.pending_events);
+
+        if self.driver.stopped {
+            return true;
+        }
+        if let Some(limit) = self.settings.frames
+            && self.driver.frames >= limit
+        {
+            // Frozen on the last frame: request the screenshot once and wait for completion.
+            if self.settings.screenshot.is_some() && !self.settings.screenshot_requested {
+                self.settings.screenshot_requested = true;
+                let path = self.settings.screenshot.clone().unwrap();
+                let saved = self.settings.saved.clone();
+                self.captures
+                    .request(path, move || saved.store(true, Ordering::SeqCst));
+            }
+            return false;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+
+        let now = Instant::now();
+        let dt = self
+            .driver
+            .last
+            .map_or(0.0, |last| (now - last).as_secs_f64());
+        self.driver.last = Some(now);
+
+        let mut set = input::KeySet::default();
+        for key in self.pressed_keys.keys() {
+            set.set(input::unity_key(*key));
+        }
+        let mut mouse_buttons = self.pressed_mouse_buttons;
+        for bit in 0..MOUSE_BUTTONS.len() {
+            if mouse_buttons & (1 << bit) != 0 {
+                set.set(input::MOUSE0 + bit as u16);
+            }
+        }
+        self.driver.keys = set;
+        let mut scroll = scroll_events;
+
+        self.driver.text.clear();
+        self.driver.key_events.clear();
+        #[cfg(target_os = "linux")]
+        {
+            let before = self.driver.key_events.len();
+            host_keyboard::configuration_events(&mut self.driver.key_events);
+            if self.driver.key_events.len() != before {
+                self.driver.dead_key_pending = false;
+            }
+        }
+        let pointer_window = host_pointer::PointerWindow::of(&window);
+        // The input method is the window's own; a remote session's viewers type elsewhere.
+        // On macOS 6000.0 (tests/projects/macime), host IME composition and Carbon TIS input-source
+        // selection are active. On Linux X11 6000.0 (tests/projects/linuxime), the host attaches
+        // without warnings while compositionString stays empty and imeIsSelected stays false, and
+        // committed XIM/compose text flows through normal text events. Wayland, other OSes, and
+        // unmeasured release families keep legacy composition explicitly unsupported with a warning.
+        let mac_ime_active = cfg!(target_os = "macos")
+            && self.settings.ime_supported
+            && self.settings.remote.is_none();
+        let linux_x11_ime_active = cfg!(target_os = "linux")
+            && self.settings.ime_supported
+            && self.settings.remote.is_none()
+            && pointer_window.is_x11();
+        if mac_ime_active {
+            host_ime::initialize();
+            unbound_runtime::ime::attach(true);
+            host_ime::poll_selected();
+        } else if linux_x11_ime_active {
+            unbound_runtime::ime::attach(true);
+        } else {
+            unbound_runtime::ime::attach(false);
+        }
+        if cfg!(target_os = "macos")
+            && self.driver.mac_pen_measured
+            && self.settings.remote.is_none()
+        {
+            host_pen::ensure_monitor();
+            host_pen::drain_into(pointer_window, &mut self.driver.pen_events);
+        } else {
+            self.driver.pen_events.clear();
+        }
+
+        // Key and mouse button changes in the order they happened: several may fall between two
+        // frames (a click within a frame is a press and a release). Also capture the last
+        // `CursorMoved` event in physical pixels so unclamped coordinates (such as X11 drags
+        // outside the window, where `cursor_position` is `None`) and locked-cursor displacement
+        // around window center are preserved.
+        let mut last_cursor_moved: Option<Vec2> = None;
+        for event in window_events {
+            match event {
+                PendingWindowEvent::CursorMoved(pos) => {
+                    last_cursor_moved = Some(pos);
+                }
+                PendingWindowEvent::KeyboardInput {
+                    key_code,
+                    logical_key,
+                    pressed,
+                    text,
+                } => {
+                    let unity_key = key_code.map_or(0, input::unity_key);
+                    let start = self.driver.text.len() as i32;
+                    if pressed && let Some(text) = &text {
+                        self.driver.text.push_str(text);
+                    }
+                    let text_length = self.driver.text.len() as i32 - start;
+                    self.driver.key_events.push(KeyEvent {
+                        key: i32::from(unity_key),
+                        pressed: i32::from(pressed),
+                        text_start: start,
+                        text_length,
+                    });
+                    #[cfg(target_os = "linux")]
+                    {
+                        match key_code {
+                            Some(KeyCode::ShiftLeft) => self.driver.shift_left_down = pressed,
+                            Some(KeyCode::ShiftRight) => self.driver.shift_right_down = pressed,
+                            _ => {}
+                        }
+                        if linux_x11_ime_active && pressed {
+                            if matches!(logical_key, Key::Dead(_)) {
+                                // A double dead-key press can commit a standalone accent with
+                                // non-empty text; only leave `dead_key_pending` armed when no text
+                                // was committed.
+                                self.driver.dead_key_pending =
+                                    text.as_deref().is_none_or(str::is_empty);
+                            } else if !key_code.is_some_and(is_modifier_key)
+                                && self.driver.dead_key_pending
                             {
-                                let shifted = driver.shift_left_down || driver.shift_right_down;
-                                if let Some(raw_ch) =
-                                    host_keyboard::uncomposed_char(unity_key, shifted)
+                                self.driver.dead_key_pending = false;
+                                if let Some(composed) = &text
+                                    && !composed.is_empty()
                                 {
-                                    let mut utf8 = [0u8; 4];
-                                    let raw_str = raw_ch.encode_utf8(&mut utf8);
-                                    if composed.as_str() != raw_str {
-                                        let raw_start = driver.text.len() as i32;
-                                        driver.text.push_str(raw_str);
-                                        let raw_len = driver.text.len() as i32 - raw_start;
-                                        driver.key_events.push(KeyEvent {
-                                            key: KeyEvent::LEGACY_INPUT_OVERRIDE_KEY,
-                                            pressed: 1,
-                                            text_start: raw_start,
-                                            text_length: raw_len,
-                                        });
+                                    let shifted =
+                                        self.driver.shift_left_down || self.driver.shift_right_down;
+                                    if let Some(raw_ch) =
+                                        host_keyboard::uncomposed_char(unity_key, shifted)
+                                    {
+                                        let mut utf8 = [0u8; 4];
+                                        let raw_str = raw_ch.encode_utf8(&mut utf8);
+                                        if composed.as_str() != raw_str {
+                                            let raw_start = self.driver.text.len() as i32;
+                                            self.driver.text.push_str(raw_str);
+                                            let raw_len = self.driver.text.len() as i32 - raw_start;
+                                            self.driver.key_events.push(KeyEvent {
+                                                key: KeyEvent::LEGACY_INPUT_OVERRIDE_KEY,
+                                                pressed: 1,
+                                                text_start: raw_start,
+                                                text_length: raw_len,
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = logical_key;
                 }
-            }
-            WindowEvent::MouseButtonInput(event) => {
-                let Some(bit) = MOUSE_BUTTONS.iter().position(|b| *b == event.button) else {
-                    continue;
-                };
-                let start = driver.text.len() as i32;
-                driver.key_events.push(KeyEvent {
-                    key: i32::from(input::MOUSE0 + bit as u16),
-                    pressed: i32::from(event.state == ButtonState::Pressed),
-                    text_start: start,
-                    text_length: 0,
-                });
-            }
-            // Text the input method commits joins the frame's text (`Input.inputString`) and comes
-            // as a text-only key event; the composition and whether it is enabled go to
-            // `Input.compositionString` and `Input.imeIsSelected`.
-            WindowEvent::Ime(input) => {
-                use unbound_runtime::ime::{self, ImeEvent};
-                if linux_x11_ime_active {
-                    // On Linux X11 6000.0 (tests/projects/linuxime), Input.compositionString stays
-                    // empty and Input.imeIsSelected stays false; committed text from XIM/compose
-                    // still reaches Input.inputString, IMGUI, UI Toolkit, and Input System.
-                    if let bevy::window::Ime::Commit { value, .. } = input
-                        && !value.is_empty()
-                    {
-                        #[cfg(target_os = "linux")]
-                        {
-                            driver.dead_key_pending = false;
-                        }
-                        let start = driver.text.len() as i32;
-                        driver.text.push_str(value);
-                        let text_length = driver.text.len() as i32 - start;
-                        driver.key_events.push(KeyEvent {
-                            key: 0,
-                            pressed: 1,
-                            text_start: start,
-                            text_length,
-                        });
-                    }
-                    continue;
-                }
-                let is_preedit = matches!(input, bevy::window::Ime::Preedit { .. });
-                let is_commit = matches!(input, bevy::window::Ime::Commit { .. });
-                let event = match input {
-                    bevy::window::Ime::Preedit { value, cursor, .. } => ImeEvent::Preedit {
-                        value,
-                        cursor: *cursor,
-                    },
-                    bevy::window::Ime::Commit { value, .. } => ImeEvent::Commit(value),
-                    bevy::window::Ime::Enabled { .. } => ImeEvent::Enabled,
-                    bevy::window::Ime::Disabled { .. } => ImeEvent::Disabled,
-                };
-                // On macOS, Carbon TIS (`host_ime`) drives `Input.imeIsSelected` independently of
-                // winit's `Ime::Enabled` / `Ime::Disabled` composition lifecycle.
-                let (added, composition_changed) =
-                    ime::event_with_selection(event, &mut driver.text, !mac_ime_active);
-                // Composition changes emit a zero-character KeyDown event (matching Unity
-                // 6000.0.71f1 on macOS) so IMGUI and UI Toolkit text fields update their
-                // selection and composition preview.
-                if mac_ime_active && is_preedit && composition_changed {
-                    let start = driver.text.len() as i32;
-                    driver.key_events.push(KeyEvent {
-                        key: KeyEvent::IME_COMPOSITION_KEY,
-                        pressed: 1,
+                PendingWindowEvent::MouseButton { bit, pressed } => {
+                    let start = self.driver.text.len() as i32;
+                    self.driver.key_events.push(KeyEvent {
+                        key: i32::from(input::MOUSE0 + bit as u16),
+                        pressed: i32::from(pressed),
                         text_start: start,
                         text_length: 0,
                     });
                 }
-                // Committed text also comes as a text-only key event so IMGUI/uGUI/UI Toolkit text
-                // fields and the Input System receive it. On macOS 6000.0, NSTextInputClient
-                // insertText commits do not populate legacy Input.inputString (measured in
-                // tests/projects/macime).
-                if !added.is_empty() {
-                    driver.key_events.push(KeyEvent {
-                        key: if mac_ime_active {
-                            KeyEvent::IME_COMMIT_KEY
-                        } else {
-                            0
+                // Text the input method commits joins the frame's text (`Input.inputString`) and
+                // comes as a text-only key event; the composition and whether it is enabled go to
+                // `Input.compositionString` and `Input.imeIsSelected`.
+                PendingWindowEvent::Ime(input) => {
+                    use unbound_runtime::ime::{self, ImeEvent};
+                    if linux_x11_ime_active {
+                        // On Linux X11 6000.0 (tests/projects/linuxime), Input.compositionString
+                        // stays empty and Input.imeIsSelected stays false; committed text from
+                        // XIM/compose still reaches Input.inputString, IMGUI, UI Toolkit, and
+                        // Input System.
+                        if let Ime::Commit(value) = &input
+                            && !value.is_empty()
+                        {
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.driver.dead_key_pending = false;
+                            }
+                            let start = self.driver.text.len() as i32;
+                            self.driver.text.push_str(value);
+                            let text_length = self.driver.text.len() as i32 - start;
+                            self.driver.key_events.push(KeyEvent {
+                                key: 0,
+                                pressed: 1,
+                                text_start: start,
+                                text_length,
+                            });
+                        }
+                        continue;
+                    }
+                    let is_preedit = matches!(input, Ime::Preedit(..));
+                    let is_commit = matches!(input, Ime::Commit(..));
+                    let event = match &input {
+                        Ime::Preedit(value, cursor) => ImeEvent::Preedit {
+                            value,
+                            cursor: *cursor,
                         },
-                        pressed: 1,
-                        text_start: added.start as i32,
-                        text_length: added.len() as i32,
-                    });
+                        Ime::Commit(value) => ImeEvent::Commit(value),
+                        Ime::Enabled => ImeEvent::Enabled,
+                        Ime::Disabled => ImeEvent::Disabled,
+                    };
+                    // On macOS, Carbon TIS (`host_ime`) drives `Input.imeIsSelected` independently
+                    // of winit's `Ime::Enabled` / `Ime::Disabled` composition lifecycle.
+                    let (added, composition_changed) =
+                        ime::event_with_selection(event, &mut self.driver.text, !mac_ime_active);
+                    // Composition changes emit a zero-character KeyDown event (matching Unity
+                    // 6000.0.71f1 on macOS) so IMGUI and UI Toolkit text fields update their
+                    // selection and composition preview.
+                    if mac_ime_active && is_preedit && composition_changed {
+                        let start = self.driver.text.len() as i32;
+                        self.driver.key_events.push(KeyEvent {
+                            key: KeyEvent::IME_COMPOSITION_KEY,
+                            pressed: 1,
+                            text_start: start,
+                            text_length: 0,
+                        });
+                    }
+                    // Committed text also comes as a text-only key event so IMGUI/uGUI/UI Toolkit
+                    // text fields and the Input System receive it. On macOS 6000.0,
+                    // NSTextInputClient insertText commits do not populate legacy Input.inputString
+                    // (measured in tests/projects/macime).
+                    if !added.is_empty() {
+                        self.driver.key_events.push(KeyEvent {
+                            key: if mac_ime_active {
+                                KeyEvent::IME_COMMIT_KEY
+                            } else {
+                                0
+                            },
+                            pressed: 1,
+                            text_start: added.start as i32,
+                            text_length: added.len() as i32,
+                        });
+                    }
+                    if mac_ime_active && is_commit {
+                        host_ime::finish_external_commit(host_ime::ImeWindow::of(&window));
+                    }
                 }
-                if mac_ime_active
-                    && is_commit
-                    && let Ok(handle) = handles.single()
-                {
-                    host_ime::finish_external_commit(host_ime::ImeWindow::of(handle));
+                PendingWindowEvent::FocusLost => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.driver.dead_key_pending = false;
+                        self.driver.shift_left_down = false;
+                        self.driver.shift_right_down = false;
+                    }
                 }
             }
-            WindowEvent::WindowFocused(focused) if !focused.focused => {
-                #[cfg(target_os = "linux")]
-                {
-                    driver.dead_key_pending = false;
-                    driver.shift_left_down = false;
-                    driver.shift_right_down = false;
-                }
-            }
-            _ => {}
         }
-    }
-    // On measured macOS families (6000.0), query AppKit directly every frame so the pointer tracks
-    // in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit NSEvents), and
-    // locked-cursor warps accurately (matches the macOS Unity 6000.0.71f1 Editor,
-    // tests/projects/initialpointer and tests/projects/inputplatform macos_warp.py). Elsewhere,
-    // Bevy supplies the pointer while it is over the window, measured Linux X11 also accepts
-    // unclamped `CursorMoved` events delivered during X11 drags outside the window, and AppKit
-    // supplies the unlocked pointer outside the window on unmeasured macOS (Q710).
-    let linux_x11_measured =
-        cfg!(target_os = "linux") && driver.linux_warp_measured && pointer_window.is_x11();
-    let cursor_locked = cursors
-        .single()
-        .is_ok_and(|(_, options)| options.grab_mode == CursorGrabMode::Locked);
-    let host_position = if driver.mac_warp_measured {
-        host_pointer::position(pointer_window)
-    } else {
-        None
-    };
-    let (resolved_mouse, pointer_known) = resolve_pointer_position(
-        host_position,
-        window.physical_cursor_position(),
-        last_cursor_moved,
-        linux_x11_measured,
-        cursor_locked,
-        || host_pointer::position(pointer_window),
-    );
-    if let Some(pos) = resolved_mouse {
-        driver.mouse = pos;
-    }
-    // The remote viewers' input joins the window's.
-    let mut watched = false;
-    if let Some(session) = &settings.remote {
-        watched = session.watching();
-        let events = session.take_input();
-        driver.remote.update(events);
-        let size = Vec2::new(
-            window.physical_width() as f32,
-            window.physical_height() as f32,
-        );
-        if let Some(pointer) = driver.remote.pointer
-            && (driver.remote.active || driver.remote.buttons != 0)
-        {
-            driver.mouse = pointer * size;
-        }
-        mouse_buttons |= driver.remote.buttons;
-        for bit in 0..5 {
-            if driver.remote.buttons & (1 << bit) != 0 {
-                driver.keys.set(input::MOUSE0 + bit as u16);
-            }
-        }
-        for code in 0..512u16 {
-            if driver.remote.keys.contains(code) {
-                driver.keys.set(code);
-            }
-        }
-        scroll += driver.remote.scroll;
-        let events = std::mem::take(&mut driver.remote.key_events);
-        for (key, pressed, text) in &events {
-            let start = driver.text.len() as i32;
-            if let Some(c) = text {
-                driver.text.push(*c);
-            }
-            let text_length = driver.text.len() as i32 - start;
-            driver.key_events.push(KeyEvent {
-                key: i32::from(*key),
-                pressed: i32::from(*pressed),
-                text_start: start,
-                text_length,
-            });
-        }
-        driver.remote.key_events = events;
-    }
-    let motion_seq = host_pointer::native_mouse_motion_count();
-    let saw_native_motion = motion_seq != driver.locked_warp_motion_seq;
-    driver.locked_warp_motion_seq = motion_seq;
-    let mut raw_motion = accumulate_locked_raw_motion(
-        mouse_motion.read().map(|event| event.delta),
-        saw_native_motion,
-        cursor_locked,
-        &mut driver.pending_locked_warp_jump,
-    );
-    let linux_x11_locked_active = linux_x11_measured && cursor_locked;
-    if linux_x11_locked_active {
-        let size = (window.physical_width(), window.physical_height());
-        let (cx, cy) = host_pointer::x11_locked_center(size.0, size.1);
-        let center = Vec2::new(cx as f32, cy as f32);
-        let resized_while_locked = driver.linux_locked_engaged
-            && driver.linux_locked_size.is_some_and(|prev| prev != size);
-        if resized_while_locked {
-            if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
-                driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
-            }
-            driver.linux_locked_size = Some(size);
-            raw_motion = Vec2::ZERO;
+
+        // On measured macOS families (6000.0), query AppKit directly every frame so the pointer
+        // tracks in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit
+        // NSEvents), and locked-cursor warps accurately (matches the macOS Unity 6000.0.71f1
+        // Editor, tests/projects/initialpointer and tests/projects/inputplatform macos_warp.py).
+        // Elsewhere, winit supplies the pointer while it is over the window, measured Linux X11
+        // also accepts unclamped `CursorMoved` events delivered during X11 drags outside the
+        // window, and AppKit supplies the unlocked pointer outside the window on unmeasured macOS.
+        let linux_x11_measured =
+            cfg!(target_os = "linux") && self.driver.linux_warp_measured && pointer_window.is_x11();
+        let cursor_locked = self.window_state.grab_mode == CursorGrabMode::Locked;
+        let host_position = if self.driver.mac_warp_measured {
+            host_pointer::position(pointer_window)
         } else {
-            let anchor = driver.linux_locked_anchor.unwrap_or(center);
-            // Under X11 `XGrabPointer` + root `XI_RawMotion`, X.Org delivers duplicate `XI_RawMotion`
-            // events (doubling `MouseMotion`). Measure locked motion from `CursorMoved` displacement
-            // around the landed re-center anchor before re-centering (matches the Linux X11 Unity
-            // 6000.0.71f1 Editor, `tests/projects/inputplatform` `linux_warp.py`).
-            let cursor_pos = last_cursor_moved
-                .map(|fallback| window.physical_cursor_position().unwrap_or(fallback));
-            let physical_motion = linux_x11_locked_motion(cursor_pos, anchor);
-            raw_motion = physical_motion;
-            if physical_motion != Vec2::ZERO {
-                driver.linux_locked_engaged = true;
-                driver.linux_locked_size = Some(size);
-                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
-                    driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
-                }
-            }
-        }
-        if let Some(warp_delta) = driver.pending_linux_locked_warp_delta.take() {
-            raw_motion += warp_delta;
-            driver.linux_locked_engaged = true;
-            driver.linux_locked_size = Some(size);
-        }
-        if driver.linux_locked_engaged {
-            driver.mouse = center;
-        }
-    } else if !cursor_locked {
-        driver.linux_locked_engaged = false;
-        driver.linux_locked_anchor = None;
-        driver.linux_locked_size = None;
-        driver.pending_linux_locked_warp_delta = None;
-    }
-    let applied_warp = driver.applied_warp.take();
-    let input = FrameInput {
-        real_delta_time: dt,
-        screen_width: window.physical_width() as i32,
-        screen_height: window.physical_height() as i32,
-        mouse_x: driver.mouse.x,
-        mouse_y: driver.mouse.y,
-        scroll_x: scroll.x,
-        scroll_y: scroll.y,
-        mouse_buttons,
-        // A game played from a browser has the focus there.
-        focused: i32::from(window.focused || watched),
-        keys: driver.keys.0.as_ptr(),
-        text: driver.text.as_ptr(),
-        text_length: driver.text.len() as i32,
-        quit_requested: i32::from(driver.quit_requested),
-        key_events: driver.key_events.as_ptr(),
-        key_event_count: driver.key_events.len() as i32,
-        paced: 1,
-        raw_motion_x: raw_motion.x,
-        raw_motion_y: raw_motion.y,
-        raw_motion: if linux_x11_locked_active {
-            FrameInput::RAW_MOTION_LINUX_X11_LOCKED
-        } else {
-            1
-        },
-        display_version: unbound_runtime::display::version(),
-        ime_version: unbound_runtime::ime::version(),
-        pointer_known: i32::from(pointer_known),
-        warp_applied: i32::from(applied_warp.is_some()),
-        warp_x: applied_warp.map_or(0.0, |p| p.x),
-        warp_y: applied_warp.map_or(0.0, |p| p.y),
-        pen_events: driver.pen_events.as_ptr(),
-        pen_event_count: driver.pen_events.len() as i32,
-        fixed_step: 0.0,
-    };
-    let keep_going = driver.inner.frame(&input);
-    if keep_going && driver.mac_pen_measured {
-        host_pen::schedule_appkit_drain(pointer_window);
-    }
-    // The presentation follows the game's vertical sync setting.
-    if let Some(vsync) = unbound_runtime::presentation::vsync()
-        && let Ok(mut window) = windows.single_mut()
-    {
-        let mode = if vsync {
-            PresentMode::AutoVsync
-        } else {
-            PresentMode::AutoNoVsync
+            None
         };
-        if window.present_mode != mode {
-            window.present_mode = mode;
+        let (resolved_mouse, pointer_known) = resolve_pointer_position(
+            host_position,
+            self.window_state.physical_cursor_position(),
+            last_cursor_moved,
+            linux_x11_measured,
+            cursor_locked,
+            || host_pointer::position(pointer_window),
+        );
+        if let Some(pos) = resolved_mouse {
+            self.driver.mouse = pos;
         }
-    }
-    if let Ok((entity, mut options)) = cursors.single_mut() {
-        if let Some(mut cursor) = unbound_runtime::cursor::changed(&mut driver.cursor_seen) {
+
+        // The remote viewers' input joins the window's.
+        let mut watched = false;
+        if let Some(session) = &self.settings.remote {
+            watched = session.watching();
+            let events = session.take_input();
+            self.driver.remote.update(events);
+            let size = Vec2::new(
+                self.window_state.physical_width() as f32,
+                self.window_state.physical_height() as f32,
+            );
+            if let Some(pointer) = self.driver.remote.pointer
+                && (self.driver.remote.active || self.driver.remote.buttons != 0)
+            {
+                self.driver.mouse = pointer * size;
+            }
+            mouse_buttons |= self.driver.remote.buttons;
+            for bit in 0..5 {
+                if self.driver.remote.buttons & (1 << bit) != 0 {
+                    self.driver.keys.set(input::MOUSE0 + bit as u16);
+                }
+            }
+            for code in 0..512u16 {
+                if self.driver.remote.keys.contains(code) {
+                    self.driver.keys.set(code);
+                }
+            }
+            scroll += self.driver.remote.scroll;
+            let events = std::mem::take(&mut self.driver.remote.key_events);
+            for (key, pressed, text) in &events {
+                let start = self.driver.text.len() as i32;
+                if let Some(c) = text {
+                    self.driver.text.push(*c);
+                }
+                let text_length = self.driver.text.len() as i32 - start;
+                self.driver.key_events.push(KeyEvent {
+                    key: i32::from(*key),
+                    pressed: i32::from(*pressed),
+                    text_start: start,
+                    text_length,
+                });
+            }
+            self.driver.remote.key_events = events;
+        }
+
+        let motion_seq = host_pointer::native_mouse_motion_count();
+        let saw_native_motion = motion_seq != self.driver.locked_warp_motion_seq;
+        self.driver.locked_warp_motion_seq = motion_seq;
+        let mut raw_motion = accumulate_locked_raw_motion(
+            raw_motion_events,
+            saw_native_motion,
+            cursor_locked,
+            &mut self.driver.pending_locked_warp_jump,
+        );
+        let linux_x11_locked_active = linux_x11_measured && cursor_locked;
+        if linux_x11_locked_active {
+            let size = (
+                self.window_state.physical_width(),
+                self.window_state.physical_height(),
+            );
+            let (cx, cy) = host_pointer::x11_locked_center(size.0, size.1);
+            let center = Vec2::new(cx as f32, cy as f32);
+            let resized_while_locked = self.driver.linux_locked_engaged
+                && self
+                    .driver
+                    .linux_locked_size
+                    .is_some_and(|prev| prev != size);
+            if resized_while_locked {
+                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                    self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                }
+                self.driver.linux_locked_size = Some(size);
+                raw_motion = Vec2::ZERO;
+            } else {
+                let anchor = self.driver.linux_locked_anchor.unwrap_or(center);
+                // Under X11 `XGrabPointer` + root `XI_RawMotion`, X.Org delivers duplicate
+                // `XI_RawMotion` events (doubling `DeviceEvent::MouseMotion`). Measure locked
+                // motion from `CursorMoved` displacement around the landed re-center anchor before
+                // re-centering (matches the Linux X11 Unity 6000.0.71f1 Editor,
+                // `tests/projects/inputplatform` `linux_warp.py`).
+                let cursor_pos = last_cursor_moved.map(|fallback| {
+                    self.window_state
+                        .physical_cursor_position()
+                        .unwrap_or(fallback)
+                });
+                let physical_motion = linux_x11_locked_motion(cursor_pos, anchor);
+                raw_motion = physical_motion;
+                if physical_motion != Vec2::ZERO {
+                    self.driver.linux_locked_engaged = true;
+                    self.driver.linux_locked_size = Some(size);
+                    if let Some((ax, ay)) =
+                        host_pointer::x11_recenter(pointer_window, size.0, size.1)
+                    {
+                        self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                    }
+                }
+            }
+            if let Some(warp_delta) = self.driver.pending_linux_locked_warp_delta.take() {
+                raw_motion += warp_delta;
+                self.driver.linux_locked_engaged = true;
+                self.driver.linux_locked_size = Some(size);
+            }
+            if self.driver.linux_locked_engaged {
+                self.driver.mouse = center;
+            }
+        } else if !cursor_locked {
+            self.driver.linux_locked_engaged = false;
+            self.driver.linux_locked_anchor = None;
+            self.driver.linux_locked_size = None;
+            self.driver.pending_linux_locked_warp_delta = None;
+        }
+
+        let applied_warp = self.driver.applied_warp.take();
+        let input = FrameInput {
+            real_delta_time: dt,
+            screen_width: self.window_state.physical_width() as i32,
+            screen_height: self.window_state.physical_height() as i32,
+            mouse_x: self.driver.mouse.x,
+            mouse_y: self.driver.mouse.y,
+            scroll_x: scroll.x,
+            scroll_y: scroll.y,
+            mouse_buttons,
+            // A game played from a browser has the focus there.
+            focused: i32::from(self.window_state.focused || watched),
+            keys: self.driver.keys.0.as_ptr(),
+            text: self.driver.text.as_ptr(),
+            text_length: self.driver.text.len() as i32,
+            quit_requested: i32::from(self.driver.quit_requested),
+            key_events: self.driver.key_events.as_ptr(),
+            key_event_count: self.driver.key_events.len() as i32,
+            paced: 1,
+            raw_motion_x: raw_motion.x,
+            raw_motion_y: raw_motion.y,
+            raw_motion: if linux_x11_locked_active {
+                FrameInput::RAW_MOTION_LINUX_X11_LOCKED
+            } else {
+                1
+            },
+            display_version: unbound_runtime::display::version(),
+            ime_version: unbound_runtime::ime::version(),
+            pointer_known: i32::from(pointer_known),
+            warp_applied: i32::from(applied_warp.is_some()),
+            warp_x: applied_warp.map_or(0.0, |p| p.x),
+            warp_y: applied_warp.map_or(0.0, |p| p.y),
+            pen_events: self.driver.pen_events.as_ptr(),
+            pen_event_count: self.driver.pen_events.len() as i32,
+            fixed_step: 0.0,
+        };
+        let keep_going = self.driver.inner.frame(&input);
+        if keep_going && self.driver.mac_pen_measured {
+            host_pen::schedule_appkit_drain(pointer_window);
+        }
+
+        // The presentation follows the game's vertical sync setting.
+        if let Some(vsync) = unbound_runtime::presentation::vsync() {
+            let mode = if vsync {
+                render::PresentMode::AutoVsync
+            } else {
+                render::PresentMode::AutoNoVsync
+            };
+            if self.window_state.present_mode != mode {
+                self.window_state.present_mode = mode;
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.set_present_mode(mode);
+                }
+            }
+        }
+
+        // Apply cursor lock/visibility/image and warps.
+        if let Some(mut cursor) = unbound_runtime::cursor::changed(&mut self.driver.cursor_seen) {
             let warp = cursor.warp.take();
-            let was_locked = options.grab_mode == CursorGrabMode::Locked;
+            let was_locked = self.window_state.grab_mode == CursorGrabMode::Locked;
             // A warp alone leaves the applied lock, visibility and image (and a pointer Escape
             // gave back) as they are.
-            if warp.is_none() || driver.cursor.as_ref() != Some(&cursor) {
+            if warp.is_none() || self.driver.cursor.as_ref() != Some(&cursor) {
                 apply_cursor(
+                    &window,
+                    event_loop,
                     &cursor,
-                    entity,
-                    &mut options,
-                    driver.mac_warp_measured,
+                    &mut self.window_state,
+                    self.driver.mac_warp_measured,
                     linux_x11_measured,
-                    &mut images,
-                    &mut driver.cursor_images,
-                    &mut commands,
+                    &mut self.driver.cursor_images,
                 );
-                driver.cursor_released = false;
+                self.driver.cursor_released = false;
             }
-            driver.cursor = Some(cursor);
-            let locked = options.grab_mode == CursorGrabMode::Locked;
+            self.driver.cursor = Some(cursor);
+            let locked = self.window_state.grab_mode == CursorGrabMode::Locked;
             if !locked {
-                driver.pending_locked_warp_jump = None;
-                driver.linux_locked_engaged = false;
-                driver.linux_locked_anchor = None;
-                driver.linux_locked_size = None;
-                driver.pending_linux_locked_warp_delta = None;
+                self.driver.pending_locked_warp_jump = None;
+                self.driver.linux_locked_engaged = false;
+                self.driver.linux_locked_anchor = None;
+                self.driver.linux_locked_size = None;
+                self.driver.pending_linux_locked_warp_delta = None;
             }
-            if let Some(warp) = warp
-                && let Ok(mut window) = windows.single_mut()
-            {
-                let size = (window.physical_width(), window.physical_height());
+            if let Some(warp) = warp {
+                let size = (
+                    self.window_state.physical_width(),
+                    self.window_state.physical_height(),
+                );
                 match warp_cursor(
-                    &mut window,
+                    &window,
+                    &mut self.window_state,
                     pointer_window,
                     warp,
-                    driver.mac_warp_measured,
-                    driver.linux_warp_measured,
+                    self.driver.mac_warp_measured,
+                    self.driver.linux_warp_measured,
                     was_locked,
                     locked,
-                    driver.linux_locked_engaged,
-                    driver.mouse,
-                    &mut driver.warp_outside_warned,
+                    self.driver.linux_locked_engaged,
+                    self.driver.mouse,
+                    &mut self.driver.warp_outside_warned,
                 ) {
                     WarpAction::None => {}
                     WarpAction::MacApplied(outcome) => {
-                        driver.applied_warp = Some(Vec2::new(
+                        self.driver.applied_warp = Some(Vec2::new(
                             outcome.landed_pixels.0 as f32,
                             outcome.landed_pixels.1 as f32,
                         ));
@@ -945,126 +1405,261 @@ fn drive(
                                 outcome.quartz_jump.1 as f32,
                             );
                             if jump != Vec2::ZERO {
-                                let prev = driver.pending_locked_warp_jump.unwrap_or(Vec2::ZERO);
-                                driver.pending_locked_warp_jump = Some(prev + jump);
-                                driver.locked_warp_motion_seq =
+                                let prev =
+                                    self.driver.pending_locked_warp_jump.unwrap_or(Vec2::ZERO);
+                                self.driver.pending_locked_warp_jump = Some(prev + jump);
+                                self.driver.locked_warp_motion_seq =
                                     host_pointer::native_mouse_motion_count();
                             }
                         }
                     }
                     WarpAction::LinuxLockedDelta { delta, anchor } => {
-                        let prev = driver.pending_linux_locked_warp_delta.unwrap_or(Vec2::ZERO);
-                        driver.pending_linux_locked_warp_delta = Some(prev + delta);
-                        driver.linux_locked_engaged = true;
-                        driver.linux_locked_anchor = Some(anchor);
-                        driver.linux_locked_size = Some(size);
+                        let prev = self
+                            .driver
+                            .pending_linux_locked_warp_delta
+                            .unwrap_or(Vec2::ZERO);
+                        self.driver.pending_linux_locked_warp_delta = Some(prev + delta);
+                        self.driver.linux_locked_engaged = true;
+                        self.driver.linux_locked_anchor = Some(anchor);
+                        self.driver.linux_locked_size = Some(size);
                     }
                     WarpAction::LinuxDeferUnlock(deferred) => {
-                        driver.deferred_x11_warp = Some(deferred);
+                        // Ensure winit's X11 connection has completed `XUngrabPointer` on the
+                        // server before warping over our separate X11 connection.
+                        let _ = window.inner_position();
+                        let _ = host_pointer::x11_warp(
+                            deferred.window,
+                            deferred.x,
+                            deferred.y,
+                            deferred.width,
+                            deferred.height,
+                            false,
+                        );
                     }
                 }
-            } else if linux_x11_measured
-                && locked
-                && !was_locked
-                && let Ok(window) = windows.single()
-            {
-                let size = (window.physical_width(), window.physical_height());
+            } else if linux_x11_measured && locked && !was_locked {
+                let size = (
+                    self.window_state.physical_width(),
+                    self.window_state.physical_height(),
+                );
                 if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
-                    driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                    self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                 }
-                driver.linux_locked_engaged = true;
-                driver.linux_locked_size = Some(size);
+                self.driver.linux_locked_engaged = true;
+                self.driver.linux_locked_size = Some(size);
             }
-        } else if let Some(cursor) = &driver.cursor
+        } else if let Some(cursor) = &self.driver.cursor
             && (cursor.lock != 0 || !cursor.visible)
         {
             // Escape gives the pointer back, a click in the window takes it again (the Editor's
             // game view does so).
-            if !driver.cursor_released && keys.just_pressed(KeyCode::Escape) {
-                options.grab_mode = CursorGrabMode::None;
-                options.visible = true;
-                driver.cursor_released = true;
-                driver.pending_locked_warp_jump = None;
-                driver.linux_locked_engaged = false;
-                driver.linux_locked_anchor = None;
-                driver.linux_locked_size = None;
-                driver.pending_linux_locked_warp_delta = None;
-            } else if driver.cursor_released && buttons.just_pressed(MouseButton::Left) {
-                options.grab_mode =
-                    grab_mode(cursor.lock, driver.mac_warp_measured, linux_x11_measured);
-                options.visible = cursor_visible(cursor, linux_x11_measured);
-                driver.cursor_released = false;
-                if linux_x11_measured
-                    && options.grab_mode == CursorGrabMode::Locked
-                    && let Ok(window) = windows.single()
-                {
-                    let size = (window.physical_width(), window.physical_height());
+            if !self.driver.cursor_released && just_pressed_escape {
+                set_grab_mode(&window, &mut self.window_state, CursorGrabMode::None);
+                set_cursor_visible(&window, &mut self.window_state, true);
+                self.driver.cursor_released = true;
+                self.driver.pending_locked_warp_jump = None;
+                self.driver.linux_locked_engaged = false;
+                self.driver.linux_locked_anchor = None;
+                self.driver.linux_locked_size = None;
+                self.driver.pending_linux_locked_warp_delta = None;
+            } else if self.driver.cursor_released && just_pressed_left_mouse {
+                let mode = grab_mode(
+                    cursor.lock,
+                    self.driver.mac_warp_measured,
+                    linux_x11_measured,
+                );
+                set_grab_mode(&window, &mut self.window_state, mode);
+                set_cursor_visible(
+                    &window,
+                    &mut self.window_state,
+                    cursor_visible(cursor, linux_x11_measured),
+                );
+                self.driver.cursor_released = false;
+                if linux_x11_measured && self.window_state.grab_mode == CursorGrabMode::Locked {
+                    let size = (
+                        self.window_state.physical_width(),
+                        self.window_state.physical_height(),
+                    );
                     if let Some((ax, ay)) =
                         host_pointer::x11_recenter(pointer_window, size.0, size.1)
                     {
-                        driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
+                        self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                     }
-                    driver.linux_locked_engaged = true;
-                    driver.linux_locked_size = Some(size);
+                    self.driver.linux_locked_engaged = true;
+                    self.driver.linux_locked_size = Some(size);
                 }
             }
         }
-    }
-    // The game's IME request (`Input.imeCompositionMode`, `Input.compositionCursorPos` in window
-    // pixels from the top left; Bevy places the input method's windows in the system's logical
-    // pixels, whatever scale the window's resolution overrides).
-    if let Some(request) = unbound_runtime::ime::take_request()
-        && settings.remote.is_none()
-        && let Ok(mut window) = windows.single_mut()
-    {
-        let position = Vec2::from(request.position) / window.resolution.base_scale_factor();
-        // On Linux X11 without an external XIM server (unset / `@im=local` / `@im=none`), leave
-        // winit's `ime_enabled` off so xkbcommon handles dead-key compose locally while preserving
-        // physical key events for legacy `Input.inputString` (tests/projects/linuxime). With a
-        // configured external XIM server, forward `request.enabled` and `ime_position` to XIM.
-        #[cfg(target_os = "linux")]
-        let desired_enabled = if linux_x11_ime_active && !driver.linux_external_xim {
-            false
-        } else {
-            request.enabled
-        };
-        #[cfg(not(target_os = "linux"))]
-        let desired_enabled = request.enabled;
-        if window.ime_enabled != desired_enabled {
-            let disabling = window.ime_enabled && !desired_enabled;
-            window.ime_enabled = desired_enabled;
-            if disabling
-                && mac_ime_active
-                && let Ok(handle) = handles.single()
-            {
-                host_ime::discard_marked_text(host_ime::ImeWindow::of(handle));
+
+        // The game's IME request (`Input.imeCompositionMode`, `Input.compositionCursorPos` in
+        // window pixels from the top left; winit places the input method's windows in the system's
+        // logical pixels).
+        if let Some(request) = unbound_runtime::ime::take_request()
+            && self.settings.remote.is_none()
+        {
+            let position =
+                Vec2::from(request.position) / self.window_state.base_scale_factor as f32;
+            // On Linux X11 without an external XIM server (unset / `@im=local` / `@im=none`),
+            // leave winit's `ime_allowed` off so xkbcommon handles dead-key compose locally while
+            // preserving physical key events for legacy `Input.inputString`
+            // (tests/projects/linuxime). With a configured external XIM server, forward
+            // `request.enabled` and `ime_position` to XIM.
+            #[cfg(target_os = "linux")]
+            let desired_enabled = if linux_x11_ime_active && !self.driver.linux_external_xim {
+                false
+            } else {
+                request.enabled
+            };
+            #[cfg(not(target_os = "linux"))]
+            let desired_enabled = request.enabled;
+            if self.window_state.ime_enabled != desired_enabled {
+                let disabling = self.window_state.ime_enabled && !desired_enabled;
+                self.window_state.ime_enabled = desired_enabled;
+                window.set_ime_allowed(desired_enabled);
+                if disabling && mac_ime_active {
+                    host_ime::discard_marked_text(host_ime::ImeWindow::of(&window));
+                }
+            }
+            if self.window_state.ime_position != position {
+                self.window_state.ime_position = position;
+                window.set_ime_cursor_area(
+                    LogicalPosition::new(position.x, position.y),
+                    PhysicalSize::new(10, 10),
+                );
             }
         }
-        if window.ime_position != position {
-            window.ime_position = position;
-        }
-    }
-    driver.frames += 1;
-    if let Some(session) = &settings.remote {
-        remote::capture(&mut commands, session, &settings.remote_capture);
-    }
-    let frame = driver.frames;
-    for (_, path) in settings.snapshots.iter().filter(|(at, _)| *at == frame) {
-        let pending = settings.pending.clone();
-        pending.fetch_add(1, Ordering::SeqCst);
-        captures.request(path.clone(), move || {
-            pending.fetch_sub(1, Ordering::SeqCst);
-        });
-    }
-    if !keep_going || driver.quit_requested {
-        driver.stop();
-        exit.write(AppExit::Success);
-    }
-}
 
-fn flush_deferred_x11_warp(mut driver: NonSendMut<Driver>) {
-    if let Some(warp) = driver.deferred_x11_warp.take() {
-        let _ = host_pointer::x11_warp(warp.window, warp.x, warp.y, warp.width, warp.height, false);
+        self.driver.frames += 1;
+        if let Some(session) = &self.settings.remote {
+            remote::capture(&self.captures, session, &self.settings.remote_capture);
+        }
+        let frame = self.driver.frames;
+        for (_, path) in self
+            .settings
+            .snapshots
+            .iter()
+            .filter(|(at, _)| *at == frame)
+        {
+            let pending = self.settings.pending.clone();
+            pending.fetch_add(1, Ordering::SeqCst);
+            self.captures.request(path.clone(), move || {
+                pending.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        if let Some(limit) = self.settings.frames
+            && self.driver.frames >= limit
+            && self.settings.screenshot.is_some()
+            && !self.settings.screenshot_requested
+        {
+            self.settings.screenshot_requested = true;
+            let path = self.settings.screenshot.clone().unwrap();
+            let saved = self.settings.saved.clone();
+            self.captures
+                .request(path, move || saved.store(true, Ordering::SeqCst));
+        }
+        !keep_going || self.driver.quit_requested
+    }
+
+    /// Publishes the display the window is on for `Screen.currentResolution` & co
+    /// (`unbound_runtime::display`): the monitor the window system places the window on, else the
+    /// primary monitor. These APIs describe the host desktop, including in a remote session.
+    /// Republished when the window changes monitor or the monitor's description changes.
+    fn publish_display(&mut self, event_loop: &ActiveEventLoop) {
+        use unbound_runtime::display::{self, Display, DisplayMode, DisplaySnapshot};
+        use wgpu::rwh::HasWindowHandle as _;
+        let Some(window) = &self.window else {
+            return;
+        };
+        let found = window
+            .current_monitor()
+            .or_else(|| event_loop.primary_monitor());
+        let key = PublishedMonitor {
+            size: found.as_ref().map(|m| {
+                let s = m.size();
+                (s.width, s.height)
+            }),
+            refresh_rate_millihertz: found
+                .as_ref()
+                .and_then(MonitorHandle::refresh_rate_millihertz),
+            handle: found.clone(),
+        };
+        let host_changed = host_display::changed();
+        if self.published_monitor.as_ref() == Some(&key) && !host_changed {
+            return;
+        }
+        self.published_monitor = Some(key);
+        let view = window
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                #[cfg(target_os = "macos")]
+                wgpu::rwh::RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view),
+                _ => None,
+            });
+        let Some(monitor) = found else {
+            // Before the window system reports its monitors, the window itself tells its screen
+            // (macOS), so the display known at startup is not dropped.
+            if view.is_some()
+                && let Ok(snapshot) = host_display::snapshot(None, host_display::WindowView(view))
+            {
+                display::publish(Display::Known(snapshot));
+                return;
+            }
+            display::publish(Display::Unavailable(
+                "the window system reports no monitor".into(),
+            ));
+            return;
+        };
+        let monitor_name = monitor.name();
+        match host_display::snapshot(monitor_name.as_deref(), host_display::WindowView(view)) {
+            Ok(snapshot) => {
+                host_display::watch();
+                display::publish(Display::Known(snapshot));
+                return;
+            }
+            Err(error) => tracing::warn!("Screen display details unavailable: {error:#}"),
+        }
+        let size = monitor.size();
+        let refresh = monitor.refresh_rate_millihertz();
+        let details = host_display::Details {
+            refresh_numerator: refresh.unwrap_or(0),
+            refresh_denominator: if refresh.is_some() { 1000 } else { 1 },
+            ..Default::default()
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash as _, Hasher as _};
+        monitor_name.hash(&mut hasher);
+        (size.width, size.height).hash(&mut hasher);
+        let pos = monitor.position();
+        (pos.x, pos.y).hash(&mut hasher);
+        display::publish(Display::Known(DisplaySnapshot {
+            dpi: details.dpi,
+            info_refresh_numerator: details.refresh_numerator,
+            info_refresh_denominator: details.refresh_denominator.max(1),
+            work_area: details
+                .work_area
+                .unwrap_or([0, 0, size.width as i32, size.height as i32]),
+            id: hasher.finish(),
+            name: monitor_name,
+            width: size.width,
+            height: size.height,
+            refresh_rate_millihertz: refresh,
+            refresh_ratio: None,
+            points: None,
+            scale_factor: monitor.scale_factor(),
+            modes: monitor
+                .video_modes()
+                .map(|mode| {
+                    let mode_size = mode.size();
+                    DisplayMode {
+                        width: mode_size.width,
+                        height: mode_size.height,
+                        refresh_rate_millihertz: mode.refresh_rate_millihertz(),
+                        refresh_ratio: None,
+                    }
+                })
+                .collect(),
+        }));
     }
 }
 
@@ -1085,6 +1680,33 @@ fn is_modifier_key(key: KeyCode) -> bool {
     )
 }
 
+fn attempt_grab(window: &Window, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
+    match mode {
+        CursorGrabMode::None => window.set_cursor_grab(CursorGrabMode::None),
+        CursorGrabMode::Confined => window
+            .set_cursor_grab(CursorGrabMode::Confined)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::None)),
+        CursorGrabMode::Locked => window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)),
+    }
+}
+
+fn set_grab_mode(window: &Window, state: &mut WindowState, mode: CursorGrabMode) {
+    if let Err(error) = attempt_grab(window, mode) {
+        tracing::warn!("could not set cursor grab mode {mode:?}: {error}");
+    } else {
+        state.grab_mode = mode;
+    }
+}
+
+fn set_cursor_visible(window: &Window, state: &mut WindowState, visible: bool) {
+    if state.cursor_visible != visible {
+        window.set_cursor_visible(visible);
+        state.cursor_visible = visible;
+    }
+}
+
 /// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
 /// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
 /// unmeasured releases and Wayland retain `cursor.visible`.
@@ -1096,70 +1718,86 @@ fn cursor_visible(cursor: &unbound_runtime::cursor::CursorState, linux_x11_measu
 /// cursor: its raw motion still reaches the game), the visibility, the image and its hotspot.
 #[allow(clippy::too_many_arguments)]
 fn apply_cursor(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
     cursor: &unbound_runtime::cursor::CursorState,
-    window: Entity,
-    options: &mut CursorOptions,
+    window_state: &mut WindowState,
     mac_warp_measured: bool,
     linux_warp_measured: bool,
-    images: &mut Assets<Image>,
     cursor_images: &mut CursorImages,
-    commands: &mut Commands,
 ) {
-    options.grab_mode = grab_mode(cursor.lock, mac_warp_measured, linux_warp_measured);
-    options.visible = cursor_visible(cursor, linux_warp_measured);
-    let icon = match &cursor.image {
-        None => CursorIcon::System(SystemCursorIcon::Default),
-        Some(image) => {
-            let handle = cursor_images.handle(image, images);
-            CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
-                handle,
-                hotspot: image.hotspot,
-                ..Default::default()
-            }))
-        }
+    set_grab_mode(
+        window,
+        window_state,
+        grab_mode(cursor.lock, mac_warp_measured, linux_warp_measured),
+    );
+    set_cursor_visible(
+        window,
+        window_state,
+        cursor_visible(cursor, linux_warp_measured),
+    );
+    let icon: Cursor = match &cursor.image {
+        None => CursorIcon::Default.into(),
+        Some(image) => match cursor_images.get_or_create(image, |img| {
+            let width = u16::try_from(img.width)
+                .map_err(|_| format!("cursor width {} exceeds u16::MAX", img.width))?;
+            let height = u16::try_from(img.height)
+                .map_err(|_| format!("cursor height {} exceeds u16::MAX", img.height))?;
+            let source = CustomCursor::from_rgba(
+                img.rgba.clone(),
+                width,
+                height,
+                img.hotspot.0,
+                img.hotspot.1,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(event_loop.create_custom_cursor(source))
+        }) {
+            Ok(custom) => custom.into(),
+            Err(error) => {
+                tracing::warn!("invalid custom cursor image: {error}");
+                CursorIcon::Default.into()
+            }
+        },
     };
-    commands.entity(window).insert(icon);
+    window.set_cursor(icon);
 }
 
-/// One image per distinct cursor (picture and hotspot): a cursor set again (a texture cursor
-/// hovered again, an animated cursor's frames cycled) reuses its image, so the window's cache of
-/// system cursors, kept per image and never emptied, holds one entry per distinct cursor and does
-/// not grow when cursors repeat.
-#[derive(Default)]
-struct CursorImages {
-    images: std::collections::HashMap<unbound_runtime::cursor::CursorImage, Handle<Image>>,
+/// One system cursor per distinct cursor image (picture and hotspot): a cursor set again (a
+/// texture cursor hovered again, an animated cursor's frames cycled) reuses its handle, so the
+/// cache holds one entry per distinct cursor and does not grow when cursors repeat.
+struct CursorImages<T = CustomCursor> {
+    images: HashMap<unbound_runtime::cursor::CursorImage, T>,
 }
 
-impl CursorImages {
-    fn handle(
+impl<T> Default for CursorImages<T> {
+    fn default() -> Self {
+        Self {
+            images: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> CursorImages<T> {
+    fn get_or_create(
         &mut self,
         image: &unbound_runtime::cursor::CursorImage,
-        images: &mut Assets<Image>,
-    ) -> Handle<Image> {
-        if let Some(handle) = self.images.get(image) {
-            return handle.clone();
+        create: impl FnOnce(&unbound_runtime::cursor::CursorImage) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some(existing) = self.images.get(image) {
+            return Ok(existing.clone());
         }
-        let handle = images.add(Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: image.width,
-                height: image.height,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            image.rgba.clone(),
-            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-            bevy::asset::RenderAssetUsages::MAIN_WORLD,
-        ));
-        self.images.insert(image.clone(), handle.clone());
-        handle
+        let created = create(image)?;
+        self.images.insert(image.clone(), created.clone());
+        Ok(created)
     }
 }
 
 /// Sums a frame's raw mouse-motion events and removes a macOS Quartz warp-induced displacement
-/// once when at least one motion event arrives while locked — whether reported via Bevy's
-/// `MouseMotion` stream (including multi-event zero-sum frames) or observed directly on macOS
-/// AppKit via `saw_native_motion` (a single zero-delta `NSEvent` dropped by winit) — preserving
-/// any genuine physical mouse motion in the frame.
+/// once when at least one motion event arrives while locked — whether reported via winit's
+/// `DeviceEvent::MouseMotion` stream (including multi-event zero-sum frames) or observed directly
+/// on macOS AppKit via `saw_native_motion` (a single zero-delta `NSEvent` dropped by winit) —
+/// preserving any genuine physical mouse motion in the frame.
 fn accumulate_locked_raw_motion(
     events: impl IntoIterator<Item = Vec2>,
     saw_native_motion: bool,
@@ -1184,10 +1822,10 @@ fn accumulate_locked_raw_motion(
 
 /// Resolves the frame's pointer position and whether the host currently knows it:
 /// 1. Measured macOS live AppKit query (`host_position`),
-/// 2. Bevy's in-window `Window::physical_cursor_position()`,
+/// 2. Winit's in-window cursor position (`window_cursor`),
 /// 3. On measured Linux X11 only, unclamped `CursorMoved` (e.g. X11 implicit button-grab drag
-///    outside the window where `Window::physical_cursor_position()` returns `None`),
-/// 4. Unlocked host fallback (`unlocked_host_position`, AppKit on unmeasured macOS, Q710).
+///    outside the window where `window_cursor` is `None`),
+/// 4. Unlocked host fallback (`unlocked_host_position`, AppKit on unmeasured macOS).
 fn resolve_pointer_position(
     host_position: Option<(f64, f64)>,
     window_cursor: Option<Vec2>,
@@ -1255,14 +1893,15 @@ impl PartialEq for DeferredX11Warp {
 /// cancelling Quartz's local-event suppression on unlocked warps), returning the host-confirmed
 /// post-warp position and Quartz displacement. On measured Linux X11 families
 /// (`linux_warp_measured && warp.linux_measured`), warps directly through X11 with floor
-/// coordinates (including outside-window targets without warning), defers unlocked warps on a
-/// same-frame unlock until after `Last` ungrabs the pointer, and computes the root-clamped delta
-/// while keeping a locked cursor centered. Elsewhere (Wayland and unmeasured release families),
-/// Bevy moves the system's cursor when the window's cursor position changes, only to a position
-/// inside the window; one outside is reported (once) and not applied.
+/// coordinates (including outside-window targets without warning), synchronizes pointer ungrab
+/// on a same-frame unlock before warping, and computes the root-clamped delta while keeping a
+/// locked cursor centered. Elsewhere (Wayland and unmeasured release families), winit moves the
+/// system's cursor only to a position inside the window; one outside is reported (once) and not
+/// applied.
 #[allow(clippy::too_many_arguments)]
 fn warp_cursor(
-    window: &mut Window,
+    window: &Window,
+    window_state: &mut WindowState,
     pointer_window: host_pointer::PointerWindow,
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
@@ -1274,7 +1913,7 @@ fn warp_cursor(
     warned: &mut bool,
 ) -> WarpAction {
     warp_cursor_with(
-        window,
+        window_state,
         pointer_window,
         warp,
         mac_warp_measured,
@@ -1284,6 +1923,11 @@ fn warp_cursor(
         linux_locked_engaged,
         current_mouse,
         warned,
+        |x, y| {
+            if let Err(error) = window.set_cursor_position(PhysicalPosition::new(x, y)) {
+                tracing::error!("could not set cursor position: {error}");
+            }
+        },
         |x, y, was_locked, locked| host_pointer::warp(pointer_window, x, y, was_locked, locked),
         |x, y, width, height, locked| {
             host_pointer::x11_warp(pointer_window, x, y, width, height, locked)
@@ -1293,7 +1937,7 @@ fn warp_cursor(
 
 #[allow(clippy::too_many_arguments)]
 fn warp_cursor_with(
-    window: &mut Window,
+    window: &mut WindowState,
     pointer_window: host_pointer::PointerWindow,
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
@@ -1303,6 +1947,7 @@ fn warp_cursor_with(
     linux_locked_engaged: bool,
     current_mouse: Vec2,
     warned: &mut bool,
+    set_window_cursor: impl FnOnce(f64, f64),
     mac_host_warp: impl FnOnce(f64, f64, bool, bool) -> Option<Option<host_pointer::WarpOutcome>>,
     linux_host_warp: impl FnOnce(
         f64,
@@ -1361,9 +2006,10 @@ fn warp_cursor_with(
     }
     let width = f64::from(window.physical_width());
     let height = f64::from(window.physical_height());
-    let target = bevy::math::DVec2::new(x, height - y);
-    if target.x >= 0.0 && target.y >= 0.0 && target.x < width && target.y < height {
+    let target = (x, height - y);
+    if target.0 >= 0.0 && target.1 >= 0.0 && target.0 < width && target.1 < height {
         window.set_physical_cursor_position(Some(target));
+        set_window_cursor(target.0, target.1);
     } else if !*warned {
         *warned = true;
         tracing::warn!(
@@ -1397,25 +2043,6 @@ fn grab_mode(lock: i32, mac_warp_measured: bool, linux_warp_measured: bool) -> C
     }
 }
 
-fn finish_run(
-    mut driver: NonSendMut<Driver>,
-    settings: Res<RunSettings>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let Some(limit) = settings.frames else {
-        return;
-    };
-    let done = if settings.screenshot.is_some() {
-        settings.saved.load(Ordering::SeqCst)
-    } else {
-        driver.frames >= limit
-    } && settings.pending.load(Ordering::SeqCst) == 0;
-    if done {
-        driver.stop();
-        exit.write(AppExit::Success);
-    }
-}
-
 /// The window size the host gives a window asked for at `width` x `height` pixels: on macOS a
 /// titled window's content is kept within the main screen's usable area, so a larger request
 /// gets that; elsewhere the request itself. Called before the window opens, so scripts see the
@@ -1442,106 +2069,6 @@ pub fn initialize_display() {
             unbound_runtime::display::Display::Unavailable(format!("{error:#}")),
         ),
     }
-}
-
-/// Publishes the display the window is on for `Screen.currentResolution` & co
-/// (`unbound_runtime::display`): the monitor the window system places the window on, else the
-/// primary monitor. These APIs describe the host desktop, including in a remote session.
-/// Republished when the window changes monitor or the monitor's description changes.
-fn publish_display(
-    // On the main thread, where macOS's host display query reads AppKit.
-    _main: NonSend<Driver>,
-    windows: Query<Option<&bevy::window::OnMonitor>, With<PrimaryWindow>>,
-    handles: Query<&bevy::window::RawHandleWrapper, With<PrimaryWindow>>,
-    monitors: Query<(
-        Entity,
-        Ref<bevy::window::Monitor>,
-        bevy::ecs::query::Has<bevy::window::PrimaryMonitor>,
-    )>,
-    mut published: Local<Option<Option<Entity>>>,
-) {
-    use unbound_runtime::display::{self, Display, DisplayMode, DisplaySnapshot};
-    let on = windows.single().ok().flatten().map(|link| link.0);
-    let found = on
-        .and_then(|entity| monitors.get(entity).ok())
-        .or_else(|| monitors.iter().find(|(_, _, primary)| *primary));
-    let key = found.as_ref().map(|(entity, _, _)| *entity);
-    let changed = found
-        .as_ref()
-        .is_some_and(|(_, monitor, _)| monitor.is_changed());
-    let host_changed = host_display::changed();
-    if *published == Some(key) && !changed && !host_changed {
-        return;
-    }
-    *published = Some(key);
-    let view = handles
-        .single()
-        .ok()
-        .and_then(|handle| match handle.get_window_handle() {
-            #[cfg(target_os = "macos")]
-            wgpu::rwh::RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view),
-            _ => None,
-        });
-    let Some((entity, monitor, _)) = found else {
-        // Before the window system reports its monitors, the window itself tells its screen
-        // (macOS), so the display known at startup is not dropped.
-        if view.is_some()
-            && let Ok(snapshot) = host_display::snapshot(None, host_display::WindowView(view))
-        {
-            display::publish(Display::Known(snapshot));
-            return;
-        }
-        display::publish(Display::Unavailable(
-            "the window system reports no monitor".into(),
-        ));
-        return;
-    };
-    match host_display::snapshot(monitor.name.as_deref(), host_display::WindowView(view)) {
-        Ok(snapshot) => {
-            host_display::watch();
-            display::publish(Display::Known(snapshot));
-            return;
-        }
-        Err(error) => tracing::warn!("Screen display details unavailable: {error:#}"),
-    }
-    let details = host_display::Details {
-        refresh_numerator: monitor.refresh_rate_millihertz.unwrap_or(0),
-        refresh_denominator: if monitor.refresh_rate_millihertz.is_some() {
-            1000
-        } else {
-            1
-        },
-        ..Default::default()
-    };
-    display::publish(Display::Known(DisplaySnapshot {
-        dpi: details.dpi,
-        info_refresh_numerator: details.refresh_numerator,
-        info_refresh_denominator: details.refresh_denominator.max(1),
-        work_area: details.work_area.unwrap_or([
-            0,
-            0,
-            monitor.physical_width as i32,
-            monitor.physical_height as i32,
-        ]),
-        id: entity.to_bits(),
-        name: monitor.name.clone(),
-        width: monitor.physical_width,
-        height: monitor.physical_height,
-        refresh_rate_millihertz: monitor.refresh_rate_millihertz,
-        refresh_ratio: None,
-        points: None,
-        scale_factor: monitor.scale_factor,
-        modes: monitor
-            .video_modes
-            .iter()
-            .map(|mode| DisplayMode {
-                width: mode.physical_size.x,
-                height: mode.physical_size.y,
-                refresh_rate_millihertz: mode.refresh_rate_millihertz,
-                refresh_ratio: None,
-            })
-            .collect(),
-    }));
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1580,32 +2107,58 @@ mod cursor_image_tests {
 
     #[test]
     fn a_cursor_set_again_reuses_its_image() {
-        let mut assets = Assets::<Image>::default();
-        let mut cache = CursorImages::default();
-        let first = cache.handle(&picture(1, (0, 0)), &mut assets);
-        assert_eq!(first, cache.handle(&picture(1, (0, 0)), &mut assets));
-        assert_eq!(assets.len(), 1);
+        let mut next = 0usize;
+        let mut cache = CursorImages::<usize>::default();
+        let first = cache
+            .get_or_create(&picture(1, (0, 0)), |_| {
+                next += 1;
+                Ok(next)
+            })
+            .unwrap();
+        let second = cache
+            .get_or_create(&picture(1, (0, 0)), |_| {
+                next += 1;
+                Ok(next)
+            })
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(next, 1);
     }
 
     #[test]
     fn another_hotspot_gets_its_own_image() {
-        let mut assets = Assets::<Image>::default();
-        let mut cache = CursorImages::default();
-        let a = cache.handle(&picture(1, (0, 0)), &mut assets);
-        let b = cache.handle(&picture(1, (1, 0)), &mut assets);
+        let mut next = 0usize;
+        let mut cache = CursorImages::<usize>::default();
+        let a = cache
+            .get_or_create(&picture(1, (0, 0)), |_| {
+                next += 1;
+                Ok(next)
+            })
+            .unwrap();
+        let b = cache
+            .get_or_create(&picture(1, (1, 0)), |_| {
+                next += 1;
+                Ok(next)
+            })
+            .unwrap();
         assert_ne!(a, b);
     }
 
     #[test]
     fn a_cycle_of_cursors_adds_no_image_after_its_first_round() {
-        let mut assets = Assets::<Image>::default();
-        let mut cache = CursorImages::default();
+        let mut next = 0usize;
+        let mut cache = CursorImages::<usize>::default();
         for _round in 0..3 {
             for value in 0..40u8 {
-                cache.handle(&picture(value, (0, 0)), &mut assets);
+                cache
+                    .get_or_create(&picture(value, (0, 0)), |_| {
+                        next += 1;
+                        Ok(next)
+                    })
+                    .unwrap();
             }
         }
-        assert_eq!(assets.len(), 40);
+        assert_eq!(next, 40);
     }
 }
 
@@ -1615,11 +2168,8 @@ mod warp_cursor_tests {
     use host_pointer::{PointerWindow, WarpOutcome, X11WarpOutcome};
     use unbound_runtime::cursor::CursorWarp;
 
-    fn test_window() -> Window {
-        Window {
-            resolution: WindowResolution::new(640, 360).with_scale_factor_override(1.0),
-            ..default()
-        }
+    fn test_window() -> WindowState {
+        WindowState::new(640, 360, 1.0)
     }
 
     #[test]
@@ -1628,8 +2178,9 @@ mod warp_cursor_tests {
         let mut warned = false;
         let mut mac_called = false;
         let mut linux_called = false;
+        let mut last_set = None;
 
-        // In-window warp goes through Bevy's window cursor position (top-left Y).
+        // In-window warp goes through the window cursor position (top-left Y).
         let applied = warp_cursor_with(
             &mut window,
             PointerWindow::None,
@@ -1645,6 +2196,7 @@ mod warp_cursor_tests {
             false,
             Vec2::ZERO,
             &mut warned,
+            |x, y| last_set = Some((x, y)),
             |_, _, _, _| {
                 mac_called = true;
                 Some(Some(WarpOutcome {
@@ -1664,12 +2216,14 @@ mod warp_cursor_tests {
         assert_eq!(applied, WarpAction::None);
         assert!(!mac_called && !linux_called);
         assert!(!warned);
+        assert_eq!(last_set, Some((120.0, 280.0)));
         assert_eq!(
             window.physical_cursor_position(),
             Some(Vec2::new(120.0, 280.0))
         );
 
         // Outside-window warp is ignored and warns once; window cursor position stays unchanged.
+        last_set = None;
         let applied_out = warp_cursor_with(
             &mut window,
             PointerWindow::None,
@@ -1685,6 +2239,7 @@ mod warp_cursor_tests {
             false,
             Vec2::ZERO,
             &mut warned,
+            |x, y| last_set = Some((x, y)),
             |_, _, _, _| {
                 mac_called = true;
                 Some(Some(WarpOutcome {
@@ -1704,6 +2259,7 @@ mod warp_cursor_tests {
         assert_eq!(applied_out, WarpAction::None);
         assert!(!mac_called && !linux_called);
         assert!(warned);
+        assert_eq!(last_set, None);
         assert_eq!(
             window.physical_cursor_position(),
             Some(Vec2::new(120.0, 280.0))
@@ -1731,6 +2287,7 @@ mod warp_cursor_tests {
             false,
             Vec2::ZERO,
             &mut warned,
+            |_, _| panic!("measured macOS warp should not use winit cursor position"),
             |x, y, was_locked, locked| {
                 seen = Some((x, y, was_locked, locked));
                 Some(Some(WarpOutcome {
@@ -1749,7 +2306,7 @@ mod warp_cursor_tests {
             })
         );
         assert!(!warned);
-        // Never touches Bevy's window cursor position (which would re-associate a locked cursor on macOS).
+        // Never touches the window cursor position (which would re-associate a locked cursor on macOS).
         assert_eq!(window.physical_cursor_position(), None);
     }
 
@@ -1759,7 +2316,7 @@ mod warp_cursor_tests {
         let mut warned = false;
         let mut seen = None;
 
-        // Unlocked outside-window warp goes directly through X11 without warning or Bevy mutation.
+        // Unlocked outside-window warp goes directly through X11 without warning or winit mutation.
         let unlocked = warp_cursor_with(
             &mut window,
             PointerWindow::None,
@@ -1775,6 +2332,7 @@ mod warp_cursor_tests {
             false,
             Vec2::new(120.0, 280.0),
             &mut warned,
+            |_, _| panic!("measured X11 warp should not use winit cursor position"),
             |_, _, _, _| None,
             |x, y, w, h, locked| {
                 seen = Some((x, y, w, h, locked));
@@ -1806,6 +2364,7 @@ mod warp_cursor_tests {
             false,
             Vec2::new(120.0, 280.0),
             &mut warned,
+            |_, _| panic!("measured X11 warp should not use winit cursor position"),
             |_, _, _, _| None,
             |_, _, _, _, locked| {
                 assert!(locked);
@@ -1841,6 +2400,7 @@ mod warp_cursor_tests {
             true,
             Vec2::new(320.0, 180.0),
             &mut warned,
+            |_, _| panic!("measured X11 warp should not use winit cursor position"),
             |_, _, _, _| None,
             |_, _, _, _, locked| {
                 assert!(locked);
@@ -1860,7 +2420,8 @@ mod warp_cursor_tests {
         );
         assert!(!warned);
 
-        // Same-frame unlock + outside-window warp on X11 defers to AfterLast so ungrab runs first.
+        // Same-frame unlock + outside-window warp on X11 returns LinuxDeferUnlock so the caller
+        // synchronizes X11 pointer ungrab before warping.
         #[cfg(target_os = "linux")]
         {
             let deferred = warp_cursor_with(
@@ -1878,8 +2439,9 @@ mod warp_cursor_tests {
                 true,
                 Vec2::new(320.0, 180.0),
                 &mut warned,
+                |_, _| panic!("same-frame unlock warp should use LinuxDeferUnlock"),
                 |_, _, _, _| None,
-                |_, _, _, _, _| panic!("same-frame unlock warp should defer to AfterLast"),
+                |_, _, _, _, _| panic!("same-frame unlock warp should return LinuxDeferUnlock"),
             );
             assert_eq!(
                 deferred,
@@ -1898,6 +2460,7 @@ mod warp_cursor_tests {
     fn host_returning_none_falls_back_to_window_path() {
         let mut window = test_window();
         let mut warned = false;
+        let mut last_set = None;
 
         let applied = warp_cursor_with(
             &mut window,
@@ -1914,11 +2477,13 @@ mod warp_cursor_tests {
             false,
             Vec2::ZERO,
             &mut warned,
+            |x, y| last_set = Some((x, y)),
             |_, _, _, _| None,
             |_, _, _, _, _| None,
         );
         assert_eq!(applied, WarpAction::None);
         assert!(!warned);
+        assert_eq!(last_set, Some((200.0, 260.0)));
         assert_eq!(
             window.physical_cursor_position(),
             Some(Vec2::new(200.0, 260.0))
@@ -1970,9 +2535,9 @@ mod warp_cursor_tests {
         );
 
         // Single zero-delta native NSEvent (physical motion cancelled the warp jump inside one
-        // event, so winit dropped DeviceEvent::MouseMotion and Bevy received zero events, while
-        // the AppKit monitor observed the native event): consumes pending jump and reports the
-        // true physical motion (-120, 15), leaving the next movement untouched.
+        // event, so winit dropped DeviceEvent::MouseMotion, while the AppKit monitor observed the
+        // native event): consumes pending jump and reports the true physical motion (-120, 15),
+        // leaving the next movement untouched.
         pending = Some(Vec2::new(120.0, -15.0));
         assert_eq!(
             accumulate_locked_raw_motion(std::iter::empty(), true, true, &mut pending),

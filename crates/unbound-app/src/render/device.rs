@@ -52,24 +52,139 @@ fn backends_on(device: GraphicsDevice, os: unbound_compat::HostOs) -> wgpu::Back
 const REQUIRED: wgpu::DownlevelFlags =
     wgpu::DownlevelFlags::COMPUTE_SHADERS.union(wgpu::DownlevelFlags::VIEW_FORMATS);
 
-/// The renderer's GPU device, made once by [`start`] before the game boots.
-static STARTED: std::sync::Mutex<Option<bevy::render::settings::RenderResources>> =
-    std::sync::Mutex::new(None);
-
-/// How the device's GPU device is made.
-fn settings(device: GraphicsDevice) -> bevy::render::settings::WgpuSettings {
-    bevy::render::settings::WgpuSettings {
-        // GPU memory in blocks sized to what is used, not the large blocks of the default
-        // (`Performance`): the test game held 812 MB of VRAM, half of it unused block space.
-        memory_hints: bevy::render::settings::MemoryHints::MemoryUsage,
-        backends: Some(backends(device)),
-        ..Default::default()
-    }
+/// The GPU objects created once at startup for the window renderer.
+#[derive(Clone)]
+pub struct RenderResources {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub adapter_info: wgpu::AdapterInfo,
+    pub adapter: wgpu::Adapter,
+    pub instance: wgpu::Instance,
 }
+
+/// The renderer's GPU device, made once by [`start`] before the game boots.
+static STARTED: std::sync::Mutex<Option<RenderResources>> = std::sync::Mutex::new(None);
 
 /// Whether `$DISPLAY` (its value) names an X11 display.
 fn names_x11_display(display: Option<&std::ffi::OsStr>) -> bool {
     display.is_some_and(|name| !name.is_empty())
+}
+
+fn adapter_usable(adapter: &wgpu::Adapter) -> bool {
+    adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(REQUIRED)
+}
+
+fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
+    #[cfg_attr(debug_assertions, allow(unused_mut))]
+    let mut flags = wgpu::InstanceFlags::default();
+    #[cfg(not(debug_assertions))]
+    if !backends.contains(wgpu::Backends::DX12) {
+        flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    let flags = flags.with_env();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+        backend_options: wgpu::BackendOptions {
+            gl: wgpu::GlBackendOptions {
+                gles_minor_version: wgpu::Gles3MinorVersion::from_env().unwrap_or_default(),
+                fence_behavior: wgpu::GlFenceBehavior::Normal,
+                debug_fns: wgpu::GlDebugFns::Auto,
+            },
+            ..wgpu::BackendOptions::from_env_or_default()
+        },
+    });
+
+    let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
+        .map_or(false, |v| !(v.is_empty() || v == "0" || v == "false"));
+    let desired_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_lowercase());
+
+    let mut selected_adapter = if let Some(adapter_name) = desired_adapter_name {
+        block_on(instance.enumerate_adapters(backends))
+            .into_iter()
+            .find(|adapter| {
+                adapter
+                    .get_info()
+                    .name
+                    .to_lowercase()
+                    .contains(&adapter_name)
+            })
+    } else {
+        None
+    };
+
+    if selected_adapter.is_none() {
+        let power_preference =
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+        selected_adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface: None,
+            force_fallback_adapter,
+            apply_limit_buckets: false,
+        }))
+        .ok();
+    }
+
+    let adapter = selected_adapter?;
+    if !adapter_usable(&adapter) {
+        return None;
+    }
+
+    let adapter_info = adapter.get_info();
+    tracing::info!("{adapter_info:?}");
+    if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        tracing::warn!(
+            "the selected adapter uses software rendering and may be significantly slower"
+        );
+    }
+
+    let mut features = adapter.features();
+    if adapter_info.device_type == wgpu::DeviceType::DiscreteGpu {
+        // Avoid allocating GPU-visible primary buffers across PCIe on discrete GPUs.
+        features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+    }
+    let limits = adapter.limits();
+
+    // SAFETY: Experimental features are only requested when the adapter itself advertised them.
+    let experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    let (device, queue) = match block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: features,
+        required_limits: limits,
+        experimental_features,
+        // GPU memory in blocks sized to what is used, not the large blocks of the default
+        // (`Performance`): avoids holding hundreds of megabytes of unused allocator block space.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        trace: wgpu::Trace::Off,
+    })) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::warn!(
+                "failed to create wgpu device on {}: {error}",
+                adapter_info.name
+            );
+            return None;
+        }
+    };
+
+    tracing::debug!("configured wgpu adapter limits: {:#?}", device.limits());
+    tracing::debug!("configured wgpu adapter features: {:#?}", device.features());
+
+    Some(RenderResources {
+        device,
+        queue,
+        adapter_info,
+        adapter,
+        instance,
+    })
 }
 
 /// Makes the device's GPU device, as the Editor makes its graphics device before Play mode (the
@@ -87,34 +202,9 @@ pub fn start(device: GraphicsDevice) -> bool {
         );
         return false;
     }
-    let usable = |adapter: &wgpu::Adapter| {
-        adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(REQUIRED)
-    };
-    // This instance goes before the renderer's is made: the OpenGL backend's terminates the
-    // process's EGL display when it goes.
-    let any_usable = {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-        });
-        block_on(instance.enumerate_adapters(backends))
-            .iter()
-            .any(usable)
-    };
-    if !any_usable {
+    let Some(resources) = initialize_renderer(backends) else {
         return false;
-    }
-    let resources = block_on(bevy::render::renderer::initialize_renderer(
-        backends,
-        None,
-        &settings(device),
-    ));
-    if !usable(&resources.3) {
-        return false;
-    }
+    };
     if backends == wgpu::Backends::GL {
         // The OpenGL device draws into an X11 window, as the Linux Editor (an X11 application)
         // does: its EGL display is X11's (vendor/wgpu-sampler/PATCHES.md), and EGL presents to
@@ -127,13 +217,13 @@ pub fn start(device: GraphicsDevice) -> bool {
             std::env::remove_var("WAYLAND_SOCKET");
         }
     }
-    super::gl_interop::set_renderer(resources.0.wgpu_device());
+    super::gl_interop::set_renderer(&resources.device);
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
     true
 }
 
 /// The GPU device [`start`] made for the run's device (made now when none was).
-pub fn take_started(device: GraphicsDevice) -> bevy::render::settings::RenderResources {
+pub fn take_started(device: GraphicsDevice) -> RenderResources {
     let started = || STARTED.lock().unwrap_or_else(|e| e.into_inner()).take();
     started()
         .or_else(|| {

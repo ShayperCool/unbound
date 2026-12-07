@@ -1,8 +1,8 @@
 //! The system pointer's position relative to the game window, read from the window system when
-//! Bevy has none (before the pointer first moves over the window, and while it is outside it), on
+//! winit has none (before the pointer first moves over the window, and while it is outside it), on
 //! macOS: the macOS Editor's Input System reads the system cursor in the Game view's coordinates
 //! from its second frame on, moved or not, also outside the view (Unity 6000.0.71f1,
-//! tests/projects/initialpointer). The Linux Editor's mouse waits for the pointer to move, as Bevy
+//! tests/projects/initialpointer). The Linux Editor's mouse waits for the pointer to move, as winit
 //! does, so there nothing is asked. Positions are the window's physical pixels from its top left,
 //! not clamped.
 
@@ -29,18 +29,19 @@ impl PointerWindow {
         }
     }
 
-    pub(crate) fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
-        match handle.get_window_handle() {
+    pub(crate) fn of(window: &winit::window::Window) -> Self {
+        use wgpu::rwh::HasWindowHandle as _;
+        match window.window_handle().ok().map(|handle| handle.as_raw()) {
             #[cfg(target_os = "macos")]
-            wgpu::rwh::RawWindowHandle::AppKit(appkit) => {
+            Some(wgpu::rwh::RawWindowHandle::AppKit(appkit)) => {
                 PointerWindow::AppKit(appkit.ns_view.as_ptr())
             }
             #[cfg(target_os = "linux")]
-            wgpu::rwh::RawWindowHandle::Xlib(xlib) if xlib.window != 0 => {
+            Some(wgpu::rwh::RawWindowHandle::Xlib(xlib)) if xlib.window != 0 => {
                 PointerWindow::X11(xlib.window as u32)
             }
             #[cfg(target_os = "linux")]
-            wgpu::rwh::RawWindowHandle::Xcb(xcb) => PointerWindow::X11(xcb.window.get()),
+            Some(wgpu::rwh::RawWindowHandle::Xcb(xcb)) => PointerWindow::X11(xcb.window.get()),
             _ => PointerWindow::None,
         }
     }
@@ -88,10 +89,10 @@ pub(crate) struct X11WarpOutcome {
 /// window's bottom left) on macOS via AppKit/CoreGraphics, allowing coordinates outside the window
 /// (matches the macOS Unity 6000.0.71f1 Editor, `tests/projects/inputplatform` `macos_warp.py`).
 /// When transitioning into `locked` on the same frame (`locked && !was_locked`), disassociates
-/// mouse movement from the cursor before warping so Quartz warps while locked rather than waiting
-/// for Bevy's `Last` grab pass; when `locked` is false, cancels Quartz's default local-event
-/// suppression interval via `CGAssociateMouseAndMouseCursorPosition(true)`. Returns `None` on
-/// platforms that do not use this path (Linux, no window). Called on the main thread (AppKit).
+/// mouse movement from the cursor before warping so Quartz warps while locked; when `locked` is
+/// false, cancels Quartz's default local-event suppression interval via
+/// `CGAssociateMouseAndMouseCursorPosition(true)`. Returns `None` on platforms that do not use
+/// this path (Linux, no window). Called on the main thread (AppKit).
 pub(crate) fn warp(
     window: PointerWindow,
     x: f64,
@@ -294,7 +295,7 @@ fn x11_recenter_impl(window_id: u32, window_width: u32, window_height: u32) -> O
 }
 
 /// Applies a Quartz cursor warp with the required association state:
-/// - `locked && !was_locked`: disassociate before warping (same-frame lock + warp before Bevy `Last`)
+/// - `locked && !was_locked`: disassociate before warping (same-frame lock + warp)
 /// - `locked && was_locked`: warp while already disassociated without re-associating
 /// - `!locked`: warp, then re-associate (`true`) to cancel Quartz's local-event suppression interval
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
