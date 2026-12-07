@@ -66,33 +66,14 @@ Everything below is measured in this release, not documented.
 ## Known differences (`known.json`)
 
 Listed by exact key and class with its reason; the comparator prints each as KNOWN and fails on
-any other difference. Two concern dead particles, `world-trail-death-head` and the carrier part of
-`rate-at-capacity`; the others also show with `dieWithParticles` on or while every particle lives:
+any other difference. Two 1-ULP float ties remain (27 keys total):
 
-- `newborn-trail-quad`: a newborn trail whose points still coincide gets its first quad across
-  another direction in Unity (images `die1_9`, `world_9`; every `mvd/*` trail, whose two points
-  coincide or lie along the view each time it restarts).
-- `rate-at-capacity`: short trails of rate births sample other points (`die0` and `die1`); with
-  `dieWithParticles` off a rate birth into the slot a leaving carrier frees comes one step later in
-  Unbound (the `die1` control matches every particle): the `carrier-expiry-tie` below.
-- `carrier-expiry-tie`: with trail lifetimes that are whole numbers of steps, carriers leave (and
-  free their slot) a step apart from Unity, in both directions: an insignificant float tie where a
-  carrier's newest point reaches the trail lifetime exactly at a step's end. The same systems with
-  the trail lifetime off the step grid (`cap/*/die0nt`) match every particle, also with no minimum
-  vertex distance (`cap/*/die0ntmv0`), so the last trail point a carrier keeps is the one its own
-  steps added (no point at its death).
-- `vertex-distance-tie`: float ties of the minimum vertex distance rule (`cap/burst/die0ntmv3`, a
-  distance of exactly six steps of movement; `cap/burstrate/die0ntmv0.29`, a carrier born and dying
-  exactly on step ends): a point, and with it a carrier's leaving and the birth waiting for its slot,
-  a step apart. The controls off the tie match every particle, birth and removal.
-- `restored-trail-other-index`: right after `SetTrails` gives a particle a trail another particle
-  left, Unity draws it ending at its oldest kept point, Unbound cut at the lifetime; with the trail
-  ratio such a carrier's trail samples other points afterwards.
-- `collision-bounce-trail`: trail points around a bounce.
-- `world-trail-death-head`: with world-space trails behind a moving emitter in local simulation
-  space, a dead particle's trail ends at its newest point in Unity, at its last head in Unbound
-  (image `world_13`); with world simulation space both end at the last head
-  (tests/projects/particlestreams `trail.22`).
+- `newborn-trail-quad` (1 key): `pp/worldsim/die0/5/trailmesh` has a sub-ULP world-space delta on a
+  newborn two-point trail whose squared length crosses the 2-point degenerate cutoff differently.
+- `vertex-distance-tie` (26 keys): float ties of the minimum vertex distance rule in
+  `cap/burst/die0ntmv3` (a distance of exactly six steps of movement), where a 1-ULP trig tie puts a
+  point, and with it a carrier's leaving and the birth waiting for its slot, a step apart. The
+  controls off the tie (`die0ntmv0.29`, `die0ntmv0.31`) match every particle, birth and removal.
 
 Unmeasured: other releases, trigger kills of trailed particles, a speed kill that also loses lifetime, `SetTrails` with a
 `Trails` that `GetTrails` never filled (Unbound refuses it with an error), the storage of a system with trails disabled, trail texture modes on fading trails, `BakeMesh` of carriers (Unbound bakes what it
