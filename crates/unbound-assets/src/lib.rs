@@ -97,6 +97,12 @@ pub trait Importer: Sync {
     fn source_key(&self, _source: &Path) -> Result<String> {
         Ok(String::new())
     }
+
+    /// Whether a cached output decoded from disk is still complete and usable (for importers that
+    /// store auxiliary blobs alongside the main entry). Returning `false` re-imports the asset.
+    fn is_cache_valid(&self, _output: &Self::Output) -> bool {
+        true
+    }
 }
 
 /// What kind of asset a file is, by extension, as far as these importers are concerned.

@@ -179,7 +179,13 @@ impl AssetCache {
 
         if let Ok(bytes) = fs::read(&path) {
             match decode_entry::<I::Output>(&bytes) {
-                Ok(output) => return Ok((Arc::new(output), Outcome::Hit)),
+                Ok(output) if importer.is_cache_valid(&output) => {
+                    return Ok((Arc::new(output), Outcome::Hit));
+                }
+                Ok(_) => tracing::warn!(
+                    "reimporting cache entry {} with missing auxiliary data",
+                    path.display()
+                ),
                 Err(e) => tracing::warn!("discarding cache entry {}: {e:#}", path.display()),
             }
         }
@@ -246,6 +252,48 @@ impl AssetCache {
         Ok((hash, Some(bytes)))
     }
 
+    /// Stores a content-addressed auxiliary blob under `<dir>/<kind>/<key[..2]>/<key>.bin` and
+    /// returns its 64-character hex key.
+    ///
+    /// The key hashes [`IMPORTER_FORMAT_VERSION`], `kind`, `version`, and the encoded payload, so
+    /// format or layout changes produce a distinct key and never read stale data.
+    pub fn put_blob<T: Serialize>(&self, kind: &str, version: u32, value: &T) -> Result<String> {
+        let payload = postcard::to_allocvec(value)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"unbound-assets-blob\0");
+        hasher.update(&IMPORTER_FORMAT_VERSION.to_le_bytes());
+        hasher.update(kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&version.to_le_bytes());
+        hasher.update(&payload);
+        let key = hasher.finalize().to_hex().to_string();
+        let path = self.entry_path(kind, &key);
+        let bytes = encode_payload(&payload)?;
+        drop(payload);
+        self.write_atomic(&path, &bytes)?;
+        Ok(key)
+    }
+
+    /// Reads an auxiliary blob previously stored with [`AssetCache::put_blob`].
+    pub fn get_blob<T: for<'de> Deserialize<'de>>(&self, kind: &str, key: &str) -> Result<T> {
+        let path = self.blob_path(kind, key)?;
+        let bytes =
+            fs::read(&path).with_context(|| format!("reading cache blob {}", path.display()))?;
+        decode_entry(&bytes).with_context(|| format!("decoding cache blob {}", path.display()))
+    }
+
+    /// Returns whether an auxiliary blob for `kind` and `key` exists on disk.
+    pub fn has_blob(&self, kind: &str, key: &str) -> bool {
+        self.blob_path(kind, key).is_ok_and(|path| path.is_file())
+    }
+
+    fn blob_path(&self, kind: &str, key: &str) -> Result<PathBuf> {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid cache blob key");
+        }
+        Ok(self.entry_path(kind, key))
+    }
+
     fn entry_path(&self, kind: &str, key: &str) -> PathBuf {
         self.dir
             .join(kind)
@@ -255,9 +303,8 @@ impl AssetCache {
 
     fn write_entry<T: Serialize>(&self, path: &Path, output: &T) -> Result<()> {
         let payload = postcard::to_allocvec(output)?;
-        let mut bytes = Vec::with_capacity(payload.len() / 2 + 16);
-        bytes.extend_from_slice(ENTRY_MAGIC);
-        bytes.extend_from_slice(&lz4_flex::compress_prepend_size(&payload));
+        let bytes = encode_payload(&payload)?;
+        drop(payload);
         self.write_atomic(path, &bytes)
     }
 
@@ -312,6 +359,19 @@ fn entry_key<I: Importer>(importer: &I, source_hash: &[u8; 32], meta_hash: &[u8;
     hasher.update(source_hash);
     hasher.update(meta_hash);
     hasher.finalize().to_hex().to_string()
+}
+
+fn encode_payload(payload: &[u8]) -> Result<Vec<u8>> {
+    let uncompressed_len =
+        u32::try_from(payload.len()).context("cache entry exceeds LZ4 4 GiB size header")?;
+    let max_compressed = lz4_flex::block::get_maximum_output_size(payload.len());
+    let header = ENTRY_MAGIC.len() + 4;
+    let mut bytes = vec![0u8; header + max_compressed];
+    bytes[..ENTRY_MAGIC.len()].copy_from_slice(ENTRY_MAGIC);
+    bytes[ENTRY_MAGIC.len()..header].copy_from_slice(&uncompressed_len.to_le_bytes());
+    let written = lz4_flex::block::compress_into(payload, &mut bytes[header..])?;
+    bytes.truncate(header + written);
+    Ok(bytes)
 }
 
 fn decode_entry<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
@@ -464,6 +524,94 @@ mod tests {
             .get_or_import_traced(&importer, &source, &meta)
             .unwrap();
         assert_eq!((*out, outcome), ((3, -1), Outcome::Imported));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auxiliary_blobs_roundtrip_version_and_validate_keys() {
+        let dir = temp_dir("blobs");
+        let cache = AssetCache::new(dir.join("cache"));
+        let value = vec![1u8, 2, 3, 4, 250, 251, 252, 253];
+
+        let key_v1 = cache.put_blob("test-blobs", 1, &value).unwrap();
+        let key_v2 = cache.put_blob("test-blobs", 2, &value).unwrap();
+        assert_ne!(key_v1, key_v2);
+        assert!(cache.has_blob("test-blobs", &key_v1));
+        assert_eq!(
+            cache.get_blob::<Vec<u8>>("test-blobs", &key_v1).unwrap(),
+            value
+        );
+
+        // Encoding matches ENTRY_MAGIC + lz4_flex::compress_prepend_size byte for byte.
+        let payload = postcard::to_allocvec(&value).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(ENTRY_MAGIC);
+        expected.extend_from_slice(&lz4_flex::compress_prepend_size(&payload));
+        assert_eq!(encode_payload(&payload).unwrap(), expected);
+
+        // Invalid keys and missing blobs fail cleanly.
+        assert!(!cache.has_blob("test-blobs", "../escape"));
+        assert!(!cache.has_blob("test-blobs", "short"));
+        assert!(
+            cache
+                .get_blob::<Vec<u8>>("test-blobs", "../escape")
+                .is_err()
+        );
+        assert!(
+            cache
+                .get_blob::<Vec<u8>>("test-blobs", &"0".repeat(64))
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_cache_entry_is_reimported() {
+        struct Validated {
+            imports: AtomicUsize,
+            valid: AtomicBool,
+        }
+        impl Importer for Validated {
+            type Output = usize;
+            const KIND: &'static str = "validated";
+            const VERSION: u32 = 1;
+
+            fn import(&self, _: &Path, bytes: &[u8], _: &Value) -> Result<usize> {
+                self.imports.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes.len())
+            }
+
+            fn is_cache_valid(&self, _: &usize) -> bool {
+                self.valid.load(Ordering::SeqCst)
+            }
+        }
+
+        let dir = temp_dir("validated");
+        let (source, meta) = (dir.join("a.bin"), dir.join("a.bin.meta"));
+        fs::write(&source, b"hello").unwrap();
+        let cache = AssetCache::new(dir.join("cache"));
+        let importer = Validated {
+            imports: AtomicUsize::new(0),
+            valid: AtomicBool::new(true),
+        };
+
+        let (_, first) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(first, Outcome::Imported);
+        let (_, second) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(second, Outcome::Hit);
+
+        importer.valid.store(false, Ordering::SeqCst);
+        let (_, third) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(third, Outcome::Imported);
+        assert_eq!(importer.imports.load(Ordering::SeqCst), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

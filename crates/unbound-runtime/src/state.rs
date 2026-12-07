@@ -1829,6 +1829,18 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             if let Some(set) = guard.as_mut() {
                 set.merge(&packed);
             }
+            drop(guard);
+            if packed.cancelled.is_none() {
+                let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((key, _)) = recent.as_ref()
+                    && let Some(page) = key.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX)
+                    && let Some((guid, _)) = page.split_once(':')
+                    && let Some(guid) = Guid::parse(guid)
+                    && packed.atlases.iter().any(|(g, _)| *g == guid)
+                {
+                    *recent = None;
+                }
+            }
             Ok(json)
         }
         "sprite-geometry" => {
@@ -4178,7 +4190,8 @@ fn block_code(format: unbound_assets::texture::BlockFormat, srgb: bool) -> i32 {
 pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let s = state();
     if let Some(page) = guid.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
-        let texture = with_page_set(s, |set| crate::sprite_atlases::page(set, page))?;
+        let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
+        let texture = crate::sprite_atlases::load_page(&s.imports, &blob)?;
         return upload_imported(s, handle, texture, None, 0);
     }
     if guid.starts_with(GENERATED_KEY_PREFIX) {
@@ -4400,9 +4413,10 @@ fn imported_texture(
     key: &str,
 ) -> Result<Arc<unbound_assets::texture::ImportedTexture>> {
     if let Some(page) = key.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
-        return Ok(Arc::new(with_page_set(s, |set| {
-            crate::sprite_atlases::page(set, page)
-        })?));
+        let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
+        return Ok(Arc::new(crate::sprite_atlases::load_page(
+            &s.imports, &blob,
+        )?));
     }
     if key.starts_with(GENERATED_KEY_PREFIX) {
         let texture = s.generated.read().unwrap().get(key).cloned();
